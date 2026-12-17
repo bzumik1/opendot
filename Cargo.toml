@@ -1,0 +1,10 @@
+[workspace]
+members = ["agent"]
+resolver = "3"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
