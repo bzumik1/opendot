@@ -10,6 +10,12 @@
 
 #include "opendot_diag.h"
 
+#define OD_PLL_PCW_MASK 0x003fffffU
+#define OD_PLL_PCW_FBITS 14
+#define OD_PLL_POSTDIV_SHIFT 24
+#define OD_PLL_POSTDIV_MASK 0x7U
+#define OD_I2C_PWR_SEL_MASK 0x7U
+
 static int od_hex_digit(char c)
 {
 	if (c >= '0' && c <= '9')
@@ -307,4 +313,37 @@ bool od_oem_token(const char *cmd, const char *name, const char **arg)
 bool od_no_args(const char *arg)
 {
 	return !arg || !*od_skip_spaces(arg);
+}
+
+uint64_t od_mtk_pll_hz(uint32_t con1)
+{
+	uint32_t pcw = con1 & OD_PLL_PCW_MASK;
+	uint32_t postdiv = 1U << ((con1 >> OD_PLL_POSTDIV_SHIFT) &
+				  OD_PLL_POSTDIV_MASK);
+	uint64_t vco = (uint64_t)OD_CLK26M_HZ * pcw;
+	bool fraction = vco & ((1U << OD_PLL_PCW_FBITS) - 1);
+
+	vco >>= OD_PLL_PCW_FBITS;
+	if (fraction)
+		vco++;
+
+	return (vco + postdiv - 1) / postdiv;
+}
+
+uint32_t od_i2c_pwr_hz(uint32_t clk_cfg, uint32_t univpll_con1)
+{
+	uint64_t univpll_d5 = od_mtk_pll_hz(univpll_con1) / 5;
+
+	switch (clk_cfg & OD_I2C_PWR_SEL_MASK) {
+	case OD_I2C_PWR_CLK26M:
+		return OD_CLK26M_HZ;
+	case OD_I2C_PWR_SYS_26M_D2:
+		return OD_CLK26M_HZ / 2;
+	case OD_I2C_PWR_UNIVPLL3_D8:
+		return univpll_d5 / 8;
+	case OD_I2C_PWR_UNIVPLL3_D4:
+		return univpll_d5 / 4;
+	default:
+		return 0;
+	}
 }

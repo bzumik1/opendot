@@ -291,6 +291,23 @@ static void test_oem_token(void)
 	CHECK(od_no_args(NULL), "null arguments");
 }
 
+static void test_clocks(void)
+{
+	CHECK(od_mtk_pll_hz(0x00180000) == 2496000000ULL, "univpll 2496 MHz");
+	CHECK(od_mtk_pll_hz(0x80180000) == 2496000000ULL, "pcw change bit");
+	CHECK(od_mtk_pll_hz(0x01180000) == 1248000000ULL, "postdiv 2");
+	CHECK(od_mtk_pll_hz(0x00000001) == 1587, "fraction rounds up");
+	CHECK(od_mtk_pll_hz(0) == 0, "no pcw");
+	CHECK(od_i2c_pwr_hz(0x00000003, 0x00180000) == 124800000, "univpll3_d4");
+	CHECK(od_i2c_pwr_hz(0x00000002, 0x00180000) == 62400000, "univpll3_d8");
+	CHECK(od_i2c_pwr_hz(0x00000000, 0) == 26000000, "clk26m");
+	CHECK(od_i2c_pwr_hz(0x00000001, 0) == 13000000, "sys_26m_d2");
+	CHECK(od_i2c_pwr_hz(0x00000004, 0x00180000) == 0, "syspll2_d8 unknown");
+	CHECK(od_i2c_pwr_hz(0x00000007, 0x00180000) == 0, "reserved");
+	CHECK(od_i2c_pwr_hz(0x00000083, 0x00180000) == 124800000, "pdn bit ignored");
+	CHECK(od_i2c_pwr_hz(0x00000003, 0x01180000) == 62400000, "slower univpll");
+}
+
 int main(void)
 {
 	test_hex32();
@@ -303,6 +320,7 @@ int main(void)
 	test_trail();
 	test_nand_id();
 	test_oem_token();
+	test_clocks();
 
 	printf("test_opendot_diag: %lu checks, %lu failures\n", checks,
 	       failures);

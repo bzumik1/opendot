@@ -40,12 +40,14 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_INFRA_BANK3_STA (OD_INFRACFG_AO + 0x094)
 #define OD_INFRA_BANK4_STA (OD_INFRACFG_AO + 0x0ac)
 #define OD_INFRA_BANK6_STA (OD_INFRACFG_AO + 0x0d8)
+#define OD_APMIXEDSYS 0x1000c000UL
+#define OD_UNIVPLL_CON1 (OD_APMIXEDSYS + 0x20c)
 #define OD_I2C4_MAIN_GATE 0x11009e00UL
+#define OD_I2C4_MAIN_GATE_BIT BIT(1)
+#define OD_I2C4_SRC_HZ 124800000U
 #define OD_NAND_GATES 0x0001000eU
 #define OD_TOP_NFI_PDN (BIT(7) | BIT(15))
 #define OD_TOP_I2C_PDN BIT(7)
-#define OD_I2C_SEL_MASK 0x7U
-#define OD_I2C_SEL_26M 0x0U
 #define OD_I2C_PWR_GATE BIT(5)
 #define OD_I2C_DMA_GATE BIT(18)
 #define OD_WDT_STA 0x1000700cUL
@@ -625,27 +627,48 @@ static bool od_i2c_pwr_ungated(void)
 	       !(od_read(OD_INFRA_BANK4_STA) & OD_I2C_PWR_GATE);
 }
 
+static u32 od_univpll_con1(void)
+{
+	u32 v;
+
+	od_telemetry_stage("i2c4-pll-read", 'p');
+	v = od_read(OD_UNIVPLL_CON1);
+	od_telemetry_stage("i2c4-pll-ok", 'P');
+
+	return v;
+}
+
+static u32 od_i2c4_main_gate(void)
+{
+	u32 v;
+
+	od_telemetry_stage("i2c4-gate-read", 'k');
+	v = od_read(OD_I2C4_MAIN_GATE);
+	od_telemetry_stage("i2c4-gate-ok", 'K');
+
+	return v;
+}
+
 static bool od_i2c4_clocks_on(void)
 {
 	return od_i2c_pwr_ungated() &&
-	       (od_read(OD_TOP_I2C_SEL) & OD_I2C_SEL_MASK) == OD_I2C_SEL_26M &&
-	       !(od_read(OD_INFRA_BANK3_STA) & OD_I2C_DMA_GATE);
+	       !(od_read(OD_INFRA_BANK3_STA) & OD_I2C_DMA_GATE) &&
+	       !(od_i2c4_main_gate() & OD_I2C4_MAIN_GATE_BIT) &&
+	       od_i2c_pwr_hz(od_read(OD_TOP_I2C_SEL), od_univpll_con1()) ==
+		       OD_I2C4_SRC_HZ;
 }
 
 static int od_gv_i2c4_clk(const char *param, char *out)
 {
 	char main_gate[12] = "gated";
 
-	if (od_i2c_pwr_ungated()) {
-		od_telemetry_stage("i2c4-gate-read", 'k');
+	if (od_i2c_pwr_ungated())
 		snprintf(main_gate, sizeof(main_gate), "0x%08x",
-			 od_read(OD_I2C4_MAIN_GATE));
-		od_telemetry_stage("i2c4-gate-ok", 'K');
-	}
+			 od_i2c4_main_gate());
 
-	snprintf(out, OD_FB_SIZE, "0x%08x 0x%08x 0x%08x %s",
+	snprintf(out, OD_FB_SIZE, "0x%08x 0x%08x 0x%08x %s 0x%08x",
 		 od_read(OD_TOP_I2C_SEL), od_read(OD_INFRA_BANK4_STA),
-		 od_read(OD_INFRA_BANK3_STA), main_gate);
+		 od_read(OD_INFRA_BANK3_STA), main_gate, od_univpll_con1());
 
 	return 0;
 }

@@ -303,7 +303,11 @@ gate_phase2() {
 	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 clock-names)" = "main dma" ] ||
 		fail "i2c4 clock-names"
 	[ "$(fdtget -t s "$dtb" /aliases i2c4)" = /soc/i2c@11008000 ] || fail "no i2c4 alias"
-	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the 26 MHz stand-in, Phase 2 identity linked"
+	[ "$(fdtget -t x "$dtb" /soc/i2c@11008000 clocks | cut -d' ' -f1)" = "$(fdtget -t x "$dtb" /oscillator-i2c-pwr phandle)" ] ||
+		fail "i2c4 main clock is not the i2c_pwr_sel stand-in"
+	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = 124800000 ] ||
+		fail "i2c_pwr_sel stand-in is not 124.8 MHz"
+	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the 124.8 MHz univpll3_d4 stand-in, Phase 2 identity linked"
 }
 
 gate_telemetry() {
@@ -424,6 +428,9 @@ gate_telemetry "$work/phase2-ro-ubi"
 
 grep -qx 'CONFIG_MTK_SPI_NAND=y' "$work/main-a/.config" || fail "main build has no SPI-NAND"
 grep -qx 'CONFIG_MTD_UBI=y' "$work/main-a/.config" || fail "main build has no UBI"
+for v in main-a phase2-ro-ubi; do
+	grep -aqF MT29F4G01ABBFD "$work/$v/u-boot.bin" || fail "$v: no MT29F4G01ABBFD in the SPI-NAND table"
+done
 
 step "reproducibility"
 cmp "$work/main-a/u-boot.bin" "$work/main-b/u-boot.bin" ||

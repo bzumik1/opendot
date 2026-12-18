@@ -21,6 +21,15 @@
 #define OD_UBI_VOL_MAX 128
 #define OD_TRAIL_MORE '+'
 #define OD_SNAND_PREFIX "SPI-NAND: "
+#define OD_CLK26M_HZ 26000000U
+
+enum od_i2c_pwr_parent {
+	OD_I2C_PWR_CLK26M,
+	OD_I2C_PWR_SYS_26M_D2,
+	OD_I2C_PWR_UNIVPLL3_D8,
+	OD_I2C_PWR_UNIVPLL3_D4,
+	OD_I2C_PWR_SYSPLL2_D8,
+};
 
 bool od_parse_hex32(const char *s, size_t len, uint32_t *out);
 bool od_parse_nonrst_args(const char *arg, uint32_t *reg, uint32_t *high);
@@ -46,5 +55,7 @@ void od_trail_push(char *trail, size_t max, char mark);
 int od_nand_id_line(char (*lines)[OD_FB_SIZE], int count);
 bool od_oem_token(const char *cmd, const char *name, const char **arg);
 bool od_no_args(const char *arg);
+uint64_t od_mtk_pll_hz(uint32_t con1);
+uint32_t od_i2c_pwr_hz(uint32_t clk_cfg, uint32_t univpll_con1);
 
 #endif

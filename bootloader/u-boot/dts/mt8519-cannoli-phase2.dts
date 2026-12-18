@@ -2,8 +2,17 @@
 
 #include "mt8519-cannoli-usb.dts"
 
+/ {
+	i2c_pwr_src: oscillator-i2c-pwr {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <124800000>;
+		clock-output-names = "univpll3_d4";
+	};
+};
+
 &i2c4 {
-	clocks = <&clk26m>, <&clk26m>;
+	clocks = <&i2c_pwr_src>, <&clk26m>;
 	clock-names = "main", "dma";
 	clock-frequency = <100000>;
 };
