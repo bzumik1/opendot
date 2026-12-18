@@ -10,7 +10,7 @@
 
 `SHA256SUMS` lists all three. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
 
-Nothing here has run on an Echo yet.
+Nothing here has run on `echo1` yet. The full image has booted from NAND on the USB bench unit under mainline U-Boot (`docs/mainline-uboot.md` sections 3.14 and 3.15).
 
 ### The first start on `echo1`
 
@@ -84,7 +84,7 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 |---|---|
 | init | BusyBox init, started by stage 1 |
 | USB console | `CONFIG_USB_G_SERIAL` (CDC-ACM gadget, `0525:a4a7`); a getty on `/dev/ttyGS0`, root without a password, as echo64 gives a shell there (unused on `echo1`) |
-| Wi-Fi | MT7663 firmware (`opendot-mt7663-firmware`: `mt7663pr2h.bin`, `mt7663_n9_v3.bin` and `LICENCE.mediatek` from linux-firmware tag `20250917`, SHA-256 checked, the same files and hashes as echo64), `wireless-regdb`, `wpa_supplicant` with WPA3 and `wpa_cli`. `S41wifi` waits up to 60 s for `wlan0`, sets its address as TECHO5's `techo5-wlan-mac` does (IDME `mac_addr`, `wifi_mac_addr`, `wifi_mac` from `/proc/idme/` or the loader's `/idme` device-tree node, else the kept `wlan-mac`; all-zero, all-ones and group addresses are refused), writes `/run/wifi/wpa_supplicant.conf` with its own `ctrl_interface=DIR=/run/wpa_supplicant`, `update_config=0` and only the `country=` line and `network` blocks of `/etc/wpa_supplicant/wpa_supplicant.conf`, starts `wpa_supplicant -D nl80211`, waits up to 120 s for `wpa_state=COMPLETED` and starts `udhcpc`, which sends the host name (`opendot` unless `local/hostname` says otherwise) so the router lists the board by name even with an unknown address. Logs: `/run/wifi/` (not rotated) and the kernel log |
+| Wi-Fi | MT7663 firmware (`opendot-mt7663-firmware`: `mt7663pr2h.bin`, `mt7663_n9_v3.bin` and `LICENCE.mediatek` from linux-firmware tag `20250917`, SHA-256 checked, the same files and hashes as echo64), `wireless-regdb`, `wpa_supplicant` with WPA3 and `wpa_cli`. `S41wifi` waits up to 60 s for `wlan0`, sets its address to the factory one that Fire OS and TECHO5's `techo5-wlan-mac` use (IDME `mac_addr`, `wifi_mac_addr`, `wifi_mac` from `/proc/idme/` or the loader's `/idme` device-tree node, else read-only from the `idme_nand` UBI volume, which stage 1 left attached: the first 32 KiB through `dd` and `od`, parsed by `awk` as the `beefdeed` header and records of a 16-byte name, a little-endian size, two more 32-bit fields and the value; else the kept `wlan-mac`; all-zero, all-ones and group addresses are refused; the address is never logged, only its source), writes `/run/wifi/wpa_supplicant.conf` with its own `ctrl_interface=DIR=/run/wpa_supplicant`, `update_config=0` and only the `country=` line and `network` blocks of `/etc/wpa_supplicant/wpa_supplicant.conf`, starts `wpa_supplicant -D nl80211`, waits up to 120 s for `wpa_state=COMPLETED` and starts `udhcpc`, which sends the host name (`opendot` unless `local/hostname` says otherwise) so the router lists the board by name even with an unknown address. Logs: `/run/wifi/` (not rotated) and the kernel log |
 | SSH | Dropbear with password logins off (`-s`); keys from `local/` or TECHO5's; TECHO5's ed25519 host key, so the Mac sees the same key in both slots; without one Dropbear makes a new key at every boot |
 | Watchdog | `opendot-watchdogd` from stage 1, see above |
 | Audio | `alsa-utils`: `amixer`, `aplay`, `arecord` |
@@ -112,14 +112,17 @@ echo64 reports these on its own units: the kernel, patches and DTB boot `cannoli
 
 `echo1`'s board has a MAX98396 amplifier, a TLV320ADC5140 microphone ADC and an LP5036 LED driver. echo64's DTS describes all three (`max98396@38` on `i2c3`, `tlv320adc5140@4c` on `i2c4`, `lp5036@31` on `i2c0`), `cannoli-board-probe` chooses each of them when it finds it, the `mendocino` machine driver selects `SND_SOC_MAX98396` and `SND_SOC_TLV320ADCX140` (with echo64's patches `0017` and `0018` for the ADC5140), and the config enables `LEDS_LP50XX`. echo64 lists them as supported alternatives, but the TLV320ADC5140 and LP5036 are untested on `cannoli` as far as this project knows.
 
-Not verified for OpenDot:
-- Nothing of this image has run on any Echo, `echo1` included. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
+On the USB bench unit (2026-12-18), with mainline U-Boot, neither `/proc/idme` nor an `/idme` node exists, so `S41wifi` reads the address from `idme_nand`; it matched the factory `mac_addr` of the unit's backup. Without it, `mt7663s` keeps an address of its own that stayed the same across cold boots but is not the factory one, so DHCP hands out a different address than under Fire OS or TECHO5. On `echo1`, TECHO5's `wlan0` has the IDME `mac_addr`.
+
+The image with this `S41wifi` then ran from NAND on the bench unit, written to the inactive `system_b`, booted once with `reboot try-b` and committed (`cache` record b, seq 4): TECHO5's `wpa_supplicant.conf`, `authorized_keys` and Dropbear host key on `userdata` went through stage 1, `wlan0` took the factory address, associated in 4 to 6 s, `opendot-watchdogd` reported `healthy` at about 11 s, and after a `sysrq b` it logged `cleared fail count 1`. Three cold power cycles in a row reached SSH (key only) 19 to 20 s after power-on, each time on the same address.
+
+Not verified on `echo1` (the bench paragraphs above say what ran on the USB bench unit):
+- Nothing of this image has run on `echo1`. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
 - Whether the vendor loader starts this kernel at all, and with which DTB; that belongs to the `boot_a` packaging.
-- Whether the loader's DTB carries an `/idme` node, and whether `/proc/idme` exists under this kernel. Without either, `wlan0` uses TECHO5's kept `wlan-mac` when `userdata` has one, else the driver's address, and DHCP may hand out a different address than under TECHO5.
+- On `echo1`: whether its loader gives `/proc/idme` or an `/idme` node, and that the `idme_nand` fallback finds `mac_addr` there (TECHO5's `/proc/idme/mac_addr` is valid on `echo1`).
 - A read-only UBI attach on the real NAND, `ubiblock` on a read-only UBI, and a read-only UBIFS mount of TECHO5's `userdata` while it may be unclean from a power cut.
 - The watchdog on MT8519: that the MediaTek driver accepts 30 s, that the timer keeps running across `switch_root` with the supervisor's descriptor, and that its reset starts TECHO5 rather than slot A again.
-- The 180 s grace period against the real time to Wi-Fi, DHCP and Dropbear.
-- TECHO5's `wpa_supplicant.conf` through `S41wifi`'s filter, and Fire OS's Android one as the fallback (an Android `network` block may carry keys this `wpa_supplicant` rejects).
+- Fire OS's Android `wpa_supplicant.conf` as the fallback (an Android `network` block may carry keys this `wpa_supplicant` rejects; the bench unit's has no `network` block at all).
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's, and Bootlin's GCC 14 for the kernel in place of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init after stage 1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
 - Dropbear with TECHO5's host key and keys.
