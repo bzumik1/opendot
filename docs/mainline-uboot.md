@@ -678,6 +678,8 @@ Resolved on 2026-12-18:
 - **Q1** (who loads SCP and MCUPM): BL2 [S]. U-Boot loads neither.
 - **Q2** (BL2's container for `uboot_*`): a FIT with `anti-rollback-version = <2>` [S], section 3.5.
 - **Q4** (where stage 1 reads the slot suffix): from `/chosen/bootargs` in the FDT [S], section 5.6.
+- **Q13** (`SPDX-License-Identifier` headers): approved by Jakub (2026-12-18) as the sole allowed header line in new source, DTS and script files alongside `CLAUDE.md`'s no-comments rule.
+- **Q14** (`opendot-bootstate` kernel helper): approved by Jakub (2026-12-18) as the Phase 3 interface for clearing `FAIL_COUNT` at run time (instead of `/dev/mem`).
 
 Still open:
 
@@ -693,5 +695,3 @@ Still open:
 | Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? | Phase 1 |
 | Q11 | The vendor U-Boot's read limit for `boot_a` (12,697,600 B by disassembly [S]) bounds the Phase 4a harness FIT, which holds U-Boot alone and no Linux kernel (section 5.1: Phase 4a is not Design A). Does the vendor U-Boot accept such a FIT, and does it check anything else in it? | Phase 4a |
 | Q12 | What should a long Vol+ press do in a production build: a prompt, the other slot, or nothing? | Phase 5 |
-| Q13 | `CLAUDE.md` forbids comments, but new source files need an `SPDX-License-Identifier` line. Jakub decides | first implementation PR |
-| Q14 | Is `opendot-bootstate` (a small kernel driver that only clears `FAIL_COUNT`, section 5.4) the interface Linux uses to clear the counter at run time, rather than `/dev/mem`? | Phase 3 |
