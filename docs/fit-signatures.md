@@ -12,7 +12,10 @@ Status (2026-12-18): implemented and verified offline only (host and sandbox tes
 | Design A load check, E9 (`od_fit_check()`) | default configuration, a SHA-256 hash on its kernel and fdt (and ramdisk and loadables when present), every hash verified; `fit_config_verify()` finds no key and passes | the same, and `fit_config_verify()` must verify the default configuration's signature with the required key, else the slot fails to load (`-EPERM`) |
 | `bootm` (`fit_image_load()`) | hashes | signature of the configuration (as above) and hashes, again |
 
-- `od_fit_check()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show. A build without `CONFIG_FIT_SIGNATURE` fails to link rather than skipping the check, and `gate_main` requires `FIT_SIGNATURE`, `RSA` and `RSA_VERIFY`.
+- `od_fit_check()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show. Which options make the check real, and what checks them:
+- `gate_main` checks `CLK`, `DM_I2C`, `SYS_I2C_MTK`, `OF_BOARD_SETUP`, `GZIP`, `FIT`, `SHA256`, `CMD_BOOTM` and `CMD_BOOTI` are `y`, plus the autoboot lines, the forbidden options and the absence of `/signature` in the development DTB. It does **not** check `FIT_SIGNATURE`, `RSA` or `RSA_VERIFY`.
+- `CONFIG_FIT_SIGNATURE=y` comes from `opendot_cannoli_defconfig`. `RSA` and `RSA_VERIFY` are only implied by it (`imply` in `boot/Kconfig`); this build's `.config` has all three.
+- A build without `FIT_SIGNATURE` would **not** fail to link: `include/image.h` then defines `fit_config_verify()` as an inline that returns 0. Signatures would be silently unchecked, in `od_fit_check()` and in `bootm` alike. No gate catches that today, nor a missing `RSA_VERIFY`; the tests here run the sandbox's own configuration, not the target's. A gate for these three options is an open item (section 5).
 - Because the check sits in E9, an unsigned or foreign slot is a load failure, handled like any other load failure ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). Design A tries the other slot in the same boot only when the `cache` record is valid and the other slot is `BOOTABLE` in it. That slot's FIT must then pass E9 itself. Without a valid record, only slot A is bootable (E5), so a failing A stops at the prompt. `bootm` checks again on its own, independent of the board code.
 - E9 checks the FIT only. It cannot see a broken `system_*`: the rootfs is not covered by the FIT signature, and a fault there shows only once Linux runs. When stage 1 fails to mount or switch to the rootfs, it restarts at once and `OD_STATE` keeps `X2`, `S3` or `Y4` ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). E6 counts that failure at the next boots, not in the same boot:
   - a failed trial goes back to the committed slot;
@@ -28,8 +31,16 @@ Status (2026-12-18): implemented and verified offline only (host and sandbox tes
 The production U-Boot is the development build plus the public key in the control DTB:
 
 ```
-OPENDOT_FIT_PUBKEY=/path/to/opendot-release-1.crt tools/build-bootloader.sh out/bootloader
+OPENDOT_FIT_PUBKEY=/path/to/opendot-release-1.crt \
+OPENDOT_FIT_PUBKEY_SHA256=<expected modulus SHA-256> \
+tools/build-bootloader.sh out/bootloader
 ```
+
+**Checking the key against a trusted fingerprint.** The expected value must not be computed from the certificate being built, or the check proves nothing. Take it from a record made independently of the build input:
+1. When the key is made, `tools/fit-key.sh new` prints `modulus SHA-256 <hex>`. Record that value in section 4, in a commit Jakub reviews, and keep it with the offline copy of the key.
+2. Before a production build, check the certificate against that record. `tools/fit-key.sh fingerprint /path/to/opendot-release-1.crt` must print exactly the recorded value.
+3. Pass the recorded value, not the output of step 2, as `OPENDOT_FIT_PUBKEY_SHA256`. The build refuses the certificate before compiling if its modulus differs, and `gate_signed` checks the key in the finished DTB against it again.
+4. After the build, `OUT_DIR/production/KEY` must name the same value, and `sha256sum -c SHA256SUMS` must pass in `OUT_DIR/production/`.
 
 - Without `OPENDOT_FIT_PUBKEY` the script builds exactly what it built before. With it, after all existing gates and the reproducibility check, `make_signed` copies the main build's `u-boot.dtb`, adds the key with U-Boot's own `tools/fdt_add_pubkey -a sha256,rsa4096 -r conf`, and appends it to the main build's `u-boot-nodtb.bin`, which is how U-Boot's Makefile builds `u-boot.bin` (the script checks that first). The production outputs go to their own directory, `OUT_DIR/production/`: `u-boot-signed.bin`, `u-boot-signed.dtb`, `KEY` (key name, modulus SHA-256, `required conf`, algorithm) and their own `SHA256SUMS`. The development outputs and `OUT_DIR/SHA256SUMS` are as before and never list a signed file.
 - `OPENDOT_FIT_PUBKEY` requires `OPENDOT_FIT_PUBKEY_SHA256`, the expected modulus SHA-256 (`tools/fit-key.sh fingerprint`, 64 lowercase hex digits). The script compares it with the certificate before it builds anything, and `gate_signed` compares it again with the key in the finished DTB.
@@ -108,6 +119,7 @@ Nothing here applies to `echo1`.
 - the record invariant W1 ([section 5.3](mainline-uboot.md#53-the-slot-record-in-cache)), readback of every write, then trial and commit;
 - the production control DTB as built, with the fingerprint of the real release key;
 - the final 15-configuration FIT of #9, signed; E9 checks only its `default`;
+- a build gate for `FIT_SIGNATURE`, `RSA` and `RSA_VERIFY` (section 1): without the first, signatures are silently unchecked;
 - both slots booting under the signed U-Boot, and the recovery path proven.
 
 ## 6. Verified, and not
@@ -138,7 +150,12 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
-- **Run** (2026-12-18, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3): the full `build-bootloader.sh` with a throwaway key passed every gate, then every test case passed; clean runs gave byte-identical `u-boot.bin` and `u-boot-signed.bin`. CI runs the same on `ubuntu-24.04` (x86-64, cross GCC).
+- **Packages.** The build needs only `bootloader/u-boot/Containerfile`, which has `openssl` since this work. The sandbox part of the test needs more than that Containerfile has: `swig`, `python3-dev`, `python3-setuptools`, `uuid-dev`, `libgnutls28-dev` (and `efitools` for `sandbox_defconfig`'s EFI capsule key, and `pkg-config`). CI installs them in `bootloader.yml`; the local runs used a scratch container with them added.
+- **Local runs** (2026-12-18, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3, the same throwaway key each time):
+  - the full `build-bootloader.sh` passed every gate;
+  - every test case passed, 39 of 39 at `6d5bc0a`;
+  - repeated clean builds gave byte-identical `u-boot.bin` (`ca32e53b…`) and `u-boot-signed.bin` (`3595e65d…`).
+- **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
 - **Not verified:** the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); the real Linux FIT of #9 (the test uses a 1 MiB stand-in kernel with the same layout); the signing of the 15-configuration FIT.
 
 **Limits.**
