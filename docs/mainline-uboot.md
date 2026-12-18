@@ -1,6 +1,6 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Status 2026-12-18: analysis and design. Nothing here has been built or run on hardware. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
+Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` has run on hardware, from RAM (section 3.7, Run 1). `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
 Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
@@ -309,7 +309,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 
 ### 3.6 Phase 0 as implemented
 
-Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Nothing here has run on hardware.
+Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` has run on hardware (section 3.7, Run 1).
 - **CI** (`.github/workflows/bootloader.yml`) runs the script natively on GitHub's `ubuntu-24.04` runner, with `actions/checkout` (v6.1.0) and `actions/upload-artifact` (v7.0.2) pinned to full commit SHAs. `bootloader/u-boot/Containerfile` is the local build environment, on a digest-pinned `ubuntu:24.04` base. Gate 7 builds twice on the same host, so it proves single-host determinism, not that CI and the container give the same bytes.
 - **Fixed build identity:** `TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH` from the U-Boot commit, `KBUILD_BUILD_USER=opendot`, `KBUILD_BUILD_HOST=opendot` and an empty `.scmversion`.
 - **Optional inputs:** `UBOOT_FRAGMENT=file` is appended to both main builds, followed by `olddefconfig`, and the build fails if any of its lines is missing from `.config`. `UBOOT_TRIAL_PATCH='file ...'` is applied after `patches/`. Both are resolved to absolute paths before the build, so relative paths work from any directory.
@@ -344,7 +344,7 @@ Gates run by the script; any failure stops the build:
 
 ### 3.7 Phase 1 USB build as implemented
 
-The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boot-ram-bringup.bin` reports only on UART0, so it is blind there. `u-boot-phase1-usb.bin` reports over USB fastboot `getvar` instead, and through a record in reserved RAM that a RAM-booted Linux reads after a warm reset. It is started the same way: as the kernel of echo64's RAM FIT, through its `Image` header. Nothing here has run on hardware.
+The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boot-ram-bringup.bin` reports only on UART0, so it is blind there. `u-boot-phase1-usb.bin` reports over USB fastboot `getvar` instead, and through a record in reserved RAM that a RAM-booted Linux reads after a warm reset. It is started the same way: as the kernel of echo64's RAM FIT, through its `Image` header. It ran once on the USB test unit, from RAM (Run 1 below).
 
 **Files.**
 - `fragments/phase1-usb.config`: the fragment on top of `opendot_cannoli_defconfig`.
@@ -446,6 +446,28 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
 - A CDC-ACM port (`/dev/cu.usbmodem*`) appears about 5.06 s after power-on and stays for about 570 ms (±80 ms).
 - No USB device is enumerated after stock Fire OS has finished booting.
 - On macOS (Darwin 27), `ioreg -p IOUSB` does not list `idVendor` and `idProduct`. `ioreg -p IOService -r -c IOUSBHostDevice -l` does, and gives the VID:PID.
+
+**Run 1, 2026-12-18 [P].** `u-boot-phase1-usb.bin` from commit `434fbf4`, started from RAM on the USB test unit and watched from the Apple Silicon Mac of the bench notes:
+- Clean mainline U-Boot `v2026.10` booted from RAM on the first attempt.
+- About 1.8 s after start, macOS enumerated the gadget at High Speed as `18d1:4ee0`, manufacturer `U-Boot`, product `USB download gadget`, serial `opendot-phase1`, `bDeviceClass` 0, `bcdDevice` `0x7eaa`.
+- The gadget stayed attached, and U-Boot kept feeding the watchdog for more than 80 s, with no crash and no watchdog reset.
+- macOS left the `IOUSBHostDevice` in `!registered, !matched`, with no configuration set and no interfaces. `fastboot devices` stayed empty, and `fastboot -s opendot-phase1 getvar product` stayed at `< waiting for any device >`.
+
+**Run 1 analysis.** The U-Boot side of enumeration was traced in `v2026.10` [S]:
+- Every descriptor macOS read is valid and comes over PIO on ep0. `mtu3_ep0_isr()` and `ep0_tx_state()` (`drivers/usb/mtu3/mtu3_gadget_ep0.c:716-797`, `584-622`) send each reply in one packet, and the device, configuration, qualifier and string descriptors are all at most 64 bytes:
+  - `composite_setup()` (`drivers/usb/gadget/composite.c:1044-1082`) returns the device descriptor with `bcdUSB` `0x0200` and `bMaxPacketSize0` 64, set in `mtu3_link_isr()` (`mtu3_core.c:628`, `674`);
+  - the High Speed configuration is 32 bytes: the configuration (`bmAttributes` `0xc0`, self-powered, from `g_dnl.c:149`; `bMaxPower` 1 from `USB_GADGET_VBUS_DRAW` 2, `composite.c:214`), one interface `ff/42/03` and bulk `0x81`/`0x01` with `wMaxPacketSize` 512 (`f_fastboot.c:91-130`). It is chosen because `maximum-speed = "high-speed"` keeps `gadget_is_superspeed()` false while `USB_MTU3` selects `USB_GADGET_DUALSPEED` (`composite.c:258-267`);
+  - the qualifier and other-speed configuration are valid. A BOS request at High Speed is stalled (`composite.c:1083-1094`), and macOS does not ask for BOS when `bcdUSB` is `0x0200`.
+- `bcdDevice` `0x7eaa` is `(2026 << 4) | 10`, `U_BOOT_VERSION_NUM` and `U_BOOT_VERSION_NUM_PATCH` (`g_dnl.c:253-256`). That is the expected value, not a fault.
+- Bulk endpoints, QMU and DMA are only used from `SET_CONFIGURATION` on: `set_config()` (`composite.c:367-466`), then `fastboot_set_alt()` (`f_fastboot.c:316-366`), `mtu3_ep_enable()` (`mtu3_gadget.c:57-121`) and `mtu3_config_ep()` (`mtu3_core.c:343-442`). Cache maintenance for the GPDs and buffers is in `mtu3_prepare_*_gpd()` (`mtu3_qmu.c:182-249`) and `dma_map_single()`. A failure there would stall `SET_CONFIGURATION`. A registered device would then fail configuration in a matched driver, rather than staying `!registered, !matched`.
+- `!registered, !matched` means macOS never registered the device for driver matching. A configuration is only set after matching, so the host never sent `SET_CONFIGURATION`, and nothing beyond ep0 was used.
+- No defect was found in `mtu3`, `g_dnl`, `composite` or `f_fastboot` that explains the run. No patch was added.
+- Leading explanation [A]: macOS gated the accessory. On Apple silicon laptops, macOS asks before a new USB accessory may connect, and it does not use the accessory until it is allowed; a locked Mac must be unlocked first ([Apple](https://support.apple.com/102282)). The gadget's VID, PID and serial were new to this Mac, while the stock CDC-ACM port of the bench notes connected on the same Mac. Apple does not document the `ioreg` state of a gated accessory, so this is unconfirmed.
+
+**Run 2 checks** (same binary, no rebuild):
+- Before the run: unlock the Mac, keep the screen on, and watch for the accessory prompt. Choose Allow. Alternatively, set System Settings → Privacy & Security → Allow accessories to connect to "Automatically when unlocked" for the run.
+- Record `ioreg -p IOService -r -c IOUSBHostDevice -l` before and after Allow. Pass: `registered, matched`, an `IOUSBHostInterface` of class `ff/42/03` appears, `fastboot devices` lists `opendot-phase1`, and every `getvar` in the table above answers.
+- If the device stays `!registered` with no prompt, a USB analyser or macOS `IOUSBHostFamily` log of the control transfers after the strings is the next step, because the telemetry record has no stage for `SET_CONFIGURATION`.
 
 **Assumptions [A], to settle on hardware:**
 - BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates.
