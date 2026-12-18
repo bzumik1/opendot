@@ -24,7 +24,8 @@ for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPU
 	CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_MT7663S=y CONFIG_CMDLINE_FORCE=y \
 	CONFIG_MEDIATEK_WATCHDOG=y CONFIG_WATCHDOG_NOWAYOUT=y CONFIG_BLK_DEV_INITRD=y \
-	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"'; do
+	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"' \
+	CONFIG_MAGIC_SYSRQ=y CONFIG_SYSCON_REBOOT_MODE=y CONFIG_OPENDOT_BOOTSTATE=y; do
 	grep -qxF "$cfg" "$KCONFIG" || fail "$cfg missing in the kernel .config"
 done
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
@@ -55,6 +56,17 @@ writable=$(printf '%s\n' "$dts" | awk '
 	in_part && /\};/ { if (!has_ro) print name; in_part = 0 }
 ')
 [ -z "$writable" ] || fail "$DTB_OUT has writable MTD partitions: $writable"
+opendot_mode=$(printf '%s\n' "$dts" | awk '
+	/reboot-mode-opendot \{/ { in_node = 1; next }
+	in_node && /\};/ { exit }
+	in_node { gsub(/^[ \t]+/, ""); print }
+')
+for prop in 'compatible = "syscon-reboot-mode";' 'offset = <0x24>;' 'mask = <0xff00>;' 'mode-normal = <0xc000>;' \
+	'mode-bootloader = <0xc000>;' 'mode-recovery = <0xc000>;' 'mode-charger = <0xc000>;' \
+	'mode-try-a = <0xa100>;' 'mode-try-b = <0xb100>;'; do
+	printf '%s\n' "$opendot_mode" | grep -qxF "$prop" || fail "$DTB_OUT reboot-mode-opendot lacks $prop"
+done
+printf '%s\n' "$dts" | grep -q 'compatible = "opendot,bootstate";' || fail "$DTB_OUT has no opendot,bootstate node"
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")

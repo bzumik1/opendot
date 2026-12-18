@@ -1,0 +1,109 @@
+Subject: [PATCH] misc: add OpenDot MT8519 bootstate helper
+
+---
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c3c1757..cf03ec9 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -620,6 +620,10 @@ config MT8519_CANNOLI_BOARD_PROBE
+ 	  speaker amp, AK5704 vs TLV320ADC5140 mic ADC) and enables the fitted
+ 	  device tree nodes via of_changeset before bringing up the sound card.
+ 
++config OPENDOT_BOOTSTATE
++	bool "OpenDot MT8519 bootstate helper"
++	depends on OF && MFD_SYSCON
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index fd6782a..9822a8d 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,4 +72,5 @@ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
+ obj-$(CONFIG_MT8519_CANNOLI_BOARD_PROBE) += cannoli-board-probe.o
++obj-$(CONFIG_OPENDOT_BOOTSTATE)	+= opendot-bootstate.o
+ obj-y				+= keba/
+diff --git a/drivers/misc/opendot-bootstate.c b/drivers/misc/opendot-bootstate.c
+new file mode 100644
+index 0000000..31673ba
+--- /dev/null
++++ b/drivers/misc/opendot-bootstate.c
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bits.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/kstrtox.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define OPENDOT_NONRST_REG2		0x24
++#define OPENDOT_FAIL_COUNT_MASK		GENMASK(19, 16)
++
++static ssize_t clear_fail_count_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct regmap *map = dev_get_drvdata(dev);
++	bool val;
++	int err;
++
++	err = kstrtobool(buf, &val);
++	if (err || !val)
++		return -EINVAL;
++
++	err = regmap_update_bits(map, OPENDOT_NONRST_REG2,
++				 OPENDOT_FAIL_COUNT_MASK, 0);
++	if (err)
++		return err;
++
++	return count;
++}
++static DEVICE_ATTR_WO(clear_fail_count);
++
++static struct attribute *opendot_bootstate_attrs[] = {
++	&dev_attr_clear_fail_count.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(opendot_bootstate);
++
++static int opendot_bootstate_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *map;
++
++	if (!dev->parent || !dev->parent->of_node)
++		return -ENODEV;
++
++	map = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(map))
++		return PTR_ERR(map);
++
++	platform_set_drvdata(pdev, map);
++	return 0;
++}
++
++static const struct of_device_id opendot_bootstate_of_match[] = {
++	{ .compatible = "opendot,bootstate" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, opendot_bootstate_of_match);
++
++static struct platform_driver opendot_bootstate_driver = {
++	.probe = opendot_bootstate_probe,
++	.driver = {
++		.name = "opendot-bootstate",
++		.of_match_table = opendot_bootstate_of_match,
++		.dev_groups = opendot_bootstate_groups,
++	},
++};
++module_platform_driver(opendot_bootstate_driver);
++
++MODULE_DESCRIPTION("OpenDot MT8519 bootstate helper");
++MODULE_LICENSE("GPL");

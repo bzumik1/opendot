@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 export PATH=/usr/sbin:/sbin:/bin
 
-SYSTEM_VOLUME=system_a
 DATA=/mnt/data
 NEWROOT=/newroot
 
@@ -17,6 +16,8 @@ log() {
 fail() {
 	log "$*; resetting"
 	sleep 2
+	[ -e /proc/sysrq-trigger ] || mount -t proc proc /proc 2> /dev/null
+	echo b > /proc/sysrq-trigger 2> /dev/null
 	reboot -f
 	while :; do
 		sleep 60
@@ -30,6 +31,15 @@ take() {
 }
 
 /sbin/opendot-watchdogd || fail "watchdog supervisor did not start"
+
+slot=
+slot_file=/sys/firmware/devicetree/base/chosen/opendot,slot
+[ -r "$slot_file" ] && read -r slot < "$slot_file"
+case "$slot" in
+a | b) SYSTEM_VOLUME=system_$slot ;;
+*) SYSTEM_VOLUME=system_a ;;
+esac
+log "booting $SYSTEM_VOLUME"
 
 mtd=$(awk -F: '/"ubi0"/ { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd)
 [ -n "$mtd" ] || fail "no ubi0 MTD partition"
