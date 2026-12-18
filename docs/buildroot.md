@@ -10,7 +10,7 @@
 
 `SHA256SUMS` lists all three. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
 
-Nothing here has run on an Echo yet.
+Nothing here has run on `echo1` yet. The full image has booted from NAND on the USB bench unit under mainline U-Boot (`docs/mainline-uboot.md` sections 3.14 and 3.15).
 
 ### The first start on `echo1`
 
@@ -115,8 +115,9 @@ echo64 reports these on its own units: the kernel, patches and DTB boot `cannoli
 On the USB bench unit (2026-12-18), with mainline U-Boot, neither `/proc/idme` nor an `/idme` node exists, so `S41wifi` reads the address from `idme_nand`; it matched the factory `mac_addr` of the unit's backup. Without it, `mt7663s` keeps an address of its own that stayed the same across cold boots but is not the factory one, so DHCP hands out a different address than under Fire OS or TECHO5. On `echo1`, TECHO5's `wlan0` has the IDME `mac_addr`.
 
 Not verified for OpenDot:
-- Nothing of this image has run on any Echo, `echo1` included. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
+- Nothing of this image has run on `echo1`. On the USB bench unit, this `S41wifi` has so far run only from the tmpfs overlay (`S41wifi restart` in a NAND-booted PR #14 image), not from a NAND-booted image of its own. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
 - Whether the vendor loader starts this kernel at all, and with which DTB; that belongs to the `boot_a` packaging.
+- On `echo1`: whether its loader gives `/proc/idme` or an `/idme` node, and that the `idme_nand` fallback finds `mac_addr` there (TECHO5's `/proc/idme/mac_addr` is valid on `echo1`).
 - A read-only UBI attach on the real NAND, `ubiblock` on a read-only UBI, and a read-only UBIFS mount of TECHO5's `userdata` while it may be unclean from a power cut.
 - The watchdog on MT8519: that the MediaTek driver accepts 30 s, that the timer keeps running across `switch_root` with the supervisor's descriptor, and that its reset starts TECHO5 rather than slot A again.
 - The 180 s grace period against the real time to Wi-Fi, DHCP and Dropbear.
