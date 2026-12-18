@@ -1,0 +1,533 @@
+use crate::proto::{Frame, Message, encode_frame, parse_frame};
+use std::{
+    fmt, fs,
+    io::{self, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:6053";
+pub const DEFAULT_INTERFACE: &str = "wlan0";
+
+const API_VERSION_MAJOR: u64 = 1;
+const API_VERSION_MINOR: u64 = 12;
+const MANUFACTURER: &str = "OpenDot";
+const MODEL: &str = "Echo Dot (5th Gen)";
+const PROJECT_NAME: &str = "opendot.agent";
+const MAX_CLIENTS: usize = 4;
+
+const HELLO_REQUEST: u32 = 1;
+const HELLO_RESPONSE: u32 = 2;
+const DISCONNECT_REQUEST: u32 = 5;
+const DISCONNECT_RESPONSE: u32 = 6;
+const PING_REQUEST: u32 = 7;
+const PING_RESPONSE: u32 = 8;
+const DEVICE_INFO_REQUEST: u32 = 9;
+const DEVICE_INFO_RESPONSE: u32 = 10;
+const LIST_ENTITIES_REQUEST: u32 = 11;
+const LIST_ENTITIES_SENSOR_RESPONSE: u32 = 16;
+const LIST_ENTITIES_DONE_RESPONSE: u32 = 19;
+const SUBSCRIBE_STATES_REQUEST: u32 = 20;
+const SENSOR_STATE_RESPONSE: u32 = 25;
+
+const STATE_CLASS_TOTAL_INCREASING: u64 = 2;
+const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
+const UPTIME_OBJECT_ID: &str = "uptime";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mac([u8; 6]);
+
+impl Mac {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut bytes = [0u8; 6];
+        let mut parts = text.trim().split(':');
+        for byte in &mut bytes {
+            let part = parts.next()?;
+            if part.len() != 2 {
+                return None;
+            }
+            *byte = u8::from_str_radix(part, 16).ok()?;
+        }
+        if parts.next().is_some() || bytes == [0; 6] || bytes == [0xff; 6] {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+
+    pub fn from_interface(interface: &str) -> Result<Self, String> {
+        if interface.is_empty() || interface.contains(['/', '\0']) || interface.starts_with('.') {
+            return Err(format!("invalid interface name {interface:?}"));
+        }
+        let path = format!("/sys/class/net/{interface}/address");
+        let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        Self::parse(&text).ok_or_else(|| format!("{path} holds no usable address"))
+    }
+
+    fn suffix(&self) -> String {
+        self.0[3..].iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{g:02X}")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub name: String,
+    pub mac: Mac,
+}
+
+impl Identity {
+    pub fn new(name: Option<String>, mac: Mac) -> Result<Self, String> {
+        let name = name.unwrap_or_else(|| format!("opendot-{}", mac.suffix()));
+        if !valid_name(&name) {
+            return Err(format!(
+                "invalid name {name:?}: use 1-31 lowercase letters, digits or inner hyphens"
+            ));
+        }
+        Ok(Self { name, mac })
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=31).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+pub type UptimeSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Config {
+    pub identity: Identity,
+    pub uptime: UptimeSource,
+    pub state_interval: Duration,
+    pub keepalive: Duration,
+    pub idle_timeout: Duration,
+    pub hello_timeout: Duration,
+}
+
+impl Config {
+    pub fn new(identity: Identity, uptime: UptimeSource) -> Self {
+        Self {
+            identity,
+            uptime,
+            state_interval: Duration::from_secs(60),
+            keepalive: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(90),
+            hello_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+pub struct Server {
+    listener: TcpListener,
+    config: Arc<Config>,
+    clients: Arc<AtomicUsize>,
+}
+
+impl Server {
+    pub fn bind(listen: SocketAddr, config: Config) -> Result<Self, String> {
+        if !listen.ip().is_loopback() {
+            return Err(format!(
+                "refusing {listen}: the API is unencrypted, so it listens on loopback only"
+            ));
+        }
+        let listener =
+            TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
+        Ok(Self {
+            listener,
+            config: Arc::new(config),
+            clients: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn run(self) -> ! {
+        loop {
+            let (stream, peer) = match self.listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    eprintln!("accept failed: {e}");
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            if self.clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                self.clients.fetch_sub(1, Ordering::SeqCst);
+                eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
+                continue;
+            }
+            let config = Arc::clone(&self.config);
+            let clients = Arc::clone(&self.clients);
+            thread::spawn(move || {
+                eprintln!("{peer}: connected");
+                let result = Connection::new(stream, &config).run();
+                clients.fetch_sub(1, Ordering::SeqCst);
+                match result {
+                    Ok(reason) => eprintln!("{peer}: closed ({reason})"),
+                    Err(e) => eprintln!("{peer}: closed ({e})"),
+                }
+            });
+        }
+    }
+}
+
+enum Flow {
+    Continue,
+    Close(&'static str),
+}
+
+struct Connection<'a> {
+    stream: TcpStream,
+    config: &'a Config,
+    buffer: Vec<u8>,
+    greeted: bool,
+    next_state: Option<Instant>,
+    last_received: Instant,
+    ping_sent: bool,
+}
+
+impl<'a> Connection<'a> {
+    fn new(stream: TcpStream, config: &'a Config) -> Self {
+        Self {
+            stream,
+            config,
+            buffer: Vec::new(),
+            greeted: false,
+            next_state: None,
+            last_received: Instant::now(),
+            ping_sent: false,
+        }
+    }
+
+    fn run(mut self) -> io::Result<&'static str> {
+        self.stream.set_nodelay(true)?;
+        self.stream
+            .set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut chunk = [0u8; 1024];
+        loop {
+            let now = Instant::now();
+            let idle = now - self.last_received;
+            let limit = if self.greeted {
+                self.config.idle_timeout
+            } else {
+                self.config.hello_timeout
+            };
+            if idle >= limit {
+                return Ok("timed out");
+            }
+            let mut wait = limit - idle;
+            if self.greeted && !self.ping_sent {
+                if idle >= self.config.keepalive {
+                    self.send(PING_REQUEST, &[])?;
+                    self.ping_sent = true;
+                    continue;
+                }
+                wait = wait.min(self.config.keepalive - idle);
+            }
+            if let Some(due) = self.next_state {
+                if due <= now {
+                    self.send_uptime()?;
+                    self.next_state = Some(now + self.config.state_interval);
+                    continue;
+                }
+                wait = wait.min(due - now);
+            }
+            self.stream
+                .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok("peer closed"),
+                Ok(read) => {
+                    self.buffer.extend_from_slice(&chunk[..read]);
+                    self.last_received = Instant::now();
+                    self.ping_sent = false;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            while let Some((frame, used)) = parse_frame(&self.buffer)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{e:?}")))?
+            {
+                self.buffer.drain(..used);
+                if let Flow::Close(reason) = self.handle(frame)? {
+                    return Ok(reason);
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, frame: Frame) -> io::Result<Flow> {
+        if !self.greeted && frame.kind != HELLO_REQUEST {
+            return Ok(Flow::Close("message before hello"));
+        }
+        match frame.kind {
+            HELLO_REQUEST => {
+                self.greeted = true;
+                let response = Message::default()
+                    .uint(1, API_VERSION_MAJOR)
+                    .uint(2, API_VERSION_MINOR)
+                    .string(3, &server_info())
+                    .string(4, &self.config.identity.name);
+                self.send(HELLO_RESPONSE, &response.into_bytes())?;
+            }
+            DISCONNECT_REQUEST => {
+                self.send(DISCONNECT_RESPONSE, &[])?;
+                return Ok(Flow::Close("client disconnected"));
+            }
+            DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
+            PING_REQUEST => self.send(PING_RESPONSE, &[])?,
+            DEVICE_INFO_REQUEST => {
+                let response = device_info(&self.config.identity);
+                self.send(DEVICE_INFO_RESPONSE, &response)?;
+            }
+            LIST_ENTITIES_REQUEST => {
+                self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
+            }
+            SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
+            _ => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn send_uptime(&mut self) -> io::Result<()> {
+        let state = uptime_state((self.config.uptime)());
+        self.send(SENSOR_STATE_RESPONSE, &state)
+    }
+
+    fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        self.stream.write_all(&encode_frame(kind, payload))
+    }
+}
+
+fn server_info() -> String {
+    format!("opendot-agent {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn fnv1_hash(text: &str) -> u32 {
+    text.bytes().fold(2_166_136_261u32, |hash, byte| {
+        hash.wrapping_mul(16_777_619) ^ u32::from(byte)
+    })
+}
+
+fn device_info(identity: &Identity) -> Vec<u8> {
+    Message::default()
+        .string(2, &identity.name)
+        .string(3, &identity.mac.to_string())
+        .string(6, MODEL)
+        .string(8, PROJECT_NAME)
+        .string(9, env!("CARGO_PKG_VERSION"))
+        .string(12, MANUFACTURER)
+        .string(13, &identity.name)
+        .into_bytes()
+}
+
+fn uptime_entity() -> Vec<u8> {
+    Message::default()
+        .string(1, UPTIME_OBJECT_ID)
+        .fixed32(2, fnv1_hash(UPTIME_OBJECT_ID))
+        .string(3, "Uptime")
+        .string(5, "mdi:timer-outline")
+        .string(6, "s")
+        .string(9, "duration")
+        .uint(10, STATE_CLASS_TOTAL_INCREASING)
+        .uint(13, ENTITY_CATEGORY_DIAGNOSTIC)
+        .into_bytes()
+}
+
+fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
+    let message = Message::default().fixed32(1, fnv1_hash(UPTIME_OBJECT_ID));
+    match seconds {
+        Some(seconds) => message.float(2, seconds as f32),
+        None => message.bool(3, true),
+    }
+    .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn identity() -> Identity {
+        Identity::new(None, Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mac_and_name() {
+        let mac = Mac::parse("02:00:00:ab:cd:ef\n").unwrap();
+        assert_eq!(mac.to_string(), "02:00:00:AB:CD:EF");
+        assert_eq!(identity().name, "opendot-abcdef");
+        for bad in [
+            "",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "02:00:00:ab:cd",
+            "02-00-00-ab-cd-ef",
+            "02:00:00:ab:cd:ef:01",
+        ] {
+            assert_eq!(Mac::parse(bad), None, "{bad}");
+        }
+        for bad in ["", "Echo", "-echo", "echo-", "echo_1", &"a".repeat(32)] {
+            assert!(
+                Identity::new(Some(bad.into()), mac.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Mac::from_interface("../etc").is_err());
+    }
+
+    #[test]
+    fn uptime_key_matches_esphome_hash() {
+        assert_eq!(fnv1_hash(""), 2_166_136_261);
+        assert_eq!(fnv1_hash("a"), 0x050c_5d7e);
+        assert_eq!(uptime_state(None)[5..], [0x18, 1]);
+    }
+
+    #[test]
+    fn refuses_non_loopback() {
+        let config = Config::new(identity(), Arc::new(|| Some(1)));
+        for addr in ["0.0.0.0:6053", "192.0.2.1:6053", "[::]:6053"] {
+            assert!(
+                Server::bind(addr.parse().unwrap(), config.clone()).is_err(),
+                "{addr}"
+            );
+        }
+    }
+
+    struct Client(TcpStream, Vec<u8>);
+
+    impl Client {
+        fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Self(stream, Vec::new())
+        }
+
+        fn send(&mut self, kind: u32, payload: &[u8]) {
+            self.0.write_all(&encode_frame(kind, payload)).unwrap();
+        }
+
+        fn receive(&mut self) -> Option<Frame> {
+            let mut chunk = [0u8; 256];
+            loop {
+                if let Some((frame, used)) = parse_frame(&self.1).unwrap() {
+                    self.1.drain(..used);
+                    return Some(frame);
+                }
+                match self.0.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.1.extend_from_slice(&chunk[..read]),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        fn expect(&mut self, kind: u32) -> Vec<u8> {
+            let frame = self.receive().expect("connection closed");
+            assert_eq!(frame.kind, kind);
+            frame.payload
+        }
+    }
+
+    fn start(config: Config) -> SocketAddr {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+        addr
+    }
+
+    #[test]
+    fn session_and_reconnect() {
+        let uptime = Arc::new(AtomicU64::new(42));
+        let source = Arc::clone(&uptime);
+        let mut config = Config::new(
+            identity(),
+            Arc::new(move || Some(source.load(Ordering::SeqCst))),
+        );
+        config.state_interval = Duration::from_millis(200);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        client.send(
+            HELLO_REQUEST,
+            &Message::default().string(1, "test").into_bytes(),
+        );
+        let hello = client.expect(HELLO_RESPONSE);
+        assert!(hello.windows(14).any(|w| w == b"opendot-abcdef"));
+        client.send(DEVICE_INFO_REQUEST, &[]);
+        let info = client.expect(DEVICE_INFO_RESPONSE);
+        assert!(info.windows(17).any(|w| w == b"02:00:00:AB:CD:EF"));
+        client.send(LIST_ENTITIES_REQUEST, &[]);
+        assert_eq!(
+            client.expect(LIST_ENTITIES_SENSOR_RESPONSE),
+            uptime_entity()
+        );
+        client.expect(LIST_ENTITIES_DONE_RESPONSE);
+        client.send(SUBSCRIBE_STATES_REQUEST, &[]);
+        assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(42)));
+        uptime.store(43, Ordering::SeqCst);
+        assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(43)));
+        client.send(PING_REQUEST, &[]);
+        while client.receive().unwrap().kind != PING_RESPONSE {}
+        client.send(DISCONNECT_REQUEST, &[]);
+        while client.receive().unwrap().kind != DISCONNECT_RESPONSE {}
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+        drop(client);
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+    }
+
+    #[test]
+    fn protocol_violations_close() {
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.hello_timeout = Duration::from_millis(200);
+        config.keepalive = Duration::from_millis(100);
+        config.idle_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        client.send(DEVICE_INFO_REQUEST, &[]);
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.0.write_all(&[0x01, 0x00, 0x00]).unwrap();
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+        client.expect(PING_REQUEST);
+        assert!(client.receive().is_none());
+    }
+}
