@@ -42,6 +42,8 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_INFRA_BANK6_STA (OD_INFRACFG_AO + 0x0d8)
 #define OD_I2C4_MAIN_GATE 0x11009e00UL
 #define OD_NAND_GATES 0x0001000eU
+#define OD_TOP_NFI_PDN (BIT(7) | BIT(15))
+#define OD_TOP_I2C_PDN BIT(7)
 #define OD_I2C_SEL_MASK 0x7U
 #define OD_I2C_SEL_26M 0x0U
 #define OD_I2C_PWR_GATE BIT(5)
@@ -76,6 +78,7 @@ struct od_diag {
 	char log[OD_LOG_LINES][OD_FB_SIZE];
 	int log_lines;
 	int log_dropped;
+	bool log_ovf;
 	char sha_vol[UBI_VOL_NAME_MAX + 1];
 	u8 sha[OD_SHA256_LEN];
 	bool sha_valid;
@@ -112,6 +115,7 @@ static void od_log_begin(const char *op)
 	strlcpy(od.log_op, op, sizeof(od.log_op));
 	od.log_lines = 0;
 	od.log_dropped = 0;
+	od.log_ovf = false;
 	console_record_reset_enable();
 }
 
@@ -120,14 +124,15 @@ static void od_log_end(void)
 	char line[OD_LOG_READ];
 	int i;
 
+	gd->flags &= ~GD_FLG_RECORD;
+	od.log_ovf = gd->flags & GD_FLG_RECORD_OVF;
+	gd->flags &= ~GD_FLG_RECORD_OVF;
+
 	for (i = 0; i < OD_LOG_READS_MAX; i++) {
 		int n = console_record_readline(line, sizeof(line));
 
-		if (n < 0) {
-			if (n == -ENOSPC)
-				od.log_dropped++;
+		if (n < 0)
 			break;
-		}
 		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
 			line[--n] = '\0';
 		if (!n)
@@ -143,20 +148,18 @@ static void od_log_end(void)
 
 static void od_nand_id_from_log(void)
 {
-	int i;
+	int i = od_nand_id_line(od.log, od.log_lines);
 
-	od.nand_id[0] = '\0';
-	for (i = 0; i < od.log_lines; i++) {
-		if (strstr(od.log[i], "SPI-NAND")) {
-			strlcpy(od.nand_id, od.log[i], sizeof(od.nand_id));
-			return;
-		}
-	}
+	if (i < 0)
+		od.nand_id[0] = '\0';
+	else
+		strlcpy(od.nand_id, od.log[i], sizeof(od.nand_id));
 }
 
 static bool od_nand_clocks_on(void)
 {
-	return !(od_read(OD_INFRA_BANK6_STA) & OD_NAND_GATES);
+	return !(od_read(OD_INFRA_BANK6_STA) & OD_NAND_GATES) &&
+	       !(od_read(OD_TOP_NFI_SEL) & OD_TOP_NFI_PDN);
 }
 
 static int od_nand_ready(bool retry)
@@ -197,8 +200,10 @@ static int od_ubi_ready(void)
 	od_log_begin("ubi-attach");
 	rc = od_ubi_attach();
 	od_log_end();
-	if (!rc && (!ubi_devices[0] || ubi_devices[0]->ro_mode != 1))
+	if (!rc && (!ubi_devices[0] || ubi_devices[0]->ro_mode != 1)) {
+		ubi_exit();
 		rc = -EPERM;
+	}
 	od.ubi_rc = rc;
 	od.ubi = rc ? OD_FAILED : OD_OK;
 	od_telemetry_stage(rc ? "ubi-failed" : "ubi-ok", 'U');
@@ -322,6 +327,8 @@ static int od_gv_ubi_vol(const char *param, char *out)
 }
 
 static struct ubi_volume_desc *od_open_volume(const char *name,
+					      const char *stage,
+					      const char *failed,
 					      struct ubi_volume_info *vi,
 					      char *out)
 {
@@ -333,14 +340,12 @@ static struct ubi_volume_desc *od_open_volume(const char *name,
 		od_err(out, "ubi", rc);
 		return NULL;
 	}
-	if (!name || !name[0]) {
-		od_err(out, "novol", -EINVAL);
-		return NULL;
-	}
 
+	od_telemetry_stage(stage, 'r');
 	desc = ubi_open_volume_nm(0, name, UBI_READONLY);
 	if (IS_ERR(desc)) {
 		od_err(out, "open", PTR_ERR(desc));
+		od_telemetry_stage(failed, 'R');
 		return NULL;
 	}
 	ubi_get_volume_info(desc, vi);
@@ -367,17 +372,17 @@ static int od_ubi_sha(const char *name, char *out)
 
 	od.sha_valid = false;
 	od.readlen[0] = '\0';
-	desc = od_open_volume(name, &vi, out);
+	desc = od_open_volume(name, "ubi-sha", "ubi-sha-failed", &vi, out);
 	if (!desc)
 		return -ENOENT;
 
 	buf = malloc(vi.usable_leb_size);
 	if (!buf) {
 		ubi_close_volume(desc);
+		od_telemetry_stage("ubi-sha-failed", 'R');
 		return od_err(out, "nomem", -ENOMEM);
 	}
 
-	od_telemetry_stage("ubi-sha", 'r');
 	sha256_starts(&ctx);
 	for (lnum = 0; done < vi.used_bytes; lnum++) {
 		int len = min_t(long long, vi.usable_leb_size,
@@ -454,22 +459,26 @@ static int od_ubi_fit_load(const char *name, const void **fitp, char *out)
 	if (!name || !name[0])
 		return od_err(out, "novol", -EINVAL);
 	if (od.fit_size && !strcmp(od.fit_vol, name)) {
-		*fitp = map_sysmem(CONFIG_SYS_LOAD_ADDR, od.fit_size);
-		return 0;
+		fit = map_sysmem(CONFIG_SYS_LOAD_ADDR, od.fit_size);
+		if (!fdt_check_header(fit) && fdt_totalsize(fit) == od.fit_size) {
+			*fitp = fit;
+			return 0;
+		}
+		unmap_sysmem(fit);
 	}
 
 	od.fit_size = 0;
-	desc = od_open_volume(name, &vi, out);
+	desc = od_open_volume(name, "ubi-fit", "ubi-fit-failed", &vi, out);
 	if (!desc)
 		return -ENOENT;
 
 	total = min_t(long long, vi.used_bytes, vi.usable_leb_size);
 	if (total < sizeof(struct fdt_header)) {
 		ubi_close_volume(desc);
+		od_telemetry_stage("ubi-fit-failed", 'R');
 		return od_err(out, "short", -EINVAL);
 	}
 
-	od_telemetry_stage("ubi-fit", 'r');
 	fit = map_sysmem(CONFIG_SYS_LOAD_ADDR, OD_FIT_MAX);
 	rc = ubi_leb_read(desc, 0, fit, 0, total, 0);
 	if (!rc && fdt_magic(fit) != FDT_MAGIC)
@@ -532,6 +541,7 @@ static int od_gv_ubi_fit(const char *param, char *out)
 	int images;
 	int node;
 	int count = 0;
+	int len;
 	int rc;
 
 	rc = od_ubi_fit_load(param, &fit, out);
@@ -543,11 +553,12 @@ static int od_gv_ubi_fit(const char *param, char *out)
 		fdt_for_each_subnode(node, fit, images)
 			count++;
 	}
-	ts = fdt_getprop(fit, 0, FIT_TIMESTAMP_PROP, NULL);
+	ts = fdt_getprop(fit, 0, FIT_TIMESTAMP_PROP, &len);
 
 	od_fmt_fit(out, fdt_totalsize(fit),
 		   od_fit_find_u32(fit, "anti-rollback-version"),
-		   ts ? (long long)fdt32_to_cpu(*ts) : -1, count);
+		   ts && len == sizeof(*ts) ? (long long)fdt32_to_cpu(*ts) : -1,
+		   count);
 	unmap_sysmem(fit);
 
 	return 0;
@@ -608,18 +619,33 @@ static int od_gv_ubi_fitimgs(const char *param, char *out)
 	return 0;
 }
 
+static bool od_i2c_pwr_ungated(void)
+{
+	return !(od_read(OD_TOP_I2C_SEL) & OD_TOP_I2C_PDN) &&
+	       !(od_read(OD_INFRA_BANK4_STA) & OD_I2C_PWR_GATE);
+}
+
 static bool od_i2c4_clocks_on(void)
 {
-	return (od_read(OD_TOP_I2C_SEL) & OD_I2C_SEL_MASK) == OD_I2C_SEL_26M &&
-	       !(od_read(OD_INFRA_BANK4_STA) & OD_I2C_PWR_GATE) &&
+	return od_i2c_pwr_ungated() &&
+	       (od_read(OD_TOP_I2C_SEL) & OD_I2C_SEL_MASK) == OD_I2C_SEL_26M &&
 	       !(od_read(OD_INFRA_BANK3_STA) & OD_I2C_DMA_GATE);
 }
 
 static int od_gv_i2c4_clk(const char *param, char *out)
 {
-	snprintf(out, OD_FB_SIZE, "0x%08x 0x%08x 0x%08x 0x%08x",
+	char main_gate[12] = "gated";
+
+	if (od_i2c_pwr_ungated()) {
+		od_telemetry_stage("i2c4-gate-read", 'k');
+		snprintf(main_gate, sizeof(main_gate), "0x%08x",
+			 od_read(OD_I2C4_MAIN_GATE));
+		od_telemetry_stage("i2c4-gate-ok", 'K');
+	}
+
+	snprintf(out, OD_FB_SIZE, "0x%08x 0x%08x 0x%08x %s",
 		 od_read(OD_TOP_I2C_SEL), od_read(OD_INFRA_BANK4_STA),
-		 od_read(OD_INFRA_BANK3_STA), od_read(OD_I2C4_MAIN_GATE));
+		 od_read(OD_INFRA_BANK3_STA), main_gate);
 
 	return 0;
 }
@@ -654,6 +680,7 @@ static int od_gv_i2c4_scan(const char *param, char *out)
 		return rc;
 
 	out[0] = '\0';
+	od_telemetry_stage("i2c4-scan", 'y');
 	for (addr = OD_I2C_FIRST; addr <= OD_I2C_LAST; addr++) {
 		schedule();
 		if (dm_i2c_probe(bus, addr, 0, &dev))
@@ -662,6 +689,7 @@ static int od_gv_i2c4_scan(const char *param, char *out)
 		if (omitted || !od_list_add(out, item, ' ', addr == OD_I2C_LAST))
 			omitted++;
 	}
+	od_telemetry_stage("i2c4-scan-done", 'Y');
 	od_list_more(out, omitted);
 	if (!out[0])
 		strlcpy(out, "none", OD_FB_SIZE);
@@ -684,7 +712,9 @@ static int od_gv_volplus(const char *param, char *out)
 	if (rc)
 		return od_err(out, "chip", rc);
 
+	od_telemetry_stage("i2c4-read", 'y');
 	v = dm_i2c_reg_read(chip, OD_CPLD_KEYS);
+	od_telemetry_stage(v < 0 ? "i2c4-read-failed" : "i2c4-read-ok", 'Y');
 	if (v < 0)
 		return od_err(out, "read", v);
 
@@ -707,9 +737,9 @@ static int od_gv_log(const char *param, char *out)
 	int index;
 
 	if (!param) {
-		snprintf(out, OD_FB_SIZE, "op=%s lines=%d dropped=%d",
+		snprintf(out, OD_FB_SIZE, "op=%s lines=%d dropped=%d ovf=%d",
 			 od.log_op[0] ? od.log_op : "-", od.log_lines,
-			 od.log_dropped);
+			 od.log_dropped, od.log_ovf);
 		return 0;
 	}
 
@@ -781,7 +811,12 @@ bool fastboot_board_getvar(const char *var, const char *var_parameter,
 
 static int od_oem_nand_probe(const char *arg, char *out)
 {
-	int rc = od_nand_ready(true);
+	int rc;
+
+	if (!od_no_args(arg))
+		return od_err(out, "usage", -EINVAL);
+
+	rc = od_nand_ready(true);
 
 	if (od.nand_id[0])
 		strlcpy(out, od.nand_id, OD_FB_SIZE);
@@ -793,6 +828,9 @@ static int od_oem_nand_probe(const char *arg, char *out)
 
 static int od_oem_ubi_attach(const char *arg, char *out)
 {
+	if (!od_no_args(arg))
+		return od_err(out, "usage", -EINVAL);
+
 	return od_gv_ubi_info(NULL, out);
 }
 
@@ -818,17 +856,22 @@ static int od_oem_nonrst_set(const char *arg, char *out)
 static void od_wdt_fire(struct cyclic_info *c)
 {
 	struct udevice *wdt;
+	int rc;
 
 	if (get_timer(od.wdt_armed) < OD_WDT_GRACE_MS)
 		return;
 
 	cyclic_unregister(c);
-	if (uclass_first_device_err(UCLASS_WDT, &wdt))
+	rc = uclass_first_device_err(UCLASS_WDT, &wdt);
+	if (!rc) {
+		od_telemetry_stage("wdt-timeout", 'w');
+		rc = wdt_start(wdt, OD_WDT_TIMEOUT_MS, 0);
+	}
+	if (rc) {
+		od_err(od.oem, "wdt-start", rc);
+		od_telemetry_stage("wdt-failed", 'W');
 		return;
-
-	od_telemetry_stage("wdt-timeout", 'w');
-	if (wdt_start(wdt, OD_WDT_TIMEOUT_MS, 0))
-		return;
+	}
 
 	for (;;)
 		;
@@ -838,6 +881,9 @@ static int od_oem_wdt_timeout(const char *arg, char *out)
 {
 	struct udevice *wdt;
 	int rc;
+
+	if (!od_no_args(arg))
+		return od_err(out, "usage", -EINVAL);
 
 	rc = uclass_first_device_err(UCLASS_WDT, &wdt);
 	if (rc)
@@ -863,21 +909,13 @@ void fastboot_oem_board(char *cmd_parameter, void *data, u32 size,
 			char *response)
 {
 	char out[OD_FB_SIZE] = "";
-	const char *arg = NULL;
-	size_t n = 0;
+	const char *arg;
 	int rc = -ENOENT;
 	int i;
 
-	if (cmd_parameter) {
-		while (cmd_parameter[n] && cmd_parameter[n] != ' ')
-			n++;
-		arg = cmd_parameter + n;
-	}
-
 	snprintf(out, OD_FB_SIZE, "err=unknown");
-	for (i = 0; cmd_parameter && i < ARRAY_SIZE(od_oems); i++) {
-		if (strlen(od_oems[i].name) == n &&
-		    !strncmp(cmd_parameter, od_oems[i].name, n)) {
+	for (i = 0; i < ARRAY_SIZE(od_oems); i++) {
+		if (od_oem_token(cmd_parameter, od_oems[i].name, &arg)) {
 			out[0] = '\0';
 			rc = od_oems[i].run(arg, out);
 			break;

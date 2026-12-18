@@ -181,9 +181,13 @@ bool od_fmt_ubi_vol(char *buf, int id, const char *name, bool is_static,
 		    long long used, long long capacity, int pebs,
 		    bool corrupted)
 {
+	char clean[OD_FB_SIZE];
 	char tail[OD_FB_SIZE];
+	bool whole;
 	int room;
 	int n;
+
+	whole = od_fmt_text(clean, name);
 
 	n = snprintf(tail, sizeof(tail), " %c %lld %lld %d%s",
 		     is_static ? 'S' : 'D', used, capacity, pebs,
@@ -195,9 +199,9 @@ bool od_fmt_ubi_vol(char *buf, int id, const char *name, bool is_static,
 	if (room < 1)
 		return false;
 
-	n = snprintf(buf, OD_FB_SIZE, "%d %.*s%s", id, room, name, tail);
+	n = snprintf(buf, OD_FB_SIZE, "%d %.*s%s", id, room, clean, tail);
 
-	return od_fits(n) && (int)strlen(name) <= room;
+	return od_fits(n) && whole && (int)strlen(clean) <= room;
 }
 
 bool od_fmt_readlen(char *buf, long long len, int lebs, int errors,
@@ -251,4 +255,56 @@ void od_list_more(char *buf, unsigned int omitted)
 
 	snprintf(buf + len, OD_FB_SIZE - len, "%s+%u", len ? " " : "",
 		 omitted);
+}
+
+void od_trail_push(char *trail, size_t max, char mark)
+{
+	size_t n = strlen(trail);
+
+	if (n >= max) {
+		memmove(trail + 1, trail + 2, max - 2);
+		trail[0] = OD_TRAIL_MORE;
+		n = max - 1;
+	}
+	trail[n] = mark;
+	trail[n + 1] = '\0';
+}
+
+int od_nand_id_line(char (*lines)[OD_FB_SIZE], int count)
+{
+	const size_t prefix = strlen(OD_SNAND_PREFIX);
+	int last = -1;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (strncmp(lines[i], OD_SNAND_PREFIX, prefix))
+			continue;
+		if (strstr(lines[i], "MB)") ||
+		    strstr(lines[i], "Unrecognized SPI-NAND ID"))
+			return i;
+		last = i;
+	}
+
+	return last;
+}
+
+bool od_oem_token(const char *cmd, const char *name, const char **arg)
+{
+	size_t n;
+
+	if (!cmd)
+		return false;
+
+	n = od_token_len(cmd);
+	if (n != strlen(name) || strncmp(cmd, name, n))
+		return false;
+
+	*arg = cmd + n;
+
+	return true;
+}
+
+bool od_no_args(const char *arg)
+{
+	return !arg || !*od_skip_spaces(arg);
 }

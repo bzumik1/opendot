@@ -19,6 +19,8 @@
 #define OD_NONRST2_LOW_MASK 0x0000ffffU
 #define OD_NONRST2_HIGH_MAX 0xffffU
 #define OD_UBI_VOL_MAX 128
+#define OD_TRAIL_MORE '+'
+#define OD_SNAND_PREFIX "SPI-NAND: "
 
 bool od_parse_hex32(const char *s, size_t len, uint32_t *out);
 bool od_parse_nonrst_args(const char *arg, uint32_t *reg, uint32_t *high);
@@ -40,5 +42,9 @@ bool od_fmt_fit(char *buf, uint32_t totalsize, long long arb, long long ts,
 		int images);
 bool od_list_add(char *buf, const char *item, char sep, bool last);
 void od_list_more(char *buf, unsigned int omitted);
+void od_trail_push(char *trail, size_t max, char mark);
+int od_nand_id_line(char (*lines)[OD_FB_SIZE], int count);
+bool od_oem_token(const char *cmd, const char *name, const char **arg);
+bool od_no_args(const char *arg);
 
 #endif

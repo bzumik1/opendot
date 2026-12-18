@@ -389,7 +389,7 @@ gate_read_only() {
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
 	"${cross}nm" "$ub/u-boot" >"$work/nm.txt"
 	[ "$(wc -l <"$work/nm.txt")" -gt 1000 ] || fail "$ub: symbol table too small"
-	bad=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtk_snand_(do_write_page|write_page|write_page_auto_oob|erase_block|block_markbad|block_markbad_std|block_markbad_mtk|program_load|write_enable|write_fdm|unlock)|mtk_snand_mtd_(write|write_oob|write_data|erase|block_markbad)|do_ubi|ubi_volume_write|ubi_volume_begin_write|ubi_volume_continue_write|ubi_leb_write|ubi_leb_change|ubi_leb_erase|ubi_leb_unmap|ubi_leb_map|do_mtd|do_nand|do_env_save|saveenv)([.].*)?$' || true)
+	bad=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtk_snand_(do_write_page|write_page|write_page_auto_oob|erase_block|block_markbad|block_markbad_std|block_markbad_mtk|program_load|write_enable|write_fdm|unlock)|mtk_snand_mtd_(write|write_oob|write_data|erase|block_markbad)|do_ubi|ubi_create_volume|ubi_remove_volume|ubi_rename_volumes|ubi_volume_write|ubi_volume_begin_write|ubi_volume_continue_write|ubi_leb_write|ubi_leb_change|ubi_leb_erase|ubi_leb_unmap|ubi_leb_map|do_mtd|do_nand|do_env_save|saveenv)([.].*)?$' || true)
 	[ -z "$bad" ] || fail "$ub: forbidden symbols: $bad"
 	core=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtd_write|mtd_write_oob|mtd_erase|mtd_block_markbad|ubi_io_write|ubi_io_sync_erase)([.].*)?$' | tr '\n' ' ' || true)
 	echo "no forbidden options or driver/command write symbols; MTD/UBI core entry points present (return -EROFS on read-only MTD): ${core:-none}"

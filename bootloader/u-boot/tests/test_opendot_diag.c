@@ -146,6 +146,9 @@ static void test_formats(void)
 			      true) &&
 		      strlen(buf) == OD_FB_MAX,
 	      "long name truncated %zu: %s", strlen(buf), buf);
+	CHECK(od_fmt_ubi_vol(buf, 5, "bad\nname\x1b", false, 0, 0, 0, false) &&
+		      !strcmp(buf, "5 bad?name? D 0 0 0"),
+	      "control characters in name %s", buf);
 
 	CHECK(od_fmt_readlen(buf, 131072000, 508, 0, -1, 0) &&
 		      !strcmp(buf, "len=131072000 lebs=508 err=0 first=-1 rc=0"),
@@ -200,6 +203,94 @@ static void test_list(void)
 	CHECK(!strcmp(buf, "+3"), "only marker %s", buf);
 }
 
+static void test_trail(void)
+{
+	char trail[32] = "";
+	char expect[32];
+	int i;
+
+	od_trail_push(trail, 31, 'i');
+	od_trail_push(trail, 31, 'l');
+	CHECK(!strcmp(trail, "il"), "short trail %s", trail);
+
+	trail[0] = '\0';
+	for (i = 0; i < 31; i++)
+		od_trail_push(trail, 31, (char)('a' + i % 26));
+	CHECK(strlen(trail) == 31 && trail[0] == 'a' && trail[30] == 'e',
+	      "full trail %s", trail);
+
+	od_trail_push(trail, 31, 'x');
+	CHECK(strlen(trail) == 31 && trail[0] == OD_TRAIL_MORE &&
+		      !strcmp(trail + 1, "cdefghijklmnopqrstuvwxyzabcdex"),
+	      "first overflow %s", trail);
+
+	od_trail_push(trail, 31, 'X');
+	CHECK(strlen(trail) == 31 && trail[0] == OD_TRAIL_MORE &&
+		      !strcmp(trail + 1, "defghijklmnopqrstuvwxyzabcdexX"),
+	      "second overflow %s", trail);
+
+	for (i = 0; i < 100; i++)
+		od_trail_push(trail, 31, (char)('A' + i % 26));
+	CHECK(strlen(trail) == 31 && trail[0] == OD_TRAIL_MORE &&
+		      trail[30] == 'V',
+	      "long session keeps newest %s", trail);
+
+	trail[0] = '\0';
+	for (i = 0; i < 6; i++)
+		od_trail_push(trail, 4, (char)('a' + i));
+	snprintf(expect, sizeof(expect), "%cdef", OD_TRAIL_MORE);
+	CHECK(!strcmp(trail, expect), "small trail %s", trail);
+}
+
+static void test_nand_id(void)
+{
+	char lines[4][OD_FB_SIZE];
+
+	strcpy(lines[0], "SPI-NAND: Failed to disable On-Die ECC engine");
+	strcpy(lines[1], "SPI-NAND: W25N04KV (512MB)");
+	strcpy(lines[2], "SPI-NAND: ECC: ECC engine is busy");
+	CHECK(od_nand_id_line(lines, 3) == 1, "model after ECC warning");
+
+	strcpy(lines[0], "SPI-NAND: Failed to disable On-Die ECC engine");
+	strcpy(lines[1], "SPI-NAND: Unrecognized SPI-NAND ID: c2 26 03 00");
+	CHECK(od_nand_id_line(lines, 2) == 1, "unrecognized after warning");
+
+	strcpy(lines[0], "SPI-NAND: NFI: Failed to reset NFI");
+	strcpy(lines[1], "OpenDot: something else");
+	strcpy(lines[2], "SPI-NAND: Failed to reset SPI-NAND chip");
+	strcpy(lines[3], "mtk-snand: probe failed");
+	CHECK(od_nand_id_line(lines, 4) == 2, "last SPI-NAND line");
+
+	strcpy(lines[0], "OpenDot: ubi0 is writeable (12MB)");
+	CHECK(od_nand_id_line(lines, 1) == -1, "no SPI-NAND line");
+	CHECK(od_nand_id_line(lines, 0) == -1, "no lines");
+}
+
+static void test_oem_token(void)
+{
+	const char *arg = NULL;
+
+	CHECK(od_oem_token("nand-probe", "nand-probe", &arg) && !strcmp(arg, ""),
+	      "bare command");
+	CHECK(od_no_args(arg), "bare command has no arguments");
+	CHECK(od_oem_token("nonrst-set 1 2", "nonrst-set", &arg) &&
+		      !strcmp(arg, " 1 2"),
+	      "command with arguments");
+	CHECK(!od_no_args(arg), "arguments present");
+	CHECK(od_oem_token("wdt-timeout   ", "wdt-timeout", &arg) &&
+		      od_no_args(arg),
+	      "trailing spaces only");
+	CHECK(od_oem_token("ubi-attach now", "ubi-attach", &arg) &&
+		      !od_no_args(arg),
+	      "extra argument");
+	CHECK(!od_oem_token("nand-probex", "nand-probe", &arg), "longer token");
+	CHECK(!od_oem_token("nand", "nand-probe", &arg), "prefix token");
+	CHECK(!od_oem_token(" nand-probe", "nand-probe", &arg), "leading space");
+	CHECK(!od_oem_token("", "nand-probe", &arg), "empty");
+	CHECK(!od_oem_token(NULL, "nand-probe", &arg), "null");
+	CHECK(od_no_args(NULL), "null arguments");
+}
+
 int main(void)
 {
 	test_hex32();
@@ -209,6 +300,9 @@ int main(void)
 	test_text();
 	test_formats();
 	test_list();
+	test_trail();
+	test_nand_id();
+	test_oem_token();
 
 	printf("test_opendot_diag: %lu checks, %lu failures\n", checks,
 	       failures);

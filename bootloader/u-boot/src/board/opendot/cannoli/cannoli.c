@@ -45,7 +45,7 @@ int board_init(void)
 {
 	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
 		od_telemetry_init();
-	if (IS_ENABLED(CONFIG_FASTBOOT_OEM_BOARD))
+	if (IS_ENABLED(OD_DIAG))
 		od_diag_init();
 
 	return 0;
