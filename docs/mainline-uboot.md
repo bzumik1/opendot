@@ -523,7 +523,7 @@ E7  choose (first match wins):
 E8  write OD_STATE before any load: TRY(S) → S3, FALLBACK → Y4, BOTH_FAILING → X2 or Y4 as chosen,
     NORMAL and MANUAL → X2; write fc
 E9  read boot_<slot> → 0x48200000; check the FIT: a default configuration, at least one hash on its kernel,
-    fdt and (when present) ramdisk, and every one of those hashes verified (and the signature,
+    fdt and (when present) ramdisk and loadables, and every one of those hashes verified (and the signature,
     required = "conf", from Phase 6). Each slot is loaded at most once per boot; before each further
     load, OD_STATE is written again, so the slot that boots stays inside the counted loop of E6:
       a failure in TRY → X in the same boot, reason "trial-load-failed", state X2
