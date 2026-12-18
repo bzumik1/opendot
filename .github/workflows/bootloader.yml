@@ -46,17 +46,24 @@ jobs:
       - name: Build and run the gates
         run: |
           set -o pipefail
-          OPENDOT_FIT_PUBKEY="$RUNNER_TEMP/fit-test-key/opendot-test.crt" OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader.log
+          crt="$RUNNER_TEMP/fit-test-key/opendot-test.crt"
+          OPENDOT_FIT_PUBKEY="$crt" OPENDOT_FIT_PUBKEY_SHA256="$(tools/fit-key.sh fingerprint "$crt")" OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader.log
       - name: Test FIT signatures on the host and in the sandbox
         run: |
           set -o pipefail
           OPENDOT_JOBS=$(nproc) tools/test-fit-signatures.sh out/bootloader "$RUNNER_TEMP/fit-test-key" opendot-test 2>&1 | tee fit-signatures.log
+      - name: Rebuild without a key into the same directory
+        run: |
+          set -o pipefail
+          cp out/bootloader/SHA256SUMS "$RUNNER_TEMP/SHA256SUMS.first"
+          OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader-nokey.log
+          test ! -e out/bootloader/production
+          if find out/bootloader -maxdepth 1 -name '*signed*' | grep -q .; then exit 1; fi
+          cmp "$RUNNER_TEMP/SHA256SUMS.first" out/bootloader/SHA256SUMS
       - name: Check the artifacts
         run: |
           cd out/bootloader
           sha256sum -c SHA256SUMS
-          sha256sum -c SHA256SUMS-signed
-          rm u-boot-signed.bin u-boot-signed.dtb SHA256SUMS-signed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: opendot-u-boot-cannoli
@@ -82,6 +89,7 @@ jobs:
           name: bootloader-log
           path: |
             bootloader.log
+            bootloader-nokey.log
             fit-signatures.log
             out/bootloader/*.log
           retention-days: 7

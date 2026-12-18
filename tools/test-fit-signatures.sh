@@ -3,7 +3,7 @@ set -eu
 
 usage() {
 	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME" >&2
-	echo "OUT_DIR is the output of OPENDOT_FIT_PUBKEY=KEY_DIR/KEY_NAME.crt tools/build-bootloader.sh OUT_DIR;" >&2
+	echo "OUT_DIR is the output of OPENDOT_FIT_PUBKEY=KEY_DIR/KEY_NAME.crt OPENDOT_FIT_PUBKEY_SHA256=... tools/build-bootloader.sh OUT_DIR;" >&2
 	echo "KEY_DIR holds the matching throwaway KEY_NAME.key." >&2
 	exit 2
 }
@@ -15,7 +15,7 @@ keydir=$(cd "$2" && pwd)
 name=$3
 jobs=${OPENDOT_JOBS:-$(nproc)}
 tools=$out/work/main-a/tools
-prod_dtb=$out/u-boot-signed.dtb
+prod_dtb=$out/production/u-boot-signed.dtb
 dev_dtb=$out/u-boot.dtb
 cannoli=$repo/bootloader/u-boot/src/board/opendot/cannoli/cannoli.c
 ALGO=sha256,rsa4096
@@ -49,11 +49,17 @@ done
 
 t=$out/fit-test
 rm -rf "$t"
-mkdir -p "$t/foreign" "$t/other"
+mkdir -p "$t"
 export SOURCE_DATE_EPOCH=$EPOCH
 
-"$repo/tools/fit-key.sh" new "$t/foreign" "$name" --temporary >"$t/keys.log" 2>&1
-"$repo/tools/fit-key.sh" new "$t/other" opendot-other --temporary >>"$t/keys.log" 2>&1
+keys=$(mktemp -d "${TMPDIR:-/tmp}/fit-test-keys.XXXXXX")
+trap 'rm -rf "$keys"' EXIT INT TERM
+for k in "foreign:$name" "other:opendot-other"; do
+	"$repo/tools/fit-key.sh" new "$keys/${k%%:*}" "${k#*:}" --temporary >>"$t/keys.log" 2>&1 || {
+		cat "$t/keys.log" >&2
+		fail "cannot make the throwaway key ${k#*:} in $keys/${k%%:*}"
+	}
+done
 
 {
 	printf 'OPENDOT-KERNEL-MARKER'
@@ -111,15 +117,15 @@ cat >"$t/test.its" <<EOF
 	};
 };
 EOF
-(cd "$t" && "$tools/mkimage" -f test.its unsigned.itb >mkimage.log)
+(cd "$t" && "$tools/mkimage" -f test.its unsigned.itb >mkimage.log 2>&1) || fail "mkimage failed: $(cat "$t/mkimage.log")"
 
 sign() {
 	"$repo/tools/sign-fit.sh" "$tools" "$1" "$2" "$t/unsigned.itb" "$3" >"$3.log" 2>&1
 }
 
 sign "$keydir" "$name" "$t/signed.itb" || fail "sign-fit.sh failed: $(cat "$t/signed.itb.log")"
-sign "$t/foreign" "$name" "$t/foreign.itb" || fail "sign-fit.sh foreign failed"
-sign "$t/other" opendot-other "$t/other.itb" || fail "sign-fit.sh other failed"
+sign "$keys/foreign" "$name" "$t/foreign.itb" || fail "sign-fit.sh foreign failed"
+sign "$keys/other" opendot-other "$t/other.itb" || fail "sign-fit.sh other failed"
 
 patch_marker() {
 	python3 -I -c '
@@ -147,6 +153,50 @@ fdtput -r "$t/default-unsigned.itb" /configurations/cannoli-pvt-aluminum/signatu
 cp "$t/signed.itb" "$t/default-moved.itb"
 fdtput -t s "$t/default-moved.itb" /configurations default conf-1
 fdtput -r "$t/default-moved.itb" /configurations/conf-1/signature-1
+
+echo "# build outputs and the build's key checks"
+
+fp=$("$repo/tools/fit-key.sh" fingerprint "$keydir/$name.crt")
+if (cd "$out/production" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+	ok "production/SHA256SUMS verifies"
+else
+	not_ok "production/SHA256SUMS verifies"
+fi
+[ "$(sed -n 's/^modulus-sha256 //p' "$out/production/KEY")" = "$fp" ] && [ "$(sed -n 's/^key-name //p' "$out/production/KEY")" = "$name" ] &&
+	ok "production/KEY names $name with modulus SHA-256 $fp" ||
+	not_ok "production/KEY names $name with modulus SHA-256 $fp" "$(cat "$out/production/KEY")"
+if [ -n "$(find "$out" -maxdepth 1 -name '*signed*')" ] || grep -q signed "$out/SHA256SUMS"; then
+	not_ok "the development outputs and SHA256SUMS hold nothing signed" "$(ls "$out")"
+else
+	ok "the development outputs and SHA256SUMS hold nothing signed"
+fi
+
+reused=$t/reused
+build_refused() {
+	what=$1
+	expect=$2
+	shift 2
+	mkdir -p "$reused/production"
+	: >"$reused/production/u-boot-signed.bin"
+	: >"$reused/u-boot-signed.bin"
+	: >"$reused/SHA256SUMS-signed"
+	if env "$@" "$repo/tools/build-bootloader.sh" "$reused" >"$t/refused.log" 2>&1; then
+		not_ok "build-bootloader.sh refuses $what" "$(tail -5 "$t/refused.log")"
+	elif ! grep -q "$expect" "$t/refused.log" || grep -q '^>>> host tests' "$t/refused.log"; then
+		not_ok "build-bootloader.sh refuses $what before building" "$(tail -5 "$t/refused.log")"
+	elif [ -e "$reused/production" ] || [ -e "$reused/u-boot-signed.bin" ] || [ -e "$reused/SHA256SUMS-signed" ]; then
+		not_ok "build-bootloader.sh refuses $what and removes stale signed outputs" "$(ls -R "$reused")"
+	else
+		ok "build-bootloader.sh refuses $what before building, and removes stale signed outputs from a reused OUT_DIR"
+	fi
+}
+crt=$keydir/$name.crt
+build_refused "a key without an expected fingerprint" "needs OPENDOT_FIT_PUBKEY_SHA256" OPENDOT_FIT_PUBKEY="$crt"
+build_refused "a key whose fingerprint differs" "not the expected" OPENDOT_FIT_PUBKEY="$crt" \
+	OPENDOT_FIT_PUBKEY_SHA256="$("$repo/tools/fit-key.sh" fingerprint "$keys/other/opendot-other.crt")"
+build_refused "an upper-case fingerprint" "not lowercase hex" OPENDOT_FIT_PUBKEY="$crt" \
+	OPENDOT_FIT_PUBKEY_SHA256="$(echo "$fp" | tr 'a-f' 'A-F')"
+build_refused "a short fingerprint" "not 64 hex digits" OPENDOT_FIT_PUBKEY="$crt" OPENDOT_FIT_PUBKEY_SHA256=abc
 
 echo "# host: fit_check_sign of U-Boot 2026.10 against the control DTBs of this build"
 
@@ -249,7 +299,7 @@ EOF
 } >"$sb/cmd/opendot_fit_test.c"
 grep -q 'fit_config_verify(fit, conf)' "$sb/cmd/opendot_fit_test.c" || fail "od_fit_check() was not extracted"
 echo 'obj-y += opendot_fit_test.o' >>"$sb/cmd/Makefile"
-make -C "$sb" sandbox_defconfig >"$t/sandbox.log" 2>&1
+make -C "$sb" sandbox_defconfig >"$t/sandbox.log" 2>&1 || fail "sandbox_defconfig failed: $(tail -20 "$t/sandbox.log")"
 for s in FIT FIT_SIGNATURE RSA RSA_VERIFY CMD_BOOTM SANDBOX; do
 	grep -qx "CONFIG_$s=y" "$sb/.config" || fail "sandbox: CONFIG_$s is not y"
 done

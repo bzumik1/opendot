@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] [UBOOT_FRAGMENT=file] [OPENDOT_FIT_PUBKEY=name.crt] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
+	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] [UBOOT_FRAGMENT=file] [OPENDOT_FIT_PUBKEY=name.crt OPENDOT_FIT_PUBKEY_SHA256=modulus-sha256] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
 	exit 2
 }
 
@@ -48,6 +48,9 @@ absolute() {
 	echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 }
 
+rm -rf "$out/production"
+rm -f "$out/u-boot-signed.bin" "$out/u-boot-signed.dtb" "$out/SHA256SUMS-signed" "$out/main-signed.log"
+
 trial_patches=
 for p in ${UBOOT_TRIAL_PATCH:-}; do
 	trial_patches="$trial_patches $(absolute "$p")" || exit 1
@@ -67,6 +70,22 @@ fi
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+
+modulus_sha256() {
+	openssl x509 -noout -modulus -in "$1" | sed 's/^Modulus=//' | tr 'A-F' 'a-f' | tr -d '\n' | sha256sum | cut -d' ' -f1
+}
+
+if [ -n "$fit_pubkey" ]; then
+	want=${OPENDOT_FIT_PUBKEY_SHA256:-}
+	case $want in
+	'') fail "OPENDOT_FIT_PUBKEY needs OPENDOT_FIT_PUBKEY_SHA256, the expected modulus SHA-256 (tools/fit-key.sh fingerprint)" ;;
+	*[!0-9a-f]*) fail "OPENDOT_FIT_PUBKEY_SHA256 is not lowercase hex: $want" ;;
+	esac
+	[ ${#want} -eq 64 ] || fail "OPENDOT_FIT_PUBKEY_SHA256 is not 64 hex digits: $want"
+	got=$(modulus_sha256 "$fit_pubkey") || fail "cannot read the modulus of $fit_pubkey"
+	[ "$got" = "$want" ] || fail "$fit_pubkey has modulus SHA-256 $got, not the expected $want"
+fi
+
 work=$out/work
 rm -rf "$work"
 mkdir -p "$work/src"
@@ -623,8 +642,8 @@ make_signed() {
 		fail "$ub: u-boot.bin is not u-boot-nodtb.bin followed by u-boot.dtb"
 	cp "$ub/u-boot.dtb" "$signed/u-boot.dtb"
 	"$ub/tools/fdt_add_pubkey" -a "$FIT_ALGO" -k "$signed/keys" -n "$name" -r conf \
-		"$signed/u-boot.dtb" >"$out/main-signed.log" 2>&1 || {
-		cat "$out/main-signed.log" >&2
+		"$signed/u-boot.dtb" >"$signed/fdt_add_pubkey.log" 2>&1 || {
+		cat "$signed/fdt_add_pubkey.log" >&2
 		fail "fdt_add_pubkey failed"
 	}
 	cat "$ub/u-boot-nodtb.bin" "$signed/u-boot.dtb" >"$signed/u-boot.bin"
@@ -665,6 +684,8 @@ gate_signed() {
 	cmp -s "$work/signed-stripped.dts" "$work/main.dts" ||
 		fail "$signed: the control DTB differs from the development one in more than /signature"
 	fingerprint=$(printf '%s' "$expected" | sha256sum | cut -d' ' -f1)
+	[ "$fingerprint" = "$OPENDOT_FIT_PUBKEY_SHA256" ] ||
+		fail "$signed: key modulus SHA-256 $fingerprint is not the expected $OPENDOT_FIT_PUBKEY_SHA256"
 	echo "u-boot-signed.bin $size B: the development code and control DTB plus /signature/key-$name (required = conf, $FIT_ALGO), DTB ends at $(hex "$dtb_end"); modulus SHA-256 $fingerprint"
 }
 
@@ -739,8 +760,6 @@ if [ -n "$fit_pubkey" ]; then
 	make_signed "$work/main-a" "$fit_pubkey"
 	gate_dtb "$work/main-signed" ""
 	gate_signed "$work/main-a" "$work/main-signed" "$fit_pubkey"
-	cp "$work/main-signed/u-boot.bin" "$out/u-boot-signed.bin"
-	cp "$work/main-signed/u-boot.dtb" "$out/u-boot-signed.dtb"
 fi
 
 cp "$work/main-a/u-boot.bin" "$out/u-boot.bin"
@@ -760,6 +779,13 @@ cp "$work/phase3-ram-linux/.config" "$out/u-boot-phase3-ram-linux.config"
 (cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot-phase2-ro-ubi.bin u-boot-phase3-ram-linux.bin u-boot.dtb u-boot-phase2-ro-ubi.dtb u-boot-phase3-ram-linux.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config u-boot-phase2-ro-ubi.config u-boot-phase3-ram-linux.config >SHA256SUMS)
 cat "$out/SHA256SUMS"
 if [ -n "$fit_pubkey" ]; then
-	(cd "$out" && sha256sum u-boot-signed.bin u-boot-signed.dtb >SHA256SUMS-signed)
-	cat "$out/SHA256SUMS-signed"
+	prod=$out/production
+	mkdir "$prod"
+	cp "$work/main-signed/u-boot.bin" "$prod/u-boot-signed.bin"
+	cp "$work/main-signed/u-boot.dtb" "$prod/u-boot-signed.dtb"
+	printf 'key-name %s\nmodulus-sha256 %s\nrequired conf\nalgo %s\n' \
+		"$(basename "$fit_pubkey" .crt)" "$OPENDOT_FIT_PUBKEY_SHA256" "$FIT_ALGO" >"$prod/KEY"
+	(cd "$prod" && sha256sum u-boot-signed.bin u-boot-signed.dtb KEY >SHA256SUMS)
+	echo "production:"
+	cat "$prod/SHA256SUMS"
 fi

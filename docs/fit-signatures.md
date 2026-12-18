@@ -2,7 +2,7 @@
 
 OpenDot's production U-Boot boots only a FIT whose selected configuration carries a valid RSA-4096 signature by the OpenDot release key (`required = "conf"`). The development U-Boot is unchanged: it has no key and boots any FIT whose SHA-256 hashes match. This page covers the build, the signing, the key handling, recovery and exactly what has been verified. It belongs to the "Updates and trust" part of the roadmap (#21) and builds on the U-Boot port (#6, [mainline-uboot.md](mainline-uboot.md)) and the unsigned FIT (#9).
 
-Status (2026-12-18): implemented and verified offline only (host and sandbox tests). No Echo has run a signed U-Boot or a signed FIT, and no production key exists yet.
+Status (2026-12-18): implemented and verified offline only (host and sandbox tests). No Echo has run a signed U-Boot or a signed FIT, and no production key exists yet. Nothing here is a procedure for writing anything to an Echo, and `echo1` is out of scope entirely ([section 5](#5-deployment-is-out-of-scope)).
 
 ## 1. What is checked, and where
 
@@ -13,7 +13,13 @@ Status (2026-12-18): implemented and verified offline only (host and sandbox tes
 | `bootm` (`fit_image_load()`) | hashes | signature of the configuration (as above) and hashes, again |
 
 - `od_fit_check()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show. A build without `CONFIG_FIT_SIGNATURE` fails to link rather than skipping the check, and `gate_main` requires `FIT_SIGNATURE`, `RSA` and `RSA_VERIFY`.
-- Because the check sits in E9, an unsigned or foreign slot is a load failure: Design A boots the other slot in the same boot (`fallback` or `trial-load-failed`), and stops at the prompt only when neither slot loads ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). `bootm` checks again on its own, independent of the board code.
+- Because the check sits in E9, an unsigned or foreign slot is a load failure, handled like any other load failure ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). Design A tries the other slot in the same boot only when all of these hold:
+  - the `cache` record is valid;
+  - the other slot is `BOOTABLE` in it;
+  - for the boot to get anywhere, that slot's FIT verifies and its matching `system_*` works.
+
+  Without a valid record, only slot A is bootable (E5), so a failing A stops at the prompt. `bootm` checks again on its own, independent of the board code.
+- E9 and `bootm` check only the FIT's `default` configuration. `sign-fit.sh` signs every configuration, but a signature on any other configuration is never checked at boot.
 - A configuration signature covers the configuration node and every image node it names (with their hash values and properties such as `load`), not the image data. The data is covered by the image hashes, which both checks verify. U-Boot builds the list of signed nodes from the configuration itself and ignores the FIT's `hashed-nodes`.
 - Signature algorithm: RSA-4096, PKCS#1 v1.5, SHA-256, verified in software (`RSA_SOFTWARE_EXP`). ECDSA is not an option: U-Boot verifies ECDSA FIT signatures only through a `UCLASS_ECDSA` hardware driver, and MT8519 has none.
 
@@ -25,7 +31,9 @@ The production U-Boot is the development build plus the public key in the contro
 OPENDOT_FIT_PUBKEY=/path/to/opendot-release-1.crt tools/build-bootloader.sh out/bootloader
 ```
 
-- Without `OPENDOT_FIT_PUBKEY` the script builds exactly what it built before. With it, after all existing gates and the reproducibility check, `make_signed` copies the main build's `u-boot.dtb`, adds the key with U-Boot's own `tools/fdt_add_pubkey -a sha256,rsa4096 -r conf`, and appends it to the main build's `u-boot-nodtb.bin`, which is how U-Boot's Makefile builds `u-boot.bin` (the script checks that first). Outputs: `u-boot-signed.bin` and `u-boot-signed.dtb`, with their own `SHA256SUMS-signed`; `SHA256SUMS` lists the development files as before.
+- Without `OPENDOT_FIT_PUBKEY` the script builds exactly what it built before. With it, after all existing gates and the reproducibility check, `make_signed` copies the main build's `u-boot.dtb`, adds the key with U-Boot's own `tools/fdt_add_pubkey -a sha256,rsa4096 -r conf`, and appends it to the main build's `u-boot-nodtb.bin`, which is how U-Boot's Makefile builds `u-boot.bin` (the script checks that first). The production outputs go to their own directory, `OUT_DIR/production/`: `u-boot-signed.bin`, `u-boot-signed.dtb`, `KEY` (key name, modulus SHA-256, `required conf`, algorithm) and their own `SHA256SUMS`. The development outputs and `OUT_DIR/SHA256SUMS` are as before and never list a signed file.
+- `OPENDOT_FIT_PUBKEY` requires `OPENDOT_FIT_PUBKEY_SHA256`, the expected modulus SHA-256 (`tools/fit-key.sh fingerprint`, 64 lowercase hex digits). The script compares it with the certificate before it builds anything, and `gate_signed` compares it again with the key in the finished DTB.
+- Every run first deletes `OUT_DIR/production/` (and the older `u-boot-signed.*`, `SHA256SUMS-signed` and `main-signed.log` names), before checking its arguments. A reused `OUT_DIR` built later without a certificate, or a refused run, therefore holds no stale production U-Boot or manifest.
 - Only the public certificate goes in. The key name is the file name without `.crt`, `[A-Za-z0-9_-]+`.
 - `gate_signed` checks:
   - `u-boot-signed.bin` fits the 921,600-byte limit, and its code is byte-identical to the development `u-boot-nodtb.bin`;
@@ -33,7 +41,7 @@ OPENDOT_FIT_PUBKEY=/path/to/opendot-release-1.crt tools/build-bootloader.sh out/
   - `/signature` holds exactly `key-<name>`, with `required = "conf"`, `sha256,rsa4096`, 4096 bits, the right `key-name-hint`, no `required-mode`;
   - its `rsa,modulus` is the certificate's modulus;
   - with `/signature` removed, the DTB decompiles to the same source as the development DTB.
-- `gate_dtb` runs on the signed build too. The script prints the SHA-256 of the key's modulus (`tools/fit-key.sh fingerprint` prints the same value from a certificate); compare it with the fingerprint recorded in section 4 before writing a production U-Boot.
+- `gate_dtb` runs on the signed build too. The script prints the SHA-256 of the key's modulus (`tools/fit-key.sh fingerprint` prints the same value from a certificate); the expected value comes from the fingerprint recorded in section 4.
 - The production and development U-Boot come from one build, so `u-boot-signed.bin` is reproducible from the commit and the certificate.
 
 ## 3. Signing a FIT
@@ -65,22 +73,37 @@ Release flow (taken from WallView, below): CI builds the unsigned FIT; it is tes
 - No release key on GitHub, in CI or in any Echo backup. Every agent writes to GitHub as `bzumik1`, so a repository secret would protect nothing against an agent session.
 - The key is used only for `sign-fit.sh`. Its decrypted copy lives only in `sign-fit.sh`'s temporary directory.
 
-## 5. Recovery
+## 5. Deployment is out of scope
 
-**A slot that does not verify.** E9 fails the load and Design A boots the other slot in the same boot. Fix: write a correctly signed FIT into the failing slot from the running system, as any update would.
+This page and PR #24 deliver a build, a signing tool and offline tests. They do not deliver, and must not be read as, a way to install anything on an Echo.
 
-**Neither slot verifies.** U-Boot stops at its prompt and feeds the watchdog. On the USB bench unit: RAM-boot the development U-Boot (Phase 3 build) and repair the slots, or write the development `u-boot.bin` back. On `echo1` (no USB) this is unrecoverable, so the install order is fixed:
-1. Both `boot_a` and `boot_b` hold FITs signed with the release key, checked offline with `fit_check_sign -k u-boot-signed.dtb` for the configuration BL2 selects and booted under the development U-Boot.
-2. Only then is `u-boot-signed.bin` written, `uboot_b` first, `uboot_a` last, as a reviewed U-Boot update (roadmap item "Updating U-Boot itself safely", `risk-reviewer`).
-3. From then on, the updater refuses to write a FIT into the inactive slot unless it verifies against the running U-Boot's key (Linux reads the key from the installed U-Boot's DTB, or ships the certificate in the rootfs).
+**`echo1` is excluded.**
+- It has no USB, so nothing gets it out if both slots fail to load.
+- A wrong key, a missing signature or a failed write has no way back.
+- No path without USB is proven for its firmware 8349, and no write is approved.
+- The OpenDot U-Boot, development or production, does not start TECHO5, so putting either in `uboot_*` also removes the TECHO5 way back that `CLAUDE.md` requires.
 
-**Lost release key** (both copies). Signed FITs already installed keep booting, but no new one can be signed. Recovery is a U-Boot update with a new key, done while a slot still boots. Keep both copies and the passphrase.
+Nothing here applies to `echo1`.
 
-**Compromised release key.** U-Boot has no revocation list. Make a new key, build U-Boot with it, install it as a U-Boot update; from then on the old key's FITs fail E9. Until then the compromised key can sign images every production unit accepts.
+**Never write `u-boot*.bin` directly.** `u-boot.bin` and `u-boot-signed.bin` are payloads. BL2 loads `uboot_a`/`uboot_b` only as the FIT container that `pack-uboot-fit.sh` builds around a payload ([section 3.5](mainline-uboot.md#35-the-bl2-fit-container)). Writing a payload into `uboot_a`, `uboot_b` or any other volume is wrong on every unit. A U-Boot write of any kind is one of the very risky steps of `CLAUDE.md`.
 
-**Key rotation.** Not implemented yet: `gate_signed` allows exactly one key. Rotation needs a U-Boot that carries both keys with `required = "conf"` and `required-mode = "any"` for one release, then a U-Boot with only the new key, the same two-step as WallView's root rotation. That needs the U-Boot update path first.
+**When a slot fails E9.** The same-boot fallback described in section 1 needs a valid record and a `BOOTABLE` other slot with a matching, working `system_*`; otherwise U-Boot stops at its prompt. On the USB bench unit only a RAM boot over USB gets out of that.
 
-**Back to development.** Write the development `u-boot.bin` into `uboot_b`, then `uboot_a`, under the same review as any U-Boot write.
+**Key loss, compromise and rotation are unsolved.**
+- U-Boot here carries exactly one key (`gate_signed`) and has no revocation.
+- Replacing that key by itself would invalidate the FITs in both slots at once, so it is not a procedure.
+- A lost key means no new image can be signed.
+- A compromised key stays trusted until a way to change U-Boot's key safely exists.
+- That needs a reviewed design (for example a transitional U-Boot holding both keys with `required-mode = "any"`) under the roadmap item "Updating U-Boot itself safely" (#21).
+
+**Open before any deployment, on any unit.** Each of these needs its own evidence and review, and Jakub's approval where `CLAUDE.md` asks for it:
+- compatibility with firmware 8349 and its BL2, and behaviour after power cuts and other interruptions at every step, unverified;
+- protecting the running slot and the slot the record names as active: neither may be written;
+- verified FIT and `system_*` pairs: each signed FIT matches the rootfs of its slot;
+- the record invariant W1 ([section 5.3](mainline-uboot.md#53-the-slot-record-in-cache)), readback of every write, then trial and commit;
+- the production control DTB as built, with the fingerprint of the real release key;
+- the final 15-configuration FIT of #9, signed; E9 checks only its `default`;
+- both slots booting under the signed U-Boot, and the recovery path proven.
 
 ## 6. Verified, and not
 
@@ -100,9 +123,17 @@ Release flow (taken from WallView, below): CI builds the unsigned FIT; it is tes
 
 and with the development DTBs: unsigned and signed accepted, changed data rejected. It also checks that signing is reproducible, adds only the signature nodes, signs every configuration, refuses an already signed FIT and never overwrites its output.
 
+It checks the build outputs too:
+- `production/SHA256SUMS` verifies;
+- `production/KEY` names the key and its fingerprint;
+- the development outputs hold nothing signed;
+- `build-bootloader.sh` refuses a key with no, a wrong, an upper-case or a short expected fingerprint before it builds anything, and removes stale signed outputs from a reused `OUT_DIR` even then.
+
+CI then rebuilds without a key into the same `OUT_DIR` and requires that no `production/` and no signed file remain, and that `SHA256SUMS` is unchanged.
+
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
-- **Run** (2026-12-18, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3): the full `build-bootloader.sh` with a throwaway key passed every gate, then 32 of 32 test cases passed; a second clean run gave byte-identical `u-boot.bin` and `u-boot-signed.bin`. CI runs the same on `ubuntu-24.04` (x86-64, cross GCC).
+- **Run** (2026-12-18, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3): the full `build-bootloader.sh` with a throwaway key passed every gate, then every test case passed; clean runs gave byte-identical `u-boot.bin` and `u-boot-signed.bin`. CI runs the same on `ubuntu-24.04` (x86-64, cross GCC).
 - **Not verified:** the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); the real Linux FIT of #9 (the test uses a 1 MiB stand-in kernel with the same layout); the signing of the 15-configuration FIT.
 
 **Limits.**
@@ -119,11 +150,11 @@ Taken over:
 - A separate production variant, gated: the release build must hold the release key and nothing else (WallView fails a release build that trusts the development root; here `gate_signed` allows exactly one key and checks it is the given certificate).
 - The key tool refuses to overwrite, writes the key 0400, takes `PASS_FILE` or asks.
 - Release by signing a tested CI artifact, checked by SHA-256, on the Mac; the signature proves who released, not what CI built.
-- Rotation through one release that trusts both keys.
+- The idea of rotating through one release that trusts both keys (not implemented here; section 5).
 - Tests that sign with throwaway keys and check refusals as well as acceptance, and a written limit ("no secure boot").
 
 Different on NAND/UBI and U-Boot:
-- The trust anchor is the control DTB inside `u-boot.bin` in `uboot_a`/`uboot_b`, not a keyring in a signed rootfs. Changing it is a U-Boot write, one of the very risky steps, and on `echo1` a wrong key cannot be undone without a slot that boots.
+- The trust anchor is the control DTB inside the U-Boot payload in `uboot_a`/`uboot_b`, not a keyring in a signed rootfs. Changing it is a U-Boot write, one of the very risky steps, and no safe way to do it exists yet (section 5).
 - U-Boot verifies a raw RSA key, not an X.509 chain: no root and signing hierarchy, no validity dates, no revocation. RSA-4096 instead of WallView's EC P-384, because U-Boot has no software ECDSA verifier.
-- The check runs in the bootloader at every boot, before Linux, and a failure is a Design A slot load failure with a same-boot fallback, not a refused install.
+- The check runs in the bootloader at every boot, before Linux. A failure is a Design A slot load failure, with a same-boot fallback only under the conditions of section 1, not a refused install.
 - What is signed is a FIT in a UBI volume (`boot_a`/`boot_b`), read by `ubi_leb_read()` up to `used_bytes`; `od_fit_check()` and `fit_check_format()` work on exactly those bytes. The root filesystem in `system_a`/`system_b` is not covered by the FIT signature; protecting it (dm-verity with a root hash in the signed FIT) is future work.
