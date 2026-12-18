@@ -120,7 +120,15 @@ load_state() {
 	rebind_done=0
 	next_dhcp=0
 	daemons_missing=0
-	[ -r "$STATE" ] && . "$STATE"
+	[ -r "$STATE" ] || return 0
+	while IFS='=' read -r key value; do
+		case "$key" in
+		cls | assoc | act_since | scan_done | reassociate_done | cycle_done | episode_restarts | next_restart | boot_restarts | lease_since | renew_done | rebind_done | next_dhcp | daemons_missing)
+			case "$value" in *[!a-z0-9-]*) continue ;; esac
+			eval "$key=\$value"
+			;;
+		esac
+	done < "$STATE"
 }
 
 save_state() {
@@ -383,7 +391,7 @@ run() {
 }
 
 umask 077
-mkdir -p -m 0700 "$RUN"
+[ -d "$RUN" ] || mkdir -m 0700 "$RUN"
 case "$1" in
 run) run ;;
 step) step ;;
