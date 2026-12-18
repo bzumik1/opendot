@@ -164,6 +164,26 @@ async def concurrent_clients(port, psk):
     await asyncio.sleep(0.5)
 
 
+async def unauthenticated_holders(port, psk, expect_uptime):
+    loop = asyncio.get_running_loop()
+    opened = loop.time()
+    holders = []
+    for _ in range(MAX_CLIENTS):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"\x01\x00\x00")
+        await writer.drain()
+        holders.append((reader, writer))
+    await asyncio.sleep(0.5)
+    await refused(port, psk, APIConnectionError, f"{MAX_CLIENTS} clients without the key hold every slot")
+    for reader, writer in holders:
+        await asyncio.wait_for(reader.read(), 15)
+        writer.close()
+    elapsed = loop.time() - opened
+    check(4 <= elapsed < 8, f"the agent closed them after {elapsed:.1f} s, at the 5 s handshake deadline")
+    await asyncio.sleep(0.2)
+    await session(port, expect_uptime, psk)
+
+
 def write_key_file(directory, name, mac, key, mode=0o600):
     path = os.path.join(directory, name)
     with open(path, "w") as file:
@@ -204,6 +224,7 @@ async def noise_suite(binary, port, expect_uptime):
             await refused(port, wrong, InvalidEncryptionKeyAPIError, "wrong key refused as an invalid key")
             await refused(port, None, RequiresEncryptionAPIError, "plaintext client refused, no fallback")
             await concurrent_clients(port, key)
+            await unauthenticated_holders(port, key, expect_uptime)
             await session(port, expect_uptime, key)
         finally:
             stop(agent)

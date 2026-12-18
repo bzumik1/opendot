@@ -4,7 +4,7 @@ use snow::{HandshakeState, TransportState};
 use std::{
     fmt, fs,
     io::{self, ErrorKind, Read},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -27,6 +27,17 @@ impl fmt::Debug for NoiseKey {
     }
 }
 
+fn open_without_blocking(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn same_regular_file(opened: &fs::Metadata, checked: &fs::Metadata) -> bool {
+    opened.is_file() && opened.ino() == checked.ino() && opened.dev() == checked.dev()
+}
+
 impl NoiseKey {
     pub fn load(path: &Path, mac: &Mac) -> Result<Self, String> {
         let shown = path.display();
@@ -35,12 +46,15 @@ impl NoiseKey {
         if link.file_type().is_symlink() {
             return Err(format!("key file {shown} is a symbolic link"));
         }
-        let file = fs::File::open(path)
+        if !link.is_file() {
+            return Err(format!("key file {shown} is not a regular file"));
+        }
+        let file = open_without_blocking(path)
             .map_err(|e| format!("cannot read key file {shown}: {}", e.kind()))?;
         let metadata = file
             .metadata()
             .map_err(|e| format!("cannot read key file {shown}: {}", e.kind()))?;
-        if !metadata.is_file() || metadata.ino() != link.ino() || metadata.dev() != link.dev() {
+        if !same_regular_file(&metadata, &link) {
             return Err(format!("key file {shown} is not a regular file"));
         }
         if metadata.permissions().mode() & 0o077 != 0 {
@@ -294,6 +308,7 @@ impl<'a> Session<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, thread, time::Duration};
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -360,6 +375,47 @@ mod tests {
             error.contains("different device") && !error.contains(KEY),
             "{error}"
         );
+        assert!(
+            NoiseKey::load(&dir, &mac())
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn within(limit: Duration, work: impl FnOnce() -> String + Send + 'static) -> String {
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        result
+            .recv_timeout(limit)
+            .expect("blocked on a FIFO instead of refusing it")
+    }
+
+    #[test]
+    fn fifo_is_refused_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("opendot-fifo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("api.key");
+        let _ = fs::remove_file(&fifo);
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let path = fifo.clone();
+        let error = within(Duration::from_secs(2), move || {
+            NoiseKey::load(&path, &mac()).unwrap_err()
+        });
+        assert!(error.contains("not a regular file"), "{error}");
+
+        let path = fifo.clone();
+        let error = within(Duration::from_secs(2), move || {
+            let checked = fs::symlink_metadata(&path).unwrap();
+            let opened = open_without_blocking(&path).unwrap().metadata().unwrap();
+            assert!(!same_regular_file(&opened, &checked));
+            "opened and refused".to_string()
+        });
+        assert_eq!(error, "opened and refused");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

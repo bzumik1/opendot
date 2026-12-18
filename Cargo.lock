@@ -396,6 +396,7 @@ name = "opendot-agent"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "snow",
 ]
 
