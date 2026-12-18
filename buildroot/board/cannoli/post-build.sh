@@ -16,7 +16,9 @@ env -i HOME="$HOME" PATH="$PATH" \
 cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
 
-rm -f "$TARGET/etc/dropbear"
+if [ -L "$TARGET/etc/dropbear" ]; then
+	rm "$TARGET/etc/dropbear"
+fi
 install -d -m 0700 "$TARGET/etc/dropbear"
 
 rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local"
