@@ -116,7 +116,7 @@ On the USB bench unit (2026-12-18), with mainline U-Boot, neither `/proc/idme` n
 
 The image with this `S41wifi` then ran from NAND on the bench unit, written to the inactive `system_b`, booted once with `reboot try-b` and committed (`cache` record b, seq 4): TECHO5's `wpa_supplicant.conf`, `authorized_keys` and Dropbear host key on `userdata` went through stage 1, `wlan0` took the factory address, associated in 4 to 6 s, `opendot-watchdogd` reported `healthy` at about 11 s, and after a `sysrq b` it logged `cleared fail count 1`. Three cold power cycles in a row reached SSH (key only) 19 to 20 s after power-on, each time on the same address.
 
-Not verified for OpenDot:
+Not verified on `echo1` (the bench paragraphs above say what ran on the USB bench unit):
 - Nothing of this image has run on `echo1`. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
 - Whether the vendor loader starts this kernel at all, and with which DTB; that belongs to the `boot_a` packaging.
 - On `echo1`: whether its loader gives `/proc/idme` or an `/idme` node, and that the `idme_nand` fallback finds `mac_addr` there (TECHO5's `/proc/idme/mac_addr` is valid on `echo1`).
