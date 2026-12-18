@@ -2,6 +2,7 @@
 
 IFACE=wlan0
 CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+CONNECT_PID=/var/run/wifi-connect.pid
 
 connect() {
 	tries=0
@@ -18,11 +19,16 @@ start() {
 	[ -r "$CONF" ] || { echo "wifi: no $CONF"; return 0; }
 	printf "Starting Wi-Fi on %s: " "$IFACE"
 	connect > /dev/null 2>&1 &
+	echo $! > "$CONNECT_PID"
 	echo "OK"
 }
 
 stop() {
 	printf "Stopping Wi-Fi: "
+	if [ -f "$CONNECT_PID" ]; then
+		kill "$(cat "$CONNECT_PID")" 2> /dev/null
+		rm -f "$CONNECT_PID"
+	fi
 	start-stop-daemon -K -q -p /var/run/udhcpc.$IFACE.pid
 	start-stop-daemon -K -q -p /var/run/wpa_supplicant.pid
 	echo "OK"

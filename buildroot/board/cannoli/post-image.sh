@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 set -eu
 
 BOARD_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -68,9 +69,12 @@ make_fit() {
 CROSS_GCC=$HOST_DIR/bin/aarch64-linux-gcc
 [ -x "$CROSS_GCC" ] || fail "no aarch64 cross compiler at $CROSS_GCC"
 
-set -- "$BUILD_DIR"/linux-[0-9]*/.config
-[ -f "$1" ] || fail "no kernel .config in $BUILD_DIR"
-KCONFIG=$1
+LINUX_VERSION=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="\(.*\)"$/\1/p' "$BR2_CONFIG")
+KCONFIG=$BUILD_DIR/linux-$LINUX_VERSION/.config
+[ -f "$KCONFIG" ] || fail "no kernel .config at $KCONFIG"
+set -- "$BUILD_DIR"/busybox-*/.config
+[ "$#" -eq 1 ] && [ -f "$1" ] || fail "expected one BusyBox build in $BUILD_DIR"
+BUSYBOX_CONFIG=$1
 for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
 	CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_USB_G_SERIAL=y CONFIG_MT7663S=y \
@@ -80,7 +84,7 @@ done
 grep '^CONFIG_CMDLINE=' "$KCONFIG" | grep -q 'ubi\.' && fail "the forced kernel command line attaches UBI"
 
 for app in usleep base64 sha256sum switch_root watchdog stat mktemp; do
-	grep -q "^CONFIG_$(echo "$app" | tr 'a-z' 'A-Z')=y$" "$BUILD_DIR"/busybox-*/.config || fail "BusyBox lacks $app"
+	grep -q "^CONFIG_$(echo "$app" | tr 'a-z' 'A-Z')=y$" "$BUSYBOX_CONFIG" || fail "BusyBox lacks $app"
 done
 
 rm -rf "$FIT_DIR" "$STAGE1_DIR" "$RAM_DIR"

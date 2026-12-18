@@ -4,14 +4,10 @@ DEVICE=/dev/watchdog
 
 start() {
 	[ -c "$DEVICE" ] || { echo "watchdog: no $DEVICE"; return 0; }
-	for pid in $(pidof watchdog); do
-		kill -TERM "$pid"
-	done
-	tries=0
-	while pidof watchdog > /dev/null && [ "$tries" -lt 50 ]; do
-		usleep 100000
-		tries=$((tries + 1))
-	done
+	if pidof watchdog > /dev/null; then
+		echo "watchdog: already running"
+		return 0
+	fi
 	printf "Starting watchdog: "
 	watchdog -T 30 -t 10 "$DEVICE" && echo "OK" || echo "FAIL"
 }

@@ -4,7 +4,7 @@
 
 | File | What it is | Goes to |
 |---|---|---|
-| `cannoli-612-boot-a.itb` | FIT: Linux 6.12.120 `Image`, `mt8519-amazon-cannoli` DTB and echo64's stage-1 initramfs | `boot_a` or `boot_b` (at most `0xD0B000` bytes) |
+| `cannoli-612-boot-a.itb` | FIT: Linux 6.12.120 `Image`, `mt8519-amazon-cannoli` DTB and echo64's stage-1 initramfs | `boot_a` (at most `0xD0B000` bytes) |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
 | `cannoli-612-ram.itb` | FIT for a RAM-only boot: the same kernel, the whole root file system as its initramfs, a DTB with every MTD partition read-only | nowhere: `echo64 ramboot --board cannoli` over USB |
 
@@ -18,6 +18,8 @@ Nothing here has run on an Echo yet.
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. The 24 MiB limit on the SquashFS comes from step 2: echo64's `migrate` stages the image in TECHO5's 32 MiB `/tmp`.
 
+Without USB, the way back from slot A on `echo1` is Jakub cutting the power, which boots TECHO5 as the default slot. That holds for every failure the watchdog does not catch: a system that boots but never reaches Wi-Fi or SSH, and the stage-1 rescue shell (a missing or broken `system_a`), which waits on `/dev/ttyGS0` forever while the stage-1 watchdog keeps feeding the timer.
+
 ## Building
 
 The build runs in a container (`buildroot/Containerfile`: Ubuntu 24.04 pinned by digest, Rust 1.100.0 with the `aarch64-unknown-linux-musl` target through a checksummed rustup 1.29.4) with Docker, rootless Docker or anything that takes `docker build` and `docker run`:
@@ -26,13 +28,13 @@ The build runs in a container (`buildroot/Containerfile`: Ubuntu 24.04 pinned by
 tools/build-image.sh
 ```
 
-It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. `tools/build-image.sh linux-rebuild all` and other Buildroot targets work as the first argument.
+It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`.
 
 A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) took 11.5 minutes (`make clean all`, downloads already in `out/dl/`). The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the three files for 14 days.
 
 ### Per-device files
 
-The images in CI and in a plain build carry no Wi-Fi credentials, SSH keys, host keys or addresses. For a device-specific test build, put any of these files into the git-ignored `local/` folder at the repository root (or point `OPENDOT_LOCAL_DIR` at another folder) before building:
+The images in CI and in a plain build carry no Wi-Fi credentials, SSH keys, host keys or addresses. For a device-specific test build, put any of these files into the git-ignored `local/` folder at the repository root, or point `OPENDOT_LOCAL_DIR` at another folder (mounted read-only into the build container; a folder that does not exist means nothing is injected), before building:
 
 | File | Becomes |
 |---|---|
@@ -54,7 +56,7 @@ The build then lists them in `/etc/opendot-local` and warns; such an image must 
 
 `post-image.sh` unpacks the finished SquashFS, removes every file the `mtd` package installed (`ubiattach`, `ubiblock`, `ubiupdatevol`, `flash_erase`, `nandwrite`, …), adds `buildroot/board/cannoli/ram-init` as `/init` (mount devtmpfs, start BusyBox init) and packs it as the FIT's ramdisk. echo64's stage-1 script is not in this FIT. The DTB is `mt8519-amazon-cannoli-ram.dts`: echo64's DTS with `ubi0` marked `read-only` as well, so the kernel's MTD layer refuses writes to every partition. The kernel command line (forced by the config) has no `ubi.mtd`, so UBI attaches nothing; the build checks both, and checks that no UBI or NAND tool is left in the initramfs. The SPI-NAND driver still probes and reads the chip; Linux keeps the SPI-NAND bad block table in RAM only.
 
-Nothing in the RAM boot persists. Without `local/`, Wi-Fi starts only after a `wpa_supplicant.conf` is typed into `/etc/wpa_supplicant/` on the USB console and `/etc/init.d/S41wifi start` is run; it lives in RAM and is gone at the next power cycle. A build with `local/` carries those files in the RAM FIT too (never written to NAND). The watchdog runs, so a hung system resets into TECHO5.
+Nothing in the RAM boot persists. Without `local/`, Wi-Fi starts only after a `wpa_supplicant.conf` is typed into `/etc/wpa_supplicant/` on the USB console and `/etc/init.d/S41wifi start` is run; it lives in RAM and is gone at the next power cycle. A build with `local/` carries those files in the RAM FIT too (never written to NAND). The watchdog resets the board only when the kernel hangs: BusyBox's watchdog keeps feeding it while userspace runs, whatever state that userspace is in.
 
 The RAM FIT is held to 16 MiB: echo64's FIT comments put U-Boot's fastboot buffer at `0x47000000`, and SCP's `tinysys` carve-out starts at `0x48000000`. The flasher also refuses a FIT larger than the RAM U-Boot's `max-download-size`, which is not recorded here.
 
@@ -66,7 +68,7 @@ The RAM FIT is held to 16 MiB: echo64's FIT comments put U-Boot's fastboot buffe
 | USB console | `CONFIG_USB_G_SERIAL` (CDC-ACM gadget, `0525:a4a7`); a getty on `/dev/ttyGS0`, root without a password, as echo64 gives a shell there |
 | Wi-Fi | MT7663 firmware (`opendot-mt7663-firmware`: `mt7663pr2h.bin`, `mt7663_n9_v3.bin` and `LICENCE.mediatek` from linux-firmware tag `20250917`, SHA-256 checked, the same files and hashes as echo64), `wireless-regdb`, `wpa_supplicant` with WPA3 and `wpa_cli`; `S41wifi` waits up to 60 s for `wlan0`, then starts `wpa_supplicant` and `udhcpc` if `/etc/wpa_supplicant/wpa_supplicant.conf` exists |
 | SSH | Dropbear with password logins off (`-s`); keys from `local/` or `/data`; without a host key on `/data` it makes a new one at every boot |
-| Watchdog | `S01watchdog` stops the stage-1 BusyBox watchdog and starts the root file system's (`-T 30 -t 10`), as `echo64-init` takes it over |
+| Watchdog | the stage-1 BusyBox watchdog keeps running after `switch_root`; `S01watchdog` starts one (`-T 30 -t 10`) only when none runs, as in the RAM FIT |
 | Audio | `alsa-utils`: `amixer`, `aplay`, `arecord` |
 | Flash | `mtd-utils` with the UBI tools |
 | Agent | `opendot-agent` from `agent/`, built in `post-build.sh` with `cargo --locked` for `aarch64-unknown-linux-musl` (static) |
@@ -96,13 +98,13 @@ Not verified for OpenDot:
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's in the stage-1 initramfs; the script is the same, the binaries are not.
 - Bootlin's GCC 14 builds the kernel instead of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init behind echo64's stage-1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
-- The watchdog hand-over. The kernel has `CONFIG_MEDIATEK_WATCHDOG=y` (enabled by default from echo64's config) with `WATCHDOG_NOWAYOUT` off, so stopping the stage-1 BusyBox watchdog disarms the timer until `S01watchdog` starts the next one; whether the MT8519 timer behaves like this has not been checked.
+- The watchdog. The kernel has `CONFIG_MEDIATEK_WATCHDOG=y` (enabled by default from echo64's config) with `WATCHDOG_NOWAYOUT` off. The stage-1 watchdog is left running instead of being handed over (stopping it would disarm the timer, `echo64-init` does that); whether it survives `switch_root` and keeps feeding has not been seen on a board.
 - The Wi-Fi start script with TECHO5's `wpa_supplicant.conf` from `/data`.
 - Dropbear with the host key and `authorized_keys` copied from `/data`.
 
 ## Open questions
 
-- Should the watchdog be `NOWAYOUT`, so that a userspace crash during the hand-over or a clean `SIGTERM` cannot leave the board unwatched?
+- Should the watchdog be `NOWAYOUT`, and should it be fed by a health check (network up, `sshd` alive) instead of unconditionally, so that a slot A system that loses its only remote path resets into TECHO5 by itself?
 - `echo1` has no USB: what replaces the USB RAM boot as its first, NAND-free test (for example another unit with USB, or a RAM-only start from TECHO5)?
 - The RAM U-Boot's fastboot `max-download-size` and whether the region from `0x47000000` is free up to `0x48000000` during a USB RAM boot.
 - How the slot A system should use `/data` (shared with TECHO5, little free space): echo64's stage-1 script mounts `userdata` read-write and seeds a few files there.

@@ -8,7 +8,13 @@ IMAGE=opendot-buildroot
 repo=$(cd "$(dirname "$0")/.." && pwd)
 out=${OPENDOT_OUT:-$repo/out}
 jobs=${OPENDOT_JOBS:-8}
-target=${1:-all}
+local_dir=${OPENDOT_LOCAL_DIR:-$repo/local}
+targets=${*:-all}
+
+set --
+if [ -d "$local_dir" ]; then
+	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
+fi
 
 mkdir -p "$out"
 docker build -q -t "$IMAGE" - < "$repo/buildroot/Containerfile" > /dev/null
@@ -16,11 +22,13 @@ docker build -q -t "$IMAGE" - < "$repo/buildroot/Containerfile" > /dev/null
 docker run --rm \
 	-v "$repo:/opendot:ro" \
 	-v "$out:/out" \
+	"$@" \
+	-e OPENDOT_LOCAL_DIR=/local \
 	-e BUILDROOT_VERSION="$BUILDROOT_VERSION" \
 	-e BUILDROOT_COMMIT="$BUILDROOT_COMMIT" \
 	-e BR2_DL_DIR=/out/dl \
 	-e JOBS="$jobs" \
-	-e TARGET="$target" \
+	-e TARGETS="$targets" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
@@ -31,7 +39,9 @@ docker run --rm \
 			exit 1
 		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
-		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" "$TARGET"
+		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" $TARGETS
 	'
 
-[ "$target" != all ] || ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram.itb"
+case " $targets " in
+*" all "*) ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram.itb" ;;
+esac
