@@ -30,7 +30,7 @@
 		};
 
 		ramdisk-1 {
-			description = "echo64 stage-1 UBI SquashFS switch_root initramfs (zstd)";
+			description = "initramfs (zstd cpio)";
 			data = /incbin/("../out/initramfs-boot-a.cpio.zst");
 			type = "ramdisk";
 			arch = "arm64";

@@ -1,0 +1,11 @@
+/include/ "mt8519-amazon-cannoli.dts"
+
+&snfi {
+	flash@0 {
+		partitions {
+			partition@340000 {
+				read-only;
+			};
+		};
+	};
+};
