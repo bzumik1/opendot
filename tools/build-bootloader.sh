@@ -305,9 +305,11 @@ gate_phase2() {
 	[ "$(fdtget -t s "$dtb" /aliases i2c4)" = /soc/i2c@11008000 ] || fail "no i2c4 alias"
 	[ "$(fdtget -t x "$dtb" /soc/i2c@11008000 clocks | cut -d' ' -f1)" = "$(fdtget -t x "$dtb" /oscillator-i2c-pwr phandle)" ] ||
 		fail "i2c4 main clock is not the i2c_pwr_sel stand-in"
-	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = 124800000 ] ||
-		fail "i2c_pwr_sel stand-in is not 124.8 MHz"
-	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the 124.8 MHz univpll3_d4 stand-in, Phase 2 identity linked"
+	src_hz=$(sed -n 's/^#define OD_I2C4_SRC_HZ \([0-9][0-9]*\)U$/\1/p' "$ub/board/opendot/cannoli/diag.c")
+	[ -n "$src_hz" ] || fail "$ub: no OD_I2C4_SRC_HZ in diag.c"
+	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = "$src_hz" ] ||
+		fail "i2c_pwr_sel stand-in is not OD_I2C4_SRC_HZ ($src_hz Hz)"
+	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Phase 2 identity linked"
 }
 
 gate_telemetry() {
