@@ -1,0 +1,87 @@
+diff --git a/drivers/mtd/mtk-snand/Kconfig b/drivers/mtd/mtk-snand/Kconfig
+index 3f36e44f..40e4fa98 100644
+--- a/drivers/mtd/mtk-snand/Kconfig
++++ b/drivers/mtd/mtk-snand/Kconfig
+@@ -12,6 +12,15 @@ config MTK_SPI_NAND
+ 	  This option enables access to SPI-NAND flashes through the
+ 	  MediaTek SPI NAND Flash Controller
+ 
++config MTK_SPI_NAND_WRITE
++	bool "Program and erase support for MediaTek SPI NAND"
++	depends on MTK_SPI_NAND
++	help
++	  Build the page program, block erase and bad block marking paths
++	  and unlock the block protection of the flash. Without this
++	  option the driver is read-only: those calls return -EROFS and
++	  the MTD device is not writeable.
++
+ config MTK_SPI_NAND_MTD
+ 	tristate "MTD support for MediaTek SPI NAND flash controller"
+ 	depends on DM_MTD
+diff --git a/drivers/mtd/mtk-snand/mtk-snand-mtd.c b/drivers/mtd/mtk-snand/mtk-snand-mtd.c
+index 2b70a7fc..c70dd9b5 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand-mtd.c
++++ b/drivers/mtd/mtk-snand/mtk-snand-mtd.c
+@@ -470,7 +470,8 @@ static int mtk_snand_mtd_probe(struct udevice *dev)
+ 	mtd->priv = msm;
+ 	mtd->dev = dev;
+ 	mtd->type = MTD_NANDFLASH;
+-	mtd->flags = MTD_CAP_NANDFLASH;
++	mtd->flags = IS_ENABLED(CONFIG_MTK_SPI_NAND_WRITE) ? MTD_CAP_NANDFLASH :
++							     MTD_CAP_ROM;
+ 
+ 	mtd->size = msm->cinfo.chipsize;
+ 	mtd->erasesize = msm->cinfo.blocksize;
+@@ -486,12 +487,14 @@ static int mtk_snand_mtd_probe(struct udevice *dev)
+ 	mtd->ecc_step_size = msm->cinfo.sector_size;
+ 
+ 	mtd->_read = mtk_snand_mtd_read;
+-	mtd->_write = mtk_snand_mtd_write;
+-	mtd->_erase = mtk_snand_mtd_erase;
+ 	mtd->_read_oob = mtk_snand_mtd_read_oob;
+-	mtd->_write_oob = mtk_snand_mtd_write_oob;
+ 	mtd->_block_isbad = mtk_snand_mtd_block_isbad;
+-	mtd->_block_markbad = mtk_snand_mtd_block_markbad;
++	if (IS_ENABLED(CONFIG_MTK_SPI_NAND_WRITE)) {
++		mtd->_write = mtk_snand_mtd_write;
++		mtd->_erase = mtk_snand_mtd_erase;
++		mtd->_write_oob = mtk_snand_mtd_write_oob;
++		mtd->_block_markbad = mtk_snand_mtd_block_markbad;
++	}
+ 
+ 	ret = add_mtd_device(mtd);
+ 	if (ret) {
+diff --git a/drivers/mtd/mtk-snand/mtk-snand.c b/drivers/mtd/mtk-snand/mtk-snand.c
+index 6634c3da..f2ac8b92 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand.c
++++ b/drivers/mtd/mtk-snand/mtk-snand.c
+@@ -1208,6 +1208,9 @@ static int mtk_snand_do_write_page(struct mtk_snand *snf, uint64_t addr,
+ 	uint32_t page;
+ 	int ret;
+ 
++	if (!IS_ENABLED(CONFIG_MTK_SPI_NAND_WRITE))
++		return -EROFS;
++
+ 	die_addr = mtk_snand_select_die_address(snf, addr);
+ 	page = die_addr >> snf->writesize_shift;
+ 
+@@ -1301,6 +1304,9 @@ int mtk_snand_erase_block(struct mtk_snand *snf, uint64_t addr)
+ 	uint32_t page, block;
+ 	int ret;
+ 
++	if (!IS_ENABLED(CONFIG_MTK_SPI_NAND_WRITE))
++		return -EROFS;
++
+ 	if (!snf)
+ 		return -EINVAL;
+ 
+@@ -1800,7 +1806,8 @@ static int mtk_snand_setup(struct mtk_snand *snf,
+ 			return ret;
+ 
+ 		/* Disable block protection */
+-		mtk_snand_unlock(snf);
++		if (IS_ENABLED(CONFIG_MTK_SPI_NAND_WRITE))
++			mtk_snand_unlock(snf);
+ 
+ 		/* Enable/disable quad-spi */
+ 		mtk_snand_qspi_control(snf, snf->quad_spi_op);

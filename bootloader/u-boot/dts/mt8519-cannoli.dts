@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+/ {
+	model = "Amazon Echo Dot 5th Gen (cannoli)";
+	compatible = "amazon,cannoli", "mediatek,mt8519";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &uart0;
+		i2c4 = &i2c4;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		atf-logbuf@42fc0000 {
+			reg = <0 0x42fc0000 0 0x40000>;
+			no-map;
+		};
+
+		atf@43000000 {
+			reg = <0 0x43000000 0 0x30000>;
+			no-map;
+		};
+
+		optee@43040000 {
+			reg = <0 0x43040000 0 0x300000>;
+			no-map;
+		};
+
+		mboot-params@44400000 {
+			reg = <0 0x44400000 0 0x10000>;
+			no-map;
+		};
+
+		ramoops@44410000 {
+			compatible = "ramoops";
+			reg = <0 0x44410000 0 0xe0000>;
+			no-map;
+			console-size = <0x40000>;
+			pmsg-size = <0x10000>;
+			record-size = <0x1000>;
+			ftrace-size = <0x1000>;
+		};
+
+		minidump@444f0000 {
+			reg = <0 0x444f0000 0 0x10000>;
+			no-map;
+		};
+
+		mrdump-cb@44500000 {
+			reg = <0 0x44500000 0 0x2000>;
+			no-map;
+		};
+
+		kedump@44502000 {
+			reg = <0 0x44502000 0 0x10000>;
+			no-map;
+		};
+
+		tinysys@48000000 {
+			reg = <0 0x48000000 0 0xe0000>;
+			no-map;
+		};
+
+		tinysys-ipc-rx@480e0000 {
+			reg = <0 0x480e0000 0 0x10000>;
+			no-map;
+		};
+
+		tinysys-ipc-tx@480f0000 {
+			reg = <0 0x480f0000 0 0x10000>;
+			no-map;
+		};
+
+		adsp@50000000 {
+			reg = <0 0x50000000 0 0xf00000>;
+			no-map;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x000>;
+			enable-method = "psci";
+		};
+
+		cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x100>;
+			enable-method = "psci";
+		};
+
+		cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x200>;
+			enable-method = "psci";
+		};
+
+		cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x300>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2";
+		method = "smc";
+	};
+
+	clk26m: oscillator-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+		bootph-all;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+		clock-frequency = <13000000>;
+	};
+
+	reboot {
+		compatible = "wdt-reboot";
+		wdt = <&watchdog>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		bootph-all;
+
+		gic: interrupt-controller@c000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-controller;
+			#redistributor-regions = <1>;
+			reg = <0 0x0c000000 0 0x40000>, <0 0x0c040000 0 0x200000>;
+			interrupts = <1 9 4>;
+		};
+
+		watchdog: watchdog@10007000 {
+			compatible = "mediatek,mt8519-wdt", "mediatek,mt6589-wdt";
+			reg = <0 0x10007000 0 0x1000>;
+			interrupts = <0 65 4>;
+		};
+
+		uart0: serial@11002000 {
+			compatible = "mediatek,mt8519-uart", "mediatek,mt6577-uart";
+			reg = <0 0x11002000 0 0x1000>;
+			interrupts = <0 103 4>;
+			clocks = <&clk26m>;
+			clock-names = "baud";
+			clock-frequency = <26000000>;
+			bootph-all;
+		};
+
+		i2c4: i2c@11008000 {
+			compatible = "mediatek,mt8519-i2c";
+			reg = <0 0x11008000 0 0x1000>, <0 0x11000480 0 0x80>;
+			interrupts = <0 277 4>;
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		snand: snand@11018000 {
+			compatible = "mediatek,mt8519-snand";
+			reg = <0 0x11018000 0 0x1000>, <0 0x11019000 0 0x1000>;
+			reg-names = "nfi", "ecc";
+			interrupts = <0 125 4>;
+			quad-spi;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				partition@0 {
+					label = "brhgptlk_0";
+					reg = <0x00000000 0x00040000>;
+					read-only;
+				};
+
+				partition@40000 {
+					label = "reserve_0";
+					reg = <0x00040000 0x000c0000>;
+					read-only;
+				};
+
+				partition@100000 {
+					label = "brhgptlk_1";
+					reg = <0x00100000 0x00040000>;
+					read-only;
+				};
+
+				partition@140000 {
+					label = "reserve_1";
+					reg = <0x00140000 0x000c0000>;
+					read-only;
+				};
+
+				partition@200000 {
+					label = "brhgptlk_2";
+					reg = <0x00200000 0x00040000>;
+					read-only;
+				};
+
+				partition@240000 {
+					label = "reserve_2";
+					reg = <0x00240000 0x000c0000>;
+					read-only;
+				};
+
+				partition@300000 {
+					label = "brhgptlk_3";
+					reg = <0x00300000 0x00040000>;
+					read-only;
+				};
+
+				partition@340000 {
+					label = "ubi0";
+					reg = <0x00340000 0x1fac0000>;
+					read-only;
+				};
+			};
+		};
+	};
+};
