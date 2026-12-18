@@ -16,6 +16,13 @@ env -i HOME="$HOME" PATH="$PATH" \
 cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
 
+needed=$(find "$TARGET" -type f -exec readelf -d {} + 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u)
+for lib in libstdc++ libgomp; do
+	if ! printf '%s\n' "$needed" | grep -q "^$lib\.so"; then
+		find "$TARGET/lib" "$TARGET/usr/lib" -maxdepth 1 -name "$lib.so*" -exec rm -f {} +
+	fi
+done
+
 if [ -L "$TARGET/etc/dropbear" ]; then
 	rm "$TARGET/etc/dropbear"
 fi
