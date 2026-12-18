@@ -24,7 +24,8 @@ for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPU
 	CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_MT7663S=y CONFIG_CMDLINE_FORCE=y \
 	CONFIG_MEDIATEK_WATCHDOG=y CONFIG_WATCHDOG_NOWAYOUT=y CONFIG_BLK_DEV_INITRD=y \
-	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"'; do
+	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"' \
+	CONFIG_MAGIC_SYSRQ=y CONFIG_SYSCON_REBOOT_MODE=y CONFIG_OPENDOT_BOOTSTATE=y; do
 	grep -qxF "$cfg" "$KCONFIG" || fail "$cfg missing in the kernel .config"
 done
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
@@ -55,6 +56,22 @@ writable=$(printf '%s\n' "$dts" | awk '
 	in_part && /\};/ { if (!has_ro) print name; in_part = 0 }
 ')
 [ -z "$writable" ] || fail "$DTB_OUT has writable MTD partitions: $writable"
+wdt=$(printf '%s\n' "$dts" | awk '
+	/^\t*watchdog@10007000 \{$/ { in_wdt = 1; depth = 0; next }
+	!in_wdt { next }
+	/ \{$/ { if (++depth == 1) node = $1; next }
+	/^\t*\};$/ { if (depth-- == 0) exit; next }
+	depth == 1 && NF { sub(/^[ \t]+/, ""); print node " " $0 }
+')
+for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offset = <0x24>;' 'reboot-mode mask = <0x0f>;' \
+	'reboot-mode-opendot compatible = "syscon-reboot-mode";' 'reboot-mode-opendot offset = <0x24>;' \
+	'reboot-mode-opendot mask = <0xff00>;' 'reboot-mode-opendot mode-normal = <0xc000>;' \
+	'reboot-mode-opendot mode-bootloader = <0xc100>;' 'reboot-mode-opendot mode-recovery = <0xc000>;' \
+	'reboot-mode-opendot mode-charger = <0xc000>;' 'reboot-mode-opendot mode-try-a = <0xa100>;' \
+	'reboot-mode-opendot mode-try-b = <0xb100>;' 'reboot-mode-opendot status = "disabled";' \
+	'bootstate compatible = "opendot,bootstate";' 'bootstate status = "disabled";'; do
+	printf '%s\n' "$wdt" | grep -qxF "$entry" || fail "$DTB_OUT watchdog@10007000 lacks $entry"
+done
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")

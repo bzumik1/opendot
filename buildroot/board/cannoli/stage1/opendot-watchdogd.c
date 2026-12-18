@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/watchdog.h>
 #include <net/if.h>
 #include <net/route.h>
@@ -7,6 +9,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -24,6 +27,8 @@ enum {
 };
 
 static const char *const IFACE = "wlan0";
+static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/opendot,fail-count";
+static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
 static int kmsg = -1;
 
 __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
@@ -132,12 +137,73 @@ static const char *health(int proc)
 	return NULL;
 }
 
+static uint32_t read_fail_count(int sys)
+{
+	unsigned char cell[5];
+	ssize_t n;
+	int fd;
+
+	if (sys < 0)
+		return 0;
+	fd = openat(sys, FAIL_COUNT_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, cell, sizeof(cell));
+	close(fd);
+	if (n != 4)
+		return 0;
+	return (uint32_t)cell[0] << 24 | (uint32_t)cell[1] << 16 | (uint32_t)cell[2] << 8 | (uint32_t)cell[3];
+}
+
+static bool skip_driver_entry(const char *name)
+{
+	static const char *const skip[] = { ".", "..", "bind", "unbind", "uevent", "module" };
+
+	for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
+		if (strcmp(name, skip[i]) == 0)
+			return true;
+	return false;
+}
+
+static bool clear_fail_count(int sys)
+{
+	char path[NAME_MAX + sizeof("/clear_fail_count")];
+	struct dirent *entry;
+	bool cleared = false;
+	DIR *dir;
+	int drv, fd;
+
+	drv = openat(sys, BOOTSTATE_DRIVER_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (drv < 0)
+		return false;
+	dir = fdopendir(drv);
+	if (!dir) {
+		close(drv);
+		return false;
+	}
+	while (!cleared && (entry = readdir(dir))) {
+		if (skip_driver_entry(entry->d_name))
+			continue;
+		if (snprintf(path, sizeof(path), "%s/clear_fail_count", entry->d_name) >= (int)sizeof(path))
+			continue;
+		fd = openat(drv, path, O_WRONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		cleared = write(fd, "1\n", 2) == 2;
+		close(fd);
+	}
+	closedir(dir);
+	return cleared;
+}
+
 int main(void)
 {
 	int timeout = TIMEOUT_SECONDS;
-	int wdt, proc, null;
+	int wdt, proc, sys, null;
 	const char *last = "";
 	long last_healthy = 0;
+	uint32_t fail_count;
+	bool clear_pending, clear_failed = false;
 	pid_t pid;
 
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
@@ -151,6 +217,11 @@ int main(void)
 		say("cannot open /proc");
 		return 1;
 	}
+	sys = open("/sys", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (sys < 0)
+		say("cannot open /sys");
+	fail_count = read_fail_count(sys);
+	clear_pending = fail_count > 0;
 	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) != 0)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
 	ioctl(wdt, WDIOC_KEEPALIVE, 0);
@@ -187,6 +258,15 @@ int main(void)
 
 		if (!problem)
 			last_healthy = now;
+		if (!problem && clear_pending) {
+			if (clear_fail_count(sys)) {
+				say("cleared fail count %u", (unsigned int)fail_count);
+				clear_pending = false;
+			} else if (!clear_failed) {
+				say("cannot clear fail count %u, retrying while healthy", (unsigned int)fail_count);
+				clear_failed = true;
+			}
+		}
 		if (now < GRACE_SECONDS)
 			state = problem ? "starting" : "healthy";
 		else if (!problem)
