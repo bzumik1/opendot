@@ -16,6 +16,26 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+  wifi-recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox shellcheck
+      - run: |
+          set -e
+          overlay=buildroot/board/cannoli/rootfs-overlay
+          for f in $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh; do
+            sh -n "$f"
+            busybox ash -n "$f"
+          done
+          shellcheck -S warning $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh
+          SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh
+          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-recover.sh
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
