@@ -65,9 +65,8 @@ make_fit() {
 	echo "post-image: $2 $bytes bytes (limit $3)"
 }
 
-set -- "$HOST_DIR"/bin/aarch64-*-linux-musl-gcc
-[ -x "$1" ] || fail "no aarch64 musl cross compiler in $HOST_DIR/bin"
-CROSS_GCC=$1
+CROSS_GCC=$HOST_DIR/bin/aarch64-linux-gcc
+[ -x "$CROSS_GCC" ] || fail "no aarch64 cross compiler at $CROSS_GCC"
 
 set -- "$BUILD_DIR"/linux-[0-9]*/.config
 [ -f "$1" ] || fail "no kernel .config in $BUILD_DIR"
