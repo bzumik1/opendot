@@ -11,3 +11,5 @@ define OPENDOT_LINUX_ECHO64_PATCHES
 	if find $(LINUX_DIR) -name '*.rej' | grep -q .; then exit 1; fi
 endef
 LINUX_POST_EXTRACT_HOOKS += OPENDOT_LINUX_ECHO64_PATCHES
+
+$(LINUX_TARGET_CONFIGURE): | opendot-stage1

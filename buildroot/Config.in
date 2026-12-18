@@ -1,1 +1,2 @@
 source "$BR2_EXTERNAL_OPENDOT_PATH/package/opendot-mt7663-firmware/Config.in"
+source "$BR2_EXTERNAL_OPENDOT_PATH/package/opendot-stage1/Config.in"

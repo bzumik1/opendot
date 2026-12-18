@@ -43,5 +43,5 @@ docker run --rm \
 	'
 
 case " $targets " in
-*" all "*) ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram.itb" ;;
+*" all "*) ls -l "$out/build/images/cannoli-612-Image" "$out/build/images/mt8519-amazon-cannoli-ro.dtb" "$out/build/images/system-cannoli-base.sqfs" ;;
 esac
