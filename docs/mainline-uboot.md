@@ -1084,6 +1084,41 @@ Option C of Phase 6: one run on 2026-12-18, on the USB test unit only, never on 
 
 **End state.** No Amazon U-Boot and no Amazon OS is left in `uboot_a/b`, `boot_a/b` or `system_a/b`: both bootloader slots hold OpenDot U-Boot `v2026.10`, both kernel slots the Phase 5b FIT and both system slots the OpenDot SquashFS. Only the signed low-level stock firmware remains: the BROM and BL2, `tee*`, `scp*` and `mcupm*`. Which `uboot_*` BL2 itself starts is still Q5; BL2 has not yet been seen to boot `uboot_b`. **Way back:** restore the stock `ubi_uboot_b.bin` (`41081086…204f`) from the off-repo backup through the RAM flasher, with the same gate.
 
+### 3.16 Trial reachability gate and genuine watchdog fallback (2026-12-18 `[P]`)
+
+One run on 2026-12-18, on the USB test unit only, never on `echo1`, with PR #22's supervisor (section 5.5). Both `uboot_*` hold the OpenDot U-Boot of section 3.12. Six writes in four RAM flasher sessions, each through a gate that allowlists `boot_a`, `boot_b` and `cache` with fixed image hashes and refuses a `boot_*` write unless both `cache` copies name the other slot as active; every write passed its readback, `upd_marker` 0 and `corrupted` 0. Approved by Jakub; plan reviewed by `reviewer` and `risk-reviewer`.
+
+**Images.** FIT_NEW: PR #22's CI kernel (head `a9b18fe`) with the RO DTB of PR #14 (`5a002bbf…`), packed as in section 3.14 (`0279cfc3…`, 5,697,536 B); its built-in initramfs holds the new supervisor and a `stage1/init` identical to the repository's. FIT_HANG (`675510c6…`, 25,132 B): the same FIT layout and DTB, but `kernel-1` is a 4 KiB arm64 Image whose first instruction is `b .`, so it spins right after `bootm`, before the kernel and its watchdog driver. Records `a`/`b` with flags 0x07 and `max_fail` 3.
+
+**Timing reference.** `busybox reboot -f` from NAND Linux to the next USB gadget: 11 and 12 s; a cold power-on to the gadget: 10 s. U-Boot's watchdog is 15 s (`CONFIG_WATCHDOG_TIMEOUT_MSECS`), so a hang that it ends adds at least 15 s plus a second BL2 and U-Boot pass; a `bootm` that returned would add only that pass (its `; reset`).
+
+| Test | Setup and trigger | Result | Evidence |
+|---|---|---|---|
+| S1 | `boot_a` ← FIT_NEW (record `b`, seq 4) | `ab-dryrun` `slot=b rec=4 fc=0 fit=ok`; cold boot `b normal seq=4` | [P] |
+| R1 | `reboot try-a`; the Mac logs in over SSH and creates `/run/opendot/reachable` | `a trial trial=1`; `confirmed at 26 s`; still on `a` at 435 s of uptime; `reboot` → `b normal fc=0` | [P] |
+| R2 ×3 | `reboot try-a`; no confirmation (run 3: only a key the board rejects, refused 6 times) | each: `trial not confirmed by 300 s, not feeding` at 301 s, reset at about 320 s of uptime with no `reboot`/`sysrq` line in the pstore console, then `b trial-failed trial=0 fc=0 seq=4` | [P] 3/3 |
+| R3 | `reboot try-a`, confirmed, then `kill -STOP` of the supervisor | reset about 30 s after its last feed (`NOWAYOUT`), `b trial-failed fc=0` | [P] |
+| S2 | `cache` ← `a` seq 5 (commit after R1), then `boot_b` ← FIT_HANG | `ab-dryrun` `slot=a rec=5 fit=ok`; cold boot `a normal seq=5`, `committed boot` | [P] |
+| H1 ×3 | `reboot try-b` onto FIT_HANG | gadget 37 s after the command each time (reference 11–12 s), then `a trial-failed trial=0 fc=0 seq=5` | [P] 3/3 |
+| S3 | `cache` ← `b` seq 6 (the hanging slot committed) | `ab-dryrun` `slot=b rec=6 fc=0 fit=ok` | [P] |
+| H2 | cold power-on, no command | three watchdog resets in U-Boot, then `a fallback trial=0 fc=3 seq=6`; gadget 83 s after power-on (cold reference 10 s, so about 24 s per hang); `cleared fail count 3` at 611 s of uptime, 600 s after `network up` | [P] |
+| S4 | `cache` ← `a` seq 7, then `boot_b` ← FIT_NEW | `ab-dryrun` `slot=a rec=7 fc=0 fit=ok`; two cold boots `a normal fc=0 seq=7` | [P] |
+| E3 | `reboot try-b` onto FIT_NEW with PR #20's system, confirmed | `b trial trial=1 seq=7`, `confirmed at 26 s`, still up at 433 s; `reboot` → `a normal fc=0 seq=7` | [P] |
+| C1a | `sysrq b` on the committed slot `a` | `a normal fc=1 seq=7`, `committed boot`; `cleared fail count 1` at 611 s of uptime, 600 s after `network up` | [P] |
+| C1b | access point made unreachable on the board: network pointed at an SSID that does not exist, `reassociate`, 900 s, then `reconfigure` back (all three `wpa_cli` calls returned `OK`); watched over the USB console | same `boot_id` from 640 s to past 2000 s of uptime, no reset; `network lost` at 701 s, never `not feeding`; `wpa_supplicant`, `udhcpc` and `dropbear` kept running | [P] for the supervisor |
+
+**Power cut during C1 [P].** The plug was switched off by accident about 480 s into the first C1 run (NAND Linux, UBI read-only, no write in progress). After power-on: `a normal fc=0 seq=7`, `ro_mode` 1, 2027 good PEBs, 0 bad, 0 corrupted, every volume `corrupted` 0 and `upd_marker` 0. C1 was then run again from the start; the interrupted run does not count.
+
+**Wi-Fi did not come back after the simulated outage (cause not established).** After `reconfigure` the real network was configured again and not disabled, but `wpa_state` stayed `SCANNING` with an empty `scan_results`, not even the real access point, for more than 15 minutes; `wlan0` kept its old address and route. The simulation itself completed, so this is the Wi-Fi stack (MT7663 driver or firmware, or `wpa_supplicant`), not the test. It is the case the one-reboot rule of section 5.5 is for; see NET_LOST below. Whether a real access-point outage leaves the stack in the same state is not known.
+
+**NET_LOST [P].** Left alone, watched over the USB console every 2 minutes: `wpa_state` stayed `SCANNING` in all 18 samples, so Wi-Fi did not come back by itself. At 4305.8 s of uptime the pstore console shows `network lost for 3600 s, rebooting once`, then `reboot: Restarting system` (an orderly reboot through the notifiers, no `sysrq`, no watchdog). The next boot was `a normal trial=0 fc=0 seq=7` (`C0`, not counted), associated after 6 s with a lease, address and default route, and SSH worked. The rule worked; Wi-Fi recovering without a reboot did not.
+
+**Watchdog behaviour versus the Wi-Fi fault.** Everything the supervisor and Design A had to do was shown: trials fall back unless confirmed (R2, R3), hangs before the kernel fall back by U-Boot's watchdog (H1, H2), the committed slot is not reset by a lost network (C1b), `FAIL_COUNT` is cleared only after 600 s of network (C1a, H2), and a stack that stays down is rebooted once after an hour (NET_LOST). The scan that never finds an access point again after a long scan for a missing SSID is a separate, unexplained Wi-Fi fault: on `echo1` under the stock loader, that orderly reboot returns to TECHO5.
+
+**End state.** `uboot_a` = `uboot_b` unchanged; `boot_a` = `boot_b` = FIT_NEW; `system_a` = PR #14, `system_b` = PR #20; `cache` = `a`, seq 7. Way back: a RAM flasher session writes `boot_b` ← the Phase 5b FIT, `cache` ← `b` seq 4, then `boot_a` ← the Phase 5b FIT (in that order, so the active slot always boots).
+
+**Not shown for `echo1`.** The stock loader path (no `/chosen`, trial semantics on every OpenDot boot); whether anything arms a watchdog at kernel entry under the stock loader (H1 and H2 show only OpenDot U-Boot's own watchdog); a confirmation by Home Assistant; a real access-point outage, DHCP lease expiry, and the cause of the Wi-Fi fault above. Linux still cannot commit a record (`cache` is written only by the USB flasher).
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]
