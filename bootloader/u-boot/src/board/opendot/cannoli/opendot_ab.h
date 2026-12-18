@@ -119,6 +119,7 @@ enum od_slot od_other(enum od_slot slot);
 void od_decide(const struct od_inputs *in, struct od_decision *out);
 void od_load_failed(struct od_decision *d);
 const char *od_reason_name(enum od_reason reason);
+const char *od_action_name(enum od_action action);
 char od_slot_letter(enum od_slot slot);
 
 #endif

@@ -139,6 +139,13 @@
 		bootph-all;
 	};
 
+	i2c_pwr_src: oscillator-i2c-pwr {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <124800000>;
+		clock-output-names = "univpll3_d4";
+	};
+
 	timer {
 		compatible = "arm,armv8-timer";
 		interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
@@ -187,7 +194,10 @@
 			compatible = "mediatek,mt8519-i2c";
 			reg = <0 0x11008000 0 0x1000>, <0 0x11000480 0 0x80>;
 			interrupts = <0 277 4>;
+			clocks = <&i2c_pwr_src>, <&clk26m>;
+			clock-names = "main", "dma";
 			clock-div = <1>;
+			clock-frequency = <100000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 		};

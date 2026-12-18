@@ -30,6 +30,7 @@
 #define OD_BOOTIMG_VERSION_OFF 0x28
 #define OD_BOOTIMG_HDR_MIN 0x2c
 #define OD_BOOTIMG_VERSION_MAX 2
+#define OD_AB_FAIL_COUNT_MAX 15
 
 enum od_i2c_pwr_parent {
 	OD_I2C_PWR_CLK26M,
@@ -68,5 +69,9 @@ bool od_oem_token(const char *cmd, const char *name, const char **arg);
 bool od_no_args(const char *arg);
 uint64_t od_mtk_pll_hz(uint32_t con1);
 uint32_t od_i2c_pwr_hz(uint32_t clk_cfg, uint32_t univpll_con1);
+bool od_fmt_ab(char *buf, char slot, const char *action, bool record_valid,
+	       uint32_t seq, unsigned int fail_count, int fit_rc);
+bool od_parse_ab_chosen(const char *arg, char *slot, uint8_t *fail_count);
+bool od_fmt_ab_chosen(char *buf, char slot, uint8_t fail_count);
 
 #endif
