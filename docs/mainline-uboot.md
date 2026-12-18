@@ -367,9 +367,9 @@ The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boo
   6. release INFRA bus protection, step 2 then step 1, through `0x430`, polling `0x428`.
 
   Each wait times out after 1 s. It does not write `SPM_EN` or any DCM register. Mainline's `mtk-power-domain.c` was rejected because it does both, and it sets an unknown bit in infracfg `0x10`.
-- Patch `0005`: when `mediatek,force-vbus` is set, `mtu3_regs_init()` also clears `SSUSB_U2_PORT_OTG_SEL`, as echo64 Linux patch 0001 does. Mainline's `ssusb_set_force_mode()` only forces `IDDIG`, so the port could otherwise stay under the OTG controller [A].
+- Patch `0005`: when `mediatek,force-vbus` is set, `mtu3_regs_init()` also clears `SSUSB_U2_PORT_OTG_SEL`, as echo64 Linux patch 0001 does. The clear sits in the existing `force_vbus` branch, before `VBUS_FRC_EN | VBUS_ON` are set, the order of Linux's `ssusb_set_force_vbus()`. Mainline's `ssusb_set_force_mode()` only forces `IDDIG`, so the port could otherwise stay under the OTG controller [A].
 - Patch `0006`: builds `clk-mt8519.c` under `TARGET_MT8519` and adds `MT8519_POWER_DOMAIN`.
-- `src/board/opendot/cannoli/telemetry.c` and `telemetry.h`: built only with `USB_FUNCTION_FASTBOOT`. The other two builds do not link them.
+- `src/board/opendot/cannoli/telemetry.c` and `telemetry.h`: built only with `USB_FUNCTION_FASTBOOT`. The other two builds do not link them. `telemetry.c` also adds the `opendot_telem` command that `bootcmd` uses to mark stages `c` and `f`.
 
 **Read-only by construction.**
 - The fragment turns off `MTK_SPI_NAND` and `MTD_UBI`, as `ram-bringup.config` does. The board code then only logs the decision it would take.
@@ -379,18 +379,20 @@ The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boo
 - `MMC=y` comes from the Phase 0 defconfig. The DT has no MMC controller.
 
 **Boot flow.**
-- `BOOTDELAY=2`, with `bootcmd` set to `fastboot usb 0; reset`.
+- `BOOTDELAY=-2` and `AUTOBOOT_KEYED=y` without `AUTOBOOT_KEYED_CTRLC`, with `bootcmd` set to `opendot_telem bootcmd; fastboot usb 0; opendot_telem post-usb; reset`.
 - Fastboot runs until the host sends `continue` or `reboot`, or until a `fastboot boot` fails. `fastboot boot` runs `bootm` on the buffer at `0x47000000` (`FASTBOOT_BUF_SIZE` 16 MiB), so a RAM Linux FIT of up to 16 MiB boots straight from USB.
 - `; reset` turns every way out of fastboot into a warm reset, never a power-off, so the record below survives for the next RAM boot.
 - The buffer is echo64's stock-U-Boot fastboot window. Gate 5 checks it against every other OpenDot window, `reserved-memory` and DRAM.
-- **Floating RX [A].** If UART0 RX floats on the unwired unit, stray input could stop autoboot and leave U-Boot at a prompt with no USB. If the device never enumerates, test this first. The fix would be `AUTOBOOT_KEYED` with a stop string.
+- **No serial abort.** UART0 RX is not wired on the USB test unit and may float [A]. With `BOOTDELAY=2`, any stray byte would stop autoboot and leave U-Boot at a prompt with no USB. The prompt keeps feeding the watchdog (`WATCHDOG_AUTOSTART`), so the unit would sit there silently with trail `il`, which looks like a USB failure. Two settings close that path:
+  - `BOOTDELAY=-2` runs `bootcmd` at once and never reads the console for an abort key, so no stop string is needed.
+  - `AUTOBOOT_KEYED=y` without `AUTOBOOT_KEYED_CTRLC` makes autoboot run `bootcmd` with Ctrl-C checking off. Without it, a stray `0x03` would end `fastboot usb 0` through `ctrlc()`, and the simple command parser would then skip the rest of `bootcmd`, `reset` included, which again leaves a silent prompt.
 
 **USB identity.**
 - VID/PID `0x18d1`/`0x4ee0`: the generic fastboot IDs, which host `fastboot` accepts. MediaTek's `0x0e8d` is avoided because BROM and preloader tools match it.
 - `product` is `cannoli`.
 - `serialno` (and the USB iSerial) is the constant `opendot-phase1`, never the device's serial.
 
-**`fastboot getvar` variables.** Fastboot answers `getvar X` from the environment variable `fastboot.X` first. `od_telemetry_late()` sets these at the start of `board_late_init()`, which runs before `bootcmd`:
+**`fastboot getvar` variables.** Fastboot answers `getvar X` from the environment variable `fastboot.X` first. `od_telemetry_late()` sets these at the start of `board_late_init()`, which runs before `bootcmd`. The three `opendot-usb-*` variables are read again and rewritten at stages `g` and `f` (below), so `getvar` returns the values read when the gadget bound, after `mtu3` was probed, SSUSBX powered on and the USB clocks enabled:
 
 | Variable | Value |
 |---|---|
@@ -403,7 +405,7 @@ The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boo
 | `opendot-wdt-sta` | `WDT_STA` (`0x1000700C`) |
 | `opendot-nonrst-reg` | `NONRST_REG` (`0x10007020`) |
 | `opendot-nonrst-reg2` | `NONRST_REG2` (`0x10007024`) |
-| `opendot-usb-spm` | SPM `0xEEC`, `0xEF0` and `0xE3C`, after SSUSBX power-on |
+| `opendot-usb-spm` | SPM `0xEEC`, `0xEF0` and `0xE3C` |
 | `opendot-usb-infra` | infracfg_ao `0x090`, `0x0D8` and `0x428` (gate status banks 2 and 6, bus protection) |
 | `opendot-usb-top` | topckgen `0x090`, `0x104` and `0x360` |
 | `opendot-telemetry` | `0x444f0100` |
@@ -419,21 +421,31 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
 - **Format:** ASCII lines `key value`, zero-padded to 1 KiB:
   - the first line is `opendot-telemetry 1`;
   - then `boot`, `stage`, `trail`, `build`, `el`, `cntfrq`, `dram`, `relocaddr`, `wdt_sta`, `nonrst_reg` and `nonrst_reg2`;
-  - after `board_late_init()` starts, also `usb_spm`, `usb_infra` and `usb_top`;
+  - from stage `l` on, also `usb_spm`, `usb_infra` and `usb_top`, as last read (stages `l`, `g` and `f`);
   - then `prev_trail`, `prev_wdt_sta`, `prev_nonrst_reg` and `prev_nonrst_reg2` (`-` with no valid previous record);
   - the last line is `crc32 %08x`, the zlib CRC-32 of every byte before that line.
 - **Stages:** each one rewrites the record and flushes the data cache to memory. The trail grows by one letter per stage, at most 15 letters:
   - `i`: `board_init()`;
-  - `l`: `board_late_init()`, with the USB registers;
-  - `g`: `g_dnl_bind_fixup()`, which runs when the fastboot gadget binds;
+  - `l`: `board_late_init()`. The USB registers are read before `mtu3` is probed, so they show SSUSBX and the USB clocks as BL2 left them;
+  - `c`: `opendot_telem bootcmd`, the first command of `bootcmd`;
+  - `g`: `g_dnl_bind_fixup()`, which runs when the fastboot gadget binds. `mtu3` has been probed by then, so SSUSBX is on and the USB clocks are enabled. The USB registers are read again;
+  - `f`: `opendot_telem post-usb`, after `fastboot usb 0` returns or fails. The USB registers are read again, so the record keeps their state after the attempt even when `mtu3` never bound;
   - `b`: `board_prep_linux()`, just before `bootm` jumps to Linux.
 - **Previous boot:** on the next boot, a record with a valid magic and CRC raises `boot` by one and becomes the `prev_*` fields.
 - **Reading it:** from RAM Linux, for example `dd if=/dev/mem bs=256 skip=$((0x444f0100 / 256)) count=4`. This needs `/dev/mem` access to a `no-map` region [A].
 - **Interpreting the trail:**
-  - `il` without `g`: USB failed to come up;
-  - `ilg` and no Linux: the gadget bound, but no host talked to it, or `fastboot boot` failed;
-  - `ilgb`: Linux was entered.
+  - `il`: `bootcmd` never ran;
+  - `ilc`: U-Boot hung inside `fastboot usb 0` before the gadget bound;
+  - `ilcf`: `fastboot usb 0` failed before the gadget bound (`mtu3`, T-PHY or SSUSBX), and `usb_*` hold the registers after the attempt;
+  - `ilcg` and no Linux: the gadget bound, but no host talked to it, or the host sent `reboot`, or `fastboot boot` failed. The last two reset from inside fastboot, so they never reach `f`;
+  - `ilcgf`: fastboot returned after the host sent `continue`;
+  - `ilcgb`: Linux was entered.
 - `TOPRGU` registers are only read.
+
+**Bench notes, 2026-12-18 [P].** A read-only observation on a stock Echo Dot 5 with only the three USB pads wired (`GND`, `D−`, `D+`, no 5 V), power-cycled through a smart plug and watched from an Apple Silicon Mac:
+- A CDC-ACM port (`/dev/cu.usbmodem*`) appears about 5.06 s after power-on and stays for about 570 ms (±80 ms).
+- No USB device is enumerated after stock Fire OS has finished booting.
+- On macOS (Darwin 27), `ioreg -p IOUSB` does not list `idVendor` and `idProduct`. `ioreg -p IOService -r -c IOUSBHostDevice -l` does, and gives the VID:PID.
 
 **Assumptions [A], to settle on hardware:**
 - BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates.

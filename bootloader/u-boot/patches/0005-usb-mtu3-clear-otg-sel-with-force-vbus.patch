@@ -1,14 +1,20 @@
 diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
-index f296a72c..e44366fa 100644
+index f296a72c..368a44f1 100644
 --- a/drivers/usb/mtu3/mtu3_core.c
 +++ b/drivers/usb/mtu3/mtu3_core.c
-@@ -614,6 +614,9 @@ static void mtu3_regs_init(struct mtu3 *mtu)
- 
+@@ -615,10 +615,13 @@ static void mtu3_regs_init(struct mtu3 *mtu)
  	mtu3_set_speed(mtu, mtu->max_speed);
  	ssusb_set_force_mode(mtu->ssusb, MTU3_DR_FORCE_DEVICE);
-+	if (mtu->force_vbus)
+ 
+-	if (mtu->force_vbus)
++	if (mtu->force_vbus) {
 +		mtu3_clrbits(mtu->ippc_base, SSUSB_U2_CTRL(0),
 +			     SSUSB_U2_PORT_OTG_SEL);
- 
- 	if (mtu->force_vbus)
  		mtu3_setbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
+-	else	/* vbus detected by HW */
++	} else {	/* vbus detected by HW */
+ 		mtu3_clrbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
++	}
+ }
+ 
+ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)

@@ -58,7 +58,7 @@
 
 	ssusb: usb@11211000 {
 		compatible = "mediatek,mt8519-mtu3", "mediatek,mtu3";
-		reg = <0 0x11211000 0 0x2dff>, <0 0x11213e00 0 0x100>;
+		reg = <0 0x11211000 0 0x2e00>, <0 0x11213e00 0 0x100>;
 		reg-names = "mac", "ippc";
 		interrupts = <0 96 4>;
 		phys = <&u2port0 3>, <&u2port1 3>;

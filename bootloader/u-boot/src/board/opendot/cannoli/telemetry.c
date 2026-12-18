@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <command.h>
 #include <cpu_func.h>
 #include <env.h>
 #include <g_dnl.h>
@@ -237,11 +238,8 @@ void od_telemetry_init(void)
 	       od_tel.boot, od_tel.prev_trail);
 }
 
-void od_telemetry_late(void)
+static void od_tel_usb_stage(const char *stage, char mark)
 {
-	char buf[OD_TEL_VALUE_MAX];
-	const char *delay = env_get("bootdelay");
-
 	od_tel.usb_spm[0] = od_read(OD_SPM + 0xeec);
 	od_tel.usb_spm[1] = od_read(OD_SPM + 0xef0);
 	od_tel.usb_spm[2] = od_read(OD_SPM + 0xe3c);
@@ -252,6 +250,17 @@ void od_telemetry_late(void)
 	od_tel.usb_top[1] = od_read(OD_TOPCKGEN + 0x104);
 	od_tel.usb_top[2] = od_read(OD_TOPCKGEN + 0x360);
 	od_tel.usb_read = true;
+
+	od_tel_env_triple("opendot-usb-spm", od_tel.usb_spm);
+	od_tel_env_triple("opendot-usb-infra", od_tel.usb_infra);
+	od_tel_env_triple("opendot-usb-top", od_tel.usb_top);
+	od_tel_stage(stage, mark);
+}
+
+void od_telemetry_late(void)
+{
+	char buf[OD_TEL_VALUE_MAX];
+	const char *delay = env_get("bootdelay");
 
 	snprintf(buf, sizeof(buf), "%u", od_tel.el);
 	od_tel_env("opendot-el", buf);
@@ -264,9 +273,6 @@ void od_telemetry_late(void)
 	od_tel_env_hex("opendot-wdt-sta", od_tel.wdt_sta);
 	od_tel_env_hex("opendot-nonrst-reg", od_tel.nonrst_reg);
 	od_tel_env_hex("opendot-nonrst-reg2", od_tel.nonrst_reg2);
-	od_tel_env_triple("opendot-usb-spm", od_tel.usb_spm);
-	od_tel_env_triple("opendot-usb-infra", od_tel.usb_infra);
-	od_tel_env_triple("opendot-usb-top", od_tel.usb_top);
 	od_tel_env_hex("opendot-telemetry", OD_TELEMETRY_ADDR);
 	od_tel_env("opendot-prev-trail", od_tel.prev_trail);
 	od_tel_env("opendot-bootdelay", delay ? delay : "-");
@@ -274,12 +280,12 @@ void od_telemetry_late(void)
 	od_tel_env("product", OD_TEL_PRODUCT);
 	env_set("serial#", OD_TEL_SERIAL);
 
-	od_tel_stage("late", 'l');
+	od_tel_usb_stage("late", 'l');
 }
 
 int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
 {
-	od_tel_stage("gadget", 'g');
+	od_tel_usb_stage("gadget", 'g');
 
 	return 0;
 }
@@ -288,3 +294,24 @@ void board_prep_linux(struct bootm_headers *images)
 {
 	od_tel_stage("linux", 'b');
 }
+
+static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
+			    char *const argv[])
+{
+	if (argc != 2)
+		return CMD_RET_USAGE;
+
+	if (!strcmp(argv[1], "bootcmd"))
+		od_tel_stage("bootcmd", 'c');
+	else if (!strcmp(argv[1], "post-usb"))
+		od_tel_usb_stage("post-usb", 'f');
+	else
+		return CMD_RET_USAGE;
+
+	return CMD_RET_SUCCESS;
+}
+
+U_BOOT_CMD(opendot_telem, 2, 0, do_opendot_telem,
+	   "record an OpenDot telemetry stage",
+	   "bootcmd - bootcmd has started\n"
+	   "opendot_telem post-usb - fastboot usb has returned; re-read the USB registers");
