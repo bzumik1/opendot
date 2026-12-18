@@ -8,6 +8,9 @@ on:
       - Cargo.toml
       - Cargo.lock
       - tools/build-image.sh
+      - tools/build-fit.sh
+      - tools/check_boot_a.py
+      - tools/test_check_boot_a.py
       - .github/workflows/image.yml
 permissions:
   contents: read
@@ -39,6 +42,17 @@ jobs:
           cd out/build/images
           sha256sum -c SHA256SUMS
           ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs
+      - name: Validate the unsigned FIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y swig
+          python3 -m venv "$RUNNER_TEMP/fit"
+          . "$RUNNER_TEMP/fit/bin/activate"
+          pip install pylibfdt==1.7.2.post2
+          images=out/build/images
+          fit=$images/cannoli-612-unsigned.itb
+          python tools/check_boot_a.py "$fit" --image "$images/cannoli-612-Image" --dtb "$images/mt8519-amazon-cannoli-ro.dtb"
+          python -B tools/test_check_boot_a.py "$fit"
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli
@@ -46,6 +60,7 @@ jobs:
             out/build/images/cannoli-612-Image
             out/build/images/mt8519-amazon-cannoli-ro.dtb
             out/build/images/system-cannoli-base.sqfs
+            out/build/images/cannoli-612-unsigned.itb
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7

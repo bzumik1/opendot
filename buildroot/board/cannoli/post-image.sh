@@ -8,7 +8,6 @@ BOARD=cannoli
 IMAGE_OUT=$BINARIES_DIR/$BOARD-612-Image
 DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ro.dtb
 SQFS_OUT=$BINARIES_DIR/system-$BOARD-base.sqfs
-MAX_BOOT_A_BYTES=12697600
 MAX_SQFS_BYTES=$((24 * 1024 * 1024))
 
 fail() {
@@ -56,14 +55,7 @@ writable=$(printf '%s\n' "$dts" | awk '
 ')
 [ -z "$writable" ] || fail "$DTB_OUT has writable MTD partitions: $writable"
 
-image_bytes=$(stat -c %s "$IMAGE_OUT")
-dtb_bytes=$(stat -c %s "$DTB_OUT")
-total=$((image_bytes + dtb_bytes))
-[ "$total" -le "$MAX_BOOT_A_BYTES" ] ||
-	fail "Image and DTB are $total bytes, more than the $MAX_BOOT_A_BYTES bytes the loader reads from boot_a"
-echo "post-image: $IMAGE_OUT $image_bytes bytes"
-echo "post-image: $DTB_OUT $dtb_bytes bytes"
-echo "post-image: Image + DTB $total bytes, $((MAX_BOOT_A_BYTES - total)) bytes left for the boot_a packaging (limit $MAX_BOOT_A_BYTES)"
+PATH="$HOST_DIR/bin:$PATH" "$BOARD_DIR/../../../tools/build-fit.sh" "$BINARIES_DIR"
 
 cp "$BINARIES_DIR/rootfs.squashfs" "$SQFS_OUT"
 [ "$(head -c 4 "$SQFS_OUT")" = hsqs ] || fail "$SQFS_OUT is not SquashFS"
@@ -73,5 +65,5 @@ echo "post-image: $SQFS_OUT $sqfs_bytes bytes (limit $MAX_SQFS_BYTES)"
 
 (
 	cd "$BINARIES_DIR"
-	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" > SHA256SUMS
+	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" cannoli-612-unsigned.itb > SHA256SUMS
 )

@@ -7,21 +7,20 @@
 | `cannoli-612-Image` | arm64 Linux 6.12.120 `Image` with the stage-1 initramfs built in (zstd) | the kernel of the `boot_a` image |
 | `mt8519-amazon-cannoli-ro.dtb` | echo64's `mt8519-amazon-cannoli` DTB with every MTD partition `read-only` | the DTB of the `boot_a` image |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
+| `cannoli-612-unsigned.itb` | unsigned U-Boot FIT containing the kernel and read-only DTB | offline validation only |
 
-`SHA256SUMS` lists all three. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
+`SHA256SUMS` lists all four files. The [FIT packaging and checks](boot-a-check.md) enforce the 12,697,600-byte limit on the complete file, including metadata and padding. Loader acceptance and recovery remain unverified.
 
-Nothing here has run on an Echo yet.
+### Proposed first start on `echo1`
 
-### The first start on `echo1`
-
-`echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons starts TECHO5:
+The plan depends on TECHO5 remaining the default in slot B and a one-time selection of slot A. The intended reset paths below still need hardware tests. A reset by itself does not prove a return to TECHO5.
 - stage 1 logs to the kernel log and runs `reboot -f` on any error (no rescue shell, nothing waits for USB);
 - a supervisor started by stage 1 feeds the hardware watchdog for 180 s, then only while `wlan0` is up with carrier, an IPv4 address and a default route and something listens on TCP port 22, with 60 s of tolerance; when it stops feeding, the board resets about 30 s later, and `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
 - a kernel panic resets after 5 s (`panic=5`).
 
-The watchdog cannot tell a fault on the board from one on the network: an access point that is away for more than 60 s after the grace period (a router restart or update) also resets the board into TECHO5 and ends the trial.
+The watchdog cannot tell a fault on the board from one on the network: an access point that is away for more than 60 s after the grace period (a router restart or update) is expected to trigger a reset.
 
-The remaining way back is Jakub cutting the power, for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
+A power cycle may be necessary for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. OpenDot does not write NAND at all: the DTB marks every partition read-only, so UBI attaches read-only (see below). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
 
