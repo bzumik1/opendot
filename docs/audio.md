@@ -1,6 +1,6 @@
 # Audio output
 
-Speaker playback and volume on `cannoli` with the MAX98396 amplifier (`echo1` and the USB bench unit), offline work for #21 "Audio out". Nothing here has played a sound on any Echo yet; the bench procedure at the end is the next step and runs only after its own review.
+Speaker output on `cannoli` with the MAX98396 amplifier (`echo1` and the USB bench unit), offline work for #21 "Audio out". **Speaker playback is disabled in this image**: the kernel refuses every PCM that would reach the amplifier until a later, separately reviewed change enables it (conditions below). Nothing here has run on any Echo.
 
 ## What was already there
 
@@ -10,107 +10,134 @@ Everything below comes unchanged from echo64 (`buildroot/board/cannoli/echo64/`,
 |---|---|---|
 | MT8519 AFE (memory interfaces, ETDM, interconnect) | `sound/soc/mediatek/mt8519/mt8519-afe-pcm.c` | built in (`SND_SOC_MT8519`) |
 | `mendocino` machine driver, card `mt-snd-card` | `sound/soc/mediatek/mt8519/mendocino.c` | built in (`SND_SOC_MT8519_MENDOCINO`), selects `SND_SOC_MAX98396` |
-| MAX98396 codec driver | mainline `sound/soc/codecs/max98396.c` of 6.12.120 | built in |
+| MAX98396 codec driver | mainline `sound/soc/codecs/max98396.c` of 6.12.120 | built in, `REGCACHE_RBTREE` |
 | Amplifier node `max98396@38` on `i2c3`, reset GPIO 46, supplies from `mt6395_vio18` | `mt8519-amazon-cannoli.dts` | `disabled`, enabled by `cannoli-board-probe` when the chip answers |
 | `/sound`: `etdm2-out` → `max98396-aif1`, fixed I2S 96 kHz, 32 bit, 2 channels (`etdm2-out-force-on`) | `mt8519-amazon-cannoli.dts` | enabled by `cannoli-board-probe` |
 | `alsa-utils`: `amixer`, `aplay`, `arecord`, `alsactl` | `opendot_cannoli_defconfig` | no ALSA init script, `/var/lib/alsa` empty |
 
-The bench unit's Phase 5b boot log (`full-os-dmesg.log`, 2026-12-18) shows the probe working on this board: `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, `ALSA device list: #0: mt-snd-card`. `echo1` has the same SKU (MAX98396 at `3-0038` under Fire OS, `research/echo1-inventory.md` on the Mac). No PCM was ever opened.
+The bench unit's Phase 5b boot log (`full-os-dmesg.log`, 2026-12-18) shows the probe on this board: `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, `ALSA device list: #0: mt-snd-card`. `echo1` has the same SKU (MAX98396 at `3-0038` under Fire OS, `research/echo1-inventory.md` on the Mac); its revision is not recorded. No PCM was ever opened.
 
-Playback goes `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outputs `O04`/`O05` → `ETDM2_OUT` → MAX98396. The MAX98396's output stage is the DAPM widget `Amp Enable` on the `HiFi Playback` stream: it is powered only while a PCM plays through it.
+Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outputs `O04`/`O05` → back end `ETDM2_OUT` → MAX98396. The output stage is the DAPM widget `Amp Enable` (`AMP_EN`, R20AF bit 0) on the codec's `HiFi Playback` stream; its `POST_PMU` event sets `GLOBAL_EN` (R210F bit 0) and its `PRE_PMD` event clears it. ASoC powers it only after the back end's `prepare` has succeeded (`__soc_pcm_prepare()`: link `prepare` before `snd_soc_dapm_stream_event()`).
 
 ## What was missing
 
-1. **Safe levels.** `max98396_probe()` resets the chip, and the reset values are the loudest digital setting: `Digital Volume` (R2090) `0x00` is 0 dB, and `Speaker Volume` (R2091) `0x0B` is +15 dB of the +4 to +21 dB analog path. Nothing lowered them, and nothing capped them, so the first `aplay` would have played at 0 dB digital, +15 dB analog.
-2. **The playback route.** The AFE switches `O04 I40 Switch` and `O05 I41 Switch` (`AFE_CONN4_1` bit 8, `AFE_CONN5_1` bit 9) are 0 after the driver loads, so `DL2` has no path to `ETDM2_OUT`. echo64 sets AFE switches from its own daemons (`mic/echo_mic_hw.c` sets `O30 I40`/`O31 I41` for its echo reference); OpenDot ships none of them (decision of 2026-12-18 on #1: bare image, no `echod`, no echo64 `dsp/` or `mic/`).
+1. **Safe levels.** `max98396_probe()` resets the chip, and the reset values are the loudest digital setting: `Digital Volume` (R2090) `0x00` is 0 dB, and `Speaker Volume` (R2091) `0x0B` is +15 dB of the +4 to +21 dB analog path. Nothing lowered or capped them.
+2. **A check of the chip itself.** The codec's registers sit behind a regmap cache, so `amixer` and every ASoC read show what the kernel last wrote, not what the chip holds. A chip that reset itself (brown-out, a reset pulse) would be at 0 dB while ALSA still shows the safe values.
+3. **The playback route.** The AFE switches `O04 I40 Switch` and `O05 I41 Switch` (`AFE_CONN4_1` bit 8, `AFE_CONN5_1` bit 9) are 0 after the driver loads. echo64 sets AFE switches from its own daemons (`mic/echo_mic_hw.c`); OpenDot ships none of them (decision of 2026-12-18 on #1: bare image).
 
 ## What this change adds
 
-### Kernel: limits from the device tree (`0002`)
+### Kernel patch `0002`
 
-`buildroot/patches/linux/0002-asoc-mt8519-mendocino-opendot-control-limits.patch` gives the `mendocino` card a `late_probe`. ASoC calls it after every component has probed (so the codec's controls exist) and before `snd_card_register()`, so no ALSA client can open the card before it has run. For each entry of three parallel properties on `/sound` it:
-1. looks the control up by name (`snd_soc_card_get_kcontrol()`);
-2. sets `platform_max` with `snd_soc_limit_volume()`, which also clips the current value;
-3. writes the initial value and reads it back, after checking that the control is an integer or boolean control whose range now reads `0..max`.
+`buildroot/patches/linux/0002-asoc-mt8519-mendocino-opendot-control-limits.patch` adds to echo64's `mendocino.c`:
 
-Any failure (a missing or malformed property list, a control that is not there, a value that does not read back) fails `late_probe`, so the card is not registered at all: no playback rather than playback without limits. Without the properties, the driver behaves as echo64's.
+**`late_probe`**, which ASoC runs after every component has probed and before `snd_card_register()`, so before any ALSA client can open the card. Any failure below fails it, and the card is not registered at all (no playback and no capture, rather than an amplifier without limits):
+1. `/sound` must carry `opendot,control-names`, `opendot,control-initial` and `opendot,control-max` of equal length (1 to 8 entries) and `opendot,amp-registers`. **Missing properties are an error**: a DTB without them gives no card.
+2. Each named control must be a mono single-register control (`snd_soc_info_volsw`/`get_volsw`/`put_volsw`, `min` 0, no sign bit), and all of them must belong to one component with a regmap: the amplifier.
+3. Per control: `snd_soc_limit_volume()` sets the cap and clips; the control must then report the range `0..cap`; the initial value is written (an I2C error is returned as the error); a write of `cap + 1` through the same `put` an ALSA write takes must be refused with `EINVAL`; the value must read back as the initial one.
+4. Every control is then read **from the chip** with `regmap_read_bypassed()` (under the regmap lock, cache untouched) and must equal both the cached value and its initial value.
+5. Each `opendot,amp-registers` triplet (register, mask, value) is read from the chip the same way and must match. The DTS asks for the revision R21FF `0x41` (the bench unit's), `AMP_EN` 0 and `GLOBAL_EN` 0.
+6. `opendot,playback-enabled` is read (absent in the OpenDot DTS). One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
 
-`buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts`:
+**Back end `ETDM2_OUT`** (`startup` and `prepare`, every front end that can reach the speaker goes through it):
+- without `opendot,playback-enabled`, both return `EPERM`: no PCM reaches the amplifier, and `Amp Enable` is never powered;
+- with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, or on a value above its cap, before DAPM can power the output stage.
+
+What this does not cover, and why playback stays off:
+- the check runs at boot and at each `prepare`, not continuously during a stream;
+- upstream `max98396.c` ignores the return value of its own register writes in `hw_params`, `set_fmt`, `set_tdm_slot` and the `Amp Enable` event (`max98396_global_enable_onoff()`), so an I2C error there is not propagated, and nothing shows that `GLOBAL_EN` really goes to 0 on a failed stop;
+- `AMP_EN` and `GLOBAL_EN` are checked only at boot;
+- root can still reach the chip outside ALSA through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
+
+### Device tree
+
+`buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts`, `/sound`:
 
 | Control | Register | ALSA range | Chip after reset | Initial | Cap |
 |---|---|---|---|---|---|
-| `Digital Volume` | R2090, inverted | 0..127, dB = −63.5 + 0.5 × value | 127 (0 dB) | 0 (−63.5 dB; the TLV marks it as mute) | 67 (−30.0 dB) |
+| `Digital Volume` | R2090, inverted | 0..127, dB = −63.5 + 0.5 × value | 127 (0 dB) | 0 (−63.5 dB; the TLV calls it mute) | 67 (−30.0 dB) |
 | `Speaker Volume` | R2091 | 0..17, dB = +4 + value | 11 (+15 dB) | 0 (+4 dB) | 1 (+5 dB) |
 | `Safe Mode Switch` | R2092 bit 5 | 0..1 | 1 | 1 | none |
 | `Ramp Up Switch` | R2092 bit 3 | 0..1 | 0 | 1 | none |
 | `Ramp Down Switch` | R2092 bit 4 | 0..1 | 0 | 1 | none |
 
-- With a cap, `amixer` sees the range `0..cap`; a write above it fails with `EINVAL` (`snd_soc_put_volsw()`), so `amixer sset 'Digital Volume' 100%` means −30 dB. The cap holds until the next boot, also against `alsactl restore`.
-- `snd_soc_limit_volume()` refuses a cap of 0, so `Speaker Volume` cannot be pinned to its lowest step; one step (+1 dB) above it is the tightest cap the API allows.
-- The caps are a ceiling for the first bench run, not a calibration: they are not derived from the speaker, the supply or any Amazon data. They change only with the bench results below and another review.
-- They bind ALSA clients only. Root can still reach the chip through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
-- `post-image.sh` fails the build if the DTB's `/sound` lacks these three properties with exactly these values.
+`opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>`, and no `opendot,playback-enabled`.
+- `snd_soc_limit_volume()` refuses a cap of 0, so `Speaker Volume` cannot be pinned to its lowest step; one step above it is the tightest cap the API allows.
+- The caps are a ceiling, not a calibration: nothing about the speaker or the supply is known (below).
+- `amixer cset` clamps a value above the range to the maximum before it writes, so `amixer` cannot show that a cap refuses a value; `tools/od-alsactl` writes through the raw ALSA ioctl without clamping.
+
+`buildroot/board/cannoli/check-sound-dtb.sh` checks the four properties with exactly these values and the absence of `opendot,playback-enabled` (for both `dtc` 1.7 and 1.8 output); `post-image.sh` runs it on the built DTB and fails the build otherwise.
 
 ### Rootfs: `S45audio`
 
-`buildroot/board/cannoli/rootfs-overlay/etc/init.d/S45audio` turns on `O04 I40 Switch` and `O05 I41 Switch` once at boot and logs the routes and both volumes to the kernel log (`audio: routes on/on, Digital Volume 0, Speaker Volume 0`). Without the card it logs that and does nothing. It opens no PCM and writes no volume, so the amplifier stays powered down.
+`buildroot/board/cannoli/rootfs-overlay/etc/init.d/S45audio` turns on `O04 I40 Switch` and `O05 I41 Switch` once at boot and logs the routes and both volumes to the kernel log. Without the card it logs that and does nothing. It opens no PCM and writes no volume. With playback disabled, the route has no effect beyond the two AFE register bits.
 
-### Not added on purpose
+### `tools/od-alsactl.c`
 
-- No playback at boot: no audio daemon, no sound files, no `alsactl` state, no startup chime.
-- No DSP, equaliser, limiter or speaker model. Amazon's speaker tuning is proprietary and stays out; echo64's `dsp/cannoli_dsp` (driver EQ, multiband limiter, "thermal caps") is outside the bare image, and its parameters would need their own provenance review.
-- No sample-rate conversion: the back end is fixed at 96 kHz, 32 bit, stereo; clients use that format on `hw:0,1`, or `plughw:0,1` to convert in `alsa-lib`.
+A small static helper for the RAM check below, where neither `libasound` nor `amixer` exists: `od-alsactl list`, `get NAME` (prints `min`, `max`, `values`), `put NAME VALUE` (one `SNDRV_CTL_IOCTL_ELEM_WRITE`, no clamping; prints `accepted` or `rejected … <errno>`). It never opens a PCM. `OD_ALSA_CTL` changes the device (default `/dev/snd/controlC0`).
 
-## Using it
+### Tests
 
-```sh
-amixer -c 0 cget name='Digital Volume'
-amixer -c 0 cset name='Digital Volume' 40
-amixer -c 0 sset 'Digital Volume' 50%
-amixer -c 0 cset name='Digital Volume' 0
-aplay -D hw:0,1 -f S32_LE -r 96000 -c 2 file.wav
-```
+`tools/test-audio.sh` (Linux, needs `dtc` and a C compiler with the kernel headers; `OPENDOT_OUT` moves its output, `out/audio-test/` by default):
+- DTB cases through `check-sound-dtb.sh`: the current DTS passes; no `/sound` limits, `opendot,playback-enabled` added, `Digital Volume` cap 68, initial 1, no `opendot,amp-registers` and revision `0x40` all fail;
+- `sh -n` on `S45audio` and `check-sound-dtb.sh`;
+- `od-alsactl` builds static with `-Wall -Wextra -Werror`, and its usage, number parsing, missing device, non-ALSA device and over-long name paths exit as expected. Its behaviour against a real card is only checked on the bench.
+
+The kernel side is checked by building it: `0001` and `0002` must apply with `-F0` on Linux 6.12.120 and echo64's series, `mendocino.o` must build with `W=1` without warnings, and the `Image` must build. No test runs the patch's logic against an amplifier.
 
 ## Not documented
 
-What this work could not establish from the repository, upstream, TECHO5, WallView or the bench logs; none of it is guessed in the code:
-
-1. **The speaker**: impedance, rated and peak power, excursion limit, resonance. Without them the caps cannot be turned into a safe power.
-2. **The amplifier's PVDD** on `cannoli`: the DT names only `mt6395_vio18` for `avdd`/`dvdd`/`dvddio`. The output voltage at a given setting is unknown.
-3. **Whether R2090 `0x7F` is silence** or only −63.5 dB; the driver's TLV calls it mute.
+What this work could not establish from the repository, upstream, TECHO5, WallView or the bench logs; none of it is filled in by estimate:
+1. **The speaker**: impedance, rated and peak power, excursion limit, resonance.
+2. **The amplifier's supply** on `cannoli`: PVDD and VBAT (voltage, source, current limit). The DT names only `mt6395_vio18` for `avdd`/`dvdd`/`dvddio`.
+3. **Whether R2090 `0x7F` is silence** or only −63.5 dB.
 4. **What `Safe Mode` does** on the MAX98396; the driver only names the bit.
-5. **The chip's thermal settings**: they stay at reset (warning 1 and 2 at 120 °C, shutdown at 150 °C, foldback on); whether they suit this board and enclosure is unknown, and no driver path reports a thermal event (no IRQ line in the DT).
-6. **Speaker protection**: the MAX98396 measures voltage and current (`VI Sense`), but nothing in Linux uses it; the only protection is the cap.
-7. **Channels**: whether `cannoli` has one speaker and which ETDM channel reaches it (`DAI Sel Mux`, and the probe's `PCM_RX_SRC1`/`SRC2` writes).
-8. **The AFE switches before Linux**: whether the vendor loader or mainline U-Boot leaves `O04`/`O05` set; `S45audio` sets them either way.
-9. **Pops** when `Amp Enable` powers up and down with the ramps on.
-10. **Other SKU**: on a TAS2764 board the control names differ, so `late_probe` fails and the card (playback and microphones) does not register until that SKU gets its own limits.
-11. **`ADC TEMP`**: whether the MAX98396's temperature readback gives a meaningful value outside playback.
+5. **The chip's thermal settings** stay at reset (warning 1 and 2 at 120 °C, shutdown at 150 °C, foldback on); whether they suit this board is unknown, and no interrupt line is in the DT.
+6. **Speaker protection**: nothing in Linux uses the chip's voltage and current sense.
+7. **Channels**: how many speakers, and which ETDM channel reaches one (`DAI Sel Mux`, the probe's `PCM_RX_SRC1`/`SRC2` writes).
+8. **The AFE switches before Linux**: what the vendor loader or mainline U-Boot leaves in `O04`/`O05`.
+9. **Power transitions**: what the output does when `AMP_EN`/`GLOBAL_EN` change, with and without the ramps; whether the chip's output stage is off whenever `GLOBAL_EN` is 0.
+10. **The revision on `echo1`**: only the bench unit's `0x41` is known; another revision fails `late_probe` and leaves `echo1` without a card.
+11. **The TAS2764 SKU**: its control names differ, so `late_probe` fails there and the card does not register.
 
-## Bench procedure (USB bench unit only)
+## Conditions for enabling speaker playback
 
-Not on `echo1`, and not before an independent `reviewer` pass on this procedure and Jakub's go in the executing thread, as for PR #20. It installs into the inactive slot and runs as a trial that is never committed, so every reset ends back on slot a.
+A separate PR adds `opendot,playback-enabled` to `/sound` (and changes `check-sound-dtb.sh` with it) only when all of these are documented, reviewed by `reviewer` and accepted by Jakub; until then this image has no speaker PCM:
+1. **The speaker's data** (item 1) from a source that can be cited: a datasheet, a marking on the part or a measurement on the bench unit; not an estimate.
+2. **The supply** (item 2), measured on the bench unit.
+3. **Caps derived from 1 and 2** with their margin written down, replacing the present ceiling.
+4. **Documented transitions** (item 9): the order of `AMP_EN`, `GLOBAL_EN`, ramps and the ETDM clock at start and stop, observed on the bench unit at the lowest level.
+5. **Safe shutdown**: every stop and every error path (I2C failure, refused `prepare`, `xrun`, card removal) leaves `GLOBAL_EN` 0, shown by test or by a patch to `max98396.c` that propagates its write errors.
+6. **An independent way to silence the amplifier** that does not depend on ALSA or user space (for example the reset line, GPIO 46, held active by the kernel, or a supply switch), documented and tested.
+7. **Speaker protection**: either a protection that uses documented data (thermal limit, voltage and current sense) or a written decision on why the caps alone suffice.
+8. **Monitoring during a stream** (a periodic chip read or the chip's interrupt) or a written reason why the per-`prepare` check is enough.
 
-**Lock and coordination.** `Start` on #1 with the way back below. Flasher sessions have no network; every SSH step runs under `tools/echo-lock.sh root@BENCH acquire "<agent> · audio bench"` and ends with `release`.
+Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` until its parameters have a reviewed provenance.
+
+## RAM-only check on the USB bench unit (no PCM, no NAND write)
+
+The next step after this PR, run only after its own `reviewer` pass and Jakub's go in the executing thread. USB bench unit only, never `echo1`. It opens no PCM, writes no NAND, and changes nothing that outlives a power cut.
+
+**Why RAM.** A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*`, `cache` or `uboot_*`, so the unit's own state is not involved. Shown on this unit: Phase 3 Bench Run 1 (`docs/mainline-uboot.md` section 3.9: four RAM U-Boot loads and four `fastboot boot` Linux boots, no NAND write, ended by a power cut at the plug) and the Phase 4b pre-write verification (section 3.11: a RAM Linux with tools added by `--extra-bin`). Not shown: a RAM session on the unit's present state (mainline U-Boot in both `uboot_*`, Design A record in `cache`), and what a warm reset out of the RAM Linux (the deadman's sysrq `b`) does to Design A's next decision. So the session ends only by a power cut at the plug; the deadman is a fallback, and if it fires, the next NAND boot is checked like any other.
+
+**State before.** Reported by the coordinator on 2026-12-19 and re-verified read-only before the session (SSH to the NAND-booted OpenDot, no lock needed for reads): slot `a`, record seq 7, no trial, fail count 0 (the `/chosen` line of Phase 5a, `docs/mainline-uboot.md` section 3.13), and SHA-256 `0279cfc3…` for the FIT in both `boot_a` and `boot_b` (the FIT length from its header, then that many bytes of `/dev/ubi0_7` and `/dev/ubi0_8`). Any difference stops the session before it starts.
 
 **Inputs.**
-- The `opendot-cannoli` CI artifact of this PR: `cannoli-612-Image`, `mt8519-amazon-cannoli-ro.dtb`, `system-cannoli-base.sqfs`, checked against `SHA256SUMS`.
-- A `boot_b` FIT packed from that `Image` and DTB as `cannoli-612-phase5b-boot.itb` was (`docs/mainline-uboot.md`, Phase 5b: `kernel-1`, `fdt-1`, no ramdisk overlay).
-- Test signals made on the Mac, no recorded audio: `python3 -I -c 'import math,struct,wave
-for name,amp in (("silence",0.0),("tone",0.1)):
-    w=wave.open(f"/tmp/{name}.wav","wb"); w.setnchannels(2); w.setsampwidth(4); w.setframerate(96000)
-    w.writeframes(b"".join(struct.pack("<ii",*(2*[int(amp*2147483647*math.sin(2*math.pi*1000*n/96000))])) for n in range(2*96000))); w.close()'` gives 2 s of silence and 2 s of a 1 kHz sine at −20 dBFS, 96 kHz, 32 bit, stereo. A 60 s tone for step 6 is the same with `range(60*96000)`.
-- A person next to the unit for every step that opens a PCM, the smart plug within reach, and a contact or IR thermometer for the case above the speaker.
+- The `opendot-cannoli` CI artifact of this PR's head: `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, checked against `SHA256SUMS`; `check-sound-dtb.sh dtc mt8519-amazon-cannoli-ro.dtb` passes; `strings cannoli-612-Image | grep 'Linux version'` recorded.
+- `od-alsactl` from `tools/test-audio.sh` run on arm64 Linux (static).
+- `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb --out audio-ram.itb --deadman 900 --extra-bin out/audio-test/od-alsactl:/usr/sbin/od-alsactl`, its SHA-256 recorded.
+- `u-boot-phase3-ram-linux.bin` and the USB catch of section 3.8. In that RAM U-Boot only `getvar` and `fastboot boot audio-ram.itb`: no `ab-dryrun`, `nand-probe`, `ubi-attach`, `nonrst-set`, `ab-chosen` or any other command that touches the NAND or `NONRST_REG2`.
 
-**Stop rules, at every step.** Stop, end the PCM (`Ctrl-C`, then `amixer -c 0 cset name='Digital Volume' 0`) and go to step 8 on any of: a `max98396`, `mendocino`, `mt8519-afe-pcm` or `audio:` error in `dmesg`; a new `max98396 ... Reset` line; a buzz, rattle, crackle or distortion; a case temperature rise above 10 °C over the step 2 baseline; any thermal zone rising more than 10 °C over its baseline; the person asking to stop.
+**Checks** in the RAM Linux shell on `ttyGS0`; on any unexpected result, stop and cut the power:
+1. **Pair.** `cat /proc/version` equals the recorded `Linux version` line; `od -An -tx1 /proc/device-tree/sound/opendot,control-max` and `…/opendot,amp-registers` match the DTS; `/proc/device-tree/sound/opendot,playback-enabled` does not exist.
+2. **Amplifier.** `dmesg | grep -E 'board-probe|max98396|mt8519-mendocino|mt8519-afe'` shows `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, the five lines `Digital Volume: 0, limit 67`, `Speaker Volume: 0, limit 1`, `Safe Mode Switch: 1, limit 1`, `Ramp Up Switch: 1, limit 1`, `Ramp Down Switch: 1, limit 1`, the three lines `amplifier register 0x21ff: 0x41`, `0x20af: …` (bit 0 clear), `0x210f: 0x0`, and `OpenDot limits verified on 2-0038, speaker playback disabled`; no error from these drivers. `cat /proc/asound/cards` lists `mt-snd-card`.
+3. **Five settings.** `od-alsactl get` for each control: `Digital Volume min=0 max=67 values=0`, `Speaker Volume min=0 max=1 values=0`, and `values=1` for the three switches.
+4. **Routes.** `od-alsactl get 'O04 I40 Switch'` and `'O05 I41 Switch'` (record the value: item 8), then `put … 1` on both and `get` again: `values=1`. No PCM is opened, so `Amp Enable` stays off.
+5. **Caps refuse.** `od-alsactl put 'Digital Volume' 68` and `put 'Speaker Volume' 2` must print `rejected … Invalid argument` and exit 1. Then `get` both: `values=0`. If either is not 0: `put … 0`, `get` again, and stop; the result goes to the PR.
+6. **Nothing else.** No `aplay`, `speaker-test`, `arecord` or other PCM; no write to `/dev/i2c-*`, debugfs or `/sys` beyond what the steps above do.
 
-1. **Install.** A RAM flasher session (section 3.12 of `docs/mainline-uboot.md`) writes `boot_b` and `system_b` and verifies both by SHA-256 read-back; nothing else is written. Cold boot (slot a, the current image), then `reboot try-b`.
-2. **Silent checks** (no PCM). `/chosen/opendot,slot` is `b`, trial. `dmesg | grep -E 'mendocino|max98396|board-probe|audio:'` shows the amp detected, five `mt8519-mendocino` lines (`Digital Volume: 0, limit 67`, `Speaker Volume: 0, limit 1`, `Safe Mode Switch: 1, limit 1`, `Ramp Up Switch: 1, limit 1`, `Ramp Down Switch: 1, limit 1`) and `audio: routes on/on, Digital Volume 0, Speaker Volume 0`. `amixer -c 0 cget` shows `max=67` / `values=0` for `Digital Volume`, `max=1` / `values=0` for `Speaker Volume`, and `on` for the three switches. Record `cat /sys/class/thermal/thermal_zone*/temp`, `amixer -c 0 cget name='ADC TEMP'` and the case temperature as the baseline.
-3. **Caps hold.** `amixer -c 0 cset name='Digital Volume' 68` and `cset name='Speaker Volume' 2` both fail; the values read back unchanged.
-4. **Silence.** `Digital Volume` 0: `aplay -D hw:0,1 -f S32_LE -r 96000 -c 2 /tmp/silence.wav`, then `/tmp/tone.wav`. Note any pop at start and end; the tone at 0 should be inaudible or nearly so (item 3 above).
-5. **Steps.** With `/tmp/tone.wav` each time: `Digital Volume` 20 (−53.5 dB), 40 (−43.5 dB), 55 (−36 dB), 67 (−30 dB), `Speaker Volume` 0. Record for each what is heard, any `dmesg` line and the case temperature. Then once `Speaker Volume` 1 at `Digital Volume` 40, and back to 0.
-6. **Thermal at the cap.** `Digital Volume` 67, `Speaker Volume` 0: the 60 s tone once, with thermal zones and `ADC TEMP` read every 10 s from a second SSH session and the case temperature at the end. Then 5 minutes of rest and one more reading.
-7. **Mute and power-down.** During a 60 s tone, `amixer -c 0 cset name='Digital Volume' 0`: the tone must stop (ramp) within a second; then end `aplay` and check that `/sys/kernel/debug/asoc/mt-snd-card/*/dapm/Amp Enable` (if present) reads `Off`.
-8. **Way back.** `reboot -f` (or a power cut): the trial was never committed, so the unit boots slot a with the previous image; check `/chosen/opendot,slot` is `a`. `boot_b`/`system_b` keep the test image until the next install; to restore them, a flasher session writes the previous images (PR #20's `system-cannoli-base.sqfs` `a1982ab6…` and `cannoli-612-phase5b-boot.itb` `9e02a5d6…`). Release the lock, `Done` on #1 with the readings.
+**Way back.** Power cut at the plug, then a cold NAND boot: the `/chosen` line must again read slot `a`, seq 7, no trial, fail count 0, and SSH must answer. Anything else stops further work and goes to Jakub. Nothing was written, so there is nothing to restore.
 
-**Results go to the PR**: every reading of steps 2–7, what was heard at each step, and which of the "Not documented" items they answer. Raising a cap, or using `echo1`, is a new change with its own review.
+**Results** go to the PR: the `dmesg` lines, every `od-alsactl` output, the route values before step 4, the `/chosen` lines before and after.
+
+Any NAND install of this image (for example into slot `b`) is a separate procedure. It needs its own exact restore from verified backups, invariant W1 of `docs/mainline-uboot.md` (the record says `active = a` with `b` not `BOOTABLE`, written and read back before the first write to `boot_b` or `system_b`) and its own `risk-reviewer` pass. BusyBox `reboot` cannot pass `try-b`; Design A trials used a small static helper (section 3.13).
