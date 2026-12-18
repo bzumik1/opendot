@@ -279,7 +279,7 @@ CONFIG_SYS_I2C_MTK=y
 
 The script follows WallView's `tools/build-bootloader.sh` and runs inside `bootloader/Containerfile`:
 - the same pinned `ubuntu:24.04@sha256:b70dd3c4…` base as `buildroot/Containerfile`;
-- packages: `bc bison flex build-essential gcc-aarch64-linux-gnu libssl-dev python3 git device-tree-compiler`;
+- packages: `bc bison flex build-essential gcc-aarch64-linux-gnu libssl-dev openssl python3 git device-tree-compiler`;
 - for byte-identical toolchains, pin a `snapshot.ubuntu.com` date or a checksummed cross toolchain.
 
 Steps:
@@ -289,6 +289,7 @@ Steps:
 3. `export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`, with fixed `KBUILD_BUILD_USER`/`KBUILD_BUILD_HOST` and an empty `.scmversion`.
 4. `make opendot_cannoli_defconfig`. If `UBOOT_FRAGMENT` is set, append it, run `olddefconfig`, and fail when any fragment line is missing from `.config`.
 5. `make CROSS_COMPILE=aarch64-linux-gnu-`. Copy `u-boot.bin`, `u-boot`, `u-boot.dtb` and `u-boot.config` to `OUT_DIR`, then write `SHA256SUMS`.
+6. With `OPENDOT_FIT_PUBKEY=<name>.crt`, also the production `u-boot-signed.bin`: the main build's code with the public key in its control DTB, `required = "conf"` ([FIT signatures](fit-signatures.md)).
 
 ### 3.4 Offline gates (Phase 0, container only, never flashed)
 
@@ -1318,8 +1319,9 @@ E7  choose (first match wins):
 E8  write OD_STATE before any load: TRY(S) → S3, FALLBACK → Y4, BOTH_FAILING → X2 or Y4 as chosen,
     NORMAL and MANUAL → X2; write fc
 E9  read boot_<slot> → 0x48200000; check the FIT: a default configuration, at least one hash on its kernel,
-    fdt and (when present) ramdisk and loadables, and every one of those hashes verified (and the signature,
-    required = "conf", from Phase 6). Each slot is loaded at most once per boot; before each further
+    fdt and (when present) ramdisk and loadables, and every one of those hashes verified, and fit_config_verify():
+    in the production build the default configuration's signature, required = "conf" (fit-signatures.md);
+    the development build has no key, so it passes. Each slot is loaded at most once per boot; before each further
     load, OD_STATE is written again, so the slot that boots stays inside the counted loop of E6:
       a failure in TRY → X in the same boot, reason "trial-load-failed", state X2
       a failure of X (NORMAL, MANUAL, BOTH_FAILING) → Y in the same boot if BOOTABLE, reason "fallback", state Y4
@@ -1539,7 +1541,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 - **Done [P]:**
   - both bootloader slots hold the same OpenDot U-Boot `v2026.10`, `uboot_a` = `uboot_b` (`0386851f…5cd9`), read back in Linux and, after a cold power cut, in U-Boot's `mtk-snand`;
   - an autonomous cold NAND boot to the OpenDot login afterwards.
-- **Open:** FIT signing with `required = "conf"`; 50 alternating updates; rollback triggered from Home Assistant; the weekly read-disturb scrub; Q5, BL2 booting `uboot_b` directly.
+- **Open:** FIT signing with `required = "conf"` on hardware (built and tested offline, [fit-signatures.md](fit-signatures.md)); 50 alternating updates; rollback triggered from Home Assistant; the weekly read-disturb scrub; Q5, BL2 booting `uboot_b` directly.
 
 ### 7.3 Implementation PRs
 
