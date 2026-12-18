@@ -16,7 +16,7 @@
 		offset = <0x24>;
 		mask = <0xff00>;
 		mode-normal = <0xc000>;
-		mode-bootloader = <0xc000>;
+		mode-bootloader = <0xc100>;
 		mode-recovery = <0xc000>;
 		mode-charger = <0xc000>;
 		mode-try-a = <0xa100>;

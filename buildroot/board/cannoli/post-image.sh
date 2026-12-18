@@ -66,7 +66,7 @@ wdt=$(printf '%s\n' "$dts" | awk '
 for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offset = <0x24>;' 'reboot-mode mask = <0x0f>;' \
 	'reboot-mode-opendot compatible = "syscon-reboot-mode";' 'reboot-mode-opendot offset = <0x24>;' \
 	'reboot-mode-opendot mask = <0xff00>;' 'reboot-mode-opendot mode-normal = <0xc000>;' \
-	'reboot-mode-opendot mode-bootloader = <0xc000>;' 'reboot-mode-opendot mode-recovery = <0xc000>;' \
+	'reboot-mode-opendot mode-bootloader = <0xc100>;' 'reboot-mode-opendot mode-recovery = <0xc000>;' \
 	'reboot-mode-opendot mode-charger = <0xc000>;' 'reboot-mode-opendot mode-try-a = <0xa100>;' \
 	'reboot-mode-opendot mode-try-b = <0xb100>;' 'reboot-mode-opendot status = "disabled";' \
 	'bootstate compatible = "opendot,bootstate";' 'bootstate status = "disabled";'; do
