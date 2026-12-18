@@ -53,6 +53,7 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG 0x10007020UL
 #define OD_NONRST_REG2 0x10007024UL
+#define OD_PSTORE_CONSOLE 0x4449f000UL
 #define OD_I2C_FIRST 0x08
 #define OD_I2C_LAST 0x77
 #define OD_LOG_LINES 24
@@ -755,6 +756,15 @@ static int od_gv_nonrst_now(const char *param, char *out)
 	return 0;
 }
 
+static int od_gv_pstore(const char *param, char *out)
+{
+	od_fmt_pstore(out, od_read(OD_PSTORE_CONSOLE),
+		      od_read(OD_PSTORE_CONSOLE + 4),
+		      od_read(OD_PSTORE_CONSOLE + 8));
+
+	return 0;
+}
+
 static int od_gv_log(const char *param, char *out)
 {
 	int index;
@@ -803,6 +813,7 @@ static const struct od_handler od_getvars[] = {
 	{ "opendot-i2c4-scan", od_gv_i2c4_scan },
 	{ "opendot-volplus", od_gv_volplus },
 	{ "opendot-nonrst-now", od_gv_nonrst_now },
+	{ "opendot-pstore", od_gv_pstore },
 	{ "opendot-log", od_gv_log },
 	{ "opendot-oem", od_gv_oem },
 };

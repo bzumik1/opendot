@@ -37,6 +37,8 @@
 #define OD_BOOT_MAX 0xd0b000
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
+#define OD_BOOTIMG_PAGE_SIZE_OFF 0x24
+#define OD_BOOTCMD_MAX 128
 
 static struct od_decision od_boot;
 static bool od_boot_ready;
@@ -283,6 +285,19 @@ static int od_load_slot(enum od_slot slot)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+static void od_fastboot_bootcmd(void)
+{
+	char cmd[OD_BOOTCMD_MAX];
+
+	snprintf(cmd, sizeof(cmd),
+		 "setexpr.l od_page *0x%lx; setexpr od_fit 0x%lx + ${od_page}; bootm ${od_fit}",
+		 (ulong)CONFIG_FASTBOOT_BUF_ADDR + OD_BOOTIMG_PAGE_SIZE_OFF,
+		 (ulong)CONFIG_FASTBOOT_BUF_ADDR);
+	env_set("fastboot_bootcmd", cmd);
+}
+#endif
+
 static void od_report(const struct od_decision *d)
 {
 	printf("OpenDot: action %d slot %c committed %c reason %s trial %d fc %u seq %u state 0x%02x\n",
@@ -299,6 +314,9 @@ int board_late_init(void)
 
 	if (usb_diag)
 		od_telemetry_late();
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+	od_fastboot_bootcmd();
+#endif
 
 	in.el = current_el();
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);

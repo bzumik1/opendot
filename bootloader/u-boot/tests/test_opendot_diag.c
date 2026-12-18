@@ -164,6 +164,17 @@ static void test_formats(void)
 	      "fit without metadata %s", buf);
 	CHECK(od_fmt_fit(buf, 0xffffffffU, 4294967295LL, 4294967295LL, 9999),
 	      "fit worst case %zu: %s", strlen(buf), buf);
+
+	CHECK(od_fmt_pstore(buf, OD_PSTORE_SIG, 1234, 262132) &&
+		      !strcmp(buf, "sig=0x43474244 start=1234 size=262132"),
+	      "pstore %s", buf);
+	CHECK(od_fmt_pstore(buf, 0xdeadbeef, 1, 2) &&
+		      !strcmp(buf, "empty sig=0xdeadbeef"),
+	      "pstore without signature %s", buf);
+	CHECK(od_fmt_pstore(buf, 0, 0, 0) && !strcmp(buf, "empty sig=0x00000000"),
+	      "pstore zeroed %s", buf);
+	CHECK(od_fmt_pstore(buf, OD_PSTORE_SIG, 0xffffffffU, 0xffffffffU),
+	      "pstore worst case %zu: %s", strlen(buf), buf);
 }
 
 static void test_list(void)

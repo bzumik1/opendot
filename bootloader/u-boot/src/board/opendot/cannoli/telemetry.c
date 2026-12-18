@@ -26,7 +26,10 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_TEL_MAGIC "opendot-telemetry 1\n"
 #define OD_TEL_CRC_KEY "crc32"
 #define OD_TEL_CRC_LINE 16
-#if IS_ENABLED(OD_DIAG)
+#if IS_ENABLED(OD_DIAG) && IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#define OD_TEL_VARIANT "phase3-ram-linux"
+#define OD_TEL_SERIAL "opendot-phase3"
+#elif IS_ENABLED(OD_DIAG)
 #define OD_TEL_VARIANT "phase2-ro-ubi"
 #define OD_TEL_SERIAL "opendot-phase2"
 #else

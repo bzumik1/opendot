@@ -234,6 +234,17 @@ bool od_fmt_fit(char *buf, uint32_t totalsize, long long arb, long long ts,
 				t, images));
 }
 
+bool od_fmt_pstore(char *buf, uint32_t sig, uint32_t start, uint32_t size)
+{
+	if (sig != OD_PSTORE_SIG)
+		return od_fits(snprintf(buf, OD_FB_SIZE, "empty sig=0x%08x",
+					(unsigned int)sig));
+
+	return od_fits(snprintf(buf, OD_FB_SIZE, "sig=0x%08x start=%u size=%u",
+				(unsigned int)sig, (unsigned int)start,
+				(unsigned int)size));
+}
+
 bool od_list_add(char *buf, const char *item, char sep, bool last)
 {
 	size_t len = strlen(buf);

@@ -1,6 +1,6 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` (section 3.7, Runs 1 and 2) and `u-boot-phase2-ro-ubi.bin` (section 3.8, Runs 1 and 2) have run on hardware, from RAM. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
+Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` (section 3.7, Runs 1 and 2) and `u-boot-phase2-ro-ubi.bin` (section 3.8, Runs 1 and 2) have run on hardware, from RAM; `u-boot-phase3-ram-linux.bin` (section 3.9) has not. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
 Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
@@ -319,7 +319,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 
 ### 3.6 Phase 0 as implemented
 
-Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` (section 3.7) and `u-boot-phase2-ro-ubi.bin` (section 3.8) have run on hardware.
+Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot-phase2-ro-ubi.bin` (section 3.8), `u-boot-phase3-ram-linux.bin` (section 3.9), their `.config` files, `u-boot.dtb` and the `.dtb` of the last two, and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` (section 3.7) and `u-boot-phase2-ro-ubi.bin` (section 3.8) have run on hardware.
 - **CI** (`.github/workflows/bootloader.yml`) runs the script natively on GitHub's `ubuntu-24.04` runner, with `actions/checkout` (v6.1.0) and `actions/upload-artifact` (v7.0.2) pinned to full commit SHAs. `bootloader/u-boot/Containerfile` is the local build environment, on a digest-pinned `ubuntu:24.04` base. Gate 7 builds twice on the same host, so it proves single-host determinism, not that CI and the container give the same bytes.
 - **Fixed build identity:** `TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH` from the U-Boot commit, `KBUILD_BUILD_USER=opendot`, `KBUILD_BUILD_HOST=opendot` and an empty `.scmversion`.
 - **Optional inputs:** `UBOOT_FRAGMENT=file` is appended to both main builds, followed by `olddefconfig`, and the build fails if any of its lines is missing from `.config`. `UBOOT_TRIAL_PATCH='file ...'` is applied after `patches/`. Both are resolved to absolute paths before the build, so relative paths work from any directory.
@@ -390,7 +390,7 @@ The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boo
 
 **Boot flow.**
 - `BOOTDELAY=-2` and `AUTOBOOT_KEYED=y` without `AUTOBOOT_KEYED_CTRLC`, with `bootcmd` set to `opendot_telem bootcmd; fastboot usb 0; opendot_telem post-usb; reset`.
-- Fastboot runs until the host sends `continue` or `reboot`, or until a `fastboot boot` fails. `fastboot boot` runs `bootm` on the buffer at `0x47000000` (`FASTBOOT_BUF_SIZE` 16 MiB), so a RAM Linux FIT of up to 16 MiB boots straight from USB.
+- Fastboot runs until the host sends `continue` or `reboot`, or until a `fastboot boot` fails. `fastboot boot` runs `bootm` on the buffer at `0x47000000` (`FASTBOOT_BUF_SIZE` 16 MiB). The AOSP host wraps a FIT in an Android boot image first, so a FIT boots only through the `fastboot_bootcmd` of `phase3-ram-linux` (section 3.9).
 - `; reset` turns every way out of fastboot into a warm reset, never a power-off, so the record below survives for the next RAM boot.
 - The buffer is echo64's stock-U-Boot fastboot window. Gate 5 checks it against every other OpenDot window, `reserved-memory` and DRAM.
 - **No serial abort.** UART0 RX is not wired on the USB test unit and may float [A]. With `BOOTDELAY=2`, any stray byte would stop autoboot and leave U-Boot at a prompt with no USB. The prompt keeps feeding the watchdog (`WATCHDOG_AUTOSTART`), so the unit would sit there silently with trail `il`, which looks like a USB failure. Two settings close that path:
@@ -717,6 +717,66 @@ The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only r
 2. With the fix and the loader armed, `opendot-i2c4-scan`. If the SoC resets again, read `opendot-prev-trail` and `opendot-prev-stage` in the RAM boot that follows.
 3. The open criteria of gate 2 (section 7.2).
 
+### 3.9 Phase 3 RAM Linux build (`phase3-ram-linux`)
+
+`u-boot-phase3-ram-linux.bin` is the `phase2-ro-ubi` build, with every Phase 1 and Phase 2 diagnostic, plus a handoff that lets `fastboot boot` start Linux 6.12 from this RAM U-Boot. BL2's USB download path enters U-Boot at EL3 with no BL31 (Q8), so nothing would answer the kernel's SMCs or set up the secure side of the GIC; this build does both at EL3 and drops to EL2 for the kernel. It has not run on hardware. The production path is untouched: the main `u-boot.bin` and the Phase 1 and 2 builds enable none of it, and a gate checks that (below).
+
+**Files.**
+- `fragments/phase3-ram-linux.config`: `EXPERT`, `ARMV8_PSCI` and `MT8519_EL3_LINUX`, appended after `fragments/phase2-ro-ubi.config`. `build()` in `tools/build-bootloader.sh` now takes a list of fragments and checks every line of each against `.config`. Same DT as Phase 2 (`mt8519-cannoli-phase2.dts`).
+- Patch `0010`: `MT8519_EL3_LINUX` in `arch/arm/mach-mediatek/Kconfig`, which depends on `ARMV8_PSCI` and not `ARMV8_PSCI_RELOCATE` and selects `GICV3` and `GICV3_SUPPORT_GIC600`. `GICV3` has no prompt, so a fragment line alone cannot set it.
+- `src/include/configs/mt8519.h`: `GICD_BASE` `0x0c000000` and `GICR_BASE` `0x0c040000`, the two `reg` ranges of `interrupt-controller@c000000` in `mt8519-cannoli.dts` and echo64's `mt8519.dtsi` (`arm,gic-v3`, one redistributor region, no ITS).
+- `src/arch/arm/mach-mediatek/mt8519/el3.S` and `el3-dt.c`, built only with `MT8519_EL3_LINUX`.
+- `src/board/opendot/cannoli/`: `cannoli.c` sets `fastboot_bootcmd` and `telemetry.c` the identity, both only with `MT8519_EL3_LINUX`; `diag.c` and `opendot_diag.c` add `opendot-pstore`, also to `phase2-ro-ubi`.
+- `tools/make-ram-linux-fit.sh`: the RAM Linux FIT (below).
+
+**SMCs at EL3** (`ARMV8_PSCI`, `arch/arm/cpu/armv8/psci.S` and `cpu.c` at `v2026.10`) [S].
+- `boot_jump_linux()` calls `armv8_setup_psci()` just before `armv8_switch_to_el2()`. At EL3 it installs `el3_exception_vectors` in `VBAR_EL3`; at any other level it returns at once.
+- With `ARMV8_PSCI`, `armv8_switch_to_el2_m` writes `SCR_EL3` without `SMD` (`arch/arm/include/asm/macro.h:191-198`), so an SMC from EL2 traps to EL3.
+- The kernel's first SMC is the `MTK_SIP_KERNEL_BOOT` call of patch 0006 (`0x82000115`, SMC32 SiP). `handle_sync` sees exception class `0x13`, `handle_smc32` sends any ID outside `0x84000000–0x8400001F` to `handle_svc`, and with no `DECLARE_SECURE_SVC` entry the SiP table is empty, so `handle_svc` sets `x0 = 0xFFFFFFFF` and `eret`s to the instruction after the `smc`. That is `after_mtk_sip_boot`, where patch 0006 reloads `x0` from `0x444f0020` and clears `x1`–`x3`. The path clobbers `x9`, `x10`, `x12`, `x14` and `x15`, which the kernel does not use there, and touches no memory: it runs with the EL3 MMU off, from U-Boot's relocated image. Any later SiP call, from a driver, gets the same `0xFFFFFFFF`; a PSCI function ID would reach U-Boot's default PSCI table, whose weak handlers answer `NOT_SUPPORTED`, but with `/psci` disabled (below) the kernel issues none.
+- `ARMV8_SECURE_BASE` stays unset: the secure text, its data and a 4 KiB stack (4 CPUs × 1 KiB) stay in U-Boot's image, page-aligned (`arch/arm/cpu/armv8/u-boot.lds`), and move with it to the top of DRAM. A separate base would have to be in `mt8519_mem_map`, and the only free candidate, the secure carve-out `0x42fc0000–0x43340000`, is deliberately unmapped (section 4.2).
+
+**GICv3 secure init, EL3 only.** `el3.S` replaces the weak `lowlevel_init` of `start.S`: `switch_el` branches past everything at EL2 and EL1; at EL3 it calls `gic_init_secure(GICD_BASE)` and `gic_init_secure_percpu(GICR_BASE)` (`arch/arm/lib/gic_64.S`). These enable group 0 and both group 1s with affinity routing, put every SPI, SGI and PPI in group 1 non-secure, power the CPU's redistributor up through `GICR_PWRR` (`GICV3_SUPPORT_GIC600`) and wake it, and set `ICC_SRE_EL3`/`EL2` so that the kernel can use the system-register interface. The GIC model is not known [A]: the four Cortex-A55 make GIC-600 likely, and on a GIC-500 `GICR_PWRR` (offset `0x24`) is reserved, reads as zero and ignores the write, so the power-up loop ends at once. A redistributor that never reports power-up would hang U-Boot before USB; BL2's USB window then needs a power cycle.
+
+**`MDCR_EL3`.** `el3.S` also replaces the weak `armv8_switch_to_el2_prep` (`arch/arm/cpu/armv8/transition.S`), which `armv8_switch_to_el2()` calls first. At EL3 it writes `MDCR_EL3 = 0`: its reset value is not architecturally defined, and with `TDOSA`, `TDA` or `TPM` set, the kernel's `oslar_el1` and `mdscr_el1` writes in `__cpu_setup` and the PMU probe would trap to EL3, where `handle_sync` spins. It uses `x6` only, as `armv8_switch_to_el2` does, and keeps `x0`–`x5`.
+
+**Kernel device tree** (`el3-dt.c`). `arch_fixup_fdt()` calls `psci_update_dt()` (`arch/arm/lib/bootm-fdt.c:64-69`) from `image_setup_libfdt()`, before `ft_board_setup()` (`boot/image-fdt.c:659`, `691`). The weak version in `arch/arm/cpu/armv8/cpu-dt.c` would run `fdt_psci()`, which sets `enable-method = "psci"` and an `okay` `/psci` node. The MT8519 one, at EL3 only:
+- sets `status = "disabled"` on `/psci` and `/firmware/optee` when they exist, so the kernel finds no PSCI (no `CPU_ON`: one CPU, `nproc` 1, as section 4.3 expects) and does not probe OP-TEE;
+- adds `[__secure_start, __secure_end)` as a `/memreserve/` entry, as the weak version does, so that the kernel never allocates the page that holds `VBAR_EL3`. Both ends are page-aligned in the link and U-Boot relocates by whole pages, and a gate checks the alignment;
+- returns a libfdt error if any step fails, which makes `bootm` refuse to boot.
+
+At EL2 or EL1 it returns 0 and changes nothing. Without PSCI the kernel resets through `mtk_wdt`'s restart handler.
+
+**`fastboot boot`** [S]. On the device, `fastboot boot` is a download into the fastboot buffer and `fastboot_boot()` (`drivers/fastboot/fb_common.c:151-177`): it runs `${fastboot_bootcmd}` if set, else `bootm <buffer>` and a reset if `bootm` returns. The AOSP host tool, however, does not send a file that lacks the `ANDROID!` magic as it is: it wraps it in a boot image first (`creating boot image...`, header version 0 with a 2048-byte page by default, checked in `fastboot` 37.0.1). The FIT then starts one page into the buffer, and a plain `bootm <buffer>` would find an Android image whose kernel is a FIT. So `board_late_init()` of this build sets `fastboot_bootcmd` to `setexpr.l od_page *0x47000024; setexpr od_fit 0x47000000 + ${od_page}; bootm ${od_fit}`: it reads `page_size` from the header (offset 36 in header versions 0 to 2) and boots the FIT behind it. If that `bootm` returns, `fastboot_boot()` returns too, the fastboot loop ends and `bootcmd` goes on to `opendot_telem post-usb; reset`. `bootm` takes the FIT's default configuration and checks every image's SHA-256 (`fit_image_load()`). `FIT_SIGNATURE` stays `y` from the defconfig, but the control DTB has no `/signature` node (gated), so `fit_config_verify()` requires no key and an unsigned FIT boots (`boot/image-fit-sig.c:685-690`). The kernel is decompressed with `GZIP` to its load address within `SYS_BOOTM_LEN` `0x8000000` (128 MiB, gated ≥ 64 MiB), and `booti_setup()` keeps it at `0x40200000` (2 MiB-aligned, `text_offset` 0). The buffer stays at `0x47000000`, 16 MiB, as in Phases 1 and 2: the `loadaddr` window at `0x48200000` is where `opendot-ubi-fit` reads FITs, and gate 5 keeps the two apart. With the 11.3 MB `cannoli-612-Image` of the PR #4 build, the FIT is 5.7 MB. `board_prep_linux()` writes telemetry stage `b` (`linux`) after the DT fixups and before the jump.
+
+**`fastboot getvar opendot-pstore`** (`diag.c`, formatter `od_fmt_pstore()` in `opendot_diag.c`, in the Phase 2 and 3 builds). It reads the three 32-bit header words (`sig`, `start`, `size`) of the ramoops console zone at `0x4449f000` and answers `sig=0x43474244 start=<n> size=<n>`, or `empty sig=0x<value>` when the signature is not Linux's `PERSISTENT_RAM_SIG`. The address: `ramoops@44410000` is `0xe0000` B with `console-size` `0x40000`, `ftrace-size` `0x1000`, `pmsg-size` `0x10000` and `record-size` `0x1000` (`mt8519-amazon-common.dtsi:45-53` on `main`). Linux's `ramoops_probe()` places the dump zones first, `0xe0000 − 0x40000 − 0x1000 − 0x10000 = 0x8f000` B (143 records), then the console zone, so it starts at `0x44410000 + 0x8f000 = 0x4449f000`, the address of the forced `earlycon=ramoops,mmio32,0x4449f000`. It lies in the mapped DRAM range `0x43340000–0x48000000` of `mt8519_mem_map`. A plain read, so no telemetry stage.
+
+**RAM Linux FIT** (`tools/make-ram-linux-fit.sh --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb`). It checks the arm64 `Image` magic and that `0x40200000 + image_size` stays at or below `0x42fc0000` (section 4.2), then builds:
+- `kernel-1`: the `Image`, gzip-compressed, `load` = `entry` = `0x40200000`;
+- `fdt-1`: the DTB, byte-identical, `load = <0x46000000>`. In place inside the FIT it would sit on a 4-byte boundary only, and `boot_relocate_fdt()` with `fdt_high = ~0` grows it by `SYS_FDT_PAD` over the bytes that follow it;
+- `ramdisk-1`: the overlay initramfs, gzip-compressed, `compression = "none"` (the kernel unpacks it; `RD_GZIP` is on by default and not disabled in `mt8519-612-base.config`), `load = <0x52000000>`;
+- each with a SHA-256 hash, one configuration `conf-1`. `mkimage` runs with `SOURCE_DATE_EPOCH` (0 by default), the archive is written byte by byte in `newc` format and gzip runs with `-n`, so the same inputs give the same FIT. The script fails when the FIT and two 4 KiB pages of boot image header and padding would not fit the 16 MiB fastboot buffer, and prints the SHA-256 of the `Image`, the DTB, the overlay and the FIT.
+
+**Overlay `/init`.** The kernel's forced command line has `rdinit=/init`, and the built-in stage-1 initramfs (`buildroot/board/cannoli/stage1/`) is unpacked first; the FIT ramdisk is unpacked over it and replaces only `/init`. The new `/init` uses only what stage 1 links into `/bin` (`sh`, `cat`, `grep`, `mount`, `sleep`, …, `assemble.sh` on `main`) and shell builtins; `busybox dmesg` and `busybox setsid -c` are used only when present. It:
+- mounts `/proc`, `/sys`, `devtmpfs` and `pstore` at `/sys/fs/pstore`;
+- writes `opendot-ramtest: up` to `/dev/kmsg` and to `/dev/pmsg0` when it exists;
+- logs to `/dev/kmsg` `/proc/version` (for `uname -a`), the online CPUs and the `processor` count (for `nproc`), `/proc/cmdline`, `/proc/uptime`, the files in `/sys/fs/pstore` and the `dmesg` lines with `mtk_wdt`, `mtk-snfi`, `spi-nand`, `ubi`, `ttyGS` or `mtu3`;
+- never opens `/dev/watchdog`, so `WATCHDOG_HANDLE_BOOT_ENABLED` keeps feeding the TOPRGU that U-Boot armed (`mtk_wdt` sees it running at probe), and does not start stage 1's `opendot-watchdogd`;
+- attaches no UBI and opens no MTD device;
+- waits for `/dev/ttyGS0` (`USB_G_SERIAL`, `0525:a4a7`) and runs `sh` on it in a loop, so a reconnected host gets a new shell.
+
+**Gates.**
+- `phase3-ram-linux` passes every gate of section 3.8, with its own identity: `opendot-build` `phase3-ram-linux <version>` and `serialno` `opendot-phase3`, and neither Phase 1 nor Phase 2 identity (`telemetry.c`).
+- `EXPERT`, `ARMV8_PSCI`, `MT8519_EL3_LINUX`, `GICV3`, `GICV3_SUPPORT_GIC600`, `GZIP`, `FIT`, `SHA256`, `CMD_BOOTM` and `CMD_BOOTI` are `y`; `ARMV8_PSCI_RELOCATE`, `ARMV8_SECURE_BASE`, `ARMV8_MULTIENTRY`, `ARMV8_SPIN_TABLE`, `ARMV8_SWITCH_TO_EL1`, `SKIP_LOWLEVEL_INIT` and `OPTEE_LIB` are unset; `SYS_BOOTM_LEN` ≥ 64 MiB.
+- `el3_exception_vectors`, `psci_setup_vectors`, `gic_init_secure` and `gic_init_secure_percpu` are linked; `lowlevel_init` and `armv8_switch_to_el2_prep` are the strong (`T`) MT8519 symbols; `/firmware/optee` and the `fastboot_bootcmd` format string are in `u-boot.bin`, and `CMD_SETEXPR` is `y`; `__secure_start` and `__secure_end` are page-aligned; the control DTB has no `/signature`.
+- The main, `ram-bringup`, `phase1-usb` and `phase2-ro-ubi` builds have none of `ARMV8_PSCI`, `MT8519_EL3_LINUX`, `GICV2`, `GICV3`, `GICV3_SUPPORT_GIC600`, `ARMV8_MULTIENTRY` or `ARMV8_SPIN_TABLE`, and none of the four EL3 symbols above.
+- `SHA256SUMS` and the CI artifact add `u-boot-phase3-ram-linux.bin`, `.dtb` and `.config`. CI also runs `sh -n` and `shellcheck` on `make-ram-linux-fit.sh`.
+
+**Bench tests** (RAM only, USB test unit, loader armed before each step that can reset; never on `echo1`):
+- **T1, boot.** Load `u-boot-phase3-ram-linux.bin` as in section 3.8, check `getvar opendot-build` and `opendot-el` 3, then `fastboot boot ram-linux.itb` (default page size). Pass: the host sees `0525:a4a7` and a shell on its serial port; `dmesg` has `opendot-ramtest: up`, `CPU: All CPU(s) started at EL2`, one CPU, the `mtk_wdt` probe and no `psci:` line; the system is still up after 60 s (the watchdog is fed). In the next RAM U-Boot, `opendot-prev-trail` ends in `b` and `opendot-prev-stage` is `linux`.
+- **T2, pstore across a warm reset.** From the T1 shell, `reboot -f` (a reset through `mtk_wdt`). In the RAM U-Boot that follows, `getvar opendot-pstore` must answer `sig=0x43474244` with a non-zero `size`; then `fastboot boot` again, and `/sys/fs/pstore` must hold the previous boot's console. Repeat with a panic (`echo c > /proc/sysrq-trigger`, `panic=5`) for the dump zones and Q7's scratch survival after a Linux panic.
+- **T3, read-only NAND from Linux.** In the T1 shell: `/proc/mtd`, `/sys/class/mtd/mtd<n>/flags` without `0x400`, `ubiattach -d 0 -m <n>` and `/sys/class/ubi/ubi0/ro_mode` 1, then the SHA-256 of the volumes of section 3.8 (`busybox sha256sum /dev/ubi0_<id>` if stage 1's BusyBox has it) against `opendot-ubi-sha1`/`sha2`: the open criterion of gate 2 (section 7.2). Mounting, `ubiupdatevol` and any write stay out.
+- The time from `bootm` to the `mtk_wdt` probe (Phase 1) is the gap between telemetry stage `b` and the probe line in `dmesg`.
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]
@@ -749,9 +809,9 @@ DRAM is `0x40000000–0x60000000` (512 MiB). Every region below is `no-map`.
 | Early stack, early malloc, global data (before relocation) | **above** `__bss_start`: `INIT_SP_RELATIVE` (defaulted to `y` by `POSITION_INDEPENDENT`, asserted by gate 2) starts the stack at `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000`), growing down; early malloc and global data sit just below that top | U-Boot's whole pre-relocation footprint is `[0x44e00000, max(__bss_end, __bss_start + 0x80000))`. Gate: the top stays below `0x47000000` and clear of every `reserved-memory` region (section 3.4, gates 2 and 5) |
 | `fdt_addr_r` (`fdt-1` load) | `0x46000000` [S] | used in place, with `SYS_FDT_PAD = 0x3000` for the `/chosen` fixups |
 | `scriptaddr` | `0x46800000` | 1 MiB |
-| echo64 stock-U-Boot fastboot buffer | `0x47000000–0x48000000` [S] | `FASTBOOT_BUF_ADDR` of `u-boot-phase1-usb.bin` only (16 MiB, section 3.7). Gate 5 checks it against every other window, `reserved-memory` and DRAM |
+| echo64 stock-U-Boot fastboot buffer | `0x47000000–0x48000000` [S] | `FASTBOOT_BUF_ADDR` of the USB builds (`phase1-usb`, `phase2-ro-ubi`, `phase3-ram-linux`; 16 MiB, sections 3.7 to 3.9). Gate 5 checks it against every other window, `reserved-memory` and DRAM |
 | Phase 1 USB telemetry record | `0x444f0100–0x444f0500`, inside `minidump` | written only by `u-boot-phase1-usb.bin`; clear of the DTB pointer at `0x444f0020` (section 3.7) |
-| `loadaddr` (FIT staging), Phase 3 `FASTBOOT_BUF_ADDR` | `0x48200000`, size `0x7C00000` | ends at `0x4FE00000`, below `adsp`. A `boot_*` FIT of at most `0xD0B000` ends by `0x48F0B000` |
+| `loadaddr` (FIT staging; `opendot-ubi-fit` in the USB builds) | `0x48200000`, size `0x7C00000` | ends at `0x4FE00000`, below `adsp`. A `boot_*` FIT of at most `0xD0B000` ends by `0x48F0B000` |
 | initramfs (`ramdisk-1` load) | `0x52000000` [S] | kept in place; limit `0x5C000000` |
 | U-Boot after relocation | `0x5C000000–0x60000000` | `ram_top = 0x60000000`. From the top down: MMU tables, relocated U-Boot, a 32 MiB malloc area (attaching UBI's 2027 PEBs needs a few MiB), global data, the relocated DTB, then the stack. Gate: `bdinfo` shows `relocaddr`, `malloc` and `sp` at or above `0x5C000000`. If firmware is found using the top of DRAM, cap it with `board_get_usable_ram_top()` |
 
@@ -766,12 +826,12 @@ U-Boot reads `CurrentEL` in `board_init_f` and logs it.
 |---|---|---|---|
 | **NS-EL2, AArch64** (expected [A]) | behind BL31, from NAND or as a second stage | no GIC secure init, no `CNTFRQ` write; the `psci` node and `enable-method = "psci"` are passed through unchanged | allowed |
 | NS-EL1 [A] | if BL31 enters non-secure code at EL1 | as above; the `MTK_SIP_KERNEL_BOOT` call then raises the kernel to EL2 | allowed after the Phase 1 gate |
-| EL3, no BL31 | direct RAM bring-up only | `gic_init_secure`, `CNTFRQ_EL0 = 13000000`; diagnostics only | **refused** by the board code |
+| EL3, no BL31 | direct RAM bring-up only | `CNTFRQ_EL0 = 13000000`; diagnostics only. `phase3-ram-linux` adds the GIC secure init, `MDCR_EL3 = 0` and the PSCI vectors (section 3.9) | **refused** by Design A; `fastboot boot` of the USB builds runs it, at EL2 behind U-Boot's EL3 vectors in `phase3-ram-linux` |
 
 **The USB RAM path runs at EL3 [P, Run 2 in section 3.7].** BL2's USB download path enters U-Boot at EL3 with no BL31 before it. On NAND boot, BL31 is expected to enter U-Boot at EL2 and to stay resident; that is checked in Phase 4b. Consequences for Phase 1:
 - The refusal in the last row is Design A's decision (`E0`, section 5.5). The Phase 1 USB build only reports it, because `MTD_UBI` is off, so its `fastboot boot` still runs `bootm`.
 - A Linux started that way has no BL31 behind it [A]: no PSCI `CPU_ON` for CPUs 1–3, no PSCI reset, and nothing to answer the `MTK_SIP_KERNEL_BOOT` call of patch 0006.
-- Phase 1 RAM Linux tests on this path therefore boot one CPU (`maxcpus=1`, with a kernel that skips the SiP call) and reset through the watchdog, unless U-Boot's EL3 handling (its drop to EL2, GIC secure init, a spin table) is first shown to be enough. `nproc` = 4 at EL2 needs BL31, so it is not reachable on this path.
+- RAM Linux tests on this path therefore boot one CPU and reset through the watchdog. `phase3-ram-linux` (section 3.9) provides the EL3 side: its drop to EL2, the GIC secure init, `MDCR_EL3 = 0`, and PSCI vectors that answer the SiP call of patch 0006 with `0xFFFFFFFF`, with `/psci` disabled so the kernel starts no other CPU. `nproc` = 4 at EL2 needs BL31, so it is not reachable on this path.
 
 **Kernel entry contract** (arm64 `booting.rst`):
 - MMU and D-cache off, cleaned to the point of coherency.
@@ -1107,6 +1167,10 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - the SHA-256 comparison with read-only Linux, in the RAM Linux of Phase 3, including `idme_nand`, which Run 2 did not read;
   - the raw NAND dump before and after 50 attach cycles, and an exercised erased-sector fixup;
   - the volatility of the `0xB0` Continuous Read bit, against the datasheet or on hardware, if a warm reset after `nand-probe` is ever needed; until then a power cut ends every such boot.
+
+**Phase 3 status (section 3.9).** Phase 3 PR A adds the RAM-only `phase3-ram-linux` build, `opendot-pstore` and `tools/make-ram-linux-fit.sh`; it writes no NAND and does not change the main build. Nothing of it has run on hardware.
+- **Open, on the USB test unit:** T1 (Linux from `fastboot boot` at EL2 behind U-Boot's EL3 vectors, one CPU, the watchdog fed), T2 (pstore across a Linux `reboot` and a panic, with Q7's scratch survival for both) and T3 (the SHA-256 of gate 2 from read-only Linux, `idme_nand` included).
+- **Then:** the end-to-end criteria of the Phase 3 row above, which need Design A live and Linux writes to `cache`, `boot_Y` and `system_Y`, in a later PR.
 
 ### 7.3 Implementation PRs
 
