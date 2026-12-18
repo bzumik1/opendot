@@ -168,23 +168,42 @@ impl Server {
                     continue;
                 }
             };
-            if self.clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
-                self.clients.fetch_sub(1, Ordering::SeqCst);
+            let accepted = Instant::now();
+            let Some(slot) = ClientSlot::acquire(&self.clients) else {
                 eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
                 continue;
-            }
+            };
             let config = Arc::clone(&self.config);
-            let clients = Arc::clone(&self.clients);
-            thread::spawn(move || {
-                eprintln!("{peer}: connected");
-                let result = Connection::new(stream, &config).run();
-                clients.fetch_sub(1, Ordering::SeqCst);
-                match result {
-                    Ok(reason) => eprintln!("{peer}: closed ({reason})"),
-                    Err(e) => eprintln!("{peer}: closed ({e})"),
-                }
-            });
+            let spawned = thread::Builder::new()
+                .name(format!("api {peer}"))
+                .spawn(move || {
+                    let _slot = slot;
+                    eprintln!("{peer}: connected");
+                    match Connection::new(stream, &config, accepted).run() {
+                        Ok(reason) => eprintln!("{peer}: closed ({reason})"),
+                        Err(e) => eprintln!("{peer}: closed ({e})"),
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("{peer}: rejected, cannot start a thread: {e}");
+            }
         }
+    }
+}
+
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn acquire(clients: &Arc<AtomicUsize>) -> Option<Self> {
+        let previous = clients.fetch_add(1, Ordering::SeqCst);
+        let slot = Self(Arc::clone(clients));
+        (previous < MAX_CLIENTS).then_some(slot)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -199,19 +218,21 @@ struct Connection<'a> {
     buffer: Vec<u8>,
     greeted: bool,
     next_state: Option<Instant>,
+    accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
 }
 
 impl<'a> Connection<'a> {
-    fn new(stream: TcpStream, config: &'a Config) -> Self {
+    fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
             stream,
             config,
             buffer: Vec::new(),
             greeted: false,
             next_state: None,
-            last_received: Instant::now(),
+            accepted,
+            last_received: accepted,
             ping_sent: false,
         }
     }
@@ -223,23 +244,27 @@ impl<'a> Connection<'a> {
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
-            let idle = now - self.last_received;
-            let limit = if self.greeted {
-                self.config.idle_timeout
+            let deadline = if self.greeted {
+                self.last_received + self.config.idle_timeout
             } else {
-                self.config.hello_timeout
+                self.accepted + self.config.hello_timeout
             };
-            if idle >= limit {
-                return Ok("timed out");
+            if now >= deadline {
+                return Ok(if self.greeted {
+                    "timed out"
+                } else {
+                    "no hello in time"
+                });
             }
-            let mut wait = limit - idle;
+            let mut wait = deadline - now;
             if self.greeted && !self.ping_sent {
-                if idle >= self.config.keepalive {
+                let ping_due = self.last_received + self.config.keepalive;
+                if now >= ping_due {
                     self.send(PING_REQUEST, &[])?;
                     self.ping_sent = true;
                     continue;
                 }
-                wait = wait.min(self.config.keepalive - idle);
+                wait = wait.min(ping_due - now);
             }
             if let Some(due) = self.next_state {
                 if due <= now {
@@ -439,6 +464,14 @@ mod tests {
                 match self.0.read(&mut chunk) {
                     Ok(0) => return None,
                     Ok(read) => self.1.extend_from_slice(&chunk[..read]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return None;
+                    }
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -460,11 +493,10 @@ mod tests {
 
     #[test]
     fn session_and_reconnect() {
-        let uptime = Arc::new(AtomicU64::new(42));
-        let source = Arc::clone(&uptime);
+        let reads = AtomicU64::new(42);
         let mut config = Config::new(
             identity(),
-            Arc::new(move || Some(source.load(Ordering::SeqCst))),
+            Arc::new(move || Some(reads.fetch_add(1, Ordering::SeqCst))),
         );
         config.state_interval = Duration::from_millis(200);
         let addr = start(config);
@@ -487,7 +519,6 @@ mod tests {
         client.expect(LIST_ENTITIES_DONE_RESPONSE);
         client.send(SUBSCRIBE_STATES_REQUEST, &[]);
         assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(42)));
-        uptime.store(43, Ordering::SeqCst);
         assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(43)));
         client.send(PING_REQUEST, &[]);
         while client.receive().unwrap().kind != PING_RESPONSE {}
@@ -529,5 +560,52 @@ mod tests {
         client.expect(HELLO_RESPONSE);
         client.expect(PING_REQUEST);
         assert!(client.receive().is_none());
+    }
+
+    #[test]
+    fn partial_data_does_not_extend_the_hello_deadline() {
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.hello_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        let started = Instant::now();
+        let mut writer = client.0.try_clone().unwrap();
+        thread::spawn(move || {
+            if writer
+                .write_all(&[0x00, 0x80, 0x08, HELLO_REQUEST as u8])
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..250 {
+                thread::sleep(Duration::from_millis(20));
+                if writer.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        assert!(client.receive().is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    #[test]
+    fn client_slots_are_released() {
+        let clients = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| ClientSlot::acquire(&clients).unwrap())
+            .collect();
+        assert!(ClientSlot::acquire(&clients).is_none());
+        assert_eq!(clients.load(Ordering::SeqCst), MAX_CLIENTS);
+        drop(slots);
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
+        let slot = ClientSlot::acquire(&clients).unwrap();
+        let spawned = thread::Builder::new()
+            .stack_size(1 << 62)
+            .spawn(move || drop(slot));
+        assert!(spawned.is_err());
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
     }
 }

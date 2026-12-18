@@ -12,7 +12,7 @@ NAME = "opendot-000001"
 
 def start_agent(binary, port):
     return subprocess.Popen(
-        [binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC],
+        [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC],
         stderr=subprocess.PIPE,
         text=True,
     )
@@ -112,16 +112,18 @@ async def main():
     parser.add_argument("binary")
     parser.add_argument("--port", type=int, default=16053)
     parser.add_argument("--expect-uptime", action="store_true")
+    parser.add_argument("--runner")
     args = parser.parse_args()
+    binary = [args.runner, args.binary] if args.runner else [args.binary]
 
-    status = json.loads(subprocess.run([args.binary, "status"], capture_output=True, check=True).stdout)
+    status = json.loads(subprocess.run([*binary, "status"], capture_output=True, check=True).stdout)
     check(status["version"] and "uptime_s" in status, "status CLI unchanged")
     refused = subprocess.run(
-        [args.binary, "serve", "--listen", "0.0.0.0:6053", "--mac", MAC], capture_output=True, text=True
+        [*binary, "serve", "--listen", "0.0.0.0:6053", "--mac", MAC], capture_output=True, text=True
     )
     check(refused.returncode == 1 and "loopback only" in refused.stderr, "non-loopback listen refused")
 
-    agent = start_agent(args.binary, args.port)
+    agent = start_agent(binary, args.port)
     try:
         await wait_listening(agent)
         first = await session(args.port, args.expect_uptime)
@@ -130,7 +132,7 @@ async def main():
     finally:
         agent.kill()
         agent.wait()
-    await reconnect_after_restart(args.binary, args.port)
+    await reconnect_after_restart(binary, args.port)
     print("PASS")
 
 

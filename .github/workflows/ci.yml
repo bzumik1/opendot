@@ -40,6 +40,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
           qemu-${{ matrix.arch }} target/${{ matrix.target }}/release/opendot-agent status |
             jq -e '.os == "linux" and .arch == "${{ matrix.arch }}" and (.mem_total_kib > 0) and (.uptime_s >= 0)'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Run serve under QEMU against aioesphomeapi
+        run: |
+          pip install aioesphomeapi==46.35.1
+          python -I tools/ha-api-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }} --expect-uptime
   home-assistant-api:
     runs-on: ubuntu-latest
     timeout-minutes: 10
