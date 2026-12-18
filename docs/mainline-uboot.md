@@ -1,6 +1,6 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` has run on hardware, from RAM (section 3.7, Run 1). `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
+Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` has run on hardware, from RAM (section 3.7, Runs 1 and 2). `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
 Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
@@ -344,7 +344,7 @@ Gates run by the script; any failure stops the build:
 
 ### 3.7 Phase 1 USB build as implemented
 
-The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boot-ram-bringup.bin` reports only on UART0, so it is blind there. `u-boot-phase1-usb.bin` reports over USB fastboot `getvar` instead, and through a record in reserved RAM that a RAM-booted Linux reads after a warm reset. It is started the same way: as the kernel of echo64's RAM FIT, through its `Image` header. It ran once on the USB test unit, from RAM (Run 1 below).
+The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boot-ram-bringup.bin` reports only on UART0, so it is blind there. `u-boot-phase1-usb.bin` reports over USB fastboot `getvar` instead, and through a record in reserved RAM that a RAM-booted Linux reads after a warm reset. It is started the same way: as the kernel of echo64's RAM FIT, through its `Image` header. It has run twice on the USB test unit, from RAM (Runs 1 and 2 below).
 
 **Files.**
 - `fragments/phase1-usb.config`: the fragment on top of `opendot_cannoli_defconfig`.
@@ -469,9 +469,55 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
 - Record `ioreg -p IOService -r -c IOUSBHostDevice -l` before and after Allow. Pass: `registered, matched`, an `IOUSBHostInterface` of class `ff/42/03` appears, `fastboot devices` lists `opendot-phase1`, and every `getvar` in the table above answers.
 - If the device stays `!registered` with no prompt, a USB analyser or macOS `IOUSBHostFamily` log of the control transfers after the strings is the next step, because the telemetry record has no stage for `SET_CONFIGURATION`.
 
+**Run 2, 2026-12-18 [P].** The same `u-boot-phase1-usb.bin` (commit `434fbf4`, 306,864 B), on the USB test unit and the Mac of Run 1, with "Allow accessories to connect" set before the run. RAM only: no NAND or other flash write.
+- **Cold boot.** About 4 s after the smart plug powered the unit on, BL2's CDC-ACM port answered. Handshake, upload, checksum and jump all succeeded on the first attempt.
+- **Enumeration.** macOS registered the gadget this time:
+  - `18d1:4ee0`, `USB download gadget`, serial `opendot-phase1`;
+  - device `registered, matched, active`, High Speed (`Device Speed` 2, 480 Mb/s link), `kUSBCurrentConfiguration` 1;
+  - interface `Android Fastboot@0`, class `ff/42/03`, `registered, matched`.
+
+  `fastboot devices` listed `opendot-phase1` on the first try, about 6 s after the jump. This confirms the leading explanation of Run 1: macOS had gated the new accessory. No U-Boot change was needed.
+- **Warm reset.** `fastboot reboot` answered `OKAY` and reset the SoC. About 6 s later BL2's USB window was back, the same binary was loaded again the same way, and fastboot re-enumerated about 7 s after the jump.
+
+Every `getvar` of the table above answered. The warm column was read after `fastboot reboot`; "same" means an identical value, and "—" means not queried:
+
+| Variable | Cold boot | Warm boot |
+|---|---|---|
+| `product` | `cannoli` | — |
+| `serialno` | `opendot-phase1` | — |
+| `version-bootloader` | `U-Boot 2026.10` | — |
+| `max-download-size` | `0x01000000` | — |
+| `opendot-build` | `phase1-usb 2026.10` | — |
+| `opendot-el` | `3` | same |
+| `opendot-cntfrq` | `13000000` | same |
+| `opendot-boot` | `1` | **`2`** |
+| `opendot-dram` | `0x20000000` | same |
+| `opendot-relocaddr` | `0x5ff98000` | same |
+| `opendot-wdt-sta` | `0x00000000` | same |
+| `opendot-nonrst-reg` | `0x00000000` | same |
+| `opendot-nonrst-reg2` | `0x00000003` | same |
+| `opendot-usb-spm` | `0x001ff807 0x001ff807 0x0000000d` | same |
+| `opendot-usb-infra` | `0x00000000 0x00000000 0xffff0000` | same |
+| `opendot-usb-top` | `0x03030101 0x00f13f30 0x00000001` | same |
+| `opendot-telemetry` | `0x444f0100` | same |
+| `opendot-prev-trail` | `-` | **`ilcg`** |
+| `opendot-bootdelay` | `-2` | — |
+
+What the values show:
+- **`CurrentEL` 3.** BL2's USB download path jumps to the payload without passing through TF-A BL31 (Q8, section 4.3).
+- **`CNTFRQ` 13 MHz is U-Boot's own value.** At the highest EL, `start.S` writes `CONFIG_COUNTER_FREQUENCY` (13000000 in the defconfig) into `CNTFRQ_EL0` before `board_init()` (`arch/arm/cpu/armv8/start.S:141-145` at `v2026.10`) [S]. What BL2 leaves in it is not measured.
+- **DRAM and relocation.** `0x20000000` is 512 MiB, as in section 4.1. `relocaddr` `0x5ff98000` lies in the relocation window `[0x5C000000, 0x60000000)` of section 4.2, cold and warm. `malloc` and `sp` are not reported.
+- **The record survives U-Boot's reset.** `boot` went from 1 to 2, so the record at `0x444f0100` kept a valid magic and CRC. Its trail, `ilcg`, is `board_init`, `board_late_init`, `bootcmd` and gadget bind; there is no `f` or `b`, because the host's `reboot` reset from inside fastboot (trail list above).
+- **TOPRGU baseline (Q7).** `NONRST_REG` is 0 and `NONRST_REG2` is `0x3` after both the cold and the warm boot: bits [1:0] set, bits [31:2] clear, so `OD_STATE` [15:8] and `FAIL_COUNT` [19:16] read 0. In section 5.4, 3 in bits [3:0] is BL2's "bootloader" reboot mode. Both boots came through BL2's USB download path, so it is unknown whether BL2 writes 3 on every boot or only on this path [A]. The value after a NAND boot must be read before U-Boot acts on bits [3:0]. `WDT_STA` is 0 after `fastboot reboot`: either U-Boot's reset path does not latch a status bit, or BL2 clears it before the jump [A]. Which bits survive which reset is still unmeasured.
+- **USB register baseline.** The three triples are identical cold and warm. They are read at stage `g`, with SSUSBX on and the USB clocks enabled, so they are the known-good reference for the Phase 2 clock and power-domain work:
+  - SPM `0xEEC`, `0xEF0`, `0xE3C`: `0x001ff807 0x001ff807 0x0000000d`;
+  - infracfg_ao `0x090`, `0x0D8`, `0x428`: `0x00000000 0x00000000 0xffff0000`;
+  - topckgen `0x090`, `0x104`, `0x360`: `0x03030101 0x00f13f30 0x00000001`.
+- **`getvar all` is not a substitute for explicit queries.** It lists only U-Boot's generic variables (`version` `0.4`, `downloadsize` `0x01000000`, `current-slot` `a`, `is-userspace` `no`, `product` `Board not set`, `platform` `platform not set`) and none of the `opendot-*` ones. An explicit `getvar product` returns `cannoli`, and every explicit `opendot-*` query answers. Bench scripts query each variable by name.
+
 **Assumptions [A], to settle on hardware:**
-- BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates.
-- `minidump` RAM keeps its contents across a watchdog (`SWRST`) warm reset, the same assumption as pstore in section 7.2.
+- BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates. **[P], Run 2:** with only ungating, the gadget ran at High Speed and answered bulk `getvar` traffic.
+- `minidump` RAM keeps its contents across a watchdog (`SWRST`) warm reset, the same assumption as pstore in section 7.2. **[P], Run 2, for U-Boot's own reset (`fastboot reboot`)**; a watchdog timeout is still to test.
 - The OTG_SEL clear matches echo64's Linux behaviour.
 
 **Gates added to section 3.6** (all in `tools/build-bootloader.sh`, all on the Phase 1 USB build):
@@ -538,6 +584,11 @@ U-Boot reads `CurrentEL` in `board_init_f` and logs it.
 | **NS-EL2, AArch64** (expected [A]) | behind BL31, from NAND or as a second stage | no GIC secure init, no `CNTFRQ` write; the `psci` node and `enable-method = "psci"` are passed through unchanged | allowed |
 | NS-EL1 [A] | if BL31 enters non-secure code at EL1 | as above; the `MTK_SIP_KERNEL_BOOT` call then raises the kernel to EL2 | allowed after the Phase 1 gate |
 | EL3, no BL31 | direct RAM bring-up only | `gic_init_secure`, `CNTFRQ_EL0 = 13000000`; diagnostics only | **refused** by the board code |
+
+**The USB RAM path runs at EL3 [P, Run 2 in section 3.7].** BL2's USB download path enters U-Boot at EL3 with no BL31 before it. On NAND boot, BL31 is expected to enter U-Boot at EL2 and to stay resident; that is checked in Phase 4b. Consequences for Phase 1:
+- The refusal in the last row is Design A's decision (`E0`, section 5.5). The Phase 1 USB build only reports it, because `MTD_UBI` is off, so its `fastboot boot` still runs `bootm`.
+- A Linux started that way has no BL31 behind it [A]: no PSCI `CPU_ON` for CPUs 1–3, no PSCI reset, and nothing to answer the `MTK_SIP_KERNEL_BOOT` call of patch 0006.
+- Phase 1 RAM Linux tests on this path therefore boot one CPU (`maxcpus=1`, with a kernel that skips the SiP call) and reset through the watchdog, unless U-Boot's EL3 handling (its drop to EL2, GIC secure init, a spin table) is first shown to be enough. `nproc` = 4 at EL2 needs BL31, so it is not reachable on this path.
 
 **Kernel entry contract** (arm64 `booting.rst`):
 - MMU and D-cache off, cleaned to the point of coherency.
@@ -846,6 +897,21 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | **5: fault injection** | every row of section 5.7, plus a sysrq crash in a trial, an early-hang kernel, the agent stopped, a wrong Wi-Fi key, an empty `system_Y`, a one-byte FIT corruption, an interrupted `ubiupdatevol`, garbage in one and in both LEBs, Vol+ short and long, `reboot bootloader`, 3× and 6× committed panics, a crashing fallback slot, the `both-failing` alternation, a stage-1 failure in a committed boot, the agent killed, a crash after a healthy run, random `OD_STATE`, and power cuts at 5 boot points | • every case ≥ 3 runs with the expected slot and reason<br>• **≥ 200 power cuts during commit, zero unbootable outcomes**<br>• raw NAND diff limited to Linux-owned regions |
 | **6: dual-slot OpenDot** | both slots OpenDot; both `uboot_*` identical OpenDot builds; `tee`, `scp` and `mcupm` stock; FIT signature with `required = "conf"` (private key off-repo); optional U-Boot SiP instead of patch 0006 | • 50 alternating updates, all committed or rolled back correctly<br>• rollback triggered from Home Assistant<br>• weekly read-disturb scrub running |
 
+**Phase 1 status after Run 2 (section 3.7).** The USB test unit has no UART, so fastboot `getvar` stands in for the banner and `bdinfo`.
+- **Done [P]:**
+  - U-Boot runs from RAM through BL2's USB download path, after a cold power-on and after a warm reset (`fastboot reboot`);
+  - boot-only fastboot at High Speed;
+  - `CurrentEL` 3 on this path (Q8); `CNTFRQ` 13 MHz, written by U-Boot itself at EL3;
+  - 512 MiB of DRAM; `relocaddr` `0x5ff98000`, at or above `0x5C000000` (`malloc` and `sp` not read);
+  - the telemetry record survives U-Boot's reset.
+- **Open:**
+  - the scratch survey (Q7); Run 2 only gives a baseline;
+  - Vol+ over I2C4 (Q10);
+  - a watchdog timeout reset;
+  - the `mboot-params` dump and the SiP matrix;
+  - a RAM Linux boot over `fastboot boot`, single CPU first (section 4.3). `nproc` = 4 at EL2 needs BL31, so not on this path;
+  - pstore across a warm reset, and the time from `bootm` to the watchdog probe.
+
 ### 7.3 Implementation PRs
 
 There is one PR per phase, each with `Refs #6`. The first PR adds `bootloader/`, `tools/build-bootloader.sh`, the CI job and the Phase 0 gates. In the same PR, `docs/upstream.md` gets rows for:
@@ -867,13 +933,13 @@ Still open:
 
 | # | Question | Needed before |
 |---|---|---|
-| Q2b | Does BL2 on an unlocked `cannoli` accept a FIT with a non-Amazon payload, and with which seal or signature? | Phase 4b |
+| Q2b | Does BL2 on an unlocked `cannoli` accept a FIT with a non-Amazon payload, and with which seal or signature? **RAM path [P], Run 2:** BL2's USB download mode runs the non-Amazon `u-boot-phase1-usb.bin` from RAM, after a cold power-on and after a warm reset. That does not answer the question for a FIT in `uboot_*` read from NAND, which stays open | Phase 4b |
 | Q3 | Do TECHO5, Fire OS or their recovery modes mount or format `cache`? | Phase 3 |
 | Q5 | How does BL2 choose between `uboot_a` and `uboot_b` (the slot priority in `misc`, the LEB-3 switch), and does it fall back to the other copy when one fails to load? | Phase 4b |
 | Q6 | Which SPI-NAND part is in `cannoli`, and what are its `latch_lat` and `sample_delay`? | Phase 2 |
-| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? | Phase 3 |
-| Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage | Phase 1 |
-| Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? | Phase 1 |
+| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? **Baseline [P], Run 2:** `NONRST_REG` 0 and `NONRST_REG2` `0x3` after both a cold power-on and `fastboot reboot`, so BL2 writes bits [1:0] on the USB download path and bits [31:2] read clear; `WDT_STA` 0 after `fastboot reboot` (section 3.7). Still open: a per-bit write and read-back survival test across `fastboot reboot`, a watchdog timeout, Linux `reboot` and a power-on reset, and the value after a NAND boot | Phase 3 |
+| Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage. **USB RAM path [P], Run 2:** `CurrentEL` 3, because BL2's USB download path skips BL31; `CNTFRQ_EL0` reads 13 MHz, but U-Boot writes that value itself at EL3, so BL2's value is unknown. Linux started from this path has no BL31 PSCI (section 4.3). Still open: NAND boot (EL2 behind BL31 expected, Phase 4b) and the vendor-U-Boot second stage (Phase 4a) | Phase 1 (USB RAM path answered); Phases 4a and 4b |
+| Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? Not testable on the USB RAM path, which has no BL31 (Q8); Run 2's `fastboot reboot` used U-Boot's own reset | Phase 1 |
 | Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? | Phase 1 |
 | Q11 | The vendor U-Boot's read limit for `boot_a` (12,697,600 B by disassembly [S]) bounds the Phase 4a harness FIT, which holds U-Boot alone and no Linux kernel (section 5.1: Phase 4a is not Design A). Does the vendor U-Boot accept such a FIT, and does it check anything else in it? | Phase 4a |
 | Q12 | What should a long Vol+ press do in a production build: a prompt, the other slot, or nothing? | Phase 5 |
