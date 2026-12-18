@@ -7,11 +7,13 @@ LOCAL=${OPENDOT_LOCAL_DIR:-$OPENDOT/local}
 RUST_TARGET=aarch64-unknown-linux-musl
 AGENT_BUILD=$BUILD_DIR/opendot-agent
 
+cd "$OPENDOT"
 env -i HOME="$HOME" PATH="$PATH" \
 	RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
 	CARGO_TARGET_DIR="$AGENT_BUILD" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}" \
 	RUSTFLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-	cargo build --release --locked --target "$RUST_TARGET" --manifest-path "$OPENDOT/Cargo.toml" -p opendot-agent
+	cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent
+cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
 
 rm -f "$TARGET/etc/dropbear"
