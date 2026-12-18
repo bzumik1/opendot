@@ -72,6 +72,7 @@ for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offse
 	'bootstate compatible = "opendot,bootstate";' 'bootstate status = "disabled";'; do
 	printf '%s\n' "$wdt" | grep -qxF "$entry" || fail "$DTB_OUT watchdog@10007000 lacks $entry"
 done
+"$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$DTB_OUT" || fail "$DTB_OUT /sound does not carry the OpenDot amplifier limits"
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")
