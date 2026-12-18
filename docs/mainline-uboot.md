@@ -1058,6 +1058,32 @@ The kernel logs no line when the SquashFS mounts. That it mounted, with the over
 
 **End state.** A last flasher session wrote `cache` ← `a`, seq 3; `ab-dryrun` then gave `slot=a act=BOOT rec=3 fc=0 fit=ok`. `boot_a` and `boot_b` hold the Phase 5b FIT, `system_a` and `system_b` the OpenDot SquashFS. Each flasher session ended with `ubidetach`, `sync` and `reboot -f` into the RAM U-Boot, and power was cut only there. The unit is powered off. `uboot_a/b`, `tee*`, `idme_nand`, `persist`, `misc`, `userdata` and `mtd0..mtd6` were not written.
 
+**Full userspace boot with `authorized_keys` (2026-12-18 `[P]`).** A follow-up run on the same USB test unit, with the end state above in place.
+- **The one `userdata` write.** A RAM flasher session mounted `userdata` (`ubi0:12`) read-write and added a single public SSH key file at `/techo5-linux/authorized_keys` (107 B, mode `0600`, owner `0:0`, SHA-256 `d5f21a58…`); no other file was changed. The first read-write UBIFS mount replayed the stock journal cleanly (`recovery needed`, then `recovery completed`). The session then ran `sync`, `umount`, `ubidetach` and `reboot -f` into the RAM U-Boot, and power was cut there.
+- **Autonomous cold NAND boot [P].** Power off for 10 s, no loader armed. The USB gadget (`0525:a4a7`) appeared about 9.7 s after power-on, and the `opendot login:` prompt on `ttyGS0` at about 13.3 s; `root` logged in with an empty password. `stage1/init` logged `booting system_a`, created `ubiblock0_9` from `system_a`, mounted `userdata` read-only, copied the stock `wpa_supplicant.conf` and `/techo5-linux/authorized_keys`, unmounted `userdata` and did `switch_root`.
+- **The running system [P].** Buildroot `2026.02.3`, Linux `6.12.120-echo64`, `nproc` 4; `/chosen` gave `slot` `a`, `el` 2, `boot-reason` `normal`, `fail-count` 0. `/` is an overlayfs over the SquashFS on `ubiblock0_9` (`system_a`), and `userdata` is no longer mounted. `mtd0..mtd7` all have flags `0x0`, and `ubi0` has `ro_mode` 1 with 2027 good PEBs, 0 bad and 0 corrupted. `opendot-watchdogd` and `dropbear` run, `dropbear` listens on port 22, `opendot-bootstate` is bound to the watchdog, and `/root/.ssh/authorized_keys` (107 B, `0600`) hashes to the staged key.
+- **Not tested: Wi-Fi and SSH over the LAN.** The stock Fire OS `wpa_supplicant.conf` that stage 1 copied from `userdata` (96 B) has no `network` block (`wifi: no network block in /etc/wpa_supplicant/wpa_supplicant.conf`): `wlan0` exists but is down, with no IPv4 address and no default route. `opendot-watchdogd` feeds the watchdog for 180 s after boot and then only while `wlan0` has carrier, IPv4 and a default route and port 22 listens, so it has not cleared `fail_count` in this run. A valid `wpa_supplicant.conf` at `/techo5-linux/wpa_supplicant.conf` on `userdata` takes precedence over the stock file.
+- **Clean reboot [P].** `reboot -f` from `ttyGS0` at about 61 s of uptime was caught in the RAM U-Boot with `prev-stage` `linux`, `prev-trail` `ilkKpPxXnNuUdrRb` and `nonrst-now` `0x0000e003`, with the bit 13 of section 3.13 set on top of `0xC0`. The unit was powered off there.
+
+### 3.15 Phase 6 dual-slot bootloader (`uboot_b`, 2026-12-18 `[P]`)
+
+Option C of Phase 6: one run on 2026-12-18, on the USB test unit only, never on `echo1`, starting from the end state of section 3.14. It writes the OpenDot U-Boot of section 3.12 into the backup slot `uboot_b`, so both bootloader copies are the same OpenDot build.
+
+**The write [P].** One RAM flasher session (section 3.12) wrote `uboot_b` (`ubi0_1`) with the same image as `uboot_a`: mainline U-Boot `v2026.10`, packed as a 4-LEB FIT zero-padded to 1,032,192 B with `anti-rollback-version = 2`, SHA-256 `0386851f…5cd9`.
+- **Gate.** The checks and the `ubiupdatevol` ran as one script, `gate6.sh`, pushed to `/tmp` and started with `sh`. The first attempt sent the same gate as one shell line, which BusyBox `ash` truncated at about 1024 characters and left at a continuation prompt; it was cancelled with `^C` before anything ran. Multi-check gates over the serial console therefore go into a script file.
+- **Before the write [P].** `mtd0..mtd6` flags `0x0`, `mtd7` `0x400`, `ubi0` `mtd_num` 7; `ubinfo /dev/ubi0_1` showed `uboot_b`, 4 LEBs (1,032,192 B) and `State: OK`; `uboot_b` still held the stock image of the backup (`41081086…204f`), `uboot_a` held `0386851f…5cd9`, and the staged image had 1,032,192 B and SHA-256 `0386851f…5cd9`. `GATES_OK`, then `ubiupdatevol` returned 0.
+- **Linux readback [P].** `/dev/ubi0_0` and `/dev/ubi0_1` both hash to `0386851f…5cd9`; `uboot_b` `data_bytes` 1032192, `corrupted` 0, `upd_marker` 0; `ubi0` 2027 good PEBs, 0 bad, 0 corrupted. The session removed the staged files, ran `ubidetach`, `sync` and `reboot -f` into the RAM U-Boot, and power was cut there.
+
+**Cross-check in U-Boot after a cold power cut [P].** After 10 s without power, the RAM U-Boot's `mtk-snand` (`ro=1 vols=18 pebs=2027 bad=0`) read both volumes as 4 LEBs of 1,032,192 B, and both hash to the same SHA-256:
+
+`uboot_a` = `uboot_b` = `0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9`
+
+`ab-dryrun` gave `slot=a act=BOOT rec=3 fc=0 fit=ok`.
+
+**Final autonomous cold NAND boot [P].** Power off for 10 s, no loader armed. The USB gadget (`0525:a4a7`) appeared after about 8 s, and `root` logged in on `ttyGS0`: Linux `6.12.120-echo64`, `nproc` 4, `/chosen` `slot` `a`, `el` 2, `boot-reason` `normal`, `fail-count` 0, `opendot-watchdogd` and `dropbear` running, `mtd0..mtd7` `0x0`, `ubi0` `ro_mode` 1. `reboot -f` was caught in the RAM U-Boot with `prev-stage` `linux`, `prev-trail` `ilkKpPxXnNuUdrRb` and `nonrst-now` `0x0000e003`, and the unit was powered off there.
+
+**End state.** No Amazon U-Boot and no Amazon OS is left in `uboot_a/b`, `boot_a/b` or `system_a/b`: both bootloader slots hold OpenDot U-Boot `v2026.10`, both kernel slots the Phase 5b FIT and both system slots the OpenDot SquashFS. Only the signed low-level stock firmware remains: the BROM and BL2, `tee*`, `scp*` and `mcupm*`. Which `uboot_*` BL2 itself starts is still Q5; BL2 has not yet been seen to boot `uboot_b`. **Way back:** restore the stock `ubi_uboot_b.bin` (`41081086…204f`) from the off-repo backup through the RAM flasher, with the same gate.
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]
@@ -1505,8 +1531,15 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 **Phase 5b status (Option A, section 3.14).** On the USB test unit only; `system_a/b`, `boot_a/b` and `cache` written by the gated RAM flasher.
 - **Done [P]:**
   - PR #14's unmodified SquashFS in `system_a` and `system_b`, and the Phase 5b FIT (`mt8519-amazon-cannoli-ro.dtb`, no ramdisk overlay) in `boot_a` and `boot_b`, both FITs read back in U-Boot's `mtk-snand` after a cold power cut;
-  - an autonomous cold NAND boot of each slot: `stage1/init`, read-only UBI attach, `ubiblock` and the SquashFS root on `system_a` (`cache` `a`, seq 1) and on `system_b` (`b`, seq 2), each reaching `userdata` and copying the stock Wi-Fi configuration.
-- **Open:** an SSH `authorized_keys` for stage 1; then the post-`switch_root` userspace, `opendot-watchdogd` fed by a healthy system, and SSH, before a full OpenDot OS boot.
+  - an autonomous cold NAND boot of each slot: `stage1/init`, read-only UBI attach, `ubiblock` and the SquashFS root on `system_a` (`cache` `a`, seq 1) and on `system_b` (`b`, seq 2), each reaching `userdata` and copying the stock Wi-Fi configuration;
+  - the full userspace boot, with an SSH `authorized_keys` on `userdata`: `switch_root`, the `opendot login:` prompt on `ttyGS0`, `opendot-watchdogd` running and `dropbear` listening on port 22.
+- **Open:** Wi-Fi, SSH over the LAN and `clear_fail_count` by a healthy system, which wait for a real `/techo5-linux/wpa_supplicant.conf` on `userdata`; the stock one has no `network` block.
+
+**Phase 6 status (section 3.15).** On the USB test unit only; `uboot_b` written by the gated RAM flasher.
+- **Done [P]:**
+  - both bootloader slots hold the same OpenDot U-Boot `v2026.10`, `uboot_a` = `uboot_b` (`0386851f…5cd9`), read back in Linux and, after a cold power cut, in U-Boot's `mtk-snand`;
+  - an autonomous cold NAND boot to the OpenDot login afterwards.
+- **Open:** FIT signing with `required = "conf"`; 50 alternating updates; rollback triggered from Home Assistant; the weekly read-disturb scrub; Q5, BL2 booting `uboot_b` directly.
 
 ### 7.3 Implementation PRs
 
