@@ -307,6 +307,33 @@ BL2 loads `uboot_*` as a FIT [S]:
 - The repository holds only `its/opendot-uboot.its`, with no vendor data.
 - Whether BL2 on an unlocked `cannoli` accepts a FIT whose payload is not Amazon's, and under which seal, is the Phase 4 gate (Q2b). firebreak's rooted `uboot_a` runs on unlocked units, which suggests it can. OpenDot has not reproduced that.
 
+### 3.6 Phase 0 as implemented
+
+Build: `tools/build-bootloader.sh OUT_DIR` (CI: `.github/workflows/bootloader.yml`, natively on `ubuntu-24.04`; locally inside `bootloader/u-boot/Containerfile`). Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config` and `SHA256SUMS`. Nothing here has run on hardware.
+
+Where the implementation departs from sections 3.1–3.4, and why:
+- **`src/` holds every new file**, not only drivers: `arch/arm/mach-mediatek/mt8519/`, `include/configs/mt8519.h` and `board/opendot/cannoli/`. The host tests then compile the same `opendot_ab.c` that U-Boot links. `patches/` only changes upstream files.
+- **`mtk-snand` is fetched, not committed.** The script fetches `drivers/mtd/mtk-snand/` from `mtk-openwrt/u-boot` at the full commit `99042fe2c08ef835b088e906d07495ab74324ed0` (shallow, blob-filtered) and fails unless `FETCH_HEAD` is that commit. Patches `0003` and `0004` go on top.
+- **Standalone DTS** (`dts/mt8519-cannoli.dts`) instead of echo64's three files plus a `-u-boot.dtsi`. echo64's tree references clock, pinctrl and power providers that U-Boot has no drivers for yet. The standalone tree carries the same memory, `reserved-memory`, UART, watchdog, I2C4 and partition data; `DEFAULT_DEVICE_TREE` is `mt8519-cannoli`.
+- **The Containerfile is `bootloader/u-boot/Containerfile`.**
+- **No `CMD_UBI` and no `CMD_MTD`** in any build, so no `ubi write`, `mtd write` or `mtd erase` command exists. The board code attaches UBI through the UBI core (`ubi_mtd_param_parse("ubi0,2048")`, `ubi_init()`) and reads with `ubi_open_volume_nm(..., UBI_READONLY)` and `ubi_leb_read()`. It refuses to attach when the `ubi0` MTD device is writeable, and detaches unless UBI came up in `ro_mode`.
+- **The driver's read-only mode (layer 3)**: without `MTK_SPI_NAND_WRITE`, `mtk_snand_do_write_page()` and `mtk_snand_erase_block()` return `-EROFS` before touching the controller, block protection is never unlocked, and the MTD device is registered with `MTD_CAP_ROM` and no `_write`, `_write_oob`, `_erase` or `_block_markbad`. The MTD core then fails every write, erase or mark-bad (`-EROFS` or `-EOPNOTSUPP`) before reaching a driver.
+- **No `get_tbclk`/timer code.** The armv8 generic timer already provides it from `CNTFRQ_EL0` (Q8).
+- **MMU map.** `mt8519/init.c` replaces `armv8-mem-map.c`. It maps the peripherals at `0x0c000000–0x12000000` as device memory, and DRAM as normal memory except `0x42fc0000–0x43340000` (secure), `0x48000000–0x48100000` (SCP) and `0x50000000–0x50f00000` (ADSP). `board_get_usable_ram_top()` lowers the relocation top below any `reserved-memory` region that reaches into the top 64 MiB.
+- **Boot flow in `board_late_init()`** (main build): read `CurrentEL`, `NONRST_REG2` and Vol+ (only with `DM_I2C`, otherwise "not pressed"), attach UBI, read both `cache` copies, run `od_decide()`, write `NONRST_REG2`, read `boot_<slot>` (at most `0xD0B000` B) to `loadaddr`, then check `fit_check_format()` and `fit_all_image_verify()`. A failed load goes through `od_load_failed()` and the next slot is tried in the same boot. On success it sets `bootargs` to `androidboot.slot_suffix=_<slot>` and `bootcmd` to `bootm ${loadaddr}`, and `ft_board_setup()` writes the `/chosen` properties of section 5.6. MANUAL and RECOVERY set `bootdelay` to 30 s, then boot the committed slot. A STOP (nothing loadable) leaves the prompt.
+- **`od_decide()` details the design left open:** any `X2`/`X4`/`Y2`/`Y4` previous state counts as an abnormal end, so a crash during a fallback boot also counts. `max_fail` is clamped to 7, so `2 · max_fail` stays reachable by the 4-bit counter. A record is also invalid when `seq` is 0 or `0xFFFFFFFF`. Equal `seq` prefers LEB 0. With no record, only slot A counts as bootable.
+- **RAM bring-up build** (`fragments/ram-bringup.config`, no `MTK_SPI_NAND`, no `MTD_UBI`) only logs the decision it would take. It writes no register and sets no `bootcmd`.
+- **Not in Phase 0:** `dev.config`, `fastboot.config`, Phase 2 clock, pinctrl and I2C drivers, the erased-sector fixup of echo64 patch 0011, `GICV3` init for EL3 diagnostics, and `pack-uboot-fit.sh` (gate 8).
+
+Gates run by the script; any failure stops the build:
+1. Host tests of `od_decide()`, the record parser and `od_load_failed()`: every `OD_STATE` × fail count × reboot mode × key × record (validity, active slot, flags, `max_fail`) × foreign register bits, compared with an independent reference model, plus golden bytes, every single-bit flip of a record, and `seq` wrap and tie cases.
+2. ELF entry and `_start` at `0x44e00000`; the first word of `u-boot.bin` is a branch; the arm64 `Image` magic is present.
+3. `u-boot.bin` ≤ 921,600 B; `__bss_end` < `0x44F40000`; `__bss_start + SYS_INIT_SP_BSS_OFFSET` (the early stack, gd and early malloc under `INIT_SP_RELATIVE`) < `0x47000000`.
+4. `u-boot.dtb` is the tail of `u-boot.bin`. `snand` has `reg-names = "nfi", "ecc"`. All 8 partitions exist and are `read-only`, and `partition@340000` is `ubi0`. `bootph-all` is on `/soc`, `clk26m` and `uart0`. `/soc` holds exactly the GIC, watchdog, UART0, I2C4 and `snand`. The 12 `reserved-memory` regions of section 4.1 are present and `no-map`.
+5. None of these windows intersects a `reserved-memory` region: U-Boot `[0x44e00000, max(__bss_end, early stack top))`, the relocation window `[0x5C000000, 0x60000000)`, `loadaddr + 0x7C00000`, the kernel `[0x40200000, 0x42FC0000)`, the FDT `[0x46000000, 0x46800000)` and the initramfs `[0x52000000, 0x5C000000)`.
+6. No forbidden option in `.config` (section 3.2, plus `CMD_UBI`, `CMD_UBIFS`, `MTD_SPI_NAND`, `MTD_RAW_NAND`). `nm` shows no driver program, erase, unlock or mark-bad symbol, and no UBI or MTD write command or `ubi_leb_write`/`change`/`erase`/`map`/`unmap`. The MTD and UBI core entry points that remain (`mtd_write`, `mtd_erase`, `ubi_io_write` and the like) are listed in the log; on this read-only MTD device they return `-EROFS`.
+7. Two clean builds in different directories give a byte-identical `u-boot.bin`.
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]

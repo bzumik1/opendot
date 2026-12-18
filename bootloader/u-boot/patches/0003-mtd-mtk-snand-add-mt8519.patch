@@ -1,0 +1,68 @@
+diff --git a/drivers/mtd/mtk-snand/mtk-snand-ecc.c b/drivers/mtd/mtk-snand/mtk-snand-ecc.c
+index fee4bdef..5eb2d7b1 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand-ecc.c
++++ b/drivers/mtd/mtk-snand/mtk-snand-ecc.c
+@@ -99,6 +99,14 @@ static const struct mtk_ecc_soc_data mtk_ecc_socs[__SNAND_SOC_MAX] = {
+ 		.errnum_bits = 5,
+ 		.errnum_shift = 8,
+ 	},
++	[SNAND_SOC_MT8519] = {
++		.ecc_caps = mt7986_ecc_caps,
++		.num_ecc_cap = ARRAY_SIZE(mt7986_ecc_caps),
++		.regs = mt7986_ecc_regs,
++		.mode_shift = 5,
++		.errnum_bits = 5,
++		.errnum_shift = 8,
++	},
+ };
+ 
+ static inline uint32_t ecc_read32(struct mtk_snand *snf, uint32_t reg)
+diff --git a/drivers/mtd/mtk-snand/mtk-snand-mtd.c b/drivers/mtd/mtk-snand/mtk-snand-mtd.c
+index 3cf42e05..2b70a7fc 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand-mtd.c
++++ b/drivers/mtd/mtk-snand/mtk-snand-mtd.c
+@@ -522,6 +522,7 @@ static const struct udevice_id mtk_snand_ids[] = {
+ 	{ .compatible = "mediatek,mt7629-snand", .data = SNAND_SOC_MT7629 },
+ 	{ .compatible = "mediatek,mt7981-snand", .data = SNAND_SOC_MT7981 },
+ 	{ .compatible = "mediatek,mt7986-snand", .data = SNAND_SOC_MT7986 },
++	{ .compatible = "mediatek,mt8519-snand", .data = SNAND_SOC_MT8519 },
+ 	{ /* sentinel */ },
+ };
+ 
+diff --git a/drivers/mtd/mtk-snand/mtk-snand.c b/drivers/mtd/mtk-snand/mtk-snand.c
+index a0a50f7b..6634c3da 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand.c
++++ b/drivers/mtd/mtk-snand/mtk-snand.c
+@@ -215,6 +215,20 @@ static const struct mtk_snand_soc_data mtk_snand_socs[__SNAND_SOC_MAX] = {
+ 		.latch_lat = 0,
+ 		.sample_delay = 40
+ 	},
++	[SNAND_SOC_MT8519] = {
++		.sector_size = 1024,
++		.max_sectors = 8,
++		.fdm_size = 8,
++		.fdm_ecc_size = 8,
++		.fifo_size = 64,
++		.bbm_swap = true,
++		.empty_page_check = true,
++		.mastersta_mask = NFI_MASTERSTA_MASK_7986,
++		.spare_sizes = mt7986_spare_sizes,
++		.num_spare_size = ARRAY_SIZE(mt7986_spare_sizes),
++		.latch_lat = 0,
++		.sample_delay = 40
++	},
+ };
+ 
+ static inline uint32_t nfi_read32(struct mtk_snand *snf, uint32_t reg)
+diff --git a/drivers/mtd/mtk-snand/mtk-snand.h b/drivers/mtd/mtk-snand/mtk-snand.h
+index a1dd3c86..8c269e0b 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand.h
++++ b/drivers/mtd/mtk-snand/mtk-snand.h
+@@ -19,6 +19,7 @@ enum mtk_snand_soc {
+ 	SNAND_SOC_MT7629,
+ 	SNAND_SOC_MT7981,
+ 	SNAND_SOC_MT7986,
++	SNAND_SOC_MT8519,
+ 	__SNAND_SOC_MAX
+ };
+ 

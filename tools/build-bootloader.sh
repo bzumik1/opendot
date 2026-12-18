@@ -1,0 +1,260 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+usage() {
+	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
+	exit 2
+}
+
+[ $# -ge 1 ] || usage
+
+UBOOT_TAG=v2026.10
+UBOOT_COMMIT=5508406582f6f7120dce0c4b3059819a41788db2
+SNAND_COMMIT=99042fe2c08ef835b088e906d07495ab74324ed0
+
+TEXT_BASE=0x44e00000
+SIZE_LIMIT=921600
+BSS_LIMIT=0x44f40000
+EARLY_STACK_LIMIT=0x47000000
+RAM_END=0x60000000
+RELOC_BASE=0x5c000000
+LOAD_ADDR=0x48200000
+LOAD_SIZE=0x7c00000
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bl=$repo/bootloader/u-boot
+out=$1
+uboot_git=${2:-https://source.denx.de/u-boot/u-boot.git}
+snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
+jobs=${OPENDOT_JOBS:-$(nproc)}
+cross=${CROSS_COMPILE:-aarch64-linux-gnu-}
+
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+work=$out/work
+rm -rf "$work"
+mkdir -p "$work/src"
+
+export TZ=UTC LC_ALL=C
+
+fail() {
+	echo "gate failed: $*" >&2
+	exit 1
+}
+
+hex() {
+	printf '0x%08x' "$1"
+}
+
+step() {
+	echo ">>> $*"
+}
+
+step "host tests"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_ab" "$bl/tests/test_opendot_ab.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
+"$work/test_opendot_ab"
+
+step "fetch U-Boot $UBOOT_TAG"
+git -c advice.detachedHead=false clone -q --depth 1 --branch "$UBOOT_TAG" "$uboot_git" "$work/src/u-boot"
+[ "$(git -C "$work/src/u-boot" rev-parse HEAD)" = "$UBOOT_COMMIT" ] ||
+	fail "U-Boot $UBOOT_TAG is not $UBOOT_COMMIT"
+
+step "fetch mtk-snand $SNAND_COMMIT"
+snand=$work/src/mtk-openwrt
+git init -q "$snand"
+git -C "$snand" remote add origin "$snand_git"
+git -C "$snand" fetch -q --depth 1 --filter=blob:none origin "$SNAND_COMMIT"
+[ "$(git -C "$snand" rev-parse FETCH_HEAD)" = "$SNAND_COMMIT" ] ||
+	fail "mtk-snand is not $SNAND_COMMIT"
+git -C "$snand" checkout -q FETCH_HEAD -- drivers/mtd/mtk-snand
+
+SOURCE_DATE_EPOCH=$(git -C "$work/src/u-boot" log -1 --format=%ct)
+export SOURCE_DATE_EPOCH
+
+build() {
+	name=$1
+	fragment=$2
+	ub=$work/$name
+	log=$out/$name.log
+
+	step "build $name"
+	cp -R "$work/src/u-boot" "$ub"
+	cp -R "$snand/drivers/mtd/mtk-snand" "$ub/drivers/mtd/"
+	cp -R "$bl/src/." "$ub/"
+	cp "$bl/dts/mt8519-cannoli.dts" "$ub/arch/arm/dts/"
+	cp "$bl/configs/opendot_cannoli_defconfig" "$ub/configs/"
+	for p in "$bl"/patches/*.patch ${UBOOT_TRIAL_PATCH:-}; do
+		git -C "$ub" apply --whitespace=nowarn "$p"
+	done
+	: >"$ub/.scmversion"
+
+	make -C "$ub" CROSS_COMPILE="$cross" opendot_cannoli_defconfig >"$log" 2>&1
+	if [ -n "$fragment" ]; then
+		cat "$fragment" >>"$ub/.config"
+		make -C "$ub" CROSS_COMPILE="$cross" olddefconfig >>"$log" 2>&1
+		grep -v '^$' "$fragment" | while IFS= read -r line; do
+			grep -qxF "$line" "$ub/.config" ||
+				fail "fragment line not in .config: $line"
+		done
+	fi
+	make -C "$ub" -j"$jobs" CROSS_COMPILE="$cross" </dev/null >>"$log" 2>&1 || {
+		tail -60 "$log" >&2
+		exit 1
+	}
+}
+
+symbol() {
+	"${cross}nm" "$1" | awk -v s="$2" '$3 == s { print "0x" $1; exit }'
+}
+
+intersects() {
+	[ "$(($1))" -lt "$(($4))" ] && [ "$(($3))" -lt "$(($2))" ]
+}
+
+config_value() {
+	sed -n "s/^CONFIG_$2=//p" "$1/.config"
+}
+
+gate_entry() {
+	ub=$1
+	entry=$("${cross}readelf" -h "$ub/u-boot" | awk '/Entry point address/ { print $4 }')
+	[ "$((entry))" -eq "$((TEXT_BASE))" ] || fail "$ub: ELF entry $entry"
+	start=$(symbol "$ub/u-boot" _start)
+	[ -n "$start" ] && [ "$((start))" -eq "$((TEXT_BASE))" ] ||
+		fail "$ub: _start at $start"
+	word=0x$(od -An -tx4 -N4 "$ub/u-boot.bin" | tr -d ' ')
+	[ "$((word & 0xfc000000))" -eq "$((0x14000000))" ] ||
+		fail "$ub: first word $word is not a branch"
+	magic=$(od -An -c -j56 -N4 "$ub/u-boot.bin" | tr -d ' ')
+	[ "$magic" = "ARMd" ] || fail "$ub: no arm64 Image magic"
+	echo "entry $entry, first word $word, Image header present"
+}
+
+gate_size() {
+	ub=$1
+	size=$(wc -c <"$ub/u-boot.bin")
+	[ "$size" -le "$SIZE_LIMIT" ] || fail "$ub: u-boot.bin is $size B"
+	bss_start=$(symbol "$ub/u-boot" __bss_start)
+	bss_end=$(symbol "$ub/u-boot" __bss_end)
+	[ -n "$bss_start" ] && [ -n "$bss_end" ] || fail "$ub: no BSS symbols"
+	[ "$((bss_end))" -lt "$((BSS_LIMIT))" ] || fail "$ub: __bss_end $bss_end"
+	sp_offset=$(config_value "$ub" SYS_INIT_SP_BSS_OFFSET)
+	early_top=$((bss_start + ${sp_offset:-0}))
+	[ "$early_top" -lt "$((EARLY_STACK_LIMIT))" ] ||
+		fail "$ub: early stack top $(hex "$early_top")"
+	echo "u-boot.bin $size B (limit $SIZE_LIMIT), __bss_end $bss_end, early stack top $(hex "$early_top")"
+}
+
+gate_dtb() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	dtb_size=$(wc -c <"$dtb")
+	tail -c "$dtb_size" "$ub/u-boot.bin" | cmp -s - "$dtb" ||
+		fail "$ub: u-boot.dtb is not the tail of u-boot.bin"
+
+	nand=/soc/snand@11018000
+	[ "$(fdtget -t s "$dtb" "$nand" reg-names)" = "nfi ecc" ] ||
+		fail "snand reg-names"
+	parts=$(fdtget -l "$dtb" "$nand/partitions" | sort | tr '\n' ' ')
+	[ "$parts" = "partition@0 partition@100000 partition@140000 partition@200000 partition@240000 partition@300000 partition@340000 partition@40000 " ] ||
+		fail "partitions: $parts"
+	for p in $parts; do
+		fdtget -p "$dtb" "$nand/partitions/$p" | grep -qx read-only ||
+			fail "$p is not read-only"
+	done
+	[ "$(fdtget -t s "$dtb" "$nand/partitions/partition@340000" label)" = ubi0 ] ||
+		fail "partition@340000 is not ubi0"
+
+	for n in /soc /oscillator-26m /soc/serial@11002000; do
+		fdtget -p "$dtb" "$n" | grep -qx bootph-all || fail "$n has no bootph-all"
+	done
+	soc=$(fdtget -l "$dtb" /soc | sort | tr '\n' ' ')
+	[ "$soc" = "i2c@11008000 interrupt-controller@c000000 serial@11002000 snand@11018000 watchdog@10007000 " ] ||
+		fail "soc nodes: $soc"
+	for n in $soc; do
+		status=$(fdtget -t s -d okay "$dtb" "/soc/$n" status)
+		[ "$status" = okay ] || fail "/soc/$n status $status"
+	done
+
+	reserved=$(fdtget -l "$dtb" /reserved-memory | tr '\n' ' ')
+	[ "$reserved" = "atf-logbuf@42fc0000 atf@43000000 optee@43040000 mboot-params@44400000 ramoops@44410000 minidump@444f0000 mrdump-cb@44500000 kedump@44502000 tinysys@48000000 tinysys-ipc-rx@480e0000 tinysys-ipc-tx@480f0000 adsp@50000000 " ] ||
+		fail "reserved-memory: $reserved"
+	for r in $reserved; do
+		fdtget -p "$dtb" "/reserved-memory/$r" | grep -qx no-map || fail "$r is not no-map"
+	done
+	echo "DTB appended, 8 read-only partitions, ubi0 read-only, nfi/ecc, bootph-all, 12 no-map reserved regions"
+}
+
+gate_memory() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	bss_end=$(symbol "$ub/u-boot" __bss_end)
+	bss_start=$(symbol "$ub/u-boot" __bss_start)
+	sp_offset=$(config_value "$ub" SYS_INIT_SP_BSS_OFFSET)
+	early_top=$((bss_start + ${sp_offset:-0}))
+	[ "$early_top" -gt "$((bss_end))" ] || early_top=$((bss_end))
+	windows="u-boot:$TEXT_BASE:$(hex "$early_top")
+relocation:$RELOC_BASE:$RAM_END
+loadaddr:$LOAD_ADDR:$(hex $((LOAD_ADDR + LOAD_SIZE)))
+kernel:0x40200000:0x42fc0000
+fdt:0x46000000:0x46800000
+initramfs:0x52000000:$RELOC_BASE"
+	for r in $(fdtget -l "$dtb" /reserved-memory); do
+		reg=$(fdtget -t x "$dtb" "/reserved-memory/$r" reg 2>/dev/null) ||
+			fail "$r has no reg"
+		set -- $reg
+		[ $# -eq 4 ] || fail "$r reg is not <base size> with two cells each"
+		base=$((0x$1 << 32 | 0x$2))
+		end=$((base + (0x$3 << 32 | 0x$4)))
+		echo "$windows" | while IFS=: read -r what from to; do
+			! intersects "$from" "$to" "$base" "$end" ||
+				fail "$what [$from, $to) intersects $r"
+		done
+	done
+	echo "u-boot [$TEXT_BASE, $(hex "$early_top")), relocation, loadaddr, kernel, fdt and initramfs windows clear of reserved-memory"
+}
+
+gate_read_only() {
+	ub=$1
+	bad=$(grep -E '^CONFIG_(ENV_IS_IN_UBI|ENV_IS_IN_MTD|CMD_SAVEENV|BOOTCOUNT_ENV|CMD_NAND|CMD_MTD|CMD_UBI|CMD_UBIFS|MTD_UBI_FASTMAP|FASTBOOT_FLASH|MTK_SPI_NAND_WRITE|MTD_SPI_NAND|MTD_RAW_NAND)=y' "$ub/.config" || true)
+	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	"${cross}nm" "$ub/u-boot" >"$work/nm.txt"
+	[ "$(wc -l <"$work/nm.txt")" -gt 1000 ] || fail "$ub: symbol table too small"
+	bad=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtk_snand_(do_write_page|write_page|write_page_auto_oob|erase_block|block_markbad|block_markbad_std|block_markbad_mtk|program_load|write_enable|write_fdm|unlock)|mtk_snand_mtd_(write|write_oob|write_data|erase|block_markbad)|do_ubi|ubi_volume_write|ubi_volume_begin_write|ubi_volume_continue_write|ubi_leb_write|ubi_leb_change|ubi_leb_erase|ubi_leb_unmap|ubi_leb_map|do_mtd|do_nand|do_env_save|saveenv)([.].*)?$' || true)
+	[ -z "$bad" ] || fail "$ub: forbidden symbols: $bad"
+	core=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtd_write|mtd_write_oob|mtd_erase|mtd_block_markbad|ubi_io_write|ubi_io_sync_erase)([.].*)?$' | tr '\n' ' ' || true)
+	echo "no forbidden options or driver/command write symbols; MTD/UBI core entry points present (return -EROFS on read-only MTD): ${core:-none}"
+}
+
+build main-a ""
+build main-b ""
+build ram-bringup "$bl/fragments/ram-bringup.config"
+
+for v in main-a ram-bringup; do
+	step "gates $v"
+	gate_entry "$work/$v"
+	gate_size "$work/$v"
+	gate_dtb "$work/$v"
+	gate_memory "$work/$v"
+	gate_read_only "$work/$v"
+done
+
+grep -qx 'CONFIG_MTK_SPI_NAND=y' "$work/main-a/.config" || fail "main build has no SPI-NAND"
+grep -qx 'CONFIG_MTD_UBI=y' "$work/main-a/.config" || fail "main build has no UBI"
+
+step "reproducibility"
+cmp "$work/main-a/u-boot.bin" "$work/main-b/u-boot.bin" ||
+	fail "two clean builds differ"
+echo "main-a and main-b u-boot.bin are identical"
+
+cp "$work/main-a/u-boot.bin" "$out/u-boot.bin"
+cp "$work/main-a/u-boot" "$out/u-boot.elf"
+cp "$work/main-a/u-boot.dtb" "$out/u-boot.dtb"
+cp "$work/main-a/.config" "$out/u-boot.config"
+cp "$work/ram-bringup/u-boot.bin" "$out/u-boot-ram-bringup.bin"
+cp "$work/ram-bringup/.config" "$out/u-boot-ram-bringup.config"
+(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot.dtb u-boot.config u-boot-ram-bringup.config >SHA256SUMS)
+cat "$out/SHA256SUMS"

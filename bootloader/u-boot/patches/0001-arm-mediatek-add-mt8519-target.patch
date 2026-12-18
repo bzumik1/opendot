@@ -1,0 +1,65 @@
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index 5e6c50ca..221e6c6d 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -4,6 +4,7 @@ config SYS_SOC
+ 	default "mediatek"
+ 
+ config SYS_VENDOR
++	default "opendot" if TARGET_MT8519
+ 	default "mediatek"
+ 
+ choice
+@@ -146,6 +147,15 @@ config TARGET_MT8518
+ 	  Ethernet, IR TX/RX, I2C, I2S, S/PDIF, and built-in Wi-Fi / Bluetooth combo
+ 	  chip and several DDR3 and DDR4 options.
+ 
++config TARGET_MT8519
++	bool "MediaTek MT8519 SoC"
++	select ARM64
++	select LINUX_KERNEL_IMAGE_HEADER
++	help
++	  The MediaTek MT8519 is an ARM64-based SoC with a quad-core
++	  Cortex-A55, used by the Amazon Echo Dot 5th generation (cannoli).
++	  It includes UART, I2C, SPI-NAND, SDIO and USB2.0.
++
+ endchoice
+ 
+ if ARM64
+@@ -188,6 +198,7 @@ config SYS_BOARD
+ 	default "mt8512" if TARGET_MT8512
+ 	default "mt8516" if TARGET_MT8516
+ 	default "mt8518" if TARGET_MT8518
++	default "cannoli" if TARGET_MT8519
+ 	default ""
+ 	help
+ 	  This option contains information about board name.
+@@ -203,6 +214,10 @@ config SYS_CONFIG_NAME
+ 	default "mt8512" if TARGET_MT8512
+ 	default "mt8516" if TARGET_MT8516
+ 	default "mt8518" if TARGET_MT8518
++	default "mt8519" if TARGET_MT8519
++
++config LNX_KRNL_IMG_TEXT_OFFSET_BASE
++	default TEXT_BASE if TARGET_MT8519
+ 
+ config MTK_BROM_HEADER_INFO
+ 	string
+diff --git a/arch/arm/mach-mediatek/Makefile b/arch/arm/mach-mediatek/Makefile
+index 35f748a7..e38b36b4 100644
+--- a/arch/arm/mach-mediatek/Makefile
++++ b/arch/arm/mach-mediatek/Makefile
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier:	GPL-2.0
+ 
++ifneq ($(CONFIG_TARGET_MT8519),y)
+ obj-$(CONFIG_ARM64) += armv8-mem-map.o
++endif
+ obj-y	+= cpu.o
+ obj-$(CONFIG_MTK_TZ_MOVABLE)	+= tzcfg.o
+ obj-$(CONFIG_XPL_BUILD)	+= spl.o
+@@ -20,3 +22,4 @@ obj-$(CONFIG_TARGET_MT8365) += mt8365/
+ obj-$(CONFIG_TARGET_MT8512) += mt8512/
+ obj-$(CONFIG_TARGET_MT8516) += mt8516/
+ obj-$(CONFIG_TARGET_MT8518) += mt8518/
++obj-$(CONFIG_TARGET_MT8519) += mt8519/

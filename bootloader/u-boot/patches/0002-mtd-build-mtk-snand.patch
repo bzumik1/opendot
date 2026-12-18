@@ -1,0 +1,25 @@
+diff --git a/drivers/mtd/Kconfig b/drivers/mtd/Kconfig
+index f6bd9f6f..a3adfc87 100644
+--- a/drivers/mtd/Kconfig
++++ b/drivers/mtd/Kconfig
+@@ -278,6 +278,8 @@ config SYS_NAND_MAX_CHIPS
+ 
+ source "drivers/mtd/spi/Kconfig"
+ 
++source "drivers/mtd/mtk-snand/Kconfig"
++
+ source "drivers/mtd/ubi/Kconfig"
+ 
+ source "drivers/mtd/nvmxip/Kconfig"
+diff --git a/drivers/mtd/Makefile b/drivers/mtd/Makefile
+index ce05e206..c4a3e17a 100644
+--- a/drivers/mtd/Makefile
++++ b/drivers/mtd/Makefile
+@@ -24,6 +24,7 @@ endif
+ obj-y += nand/
+ obj-y += onenand/
+ obj-y += spi/
++obj-$(CONFIG_MTK_SPI_NAND) += mtk-snand/
+ obj-$(CONFIG_MTD_UBI) += ubi/
+ obj-$(CONFIG_NVMXIP) += nvmxip/
+ obj-$(CONFIG_MTD_BLOCK) += mtdblock.o

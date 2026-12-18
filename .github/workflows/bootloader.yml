@@ -1,0 +1,60 @@
+name: Bootloader
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - bootloader/**
+      - tools/build-bootloader.sh
+      - .github/workflows/bootloader.yml
+  pull_request:
+    paths:
+      - bootloader/**
+      - tools/build-bootloader.sh
+      - .github/workflows/bootloader.yml
+permissions:
+  contents: read
+
+jobs:
+  u-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install host packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison build-essential ca-certificates device-tree-compiler flex gcc-aarch64-linux-gnu git libssl-dev python3 shellcheck
+      - name: Check the build script
+        run: |
+          sh -n tools/build-bootloader.sh
+          shellcheck -S warning tools/build-bootloader.sh
+      - name: Build and run the Phase 0 gates
+        run: |
+          set -o pipefail
+          OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader.log
+      - name: Check the artifacts
+        run: |
+          cd out/bootloader
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opendot-u-boot-cannoli
+          path: |
+            out/bootloader/u-boot.bin
+            out/bootloader/u-boot-ram-bringup.bin
+            out/bootloader/u-boot.dtb
+            out/bootloader/u-boot.config
+            out/bootloader/u-boot-ram-bringup.config
+            out/bootloader/SHA256SUMS
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bootloader-log
+          path: |
+            bootloader.log
+            out/bootloader/*.log
+          retention-days: 7
