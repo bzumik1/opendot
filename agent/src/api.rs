@@ -124,6 +124,7 @@ pub struct Config {
     pub keepalive: Duration,
     pub idle_timeout: Duration,
     pub hello_timeout: Duration,
+    pub handshake_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
 }
 
@@ -136,6 +137,7 @@ impl Config {
             keepalive: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(90),
             hello_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(5),
             encryption: None,
         }
     }
@@ -263,17 +265,25 @@ impl<'a> Connection<'a> {
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
-            let deadline = if self.greeted {
-                self.last_received + self.config.idle_timeout
+            let unauthenticated = self.noise.as_ref().is_some_and(|s| !s.ready());
+            let (deadline, reason) = if self.greeted {
+                (self.last_received + self.config.idle_timeout, "timed out")
+            } else if unauthenticated {
+                let handshake = self.accepted + self.config.handshake_timeout;
+                let hello = self.accepted + self.config.hello_timeout;
+                if handshake < hello {
+                    (handshake, "no handshake in time")
+                } else {
+                    (hello, "no hello in time")
+                }
             } else {
-                self.accepted + self.config.hello_timeout
+                (
+                    self.accepted + self.config.hello_timeout,
+                    "no hello in time",
+                )
             };
             if now >= deadline {
-                return Ok(if self.greeted {
-                    "timed out"
-                } else {
-                    "no hello in time"
-                });
+                return Ok(reason);
             }
             let mut wait = deadline - now;
             if self.greeted && !self.ping_sent {
@@ -892,5 +902,36 @@ mod tests {
         client.handshake(KEY).unwrap();
         assert!(client.frame().is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unauthenticated_sessions_end_at_the_handshake_deadline() {
+        let mut config = noise_config();
+        config.hello_timeout = Duration::from_secs(10);
+        config.handshake_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let holders: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| {
+                let mut client = NoiseClient::connect(addr);
+                client.stream.write_all(&[0x01, 0x00, 0x00]).unwrap();
+                client
+            })
+            .collect();
+        let started = Instant::now();
+        for mut client in holders {
+            client.frame().expect("server hello");
+            assert!(client.frame().is_none());
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        thread::sleep(Duration::from_millis(100));
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
     }
 }
