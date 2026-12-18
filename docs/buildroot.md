@@ -114,14 +114,15 @@ echo64 reports these on its own units: the kernel, patches and DTB boot `cannoli
 
 On the USB bench unit (2026-12-18), with mainline U-Boot, neither `/proc/idme` nor an `/idme` node exists, so `S41wifi` reads the address from `idme_nand`; it matched the factory `mac_addr` of the unit's backup. Without it, `mt7663s` keeps an address of its own that stayed the same across cold boots but is not the factory one, so DHCP hands out a different address than under Fire OS or TECHO5. On `echo1`, TECHO5's `wlan0` has the IDME `mac_addr`.
 
+The image with this `S41wifi` then ran from NAND on the bench unit, written to the inactive `system_b`, booted once with `reboot try-b` and committed (`cache` record b, seq 4): TECHO5's `wpa_supplicant.conf`, `authorized_keys` and Dropbear host key on `userdata` went through stage 1, `wlan0` took the factory address, associated in 4 to 6 s, `opendot-watchdogd` reported `healthy` at about 11 s, and after a `sysrq b` it logged `cleared fail count 1`. Three cold power cycles in a row reached SSH (key only) 19 to 20 s after power-on, each time on the same address.
+
 Not verified for OpenDot:
-- Nothing of this image has run on `echo1`. On the USB bench unit, this `S41wifi` has so far run only from the tmpfs overlay (`S41wifi restart` in a NAND-booted PR #14 image), not from a NAND-booted image of its own. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
+- Nothing of this image has run on `echo1`. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
 - Whether the vendor loader starts this kernel at all, and with which DTB; that belongs to the `boot_a` packaging.
 - On `echo1`: whether its loader gives `/proc/idme` or an `/idme` node, and that the `idme_nand` fallback finds `mac_addr` there (TECHO5's `/proc/idme/mac_addr` is valid on `echo1`).
 - A read-only UBI attach on the real NAND, `ubiblock` on a read-only UBI, and a read-only UBIFS mount of TECHO5's `userdata` while it may be unclean from a power cut.
 - The watchdog on MT8519: that the MediaTek driver accepts 30 s, that the timer keeps running across `switch_root` with the supervisor's descriptor, and that its reset starts TECHO5 rather than slot A again.
-- The 180 s grace period against the real time to Wi-Fi, DHCP and Dropbear.
-- TECHO5's `wpa_supplicant.conf` through `S41wifi`'s filter, and Fire OS's Android one as the fallback (an Android `network` block may carry keys this `wpa_supplicant` rejects).
+- Fire OS's Android `wpa_supplicant.conf` as the fallback (an Android `network` block may carry keys this `wpa_supplicant` rejects; the bench unit's has no `network` block at all).
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's, and Bootlin's GCC 14 for the kernel in place of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init after stage 1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
 - Dropbear with TECHO5's host key and keys.
