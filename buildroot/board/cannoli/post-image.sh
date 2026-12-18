@@ -72,6 +72,15 @@ for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offse
 	'bootstate compatible = "opendot,bootstate";' 'bootstate status = "disabled";'; do
 	printf '%s\n' "$wdt" | grep -qxF "$entry" || fail "$DTB_OUT watchdog@10007000 lacks $entry"
 done
+sound=$(printf '%s\n' "$dts" | awk '
+	/^\tsound \{$/ { in_sound = 1; next }
+	in_sound && /^\t\};$/ { exit }
+	in_sound { sub(/^[ \t]+/, ""); print }
+')
+for entry in 'opendot,control-names = "Digital Volume", "Speaker Volume", "Safe Mode Switch", "Ramp Up Switch", "Ramp Down Switch";' \
+	'opendot,control-initial = <0x00 0x00 0x01 0x01 0x01>;' 'opendot,control-max = <0x43 0x01 0x01 0x01 0x01>;'; do
+	printf '%s\n' "$sound" | grep -qxF "$entry" || fail "$DTB_OUT /sound lacks $entry"
+done
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")
