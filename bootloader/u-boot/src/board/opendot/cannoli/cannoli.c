@@ -413,7 +413,7 @@ int board_late_init(void)
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);
 	printf("OpenDot: EL%u NONRST_REG2 0x%08x WDT_STA 0x%08x\n", in.el,
 	       in.reg, readl((void __iomem *)OD_WDT_STA));
-	if (!usb_diag)
+	if (!usb_diag && in.el != 3)
 		in.key = od_read_key();
 	printf("OpenDot: key %d\n", in.key);
 
@@ -467,8 +467,10 @@ static int od_enable_watchdog_children(void *blob)
 
 	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
 		node = fdt_path_offset(blob, nodes[i]);
-		if (node == -FDT_ERR_NOTFOUND)
+		if (node == -FDT_ERR_NOTFOUND) {
+			printf("OpenDot: %s absent\n", nodes[i]);
 			continue;
+		}
 		if (node < 0)
 			return node;
 		err = fdt_status_okay(blob, node);
@@ -523,8 +525,10 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 
 	if (od_boot_ready)
 		return od_fdt_chosen(blob);
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 	if (ram_linux)
 		return od_diag_chosen_fixup(blob);
+#endif
 
 	return 0;
 }

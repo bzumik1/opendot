@@ -44,6 +44,8 @@ bool od_i2c4_clocks_on(void);
 enum od_key od_read_key(void);
 bool od_read_record(struct od_record *rec);
 int od_load_slot(enum od_slot slot);
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 int od_diag_chosen_fixup(void *blob);
+#endif
 
 #endif

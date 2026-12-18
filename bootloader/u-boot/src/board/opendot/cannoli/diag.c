@@ -932,6 +932,7 @@ static int od_oem_ab_dryrun(const char *arg, char *out)
 	int fit_rc;
 	int rc;
 
+	od_ab[0] = '\0';
 	if (!od_no_args(arg))
 		return od_err(out, "usage", -EINVAL);
 

@@ -185,7 +185,6 @@ static void od_set(struct od_decision *d, enum od_action action,
 
 void od_decide(const struct od_inputs *in, struct od_decision *d)
 {
-	uint8_t rm = in->reg & OD_REG_MODE_MASK;
 	uint8_t st = (in->reg & OD_REG_STATE_MASK) >> OD_REG_STATE_SHIFT;
 	uint8_t fc = (in->reg & OD_REG_FAIL_MASK) >> OD_REG_FAIL_SHIFT;
 	uint8_t max_fail = OD_MAX_FAIL_DEFAULT;
@@ -231,8 +230,7 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 		fc = od_fail_increment(fc);
 	}
 
-	if ((rm == OD_REBOOT_MODE_BOOTLOADER && st == OD_STATE_ORDERLY) ||
-	    in->key == OD_KEY_LONG)
+	if (st == OD_STATE_ORDERLY_BOOTLOADER || in->key == OD_KEY_LONG)
 		od_set(d, OD_ACTION_MANUAL, x, false, OD_REASON_MANUAL,
 		       OD_KIND_COMMITTED);
 	else if (in->key == OD_KEY_SHORT)

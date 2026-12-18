@@ -508,10 +508,20 @@ static void test_ab_dryrun(void)
 	CHECK(!strcmp(buf, "slot=a act=BOOT rec=none fc=0 fit=ok"),
 	      "stock Fire OS, BL2 reboot mode 3: %s", buf);
 
-	d = dryrun(0x0000c003U, -1, 0, 0);
+	d = dryrun(0x0000c103U, -1, 0, 0);
 	dryrun_fmt(buf, &d, 0);
 	CHECK(!strcmp(buf, "slot=a act=MANUAL rec=none fc=0 fit=ok"),
 	      "reboot bootloader from OpenDot Linux: %s", buf);
+
+	d = dryrun(0x0000c100U, OD_SLOT_B, 0x07, 9);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=b act=MANUAL rec=9 fc=0 fit=ok"),
+	      "reboot bootloader without reboot mode 3: %s", buf);
+
+	d = dryrun(0x0000c003U, -1, 0, 0);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=a act=BOOT rec=none fc=0 fit=ok"),
+	      "plain reboot with reboot mode 3 left by BL2: %s", buf);
 
 	d = dryrun(0x0003a203U, OD_SLOT_A, 0x07, 42);
 	dryrun_fmt(buf, &d, -2);

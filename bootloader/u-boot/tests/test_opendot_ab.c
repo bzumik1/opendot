@@ -282,7 +282,6 @@ static struct model reference(const struct od_inputs *in)
 	int x = ok ? in->record.active_slot : 0;
 	int y = 1 - x;
 	int flags = ok ? in->record.flags : 0x01;
-	int rm = in->reg & 0xf;
 	int st = (in->reg >> 8) & 0xff;
 	int fc = (in->reg >> 16) & 0xf;
 	int mf = ok ? in->record.max_fail : 3;
@@ -330,7 +329,7 @@ static struct model reference(const struct od_inputs *in)
 	}
 	m.fc = fc;
 
-	if ((rm == 3 && st == 0xc0) || in->key == OD_KEY_LONG) {
+	if (st == 0xc1 || in->key == OD_KEY_LONG) {
 		m.action = OD_ACTION_MANUAL;
 		m.reason = OD_REASON_MANUAL;
 		m.slot = x;
@@ -393,14 +392,19 @@ static void check_decision(const struct od_inputs *in,
 	      m.slot, m.trial, m.fc);
 
 	CHECK(d->record_valid == ok, "record validity %d", d->record_valid);
-	if (in->el != 3 && (in->reg & 0xf) == 3 &&
-	    ((in->reg >> 8) & 0xff) == 0xc0)
-		CHECK(d->action == OD_ACTION_MANUAL,
-		      "reboot bootloader from OpenDot Linux is manual");
-	if (in->el != 3 && (in->reg & 0xf) == 3 &&
-	    ((in->reg >> 8) & 0xff) != 0xc0 && in->key != OD_KEY_LONG)
+	if (in->el != 3 && ((in->reg >> 8) & 0xff) == 0xc1)
+		CHECK(d->action == OD_ACTION_MANUAL && d->fail_count == 0,
+		      "reboot bootloader from OpenDot Linux is manual: reg 0x%08x",
+		      in->reg);
+	if (in->el != 3 && ((in->reg >> 8) & 0xff) != 0xc1 &&
+	    in->key != OD_KEY_LONG)
 		CHECK(d->action != OD_ACTION_MANUAL,
-		      "reboot mode 3 without 0xC0 is not manual: reg 0x%08x",
+		      "no 0xC1 and no Vol+ long is not manual: reg 0x%08x",
+		      in->reg);
+	if (in->el != 3 && ((in->reg >> 8) & 0xff) == 0xc0 &&
+	    in->key == OD_KEY_NONE)
+		CHECK(d->action != OD_ACTION_MANUAL && d->fail_count == 0,
+		      "an orderly reboot is never manual: reg 0x%08x",
 		      in->reg);
 	CHECK(d->fail_count <= OD_FAIL_COUNT_MAX, "fail count in range");
 
@@ -535,11 +539,33 @@ static void test_failure_modes(void)
 		      d.fail_count == 0,
 	      "no record boots A");
 
-	d = decide(reg_of(0xc0, 0, 3), OD_KEY_NONE, OD_SLOT_B, 0x07);
+	d = decide(reg_of(0xc1, 0, 3), OD_KEY_NONE, OD_SLOT_B, 0x07);
 	CHECK(d.action == OD_ACTION_MANUAL && d.slot == OD_SLOT_B &&
 		      d.reason == OD_REASON_MANUAL && d.state == 0xb2 &&
 		      (d.reg & 0xf) == 0,
 	      "reboot bootloader from OpenDot Linux is manual and cleared");
+
+	d = decide(reg_of(0xc1, 0, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_MANUAL && d.slot == OD_SLOT_A &&
+		      d.reason == OD_REASON_MANUAL && d.state == 0xa2 &&
+		      d.fail_count == 0,
+	      "0xC1 is manual whatever BL2 leaves in [3:0]");
+
+	d = decide(reg_of(0xc1, 9, 5), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_MANUAL && d.fail_count == 0 &&
+		      (d.reg & 0xf) == 0,
+	      "0xC1 is a clean end: the fail count restarts");
+
+	d = decide(reg_of(0xc0, 0, 3), OD_KEY_NONE, OD_SLOT_B, 0x07);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
+		      d.reason == OD_REASON_NORMAL && d.state == 0xb2 &&
+		      d.fail_count == 0 && (d.reg & 0xf) == 0,
+	      "a plain reboot with mode 3 left by BL2 boots normally");
+
+	d = decide(reg_of(0xc0, 7, 3), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_A &&
+		      d.reason == OD_REASON_NORMAL && d.fail_count == 0,
+	      "a plain reboot with mode 3 clears the fail count");
 
 	d = decide(reg_of(0x00, 0, 3), OD_KEY_NONE, OD_SLOT_B, 0x07);
 	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
@@ -573,7 +599,7 @@ static void test_failure_modes(void)
 		      d.fail_count == 0,
 	      "reboot mode 3 with a trial request starts the trial");
 
-	d = decide(reg_of(0xc0, 9, 3), OD_KEY_SHORT, OD_SLOT_A, 0x07);
+	d = decide(reg_of(0xc1, 9, 3), OD_KEY_SHORT, OD_SLOT_A, 0x07);
 	CHECK(d.action == OD_ACTION_MANUAL && d.fail_count == 0,
 	      "manual from OpenDot Linux wins over Vol+ short");
 
