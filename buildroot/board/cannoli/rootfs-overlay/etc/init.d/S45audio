@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+CARD=0
+
+log() {
+	echo "audio: $*" > /dev/kmsg
+}
+
+value() {
+	amixer -c "$CARD" cget name="$1" 2> /dev/null | sed -n 's/^ *: values=//p'
+}
+
+start() {
+	if ! grep -q 'mt-snd-card' /proc/asound/cards 2> /dev/null; then
+		log "no sound card, playback stays off"
+		return 0
+	fi
+	for route in 'O04 I40 Switch' 'O05 I41 Switch'; do
+		amixer -q -c "$CARD" cset name="$route" on 2> /dev/null || log "cannot set $route"
+	done
+	log "routes $(value 'O04 I40 Switch')/$(value 'O05 I41 Switch'), Digital Volume $(value 'Digital Volume'), Speaker Volume $(value 'Speaker Volume')"
+}
+
+case "$1" in
+start) start ;;
+stop | restart | reload) ;;
+*) echo "Usage: $0 {start|stop}" >&2; exit 1 ;;
+esac

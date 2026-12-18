@@ -1,0 +1,138 @@
+Subject: [PATCH] ASoC: mt8519: mendocino: apply OpenDot control limits
+
+---
+diff --git a/sound/soc/mediatek/mt8519/mendocino.c b/sound/soc/mediatek/mt8519/mendocino.c
+index d70e8ac..17e5543 100644
+--- a/sound/soc/mediatek/mt8519/mendocino.c
++++ b/sound/soc/mediatek/mt8519/mendocino.c
+@@ -13,11 +13,15 @@
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/slab.h>
+ #include <linux/string.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+ #define PREFIX "mediatek,"
++#define OPENDOT_CONTROL_NAMES "opendot,control-names"
++#define OPENDOT_CONTROL_INITIAL "opendot,control-initial"
++#define OPENDOT_CONTROL_MAX "opendot,control-max"
+ 
+ enum {
+ 	MENDOCINO_ETDM1 = 0,
+@@ -537,11 +541,114 @@ static void mendocino_parse_of(struct snd_soc_card *card,
+ 	}
+ }
+ 
++static int mendocino_write_control(struct snd_kcontrol *kctl, u32 value,
++				   u32 max)
++{
++	struct snd_ctl_elem_info *info;
++	struct snd_ctl_elem_value *val;
++	unsigned int i;
++	int ret;
++
++	info = kzalloc(sizeof(*info), GFP_KERNEL);
++	val = kzalloc(sizeof(*val), GFP_KERNEL);
++	if (!info || !val) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	ret = kctl->info(kctl, info);
++	if (ret < 0)
++		goto out;
++
++	if ((info->type != SNDRV_CTL_ELEM_TYPE_INTEGER &&
++	     info->type != SNDRV_CTL_ELEM_TYPE_BOOLEAN) ||
++	    !info->count ||
++	    info->count > ARRAY_SIZE(val->value.integer.value) ||
++	    info->value.integer.min != 0 ||
++	    info->value.integer.max != max) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	for (i = 0; i < info->count; i++)
++		val->value.integer.value[i] = value;
++
++	ret = kctl->put(kctl, val);
++	if (ret < 0)
++		goto out;
++
++	memset(val, 0, sizeof(*val));
++	ret = kctl->get(kctl, val);
++	if (ret < 0)
++		goto out;
++
++	for (i = 0; i < info->count; i++)
++		if (val->value.integer.value[i] != value)
++			ret = -EIO;
++out:
++	kfree(val);
++	kfree(info);
++	return ret;
++}
++
++static int mendocino_late_probe(struct snd_soc_card *card)
++{
++	struct device_node *np = card->dev->of_node;
++	struct snd_kcontrol *kctl;
++	const char *name;
++	u32 initial, max;
++	int count, i, ret;
++
++	count = of_property_count_strings(np, OPENDOT_CONTROL_NAMES);
++	if (count == -EINVAL)
++		return 0;
++
++	if (count <= 0 ||
++	    of_property_count_u32_elems(np, OPENDOT_CONTROL_INITIAL) != count ||
++	    of_property_count_u32_elems(np, OPENDOT_CONTROL_MAX) != count)
++		return dev_err_probe(card->dev, -EINVAL,
++				     "malformed OpenDot control limits\n");
++
++	for (i = 0; i < count; i++) {
++		if (of_property_read_string_index(np, OPENDOT_CONTROL_NAMES, i,
++						  &name) ||
++		    of_property_read_u32_index(np, OPENDOT_CONTROL_INITIAL, i,
++					       &initial) ||
++		    of_property_read_u32_index(np, OPENDOT_CONTROL_MAX, i,
++					       &max) ||
++		    !max || max > INT_MAX || initial > max)
++			return dev_err_probe(card->dev, -EINVAL,
++					     "bad OpenDot control limit %d\n", i);
++
++		kctl = snd_soc_card_get_kcontrol(card, name);
++		if (!kctl)
++			return dev_err_probe(card->dev, -ENOENT,
++					     "control '%s' not found\n", name);
++
++		ret = snd_soc_limit_volume(card, name, max);
++		if (ret < 0)
++			return dev_err_probe(card->dev, ret,
++					     "cannot limit '%s' to %u\n",
++					     name, max);
++
++		ret = mendocino_write_control(kctl, initial, max);
++		if (ret < 0)
++			return dev_err_probe(card->dev, ret,
++					     "cannot set '%s' to %u\n",
++					     name, initial);
++
++		dev_info(card->dev, "%s: %u, limit %u\n", name, initial, max);
++	}
++
++	return 0;
++}
++
+ static struct snd_soc_card mendocino_card = {
+ 	.name = "mt-snd-card",
+ 	.owner = THIS_MODULE,
+ 	.dai_link = mendocino_dai_links,
+ 	.num_links = ARRAY_SIZE(mendocino_dai_links),
++	.late_probe = mendocino_late_probe,
+ };
+ 
+ static void mendocino_put_of_nodes(void *data)
