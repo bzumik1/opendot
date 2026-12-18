@@ -13,12 +13,12 @@ Status (2026-12-18): implemented and verified offline only (host and sandbox tes
 | `bootm` (`fit_image_load()`) | hashes | signature of the configuration (as above) and hashes, again |
 
 - `od_fit_check()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show. A build without `CONFIG_FIT_SIGNATURE` fails to link rather than skipping the check, and `gate_main` requires `FIT_SIGNATURE`, `RSA` and `RSA_VERIFY`.
-- Because the check sits in E9, an unsigned or foreign slot is a load failure, handled like any other load failure ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). Design A tries the other slot in the same boot only when all of these hold:
-  - the `cache` record is valid;
-  - the other slot is `BOOTABLE` in it;
-  - for the boot to get anywhere, that slot's FIT verifies and its matching `system_*` works.
+- Because the check sits in E9, an unsigned or foreign slot is a load failure, handled like any other load failure ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). Design A tries the other slot in the same boot only when the `cache` record is valid and the other slot is `BOOTABLE` in it. That slot's FIT must then pass E9 itself. Without a valid record, only slot A is bootable (E5), so a failing A stops at the prompt. `bootm` checks again on its own, independent of the board code.
+- E9 checks the FIT only. It cannot see a broken `system_*`: the rootfs is not covered by the FIT signature, and a fault there shows only once Linux runs. When stage 1 fails to mount or switch to the rootfs, it restarts at once and `OD_STATE` keeps `X2`, `S3` or `Y4` ([section 5.5](mainline-uboot.md#55-u-boot-boot-decision)). E6 counts that failure at the next boots, not in the same boot:
+  - a failed trial goes back to the committed slot;
+  - a committed slot falls back after `max_fail` abnormal ends, under the same record conditions.
 
-  Without a valid record, only slot A is bootable (E5), so a failing A stops at the prompt. `bootm` checks again on its own, independent of the board code.
+  That path is Design A's own; this work does not change or test it.
 - E9 and `bootm` check only the FIT's `default` configuration. `sign-fit.sh` signs every configuration, but a signature on any other configuration is never checked at boot.
 - A configuration signature covers the configuration node and every image node it names (with their hash values and properties such as `load`), not the image data. The data is covered by the image hashes, which both checks verify. U-Boot builds the list of signed nodes from the configuration itself and ignores the FIT's `hashed-nodes`.
 - Signature algorithm: RSA-4096, PKCS#1 v1.5, SHA-256, verified in software (`RSA_SOFTWARE_EXP`). ECDSA is not an option: U-Boot verifies ECDSA FIT signatures only through a `UCLASS_ECDSA` hardware driver, and MT8519 has none.
@@ -33,7 +33,10 @@ OPENDOT_FIT_PUBKEY=/path/to/opendot-release-1.crt tools/build-bootloader.sh out/
 
 - Without `OPENDOT_FIT_PUBKEY` the script builds exactly what it built before. With it, after all existing gates and the reproducibility check, `make_signed` copies the main build's `u-boot.dtb`, adds the key with U-Boot's own `tools/fdt_add_pubkey -a sha256,rsa4096 -r conf`, and appends it to the main build's `u-boot-nodtb.bin`, which is how U-Boot's Makefile builds `u-boot.bin` (the script checks that first). The production outputs go to their own directory, `OUT_DIR/production/`: `u-boot-signed.bin`, `u-boot-signed.dtb`, `KEY` (key name, modulus SHA-256, `required conf`, algorithm) and their own `SHA256SUMS`. The development outputs and `OUT_DIR/SHA256SUMS` are as before and never list a signed file.
 - `OPENDOT_FIT_PUBKEY` requires `OPENDOT_FIT_PUBKEY_SHA256`, the expected modulus SHA-256 (`tools/fit-key.sh fingerprint`, 64 lowercase hex digits). The script compares it with the certificate before it builds anything, and `gate_signed` compares it again with the key in the finished DTB.
-- Every run first deletes `OUT_DIR/production/` (and the older `u-boot-signed.*`, `SHA256SUMS-signed` and `main-signed.log` names), before checking its arguments. A reused `OUT_DIR` built later without a certificate, or a refused run, therefore holds no stale production U-Boot or manifest.
+- Every run first deletes the production outputs: `OUT_DIR/production/` and the older `u-boot-signed.*`, `SHA256SUMS-signed` and `main-signed.log` names. It does this before checking its arguments, so no stale production U-Boot or manifest is left in a reused `OUT_DIR`, whether a later run had no certificate or was refused. Only those outputs are deleted.
+  - The working tree `OUT_DIR/work/` is deleted later, after the argument checks. A run refused for its fingerprint therefore leaves any `work/main-signed/` of an earlier run in place.
+  - A run that `gate_signed` refuses leaves its own `work/main-signed/`.
+  - These are intermediate build files. Nothing is ever distributed or published from `work/`; only `OUT_DIR/production/` is.
 - Only the public certificate goes in. The key name is the file name without `.crt`, `[A-Za-z0-9_-]+`.
 - `gate_signed` checks:
   - `u-boot-signed.bin` fits the 921,600-byte limit, and its code is byte-identical to the development `u-boot-nodtb.bin`;
@@ -87,7 +90,9 @@ Nothing here applies to `echo1`.
 
 **Never write `u-boot*.bin` directly.** `u-boot.bin` and `u-boot-signed.bin` are payloads. BL2 loads `uboot_a`/`uboot_b` only as the FIT container that `pack-uboot-fit.sh` builds around a payload ([section 3.5](mainline-uboot.md#35-the-bl2-fit-container)). Writing a payload into `uboot_a`, `uboot_b` or any other volume is wrong on every unit. A U-Boot write of any kind is one of the very risky steps of `CLAUDE.md`.
 
-**When a slot fails E9.** The same-boot fallback described in section 1 needs a valid record and a `BOOTABLE` other slot with a matching, working `system_*`; otherwise U-Boot stops at its prompt. On the USB bench unit only a RAM boot over USB gets out of that.
+**When a slot fails E9** (an invalid, unsigned or foreign FIT). The same-boot fallback of section 1 needs a valid record and a `BOOTABLE` other slot whose FIT passes E9; otherwise U-Boot stops at its prompt. On the USB bench unit only a RAM boot over USB gets out of that.
+
+**When a `system_*` is broken.** E9 passes, Linux starts, and the failure appears only in Linux. Recovery then rests on Design A's failure counting over later boots (section 1), not on the FIT check. A valid signed FIT does not show that its rootfs works.
 
 **Key loss, compromise and rotation are unsolved.**
 - U-Boot here carries exactly one key (`gate_signed`) and has no revocation.
