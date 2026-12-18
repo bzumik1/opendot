@@ -18,6 +18,7 @@
 #include <linux/types.h>
 #include <u-boot/crc.h>
 
+#include "opendot_diag.h"
 #include "telemetry.h"
 
 DECLARE_GLOBAL_DATA_PTR;
@@ -25,11 +26,17 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_TEL_MAGIC "opendot-telemetry 1\n"
 #define OD_TEL_CRC_KEY "crc32"
 #define OD_TEL_CRC_LINE 16
-#define OD_TEL_BUILD "phase1-usb " PLAIN_VERSION
-#define OD_TEL_PRODUCT "cannoli"
+#if IS_ENABLED(OD_DIAG)
+#define OD_TEL_VARIANT "phase2-ro-ubi"
+#define OD_TEL_SERIAL "opendot-phase2"
+#else
+#define OD_TEL_VARIANT "phase1-usb"
 #define OD_TEL_SERIAL "opendot-phase1"
-#define OD_TEL_TRAIL_MAX 15
-#define OD_TEL_VALUE_MAX 24
+#endif
+#define OD_TEL_BUILD OD_TEL_VARIANT " " PLAIN_VERSION
+#define OD_TEL_PRODUCT "cannoli"
+#define OD_TEL_TRAIL_MAX 31
+#define OD_TEL_VALUE_MAX 40
 #define OD_TEL_ENV_MAX 48
 
 #define OD_WDT_STA 0x1000700cUL
@@ -44,6 +51,7 @@ struct od_telemetry {
 	const char *stage;
 	char trail[OD_TEL_TRAIL_MAX + 1];
 	char prev_trail[OD_TEL_VALUE_MAX];
+	char prev_stage[OD_TEL_VALUE_MAX];
 	char prev_wdt_sta[OD_TEL_VALUE_MAX];
 	char prev_nonrst_reg[OD_TEL_VALUE_MAX];
 	char prev_nonrst_reg2[OD_TEL_VALUE_MAX];
@@ -149,6 +157,8 @@ static void od_tel_write(void)
 	}
 	len += scnprintf(buf + len, body - len, "prev_trail %s\n",
 			 t->prev_trail);
+	len += scnprintf(buf + len, body - len, "prev_stage %s\n",
+			 t->prev_stage);
 	len += scnprintf(buf + len, body - len, "prev_wdt_sta %s\n",
 			 t->prev_wdt_sta);
 	len += scnprintf(buf + len, body - len, "prev_nonrst_reg %s\n",
@@ -164,18 +174,13 @@ static void od_tel_write(void)
 			   OD_TELEMETRY_ADDR + OD_TELEMETRY_SIZE);
 }
 
-static void od_tel_stage(const char *stage, char mark)
+void od_telemetry_stage(const char *stage, char mark)
 {
-	size_t n = strlen(od_tel.trail);
-
 	if (!od_tel.boot)
 		return;
 
 	od_tel.stage = stage;
-	if (n < OD_TEL_TRAIL_MAX) {
-		od_tel.trail[n] = mark;
-		od_tel.trail[n + 1] = '\0';
-	}
+	od_trail_push(od_tel.trail, OD_TEL_TRAIL_MAX, mark);
 	od_tel_write();
 }
 
@@ -218,6 +223,8 @@ void od_telemetry_init(void)
 	od_tel.boot = (boot ? simple_strtoul(boot, NULL, 10) : 0) + 1;
 	od_tel_copy(od_tel.prev_trail, OD_TEL_VALUE_MAX, valid ? old : NULL,
 		    "trail");
+	od_tel_copy(od_tel.prev_stage, OD_TEL_VALUE_MAX, valid ? old : NULL,
+		    "stage");
 	od_tel_copy(od_tel.prev_wdt_sta, OD_TEL_VALUE_MAX, valid ? old : NULL,
 		    "wdt_sta");
 	od_tel_copy(od_tel.prev_nonrst_reg, OD_TEL_VALUE_MAX,
@@ -233,7 +240,7 @@ void od_telemetry_init(void)
 	od_tel.nonrst_reg = od_read(OD_NONRST_REG);
 	od_tel.nonrst_reg2 = od_read(OD_NONRST_REG2);
 
-	od_tel_stage("init", 'i');
+	od_telemetry_stage("init", 'i');
 	printf("OpenDot: telemetry 0x%lx boot %lu prev %s\n", OD_TELEMETRY_ADDR,
 	       od_tel.boot, od_tel.prev_trail);
 }
@@ -254,7 +261,7 @@ static void od_tel_usb_stage(const char *stage, char mark)
 	od_tel_env_triple("opendot-usb-spm", od_tel.usb_spm);
 	od_tel_env_triple("opendot-usb-infra", od_tel.usb_infra);
 	od_tel_env_triple("opendot-usb-top", od_tel.usb_top);
-	od_tel_stage(stage, mark);
+	od_telemetry_stage(stage, mark);
 }
 
 void od_telemetry_late(void)
@@ -275,6 +282,7 @@ void od_telemetry_late(void)
 	od_tel_env_hex("opendot-nonrst-reg2", od_tel.nonrst_reg2);
 	od_tel_env_hex("opendot-telemetry", OD_TELEMETRY_ADDR);
 	od_tel_env("opendot-prev-trail", od_tel.prev_trail);
+	od_tel_env("opendot-prev-stage", od_tel.prev_stage);
 	od_tel_env("opendot-bootdelay", delay ? delay : "-");
 	od_tel_env("opendot-build", OD_TEL_BUILD);
 	od_tel_env("product", OD_TEL_PRODUCT);
@@ -292,7 +300,7 @@ int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
 
 void board_prep_linux(struct bootm_headers *images)
 {
-	od_tel_stage("linux", 'b');
+	od_telemetry_stage("linux", 'b');
 }
 
 static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
@@ -302,7 +310,7 @@ static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
 		return CMD_RET_USAGE;
 
 	if (!strcmp(argv[1], "bootcmd"))
-		od_tel_stage("bootcmd", 'c');
+		od_telemetry_stage("bootcmd", 'c');
 	else if (!strcmp(argv[1], "post-usb"))
 		od_tel_usb_stage("post-usb", 'f');
 	else

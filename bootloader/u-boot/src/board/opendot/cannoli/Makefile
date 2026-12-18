@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+od_diag_deps := USB_FUNCTION_FASTBOOT FASTBOOT_OEM_BOARD MTD_UBI DM_I2C \
+	SHA256 CONSOLE_RECORD WDT CYCLIC
+od_diag_missing := $(foreach d,$(od_diag_deps),$(if $(filter y,$(CONFIG_$(d))),,$(d)))
+
 obj-y += cannoli.o
 obj-y += opendot_ab.o
-obj-$(CONFIG_USB_FUNCTION_FASTBOOT) += telemetry.o
+obj-$(CONFIG_USB_FUNCTION_FASTBOOT) += telemetry.o opendot_diag.o
+
+ifeq ($(strip $(od_diag_missing)),)
+obj-y += diag.o
+ccflags-y += -DOD_DIAG
+endif

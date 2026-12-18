@@ -1,0 +1,43 @@
+diff --git a/drivers/fastboot/fb_getvar.c b/drivers/fastboot/fb_getvar.c
+index e8aa0e09..2eff35a5 100644
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -298,6 +298,13 @@ void fastboot_getvar_all(char *response)
+ 	current_all_dispatch = 0;
+ }
+ 
++bool __weak fastboot_board_getvar(const char *var,
++				  const char *var_parameter,
++				  char *response)
++{
++	return false;
++}
++
+ /**
+  * fastboot_getvar() - Writes variable indicated by cmd_parameter to response.
+  *
+@@ -342,6 +349,9 @@ void fastboot_getvar(char *cmd_parameter, char *response)
+ 				return;
+ 			}
+ 		}
++		if (fastboot_board_getvar(cmd_parameter, var_parameter,
++					  response))
++			return;
+ 		pr_warn("WARNING: unknown variable: %s\n", cmd_parameter);
+ 		fastboot_fail("Variable not implemented", response);
+ 	}
+diff --git a/include/fastboot.h b/include/fastboot.h
+index b106d617..60e4c5bf 100644
+--- a/include/fastboot.h
++++ b/include/fastboot.h
+@@ -195,4 +195,10 @@ void fastboot_data_complete(char *response);
+ void fastboot_multiresponse(int cmd, char *response);
+ 
+ void fastboot_acmd_complete(void);
++
++void fastboot_oem_board(char *cmd_parameter, void *data, u32 size,
++			char *response);
++
++bool fastboot_board_getvar(const char *var, const char *var_parameter,
++			   char *response);
+ #endif /* _FASTBOOT_H_ */

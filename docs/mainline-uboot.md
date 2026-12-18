@@ -1,6 +1,6 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` has run on hardware, from RAM (section 3.7, Runs 1 and 2). `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
+Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` (section 3.7, Runs 1 and 2) and `u-boot-phase2-ro-ubi.bin` (section 3.8, Runs 1 and 2) have run on hardware, from RAM. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
 Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
@@ -60,12 +60,13 @@ Stages 0–3 and the factory data stay as they are. Stages 4–7 become fully op
 - **Bad-block table:** a vendor table of 8 blocks at `0x1fe00000–0x20000000`, outside `ubi0`. U-Boot never writes it and keeps its bad-block list in RAM only.
 - **No `ubi part` options needed.** `ubi part ubi0 2048` gives VID offset 2048 and data offset 4096.
 - **EC and VID headers in one I/O unit, as U-Boot sees it.** Linux wrote the image with 2048-byte sub-pages, so there the VID header at 2048 sits in a sub-page of its own (`hdrs_min_io_size = 2048`). `mtk-snand` registers its MTD device without sub-page support (`subpage_sft` stays 0 in `mtk-snand-mtd.c` at `99042fe2`) [S], so U-Boot's UBI uses `hdrs_min_io_size = writesize = 4096`. Then `vid_hdr_offset + UBI_VID_HDR_SIZE` = 2112 ≤ 4096, and `io_init()` switches UBI to read-only by itself (`drivers/mtd/ubi/build.c:777` at `v2026.10`) [S]. This is a bonus lock, not one of the five layers.
+- **On hardware [P], Phase 2 Run 2 (section 3.8).** U-Boot's read-only attach found 2027 good PEBs, 0 bad and 0 corrupted, LEB size 258048, minimum and maximum I/O unit 4096, VID header offset 2048, 17 user volumes and 1 internal one, with the LEB counts of the table below. `ubi0: MTD device 8 is write-protected, attach in read-only` is the layer-2 path of the next bullet.
 - **Without that bonus lock UBI still cannot write.** If a later `mtk-snand` reported 2048-byte sub-pages, the check above would not fire, but `io_init()` also sets `ro_mode` whenever the MTD device lacks `MTD_WRITEABLE` (layer 2), and in `ro_mode` UBI refuses every write, erase, scrub and wear-levelling move (`ubi_io_write()` returns `-EROFS`).
 
 | Volume | LEBs | U-Boot access | Linux access (OpenDot) |
 |---|---|---|---|
 | `uboot_a/b` | 4 | none (BL2 loads it) | write only from Phase 4b, on the USB test unit |
-| `tee1/2`, `scp`, `mcupm` | — | none | never |
+| `tee1/2`, `scp_a/b`, `mcupm_a/b` | 3, 5, 2 | none | never |
 | `idme_nand`, `persist` | 1, 20 | none | read-only |
 | `misc` | 1 | none | none |
 | `boot_a/b` | 53 | **read** the FIT of the chosen slot | `ubiupdatevol`, inactive slot only |
@@ -110,8 +111,10 @@ Stages 0–3 and the factory data stay as they are. Stages 4–7 become fully op
   - `mastersta_mask = NFI_MASTERSTA_MASK_7986`;
   - spare sizes from `mt7986_spare_sizes`, ECC from `mt7986_ecc_caps` and `mt7986_ecc_regs`. The DT confirms the ECC block is MT7986-compatible.
 - **Compatible:** `mediatek,mt8519-snand`.
-- **Unknown timing.** `latch_lat` and `sample_delay` are not known. Read back the values BL2 leaves in the registers, or start from MT7986's [A].
-- **Flash chip.** The part must be in `mtk-snand-ids.c`. Which chip `cannoli` uses is not recorded yet [A]; read the ID in Phase 1.
+- **Unknown timing.** `latch_lat` and `sample_delay` are not known. Read back the values BL2 leaves in the registers, or start from MT7986's [A]. echo64's Linux SNFI patch 0007 does not set them either: its `mt8519_snand_caps` has the same sector, FDM, FIFO, BBM-swap, empty-page and spare-size fields as patch `0003`, and `spi-mtk-snfi` has no latch or sample-delay field [S]. **Phase 2 Run 2 [P] (section 3.8):** with MT7986's `latch_lat` 0 and `sample_delay` 40, as patch `0003` sets them, the probe, the UBI attach and twelve whole-volume reads finished without a single ECC error, so these values read this part. BL2's own values were not read.
+- **Flash chip [P], Phase 2 Runs 1 and 2 (section 3.8).** Micron `MT29F4G01ABBFD`: `READ ID` answers `2c 35` after the dummy byte. `mtk-snand-ids.c` at `99042fe2` lists only its 3.3 V twin `MT29F4G01ABAFD` (`0x34`), so patch `0009` adds it (below). With patch `0009`, Run 2's probe reported `SPI-NAND: MT29F4G01ABBFD (512MB)`.
+- **`MT29F4G01ABBFD` [S].** U-Boot `v2026.10` `drivers/mtd/nand/spi/micron.c` gives the 1.8 V part (`0x35`) exactly the entry of the 3.3 V part (`0x34`): `NAND_MEMORG(1, 4096, 256, 64, 2048, 40, 1, 1, 1)` (SLC, 4096-byte pages, 256 OOB bytes, 64 pages or 256 KiB per block, 2048 blocks or 512 MiB, at most 40 bad blocks, one plane, one LUN, one target), `NAND_ECCREQ(8, 512)`, the quad-I/O read, x4 program and x4 update op variants, `SPINAND_HAS_CR_FEAT_BIT` and the 8-bit Micron ECC status. The family is M70A. Patch `0009` therefore copies the `0x34` line of `mtk-snand-ids.c`: `SNAND_ID(SNAND_ID_DYMMY, 0x2c, 0x35)`, `SNAND_MEMORG_4G_4K_256` (4096 + 256 bytes, 64 pages, 2048 blocks, one plane, one die), `snand_cap_read_from_cache_quad` and `snand_cap_program_load_x4`, no die select. The dummy cycles match U-Boot's `spinand` op variants for the part: 8 for the x1, x2 and x4 output reads (one byte on one line), 4 for dual I/O `0xBB` (one byte on two lines) and 4 for quad I/O `0xEB` (two bytes on four lines). One UBI LEB is 256 KiB − 2 × 4 KiB = 252 KiB (section 1.1). With the `SNAND_SOC_MT8519` data of patch `0003`, `mtk-snand` lays the page out as 4 sectors of 1024 bytes with 64 spare bytes each (in `mt7986_spare_sizes`), 8 of them FDM and 56 for parity; `mtk_ecc_setup()` takes 14 parity bits per corrected bit for a 1032-byte message, so it picks the largest MT7986 strength not above 56 × 8 / 14 = 32: **24 bits per 1 KiB sector**, 42 parity bytes [S, arithmetic], well above the part's 8 bits per 512 bytes. Run 2 read every stock volume it tried with this setup and no ECC error [P], which a different stock strength would not allow.
+- **Quad enable versus continuous read [S, effect A].** `mtk_snand_setup()` sets bit 0 of the configuration register `0xB0` whenever it chose a quad read or program op (`mtk_snand_qspi_control()`), and clears it otherwise. That is the quad-enable bit of GigaDevice and Winbond parts. On the M70A parts, bit 0 of `0xB0` is Continuous Read: U-Boot's and Linux's `micron.c` mark them `SPINAND_HAS_CR_FEAT_BIT` and clear the bit (`MICRON_CFG_CR`) in `micron_spinand_init()`, and Micron parts need no quad-enable bit. With `quad-spi` in the DT, `mtk-snand` therefore turns Continuous Read on for `0x34` and `0x35` alike. Patch `0009` keeps the `0x34` behaviour. **[P], Phase 2 Run 2 (section 3.8):** reads decode with the bit set, with no ECC, VID header or EC header error. **[A]:** the bit is a volatile feature bit, not an array write, until this is checked against the `MT29F4G01ABBFD` datasheet; until then a full power cut ends every boot that ran `nand-probe` (bench order, section 3.8).
 - **Erased sectors.** Tolerate them the way echo64 patch 0011's `fixup_empty_sectors` does: at most 3 zero bits.
 - **Write path.** Program and erase sit behind a new `CONFIG_MTK_SPI_NAND_WRITE`, default `n`. It is never enabled (section 5.2, layer 3).
 - **U-Boot DT.** One controller node with both register ranges. The `partitions` node must be its **direct child**, because `add_mtd_partitions_of` looks under `mtd->dev`:
@@ -146,12 +149,19 @@ Infracfg_ao gates are set/clear registers; a set bit gates the clock. The set/cl
 | NFI `0x30` / ECC `0x31` | bank 6 bit 1 / bit 2 | `nfi1x_sel`: topckgen `0x0b0` [2:0] |
 | NFI hclk `0x32` | bank 6 bit 3 | `axi_sel` |
 | SNFI pad `0x35` | bank 6 bit 16 | `spinfi_bclk_sel`: topckgen `0x0b0` [10:8] |
-| I2C4 main | bit 1 of the plain register at `0x11009e00` | `infra_ao_i2c_pwr_bclk` (bank 4 bit 5) ← `i2c_pwr_sel` (topckgen `0x0d0` [2:0]) |
-| I2C DMA `0x18` | bank 3 bit 18 | — |
+| I2C4 main (`imp_iic_wrap_peri` 1) | bit 1 of the plain register at `0x11009e00` (`imp_iic_wrap_peri` at `0x11009000`, offset `0xe00`; bit 0 is I2C3); a set bit gates the clock | `infra_ao_i2c_pwr_bclk` (bank 4 bit 5) ← `i2c_pwr_sel` (topckgen `0x0d0` [2:0]) |
+| I2C DMA `0x18` (`infra_ao_ap_dma`) | bank 3 bit 18 | `axi_sel` |
 | USB `0x03` / `0x33` / `0x34` | bank 2 bit 8 / bank 6 bit 9 / bank 6 bit 11 | — |
 | USB refs `0x6e` / `0x6f` / `0x7a` | topckgen `0x104` bits 22 and 23, and `0x360` bit 0; inverted (a set bit means on) | — |
 
-Linux marks the I2C4 and I2C DMA gates critical. `i2c_pwr_sel` can choose 26 MHz, `sys_26m_d2`, `univpll3_d8/d4` or `syspll2_d8`, so the clock driver reads the mux instead of a fixed-clock stand-in guessing the rate.
+Linux marks the I2C4 and I2C DMA gates critical. `i2c_pwr_sel` can choose 26 MHz, `sys_26m_d2`, `univpll3_d8/d4` or `syspll2_d8`, so the Phase 3 clock driver reads the mux instead of a fixed-clock stand-in guessing the rate.
+
+The rows above, and the rest of this subsection, were checked against echo64's Linux `clk-mt8519.c`, `clk-mt8519-imp_iic_wrap_peri.c`, `clk-mt8519-imp_iic_wrap_ao.c`, `dt-bindings/clock/mt8519-clk.h` and `mt8519.dtsi` as committed in `buildroot/board/cannoli/echo64/` on this repository's `main` [S]:
+- **Topckgen muxes.** Each 32-bit `CLK_CFG` register holds four 8-bit fields, with set and clear registers at +4 and +8. A field is a mux in its low bits and a power-down (`PDN`) gate at bit 7 of the field; a set bit gates the clock (`MUX_GATE_CLR_SET_UPD`). `0x0B0`: `nfi1x_sel` [2:0] with PDN bit 7, `spinfi_bclk_sel` [10:8] with PDN 15, `ecc_sel` [17:16] with PDN 23, `gcpu_sel` [26:24] with PDN 31. `0x0D0`: `i2c_pwr_sel` [2:0] with PDN bit 7.
+- **NFI parents.** `nfi1x_sel`: `clk26m`, `univpll3_d4`, `syspll4_d2`, `syspll2_d4`, `univpll2_d4`, `syspll1_d4`, `syspll_d7`, `syspll2_d2`. `spinfi_bclk_sel`: `clk26m`, `univpll2_d8`, `univpll3_d8`, `syspll1_d8`, `syspll4_d2`, `syspll2_d4`, `univpll2_d4`, `univpll3_d4`. The NFI and NFIECC bus clocks both hang off `nfi1x_sel`, the SNFI pad clock off `spinfi_bclk_sel`; `ecc_sel` feeds no NFI gate in the Linux driver, so the guard of section 3.8 does not check bit 23.
+- **`i2c_pwr_sel` parents**, by mux value: 0 `clk26m` (26 MHz), 1 `sys_26m_d2` (13 MHz), 2 `univpll3_d8` (`univpll` / 5 / 8), 3 `univpll3_d4` (`univpll` / 5 / 4), 4 `syspll2_d8` (`mainpll` / 3 / 8). `i2c_ao_sel` (`0x0A0` [10:8]) has the same list.
+- **`univpll`.** apmixedsys at `0x1000C000`, `CON0` `0x208`, `CON1` `0x20C`, power `0x214`. `CON1` holds the PCW in [21:0] (22 bits, 8 of them integer) and the post-divider in [26:24] (divide by 2^n). Linux computes the rate as 26 MHz × PCW / 2^14, rounded up, then divided by 2^n and rounded up. The driver carries no fixed `univpll` rate, so the rate of parent 3 is not in the source. **[P], Phase 2 Run 2 (section 3.8):** `CON1` reads `0x00180000`, so PCW `0x180000` and post-divider field 0 (divide by 1): `univpll` runs at 26 MHz × `0x180000` / 2^14 = 2496 MHz, which makes `univpll3_d4` 124.8 MHz and `univpll3_d8` 62.4 MHz; the second parent of `uart_sel`, `univpll2_d8` (`univpll` / 6 / 8), is then 52 MHz, the usual MediaTek fast UART clock. `opendot-i2c4-clk` reads `CON1` and the I2C4 guard computes the rate from it (section 3.8).
+- **I2C controller.** echo64's Linux patch 0004 matches `mediatek,mt8519-i2c` to `mt8519_compat`: `mt_i2c_regs_v3`, `pmic_i2c` 0, `dcm` 0, `auto_restart` 1, `aux_len_reg` 1, `timing_adjust` 1, `dma_sync` 0, `ltiming_adjust` 1, `apdma_sync` 0, 36-bit DMA. `i2c4` in `mt8519.dtsi` has `clock-div = <1>` and the clocks `imp_iic_wrap_peri 1` (`main`) and `infracfg_ao 0x18` (`dma`); the cannoli DTS adds no `clock-frequency` (100 kHz default), `mediatek,have-pmic` or `mediatek,use-push-pull`. U-Boot's `mtk_i2c` has only three per-SoC fields, `regs`, `dma_sync` and `ltiming_adjust`, and patch `0008` sets them to `mt_i2c_regs_v3`, 0 and 1, as Linux does. U-Boot enables auto restart for every SoC, never sets push-pull, always writes `DCM_EN` to disable DCM, and always divides the source clock by 4 (`I2C_DEFAULT_CLK_DIV`) instead of searching for a divider as Linux does.
 
 The SSUSBX power domain:
 - control register `0xE3C`; status bit 11 at `0xEEC`/`0xEF0`;
@@ -309,7 +319,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 
 ### 3.6 Phase 0 as implemented
 
-Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` has run on hardware (section 3.7, Run 1).
+Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` (section 3.7) and `u-boot-phase2-ro-ubi.bin` (section 3.8) have run on hardware.
 - **CI** (`.github/workflows/bootloader.yml`) runs the script natively on GitHub's `ubuntu-24.04` runner, with `actions/checkout` (v6.1.0) and `actions/upload-artifact` (v7.0.2) pinned to full commit SHAs. `bootloader/u-boot/Containerfile` is the local build environment, on a digest-pinned `ubuntu:24.04` base. Gate 7 builds twice on the same host, so it proves single-host determinism, not that CI and the container give the same bytes.
 - **Fixed build identity:** `TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH` from the U-Boot commit, `KBUILD_BUILD_USER=opendot`, `KBUILD_BUILD_HOST=opendot` and an empty `.scmversion`.
 - **Optional inputs:** `UBOOT_FRAGMENT=file` is appended to both main builds, followed by `olddefconfig`, and the build fails if any of its lines is missing from `.config`. `UBOOT_TRIAL_PATCH='file ...'` is applied after `patches/`. Both are resolved to absolute paths before the build, so relative paths work from any directory.
@@ -339,7 +349,7 @@ Gates run by the script; any failure stops the build:
 3. `u-boot.bin` ≤ 921,600 B; `__bss_end` < `0x44F40000`; `CONFIG_INIT_SP_RELATIVE=y` and a non-empty hex `CONFIG_SYS_INIT_SP_BSS_OFFSET` in `.config`, or the gate fails; the early stack top `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000`; the early stack, gd and early malloc sit below it, above `__bss_start`) < `0x47000000`. Measured in the Phase 0 CI build on `ubuntu-24.04`: `u-boot.bin` 336,320 B, `__bss_end` `0x44e4f878`, early stack top `0x44ec8078`; `u-boot-ram-bringup.bin` 242,008 B, early stack top `0x44eb2f18`.
 4. `u-boot.dtb` is the tail of `u-boot.bin`. `snand` has `reg-names = "nfi", "ecc"`, and its `partitions` node is `fixed-partitions`. All 8 partitions exist and are `read-only`, and `partition@340000` is `ubi0`. `bootph-all` is on `/soc`, `clk26m` and `uart0`. `/soc` holds exactly the GIC, watchdog, UART0, I2C4 and `snand`. The 12 `reserved-memory` regions of section 4.1 are present and `no-map`.
 5. None of these windows intersects a `reserved-memory` region, each is non-empty and inside DRAM: U-Boot before relocation `[0x44e00000, max(__bss_end, early stack top))` (`[0x44e00000, 0x44ec8078)` in the Phase 0 CI build); the relocation window `[0x5C000000, 0x60000000)`, which must hold `SYS_MALLOC_LEN + ENV_SIZE + STACK_SIZE + (__bss_end − 0x44e00000) + 2 MiB`, all read from `.config`; `[CONFIG_SYS_LOAD_ADDR, + 0x7C00000)`; and, with the addresses parsed from `include/configs/mt8519.h`, the kernel `[kernel_addr_r, + 0x2DC0000)`, the FDT `[fdt_addr_r, + 0x800000)` and the initramfs `[ramdisk_addr_r, 0x5C000000)`. Moving any of those addresses into a reserved region fails the gate.
-6. No forbidden option in `.config` (section 3.2, plus `CMD_UBI`, `CMD_UBIFS`, `MTD_SPI_NAND`, `MTD_RAW_NAND`). `nm` shows no driver program, erase, unlock or mark-bad symbol, and no UBI or MTD write command or `ubi_leb_write`/`change`/`erase`/`map`/`unmap`. The MTD and UBI core entry points that remain (`mtd_write`, `mtd_erase`, `ubi_io_write` and the like) are listed in the log; on this read-only MTD device they return `-EROFS`.
+6. No forbidden option in `.config` (section 3.2, plus `CMD_UBI`, `CMD_UBIFS`, `MTD_SPI_NAND`, `MTD_RAW_NAND`). `nm` shows no driver program, erase, unlock or mark-bad symbol, and no UBI or MTD write command, `ubi_leb_write`/`change`/`erase`/`map`/`unmap` or `ubi_create_volume`/`ubi_remove_volume`/`ubi_rename_volumes`. The MTD and UBI core entry points that remain (`mtd_write`, `mtd_erase`, `ubi_io_write` and the like) are listed in the log; on this read-only MTD device they return `-EROFS`.
 7. Two clean builds in different directories give a byte-identical `u-boot.bin`.
 
 ### 3.7 Phase 1 USB build as implemented
@@ -422,9 +432,9 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
   - the first line is `opendot-telemetry 1`;
   - then `boot`, `stage`, `trail`, `build`, `el`, `cntfrq`, `dram`, `relocaddr`, `wdt_sta`, `nonrst_reg` and `nonrst_reg2`;
   - from stage `l` on, also `usb_spm`, `usb_infra` and `usb_top`, as last read (stages `l`, `g` and `f`);
-  - then `prev_trail`, `prev_wdt_sta`, `prev_nonrst_reg` and `prev_nonrst_reg2` (`-` with no valid previous record);
+  - then `prev_trail`, `prev_stage` (since Phase 2, section 3.8), `prev_wdt_sta`, `prev_nonrst_reg` and `prev_nonrst_reg2` (`-` with no valid previous record);
   - the last line is `crc32 %08x`, the zlib CRC-32 of every byte before that line.
-- **Stages:** each one rewrites the record and flushes the data cache to memory. The trail grows by one letter per stage, at most 15 letters:
+- **Stages:** each one rewrites the record and flushes the data cache to memory. The trail grows by one letter per stage, at most 31 letters (15 before Phase 2); a full trail keeps its newest letters (section 3.8):
   - `i`: `board_init()`;
   - `l`: `board_late_init()`. The USB registers are read before `mtu3` is probed, so they show SSUSBX and the USB clocks as BL2 left them;
   - `c`: `opendot_telem bootcmd`, the first command of `bootcmd`;
@@ -517,7 +527,7 @@ What the values show:
 
 **Assumptions [A], to settle on hardware:**
 - BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates. **[P], Run 2:** with only ungating, the gadget ran at High Speed and answered bulk `getvar` traffic.
-- `minidump` RAM keeps its contents across a watchdog (`SWRST`) warm reset, the same assumption as pstore in section 7.2. **[P], Run 2, for U-Boot's own reset (`fastboot reboot`)**; a watchdog timeout is still to test.
+- `minidump` RAM keeps its contents across a watchdog (`SWRST`) warm reset, the same assumption as pstore in section 7.2. **[P], Run 2, for U-Boot's own reset (`fastboot reboot`)**, and **[P], Phase 2 Run 1, for a genuine watchdog timeout** (section 3.8).
 - The OTG_SEL clear matches echo64's Linux behaviour.
 
 **Gates added to section 3.6** (all in `tools/build-bootloader.sh`, all on the Phase 1 USB build):
@@ -533,6 +543,179 @@ What the values show:
 - gate 5 with the fastboot buffer as an extra window;
 - size ≤ 921,600 B;
 - `SHA256SUMS` lists `u-boot-phase1-usb.bin` and its `.config`.
+
+### 3.8 Phase 2 USB diagnostic build (`phase2-ro-ubi`)
+
+`u-boot-phase2-ro-ubi.bin` is the Phase 1 USB build plus read-only SPI-NAND, read-only UBI, I2C4 and the scratch-register and watchdog tests of Q6, Q7 and Q10. Every one of them runs only when the host asks for it over fastboot. It is started the same way as Phase 1, as the kernel of echo64's RAM FIT. Runs 1 and 2 are recorded at the end of this section.
+
+**Files.**
+- `fragments/phase2-ro-ubi.config`: the Phase 1 USB lines, plus `MTK_SPI_NAND`, `MTD_UBI` (no fastmap, no `CMD_UBI`), `SHA256`, `DM_I2C`, `SYS_I2C_MTK` (no `CMD_I2C`), `FASTBOOT_OEM_BOARD` and `CONSOLE_RECORD` (no `CONSOLE_RECORD_INIT_F`).
+- `dts/mt8519-cannoli-phase2.dts`: includes `mt8519-cannoli-usb.dts`, adds the fixed 124.8 MHz clock `oscillator-i2c-pwr` (`univpll3_d4`, the `i2c_pwr_sel` stand-in) and gives `i2c4` the clocks `main` (that stand-in) and `dma` (`clk26m`, whose rate U-Boot never reads) and `clock-frequency = <100000>`.
+- `src/board/opendot/cannoli/diag.c`: the lazy probes and the fastboot handlers. The board `Makefile` builds it, and defines `OD_DIAG`, only when `USB_FUNCTION_FASTBOOT`, `FASTBOOT_OEM_BOARD`, `MTD_UBI`, `DM_I2C`, `SHA256`, `CONSOLE_RECORD`, `WDT` and `CYCLIC` are all `y`; otherwise upstream's weak `fastboot_oem_board()` stays and the build still links. `opendot_diag.c`/`.h`: the parsers, the trail helper and the response formatters, built into both USB builds and for the host, and tested by `tests/test_opendot_diag.c`. `cannoli.h`: what `cannoli.c` and `diag.c` share.
+- Patch `0007`: a weak `fastboot_board_getvar()` that `fastboot_getvar()` calls for a variable it does not know. Upstream has a board hook for `oem` (`FASTBOOT_OEM_BOARD`) but none for `getvar`.
+- Patch `0008`: `mediatek,mt8519-i2c` in `mtk_i2c.c` with the data of section 2.1, checked against echo64's Linux patch 0004 in section 2.3.
+- Patch `0009`: `MT29F4G01ABBFD` (`2c 35`) in `mtk-snand-ids.c` (section 2.2). It is in every build, because every build applies all patches; the main and `phase2-ro-ubi` builds, which enable `MTK_SPI_NAND`, are gated on the model name in `u-boot.bin`.
+
+**Lazy probing.** USB fastboot must come up even if a new driver hangs:
+- In every build with `USB_FUNCTION_FASTBOOT`, `board_late_init()` reads neither Vol+ nor NAND, attaches no UBI, writes no `NONRST_REG2` and loads no slot; it only logs the decision. `bootcmd`, `BOOTDELAY=-2`, `AUTOBOOT_KEYED` without Ctrl-C and the trail `i`/`l`/`c`/`g`/`f` are those of Phase 1.
+- Each hardware step writes a telemetry stage before and after it (below). A hang leaves its stage in the record; the watchdog (15 s, fed only by U-Boot's loop) resets the SoC, and `opendot-prev-trail` and `opendot-prev-stage` of the next boot show where it stopped.
+- Results are cached for the boot. The NAND probe is retried only by `oem board:nand-probe`; the UBI attach is tried at most once per boot.
+- **Clock guards** [S], every bit from section 2.3. Before the first NFI access, infracfg_ao `0x0D8` bits 1, 2, 3 and 16 (NFI, ECC, NFI hclk, SNFI pad) must read clear, and so must the power-down bits 7 (`nfi1x_sel`) and 15 (`spinfi_bclk_sel`) of topckgen `0x0B0`. Before the first I2C4 access, in this order:
+  1. topckgen `0x0D0` bit 7 (`i2c_pwr_sel` power-down) and infracfg_ao `0x0AC` bit 5 (`infra_ao_i2c_pwr_bclk`) read clear;
+  2. infracfg_ao `0x094` bit 18 (`infra_ao_ap_dma`) reads clear;
+  3. `0x11009E00` bit 1 (the `imp_iic_wrap_peri` I2C4 gate) reads clear, read between stages `k` and `K`;
+  4. the rate of `i2c_pwr_sel`, computed by `od_i2c_pwr_hz()` from `0x0D0` [2:0] and `univpll` `CON1` (`0x1000C20C`, read between stages `p` and `P`), equals the 124.8 MHz of the DT stand-in. Mux values 0 to 3 are computed; 4 (`syspll2_d8`, which would need `mainpll`) and the reserved values give 0 and fail.
+
+  Otherwise the request fails with `err=clk -5` and the controller is never touched, because an access to a gated block can stall the bus, and a wrong source rate would give a wrong SCL rate. No clock, gate or pinmux register is written. `od_mtk_pll_hz()` and `od_i2c_pwr_hz()` are in `opendot_diag.c` and covered by the host test.
+- **Hardware [P], Runs 1 and 2 (below).** `0x0B0` read `0x02030402`: `nfi1x_sel` 2 (`syspll4_d2`), `spinfi_bclk_sel` 4 (`syspll4_d2`), `ecc_sel` 3 (`univpll_d6`) and `gcpu_sel` 2 (`univpll1_d2`), no power-down bit set. `0x0D0` read 3: `i2c_pwr_sel` on `univpll3_d4`, so the 26 MHz-only guard of Run 1 refused I2C4 with `err=clk -5`. Run 2 read `univpll` `CON1` `0x00180000` and the same `0x0D0` and gate values, so `univpll3_d4` is 124.8 MHz [P] (section 2.3) and the guard passed.
+
+**Read-only by construction.**
+- Configuration: `MTK_SPI_NAND_WRITE` off (no program, erase or mark-bad path, `MTD_CAP_ROM`), all 8 partitions `read-only` (the DTB gate: gate 3 of section 3.4, run as gate 4 of section 3.6), `FASTBOOT_FLASH` off, no `CMD_UBI`, `CMD_MTD`, `CMD_NAND` or `oem run`/`format`/`console`, UBI fastmap off.
+- Runtime guard: `od_mtd_probe()` fails with `-EPERM` when any MTD device or partition has `MTD_WRITEABLE`, before UBI is attached; after the attach, `ubi_devices[0]->ro_mode` must be 1 or UBI is detached again (`ubi_exit()`). The main build uses the same helpers.
+- UBI itself: `io_init()` sets `ro_mode` when the MTD device lacks `MTD_WRITEABLE` (`drivers/mtd/ubi/build.c:784` at `v2026.10`), besides the EC/VID check of section 1.1. In `ro_mode`, `ubi_io_write()` and `ubi_io_sync_erase()` return `-EROFS` and `ubi_do_worker()` runs no queued work (`wl.c:533`), so there is no scrub, wear-levelling move or erase. No Kconfig or source change was needed.
+- The only writes are:
+  - `NONRST_REG` and `NONRST_REG2` [31:16] (`oem board:nonrst-set`);
+  - the TOPRGU mode and length (`oem board:wdt-timeout`);
+  - the I2C4 controller registers and its AP_DMA channel at `0x11000480` (a reset, then the addresses and lengths of each transfer), from the `mtk_i2c` probe and transfers;
+  - the NFI and ECC controller registers, from `mtk-snand`: SNFI mode, MAC and NFI resets, page format, ECC setup, and the command, address and DMA registers of each read;
+  - the SPI-NAND chip itself, during the `mtk-snand` probe: the reset command (`0xFF`) and, on every die, `SET FEATURE` writes to the configuration register (`0xB0`) that clear the on-die ECC enable and set or clear quad enable, each only when the bit differs. With `MTK_SPI_NAND_WRITE` off, the protection register (`0xA0`) is not written (patch `0004`). On the Micron part, the bit `mtk-snand` calls quad enable is Continuous Read (section 2.2). **[A]:** that these feature bits are volatile, so that the next reset gives BL2 and Linux the part as they left it, is to check against the `MT29F4G01ABBFD` datasheet (Q6 named the part in Run 1); Linux's `micron_spinand_init()` clears Continuous Read on every probe either way;
+  - the telemetry record.
+
+**Response length.** `FASTBOOT_RESPONSE_LEN` is 65 and `fastboot_response()` formats into the 60 bytes after the 4-byte tag, NUL included (`drivers/fastboot/fb_common.c:42-54`), so an `OKAY` or `FAIL` payload holds **at most 59 characters**. Every response comes from a formatter in `opendot_diag.c`, and the host test checks the worst cases.
+
+**`fastboot oem board:<command>`** (upstream `FASTBOOT_OEM_BOARD`). AOSP `fastboot` may not print the payload of an `oem` `OKAY`, so each result is also kept in `getvar opendot-oem`:
+
+| Command | Action | Response |
+|---|---|---|
+| `nand-probe` | probe `mtk-snand` and the OF partitions, check every MTD for `MTD_WRITEABLE`; retries after a failure | as `opendot-nand-id`, or `rc=<errno>` |
+| `ubi-attach` | attach `ubi0` read-only (probes first) | as `opendot-ubi-info` |
+| `nonrst-set <reg> <hi16>` | write `NONRST_REG` (`0x10007020`); read-modify-write `NONRST_REG2` (`0x10007024`), replacing [31:16] and keeping [15:0]; stage `s` | both registers read back, `0x%08x 0x%08x` |
+| `wdt-timeout` | answer `OKAY`, let the fastboot loop deliver it for 200 ms, then stage `w`, `wdt_start()` with 1000 ms, and spin without `schedule()`: a genuine TOPRGU timeout, not `SWRST`. If no watchdog starts, stage `W` and `opendot-oem` becomes `err=wdt-start <errno>` | `wdt reset 1000 ms after 200 ms` |
+
+`nand-probe`, `ubi-attach` and `wdt-timeout` take no argument; any argument fails with `err=usage -22`. The command parser is `od_oem_token()` in `opendot_diag.c`, covered by the host test.
+
+The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only resets from the IN completion (`compl_do_reset`, `drivers/usb/gadget/f_fastboot.c:422-426`, `569-575`). A board OEM command cannot set that completion, so `wdt-timeout` arms a cyclic function instead and lets the gadget loop run for 200 ms first.
+
+**`fastboot getvar`** (patch `0007`), alongside every Phase 1 variable:
+
+| Variable | Value | Touches |
+|---|---|---|
+| `opendot-nand-clk` | infracfg_ao `0x0D8`, topckgen `0x0B0` (raw, for the clock guards above) | registers only |
+| `opendot-nand-id` | the driver's line, from the recorded console (Q6): `SPI-NAND: <model> (<n>MB)` or `SPI-NAND: Unrecognized SPI-NAND ID: xx xx xx xx` (chip messages carry no category after `SPI-NAND: `; NFI, SNFI and ECC ones add `NFI: `, `SNFI: ` or `ECC: `). Those two are preferred over the driver's warnings, such as `SPI-NAND: Failed to disable On-Die ECC engine`; without either, the last `SPI-NAND: ` line | probes NAND |
+| `opendot-nand-geom` | `sz=0x… eb=0x… pg=0x… oob=… parts=… ro=1` | probes NAND |
+| `opendot-ubi-info` | `ro=… vols=… pebs=… bad=… leb=… minio=…` | attaches UBI |
+| `opendot-ubi-vol:<id or name>` | `<id> <name> <S or D> <used bytes> <reserved bytes> <reserved PEBs>`, then ` corrupt` if UBI marked it; a long name is cut to fit | attaches UBI |
+| `opendot-ubi-sha1:<vol>`, `opendot-ubi-sha2:<vol>` | the first and the second 32 hex digits of the SHA-256 of the volume's `used_bytes` (for a dynamic volume all reserved LEBs, unmapped ones reading `0xFF`). Streamed one LEB at a time through one LEB-sized buffer; the digest of the last volume is cached, so `sha2` does not read NAND again | reads the volume |
+| `opendot-ubi-readlen` | `len=… lebs=… err=… first=… rc=…` of the last SHA read; reading continues past a bad LEB to count errors, and the SHA then fails | — |
+| `opendot-ubi-fit:<vol>` | `size=<totalsize> arb=<anti-rollback-version or -> ts=<timestamp or -> images=<n>` | reads the FIT into the `loadaddr` window |
+| `opendot-ubi-fitdesc:<vol>` | the root `description`, cut to 59 characters, non-printable characters as `?` | cached FIT |
+| `opendot-ubi-fitimgs:<vol>` | the `/images` node names, comma-separated, ` +<n>` for names that did not fit | cached FIT |
+| `opendot-i2c4-clk` | topckgen `0x0D0`, infracfg_ao `0x0AC` and `0x094`, then `0x11009E00` (Q10), or `gated` in its place when `0x0D0` bit 7 or `0x0AC` bit 5 is set, then `univpll` `CON1` (`0x1000C20C`); `0x11009E00` is read between stages `k` and `K`, `CON1` between `p` and `P` | registers only |
+| `opendot-i2c4-scan` | the 7-bit addresses from `0x08` to `0x77` that acknowledge a zero-length write (address only, no data byte), or `none` | probes I2C4 |
+| `opendot-volplus` | `reg=0x.. volup=<0 or 1> voldown=<0 or 1>` from the CPLD (`0x08`, register `0xF0`, active-low) | probes I2C4 |
+| `opendot-nonrst-now` | `WDT_STA`, `NONRST_REG` and `NONRST_REG2` as they read now | registers only |
+| `opendot-log`, `opendot-log:<n>` | `op=<step> lines=<n> dropped=<n> ovf=<0 or 1>`, or line `n` of the console output of the last NAND probe or UBI attach. `CONSOLE_RECORD` is on only during those steps. `ovf=1`: the 16 KiB record buffer filled, so the lines are the first ones and the rest were not recorded | — |
+| `opendot-oem` | the last `oem board:` response | — |
+
+- No raw volume data leaves the device: only FIT metadata, image names and SHA-256 digests. A volume that is not a FIT, such as `idme_nand`, answers `err=nofit` without its first bytes.
+- `getvar all` still lists only U-Boot's generic variables (section 3.7); query each one by name.
+
+**Telemetry.** New stages: `n`/`N` (NAND probe start and end), `u`/`U` (UBI attach), `r`/`R` (a SHA or FIT read, from just before the volume is opened, since opening a static volume the first time reads and checks all its LEBs), `x`/`X` (I2C4 bus probe), `y`/`Y` (the I2C4 address scan, or the CPLD register read of `opendot-volplus`), `k`/`K` (the read of `0x11009E00`), `p`/`P` (the read of `univpll` `CON1`), `s` (`nonrst-set`), `w` (`wdt-timeout`), `W` (the watchdog did not start). The stage name says how each step ended, for example `nand-failed`. In both USB builds:
+- the trail holds 31 letters. When it is full, the oldest letters go: the trail becomes `+` and the newest 30 letters, so a long bench session still ends in its last marks;
+- the record also keeps `prev_stage`, the `stage` of the previous boot's record, and `fastboot getvar opendot-prev-stage` answers it (`-` with no valid previous record). After a hang, it names the step that never finished even when the trail had rolled.
+
+**I2C4.** Mainline `mtk_i2c` with patch `0008`. The driver needs a `main` and a `dma` clock handle; the DT points them at fixed clocks, so the clock framework writes nothing. `main` is the 124.8 MHz `univpll3_d4` stand-in, used only after the guard above has computed the same rate from the hardware; `mtk_i2c` divides it by 4 to 31.2 MHz; `mtk_i2c_calculate_speed()` needs `opt_div` = 15.6 MHz / 100 kHz = 156 = 3 × 52, so it picks sample count 3 and step count 52 (register values 2 and 51) and reaches 100 kHz exactly. Run 1 had pointed `main` at the 26 MHz `clk26m` and refused the bus. The real I2C clocks stay for the Phase 3 clock driver. The pinmux of pins 4 and 5 is not read, because the GPIO base is not verified yet [A]. In Run 2, `opendot-i2c4-scan` reset the SoC; the cause is a zero-length probe that makes `mtk_i2c` clean the cache line at address 0, which U-Boot does not map on MT8519 (Run 2, below).
+
+**Identity.** `opendot-build` is `phase2-ro-ubi <U-Boot version>`, `serialno` is `opendot-phase2`, `product` is `cannoli`, VID/PID `18d1:4ee0`.
+
+**Gates** (all in `tools/build-bootloader.sh`):
+- every gate the Phase 1 USB build passes (entry, size, DT with the five USB nodes and the 8 read-only partitions, memory, read-only, USB DT, telemetry);
+- `FASTBOOT_FLASH`, `FASTBOOT_OEM_RUN`, `FASTBOOT_UUU_SUPPORT`, `FASTBOOT_CMD_OEM_FORMAT`/`PARTCONF`/`BOOTBUS`/`CONSOLE`, `CONSOLE_RECORD_INIT_F`, `CMD_I2C` and `AUTOBOOT_KEYED_CTRLC` are not `y`; `# CONFIG_FASTBOOT_FLASH is not set`, `BOOTDELAY=-2` and `AUTOBOOT_KEYED=y` are present; the fastboot, USB, `FASTBOOT_OEM_BOARD`, `MTK_SPI_NAND`, `MTD_UBI`, `SHA256`, `DM_I2C`, `SYS_I2C_MTK` and `CONSOLE_RECORD` options are `y`;
+- no fastboot storage back-end symbol; the Phase 2 identity and handler names are in `u-boot.bin`, the Phase 1 identity is not (and the Phase 1 build carries no Phase 2 identity);
+- `i2c@11008000` is `mediatek,mt8519-i2c` with clocks `main dma`, alias `i2c4` points at it, its `main` clock is `/oscillator-i2c-pwr`, and that clock's rate is the `OD_I2C4_SRC_HZ` of `diag.c`, which the gate reads from the copied source;
+- the main and `phase2-ro-ubi` `u-boot.bin` contain `MT29F4G01ABBFD` (patch `0009`);
+- `SHA256SUMS` lists `u-boot-phase2-ro-ubi.bin`, its `.dtb` and its `.config`.
+
+**Bench order** (RAM only, USB test unit). Every step that can reset the SoC runs with the USB loader armed first, so that BL2's USB download window catches the warm reset and starts this RAM U-Boot again with `opendot-prev-trail` and `opendot-prev-stage` intact. The `0xB0` writes of the NAND probe are volatile only by assumption [A], so no warm reset follows a `nand-probe` in the same boot:
+1. `getvar opendot-build`, `opendot-nand-clk`, `opendot-i2c4-clk`.
+2. Q7, in a boot that never probes NAND: `oem board:nonrst-set <pattern> <hi16>`, `getvar opendot-nonrst-now`, then `fastboot reboot` and, after the RAM boot, `opendot-nonrst-reg`/`reg2`, `opendot-prev-trail` and `opendot-prev-stage`; repeat with `oem board:wdt-timeout` (expect `prev-trail` ending in `w` and `prev-stage` `wdt-timeout`; `WDT_STA` is no criterion, it read 0 even after a genuine watchdog timeout in Run 1) and with a power cycle.
+3. Q10, still before any NAND step: `opendot-i2c4-scan`, then `opendot-volplus` with Vol+ released and held.
+4. Restore: `oem board:nonrst-set 0 0`, which writes `NONRST_REG` 0 and clears `NONRST_REG2` [31:16] while keeping [15:0], the Run 2 baseline (section 3.7). Check with `getvar opendot-nonrst-now`: `NONRST_REG` `0x00000000` and `NONRST_REG2` `0x0000xxxx`, where `xxxx` is what [15:0] held.
+5. `oem board:nand-probe`, then `getvar opendot-oem`, `opendot-nand-id`, `opendot-nand-geom`, `opendot-log` and each `opendot-log:<n>` (Q6).
+6. `oem board:ubi-attach`, `getvar opendot-ubi-info`, `opendot-ubi-vol:0` up to the volume count; compare with section 1.1.
+7. `opendot-ubi-sha1`/`sha2` and `opendot-ubi-readlen` for `uboot_a/b`, `tee1`, `boot_a/b`, `idme_nand`, `misc` and `cache`, compared with read-only Linux (gate 2 of section 7.2).
+8. `opendot-ubi-fit`, `fitdesc` and `fitimgs` for `uboot_a/b`, `tee1/2` and `boot_a/b`.
+9. A full power cut ends every boot that ran `nand-probe`: no `fastboot reboot`, no `wdt-timeout` and no return to stock firmware before it.
+
+**Assumptions [A], to settle on hardware:** the `0xB0` feature bits are volatile (section 2.2); the host `fastboot` waits long enough for a SHA of a large volume (`system_a` is 508 LEBs, about 125 MiB; Run 2 hashed the 53-LEB `boot_a` within about a second), so start with the small ones. Run 2 settled the others [P]: BL2 leaves the NAND pinmux on, MT7986's `latch_lat` 0 and `sample_delay` 40 read the part (Q6), the part reads correctly with Continuous Read on, and `univpll` runs at 2496 MHz (section 2.3); its Q10 follow-up showed that BL2 leaves the I2C4 pinmux usable and that `mtk_i2c` with `regs_v3` and DMA works on MT8519.
+
+**Run 1, 2026-12-18 [P].** `u-boot-phase2-ro-ubi.bin` from commit `aa39d71` (414,128 B; 417,792 B as the BL2 download image), on the USB test unit and the Mac of section 3.7. Four RAM loads through BL2's USB download path (one cold power-on, one `fastboot reboot`, one watchdog timeout, one cold power-on after a 10 s power cut), each with the fastboot device up, no hang, and no NAND or other flash write.
+
+- **Baseline** (cold power-on): `product` `cannoli`, `serialno` `opendot-phase2`, `version-bootloader` `U-Boot 2026.10`, `opendot-build` `phase2-ro-ubi 2026.10`, `opendot-el` 3, `opendot-cntfrq` 13000000, `opendot-boot` 1, `opendot-dram` `0x20000000`, `opendot-relocaddr` `0x5ff7e000` (inside `[0x5C000000, 0x60000000)`; the larger image relocates lower than Phase 1's `0x5ff98000`), `opendot-bootdelay` -2, `opendot-wdt-sta` 0, `opendot-nonrst-reg` 0, `opendot-nonrst-reg2` `0x00000003`, `opendot-prev-trail` and `opendot-prev-stage` `-`.
+- **Clocks.** `opendot-nand-clk` `0x00000000 0x02030402`: the four NAND gates on and no topckgen power-down bit set, so the NAND guard passed. `opendot-i2c4-clk` `0x00000003 0x00000000 0x00000000 0x00000000`: `i2c_pwr_sel` on parent 3 (`univpll3_d4`) and ungated, `infra_ao_i2c_pwr_bclk`, `infra_ao_ap_dma` and the `imp_iic_wrap_peri` I2C4 gate all on. `0x11009E00` read without a stall (stages `k`/`K` in the trail). Section 2.3 decodes each field.
+- **Q6, NAND probe.** `oem board:nand-probe`, twice: `SPI-NAND: Unrecognized SPI-NAND ID: 00 2c 35 2c`, the only recorded line (`opendot-log` `op=nand-probe lines=1 dropped=0 ovf=0`), and `opendot-nand-geom` `err=nand -19`. The controller came up and answered. `mtk_snand_id_probe()` reads the ID twice, first with a dummy byte after `READ ID` and then without one, and logs the second read [S]; `00 2c 35 2c` is the part's dummy output followed by `2c 35`, wrapping. The first read therefore saw `2c 35`, Micron `MT29F4G01ABBFD` (section 2.2), which was not in the table. Patch `0009` adds it.
+- **Steps 3–5** (UBI attach, SHA-256, FIT) were skipped, because the probe failed.
+- **Q10.** With Vol+ released, `opendot-i2c4-scan` and `opendot-volplus` answered `err=clk -5`: the Run 1 guard accepted only `i2c_pwr_sel` 0. The controller was not probed (no `x` in the trail).
+- **Q7, scratch survival.** `oem board:nonrst-set` writes `NONRST_REG` and `NONRST_REG2` [31:16]; [15:0] are kept by design and stayed `0x0003` throughout.
+
+| Reset | Written (`REG` / `REG2`) | After the reset (`REG` / `REG2`) | `WDT_STA` | `boot` | `prev-trail` / `prev-stage` |
+|---|---|---|---|---|---|
+| `fastboot reboot` (U-Boot's reset through the watchdog driver) | `0xa5a55a5a` / `0xc33c0003` | `0xa5a55a5a` / `0xc33c0003`, kept | 0 | 2 | `ilcgkKnNnNkKkKs` / `nonrst-set` |
+| `oem board:wdt-timeout` (a genuine 1 s TOPRGU timeout; BL2's USB window caught the board about 8 s later) | `0x5a5aa5a5` / `0x3cc30003` | `0x5a5aa5a5` / `0x3cc30003`, kept | 0 | 3 | `ilcgsw` / `wdt-timeout` |
+| power cut for 10 s | `0xdeadbeef` / `0xbeef0003` | `0x00000000` / `0x00000003`, cleared | 0 | 1 | `-` / `-` |
+
+- **What Q7 shows.** All 32 bits of `NONRST_REG` and bits [31:16] of `NONRST_REG2`, which include `FAIL_COUNT` [19:16], survive U-Boot's own reset and a genuine watchdog timeout, and a power cut clears them. BL2 writes `NONRST_REG2` [1:0] = 3 on every one of these boots. `OD_STATE` [15:8] was not written, so its survival is not measured yet. `WDT_STA` read 0 even after the genuine timeout, so on this path it cannot tell a watchdog reset from any other: Design A must not depend on it, and it does not (E2 only logs it, section 5.5). The telemetry record, and so the `minidump` RAM, survived the watchdog timeout as well (`boot` 2 → 3).
+- **Trails.** `ilcgkKnNnNkKkKs`: init, late init, `bootcmd`, gadget bind, the baseline `0x11009E00` read, two NAND probes, two more `0x11009E00` reads from repeated `getvar opendot-i2c4-clk` requests (Run 1's guard for the scan and the CPLD read never read the gate), `nonrst-set`. `ilcgsw`: `nonrst-set`, then `wdt-timeout`, whose stage was the last one written before the reset.
+- **Restore.** `oem board:nonrst-set 0 0`, then `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003`; the unit was powered off.
+
+**Run 2, 2026-12-18 [P].** `u-boot-phase2-ro-ubi.bin` from commit `a20f064` (414,432 B; 417,792 B as the BL2 download image), on the USB test unit and the Mac of section 3.7. Two RAM loads through BL2's USB download path, each after a cold power-on (the second after an 8 s power cut, below). OpenDot U-Boot wrote no NAND, and no warm reset followed the NAND probe: the session ended with a full power cut.
+
+- **Baseline** (first cold power-on): as in Run 1. `serialno` `opendot-phase2`, `opendot-build` `phase2-ro-ubi 2026.10`, `opendot-el` 3, `opendot-relocaddr` `0x5ff7e000`, `opendot-boot` 1, `opendot-wdt-sta` 0, `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003`, `opendot-prev-trail` and `opendot-prev-stage` `-`.
+- **Clocks.** `opendot-nand-clk` `0x00000000 0x02030402`, as in Run 1. `opendot-i2c4-clk` `0x00000003 0x00000000 0x00000000 0x00000000 0x00180000`: the four Run 1 fields again, then `univpll` `CON1` `0x00180000`, so PCW `0x180000` and post-divider field 0: `univpll` 2,496,000,000 Hz and `univpll3_d4` 124,800,000 Hz, the rate of the DT stand-in (section 2.3).
+- **Q10, I2C4 scan.** `getvar opendot-i2c4-scan` lost the USB device after 0.113 s (`usb_read failed with status e00002ed` on the host). The guard had passed, because a refusal answers `err=clk -5` and resets nothing. It was no hang either: the SoC reset at once, long before the 15 s watchdog. The USB loader was not armed, so BL2's USB window passed and BL2 booted from NAND; the next requests (`opendot-volplus`, `opendot-telemetry`) were answered `Variable not implemented` by the stock U-Boot 2019.04 in its own fastboot mode, up within about 10 s, probably because `NONRST_REG2` [3:0] still held 3 [A]. The way back was an 8 s power cut and a new RAM load. The power cut cleared DRAM, so `opendot-prev-trail` and `opendot-prev-stage` read `-`, and the record cannot tell whether the reset came in stage `x` (the controller probe) or `y` (the scan). Lesson, now in the bench order: arm the loader before every request that can reset the SoC, so a warm reset comes back into this RAM U-Boot with the record intact.
+- **Q10, root cause [S]** (from the code at `v2026.10`; the lost record leaves it unconfirmed on hardware):
+  1. `mtk_i2c` has no `probe_chip` operation, so `dm_i2c_probe()` ends in `i2c_probe_chip()` (`drivers/i2c/i2c-uclass.c:283-289`), which sends one message with `len = 0` and `buf = NULL`.
+  2. `mtk_i2c_transfer()` makes it an address-only write (`drivers/i2c/mtk_i2c.c:731-740`), and `mtk_i2c_do_transfer()` calls `flush_cache((ulong)msgs->buf, msgs->len)` without checking either (`mtk_i2c.c:571`): `flush_cache(0, 0)`.
+  3. That is `flush_dcache_range(0, 0)` (`arch/arm/lib/cache.c:22-25`, `arch/arm/cpu/armv8/cache_v8.c:926-929`), and `__asm_flush_dcache_range` (`arch/arm/cpu/armv8/cache.S:173-188`) issues one `dc civac` before it compares the address with the end: a clean and invalidate of the line at virtual address 0.
+  4. `mt8519_mem_map` (`src/arch/arm/mach-mediatek/mt8519/init.c`) maps nothing below `0x0c000000`. The other MediaTek ARMv8 targets use `armv8-mem-map.c`, which maps from address 0 as device memory, so the same call is harmless there. Here the MMU and the D-cache are on (`SYS_DCACHE_OFF` is not set), so `dc civac` at an unmapped address takes a translation fault: a synchronous abort, `do_sync()` (`arch/arm/lib/interrupts_64.c:195-207`), `panic()` and, with `PANIC_HANG` not set, `do_reset()` (`lib/panic.c:21-30`), the watchdog driver's immediate reset.
+
+  The first address of the scan, `0x08`, takes this path, which fits 0.113 s; 112 transfer timeouts of 50 ms would take more than 5 s. Checked and not the cause: the `i2c4` ranges `0x11008000`/`0x1000` and AP_DMA `0x11000480`/`0x80` are those of echo64's `mt8519.dtsi` (lines 395–405 on `main`) and lie in the mapped device range `0x0c000000`–`0x12000000`; the `mt_i2c_regs_v3` offsets are the ones echo64's Linux patch `0004` gives `mt8519_compat` (slave address at `0x94`); the guard covers every I2C4 gate. One more difference from Linux, not needed to explain the reset: U-Boot writes `REG_DCM_EN` (`0xF88`) on every controller init (`mtk_i2c.c:314`), and Linux never does on MT8519 (`.dcm = 0` in patch `0004`). `opendot-volplus` reads the CPLD register with real buffers in DRAM, so it does not take this path. The fix belongs in a follow-up, not in this build: no cache maintenance for a zero-length message in `mtk_i2c` (an upstream bug on any target that does not map address 0), or a scan that probes with a one-byte read. Mapping address 0 in `mt8519_mem_map` would only hide it. Whether AP_DMA accepts an address-only transfer with length 0 and address 0 is untested [A].
+- **Q10 follow-up (`opendot-volplus` check), 2026-12-18 [P].** A third RAM load of the same `u-boot-phase2-ro-ubi.bin` (commit `a20f064`), with the loader armed before every request in case of a reset. It skipped `opendot-i2c4-scan` and `nand-probe`, so it wrote no NAND. `opendot-i2c4-clk` read `0x00000003 0x00000000 0x00000000 0x00000000 0x00180000`, as above. `opendot-volplus` was read twice and answered `reg=0x1e volup=0 voldown=0` both times, with no button touched: CPLD `0x08`, register `0xF0`, over I2C4 with mainline `mtk_i2c` (`regs_v3`, `dma_sync` 0, `ltiming_adjust` 1, the 124.8 MHz `univpll3_d4`, AP_DMA at `0x11000480`). `0x1e` has bits 2 (Vol+) and 3 (Vol−) set, so both buttons read released (active-low), and `(0x1e & 0x0c) == 0x0c` is not the held pattern `0x08` of E3 (section 5.5). Then `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003` and `opendot-log` `op=- lines=0 dropped=0 ovf=0`. No reset and no error; the session ended with a full power cut.
+  - **What it shows.** `mtk_i2c` with AP_DMA works on MT8519 for messages with real DRAM buffers (`len > 0`), and BL2 leaves the I2C4 pinmux usable (the pinmux register itself was not read). The reset of `opendot-i2c4-scan` is therefore confined to the zero-length probe of `dm_i2c_probe()` and its `flush_cache(0, 0)` (above). Production Design A never takes that path: it only reads CPLD `0x08` register `0xF0`.
+  - **Still untested.** `opendot-volplus` with Vol+, and then Vol−, physically held, to confirm that the active-low bit clears on a press.
+- **Q6, NAND probe** (after the power-cut reload: `opendot-boot` 1, `prev-trail` `-`). `oem board:nand-probe` answered `OKAY` in 0.299 s: `opendot-nand-id` `SPI-NAND: MT29F4G01ABBFD (512MB)`, `opendot-nand-geom` `sz=0x20000000 eb=0x40000 pg=0x1000 oob=256 parts=8 ro=1`, and `opendot-log` `op=nand-probe lines=1 dropped=0 ovf=0`, the model line alone: no `Failed to enable quad spi` or `Failed to disable On-Die ECC engine`.
+- **UBI attach.** `oem board:ubi-attach` answered `OKAY` in 0.929 s: `opendot-ubi-info` `ro=1 vols=18 pebs=2027 bad=0 leb=258048 minio=4096`. Its 11 recorded lines include `ubi0: MTD device 8 is write-protected, attach in read-only`, VID header offset 2048, `good PEBs: 2027, bad PEBs: 0, corrupted PEBs: 0`, 17 user volumes and 1 internal one, a maximum and mean erase counter of 3 and 1, and 0 available PEBs. No ECC, VID header or EC header error was logged, with Continuous Read on (section 2.2).
+- **Volumes** (`opendot-ubi-vol:<n>`; every one dynamic, used bytes equal to reserved bytes; the LEB counts match section 1.1):
+
+| ID | Volume | Bytes | LEBs | ID | Volume | Bytes | LEBs |
+|---|---|---|---|---|---|---|---|
+| 0 | `uboot_a` | 1,032,192 | 4 | 9 | `system_a` | 131,088,384 | 508 |
+| 1 | `uboot_b` | 1,032,192 | 4 | 10 | `system_b` | 131,088,384 | 508 |
+| 2 | `tee1` | 774,144 | 3 | 11 | `cache` | 5,160,960 | 20 |
+| 3 | `tee2` | 774,144 | 3 | 12 | `userdata` | 204,115,968 | 791 |
+| 4 | `idme_nand` | 258,048 | 1 | 13 | `mcupm_a` | 516,096 | 2 |
+| 5 | `persist` | 5,160,960 | 20 | 14 | `mcupm_b` | 516,096 | 2 |
+| 6 | `misc` | 258,048 | 1 | 15 | `scp_a` | 1,290,240 | 5 |
+| 7 | `boot_a` | 13,676,544 | 53 | 16 | `scp_b` | 1,290,240 | 5 |
+| 8 | `boot_b` | 13,676,544 | 53 | | | | |
+
+- **FIT metadata and SHA-256.** Twelve volumes read whole in under 3 s, each with `opendot-ubi-readlen` `err=0 first=-1 rc=0` and its full length. Every A/B pair is byte-identical. `misc` and `cache` were among them; their digests belong to this unit and stay off the repository. `idme_nand`, `persist`, `system_*` and `userdata` were not read. The digest is that of the whole volume (`used_bytes`), not of the FIT alone:
+
+| Volumes | FIT bytes | `arb` | Timestamp (UTC) | Description | Images | SHA-256 of each volume |
+|---|---|---|---|---|---|---|
+| `uboot_a`, `uboot_b` | 990,352 | 2 | `1780030165` (2026-05-29 04:49:25) | `U-Boot fitImage for Mediatek SOC` | `kernel-1` | `4108108679d85f6fcd4dea82e94e4936b151ff0489ca9533a31ff8cb7368204f` |
+| `tee1`, `tee2` | 644,136 | 2 | `1709884863` (2024-03-08 08:01:03) | `U-Boot fitImage for //` | `tee_1`, `trustedos_1` | `b91f0c7e15fac777beff60ef319a6850f595a6345184bf842389edd75ae664a7` |
+| `boot_a`, `boot_b` | 10,065,061 | - | `1781245689` (2026-06-12 06:28:09) | `FIT BootImage for Cannoli` | 7: `kernel-1`, `ramdisk-1`, `fdt-hvt`, `fdt-evt-aluminum` and 3 more | `ae0d3ba1bff2e6993d1df18da5b175c1578afa0759d0fddc01511561d7f9abf3` |
+| `scp_a`, `scp_b` | 1,024,508 | 0 | `1758727786` (2025-09-24 15:29:46) | `U-Boot fitImage for scp` | `kernel-1`, `ramdisk-1` | `eee02d31595afa378f94a76ea08c160fe434bb2e5616bc5f76599af9146f8502` |
+| `mcupm_a`, `mcupm_b` | 122,348 | 0 | `1647294583` (2022-03-14 21:49:43) | `U-Boot fitImage for mcupm` | `kernel-1` | `054cee5afda7a34af6de4a822b9cb49d0bade1386aca42b464a0fa63733ecc6f` |
+
+- **Firmware level.** The unit already runs a June 2026 Fire OS release, and both `uboot_*` and `tee*` declare `anti-rollback-version` 2, the value OpenDot's Phase 4b FIT declares (section 3.5). This unit therefore needs no stock firmware update before Phase 4b, and nothing has to declare more than 2.
+- **End.** `opendot-ubi-info` read the same after the reads, and `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003`. The unit was then powered off at the plug, with no warm reset after `nand-probe`. Q7 was not repeated.
+
+**Run 3 checks** (needs the I2C4 fix above):
+1. Arm the loader, then `opendot-volplus` with Vol+ held, then with Vol− held; it sends no zero-length message, so it can also run before the fix. The released reading is done (`reg=0x1e`, Q10 follow-up above).
+2. With the fix and the loader armed, `opendot-i2c4-scan`. If the SoC resets again, read `opendot-prev-trail` and `opendot-prev-stage` in the RAM boot that follows.
+3. The open criteria of gate 2 (section 7.2).
 
 ## 4. Memory map and exception-level contract
 
@@ -676,7 +859,7 @@ off size field         value
 What is known:
 - **BL2 logs** both `NONRST_REG` (`0x10007020`) and `NONRST_REG2` (`0x10007024`) at startup [S].
 - **Reboot mode.** BL2 uses bits [3:0] of `NONRST_REG2`: charger 1, recovery 2, bootloader 3 [S].
-- **Survival is unverified.** Whether each bit survives a warm reset, a watchdog reset, a PSCI reset and a power-on reset **must be measured in Phase 1** before Phase 3 relies on it [A].
+- **Survival.** **[P], Phase 2 Run 1 (section 3.8):** `NONRST_REG` and `NONRST_REG2` [31:16] survive U-Boot's reset and a watchdog timeout and are cleared by a power cut; `WDT_STA` reads 0 after both resets. `OD_STATE` [15:8], Linux `reboot`, a panic and a PSCI reset are still to measure before Phase 3 relies on them [A].
 
 Proposed `NONRST_REG2` layout [A]. Every write is a masked read-modify-write.
 
@@ -905,12 +1088,25 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - 512 MiB of DRAM; `relocaddr` `0x5ff98000`, at or above `0x5C000000` (`malloc` and `sp` not read);
   - the telemetry record survives U-Boot's reset.
 - **Open:**
-  - the scratch survey (Q7); Run 2 only gives a baseline;
-  - Vol+ over I2C4 (Q10);
-  - a watchdog timeout reset;
+  - the scratch survey (Q7) for Linux `reboot`, a panic and a PSCI reset; Phase 2 Run 1 covered `fastboot reboot`, a watchdog timeout and a power cut (section 3.8);
+  - Vol+ over I2C4 (Q10): Phase 2 Run 2 proved the I2C4 clock, and its follow-up read the CPLD register with both buttons released (`reg=0x1e`); only the reading with Vol+ and Vol− held is open (section 3.8);
   - the `mboot-params` dump and the SiP matrix;
   - a RAM Linux boot over `fastboot boot`, single CPU first (section 4.3). `nproc` = 4 at EL2 needs BL31, so not on this path;
   - pstore across a warm reset, and the time from `bootm` to the watchdog probe.
+
+**Phase 2 status after Run 2 (section 3.8).** The read-only UBI path passed on hardware.
+- **Done [P]:**
+  - `mtk-snand` probes `MT29F4G01ABBFD` with MT7986's `latch_lat` and `sample_delay`, and every MTD device is read-only;
+  - `ubi0` attaches in `ro_mode` in 0.93 s, within the 1.5 s limit, with 2027 good PEBs, none bad or corrupted, and 17 user volumes whose LEB counts match section 1.1;
+  - twelve whole-volume reads with no ECC error, with Continuous Read on: `uboot_a/b`, `tee1/2`, `boot_a/b`, `scp_a/b`, `mcupm_a/b`, `misc` and `cache`, every A/B pair byte-identical;
+  - FIT metadata and SHA-256 of the stock volumes, with `anti-rollback-version` 2 on `uboot_*` and `tee*`;
+  - `univpll` 2496 MHz, so `i2c_pwr_sel` gives I2C4 124.8 MHz;
+  - Q10, released state: `opendot-volplus` read CPLD `0x08` register `0xF0` twice as `reg=0x1e volup=0 voldown=0`, so `mtk_i2c` with AP_DMA works on MT8519 for non-zero-length messages.
+- **Open:**
+  - Q10: `opendot-volplus` with Vol+ and Vol− held, to confirm the active-low polarity on a press; optionally, the upstream `mtk_i2c` fix (no cache maintenance for zero-length messages) if `opendot-i2c4-scan` is ever needed, then the scan with the loader armed;
+  - the SHA-256 comparison with read-only Linux, in the RAM Linux of Phase 3, including `idme_nand`, which Run 2 did not read;
+  - the raw NAND dump before and after 50 attach cycles, and an exercised erased-sector fixup;
+  - the volatility of the `0xB0` Continuous Read bit, against the datasheet or on hardware, if a warm reset after `nand-probe` is ever needed; until then a power cut ends every such boot.
 
 ### 7.3 Implementation PRs
 
@@ -926,6 +1122,7 @@ Resolved on 2026-12-18:
 - **Q1** (who loads SCP and MCUPM): BL2 [S]. U-Boot loads neither.
 - **Q2** (BL2's container for `uboot_*`): a FIT with `anti-rollback-version = <2>` [S], section 3.5.
 - **Q4** (where stage 1 reads the slot suffix): from `/chosen/bootargs` in the FDT [S], section 5.6.
+- **Q6** (the SPI-NAND part, `latch_lat` and `sample_delay`) [P], Phase 2 Runs 1 and 2 (section 3.8): Micron `MT29F4G01ABBFD` (`2c 35`), probed by `mtk-snand` with patch `0009` as `SPI-NAND: MT29F4G01ABBFD (512MB)`, `sz=0x20000000 eb=0x40000 pg=0x1000 oob=256`. MT7986's `latch_lat` 0 and `sample_delay` 40 read it, and reads decode with Continuous Read on: the read-only attach and twelve whole-volume reads gave no ECC, VID header or EC header error. Whether the `0xB0` bit is volatile is tracked in section 2.2, not here.
 - **Q13** (`SPDX-License-Identifier` headers): approved by Jakub (2026-12-18) as the sole allowed header line in new source, DTS and script files alongside `CLAUDE.md`'s no-comments rule.
 - **Q14** (`opendot-bootstate` kernel helper): approved by Jakub (2026-12-18) as the Phase 3 interface for clearing `FAIL_COUNT` at run time (instead of `/dev/mem`).
 
@@ -936,10 +1133,9 @@ Still open:
 | Q2b | Does BL2 on an unlocked `cannoli` accept a FIT with a non-Amazon payload, and with which seal or signature? **RAM path [P], Run 2:** BL2's USB download mode runs the non-Amazon `u-boot-phase1-usb.bin` from RAM, after a cold power-on and after a warm reset. That does not answer the question for a FIT in `uboot_*` read from NAND, which stays open | Phase 4b |
 | Q3 | Do TECHO5, Fire OS or their recovery modes mount or format `cache`? | Phase 3 |
 | Q5 | How does BL2 choose between `uboot_a` and `uboot_b` (the slot priority in `misc`, the LEB-3 switch), and does it fall back to the other copy when one fails to load? | Phase 4b |
-| Q6 | Which SPI-NAND part is in `cannoli`, and what are its `latch_lat` and `sample_delay`? | Phase 2 |
-| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? **Baseline [P], Run 2:** `NONRST_REG` 0 and `NONRST_REG2` `0x3` after both a cold power-on and `fastboot reboot`, so BL2 writes bits [1:0] on the USB download path and bits [31:2] read clear; `WDT_STA` 0 after `fastboot reboot` (section 3.7). Still open: a per-bit write and read-back survival test across `fastboot reboot`, a watchdog timeout, Linux `reboot` and a power-on reset, and the value after a NAND boot | Phase 3 |
+| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? **Baseline [P], Phase 1 Run 2:** `NONRST_REG` 0 and `NONRST_REG2` `0x3` after both a cold power-on and `fastboot reboot`, so BL2 writes bits [1:0] on the USB download path and bits [31:2] read clear; `WDT_STA` 0 after `fastboot reboot` (section 3.7). **Survival [P], Phase 2 Run 1 (section 3.8):** all 32 bits of `NONRST_REG` and bits [31:16] of `NONRST_REG2` survive `fastboot reboot` and a genuine TOPRGU watchdog timeout, and a 10 s power cut clears them to `0` and `0x00000003`. `WDT_STA` reads 0 after the watchdog timeout too, so Design A relies on `NONRST_REG2` [19:16] and [15:8], never on `WDT_STA`. Still open: bits [15:8] (not written by `nonrst-set`), Linux `reboot`, a panic and a PSCI reset (Phases 3 and 4b), and the value after a NAND boot | Phase 3 |
 | Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage. **USB RAM path [P], Run 2:** `CurrentEL` 3, because BL2's USB download path skips BL31; `CNTFRQ_EL0` reads 13 MHz, but U-Boot writes that value itself at EL3, so BL2's value is unknown. Linux started from this path has no BL31 PSCI (section 4.3). Still open: NAND boot (EL2 behind BL31 expected, Phase 4b) and the vendor-U-Boot second stage (Phase 4a) | Phase 1 (USB RAM path answered); Phases 4a and 4b |
 | Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? Not testable on the USB RAM path, which has no BL31 (Q8); Run 2's `fastboot reboot` used U-Boot's own reset | Phase 1 |
-| Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? | Phase 1 |
+| Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? **Clocks [P], Phase 2 Runs 1 and 2:** topckgen `0x0D0` 3, infracfg_ao `0x0AC` 0 and `0x094` 0, `0x11009E00` 0: every I2C4 gate is on and `i2c_pwr_sel` is on parent 3, `univpll3_d4`; Run 2 read `univpll` `CON1` `0x00180000`, so `univpll` is 2496 MHz and `univpll3_d4` 124.8 MHz, the rate of the DT stand-in, and the guard passed. **Run 2:** `opendot-i2c4-scan` reset the SoC after 0.113 s, and the power cut that brought the unit back erased the record. Cause [S] (section 3.8): `dm_i2c_probe()` sends a zero-length message with no buffer, `mtk_i2c` calls `flush_cache(0, 0)`, its `dc civac` at address 0 faults because `mt8519_mem_map` does not map it, and U-Boot panics and resets. **CPLD read [P], Run 2 follow-up:** `opendot-volplus` read CPLD `0x08` register `0xF0` twice as `reg=0x1e volup=0 voldown=0` with both buttons released, with no reset: `mtk_i2c` with AP_DMA works on MT8519 for non-zero-length messages, BL2 leaves the I2C4 pinmux usable, and the scan reset is confined to the zero-length probe, which Design A never sends. Still open: the reading with Vol+ and Vol− held, to confirm the active-low polarity on a press; optionally, the upstream `mtk_i2c` zero-length fix if the scan is ever needed | Phase 2 |
 | Q11 | The vendor U-Boot's read limit for `boot_a` (12,697,600 B by disassembly [S]) bounds the Phase 4a harness FIT, which holds U-Boot alone and no Linux kernel (section 5.1: Phase 4a is not Design A). Does the vendor U-Boot accept such a FIT, and does it check anything else in it? | Phase 4a |
 | Q12 | What should a long Vol+ press do in a production build: a prompt, the other slot, or nothing? | Phase 5 |

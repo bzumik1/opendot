@@ -8,5 +8,6 @@
 
 void od_telemetry_init(void);
 void od_telemetry_late(void);
+void od_telemetry_stage(const char *stage, char mark);
 
 #endif

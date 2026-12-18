@@ -77,6 +77,10 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_ab" "$bl/tests/test_opendot_ab.c" \
 	"$bl/src/board/opendot/cannoli/opendot_ab.c"
 "$work/test_opendot_ab"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_diag" "$bl/tests/test_opendot_diag.c" \
+	"$bl/src/board/opendot/cannoli/opendot_diag.c"
+"$work/test_opendot_diag"
 
 step "fetch U-Boot $UBOOT_TAG"
 git -c advice.detachedHead=false clone -q --depth 1 --branch "$UBOOT_TAG" "$uboot_git" "$work/src/u-boot"
@@ -272,7 +276,40 @@ gate_phase1() {
 	bad=$(grep -E '^(mtk_snand_|ubi_|bcb_store|fastboot_(mmc|nand|block|spi_flash)_|fb_(mmc|nand)_)' "$work/nm-phase1.txt" | sort -u | tr '\n' ' ' || true)
 	[ -z "$bad" ] || fail "$ub: NAND, UBI or fastboot storage symbols: $bad"
 	grep -aq 'opendot-telemetry 1' "$ub/u-boot.bin" || fail "$ub: no telemetry record format in u-boot.bin"
+	! grep -aq 'opendot-phase2' "$ub/u-boot.bin" || fail "$ub: carries the Phase 2 identity"
 	echo "no SPI-NAND, no UBI, no fastboot flash/erase/oem run/UUU, no NAND/UBI/fastboot storage symbols, telemetry linked"
+}
+
+gate_phase2() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	bad=$(grep -E '^CONFIG_(FASTBOOT_FLASH|FASTBOOT_OEM_RUN|FASTBOOT_UUU_SUPPORT|FASTBOOT_CMD_OEM_FORMAT|FASTBOOT_CMD_OEM_PARTCONF|FASTBOOT_CMD_OEM_BOOTBUS|FASTBOOT_CMD_OEM_CONSOLE|CONSOLE_RECORD_INIT_F|CMD_I2C|AUTOBOOT_KEYED_CTRLC)=y' "$ub/.config" || true)
+	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	for line in '# CONFIG_FASTBOOT_FLASH is not set' 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set'; do
+		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
+	done
+	for s in USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN FASTBOOT_OEM_BOARD MTK_SPI_NAND MTD_UBI SHA256 DM_I2C SYS_I2C_MTK CONSOLE_RECORD; do
+		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
+	done
+	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-phase2.txt"
+	bad=$(grep -E '^(bcb_store|fastboot_(mmc|nand|block|spi_flash)_|fb_(mmc|nand)_)' "$work/nm-phase2.txt" | sort -u | tr '\n' ' ' || true)
+	[ -z "$bad" ] || fail "$ub: fastboot storage symbols: $bad"
+	for s in 'opendot-telemetry 1' 'phase2-ro-ubi' 'opendot-phase2' 'opendot-ubi-sha1' 'nonrst-set' 'wdt-timeout'; do
+		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
+	done
+	! grep -aq 'opendot-phase1' "$ub/u-boot.bin" || fail "$ub: carries the Phase 1 identity"
+	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 compatible)" = mediatek,mt8519-i2c ] ||
+		fail "i2c4 is not mediatek,mt8519-i2c"
+	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 clock-names)" = "main dma" ] ||
+		fail "i2c4 clock-names"
+	[ "$(fdtget -t s "$dtb" /aliases i2c4)" = /soc/i2c@11008000 ] || fail "no i2c4 alias"
+	[ "$(fdtget -t x "$dtb" /soc/i2c@11008000 clocks | cut -d' ' -f1)" = "$(fdtget -t x "$dtb" /oscillator-i2c-pwr phandle)" ] ||
+		fail "i2c4 main clock is not the i2c_pwr_sel stand-in"
+	src_hz=$(sed -n 's/^#define OD_I2C4_SRC_HZ \([0-9][0-9]*\)U$/\1/p' "$ub/board/opendot/cannoli/diag.c")
+	[ -n "$src_hz" ] || fail "$ub: no OD_I2C4_SRC_HZ in diag.c"
+	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = "$src_hz" ] ||
+		fail "i2c_pwr_sel stand-in is not OD_I2C4_SRC_HZ ($src_hz Hz)"
+	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Phase 2 identity linked"
 }
 
 gate_telemetry() {
@@ -358,7 +395,7 @@ gate_read_only() {
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
 	"${cross}nm" "$ub/u-boot" >"$work/nm.txt"
 	[ "$(wc -l <"$work/nm.txt")" -gt 1000 ] || fail "$ub: symbol table too small"
-	bad=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtk_snand_(do_write_page|write_page|write_page_auto_oob|erase_block|block_markbad|block_markbad_std|block_markbad_mtk|program_load|write_enable|write_fdm|unlock)|mtk_snand_mtd_(write|write_oob|write_data|erase|block_markbad)|do_ubi|ubi_volume_write|ubi_volume_begin_write|ubi_volume_continue_write|ubi_leb_write|ubi_leb_change|ubi_leb_erase|ubi_leb_unmap|ubi_leb_map|do_mtd|do_nand|do_env_save|saveenv)([.].*)?$' || true)
+	bad=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtk_snand_(do_write_page|write_page|write_page_auto_oob|erase_block|block_markbad|block_markbad_std|block_markbad_mtk|program_load|write_enable|write_fdm|unlock)|mtk_snand_mtd_(write|write_oob|write_data|erase|block_markbad)|do_ubi|ubi_create_volume|ubi_remove_volume|ubi_rename_volumes|ubi_volume_write|ubi_volume_begin_write|ubi_volume_continue_write|ubi_leb_write|ubi_leb_change|ubi_leb_erase|ubi_leb_unmap|ubi_leb_map|do_mtd|do_nand|do_env_save|saveenv)([.].*)?$' || true)
 	[ -z "$bad" ] || fail "$ub: forbidden symbols: $bad"
 	core=$(awk '{ print $3 }' "$work/nm.txt" | grep -E '^(mtd_write|mtd_write_oob|mtd_erase|mtd_block_markbad|ubi_io_write|ubi_io_sync_erase)([.].*)?$' | tr '\n' ' ' || true)
 	echo "no forbidden options or driver/command write symbols; MTD/UBI core entry points present (return -EROFS on read-only MTD): ${core:-none}"
@@ -368,11 +405,12 @@ build main-a "$fragment_main"
 build main-b "$fragment_main"
 build ram-bringup "$bl/fragments/ram-bringup.config"
 build phase1-usb "$bl/fragments/phase1-usb.config"
+build phase2-ro-ubi "$bl/fragments/phase2-ro-ubi.config"
 
-for v in main-a ram-bringup phase1-usb; do
+for v in main-a ram-bringup phase1-usb phase2-ro-ubi; do
 	step "gates $v"
 	extra_soc=
-	[ "$v" != phase1-usb ] || extra_soc=$USB_SOC
+	[ "$v" = main-a ] || [ "$v" = ram-bringup ] || extra_soc=$USB_SOC
 	gate_entry "$work/$v"
 	gate_size "$work/$v"
 	gate_dtb "$work/$v" "$extra_soc"
@@ -385,8 +423,16 @@ gate_usb_dtb "$work/phase1-usb"
 gate_phase1 "$work/phase1-usb"
 gate_telemetry "$work/phase1-usb"
 
+step "gates phase2-ro-ubi USB, NAND, UBI and I2C4"
+gate_usb_dtb "$work/phase2-ro-ubi"
+gate_phase2 "$work/phase2-ro-ubi"
+gate_telemetry "$work/phase2-ro-ubi"
+
 grep -qx 'CONFIG_MTK_SPI_NAND=y' "$work/main-a/.config" || fail "main build has no SPI-NAND"
 grep -qx 'CONFIG_MTD_UBI=y' "$work/main-a/.config" || fail "main build has no UBI"
+for v in main-a phase2-ro-ubi; do
+	grep -aqF MT29F4G01ABBFD "$work/$v/u-boot.bin" || fail "$v: no MT29F4G01ABBFD in the SPI-NAND table"
+done
 
 step "reproducibility"
 cmp "$work/main-a/u-boot.bin" "$work/main-b/u-boot.bin" ||
@@ -401,5 +447,8 @@ cp "$work/ram-bringup/u-boot.bin" "$out/u-boot-ram-bringup.bin"
 cp "$work/ram-bringup/.config" "$out/u-boot-ram-bringup.config"
 cp "$work/phase1-usb/u-boot.bin" "$out/u-boot-phase1-usb.bin"
 cp "$work/phase1-usb/.config" "$out/u-boot-phase1-usb.config"
-(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config >SHA256SUMS)
+cp "$work/phase2-ro-ubi/u-boot.bin" "$out/u-boot-phase2-ro-ubi.bin"
+cp "$work/phase2-ro-ubi/u-boot.dtb" "$out/u-boot-phase2-ro-ubi.dtb"
+cp "$work/phase2-ro-ubi/.config" "$out/u-boot-phase2-ro-ubi.config"
+(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot-phase2-ro-ubi.bin u-boot.dtb u-boot-phase2-ro-ubi.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config u-boot-phase2-ro-ubi.config >SHA256SUMS)
 cat "$out/SHA256SUMS"
