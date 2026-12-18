@@ -1,0 +1,150 @@
+# Microphones
+
+Part of #21 ("Hardware: Microphones: both SKUs"). This is the first part of the capture path for `cannoli`: what the UL9 capture should hold on the TLV320ADC5140 board (the bench unit and `echo1`) and on the AK5704 board, a host tool that checks a capture against that, and the tests that a future AEC and an optional ultrasonic presence detector need. **Offline only:** nothing here ran on an Echo, no PCM was opened, nothing played, no mute state was read or changed, and no real sound was recorded or stored. The tool lives apart from the agent (`agent/`) and from the audio output work (#26): `tools/micprobe/` is its own Cargo workspace, and this page is its only document.
+
+## What is known, and how
+
+Each row says where the fact comes from. **Measured (OpenDot)** is evidence from the bench unit under OpenDot's mainline kernel. **Measured (TECHO5)** is a measurement TECHO5 reports on one unit under Amazon's 5.4 kernel (Fire OS 8349), on the TLV320ADC5140 board unless it says otherwise; OpenDot has not repeated it. **Source** is read from echo64's driver and device tree as OpenDot ships them, not run. **Assumption** has no evidence yet.
+
+| Fact | Status | Evidence |
+|---|---|---|
+| The bench unit has a TLV320ADC5140; `cannoli-board-probe` picks it and the card `mt-snd-card` registers | Measured (OpenDot) | Phase 5b full-OS `dmesg`: `detected mic ADC: TI TLV320ADC5140`, `tlv320adcx140-codec 3-004c: Reset GPIO not defined`, `#0: mt-snd-card` |
+| `echo1` has the same ADC, amplifier and LED SKU as the bench unit | Measured (OpenDot, read-only) | #1 inventory note of 2026-12-18 |
+| Both codec drivers are built in (`SND_SOC_MT8519_MENDOCINO` selects `SND_SOC_TLV320ADCX140` and `SND_SOC_AK5704`) | Source | echo64 patch `0016` |
+| UL9 is PCM device 9 of card 0 and reads the AFE outputs O26–O41; DL2 is device 1 | Source | `mendocino.c` (front-end order), `mt8519-afe-pcm.c` routes `{"UL9", NULL, "O26".."O41"}` |
+| ETDM1_IN (the mic ADC) lands on AFE inputs I42–I57; the TDM link is forced to 96 kHz, 4 slots, 32 bits, `dsp_b`, BCLK inverted, MCLK 24.576 MHz | Source | `mt8519-afe-pcm.c` routes `I42..I57 ← ETDM1 Capture`; DTS `&afe` `etdm1-in-force-*`, `/sound` `etdm1-in-fix-*` |
+| TLV board: `O26 I42`, `O27 I43`, `O28 I44`, `O29 I45` put ADC slots 0–3 on UL9 channels 0–3 | Measured (TECHO5) on 5.4; Source on mainline (the switches exist) | TECHO5 `echod/internal/hardware/mic/device_cannoli.go` (`cannoliControls`, `cannoliTIMainlineControls`) |
+| Mainline TLV driver also needs `CH1..4_ASI_EN Switch` = 1 and `Digital CH1..4 Out Volume` = 201 (0 dB) | Assumption (TECHO5 code for mainline, no measurement published) | same file |
+| AK5704 board: the routes are reversed, `O26 I45`, `O27 I44`, `O28 I43`, `O29 I42`, so UL9 channels 0–2 are the same three microphones and channel 3 is the AK5704's unwired slot 0 | TECHO5 statement; no AK5704 unit at hand | `cannoliAKMControls`, `ak5704_cannoli.go` (chip controls: PLL clock mode, 32-bit, TDM128, ADC1A/1B/2A/2B on) |
+| UL9 opened 6 channels at 96 kHz, `S32_LE`, samples left-aligned in 32 bits | Measured (TECHO5) | `cannoliMicChannels = 6`, `cannoliMicRate = 96000`, `micFull = 1 << 31` |
+| ch0–ch2 are microphones (quiet room −57 to −60 dBFS RMS, speech −46 to −51); ch3 stays at about −80 dBFS whatever is said (unwired input) | Measured (TECHO5, 2026-11-21) | `device_cannoli.go` |
+| ch0 front-right port (between Volume-Up and Mute), ch1 front-left (between Mute and Volume-Down, the corner of the L), ch2 rear-left (between Volume-Down and Action); the rear-right corner is the unpopulated MK3. Legs about 22.5 mm | Measured (TECHO5, 2026-11-23 and 2026-12-13) | `device_cannoli.go`, `geometry_cannoli.go` |
+| `O30 I40` and `O31 I41` put DL2's two channels on UL9 channels 4 and 5: the digital playback before the MAX98396, on the microphones' own memory interface and clock | Measured (TECHO5, 2026-11-22) on 5.4; Source on mainline (`{"O30", "I40 Switch", "I40V"}`, `{"O31", "I41 Switch", "I41V"}` through the virtual DL source) | `cannoliStreamRef`, `cannoliRefControls`; `mt8519-afe-pcm.c` |
+| The microphones hear the speaker 8 samples at 16 kHz (0.5 ms) after that reference, ch2 9 samples; same polarity; ch2 hears the speaker 6 dB less than ch0/ch1 | Measured (TECHO5, five runs) | `device_cannoli.go` |
+| Mute state on mainline: CPLD line 4 as `gpio-keys` switch `SW_MUTE_DEVICE` (`0x0e`), active-low (`MUTE_STATE_L`); the button is `KEY_MUTE` on CPLD line 3 | Source (DTS `mute_switch`, `mute_button`) | `mt8519-amazon-cannoli.dts` |
+| The switch reads 1 while muted | Assumption (follows from active-low and TECHO5's reading of the same latch on 5.4; not read under OpenDot) | |
+| The latch cuts the microphones in hardware, before software sees the key | TECHO5 statement for the 5.4 driver (`HardwareActs`), not measured; the latency TECHO5 uses (500 ms) is marked there as unmeasured | `privacy/platform_donut.go` |
+| What a cut looks like in the UL9 data (digital zero, the converter's noise floor, or nothing) | Unknown | |
+| Whether the MEMS microphones and the ADC pass anything above 20 kHz | Unknown | |
+| The mainline AFE accepts a 6-channel UL9 open with the switches above, and no channel is shifted | Unknown | |
+
+The full UL9 layout the tool checks against (`Layout::ul9`):
+
+| UL9 ch | AFE out | TLV320ADC5140 board | AK5704 board | Role |
+|---|---|---|---|---|
+| 0 | O26 | I42, ADC slot 0 | I45, ADC slot 3 | mic0, front-right |
+| 1 | O27 | I43, slot 1 | I44, slot 2 | mic1, front-left (corner) |
+| 2 | O28 | I44, slot 2 | I43, slot 1 | mic2, rear-left |
+| 3 | O29 | I45, slot 3 | I42, slot 0 | unwired |
+| 4 | O30 | I40 (DL2 left) | I40 | reference 0 |
+| 5 | O31 | I41 (DL2 right) | I41 | reference 1 |
+
+### Why one stream
+
+WallView's canceller (`docs/aec.md` there, #165/#334) had to take its reference from a second card through a second `arecord`. That cost it a 4–9.5 ms start skew between the streams, a delay estimator, realignment after every overrun, a FIFO between two threads and 40–72 ms of added latency. Here the reference arrives in the same frames as the microphones, from the same memory interface and clock, so the lag is fixed by the hardware (TECHO5: 0.5 ms) and an overrun drops microphones and reference together. OpenDot should keep it that way: open UL9 with all six channels and never take the reference from anywhere else. Two other WallView findings carry over: every threshold is relative to tracked levels, never to an absolute scale, and the AEC's output must never be louder than its input.
+
+## `micprobe`
+
+`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and CI do not build it). It builds for the host and statically for `aarch64-unknown-linux-musl` (437 kB).
+
+```
+micprobe synth   --scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic [--sku ...] [--seconds S]
+micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--expect-frames N] [--max-seconds S]
+```
+
+`synth` writes a synthetic UL9 capture (raw `S32_LE`, 6 channels, 96 kHz) to stdout. `analyze` reads raw UL9 frames from stdin, keeps them in memory only (at most `--max-seconds`, default 10, hard limit 120), writes nothing to disk and prints statistics, never samples. Exit code 2 on any error. On the bench this would one day be a pipe, `arecord … | micprobe analyze`, with no file in between; that step is not taken here (see [Before any device step](#before-any-device-step)).
+
+### Pipeline
+
+```
+UL9 frames (96 kHz, 6 × S32)
+  → mute gate (mic channels only; references untouched)
+  → front end, per channel f32 at ±1.0
+       ├─ wideband tap: the three gated microphones at 96 kHz, unfiltered   (future, optional, passive)
+       └─ voice branch: 241-tap Kaiser low-pass (8 kHz, β 7), ÷ 6 → 16 kHz
+                         microphones and references through identical filters → AEC → Assist
+```
+
+The mute gate comes first, so neither branch ever sees a sample the gate has not released. The wideband tap is split off before any filtering, so a later ultrasonic detector gets the full band without changing the voice path, and the voice branch is the same whether the tap is on or off.
+
+### What it reports
+
+- **Format**: frames, seconds, and `trailing_bytes` (a partial frame at the end of the input).
+- **Per channel**: role, activity (`digital-zero`, `constant`, `live`), RMS and peak dBFS (RMS re 2³¹), clipped samples, share of exact zeros, share of samples with a non-zero low byte (a 24-bit converter left-aligned in 32 bits leaves it zero, the DL2 reference does not), DC.
+- **Identification** (`consistent`, `unverifiable`, `mismatch`, with notes): every mic slot live; the quiet converter slots are exactly the unwired ones, a slot being quiet when it is digital zero or at least 12 dB under the loudest mic slot (TECHO5's room shows about 20 dB); a single quiet slot elsewhere is reported as a slot rotation with its offset. All mic slots silent is `unverifiable` (a mute cut, routes off, converter asleep or no clock), not a pass. Silent references are `unverifiable`: without playback nothing proves ch4/ch5 are DL2.
+- **Synchronisation**, only with a live reference: per microphone, the lag behind the reference at 16 kHz (search 0–320 samples, 0–20 ms), refined at 96 kHz within ±8 voice samples; peak, peak-to-sidelobe ratio and polarity; a lag track over 0.5 s windows with every jump. The estimator is normalised cross-correlation of first differences (a cheap whitening); a lag is confident at peak ≥ 0.05 and peak-to-sidelobe ≥ 2. Between microphones, the lag against mic0 within ±16 samples at 96 kHz: the L is 31 mm at its longest, 0.09 ms or 9 samples, so a confident larger lag points at a slot or sample shift.
+- **Continuity**: leading zero frames (the stream start, not counted as a loss); dropouts, runs of at least 1 ms in which every channel is exact zero after the stream started (a zero-filled gap: real microphones never give that), with their position and whether they run to the end; slot shifts, 10 ms blocks in which the quietest converter slot (by ≥ 12 dB) moves away from the unwired one for two blocks in a row; `missing_frames` against `--expect-frames`.
+- **Wideband**: the level of a sine at 21, 25, 30, 35 and 40 kHz on each live microphone (Hann-windowed single-bin DFT). Passive measurement only; nothing is generated.
+- **Gate**: the decision for the given `--mute` reading over the whole capture, frames released, final state and every event.
+
+## Mute
+
+OpenDot never writes the mute state, and this tool cannot. The gate reacts to readings only, and is built so that any doubt closes it:
+
+| Reading | Gate |
+|---|---|
+| none yet | closed (`no-reading`) |
+| `unknown` (no input device, ioctl failed, bitmap too short) | closed (`unknown`) |
+| older than 200 ms | closed (`stale`) |
+| `muted` | closed at once (`muted`) |
+| `unmuted` for less than 250 ms | closed (`settling`) |
+| `unmuted`, but every microphone exactly zero for 50 ms | closed (`suspect-cut`), event `SuspectCut`, and the 250 ms hold starts again when data returns |
+| `unmuted` for 250 ms, data present | open |
+
+- **Retraction.** Released audio is delayed by 100 ms. When the gate closes, those 100 ms still in the delay line are discarded, and while it is closed it feeds zeros, so a released sample was captured while the gate was open and the gate stayed open for the 100 ms after it. This covers the 50 ms debounce of the `gpio-keys` switch and the event's way to user space; it is an engineering margin, not a measured latency.
+- **Readings.** `MuteReading::from_switch_bits` reads `SW_MUTE_DEVICE` from an `EVIOCGSW` bitmap: bit set is muted (the polarity assumption above), a missing or short bitmap is unknown. The live `EVIOCGSW` read itself is not in this crate yet.
+- **`NonZeroWhileMuted`.** An event, not a failure: microphones not exactly zero for 50 ms while muted. Whether that is normal (the cut removes mic power but the ADC still digitises its own noise) or a cut that does not reach the data is the first thing to measure. The gate is closed either way.
+- **References** pass untouched: they carry the playback, not the room.
+
+## Tests on the host
+
+`cargo test --manifest-path tools/micprobe/Cargo.toml`: 40 tests, all on synthetic signals (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+
+| Area | What is checked |
+|---|---|
+| Layout, parsing, levels | UL9 roles and routes for both SKUs, the AK5704's reversed routes; `S32_LE` round trip and trailing bytes; RMS of a full-scale sine (−3.01 dB), zero, clipping, the low byte |
+| Identification | idle is `unverifiable` (reference), playback is `consistent` on both SKUs, a slot rotation is a `mismatch` with its offset, a live unwired slot and one dead microphone are mismatches, all microphones silent is `unverifiable`, a wrong channel count is a mismatch |
+| Synchronisation | the exact lag of each microphone at 96 kHz and within half a voice sample at 16 kHz; no confident lag between independent noises or on silence; an inverted reference is reported; a lag jump in a track is found in its window; the front end keeps the 8-sample lag at 16 kHz |
+| Voice branch | gain within 0.1 dB at 0.1–6 kHz; ≥ 60 dB down at 9.5, 10, 12, 20, 30, 40 kHz; streaming in odd chunks equals one pass; the delay is a whole number of output samples; rates that are not a multiple of 16 kHz are refused |
+| Wideband tap | a −50 dBFS 30 kHz tone reads −50 ± 0.5 dB on the tap and below −110 dBFS at its 2 kHz alias in the voice branch; the tap is the gated input bit for bit; a closed gate silences both branches |
+| Continuity | clean captures show nothing; two dropouts found to the frame, one at the end; leading zeros and a 50-frame gap are not dropouts; a slot rotation is found at its block; missing frames |
+| Mute | bitmap parsing, unknown as default; no reading or unknown keeps every microphone sample at zero; references untouched; opening after exactly 250 ms with output equal to the input 100 ms late; a mute closes at that frame and retracts 100 ms; a stale reading closes; a cut while unmuted gives `SuspectCut` and a new hold; 3 s of random readings (muted, unknown, unmuted, sometimes no refresh) release only samples that were captured, and stayed, under an open gate and an unmuted reading |
+| CLI | `synth | analyze` end to end, the default `unknown` releases nothing, dropout and trailing bytes on an AK5704 capture, the input limit, bad options |
+
+## Proposed tests, not implemented
+
+### Echo cancellation and double talk
+
+The canceller itself is later work. With the reference in the same stream, WallView's delay estimator and realignment are not needed; a fixed bulk delay (the measured lag minus a margin) and its adaptive filter, residual echo suppressor and metrics are. Its tests, on synthetic material first (`synth::Rendered` already returns the echo and the near-end of each microphone separately, so the white-box metrics need no extra work), then on bench captures that are piped, never stored:
+
+1. **Single talk:** speech-shaped playback, sweeps and two-tone signals from a cold start; ERLE on 250 ms segments in 300–7000 Hz where the echo is at least 15 dB above the floor, mean and 10th percentile, per band; convergence time to within 3 dB of the final ERLE.
+2. **Double talk, white box:** near-end at NER −18, −12, −6, 0 and +6 dB; the canceller's gains applied to the near-end alone and to the echo alone give the near-end attenuation (targets from WallView: ≤ 3 dB at −18 dB, ≤ 1 dB at 0 dB), its distortion and the segmental SNR in and out.
+3. **Never amplify:** no 250 ms segment of output more than 1 dB above the microphone, in total or in any band.
+4. **Regression:** silence in gives the microphone out; near-end with a silent reference is not attenuated; a silent prefix does not change later ERLE by more than 0.2 dB; inputs scaled by 0, +6 and +18 dB, and microphone and reference scaled separately, give the same ERLE.
+5. **Stream faults:** a dropout (all channels zero), an overrun restart and a slot rotation in the middle of playback; the canceller must not diverge, and a rotation must stop it (the reference would land on a microphone slot).
+6. **Gate interplay:** the canceller runs after the gate; a mute must not leave adapted state that later releases echo of what was played while muted (reset or freeze on close).
+7. **Distortion:** the MAX98396 limits of #26 are a ceiling; the echo path's nonlinearity at those levels needs its own sweep before any claim about two-tone cancellation (WallView: 0–8 dB linear on its speaker).
+8. **Which microphone or mix:** ch2 hears the speaker 6 dB less (TECHO5); the AEC input choice (ch2, average, beam) is decided on bench captures, with a person speaking at 1 m and 3 m, not on replayed speech.
+
+### Ultrasonic presence, later and optional
+
+Passive first: the wideband tap and `micprobe`'s probes show whether anything above 20 kHz reaches the converter at all (the MEMS microphones' response there is unknown). An active detector would need a tone from the speaker; that is out of scope here, would be its own issue, and would need the playback conditions of #26 and Jakub. Its tests would be: the voice branch is bit-identical with the tap on and off; the tap shares the gate; a detector on the tap never sees audio the gate held back; CPU of the tap at 96 kHz × 3 channels.
+
+## Before any device step
+
+Nothing below has run. Each step is for the USB bench unit only, never `echo1`, needs its own `reviewer` pass, Jakub's go and the Echo lock, and stores no sound: the capture goes through a pipe into `micprobe analyze` and only its text report is kept.
+
+1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `evtest`-style query of `SW_MUTE_DEVICE` (with the button untouched, then pressed by Jakub), `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
+2. A RAM-only capture of a few seconds from UL9 with the six routes on, through the pipe, mute unmuted, nobody speaking, nothing playing: identification (expect `unverifiable` for the reference, `consistent` otherwise), levels, continuity.
+3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the 100 ms retraction margin with a measured one.
+4. Proving ch4/ch5 needs DL2 to run. #26 refuses `ETDM2_OUT` without `opendot,playback-enabled`, so this waits for its playback conditions; it does not change #26.
+
+## Limits
+
+- Every channel role on mainline is an assumption carried over from TECHO5's 5.4 measurements and echo64's source; OpenDot has measured only that the TLV320ADC5140 probes.
+- The AK5704 layout is TECHO5's statement; no AK5704 unit has been seen.
+- Synthetic data prove the tool's logic, not the hardware: the thresholds (12 dB quiet slot, 1 ms dropout, 50 ms suspect cut, 100 ms retraction, 250 ms hold, 200 ms reading age) are engineering choices to be checked against the first bench reports.
+- A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
+- The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
+- `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.
+- No CI job runs these tests yet; the root workspace's `cargo test` does not include the crate.
