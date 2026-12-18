@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#ifndef OPENDOT_DIAG_H
+#define OPENDOT_DIAG_H
+
+#ifdef __UBOOT__
+#include <linux/types.h>
+#else
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#endif
+
+#define OD_FB_MAX 59
+#define OD_FB_SIZE (OD_FB_MAX + 1)
+#define OD_LIST_MORE 5
+#define OD_SHA256_LEN 32
+#define OD_SHA_HALF_HEX 32
+#define OD_NONRST2_LOW_MASK 0x0000ffffU
+#define OD_NONRST2_HIGH_MAX 0xffffU
+#define OD_UBI_VOL_MAX 128
+
+bool od_parse_hex32(const char *s, size_t len, uint32_t *out);
+bool od_parse_nonrst_args(const char *arg, uint32_t *reg, uint32_t *high);
+uint32_t od_nonrst2_compose(uint32_t old, uint32_t high);
+int od_parse_vol_index(const char *s);
+void od_sha_half(char *out, const uint8_t *digest, int half);
+bool od_fmt_text(char *buf, const char *text);
+bool od_fmt_nand_geom(char *buf, uint64_t size, uint32_t erasesize,
+		      uint32_t writesize, uint32_t oobsize, unsigned int parts,
+		      bool ro);
+bool od_fmt_ubi_info(char *buf, bool ro, int vols, int pebs, int bad, int leb,
+		     int minio);
+bool od_fmt_ubi_vol(char *buf, int id, const char *name, bool is_static,
+		    long long used, long long capacity, int pebs,
+		    bool corrupted);
+bool od_fmt_readlen(char *buf, long long len, int lebs, int errors,
+		    int first_bad, int rc);
+bool od_fmt_fit(char *buf, uint32_t totalsize, long long arb, long long ts,
+		int images);
+bool od_list_add(char *buf, const char *item, char sep, bool last);
+void od_list_more(char *buf, unsigned int omitted);
+
+#endif

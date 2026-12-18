@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "mt8519-cannoli-usb.dts"
+
+&i2c4 {
+	clocks = <&clk26m>, <&clk26m>;
+	clock-names = "main", "dma";
+	clock-frequency = <100000>;
+};

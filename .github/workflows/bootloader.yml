@@ -46,10 +46,13 @@ jobs:
             out/bootloader/u-boot.bin
             out/bootloader/u-boot-ram-bringup.bin
             out/bootloader/u-boot-phase1-usb.bin
+            out/bootloader/u-boot-phase2-ro-ubi.bin
             out/bootloader/u-boot.dtb
+            out/bootloader/u-boot-phase2-ro-ubi.dtb
             out/bootloader/u-boot.config
             out/bootloader/u-boot-ram-bringup.config
             out/bootloader/u-boot-phase1-usb.config
+            out/bootloader/u-boot-phase2-ro-ubi.config
             out/bootloader/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

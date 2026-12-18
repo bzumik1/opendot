@@ -25,11 +25,17 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_TEL_MAGIC "opendot-telemetry 1\n"
 #define OD_TEL_CRC_KEY "crc32"
 #define OD_TEL_CRC_LINE 16
-#define OD_TEL_BUILD "phase1-usb " PLAIN_VERSION
-#define OD_TEL_PRODUCT "cannoli"
+#if IS_ENABLED(CONFIG_FASTBOOT_OEM_BOARD)
+#define OD_TEL_VARIANT "phase2-ro-ubi"
+#define OD_TEL_SERIAL "opendot-phase2"
+#else
+#define OD_TEL_VARIANT "phase1-usb"
 #define OD_TEL_SERIAL "opendot-phase1"
-#define OD_TEL_TRAIL_MAX 15
-#define OD_TEL_VALUE_MAX 24
+#endif
+#define OD_TEL_BUILD OD_TEL_VARIANT " " PLAIN_VERSION
+#define OD_TEL_PRODUCT "cannoli"
+#define OD_TEL_TRAIL_MAX 31
+#define OD_TEL_VALUE_MAX 40
 #define OD_TEL_ENV_MAX 48
 
 #define OD_WDT_STA 0x1000700cUL
@@ -164,7 +170,7 @@ static void od_tel_write(void)
 			   OD_TELEMETRY_ADDR + OD_TELEMETRY_SIZE);
 }
 
-static void od_tel_stage(const char *stage, char mark)
+void od_telemetry_stage(const char *stage, char mark)
 {
 	size_t n = strlen(od_tel.trail);
 
@@ -233,7 +239,7 @@ void od_telemetry_init(void)
 	od_tel.nonrst_reg = od_read(OD_NONRST_REG);
 	od_tel.nonrst_reg2 = od_read(OD_NONRST_REG2);
 
-	od_tel_stage("init", 'i');
+	od_telemetry_stage("init", 'i');
 	printf("OpenDot: telemetry 0x%lx boot %lu prev %s\n", OD_TELEMETRY_ADDR,
 	       od_tel.boot, od_tel.prev_trail);
 }
@@ -254,7 +260,7 @@ static void od_tel_usb_stage(const char *stage, char mark)
 	od_tel_env_triple("opendot-usb-spm", od_tel.usb_spm);
 	od_tel_env_triple("opendot-usb-infra", od_tel.usb_infra);
 	od_tel_env_triple("opendot-usb-top", od_tel.usb_top);
-	od_tel_stage(stage, mark);
+	od_telemetry_stage(stage, mark);
 }
 
 void od_telemetry_late(void)
@@ -292,7 +298,7 @@ int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
 
 void board_prep_linux(struct bootm_headers *images)
 {
-	od_tel_stage("linux", 'b');
+	od_telemetry_stage("linux", 'b');
 }
 
 static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
@@ -302,7 +308,7 @@ static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
 		return CMD_RET_USAGE;
 
 	if (!strcmp(argv[1], "bootcmd"))
-		od_tel_stage("bootcmd", 'c');
+		od_telemetry_stage("bootcmd", 'c');
 	else if (!strcmp(argv[1], "post-usb"))
 		od_tel_usb_stage("post-usb", 'f');
 	else

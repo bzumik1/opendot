@@ -26,20 +26,15 @@
 #include <linux/mtd/mtd.h>
 #endif
 
+#include "cannoli.h"
 #include "opendot_ab.h"
 #include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG2 0x10007024UL
-#define OD_UBI_PARTITION "ubi0"
 #define OD_UBI_PARAM OD_UBI_PARTITION ",2048"
 #define OD_RECORD_VOLUME "cache"
 #define OD_BOOT_MAX 0xd0b000
-#define OD_VOLUP_BUS 4
-#define OD_CPLD_ADDR 0x08
-#define OD_CPLD_KEYS 0xf0
-#define OD_CPLD_KEY_MASK 0x0c
-#define OD_CPLD_VOLUP_ONLY 0x08
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
 
@@ -50,6 +45,8 @@ int board_init(void)
 {
 	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
 		od_telemetry_init();
+	if (IS_ENABLED(CONFIG_FASTBOOT_OEM_BOARD))
+		od_diag_init();
 
 	return 0;
 }
@@ -98,9 +95,10 @@ static void od_write_state(const struct od_decision *d)
 }
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
-static void od_mtd_probe(void)
+int od_mtd_probe(void)
 {
 	struct mtd_info *mtd;
+	int count = 0;
 
 	mtd_probe_devices();
 	mtd_for_each_device(mtd) {
@@ -109,15 +107,28 @@ static void od_mtd_probe(void)
 		if (add_mtd_partitions_of(mtd))
 			printf("OpenDot: OF partitions of %s failed\n", mtd->name);
 	}
+
+	mtd_for_each_device(mtd) {
+		count++;
+		if (mtd->flags & MTD_WRITEABLE) {
+			printf("OpenDot: %s is writeable, refusing NAND access\n",
+			       mtd->name);
+			return -EPERM;
+		}
+	}
+
+	return count ? 0 : -ENODEV;
 }
 
-static int od_ubi_attach(void)
+int od_ubi_attach(void)
 {
 	struct mtd_info *mtd;
 	bool writeable;
 	int err;
 
-	od_mtd_probe();
+	err = od_mtd_probe();
+	if (err)
+		return err;
 	mtd = get_mtd_device_nm(OD_UBI_PARTITION);
 	if (IS_ERR_OR_NULL(mtd))
 		return -ENODEV;
@@ -282,28 +293,30 @@ static void od_report(const struct od_decision *d)
 
 int board_late_init(void)
 {
+	const bool usb_diag = IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT);
 	struct od_inputs in = { 0 };
 	char bootargs[32];
 
-	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
+	if (usb_diag)
 		od_telemetry_late();
 
 	in.el = current_el();
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);
 	printf("OpenDot: EL%u NONRST_REG2 0x%08x WDT_STA 0x%08x\n", in.el,
 	       in.reg, readl((void __iomem *)OD_WDT_STA));
-	in.key = od_read_key();
+	if (!usb_diag)
+		in.key = od_read_key();
 	printf("OpenDot: key %d\n", in.key);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
-	if (in.el != 3 && !od_ubi_attach())
+	if (!usb_diag && in.el != 3 && !od_ubi_attach())
 		in.record_valid = od_read_record(&in.record);
 #endif
 
 	od_decide(&in, &od_boot);
 	od_report(&od_boot);
 
-	if (!IS_ENABLED(CONFIG_MTD_UBI) ||
+	if (usb_diag || !IS_ENABLED(CONFIG_MTD_UBI) ||
 	    od_boot.action == OD_ACTION_DIAGNOSTICS)
 		return 0;
 
