@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
+	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] [UBOOT_FRAGMENT=file] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
 	exit 2
 }
 
@@ -17,10 +17,13 @@ TEXT_BASE=0x44e00000
 SIZE_LIMIT=921600
 BSS_LIMIT=0x44f40000
 EARLY_STACK_LIMIT=0x47000000
+CFG_SDRAM_BASE=0x40000000
 RAM_END=0x60000000
 RELOC_BASE=0x5c000000
-LOAD_ADDR=0x48200000
+RELOC_SLACK=0x200000
 LOAD_SIZE=0x7c00000
+KERNEL_SIZE=0x2dc0000
+FDT_SIZE=0x800000
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bl=$repo/bootloader/u-boot
@@ -30,18 +33,32 @@ snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
 jobs=${OPENDOT_JOBS:-$(nproc)}
 cross=${CROSS_COMPILE:-aarch64-linux-gnu-}
 
+fail() {
+	echo "gate failed: $*" >&2
+	exit 1
+}
+
+absolute() {
+	[ -f "$1" ] || fail "no such file: $1"
+	echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+}
+
+trial_patches=
+for p in ${UBOOT_TRIAL_PATCH:-}; do
+	trial_patches="$trial_patches $(absolute "$p")" || exit 1
+done
+fragment_main=
+if [ -n "${UBOOT_FRAGMENT:-}" ]; then
+	fragment_main=$(absolute "$UBOOT_FRAGMENT") || exit 1
+fi
+
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=$out/work
 rm -rf "$work"
 mkdir -p "$work/src"
 
-export TZ=UTC LC_ALL=C
-
-fail() {
-	echo "gate failed: $*" >&2
-	exit 1
-}
+export TZ=UTC LC_ALL=C KBUILD_BUILD_USER=opendot KBUILD_BUILD_HOST=opendot
 
 hex() {
 	printf '0x%08x' "$1"
@@ -86,7 +103,7 @@ build() {
 	cp -R "$bl/src/." "$ub/"
 	cp "$bl/dts/mt8519-cannoli.dts" "$ub/arch/arm/dts/"
 	cp "$bl/configs/opendot_cannoli_defconfig" "$ub/configs/"
-	for p in "$bl"/patches/*.patch ${UBOOT_TRIAL_PATCH:-}; do
+	for p in "$bl"/patches/*.patch $trial_patches; do
 		git -C "$ub" apply --whitespace=nowarn "$p"
 	done
 	: >"$ub/.scmversion"
@@ -118,6 +135,30 @@ config_value() {
 	sed -n "s/^CONFIG_$2=//p" "$1/.config"
 }
 
+config_hex() {
+	v=$(config_value "$1" "$2")
+	case $v in
+	0x[0-9a-fA-F]*) echo "$v" ;;
+	*) fail "$1: CONFIG_$2 is not a hex value: '$v'" ;;
+	esac
+}
+
+env_addr() {
+	v=$(sed -n "s/^.*\"$2=\(0x[0-9a-fA-F]*\)\\\\0\".*$/\1/p" "$1/include/configs/mt8519.h")
+	[ "$(echo "$v" | wc -w)" -eq 1 ] || fail "$1: $2 not found once in mt8519.h"
+	echo "$v"
+}
+
+early_stack_top() {
+	ub=$1
+	grep -qx 'CONFIG_INIT_SP_RELATIVE=y' "$ub/.config" ||
+		fail "$ub: CONFIG_INIT_SP_RELATIVE is not y"
+	sp_offset=$(config_hex "$ub" SYS_INIT_SP_BSS_OFFSET) || exit 1
+	bss_start=$(symbol "$ub/u-boot" __bss_start)
+	[ -n "$bss_start" ] || fail "$ub: no __bss_start"
+	hex $((bss_start + sp_offset))
+}
+
 gate_entry() {
 	ub=$1
 	entry=$("${cross}readelf" -h "$ub/u-boot" | awk '/Entry point address/ { print $4 }')
@@ -146,11 +187,10 @@ gate_size() {
 	bss_end=$(symbol "$ub/u-boot" __bss_end)
 	[ -n "$bss_start" ] && [ -n "$bss_end" ] || fail "$ub: no BSS symbols"
 	[ "$((bss_end))" -lt "$((BSS_LIMIT))" ] || fail "$ub: __bss_end $bss_end"
-	sp_offset=$(config_value "$ub" SYS_INIT_SP_BSS_OFFSET)
-	early_top=$((bss_start + ${sp_offset:-0}))
-	[ "$early_top" -lt "$((EARLY_STACK_LIMIT))" ] ||
-		fail "$ub: early stack top $(hex "$early_top")"
-	echo "u-boot.bin $size B (limit $SIZE_LIMIT), __bss_end $bss_end, early stack top $(hex "$early_top")"
+	early_top=$(early_stack_top "$ub") || exit 1
+	[ "$((early_top))" -lt "$((EARLY_STACK_LIMIT))" ] ||
+		fail "$ub: early stack top $early_top"
+	echo "u-boot.bin $size B (limit $SIZE_LIMIT), __bss_end $bss_end, INIT_SP_RELATIVE, early stack top $early_top"
 }
 
 gate_dtb() {
@@ -163,6 +203,8 @@ gate_dtb() {
 	nand=/soc/snand@11018000
 	[ "$(fdtget -t s "$dtb" "$nand" reg-names)" = "nfi ecc" ] ||
 		fail "snand reg-names"
+	[ "$(fdtget -t s "$dtb" "$nand/partitions" compatible)" = fixed-partitions ] ||
+		fail "snand partitions are not fixed-partitions"
 	parts=$(fdtget -l "$dtb" "$nand/partitions" | sort | tr '\n' ' ')
 	[ "$parts" = "partition@0 partition@100000 partition@140000 partition@200000 partition@240000 partition@300000 partition@340000 partition@40000 " ] ||
 		fail "partitions: $parts"
@@ -190,23 +232,36 @@ gate_dtb() {
 	for r in $reserved; do
 		fdtget -p "$dtb" "/reserved-memory/$r" | grep -qx no-map || fail "$r is not no-map"
 	done
-	echo "DTB appended, 8 read-only partitions, ubi0 read-only, nfi/ecc, bootph-all, 12 no-map reserved regions"
+	echo "DTB appended, 8 read-only fixed-partitions, ubi0 read-only, nfi/ecc, bootph-all, 12 no-map reserved regions"
 }
 
 gate_memory() {
 	ub=$1
 	dtb=$ub/u-boot.dtb
 	bss_end=$(symbol "$ub/u-boot" __bss_end)
-	bss_start=$(symbol "$ub/u-boot" __bss_start)
-	sp_offset=$(config_value "$ub" SYS_INIT_SP_BSS_OFFSET)
-	early_top=$((bss_start + ${sp_offset:-0}))
-	[ "$early_top" -gt "$((bss_end))" ] || early_top=$((bss_end))
-	windows="u-boot:$TEXT_BASE:$(hex "$early_top")
+	early_top=$(early_stack_top "$ub") || exit 1
+	[ "$((early_top))" -gt "$((bss_end))" ] || early_top=$bss_end
+	load_addr=$(config_hex "$ub" SYS_LOAD_ADDR) || exit 1
+	malloc_len=$(config_hex "$ub" SYS_MALLOC_LEN) || exit 1
+	env_size=$(config_hex "$ub" ENV_SIZE) || exit 1
+	stack_size=$(config_hex "$ub" STACK_SIZE) || exit 1
+	kernel_addr=$(env_addr "$ub" kernel_addr_r) || exit 1
+	fdt_addr=$(env_addr "$ub" fdt_addr_r) || exit 1
+	ramdisk_addr=$(env_addr "$ub" ramdisk_addr_r) || exit 1
+	reloc_need=$((malloc_len + env_size + stack_size + bss_end - TEXT_BASE + RELOC_SLACK))
+	[ $((RAM_END - reloc_need)) -ge "$((RELOC_BASE))" ] ||
+		fail "$ub: relocation needs $(hex "$reloc_need") B, more than [$RELOC_BASE, $RAM_END)"
+	windows="u-boot:$TEXT_BASE:$early_top
 relocation:$RELOC_BASE:$RAM_END
-loadaddr:$LOAD_ADDR:$(hex $((LOAD_ADDR + LOAD_SIZE)))
-kernel:0x40200000:0x42fc0000
-fdt:0x46000000:0x46800000
-initramfs:0x52000000:$RELOC_BASE"
+loadaddr:$load_addr:$(hex $((load_addr + LOAD_SIZE)))
+kernel:$kernel_addr:$(hex $((kernel_addr + KERNEL_SIZE)))
+fdt:$fdt_addr:$(hex $((fdt_addr + FDT_SIZE)))
+initramfs:$ramdisk_addr:$RELOC_BASE"
+	echo "$windows" | while IFS=: read -r what from to; do
+		[ "$((from))" -lt "$((to))" ] || fail "$what window [$from, $to) is empty"
+		[ "$((from))" -ge "$((CFG_SDRAM_BASE))" ] && [ "$((to))" -le "$((RAM_END))" ] ||
+			fail "$what window [$from, $to) is outside DRAM"
+	done
 	for r in $(fdtget -l "$dtb" /reserved-memory); do
 		reg=$(fdtget -t x "$dtb" "/reserved-memory/$r" reg 2>/dev/null) ||
 			fail "$r has no reg"
@@ -219,7 +274,8 @@ initramfs:0x52000000:$RELOC_BASE"
 				fail "$what [$from, $to) intersects $r"
 		done
 	done
-	echo "u-boot [$TEXT_BASE, $(hex "$early_top")), relocation, loadaddr, kernel, fdt and initramfs windows clear of reserved-memory"
+	echo "$windows" | tr '\n' ' '
+	echo "clear of reserved-memory; relocation needs $(hex "$reloc_need") B"
 }
 
 gate_read_only() {
@@ -234,8 +290,8 @@ gate_read_only() {
 	echo "no forbidden options or driver/command write symbols; MTD/UBI core entry points present (return -EROFS on read-only MTD): ${core:-none}"
 }
 
-build main-a ""
-build main-b ""
+build main-a "$fragment_main"
+build main-b "$fragment_main"
 build ram-bringup "$bl/fragments/ram-bringup.config"
 
 for v in main-a ram-bringup; do

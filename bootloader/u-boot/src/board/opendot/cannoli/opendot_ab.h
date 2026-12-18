@@ -69,6 +69,7 @@ enum od_reason {
 	OD_REASON_TRIAL_FAILED,
 	OD_REASON_TRIAL_LOAD_FAILED,
 	OD_REASON_FALLBACK,
+	OD_REASON_FALLBACK_LOAD_FAILED,
 	OD_REASON_MANUAL,
 	OD_REASON_BOTH_FAILING,
 	OD_REASON_NO_RECORD,
@@ -99,6 +100,7 @@ struct od_decision {
 	bool trial;
 	bool record_valid;
 	uint8_t flags;
+	uint8_t tried;
 	uint8_t state;
 	uint8_t fail_count;
 	uint32_t seq;

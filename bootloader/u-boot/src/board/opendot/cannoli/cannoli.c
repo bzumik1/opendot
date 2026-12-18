@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <env.h>
+#include <errno.h>
 #include <fdt_support.h>
 #include <i2c.h>
 #include <image.h>
@@ -16,15 +17,18 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/libfdt.h>
+#include <linux/string.h>
 #include <u-boot/schedule.h>
 #if IS_ENABLED(CONFIG_MTD_UBI)
 #include <mtd.h>
 #include <ubi_uboot.h>
+#include <linux/list.h>
 #include <linux/mtd/mtd.h>
 #endif
 
 #include "opendot_ab.h"
 
+#define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG2 0x10007024UL
 #define OD_UBI_PARTITION "ubi0"
 #define OD_UBI_PARAM OD_UBI_PARTITION ",2048"
@@ -82,14 +86,34 @@ static enum od_key od_read_key(void)
 	return OD_KEY_LONG;
 }
 
+static void od_write_state(const struct od_decision *d)
+{
+	void __iomem *reg = (void __iomem *)OD_NONRST_REG2;
+
+	writel(od_reg_compose(readl(reg), d->state, d->fail_count), reg);
+}
+
 #if IS_ENABLED(CONFIG_MTD_UBI)
+static void od_mtd_probe(void)
+{
+	struct mtd_info *mtd;
+
+	mtd_probe_devices();
+	mtd_for_each_device(mtd) {
+		if (mtd_is_partition(mtd) || !list_empty(&mtd->partitions))
+			continue;
+		if (add_mtd_partitions_of(mtd))
+			printf("OpenDot: OF partitions of %s failed\n", mtd->name);
+	}
+}
+
 static int od_ubi_attach(void)
 {
 	struct mtd_info *mtd;
 	bool writeable;
 	int err;
 
-	mtd_probe_devices();
+	od_mtd_probe();
 	mtd = get_mtd_device_nm(OD_UBI_PARTITION);
 	if (IS_ERR_OR_NULL(mtd))
 		return -ENODEV;
@@ -142,6 +166,69 @@ static bool od_read_record(struct od_record *rec)
 				rec) >= 0;
 }
 
+static bool od_fit_image_hashed(const void *fit, int image)
+{
+	int node;
+
+	fdt_for_each_subnode(node, fit, image) {
+		const char *name = fit_get_name(fit, node, NULL);
+
+		if (name && !strncmp(name, FIT_HASH_NODENAME,
+				     strlen(FIT_HASH_NODENAME)))
+			return true;
+	}
+
+	return false;
+}
+
+static int od_fit_check_prop(const void *fit, int conf, const char *prop,
+			     bool required)
+{
+	int count = fit_conf_get_prop_node_count(fit, conf, prop);
+	int image;
+	int i;
+
+	if (count == -FDT_ERR_NOTFOUND && !required)
+		return 0;
+	if (count <= 0)
+		return -ENOENT;
+
+	for (i = 0; i < count; i++) {
+		image = fit_conf_get_prop_node_index(fit, conf, prop, i);
+		if (image < 0)
+			return -ENOENT;
+		if (!od_fit_image_hashed(fit, image))
+			return -ENOKEY;
+		if (!fit_image_verify(fit, image))
+			return -EBADMSG;
+	}
+
+	return 0;
+}
+
+static int od_fit_check(const void *fit, ulong size)
+{
+	int conf;
+	int err;
+
+	if (fit_check_format(fit, size))
+		return -ENOEXEC;
+
+	conf = fit_conf_get_node(fit, NULL);
+	if (conf < 0)
+		return -ENOENT;
+
+	err = od_fit_check_prop(fit, conf, FIT_KERNEL_PROP, true);
+	if (!err)
+		err = od_fit_check_prop(fit, conf, FIT_FDT_PROP, true);
+	if (!err)
+		err = od_fit_check_prop(fit, conf, FIT_RAMDISK_PROP, false);
+	if (!err)
+		err = od_fit_check_prop(fit, conf, FIT_LOADABLE_PROP, false);
+
+	return err;
+}
+
 static int od_load_slot(enum od_slot slot)
 {
 	char name[] = "boot_x";
@@ -171,10 +258,8 @@ static int od_load_slot(enum od_slot slot)
 	}
 	ubi_close_volume(desc);
 
-	if (!err && fit_check_format(fit, size))
-		err = -ENOEXEC;
-	if (!err && !fit_all_image_verify(fit))
-		err = -EBADMSG;
+	if (!err)
+		err = od_fit_check(fit, size);
 	unmap_sysmem(fit);
 
 	printf("OpenDot: load %s: %d\n", name, err);
@@ -193,15 +278,15 @@ static void od_report(const struct od_decision *d)
 
 int board_late_init(void)
 {
-	void __iomem *reg = (void __iomem *)OD_NONRST_REG2;
 	struct od_inputs in = { 0 };
 	char bootargs[32];
 
 	in.el = current_el();
-	in.reg = readl(reg);
+	in.reg = readl((void __iomem *)OD_NONRST_REG2);
+	printf("OpenDot: EL%u NONRST_REG2 0x%08x WDT_STA 0x%08x\n", in.el,
+	       in.reg, readl((void __iomem *)OD_WDT_STA));
 	in.key = od_read_key();
-	printf("OpenDot: EL%u NONRST_REG2 0x%08x key %d\n", in.el, in.reg,
-	       in.key);
+	printf("OpenDot: key %d\n", in.key);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
 	if (in.el != 3 && !od_ubi_attach())
@@ -215,7 +300,7 @@ int board_late_init(void)
 	    od_boot.action == OD_ACTION_DIAGNOSTICS)
 		return 0;
 
-	writel(od_boot.reg, reg);
+	od_write_state(&od_boot);
 
 	if (od_boot.action == OD_ACTION_MANUAL ||
 	    od_boot.action == OD_ACTION_BOTH_FAILING)
@@ -224,7 +309,7 @@ int board_late_init(void)
 #if IS_ENABLED(CONFIG_MTD_UBI)
 	while (od_boot.action != OD_ACTION_STOP && od_load_slot(od_boot.slot)) {
 		od_load_failed(&od_boot);
-		writel(od_boot.reg, reg);
+		od_write_state(&od_boot);
 		od_report(&od_boot);
 	}
 #endif

@@ -76,16 +76,23 @@ static void test_golden_record(void)
 		0xef, 0xcd, 0xab, 0x89, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0xf1, 0x82, 0x69, 0x16,
 	};
+	static const uint32_t golden_crc = 0x166982f1U;
 	uint8_t buf[4096];
-	uint8_t expected[OD_RECORD_LENGTH];
 	struct od_record rec;
 
+	CHECK(od_crc32(golden, OD_RECORD_CRC_OFFSET) == golden_crc,
+	      "golden CRC32 is 0x%08x", od_crc32(golden, OD_RECORD_CRC_OFFSET));
+	CHECK(golden[60] == (golden_crc & 0xff) &&
+		      golden[61] == ((golden_crc >> 8) & 0xff) &&
+		      golden[62] == ((golden_crc >> 16) & 0xff) &&
+		      golden[63] == ((golden_crc >> 24) & 0xff),
+	      "golden CRC32 is stored little-endian");
+	CHECK(od_record_parse(golden, sizeof(golden), &rec),
+	      "golden bytes parse");
 	build_record(buf, 7, OD_SLOT_B, 0x07, 3);
-	memcpy(expected, golden, sizeof(expected));
-	put_le32(expected + 60, od_crc32(golden, 60));
-	CHECK(memcmp(buf, expected, OD_RECORD_LENGTH) == 0,
+	CHECK(memcmp(buf, golden, OD_RECORD_LENGTH) == 0,
 	      "record layout matches the golden bytes");
 	CHECK(od_record_parse(buf, sizeof(buf), &rec), "golden record parses");
 	CHECK(rec.seq == 7 && rec.active_slot == OD_SLOT_B &&
@@ -703,16 +710,56 @@ static void test_load_failed(void)
 	d = decide(reg_of(0xb1, 0, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
 	od_load_failed(&d);
 	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP && d.reason == OD_REASON_BOTH_FAILING,
+	      "trial then committed load failure stops: B was already tried");
+
+	d = decide(reg_of(0xa1, 0, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.trial && d.slot == OD_SLOT_A, "trial of the committed slot");
+	od_load_failed(&d);
 	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
-		      d.reason == OD_REASON_FALLBACK,
-	      "trial then committed load failure falls back");
+		      d.reason == OD_REASON_FALLBACK && d.state == 0xb4,
+	      "a failed trial of the committed slot falls back, not reloads");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP, "then both slots failed");
+
+	d = decide(reg_of(0xa2, 2, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
+		      d.reason == OD_REASON_FALLBACK && d.fail_count == 3,
+	      "fc 3 falls back to B");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_A && !d.trial &&
+		      d.reason == OD_REASON_FALLBACK_LOAD_FAILED &&
+		      d.state == 0xa2 && ((d.reg >> 8) & 0xff) == 0xa2 &&
+		      d.fail_count == 3 && ((d.reg >> 16) & 0xf) == 3,
+	      "fallback: a B load failure boots A as X2, still counted");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP && d.reason == OD_REASON_BOTH_FAILING &&
+		      d.state == 0xa2,
+	      "fallback: A failing too stops");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP, "stop stays final");
+
+	d = decide(reg_of(0xb2, 2, 0), OD_KEY_NONE, OD_SLOT_B, 0x07);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_A &&
+		      d.reason == OD_REASON_FALLBACK && d.state == 0xa4,
+	      "fc 3 with B committed falls back to A");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
+		      d.reason == OD_REASON_FALLBACK_LOAD_FAILED && d.state == 0xb2,
+	      "fallback: an A load failure boots B as X2");
 
 	d = decide(reg_of(0xa2, 5, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
 	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_B,
 	      "both failing after A chooses B");
 	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_A &&
+		      d.reason == OD_REASON_FALLBACK_LOAD_FAILED &&
+		      d.state == 0xa2 && d.fail_count == 6 &&
+		      ((d.reg >> 16) & 0xf) == 6,
+	      "both failing: a B load failure boots A as X2");
+	od_load_failed(&d);
 	CHECK(d.action == OD_ACTION_STOP && d.reason == OD_REASON_BOTH_FAILING,
-	      "both failing: a B load failure stops");
+	      "both failing: both loads failing stops");
 
 	d = decide(reg_of(0xb4, 5, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
 	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_A,
@@ -722,6 +769,15 @@ static void test_load_failed(void)
 		      d.reason == OD_REASON_FALLBACK && d.state == 0xb4 &&
 		      d.fail_count == 6 && ((d.reg >> 16) & 0xf) == 6,
 	      "both failing: an A load failure falls back to B");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP && d.reason == OD_REASON_BOTH_FAILING,
+	      "both failing: A then B failing stops");
+
+	d = decide(reg_of(0xc0, 0, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	d.reg = 0xfff000f3U | (d.reg & 0x000fff00U);
+	od_load_failed(&d);
+	CHECK((d.reg & 0xfff000f0U) == 0xfff000f0U && (d.reg & 0xfU) == 0,
+	      "load failure keeps the unknown bits and clears the mode");
 }
 
 static void test_helpers(void)
@@ -744,6 +800,9 @@ static void test_helpers(void)
 	CHECK(strcmp(od_reason_name(OD_REASON_TRIAL_LOAD_FAILED),
 		     "trial-load-failed") == 0,
 	      "reason spelling");
+	CHECK(strcmp(od_reason_name(OD_REASON_FALLBACK_LOAD_FAILED),
+		     "fallback-load-failed") == 0,
+	      "fallback-load-failed spelling");
 }
 
 int main(void)

@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Install host packages
@@ -39,7 +39,7 @@ jobs:
         run: |
           cd out/bootloader
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: opendot-u-boot-cannoli
           path: |
@@ -50,7 +50,7 @@ jobs:
             out/bootloader/u-boot-ram-bringup.config
             out/bootloader/SHA256SUMS
           retention-days: 14
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: bootloader-log

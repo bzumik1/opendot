@@ -9,6 +9,7 @@ static const char *const od_reason_names[OD_REASON_COUNT] = {
 	[OD_REASON_TRIAL_FAILED] = "trial-failed",
 	[OD_REASON_TRIAL_LOAD_FAILED] = "trial-load-failed",
 	[OD_REASON_FALLBACK] = "fallback",
+	[OD_REASON_FALLBACK_LOAD_FAILED] = "fallback-load-failed",
 	[OD_REASON_MANUAL] = "manual",
 	[OD_REASON_BOTH_FAILING] = "both-failing",
 	[OD_REASON_NO_RECORD] = "no-record",
@@ -49,6 +50,11 @@ enum od_slot od_other(enum od_slot slot)
 char od_slot_letter(enum od_slot slot)
 {
 	return slot == OD_SLOT_A ? 'a' : 'b';
+}
+
+static uint8_t od_slot_bit(enum od_slot slot)
+{
+	return slot == OD_SLOT_A ? 0x01 : 0x02;
 }
 
 bool od_slot_bootable(uint8_t flags, enum od_slot slot)
@@ -248,20 +254,25 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 
 void od_load_failed(struct od_decision *d)
 {
-	enum od_slot other = od_other(d->committed);
+	enum od_slot x = d->committed;
+	enum od_slot y = od_other(x);
 
 	if (d->action == OD_ACTION_DIAGNOSTICS || d->action == OD_ACTION_STOP)
 		return;
 
-	if (d->trial)
-		od_set(d, OD_ACTION_BOOT, d->committed, false,
-		       OD_REASON_TRIAL_LOAD_FAILED, OD_KIND_COMMITTED);
-	else if (d->slot == d->committed && od_slot_bootable(d->flags, other))
-		od_set(d, OD_ACTION_BOOT, other, false, OD_REASON_FALLBACK,
+	d->tried |= od_slot_bit(d->slot);
+
+	if (!(d->tried & od_slot_bit(x)))
+		od_set(d, OD_ACTION_BOOT, x, false,
+		       d->trial ? OD_REASON_TRIAL_LOAD_FAILED :
+				  OD_REASON_FALLBACK_LOAD_FAILED,
+		       OD_KIND_COMMITTED);
+	else if (!(d->tried & od_slot_bit(y)) && od_slot_bootable(d->flags, y))
+		od_set(d, OD_ACTION_BOOT, y, false, OD_REASON_FALLBACK,
 		       OD_KIND_FALLBACK);
 	else
-		od_set(d, OD_ACTION_STOP, d->committed, false,
-		       OD_REASON_BOTH_FAILING, OD_KIND_COMMITTED);
+		od_set(d, OD_ACTION_STOP, x, false, OD_REASON_BOTH_FAILING,
+		       OD_KIND_COMMITTED);
 
 	d->reg = od_reg_compose(d->reg, d->state, d->fail_count);
 }
