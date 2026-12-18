@@ -14,7 +14,7 @@ BOARDS = ["hvt"] + [
 CONFIGS = {"conf-1"} | {
     f"cannoli-{board}{suffix}" for board in BOARDS for suffix in ("", "-recovery")
 }
-TYPES = {"kernel": "kernel", "fdt": "flat_dt", "ramdisk": "ramdisk"}
+TYPES = {"kernel": "kernel", "fdt": "flat_dt"}
 END = (libfdt.NOTFOUND,)
 
 
@@ -58,8 +58,6 @@ def check(blob, image=None, dtb=None):
     properties(fit, root["images"], set())
     images = children(fit, root["images"])
     roles = {"kernel", "fdt"}
-    if "ramdisk-1" in images:
-        roles.add("ramdisk")
     require(images.keys() == {role + "-1" for role in roles}, "unexpected image set")
     for role in sorted(roles):
         node = images[role + "-1"]
@@ -72,6 +70,11 @@ def check(blob, image=None, dtb=None):
         require(props["type"] == TYPES[role].encode() + b"\0" and
                 props["arch"] == b"arm64\0" and props["compression"] == b"none\0",
                 f"unexpected {role} format")
+        address = 0x40200000 if role == "kernel" else 0x46000000
+        require(props["load"] == address.to_bytes(4, "big"), f"unexpected {role} load address")
+        if role == "kernel":
+            require(props["entry"] == props["load"] and props["os"] == b"linux\0",
+                    "unexpected kernel entry or OS")
         hashes = children(fit, node)
         require(hashes.keys() == {"hash-1"}, f"expected one hash for {role}")
         require(not children(fit, hashes["hash-1"]), "unexpected hash child")

@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 import libfdt
 
-from check_boot_a import CONFIGS, LIMIT, check
+from check_boot_a import LIMIT, check
 
 
 class BootFitTests(unittest.TestCase):
@@ -13,15 +13,15 @@ class BootFitTests(unittest.TestCase):
 
     def setUp(self):
         if self.blob is None:
-            self.skipTest('run this file with the three-image boot_a FIT as its argument')
+            self.skipTest('run this file with the two-image boot_a FIT as its argument')
         self.fit = libfdt.Fdt(self.blob)
 
     def test_artifact(self):
-        self.assertEqual(check(self.blob), 3)
+        self.assertEqual(check(self.blob), 2)
 
     def test_size(self):
         self.fit.resize(LIMIT)
-        self.assertEqual(check(self.fit.as_bytearray()), 3)
+        self.assertEqual(check(self.fit.as_bytearray()), 2)
         self.fit.resize(LIMIT + 1)
         with self.assertRaisesRegex(ValueError, "exceeds"):
             check(self.fit.as_bytearray())
@@ -31,7 +31,7 @@ class BootFitTests(unittest.TestCase):
             check(self.blob[:-1])
 
     def test_hashes(self):
-        for role in ("kernel", "fdt", "ramdisk"):
+        for role in ("kernel", "fdt"):
             with self.subTest(role=role):
                 fit = libfdt.Fdt(self.blob)
                 node = fit.path_offset(f"/images/{role}-1/hash-1")
@@ -49,11 +49,19 @@ class BootFitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "15 cannoli"):
             check(self.fit.as_bytearray())
 
-    def test_two_images(self):
-        self.fit.del_node(self.fit.path_offset("/images/ramdisk-1"))
-        for name in CONFIGS:
-            self.fit.delprop(self.fit.path_offset("/configurations/" + name), "ramdisk")
-        self.assertEqual(check(self.fit.as_bytearray()), 2)
+    def test_addresses(self):
+        for role, prop in (("kernel", "load"), ("kernel", "entry"), ("fdt", "load")):
+            with self.subTest(role=role, prop=prop):
+                fit = libfdt.Fdt(self.blob)
+                fit.setprop_u32(fit.path_offset(f"/images/{role}-1"), prop, 0)
+                with self.assertRaisesRegex(ValueError, "unexpected"):
+                    check(fit.as_bytearray())
+
+    def test_extra_ramdisk(self):
+        self.fit.resize(len(self.blob) + 128)
+        self.fit.add_subnode(self.fit.path_offset("/images"), "ramdisk-1")
+        with self.assertRaisesRegex(ValueError, "unexpected image set"):
+            check(self.fit.as_bytearray())
 
     def test_inputs(self):
         with TemporaryDirectory() as directory:
@@ -61,7 +69,7 @@ class BootFitTests(unittest.TestCase):
             for role, arg in (("kernel", "image"), ("fdt", "dtb")):
                 node = self.fit.path_offset(f"/images/{role}-1")
                 source.write_bytes(self.fit.getprop(node, "data"))
-                self.assertEqual(check(self.blob, **{arg: source}), 3)
+                self.assertEqual(check(self.blob, **{arg: source}), 2)
                 source.write_bytes(b"bad")
                 with self.assertRaisesRegex(ValueError, "differs from input"):
                     check(self.blob, **{arg: source})
