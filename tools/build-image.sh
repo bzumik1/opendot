@@ -34,4 +34,4 @@ docker run --rm \
 		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" "$TARGET"
 	'
 
-ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram.itb"
+[ "$target" != all ] || ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram.itb"
