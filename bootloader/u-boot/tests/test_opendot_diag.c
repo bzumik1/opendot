@@ -319,6 +319,132 @@ static void test_clocks(void)
 	CHECK(od_i2c_pwr_hz(0x00000003, 0x01180000) == 62400000, "slower univpll");
 }
 
+#define TEST_FB_ADDR 0x47000000ULL
+#define TEST_FB_SIZE 0x1000000ULL
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static void make_bootimg(uint8_t *hdr, uint32_t version, uint32_t page_size,
+			 uint32_t kernel_size)
+{
+	memset(hdr, 0, 64);
+	memcpy(hdr, OD_BOOTIMG_MAGIC, OD_BOOTIMG_MAGIC_LEN);
+	put_le32(hdr + OD_BOOTIMG_KERNEL_SIZE_OFF, kernel_size);
+	put_le32(hdr + OD_BOOTIMG_PAGE_SIZE_OFF, page_size);
+	put_le32(hdr + OD_BOOTIMG_VERSION_OFF, version);
+}
+
+static uint64_t fit_addr(const uint8_t *hdr, uint64_t size)
+{
+	return od_bootimg_fit_addr(hdr, TEST_FB_ADDR, size);
+}
+
+static void test_bootimg(void)
+{
+	static const uint32_t pages[] = { 2048, 4096, 16384 };
+	static const uint32_t bad_pages[] = { 0, 1, 512, 1024, 2047, 2049,
+					      8192, 32768, 65536,
+					      0xffffffffU };
+	static const uint32_t bad_versions[] = { 3, 4, 5, 0x100, 0xffffffffU };
+	uint8_t hdr[64];
+	uint32_t version;
+	size_t i;
+
+	for (version = 0; version <= 2; version++) {
+		for (i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+			make_bootimg(hdr, version, pages[i], 5700000);
+			CHECK(fit_addr(hdr, TEST_FB_SIZE) ==
+				      TEST_FB_ADDR + pages[i],
+			      "v%u page %u", version, pages[i]);
+			make_bootimg(hdr, version, pages[i],
+				     (uint32_t)TEST_FB_SIZE - pages[i]);
+			CHECK(fit_addr(hdr, TEST_FB_SIZE) ==
+				      TEST_FB_ADDR + pages[i],
+			      "v%u page %u fills the buffer", version,
+			      pages[i]);
+			make_bootimg(hdr, version, pages[i],
+				     (uint32_t)TEST_FB_SIZE - pages[i] + 1);
+			CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR,
+			      "v%u page %u one byte past the buffer", version,
+			      pages[i]);
+			make_bootimg(hdr, version, pages[i], 1);
+			CHECK(fit_addr(hdr, OD_BOOTIMG_HDR_MIN) == TEST_FB_ADDR,
+			      "v%u page %u larger than a short buffer",
+			      version, pages[i]);
+		}
+	}
+
+	make_bootimg(hdr, 0, 2048, 0x1234);
+	CHECK(fit_addr(hdr, 2048 + 0x1234) == TEST_FB_ADDR + 2048,
+	      "kernel ends at the buffer end");
+	CHECK(fit_addr(hdr, 2048 + 0x1233) == TEST_FB_ADDR,
+	      "kernel one byte past the buffer end");
+	CHECK(fit_addr(hdr, OD_BOOTIMG_HDR_MIN) == TEST_FB_ADDR,
+	      "page larger than the buffer");
+	CHECK(fit_addr(hdr, OD_BOOTIMG_HDR_MIN - 1) == TEST_FB_ADDR,
+	      "buffer shorter than the header");
+	CHECK(fit_addr(hdr, 0) == TEST_FB_ADDR, "empty buffer");
+	CHECK(od_bootimg_fit_addr(NULL, TEST_FB_ADDR, TEST_FB_SIZE) ==
+		      TEST_FB_ADDR,
+	      "no buffer");
+
+	make_bootimg(hdr, 0, 2048, 0xffffffffU);
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR,
+	      "kernel_size 0xffffffff");
+	CHECK(fit_addr(hdr, 0xffffffffULL) == TEST_FB_ADDR,
+	      "page + kernel_size past a 4 GiB buffer");
+	CHECK(fit_addr(hdr, 0x100000000ULL + 2047) ==
+		      TEST_FB_ADDR + 2048,
+	      "page + kernel_size inside a large buffer");
+	make_bootimg(hdr, 2, 16384, 0xffffffffU - 16384);
+	CHECK(fit_addr(hdr, 0xffffffffULL) == TEST_FB_ADDR + 16384,
+	      "page + kernel_size fills a 4 GiB - 1 buffer");
+	CHECK(fit_addr(hdr, 0xfffffffeULL) == TEST_FB_ADDR,
+	      "page + kernel_size one byte past a 4 GiB - 2 buffer");
+	make_bootimg(hdr, 2, 16384, 0xffffffffU - 16383);
+	CHECK(fit_addr(hdr, 0xffffffffULL) == TEST_FB_ADDR,
+	      "page + kernel_size is 4 GiB, past a 4 GiB - 1 buffer");
+
+	make_bootimg(hdr, 0, 2048, 0);
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "zero kernel_size");
+
+	for (i = 0; i < sizeof(bad_pages) / sizeof(bad_pages[0]); i++) {
+		make_bootimg(hdr, 0, bad_pages[i], 0x1000);
+		CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR,
+		      "page_size %u", bad_pages[i]);
+	}
+
+	for (i = 0; i < sizeof(bad_versions) / sizeof(bad_versions[0]); i++) {
+		make_bootimg(hdr, bad_versions[i], 4096, 0x1000);
+		CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR,
+		      "header version %u", bad_versions[i]);
+	}
+
+	make_bootimg(hdr, 0, 2048, 0x1000);
+	hdr[7] = '?';
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "bad magic");
+	make_bootimg(hdr, 0, 2048, 0x1000);
+	hdr[0] = 'a';
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "lower-case magic");
+
+	memset(hdr, 0, sizeof(hdr));
+	hdr[0] = 0xd0;
+	hdr[1] = 0x0d;
+	hdr[2] = 0xfe;
+	hdr[3] = 0xed;
+	put_le32(hdr + OD_BOOTIMG_PAGE_SIZE_OFF, 2048);
+	put_le32(hdr + OD_BOOTIMG_KERNEL_SIZE_OFF, 0x1000);
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "raw FIT");
+	memset(hdr, 0, sizeof(hdr));
+	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "zeroed buffer");
+}
+
 int main(void)
 {
 	test_hex32();
@@ -332,6 +458,7 @@ int main(void)
 	test_nand_id();
 	test_oem_token();
 	test_clocks();
+	test_bootimg();
 
 	printf("test_opendot_diag: %lu checks, %lu failures\n", checks,
 	       failures);

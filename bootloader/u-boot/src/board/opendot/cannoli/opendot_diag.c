@@ -245,6 +245,37 @@ bool od_fmt_pstore(char *buf, uint32_t sig, uint32_t start, uint32_t size)
 				(unsigned int)size));
 }
 
+static uint32_t od_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+	       (uint32_t)p[3] << 24;
+}
+
+static bool od_bootimg_page_ok(uint32_t page_size)
+{
+	return page_size == 2048 || page_size == 4096 || page_size == 16384;
+}
+
+uint64_t od_bootimg_fit_addr(const uint8_t *buf, uint64_t buf_addr,
+			     uint64_t buf_size)
+{
+	uint32_t kernel_size;
+	uint32_t page_size;
+
+	if (!buf || buf_size < OD_BOOTIMG_HDR_MIN ||
+	    memcmp(buf, OD_BOOTIMG_MAGIC, OD_BOOTIMG_MAGIC_LEN))
+		return buf_addr;
+
+	kernel_size = od_le32(buf + OD_BOOTIMG_KERNEL_SIZE_OFF);
+	page_size = od_le32(buf + OD_BOOTIMG_PAGE_SIZE_OFF);
+	if (od_le32(buf + OD_BOOTIMG_VERSION_OFF) > OD_BOOTIMG_VERSION_MAX ||
+	    !od_bootimg_page_ok(page_size) || !kernel_size ||
+	    page_size > buf_size || kernel_size > buf_size - page_size)
+		return buf_addr;
+
+	return buf_addr + page_size;
+}
+
 bool od_list_add(char *buf, const char *item, char sep, bool last)
 {
 	size_t len = strlen(buf);

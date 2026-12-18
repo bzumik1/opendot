@@ -101,7 +101,7 @@ export SOURCE_DATE_EPOCH
 
 build() {
 	name=$1
-	fragment=$2
+	shift
 	ub=$work/$name
 	log=$out/$name.log
 
@@ -117,12 +117,12 @@ build() {
 	: >"$ub/.scmversion"
 
 	make -C "$ub" CROSS_COMPILE="$cross" opendot_cannoli_defconfig >"$log" 2>&1
-	if [ -n "$fragment" ]; then
-		for f in $fragment; do
+	if [ $# -gt 0 ]; then
+		for f in "$@"; do
 			cat "$f"
 		done >>"$ub/.config"
 		make -C "$ub" CROSS_COMPILE="$cross" olddefconfig >>"$log" 2>&1
-		for f in $fragment; do
+		for f in "$@"; do
 			grep -v '^$' "$f" | while IFS= read -r line; do
 				grep -qxF "$line" "$ub/.config" ||
 					fail "fragment line not in .config: $line"
@@ -325,31 +325,55 @@ gate_no_el3() {
 	ub=$1
 	bad=$(grep -E '^CONFIG_(ARMV8_PSCI|MT8519_EL3_LINUX|GICV2|GICV3|GICV3_SUPPORT_GIC600|ARMV8_MULTIENTRY|ARMV8_SPIN_TABLE)=y' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: EL3 handoff options: $bad"
-	bad=$("${cross}nm" "$ub/u-boot" | awk '{ print $3 }' | grep -E '^(el3_exception_vectors|psci_setup_vectors|gic_init_secure|gic_init_secure_percpu)$' | tr '\n' ' ' || true)
+	bad=$("${cross}nm" "$ub/u-boot" | awk '{ print $3 }' | grep -E '^(el3_exception_vectors|psci_setup_vectors|gic_init_secure|gic_init_secure_percpu|_u_boot_list_2_cmd_2_opendot_fit_addr)$' | tr '\n' ' ' || true)
 	[ -z "$bad" ] || fail "$ub: EL3 handoff symbols: $bad"
-	echo "no ARMV8_PSCI, no GICv3 secure init, no EL3 vectors"
+	echo "no ARMV8_PSCI, no GICv3 secure init, no EL3 vectors, no opendot_fit_addr"
+}
+
+config_lines() {
+	grep -E '^(CONFIG_[A-Za-z0-9_]+=|# CONFIG_[A-Za-z0-9_]+ is not set$)' "$1/.config" | sort
 }
 
 gate_phase3() {
 	ub=$1
+	base=$2
 	dtb=$ub/u-boot.dtb
-	for s in EXPERT ARMV8_PSCI MT8519_EL3_LINUX GICV3 GICV3_SUPPORT_GIC600 GZIP FIT SHA256 CMD_BOOTM CMD_BOOTI CMD_SETEXPR; do
+	for s in EXPERT ARMV8_PSCI MT8519_EL3_LINUX GICV3 GICV3_SUPPORT_GIC600 GZIP FIT SHA256 CMD_BOOTM CMD_BOOTI; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
-	bad=$(grep -E '^CONFIG_(ARMV8_PSCI_RELOCATE|ARMV8_SECURE_BASE|ARMV8_MULTIENTRY|ARMV8_SPIN_TABLE|ARMV8_SWITCH_TO_EL1|SKIP_LOWLEVEL_INIT|OPTEE_LIB)=' "$ub/.config" || true)
+	bad=$(grep -E '^CONFIG_(ARMV8_PSCI_RELOCATE|ARMV8_SECURE_BASE|ARMV8_MULTIENTRY|ARMV8_SPIN_TABLE|ARMV8_SWITCH_TO_EL1|ARMV8_EA_EL3_FIRST|SKIP_LOWLEVEL_INIT|OPTEE_LIB)=' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	config_lines "$base" >"$work/config-base.txt"
+	config_lines "$ub" >"$work/config-phase3.txt"
+	delta=$({
+		comm -23 "$work/config-base.txt" "$work/config-phase3.txt" | sed 's/^/-/'
+		comm -13 "$work/config-base.txt" "$work/config-phase3.txt" | sed 's/^/+/'
+	} | sort)
+	expected=$(printf '%s\n' \
+		'-# CONFIG_ARMV8_PSCI is not set' \
+		'-# CONFIG_GICV3_SUPPORT_GIC600 is not set' \
+		'+CONFIG_ARMV8_PSCI=y' \
+		'+CONFIG_ARMV8_PSCI_CPUS_PER_CLUSTER=0' \
+		'+CONFIG_ARMV8_PSCI_NR_CPUS=4' \
+		'+CONFIG_GICV3=y' \
+		'+CONFIG_GICV3_SUPPORT_GIC600=y' \
+		'+CONFIG_MT8519_EL3_LINUX=y' | sort)
+	[ "$delta" = "$expected" ] ||
+		fail "$ub: .config differs from $base beyond the EL3 handoff: $(echo "$delta" | tr '\n' ' ')"
 	bootm_len=$(config_hex "$ub" SYS_BOOTM_LEN) || exit 1
 	[ "$((bootm_len))" -ge "$((0x4000000))" ] || fail "$ub: SYS_BOOTM_LEN $bootm_len is below 64 MiB"
 	"${cross}nm" "$ub/u-boot" >"$work/nm-phase3.txt"
 	for s in el3_exception_vectors psci_setup_vectors gic_init_secure gic_init_secure_percpu; do
 		awk -v s="$s" '$3 == s { f = 1 } END { exit !f }' "$work/nm-phase3.txt" || fail "$ub: no $s"
 	done
-	for s in lowlevel_init armv8_switch_to_el2_prep; do
+	for s in lowlevel_init armv8_switch_to_el2_prep psci_update_dt; do
 		awk -v s="$s" '$3 == s && $2 == "T" { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
 			fail "$ub: $s is not the strong MT8519 definition"
 	done
 	grep -aqF /firmware/optee "$ub/u-boot.bin" || fail "$ub: the MT8519 psci_update_dt is not linked"
-	grep -aqF 'setexpr.l od_page *0x%lx' "$ub/u-boot.bin" || fail "$ub: no fastboot_bootcmd for a boot image"
+	awk '$3 == "_u_boot_list_2_cmd_2_opendot_fit_addr" { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
+		fail "$ub: no opendot_fit_addr command"
+	grep -aqF 'opendot_fit_addr; bootm ${od_fit}' "$ub/u-boot.bin" || fail "$ub: no fastboot_bootcmd for a boot image"
 	secure_start=$(symbol "$ub/u-boot" __secure_start)
 	secure_end=$(symbol "$ub/u-boot" __secure_end)
 	[ -n "$secure_start" ] && [ -n "$secure_end" ] || fail "$ub: no secure section symbols"
@@ -357,7 +381,57 @@ gate_phase3() {
 		[ "$((secure_start))" -lt "$((secure_end))" ] ||
 		fail "$ub: secure section [$secure_start, $secure_end) is not page-aligned"
 	! fdtget -l "$dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
-	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside the host's boot image"
+	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
+}
+
+le64_bytes() {
+	i=0
+	while [ "$i" -lt 8 ]; do
+		printf "\\$(printf '%03o' $(($1 >> (i * 8) & 255)))"
+		i=$((i + 1))
+	done
+}
+
+arm64_image() {
+	{
+		le64_bytes 0
+		le64_bytes "$2"
+		le64_bytes 4096
+		le64_bytes "$3"
+		le64_bytes 0
+		le64_bytes 0
+		le64_bytes 0
+		printf 'ARMd\000\000\000\000'
+		head -c 4032 /dev/zero
+	} >"$1"
+}
+
+gate_ram_linux_fit() {
+	ub=$1
+	fit=$work/fit
+	mkdir -p "$fit"
+	tools_path=$ub/tools:$ub/scripts/dtc:$PATH
+	arm64_image "$fit/Image" 0 10
+	PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/ram-linux.itb" >"$fit/log" 2>&1 ||
+		fail "make-ram-linux-fit.sh failed on a valid Image: $(cat "$fit/log")"
+	[ "$(fdtget -t s "$fit/ram-linux.itb" /configurations default)" = conf-1 ] || fail "FIT default is not conf-1"
+	[ "$(fdtget -t x "$fit/ram-linux.itb" /images/kernel-1 load)" = 40200000 ] || fail "FIT kernel load is not 0x40200000"
+	[ "$(fdtget -t s "$fit/ram-linux.itb" /images/kernel-1 compression)" = gzip ] || fail "FIT kernel is not gzip"
+	[ "$(fdtget -t x "$fit/ram-linux.itb" /images/fdt-1 load)" = 46000000 ] || fail "FIT fdt load is not 0x46000000"
+	[ "$(fdtget -t x "$fit/ram-linux.itb" /images/ramdisk-1 load)" = 52000000 ] || fail "FIT ramdisk load is not 0x52000000"
+	for i in kernel-1 fdt-1 ramdisk-1; do
+		[ "$(fdtget -t s "$fit/ram-linux.itb" "/images/$i/hash-1" algo)" = sha256 ] || fail "FIT $i has no sha256"
+	done
+	PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/again.itb" >/dev/null 2>&1 ||
+		fail "make-ram-linux-fit.sh failed on its second run"
+	cmp -s "$fit/ram-linux.itb" "$fit/again.itb" || fail "two FITs from the same inputs differ"
+	for bad in "0x80000 10" "0 2" "0 0"; do
+		set -- $bad
+		arm64_image "$fit/bad" "$1" "$2"
+		! PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/bad" --dtb "$ub/u-boot.dtb" --out "$fit/bad.itb" >/dev/null 2>&1 ||
+			fail "make-ram-linux-fit.sh accepted text_offset $1 flags $2"
+	done
+	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3"
 }
 
 gate_telemetry() {
@@ -449,12 +523,12 @@ gate_read_only() {
 	echo "no forbidden options or driver/command write symbols; MTD/UBI core entry points present (return -EROFS on read-only MTD): ${core:-none}"
 }
 
-build main-a "$fragment_main"
-build main-b "$fragment_main"
+build main-a ${fragment_main:+"$fragment_main"}
+build main-b ${fragment_main:+"$fragment_main"}
 build ram-bringup "$bl/fragments/ram-bringup.config"
 build phase1-usb "$bl/fragments/phase1-usb.config"
 build phase2-ro-ubi "$bl/fragments/phase2-ro-ubi.config"
-build phase3-ram-linux "$bl/fragments/phase2-ro-ubi.config $bl/fragments/phase3-ram-linux.config"
+build phase3-ram-linux "$bl/fragments/phase2-ro-ubi.config" "$bl/fragments/phase3-ram-linux.config"
 
 for v in main-a ram-bringup phase1-usb phase2-ro-ubi phase3-ram-linux; do
 	step "gates $v"
@@ -482,7 +556,8 @@ step "gates phase3-ram-linux USB, NAND, UBI, I2C4 and EL3 handoff"
 gate_usb_dtb "$work/phase3-ram-linux"
 gate_phase2 "$work/phase3-ram-linux" phase3-ram-linux opendot-phase3
 gate_telemetry "$work/phase3-ram-linux"
-gate_phase3 "$work/phase3-ram-linux"
+gate_phase3 "$work/phase3-ram-linux" "$work/phase2-ro-ubi"
+gate_ram_linux_fit "$work/phase3-ram-linux"
 
 grep -qx 'CONFIG_MTK_SPI_NAND=y' "$work/main-a/.config" || fail "main build has no SPI-NAND"
 grep -qx 'CONFIG_MTD_UBI=y' "$work/main-a/.config" || fail "main build has no UBI"

@@ -36,6 +36,7 @@ done
 [ -s "$image" ] || fail "no such Image: $image"
 [ -s "$dtb" ] || fail "no such DTB: $dtb"
 command -v mkimage >/dev/null || fail "mkimage is not installed"
+command -v dtc >/dev/null || fail "dtc is not installed; mkimage -f needs it"
 
 sha256() {
 	if command -v sha256sum >/dev/null; then
@@ -46,12 +47,25 @@ sha256() {
 }
 
 le64() {
-	od -An -tu8 -j "$2" -N8 "$1" | tr -d ' '
+	bytes=$(od -An -v -tu1 -j "$2" -N8 "$1")
+	set -- $bytes
+	[ $# -eq 8 ] || fail "short read of a 64-bit field"
+	v=0
+	shift_bits=0
+	for b; do
+		v=$((v | b << shift_bits))
+		shift_bits=$((shift_bits + 8))
+	done
+	echo "$v"
 }
 
 [ "$(od -An -c -j56 -N4 "$image" | tr -d ' ')" = ARMd ] || fail "$image is not an arm64 Image"
+text_offset=$(le64 "$image" 8)
 image_size=$(le64 "$image" 16)
+flags=$(le64 "$image" 24)
 [ "$image_size" -gt 0 ] || fail "$image has no image_size"
+[ "$text_offset" -eq 0 ] || fail "$image has text_offset $text_offset; booti_setup() would not keep it at $KERNEL_ADDR"
+[ $((flags & 8)) -ne 0 ] || fail "$image has flags $flags without bit 3; booti_setup() would move it to the start of DRAM"
 [ $((KERNEL_ADDR + image_size)) -le $((KERNEL_LIMIT)) ] ||
 	fail "$image needs $image_size B at $KERNEL_ADDR, past $KERNEL_LIMIT"
 [ "$(od -An -tx1 -N4 "$dtb" | tr -d ' ')" = d00dfeed ] || fail "$dtb is not a DTB"
