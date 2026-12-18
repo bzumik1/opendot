@@ -1,0 +1,6 @@
+config BR2_PACKAGE_OPENDOT_MT7663_FIRMWARE
+	bool "opendot-mt7663-firmware"
+	help
+	  MediaTek MT7663 Wi-Fi and Bluetooth firmware
+	  (mt7663pr2h.bin, mt7663_n9_v3.bin) from linux-firmware at a
+	  pinned tag, checked against SHA-256 hashes.
