@@ -26,7 +26,10 @@ start() {
 stop() {
 	printf "Stopping Wi-Fi: "
 	if [ -f "$CONNECT_PID" ]; then
-		kill "$(cat "$CONNECT_PID")" 2> /dev/null
+		pid=$(cat "$CONNECT_PID")
+		if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
+			kill "$pid"
+		fi
 		rm -f "$CONNECT_PID"
 	fi
 	start-stop-daemon -K -q -p /var/run/udhcpc.$IFACE.pid
