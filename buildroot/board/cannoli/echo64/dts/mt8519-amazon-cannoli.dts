@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/include/ "mt8519.dtsi"
+
+/ {
+	model = "Amazon Echo Dot 5th Gen (cannoli)";
+	compatible = "amazon,cannoli", "mediatek,mt8519";
+
+	/* Defined in mt8519-amazon-common.dtsi; listed first only to fix its place in the tree. */
+	fixedregulator@6 { };
+
+	reset_adc: fixedregulator@7 {
+		compatible = "regulator-fixed";
+		regulator-name = "reset_adc";
+		gpio = <&cpld 9 0>;
+		startup-delay-us = <10000>;
+		enable-active-high;
+	};
+
+	sound: sound {
+		compatible = "mediatek,mt8519-mendocino";
+		mediatek,platform = <&afe>;
+		mediatek,etdm2-out-audio-codec = <&max98396>;
+		mediatek,etdm2-out-codec-dai-name = "max98396-aif1";
+		mediatek,etdm2-out-fix-rate = <96000>;
+		mediatek,etdm2-out-fix-channels = <2>;
+		mediatek,etdm2-out-fix-bit-width = <32>;
+		mediatek,etdm1-in-audio-codec = <&ak5704>;
+		mediatek,etdm1-in-codec-dai-name = "ak5704-aif-a";
+		mediatek,etdm1-in-format = "dsp_b";
+		mediatek,etdm1-in-bck-inverse = <1>;
+		mediatek,etdm1-in-mclk-multiplier = <256>;
+		mediatek,etdm1-in-master-clock = <0>;
+		mediatek,etdm1-in-fix-channels = <4>;
+		mediatek,etdm1-in-fix-rate = <96000>;
+		mediatek,etdm1-in-fix-bit-width = <32>;
+		mediatek,etdm2-in-fix-rate = <96000>;
+		mediatek,etdm2-in-fix-channels = <2>;
+		mediatek,etdm2-in-fix-bit-width = <32>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_pins_default>;
+		/* Enabled by cannoli-board-probe once fitted speaker amp and mic ADC are detected */
+		status = "disabled";
+	};
+
+	cannoli_board: cannoli-board {
+		compatible = "amazon,cannoli-board";
+		ring-is31fl3246 = <&is31fl3246>;
+		ring-lp5036 = <&lp5036>;
+		vled-supply = <&led_power>;
+		amp-max98396 = <&max98396>;
+		amp-tas2764 = <&tas2764>;
+		amp-reset-gpios = <&pio 46 0>;
+		adc-ak5704 = <&ak5704>;
+		adc-tlv320adc5140 = <&tlv320adc5140>;
+		adc-reset-supply = <&reset_adc>;
+		sound-card = <&sound>;
+	};
+};
+
+/include/ "mt8519-amazon-common.dtsi"
+
+/* Not wired on this board. */
+/delete-node/ &i2c2;
+/delete-node/ &pwm;
+
+&gpio_keys {
+	action_button: button@2 {
+		debounce-interval = <50>;
+		label = "action";
+		linux,input-type = <1>;
+		linux,code = <138>;
+		gpios = <&pio 41 1>;
+	};
+
+	mute_button: button@3 {
+		debounce-interval = <50>;
+		label = "mute";
+		linux,input-type = <1>;
+		linux,code = <113>;
+		gpios = <&cpld 3 1>;
+	};
+
+	mute_switch: button@4 {
+		debounce-interval = <50>;
+		label = "mute_state";
+		linux,input-type = <5>;
+		linux,code = <14>;
+		gpios = <&cpld 4 1>;
+	};
+};
+
+&pio {
+	sirq_pin: sirq-pin {
+		pins_dat {
+			pinmux = <0x5600>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	i2c4_pin: i2c4-pin {
+		pins_bus {
+			pinmux = <0x401 0x501>;
+			bias-pull-up;
+		};
+	};
+
+	aud_pins_default: audiodefault {
+		pins_cmd_dat {
+			pinmux = <0x5701 0x5801 0x5d01 0x4901 0x4a01 0x4b01 0x4c01 0x3802 0x3902 0x3a02 0x3b02 0x2e00>;
+		};
+		pin_cmd_irq {
+			pinmux = <0x0700>;
+			input-enable;
+		};
+	};
+};
+
+&i2c0 {
+	is31fl3246: is31fl3246@31 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		compatible = "issi,is31fl3246";
+		reg = <0x31>;
+		vled-supply = <&led_power>;
+		regmap-read-cache-disable;
+		status = "disabled";
+
+		led@0 { reg = <0>; label = "ledmod_0"; issi,led-module = <3>; rgb-map = [01 00 02]; };
+		led@1 { reg = <1>; label = "ledmod_1"; issi,led-module = <4>; rgb-map = [01 00 02]; };
+		led@2 { reg = <2>; label = "ledmod_2"; issi,led-module = <5>; rgb-map = [01 00 02]; };
+		led@3 { reg = <3>; label = "ledmod_3"; issi,led-module = <6>; rgb-map = [01 00 02]; };
+		led@4 { reg = <4>; label = "ledmod_4"; issi,led-module = <7>; rgb-map = [01 00 02]; };
+		led@5 { reg = <5>; label = "ledmod_5"; issi,led-module = <8>; rgb-map = [01 00 02]; };
+		led@6 { reg = <6>; label = "ledmod_6"; issi,led-module = <9>; rgb-map = [01 00 02]; };
+		led@7 { reg = <7>; label = "ledmod_7"; issi,led-module = <10>; rgb-map = [01 00 02]; };
+		led@8 { reg = <8>; label = "ledmod_8"; issi,led-module = <11>; rgb-map = [01 00 02]; };
+		led@9 { reg = <9>; label = "ledmod_9"; issi,led-module = <0>; rgb-map = [01 00 02]; };
+		led@10 { reg = <10>; label = "ledmod_10"; issi,led-module = <1>; rgb-map = [01 00 02]; };
+		led@11 { reg = <11>; label = "ledmod_11"; issi,led-module = <2>; rgb-map = [01 00 02]; };
+	};
+
+	lp5036: lp5036@31 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		compatible = "ti,lp5036";
+		reg = <0x31>;
+		vled-supply = <&led_power>;
+		status = "disabled";
+
+		/* Mainline leds-lp50xx binding: PCB wires OUT0=G (2), OUT1=R (1), OUT2=B (3) */
+		multi-led@3  { #address-cells = <1>; #size-cells = <0>; reg = <3>;  color = <9>; label = "lp5036:ledmod_0";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@4  { #address-cells = <1>; #size-cells = <0>; reg = <4>;  color = <9>; label = "lp5036:ledmod_1";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@5  { #address-cells = <1>; #size-cells = <0>; reg = <5>;  color = <9>; label = "lp5036:ledmod_2";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@6  { #address-cells = <1>; #size-cells = <0>; reg = <6>;  color = <9>; label = "lp5036:ledmod_3";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@7  { #address-cells = <1>; #size-cells = <0>; reg = <7>;  color = <9>; label = "lp5036:ledmod_4";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@8  { #address-cells = <1>; #size-cells = <0>; reg = <8>;  color = <9>; label = "lp5036:ledmod_5";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@9  { #address-cells = <1>; #size-cells = <0>; reg = <9>;  color = <9>; label = "lp5036:ledmod_6";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@a  { #address-cells = <1>; #size-cells = <0>; reg = <10>; color = <9>; label = "lp5036:ledmod_7";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@b  { #address-cells = <1>; #size-cells = <0>; reg = <11>; color = <9>; label = "lp5036:ledmod_8";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@0  { #address-cells = <1>; #size-cells = <0>; reg = <0>;  color = <9>; label = "lp5036:ledmod_9";  led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@1  { #address-cells = <1>; #size-cells = <0>; reg = <1>;  color = <9>; label = "lp5036:ledmod_10"; led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+		multi-led@2  { #address-cells = <1>; #size-cells = <0>; reg = <2>;  color = <9>; label = "lp5036:ledmod_11"; led@0 { reg = <0>; color = <2>; }; led@1 { reg = <1>; color = <1>; }; led@2 { reg = <2>; color = <3>; }; };
+	};
+};
+
+&i2c3 {
+	max98396: amplifier@38 {
+		compatible = "adi,max98396";
+		reg = <0x38>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&pio 46 1>;
+		avdd-supply = <&mt6395_vio18>;
+		dvdd-supply = <&mt6395_vio18>;
+		dvddio-supply = <&mt6395_vio18>;
+		status = "disabled";
+	};
+
+	tas2764: amplifier@3e {
+		compatible = "ti,tas2764";
+		reg = <0x3e>;
+		#sound-dai-cells = <0>;
+		/* Mainline tas2764_reset() drives 0 = reset, 1 = active (high = running) */
+		reset-gpios = <&pio 46 0>;
+		status = "disabled";
+	};
+};
+
+&i2c4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4_pin>;
+	status = "okay";
+
+	cpld: cpld@8 {
+		compatible = "amzn,cpld45575";
+		gpio-controller;
+		#gpio-cells = <2>;
+		reg = <0x08>;
+		interrupt-parent = <&pio>;
+		interrupts = <86 3>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sirq_pin>;
+	};
+
+	ak5704: adc@10 {
+		compatible = "akm,ak5704";
+		reg = <0x10>;
+		#sound-dai-cells = <0>;
+		reset-adc-regulator-supply = <&reset_adc>;
+		adc-num = <0>;
+		status = "disabled";
+	};
+
+	tlv320adc5140: adc@4c {
+		compatible = "ti,tlv320adc5140";
+		reg = <0x4c>;
+		#sound-dai-cells = <0>;
+		ti,gpio-config = <10 2>;
+		status = "disabled";
+	};
+
+	tsl2540: light-sensor@39 {
+		compatible = "ams,tsl2540";
+		reg = <0x39>;
+		status = "okay";
+	};
+};
+
+&afe {
+	mediatek,etdm-out-data-modes = <0 1>;
+	mediatek,etdm2-out-force-on;
+	mediatek,etdm2-out-force-format = "i2s";
+	mediatek,etdm2-out-force-rate = <96000>;
+	mediatek,etdm2-out-force-channels = <2>;
+	mediatek,etdm2-out-force-bit-width = <32>;
+	mediatek,etdm1-in-force-on;
+	mediatek,etdm1-in-force-mclk-freq = <24576000>;
+	mediatek,etdm1-in-force-format = "dsp_b";
+	mediatek,etdm1-in-force-bck-inverse;
+	mediatek,etdm1-in-force-rate = <96000>;
+	mediatek,etdm1-in-force-channels = <4>;
+	mediatek,etdm1-in-force-bit-width = <32>;
+	mediatek,etdm1-in-force-master-clock = <0>;
+};
