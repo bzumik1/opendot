@@ -1020,7 +1020,43 @@ Bit 13 thus appears exactly when [3:0] is 0 at a warm reset. The likely source i
 - Vol+ held (Q10), and with it the `key` and M2 paths: no button was pressed.
 - Both FITs corrupt: STOP parks at a prompt that, on the main build, only a power cut ends; checked in the host harness only.
 - The ≥ 200 power cuts during commit, and the rest of the Phase 5 row of section 7.2.
-- Phase 5b: `system_a/b` with the SquashFS rootfs; this run booted only the RO initramfs FIT.
+- Phase 5b: `system_a/b` with the SquashFS rootfs; this run booted only the RO initramfs FIT. **Outcome (section 3.14):** stage 1 reaches `userdata` on both slots.
+
+### 3.14 Phase 5b dual-slot OpenDot OS boot verification (2026-12-18 `[P]`)
+
+Option A of Phase 5b: one run on 2026-12-18, on the USB test unit only, never on `echo1`, with the main `u-boot.bin` of section 3.12 in `uboot_a`. All writes were made in one RAM flasher session as in section 3.13, each through the gated `ubiupdatevol` wrapper (`GATES OK`, then `WROTE` with the readback SHA-256); the volumes first matched the Phase 5a end state and the local backups.
+
+**Images and writes [P].**
+- `system_a` (`ubi0_9`) and `system_b` (`ubi0_10`) ← PR #14's CI `system-cannoli-base.sqfs`, unmodified (6,512,640 B, SHA-256 `f6374f59…`, as in PR #14's `SHA256SUMS`).
+- `boot_b` (`ubi0_8`) and `boot_a` (`ubi0_7`) ← `cannoli-612-phase5b-boot.itb` (5,690,196 B, SHA-256 `9e02a5d6…`): `kernel-1` and `fdt-1` with `mt8519-amazon-cannoli-ro.dtb` and no ramdisk overlay, so the real `stage1/init` of the image runs.
+- `cache` (`ubi0_11`) ← a Design A test record (section 3.13), `a`, seq 1.
+
+`stage1/init` needs the read-only device tree: it reads `/sys/class/mtd/mtd7/flags` and refuses to attach UBI (`mtd7 is writable, refusing to attach UBI`) if `MTD_WRITEABLE` is set, and then checks that `ubi0` is in `ro_mode`. The flasher's device tree, which leaves `mtd7` writable, therefore cannot be used to boot `system_*`.
+
+**Cross-check in U-Boot after a cold power cut [P].** The RAM U-Boot's `mtk-snand` (`ro=1 vols=18 pebs=2027 bad=0`) read `boot_a` and `boot_b` both as `f709a442…0eee4040`, the host-computed hash of the FIT padded with `0xFF` to the 53-LEB volume; `ubi-fit` gave `size=5690196 images=2` for each, `system_a/b` 508 LEBs and `cache` 20 LEBs, and `ab-dryrun` gave `slot=a act=BOOT rec=1 fc=0 fit=ok`.
+
+**Autonomous cold NAND boot of each slot [P].** Power off for 10 s, no loader at power-on; the USB loader was armed 3 s after BL2's USB window had passed, so it caught only the warm reset that `stage1/init` makes with `sysrq b` when it stops. The RAM U-Boot then read the telemetry, and the read-only RAM verify FIT read `/sys/fs/pstore/console-ramoops-0`. Before slot B, a flasher session wrote `cache` ← `b`, seq 2.
+
+| | Slot A (`a`, seq 1) | Slot B (`b`, seq 2) |
+|---|---|---|
+| `nonrst-now` | `0x0000a203` | `0x0000b203` |
+| `prev-stage` / `prev-trail` | `linux` / `ilkKpPxXnNuUdrRb` | `linux` / `ilkKpPxXnNuUdrRb` |
+| pstore size | 18,592 B | 18,761 B |
+| kernel | `6.12.120-echo64`, `PSCIv1.1`, 4 CPUs, `All CPU(s) started at EL2` | same |
+| watchdog | `mtk-wdt` `Watchdog enabled (timeout=31 sec, nowayout=1)`, `opendot-watchdogd: starting` | same |
+| stage 1 | `opendot-stage1: booting system_a` | `opendot-stage1: booting system_b` |
+| UBI | `MTD device 7 is write-protected, attach in read-only mode`, 2027 good PEBs, 0 bad, 0 corrupted | same |
+| `ubiblock` | `block ubiblock0_9: created from ubi0:9(system_a)` | `block ubiblock0_10: created from ubi0:10(system_b)` |
+| SquashFS, overlay, `/sbin/init` | passed, inferred (below) | same |
+| `userdata` | UBIFS `mounted UBI device 0, volume 12, name "userdata", R/O mode` | same |
+| Wi-Fi | `opendot-stage1: copied /mnt/data/misc/wifi/wpa_supplicant.conf` | same |
+| end | `opendot-stage1: no SSH authorized_keys; resetting`, then `sysrq: Resetting` | same |
+
+The kernel logs no line when the SquashFS mounts. That it mounted, with the overlay and an executable `/sbin/init`, is inferred from the order of `stage1/init`: it reaches `userdata` only after all three succeed, and neither `did not mount` nor `has no /sbin/init` appeared.
+
+**Finding.** The stock `userdata`, mounted read-only, already holds `/data/misc/wifi/wpa_supplicant.conf`, which stage 1 copied into the new root. The only thing missing before `switch_root` into the full userspace is an SSH `authorized_keys`, in the image or in one of the `userdata` paths that stage 1 checks.
+
+**End state.** A last flasher session wrote `cache` ← `a`, seq 3; `ab-dryrun` then gave `slot=a act=BOOT rec=3 fc=0 fit=ok`. `boot_a` and `boot_b` hold the Phase 5b FIT, `system_a` and `system_b` the OpenDot SquashFS. Each flasher session ended with `ubidetach`, `sync` and `reboot -f` into the RAM U-Boot, and power was cut only there. The unit is powered off. `uboot_a/b`, `tee*`, `idme_nand`, `persist`, `misc`, `userdata` and `mtd0..mtd6` were not written.
 
 ## 4. Memory map and exception-level contract
 
@@ -1465,6 +1501,12 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - bit 13 of `NONRST_REG2` after a NAND `reboot -f` (`0xE0`), with no effect on Design A.
 - **Open:** Q9 (no kprobes in the kernel); Vol+ held (Q10) and the `key` paths; both FITs corrupt; ≥ 200 power cuts during commit; ≥ 3 runs of each case, the raw NAND diff and the other rows of the Phase 5 gate.
 - **Next:** Phase 5b, `system_a/b` with the SquashFS rootfs and a full OpenDot OS boot.
+
+**Phase 5b status (Option A, section 3.14).** On the USB test unit only; `system_a/b`, `boot_a/b` and `cache` written by the gated RAM flasher.
+- **Done [P]:**
+  - PR #14's unmodified SquashFS in `system_a` and `system_b`, and the Phase 5b FIT (`mt8519-amazon-cannoli-ro.dtb`, no ramdisk overlay) in `boot_a` and `boot_b`, both FITs read back in U-Boot's `mtk-snand` after a cold power cut;
+  - an autonomous cold NAND boot of each slot: `stage1/init`, read-only UBI attach, `ubiblock` and the SquashFS root on `system_a` (`cache` `a`, seq 1) and on `system_b` (`b`, seq 2), each reaching `userdata` and copying the stock Wi-Fi configuration.
+- **Open:** an SSH `authorized_keys` for stage 1; then the post-`switch_root` userspace, `opendot-watchdogd` fed by a healthy system, and SSH, before a full OpenDot OS boot.
 
 ### 7.3 Implementation PRs
 
