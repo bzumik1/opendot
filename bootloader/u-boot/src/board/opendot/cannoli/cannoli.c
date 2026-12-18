@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 
+#include <dm.h>
 #include <env.h>
 #include <errno.h>
 #include <fdt_support.h>
@@ -26,12 +27,13 @@
 #include <linux/mtd/mtd.h>
 #endif
 
-#include "cannoli.h"
-#include "opendot_ab.h"
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 #include <command.h>
-#include "opendot_diag.h"
 #endif
+
+#include "cannoli.h"
+#include "opendot_ab.h"
+#include "opendot_diag.h"
 #include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
@@ -57,6 +59,54 @@ int board_init(void)
 	return 0;
 }
 
+static void od_stage(const char *stage, char mark)
+{
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
+		od_telemetry_stage(stage, mark);
+}
+
+static u32 od_read(ulong addr)
+{
+	return readl((void __iomem *)addr);
+}
+
+bool od_i2c_pwr_ungated(void)
+{
+	return !(od_read(OD_TOP_I2C_SEL) & OD_TOP_I2C_PDN) &&
+	       !(od_read(OD_INFRA_BANK4_STA) & OD_I2C_PWR_GATE);
+}
+
+u32 od_univpll_con1(void)
+{
+	u32 v;
+
+	od_stage("i2c4-pll-read", 'p');
+	v = od_read(OD_UNIVPLL_CON1);
+	od_stage("i2c4-pll-ok", 'P');
+
+	return v;
+}
+
+u32 od_i2c4_main_gate(void)
+{
+	u32 v;
+
+	od_stage("i2c4-gate-read", 'k');
+	v = od_read(OD_I2C4_MAIN_GATE);
+	od_stage("i2c4-gate-ok", 'K');
+
+	return v;
+}
+
+bool od_i2c4_clocks_on(void)
+{
+	return od_i2c_pwr_ungated() &&
+	       !(od_read(OD_INFRA_BANK3_STA) & OD_I2C_DMA_GATE) &&
+	       !(od_i2c4_main_gate() & OD_I2C4_MAIN_GATE_BIT) &&
+	       od_i2c_pwr_hz(od_read(OD_TOP_I2C_SEL), od_univpll_con1()) ==
+		       OD_I2C4_SRC_HZ;
+}
+
 static bool od_volup_held(struct udevice *chip)
 {
 	int v = dm_i2c_reg_read(chip, OD_CPLD_KEYS);
@@ -64,7 +114,27 @@ static bool od_volup_held(struct udevice *chip)
 	return v >= 0 && (v & OD_CPLD_KEY_MASK) == OD_CPLD_VOLUP_ONLY;
 }
 
-static enum od_key od_read_key(void)
+static struct udevice *od_cpld(void)
+{
+	struct udevice *bus;
+	struct udevice *chip;
+	int rc;
+
+	if (!od_i2c4_clocks_on()) {
+		printf("OpenDot: I2C4 clocks off, Vol+ released\n");
+		return NULL;
+	}
+
+	od_stage("i2c4-probe", 'x');
+	rc = uclass_get_device_by_seq(UCLASS_I2C, OD_VOLUP_BUS, &bus);
+	if (!rc)
+		rc = i2c_get_chip(bus, OD_CPLD_ADDR, 1, &chip);
+	od_stage(rc ? "i2c4-failed" : "i2c4-ok", 'X');
+
+	return rc ? NULL : chip;
+}
+
+enum od_key od_read_key(void)
 {
 	struct udevice *chip;
 	ulong start;
@@ -72,7 +142,8 @@ static enum od_key od_read_key(void)
 
 	if (!IS_ENABLED(CONFIG_DM_I2C))
 		return OD_KEY_NONE;
-	if (i2c_get_chip_for_busnum(OD_VOLUP_BUS, OD_CPLD_ADDR, 1, &chip))
+	chip = od_cpld();
+	if (!chip)
 		return OD_KEY_NONE;
 
 	for (i = 0; i < 3; i++) {
@@ -162,7 +233,7 @@ int od_ubi_attach(void)
 	return 0;
 }
 
-static bool od_read_record(struct od_record *rec)
+bool od_read_record(struct od_record *rec)
 {
 	struct ubi_volume_desc *desc;
 	struct od_record copies[2];
@@ -250,7 +321,7 @@ static int od_fit_check(const void *fit, ulong size)
 	return err;
 }
 
-static int od_load_slot(enum od_slot slot)
+int od_load_slot(enum od_slot slot)
 {
 	char name[] = "boot_x";
 	struct ubi_volume_desc *desc;
@@ -342,7 +413,7 @@ int board_late_init(void)
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);
 	printf("OpenDot: EL%u NONRST_REG2 0x%08x WDT_STA 0x%08x\n", in.el,
 	       in.reg, readl((void __iomem *)OD_WDT_STA));
-	if (!usb_diag)
+	if (!usb_diag && in.el != 3)
 		in.key = od_read_key();
 	printf("OpenDot: key %d\n", in.key);
 
@@ -384,14 +455,37 @@ int board_late_init(void)
 	return 0;
 }
 
-int ft_board_setup(void *blob, struct bd_info *bd)
+static int od_enable_watchdog_children(void *blob)
+{
+	static const char *const nodes[] = {
+		OD_WDT_REBOOT_MODE_NODE,
+		OD_WDT_BOOTSTATE_NODE,
+	};
+	int node;
+	int err;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		node = fdt_path_offset(blob, nodes[i]);
+		if (node == -FDT_ERR_NOTFOUND) {
+			printf("OpenDot: %s absent\n", nodes[i]);
+			continue;
+		}
+		if (node < 0)
+			return node;
+		err = fdt_status_okay(blob, node);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static int od_fdt_chosen(void *blob)
 {
 	char slot[2] = { od_slot_letter(od_boot.slot), '\0' };
 	int node;
 	int err;
-
-	if (!od_boot_ready)
-		return 0;
 
 	node = fdt_find_or_add_subnode(blob, 0, "chosen");
 	if (node < 0)
@@ -414,4 +508,27 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 					 PLAIN_VERSION);
 
 	return err;
+}
+
+int ft_board_setup(void *blob, struct bd_info *bd)
+{
+	const bool ram_linux = IS_ENABLED(CONFIG_MT8519_EL3_LINUX) &&
+			       IS_ENABLED(OD_DIAG);
+	int err;
+
+	if (!od_boot_ready && !ram_linux)
+		return 0;
+
+	err = od_enable_watchdog_children(blob);
+	if (err)
+		return err;
+
+	if (od_boot_ready)
+		return od_fdt_chosen(blob);
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+	if (ram_linux)
+		return od_diag_chosen_fixup(blob);
+#endif
+
+	return 0;
 }

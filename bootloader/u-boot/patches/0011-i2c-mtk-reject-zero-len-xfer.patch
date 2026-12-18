@@ -1,0 +1,15 @@
+diff --git a/drivers/i2c/mtk_i2c.c b/drivers/i2c/mtk_i2c.c
+index 2592d40..efafb0f 100644
+--- a/drivers/i2c/mtk_i2c.c
++++ b/drivers/i2c/mtk_i2c.c
+@@ -695,6 +695,10 @@ static int mtk_i2c_transfer(struct udevice *dev, struct i2c_msg *msg,
+ 	uint num_cnt;
+ 	int ret;
+ 
++	for (num_cnt = 0; num_cnt < nmsgs; num_cnt++)
++		if (!(msg + num_cnt)->len)
++			return -EOPNOTSUPP;
++
+ 	priv->auto_restart = true;
+ 	left_num = nmsgs;
+ 	if (mtk_i2c_clk_enable(priv))

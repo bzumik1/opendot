@@ -79,7 +79,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 "$work/test_opendot_ab"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_diag" "$bl/tests/test_opendot_diag.c" \
-	"$bl/src/board/opendot/cannoli/opendot_diag.c"
+	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
 "$work/test_opendot_diag"
 
 step "fetch U-Boot $UBOOT_TAG"
@@ -268,9 +269,43 @@ gate_usb_dtb() {
 	echo "mtu3 peripheral, high-speed, force-vbus, SSUSBX power domain, generic-tphy-v2"
 }
 
+gate_i2c4_dtb() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 compatible)" = mediatek,mt8519-i2c ] ||
+		fail "$ub: i2c4 is not mediatek,mt8519-i2c"
+	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 clock-names)" = "main dma" ] ||
+		fail "$ub: i2c4 clock-names"
+	[ "$(fdtget -t s "$dtb" /aliases i2c4)" = /soc/i2c@11008000 ] || fail "$ub: no i2c4 alias"
+	[ "$(fdtget -t x "$dtb" /soc/i2c@11008000 clocks | cut -d' ' -f1)" = "$(fdtget -t x "$dtb" /oscillator-i2c-pwr phandle)" ] ||
+		fail "$ub: i2c4 main clock is not the i2c_pwr_sel stand-in"
+	[ "$(fdtget -t s "$dtb" /oscillator-i2c-pwr clock-output-names)" = univpll3_d4 ] ||
+		fail "$ub: i2c_pwr_sel stand-in is not univpll3_d4"
+	src_hz=$(sed -n 's/^#define OD_I2C4_SRC_HZ \([0-9][0-9]*\)U$/\1/p' "$ub/board/opendot/cannoli/cannoli.h")
+	[ -n "$src_hz" ] || fail "$ub: no OD_I2C4_SRC_HZ in cannoli.h"
+	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = "$src_hz" ] ||
+		fail "$ub: i2c_pwr_sel stand-in is not OD_I2C4_SRC_HZ ($src_hz Hz)"
+}
+
+gate_main() {
+	ub=$1
+	for s in CLK DM_I2C SYS_I2C_MTK OF_BOARD_SETUP; do
+		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
+	done
+	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD)=y' "$ub/.config" || true)
+	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	gate_i2c4_dtb "$ub"
+	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-main.txt"
+	grep -qx _u_boot_list_2_driver_2_mtk_i2c "$work/nm-main.txt" || fail "$ub: mtk_i2c is not linked"
+	for s in 'OpenDot: I2C4 clocks off, Vol+ released' /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,fail-count; do
+		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
+	done
+	echo "I2C4 with mtk_i2c and the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Vol+ behind the I2C4 clock guard, no CMD_I2C, ft_board_setup enables reboot-mode-opendot and bootstate"
+}
+
 gate_phase1() {
 	ub=$1
-	bad=$(grep -E '^CONFIG_(MTK_SPI_NAND|MTD_UBI|FASTBOOT_FLASH|FASTBOOT_OEM_RUN|FASTBOOT_UUU_SUPPORT)=y' "$ub/.config" || true)
+	bad=$(grep -E '^CONFIG_(MTK_SPI_NAND|MTD_UBI|DM_I2C|SYS_I2C_MTK|FASTBOOT_FLASH|FASTBOOT_OEM_RUN|FASTBOOT_UUU_SUPPORT)=y' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
 	grep -qx '# CONFIG_FASTBOOT_FLASH is not set' "$ub/.config" || fail "$ub: FASTBOOT_FLASH is not explicitly off"
 	for s in USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN; do
@@ -281,7 +316,7 @@ gate_phase1() {
 	[ -z "$bad" ] || fail "$ub: NAND, UBI or fastboot storage symbols: $bad"
 	grep -aq 'opendot-telemetry 1' "$ub/u-boot.bin" || fail "$ub: no telemetry record format in u-boot.bin"
 	! grep -aq 'opendot-phase2' "$ub/u-boot.bin" || fail "$ub: carries the Phase 2 identity"
-	echo "no SPI-NAND, no UBI, no fastboot flash/erase/oem run/UUU, no NAND/UBI/fastboot storage symbols, telemetry linked"
+	echo "no SPI-NAND, no UBI, no I2C, no fastboot flash/erase/oem run/UUU, no NAND/UBI/fastboot storage symbols, telemetry linked"
 }
 
 gate_phase2() {
@@ -307,27 +342,20 @@ gate_phase2() {
 		[ "$s" = "$serial" ] || ! grep -aqF "$s" "$ub/u-boot.bin" ||
 			fail "$ub: carries the identity $s"
 	done
-	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 compatible)" = mediatek,mt8519-i2c ] ||
-		fail "i2c4 is not mediatek,mt8519-i2c"
-	[ "$(fdtget -t s "$dtb" /soc/i2c@11008000 clock-names)" = "main dma" ] ||
-		fail "i2c4 clock-names"
-	[ "$(fdtget -t s "$dtb" /aliases i2c4)" = /soc/i2c@11008000 ] || fail "no i2c4 alias"
-	[ "$(fdtget -t x "$dtb" /soc/i2c@11008000 clocks | cut -d' ' -f1)" = "$(fdtget -t x "$dtb" /oscillator-i2c-pwr phandle)" ] ||
-		fail "i2c4 main clock is not the i2c_pwr_sel stand-in"
-	src_hz=$(sed -n 's/^#define OD_I2C4_SRC_HZ \([0-9][0-9]*\)U$/\1/p' "$ub/board/opendot/cannoli/diag.c")
-	[ -n "$src_hz" ] || fail "$ub: no OD_I2C4_SRC_HZ in diag.c"
-	[ "$(fdtget -t u "$dtb" /oscillator-i2c-pwr clock-frequency)" = "$src_hz" ] ||
-		fail "i2c_pwr_sel stand-in is not OD_I2C4_SRC_HZ ($src_hz Hz)"
+	gate_i2c4_dtb "$ub"
 	echo "fastboot boot-only plus board OEM, no flash/erase/oem run/console/format/UUU, BOOTDELAY=-2 keyed without Ctrl-C, read-only SPI-NAND and UBI without CMD_UBI, I2C4 with the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), $variant identity $serial linked"
 }
 
 gate_no_el3() {
 	ub=$1
+	for s in ab-dryrun ab-chosen opendot-ab; do
+		! grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: carries the Phase 3 hook '$s'"
+	done
 	bad=$(grep -E '^CONFIG_(ARMV8_PSCI|MT8519_EL3_LINUX|GICV2|GICV3|GICV3_SUPPORT_GIC600|ARMV8_MULTIENTRY|ARMV8_SPIN_TABLE)=y' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: EL3 handoff options: $bad"
 	bad=$("${cross}nm" "$ub/u-boot" | awk '{ print $3 }' | grep -E '^(el3_exception_vectors|psci_setup_vectors|gic_init_secure|gic_init_secure_percpu|_u_boot_list_2_cmd_2_opendot_fit_addr)$' | tr '\n' ' ' || true)
 	[ -z "$bad" ] || fail "$ub: EL3 handoff symbols: $bad"
-	echo "no ARMV8_PSCI, no GICv3 secure init, no EL3 vectors, no opendot_fit_addr"
+	echo "no ARMV8_PSCI, no GICv3 secure init, no EL3 vectors, no opendot_fit_addr, no ab-dryrun, ab-chosen or opendot-ab"
 }
 
 config_lines() {
@@ -380,6 +408,10 @@ gate_phase3() {
 	awk '$3 == "_u_boot_list_2_cmd_2_opendot_fit_addr" { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
 		fail "$ub: no opendot_fit_addr command"
 	grep -aqF 'opendot_fit_addr; bootm ${od_fit}' "$ub/u-boot.bin" || fail "$ub: no fastboot_bootcmd for a boot image"
+	grep -qx CONFIG_OF_BOARD_SETUP=y "$ub/.config" || fail "$ub: CONFIG_OF_BOARD_SETUP is not y"
+	for s in ab-dryrun ab-chosen opendot-ab chosen=off ab-dryrun-done /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate; do
+		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
+	done
 	secure_start=$(symbol "$ub/u-boot" __secure_start)
 	secure_end=$(symbol "$ub/u-boot" __secure_end)
 	[ -n "$secure_start" ] && [ -n "$secure_end" ] || fail "$ub: no secure section symbols"
@@ -387,7 +419,7 @@ gate_phase3() {
 		[ "$((secure_start))" -lt "$((secure_end))" ] ||
 		fail "$ub: secure section [$secure_start, $secure_end) is not page-aligned"
 	! fdtget -l "$dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
-	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt without the weak default or fdt_psci, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
+	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt without the weak default or fdt_psci, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, ab-dryrun, ab-chosen and opendot-ab linked, ft_board_setup enables reboot-mode-opendot and bootstate, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
 }
 
 le64_bytes() {
@@ -547,6 +579,9 @@ for v in main-a ram-bringup phase1-usb phase2-ro-ubi phase3-ram-linux; do
 	gate_read_only "$work/$v"
 	[ "$v" = phase3-ram-linux ] || gate_no_el3 "$work/$v"
 done
+
+step "gates main-a I2C4 and Linux DT"
+gate_main "$work/main-a"
 
 step "gates phase1-usb USB"
 gate_usb_dtb "$work/phase1-usb"

@@ -16,6 +16,14 @@ static const char *const od_reason_names[OD_REASON_COUNT] = {
 	[OD_REASON_DIAGNOSTICS] = "diagnostics",
 };
 
+static const char *const od_action_names[] = {
+	[OD_ACTION_DIAGNOSTICS] = "DIAG",
+	[OD_ACTION_MANUAL] = "MANUAL",
+	[OD_ACTION_BOTH_FAILING] = "BOTH",
+	[OD_ACTION_BOOT] = "BOOT",
+	[OD_ACTION_STOP] = "STOP",
+};
+
 static uint32_t od_get_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
@@ -177,7 +185,6 @@ static void od_set(struct od_decision *d, enum od_action action,
 
 void od_decide(const struct od_inputs *in, struct od_decision *d)
 {
-	uint8_t rm = in->reg & OD_REG_MODE_MASK;
 	uint8_t st = (in->reg & OD_REG_STATE_MASK) >> OD_REG_STATE_SHIFT;
 	uint8_t fc = (in->reg & OD_REG_FAIL_MASK) >> OD_REG_FAIL_SHIFT;
 	uint8_t max_fail = OD_MAX_FAIL_DEFAULT;
@@ -223,7 +230,7 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 		fc = od_fail_increment(fc);
 	}
 
-	if (rm == OD_REBOOT_MODE_BOOTLOADER || in->key == OD_KEY_LONG)
+	if (st == OD_STATE_ORDERLY_BOOTLOADER || in->key == OD_KEY_LONG)
 		od_set(d, OD_ACTION_MANUAL, x, false, OD_REASON_MANUAL,
 		       OD_KIND_COMMITTED);
 	else if (in->key == OD_KEY_SHORT)
@@ -283,4 +290,12 @@ const char *od_reason_name(enum od_reason reason)
 		return "unknown";
 
 	return od_reason_names[reason];
+}
+
+const char *od_action_name(enum od_action action)
+{
+	if ((unsigned int)action > OD_ACTION_STOP)
+		return "unknown";
+
+	return od_action_names[action];
 }

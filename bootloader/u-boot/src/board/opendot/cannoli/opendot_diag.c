@@ -389,3 +389,84 @@ uint32_t od_i2c_pwr_hz(uint32_t clk_cfg, uint32_t univpll_con1)
 		return 0;
 	}
 }
+
+bool od_fmt_ab(char *buf, char slot, const char *action, bool record_valid,
+	       uint32_t seq, unsigned int fail_count, int fit_rc)
+{
+	char rec[12] = "none";
+	char fit[16] = "ok";
+
+	if (record_valid)
+		snprintf(rec, sizeof(rec), "%u", (unsigned int)seq);
+	if (fit_rc)
+		snprintf(fit, sizeof(fit), "err:%d", fit_rc);
+
+	return od_fits(snprintf(buf, OD_FB_SIZE,
+				"slot=%c act=%s rec=%s fc=%u fit=%s", slot,
+				action, rec, fail_count, fit));
+}
+
+static bool od_parse_dec(const char *s, size_t len, unsigned int max,
+			 unsigned int *out)
+{
+	unsigned int v = 0;
+	size_t i;
+
+	if (!len || len > 2)
+		return false;
+
+	for (i = 0; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+		v = v * 10 + (unsigned int)(s[i] - '0');
+	}
+	if (v > max)
+		return false;
+	*out = v;
+
+	return true;
+}
+
+bool od_parse_ab_chosen(const char *arg, char *slot, uint8_t *fail_count)
+{
+	unsigned int fc;
+	char letter;
+	size_t n;
+
+	if (!arg)
+		return false;
+
+	arg = od_skip_spaces(arg);
+	n = od_token_len(arg);
+	if (n == 3 && !strncmp(arg, "off", 3)) {
+		if (*od_skip_spaces(arg + n))
+			return false;
+		*slot = '\0';
+		*fail_count = 0;
+		return true;
+	}
+	if (n != 1 || (arg[0] != 'a' && arg[0] != 'b'))
+		return false;
+	letter = arg[0];
+
+	arg = od_skip_spaces(arg + n);
+	n = od_token_len(arg);
+	if (!od_parse_dec(arg, n, OD_AB_FAIL_COUNT_MAX, &fc))
+		return false;
+	if (*od_skip_spaces(arg + n))
+		return false;
+
+	*slot = letter;
+	*fail_count = (uint8_t)fc;
+
+	return true;
+}
+
+bool od_fmt_ab_chosen(char *buf, char slot, uint8_t fail_count)
+{
+	if (!slot)
+		return od_fits(snprintf(buf, OD_FB_SIZE, "chosen=off"));
+
+	return od_fits(snprintf(buf, OD_FB_SIZE, "chosen=%c fc=%u", slot,
+				(unsigned int)fail_count));
+}

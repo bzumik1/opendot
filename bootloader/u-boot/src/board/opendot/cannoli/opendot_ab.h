@@ -31,10 +31,9 @@
 #define OD_REG_FAIL_SHIFT 16
 #define OD_REG_FAIL_MASK 0x000f0000U
 
-#define OD_REBOOT_MODE_BOOTLOADER 3
-
 #define OD_STATE_CLEAN 0x00
 #define OD_STATE_ORDERLY 0xc0
+#define OD_STATE_ORDERLY_BOOTLOADER 0xc1
 
 enum od_slot {
 	OD_SLOT_A = 0,
@@ -119,6 +118,7 @@ enum od_slot od_other(enum od_slot slot);
 void od_decide(const struct od_inputs *in, struct od_decision *out);
 void od_load_failed(struct od_decision *d);
 const char *od_reason_name(enum od_reason reason);
+const char *od_action_name(enum od_action action);
 char od_slot_letter(enum od_slot slot);
 
 #endif

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "opendot_ab.h"
 #include "opendot_diag.h"
 
 static unsigned long checks;
@@ -445,6 +447,147 @@ static void test_bootimg(void)
 	CHECK(fit_addr(hdr, TEST_FB_SIZE) == TEST_FB_ADDR, "zeroed buffer");
 }
 
+static void test_ab_format(void)
+{
+	static const char *const actions[] = { "DIAG", "MANUAL", "BOTH",
+						"BOOT", "STOP", "unknown" };
+	char buf[OD_FB_SIZE];
+	size_t i;
+
+	CHECK(od_fmt_ab(buf, 'a', "BOOT", false, 0, 0, 0) &&
+		      !strcmp(buf, "slot=a act=BOOT rec=none fc=0 fit=ok"),
+	      "ab stock %s", buf);
+	CHECK(od_fmt_ab(buf, 'b', "BOOT", true, 7, 4, -2) &&
+		      !strcmp(buf, "slot=b act=BOOT rec=7 fc=4 fit=err:-2"),
+	      "ab fallback %s", buf);
+	CHECK(od_fmt_ab(buf, 'a', "MANUAL", true, 1, 0, -126) &&
+		      !strcmp(buf, "slot=a act=MANUAL rec=1 fc=0 fit=err:-126"),
+	      "ab manual %s", buf);
+	for (i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
+		CHECK(od_fmt_ab(buf, 'b', actions[i], true, 0xffffffffU, 15,
+				INT_MIN) &&
+			      strlen(buf) <= OD_FB_MAX,
+		      "ab worst case %zu: %s", strlen(buf), buf);
+	}
+}
+
+static struct od_decision dryrun(uint32_t reg, int active, uint8_t flags,
+				 uint32_t seq)
+{
+	struct od_inputs in = { 0 };
+	struct od_decision d;
+
+	in.el = 2;
+	in.reg = reg;
+	in.key = OD_KEY_NONE;
+	if (active >= 0) {
+		in.record_valid = true;
+		in.record.seq = seq;
+		in.record.active_slot = (uint8_t)active;
+		in.record.flags = flags;
+		in.record.max_fail = OD_MAX_FAIL_DEFAULT;
+	}
+	od_decide(&in, &d);
+
+	return d;
+}
+
+static void dryrun_fmt(char *buf, const struct od_decision *d, int fit_rc)
+{
+	od_fmt_ab(buf, od_slot_letter(d->slot), od_action_name(d->action),
+		  d->record_valid, d->seq, d->fail_count, fit_rc);
+}
+
+static void test_ab_dryrun(void)
+{
+	char buf[OD_FB_SIZE];
+	struct od_decision d;
+
+	d = dryrun(0x00000003U, -1, 0, 0);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=a act=BOOT rec=none fc=0 fit=ok"),
+	      "stock Fire OS, BL2 reboot mode 3: %s", buf);
+
+	d = dryrun(0x0000c103U, -1, 0, 0);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=a act=MANUAL rec=none fc=0 fit=ok"),
+	      "reboot bootloader from OpenDot Linux: %s", buf);
+
+	d = dryrun(0x0000c100U, OD_SLOT_B, 0x07, 9);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=b act=MANUAL rec=9 fc=0 fit=ok"),
+	      "reboot bootloader without reboot mode 3: %s", buf);
+
+	d = dryrun(0x0000c003U, -1, 0, 0);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=a act=BOOT rec=none fc=0 fit=ok"),
+	      "plain reboot with reboot mode 3 left by BL2: %s", buf);
+
+	d = dryrun(0x0003a203U, OD_SLOT_A, 0x07, 42);
+	dryrun_fmt(buf, &d, -2);
+	CHECK(!strcmp(buf, "slot=b act=BOOT rec=42 fc=4 fit=err:-2"),
+	      "reboot mode 3 keeps F2: %s", buf);
+
+	d = dryrun(0x0005a203U, OD_SLOT_A, 0x07, 42);
+	dryrun_fmt(buf, &d, 0);
+	CHECK(!strcmp(buf, "slot=b act=BOTH rec=42 fc=6 fit=ok"),
+	      "reboot mode 3 keeps F1: %s", buf);
+}
+
+static void test_ab_chosen(void)
+{
+	static const char *const bad[] = {
+		"", " ", "a", "b", "c 1", "A 1", "ab 1", "a -1", "a +1",
+		"a 16", "a 100", "a 1 2", "a 1x", "a x", "off 1", "offx",
+		"of", "a\t1",
+	};
+	const char *arg = NULL;
+	char buf[OD_FB_SIZE];
+	uint8_t fc = 99;
+	char slot = 'x';
+	size_t i;
+
+	CHECK(od_parse_ab_chosen("a 0", &slot, &fc) && slot == 'a' && fc == 0,
+	      "a 0");
+	CHECK(od_parse_ab_chosen(" b 15 ", &slot, &fc) && slot == 'b' &&
+		      fc == 15,
+	      "b 15");
+	CHECK(od_parse_ab_chosen("a 07", &slot, &fc) && slot == 'a' && fc == 7,
+	      "a 07");
+	CHECK(od_parse_ab_chosen("  off", &slot, &fc) && slot == '\0' &&
+		      fc == 0,
+	      "off");
+	CHECK(!od_parse_ab_chosen(NULL, &slot, &fc), "null");
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		slot = 'x';
+		fc = 99;
+		CHECK(!od_parse_ab_chosen(bad[i], &slot, &fc) && slot == 'x' &&
+			      fc == 99,
+		      "rejects '%s'", bad[i]);
+	}
+
+	CHECK(od_oem_token("ab-chosen b 3", "ab-chosen", &arg) &&
+		      od_parse_ab_chosen(arg, &slot, &fc) && slot == 'b' &&
+		      fc == 3,
+	      "ab-chosen through the token parser");
+	CHECK(od_oem_token("ab-chosen", "ab-chosen", &arg) &&
+		      !od_parse_ab_chosen(arg, &slot, &fc),
+	      "ab-chosen without arguments");
+	CHECK(!od_oem_token("ab-chosenx a 1", "ab-chosen", &arg),
+	      "longer token");
+	CHECK(od_oem_token("ab-dryrun", "ab-dryrun", &arg) && od_no_args(arg),
+	      "ab-dryrun takes no argument");
+	CHECK(od_oem_token("ab-dryrun x", "ab-dryrun", &arg) && !od_no_args(arg),
+	      "ab-dryrun rejects an argument");
+
+	CHECK(od_fmt_ab_chosen(buf, 'a', 3) && !strcmp(buf, "chosen=a fc=3"),
+	      "chosen a %s", buf);
+	CHECK(od_fmt_ab_chosen(buf, 'b', 15) && !strcmp(buf, "chosen=b fc=15"),
+	      "chosen b %s", buf);
+	CHECK(od_fmt_ab_chosen(buf, '\0', 0) && !strcmp(buf, "chosen=off"),
+	      "chosen off %s", buf);
+}
+
 int main(void)
 {
 	test_hex32();
@@ -459,6 +602,9 @@ int main(void)
 	test_oem_token();
 	test_clocks();
 	test_bootimg();
+	test_ab_format();
+	test_ab_dryrun();
+	test_ab_chosen();
 
 	printf("test_opendot_diag: %lu checks, %lu failures\n", checks,
 	       failures);

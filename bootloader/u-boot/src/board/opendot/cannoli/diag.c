@@ -5,6 +5,7 @@
 #include <dm.h>
 #include <errno.h>
 #include <fastboot.h>
+#include <fdt_support.h>
 #include <i2c.h>
 #include <image.h>
 #include <malloc.h>
@@ -33,23 +34,10 @@
 
 DECLARE_GLOBAL_DATA_PTR;
 
-#define OD_TOPCKGEN 0x10000000UL
-#define OD_INFRACFG_AO 0x10001000UL
 #define OD_TOP_NFI_SEL (OD_TOPCKGEN + 0x0b0)
-#define OD_TOP_I2C_SEL (OD_TOPCKGEN + 0x0d0)
-#define OD_INFRA_BANK3_STA (OD_INFRACFG_AO + 0x094)
-#define OD_INFRA_BANK4_STA (OD_INFRACFG_AO + 0x0ac)
 #define OD_INFRA_BANK6_STA (OD_INFRACFG_AO + 0x0d8)
-#define OD_APMIXEDSYS 0x1000c000UL
-#define OD_UNIVPLL_CON1 (OD_APMIXEDSYS + 0x20c)
-#define OD_I2C4_MAIN_GATE 0x11009e00UL
-#define OD_I2C4_MAIN_GATE_BIT BIT(1)
-#define OD_I2C4_SRC_HZ 124800000U
 #define OD_NAND_GATES 0x0001000eU
 #define OD_TOP_NFI_PDN (BIT(7) | BIT(15))
-#define OD_TOP_I2C_PDN BIT(7)
-#define OD_I2C_PWR_GATE BIT(5)
-#define OD_I2C_DMA_GATE BIT(18)
 #define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG 0x10007020UL
 #define OD_NONRST_REG2 0x10007024UL
@@ -622,43 +610,6 @@ static int od_gv_ubi_fitimgs(const char *param, char *out)
 	return 0;
 }
 
-static bool od_i2c_pwr_ungated(void)
-{
-	return !(od_read(OD_TOP_I2C_SEL) & OD_TOP_I2C_PDN) &&
-	       !(od_read(OD_INFRA_BANK4_STA) & OD_I2C_PWR_GATE);
-}
-
-static u32 od_univpll_con1(void)
-{
-	u32 v;
-
-	od_telemetry_stage("i2c4-pll-read", 'p');
-	v = od_read(OD_UNIVPLL_CON1);
-	od_telemetry_stage("i2c4-pll-ok", 'P');
-
-	return v;
-}
-
-static u32 od_i2c4_main_gate(void)
-{
-	u32 v;
-
-	od_telemetry_stage("i2c4-gate-read", 'k');
-	v = od_read(OD_I2C4_MAIN_GATE);
-	od_telemetry_stage("i2c4-gate-ok", 'K');
-
-	return v;
-}
-
-static bool od_i2c4_clocks_on(void)
-{
-	return od_i2c_pwr_ungated() &&
-	       !(od_read(OD_INFRA_BANK3_STA) & OD_I2C_DMA_GATE) &&
-	       !(od_i2c4_main_gate() & OD_I2C4_MAIN_GATE_BIT) &&
-	       od_i2c_pwr_hz(od_read(OD_TOP_I2C_SEL), od_univpll_con1()) ==
-		       OD_I2C4_SRC_HZ;
-}
-
 static int od_gv_i2c4_clk(const char *param, char *out)
 {
 	char main_gate[12] = "gated";
@@ -792,6 +743,44 @@ static int od_gv_oem(const char *param, char *out)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+struct od_ab_chosen {
+	char slot;
+	u8 fail_count;
+};
+
+static struct od_ab_chosen od_chosen;
+static char od_ab[OD_FB_SIZE];
+
+static int od_gv_ab(const char *param, char *out)
+{
+	strlcpy(out, od_ab[0] ? od_ab : "-", OD_FB_SIZE);
+
+	return 0;
+}
+
+int od_diag_chosen_fixup(void *blob)
+{
+	char slot[2] = { od_chosen.slot, '\0' };
+	int node;
+	int err;
+
+	if (!od_chosen.slot)
+		return 0;
+
+	node = fdt_find_or_add_subnode(blob, 0, "chosen");
+	if (node < 0)
+		return node;
+
+	err = fdt_setprop_string(blob, node, "opendot,slot", slot);
+	if (!err)
+		err = fdt_setprop_u32(blob, node, "opendot,fail-count",
+				      od_chosen.fail_count);
+
+	return err;
+}
+#endif
+
 struct od_handler {
 	const char *name;
 	int (*run)(const char *param, char *out);
@@ -816,6 +805,9 @@ static const struct od_handler od_getvars[] = {
 	{ "opendot-pstore", od_gv_pstore },
 	{ "opendot-log", od_gv_log },
 	{ "opendot-oem", od_gv_oem },
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+	{ "opendot-ab", od_gv_ab },
+#endif
 };
 
 static void od_respond(int rc, const char *out, char *response)
@@ -932,11 +924,64 @@ static int od_oem_wdt_timeout(const char *arg, char *out)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+static int od_oem_ab_dryrun(const char *arg, char *out)
+{
+	struct od_inputs in = { 0 };
+	struct od_decision d;
+	int fit_rc;
+	int rc;
+
+	od_ab[0] = '\0';
+	if (!od_no_args(arg))
+		return od_err(out, "usage", -EINVAL);
+
+	rc = od_ubi_ready();
+	if (rc)
+		return od_err(out, "ubi", rc);
+
+	od_telemetry_stage("ab-dryrun", 'd');
+	in.el = 2;
+	in.reg = od_read(OD_NONRST_REG2);
+	in.key = od_read_key();
+	in.record_valid = od_read_record(&in.record);
+	od_decide(&in, &d);
+	od.fit_size = 0;
+	fit_rc = od_load_slot(d.slot);
+	od_telemetry_stage("ab-dryrun-done", 'D');
+
+	od_fmt_ab(od_ab, od_slot_letter(d.slot), od_action_name(d.action),
+		  d.record_valid, d.seq, d.fail_count, fit_rc);
+	strlcpy(out, od_ab, OD_FB_SIZE);
+
+	return 0;
+}
+
+static int od_oem_ab_chosen(const char *arg, char *out)
+{
+	char slot;
+	u8 fail_count;
+
+	if (!od_parse_ab_chosen(arg, &slot, &fail_count))
+		return od_err(out, "usage", -EINVAL);
+
+	od_chosen.slot = slot;
+	od_chosen.fail_count = fail_count;
+	od_fmt_ab_chosen(out, slot, fail_count);
+
+	return 0;
+}
+#endif
+
 static const struct od_handler od_oems[] = {
 	{ "nand-probe", od_oem_nand_probe },
 	{ "ubi-attach", od_oem_ubi_attach },
 	{ "nonrst-set", od_oem_nonrst_set },
 	{ "wdt-timeout", od_oem_wdt_timeout },
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+	{ "ab-dryrun", od_oem_ab_dryrun },
+	{ "ab-chosen", od_oem_ab_chosen },
+#endif
 };
 
 void fastboot_oem_board(char *cmd_parameter, void *data, u32 size,

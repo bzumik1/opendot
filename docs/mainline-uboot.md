@@ -256,6 +256,9 @@ CONFIG_WATCHDOG_TIMEOUT_MSECS=15000
 CONFIG_SYSRESET=y
 CONFIG_SYSRESET_WATCHDOG=y
 CONFIG_NO_NET=y
+CONFIG_CLK=y
+CONFIG_DM_I2C=y
+CONFIG_SYS_I2C_MTK=y
 # CONFIG_EFI_LOADER is not set
 # CONFIG_BOOTSTD is not set
 # CONFIG_TOOLS_MKEFICAPSULE is not set
@@ -263,7 +266,7 @@ CONFIG_NO_NET=y
 
 - **`LINUX_KERNEL_IMAGE_HEADER`** is a hidden bool, so `TARGET_MT8519` selects it. The 64-byte arm64 `Image` header starts at `_start` (`0x44e00000`), and its first word is a `b` past the header into U-Boot's startup code (`reset`), so the same `u-boot.bin` also works when BL2 jumps straight to `0x44e00000` [A, checked in Phase 0 by decoding that branch].
 - **Size budget:** at most 921,600 B (900 KiB). The stock 8349 payload is 988,520 B, inside a 991,232 B FIT, inside the 1,032,192 B volume [S]. Estimated sizes (not measured): 380–480 KiB in Phase 1, 450–560 KiB in Phase 2, 550–700 KiB in Phase 3.
-- **Phase 2 adds:** `CLK`, `PINCTRL`, `PINCONF`, `PINCTRL_MT8519`, `DM_I2C`, `SYS_I2C_MTK`.
+- **Phase 2 adds:** `PINCTRL`, `PINCONF`, `PINCTRL_MT8519`. `CLK`, `DM_I2C` and `SYS_I2C_MTK` are in the defconfig since Phase 3 PR C, for the guarded Vol+ read of the main build (section 3.10).
 - **`fragments/dev.config`:** `CMD_UBI`, `CMD_PSTORE` and a UART prompt (`BOOTDELAY=2`). UBI stays read-only through all five layers of section 5.2.
 - **`fragments/fastboot.config`** (Phase 3): `POWER_DOMAIN`, `PHY`, `PHY_MTK_TPHY`, `USB`, `DM_USB_GADGET`, `USB_MTU3`, `USB_GADGET`, `USB_FUNCTION_FASTBOOT`, `CMD_FASTBOOT`, `FASTBOOT_BUF_ADDR=0x48200000`. **Never** `FASTBOOT_FLASH`. The RAM-only `fragments/phase1-usb.config` (section 3.7) already carries the same USB set, with its buffer at `0x47000000`.
 - **Never in any build:** `ENV_IS_IN_UBI`, `ENV_IS_IN_MTD`, `CMD_SAVEENV`, `BOOTCOUNT_ENV`, `CMD_NAND`, `CMD_MTD`, `MTD_UBI_FASTMAP`, `FASTBOOT_FLASH`, `MTK_SPI_NAND_WRITE`.
@@ -382,7 +385,7 @@ The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boo
 - `src/board/opendot/cannoli/telemetry.c` and `telemetry.h`: built only with `USB_FUNCTION_FASTBOOT`. The other two builds do not link them. `telemetry.c` also adds the `opendot_telem` command that `bootcmd` uses to mark stages `c` and `f`.
 
 **Read-only by construction.**
-- The fragment turns off `MTK_SPI_NAND` and `MTD_UBI`, as `ram-bringup.config` does. The board code then only logs the decision it would take.
+- The fragment turns off `MTK_SPI_NAND` and `MTD_UBI`, as `ram-bringup.config` does. The board code then only logs the decision it would take. Since Phase 3 PR C it also turns off `DM_I2C` and `SYS_I2C_MTK`, which the defconfig now enables (section 3.10), so the Phase 1 build still links no I2C code; a gate checks it.
 - `USB` selects `BLK`, which makes `FASTBOOT_FLASH` visible, so the fragment pins it with `# CONFIG_FASTBOOT_FLASH is not set`. Without it, the `flash` and `erase` commands are absent and `getvar partition-*` does not exist.
 - `reboot-bootloader`, `reboot-fastboot` and `reboot-recovery` fail before any write, because there is no flash block device for a BCB.
 - `set_active` is a no-op.
@@ -550,10 +553,11 @@ What the values show:
 
 **Files.**
 - `fragments/phase2-ro-ubi.config`: the Phase 1 USB lines, plus `MTK_SPI_NAND`, `MTD_UBI` (no fastmap, no `CMD_UBI`), `SHA256`, `DM_I2C`, `SYS_I2C_MTK` (no `CMD_I2C`), `FASTBOOT_OEM_BOARD` and `CONSOLE_RECORD` (no `CONSOLE_RECORD_INIT_F`).
-- `dts/mt8519-cannoli-phase2.dts`: includes `mt8519-cannoli-usb.dts`, adds the fixed 124.8 MHz clock `oscillator-i2c-pwr` (`univpll3_d4`, the `i2c_pwr_sel` stand-in) and gives `i2c4` the clocks `main` (that stand-in) and `dma` (`clk26m`, whose rate U-Boot never reads) and `clock-frequency = <100000>`.
-- `src/board/opendot/cannoli/diag.c`: the lazy probes and the fastboot handlers. The board `Makefile` builds it, and defines `OD_DIAG`, only when `USB_FUNCTION_FASTBOOT`, `FASTBOOT_OEM_BOARD`, `MTD_UBI`, `DM_I2C`, `SHA256`, `CONSOLE_RECORD`, `WDT` and `CYCLIC` are all `y`; otherwise upstream's weak `fastboot_oem_board()` stays and the build still links. `opendot_diag.c`/`.h`: the parsers, the trail helper and the response formatters, built into both USB builds and for the host, and tested by `tests/test_opendot_diag.c`. `cannoli.h`: what `cannoli.c` and `diag.c` share.
+- `dts/mt8519-cannoli-phase2.dts`: includes `mt8519-cannoli-usb.dts`. The fixed 124.8 MHz clock `oscillator-i2c-pwr` (`univpll3_d4`, the `i2c_pwr_sel` stand-in) and the `i2c4` clocks `main` (that stand-in) and `dma` (`clk26m`, whose rate U-Boot never reads) and `clock-frequency = <100000>` were added here first; since Phase 3 PR C they are in `mt8519-cannoli.dts`, so every build has them (section 3.10).
+- `src/board/opendot/cannoli/diag.c`: the lazy probes and the fastboot handlers. The board `Makefile` builds it, and defines `OD_DIAG`, only when `USB_FUNCTION_FASTBOOT`, `FASTBOOT_OEM_BOARD`, `MTD_UBI`, `DM_I2C`, `SHA256`, `CONSOLE_RECORD`, `WDT` and `CYCLIC` are all `y`; otherwise upstream's weak `fastboot_oem_board()` stays and the build still links. `opendot_diag.c`/`.h`: the parsers, the trail helper and the response formatters, built into both USB builds (since Phase 3 PR C into every build, for the I2C4 rate) and for the host, and tested by `tests/test_opendot_diag.c`. `cannoli.h`: what `cannoli.c` and `diag.c` share, including, since Phase 3 PR C, the I2C4 clock guard and its register addresses, which moved from `diag.c` to `cannoli.c` (section 3.10).
 - Patch `0007`: a weak `fastboot_board_getvar()` that `fastboot_getvar()` calls for a variable it does not know. Upstream has a board hook for `oem` (`FASTBOOT_OEM_BOARD`) but none for `getvar`.
 - Patch `0008`: `mediatek,mt8519-i2c` in `mtk_i2c.c` with the data of section 2.1, checked against echo64's Linux patch 0004 in section 2.3.
+- Patch `0011` (Phase 3 PR C, section 3.10): `mtk_i2c_transfer()` refuses a message with `len == 0`.
 - Patch `0009`: `MT29F4G01ABBFD` (`2c 35`) in `mtk-snand-ids.c` (section 2.2). It is in every build, because every build applies all patches; the main and `phase2-ro-ubi` builds, which enable `MTK_SPI_NAND`, are gated on the model name in `u-boot.bin`.
 
 **Lazy probing.** USB fastboot must come up even if a new driver hangs:
@@ -611,7 +615,7 @@ The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only r
 | `opendot-ubi-fitdesc:<vol>` | the root `description`, cut to 59 characters, non-printable characters as `?` | cached FIT |
 | `opendot-ubi-fitimgs:<vol>` | the `/images` node names, comma-separated, ` +<n>` for names that did not fit | cached FIT |
 | `opendot-i2c4-clk` | topckgen `0x0D0`, infracfg_ao `0x0AC` and `0x094`, then `0x11009E00` (Q10), or `gated` in its place when `0x0D0` bit 7 or `0x0AC` bit 5 is set, then `univpll` `CON1` (`0x1000C20C`); `0x11009E00` is read between stages `k` and `K`, `CON1` between `p` and `P` | registers only |
-| `opendot-i2c4-scan` | the 7-bit addresses from `0x08` to `0x77` that acknowledge a zero-length write (address only, no data byte), or `none` | probes I2C4 |
+| `opendot-i2c4-scan` | the 7-bit addresses from `0x08` to `0x77` that acknowledge a zero-length write (address only, no data byte), or `none`. With patch `0011` every zero-length message fails with `-EOPNOTSUPP` before the controller is started, so the scan answers `none` | probes I2C4 |
 | `opendot-volplus` | `reg=0x.. volup=<0 or 1> voldown=<0 or 1>` from the CPLD (`0x08`, register `0xF0`, active-low) | probes I2C4 |
 | `opendot-nonrst-now` | `WDT_STA`, `NONRST_REG` and `NONRST_REG2` as they read now | registers only |
 | `opendot-log`, `opendot-log:<n>` | `op=<step> lines=<n> dropped=<n> ovf=<0 or 1>`, or line `n` of the console output of the last NAND probe or UBI attach. `CONSOLE_RECORD` is on only during those steps. `ovf=1`: the 16 KiB record buffer filled, so the lines are the first ones and the rest were not recorded | — |
@@ -624,7 +628,7 @@ The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only r
 - the trail holds 31 letters. When it is full, the oldest letters go: the trail becomes `+` and the newest 30 letters, so a long bench session still ends in its last marks;
 - the record also keeps `prev_stage`, the `stage` of the previous boot's record, and `fastboot getvar opendot-prev-stage` answers it (`-` with no valid previous record). After a hang, it names the step that never finished even when the trail had rolled.
 
-**I2C4.** Mainline `mtk_i2c` with patch `0008`. The driver needs a `main` and a `dma` clock handle; the DT points them at fixed clocks, so the clock framework writes nothing. `main` is the 124.8 MHz `univpll3_d4` stand-in, used only after the guard above has computed the same rate from the hardware; `mtk_i2c` divides it by 4 to 31.2 MHz; `mtk_i2c_calculate_speed()` needs `opt_div` = 15.6 MHz / 100 kHz = 156 = 3 × 52, so it picks sample count 3 and step count 52 (register values 2 and 51) and reaches 100 kHz exactly. Run 1 had pointed `main` at the 26 MHz `clk26m` and refused the bus. The real I2C clocks stay for the Phase 3 clock driver. The pinmux of pins 4 and 5 is not read, because the GPIO base is not verified yet [A]. In Run 2, `opendot-i2c4-scan` reset the SoC; the cause is a zero-length probe that makes `mtk_i2c` clean the cache line at address 0, which U-Boot does not map on MT8519 (Run 2, below).
+**I2C4.** Mainline `mtk_i2c` with patch `0008`. The driver needs a `main` and a `dma` clock handle; the DT points them at fixed clocks, so the clock framework writes nothing. `main` is the 124.8 MHz `univpll3_d4` stand-in, used only after the guard above has computed the same rate from the hardware; `mtk_i2c` divides it by 4 to 31.2 MHz; `mtk_i2c_calculate_speed()` needs `opt_div` = 15.6 MHz / 100 kHz = 156 = 3 × 52, so it picks sample count 3 and step count 52 (register values 2 and 51) and reaches 100 kHz exactly. Run 1 had pointed `main` at the 26 MHz `clk26m` and refused the bus. The real I2C clocks stay for the Phase 3 clock driver. The pinmux of pins 4 and 5 is not read, because the GPIO base is not verified yet [A]. In Run 2, `opendot-i2c4-scan` reset the SoC; the cause is a zero-length probe that makes `mtk_i2c` clean the cache line at address 0, which U-Boot does not map on MT8519 (Run 2, below). Patch `0011` (section 3.10) now refuses that message.
 
 **Identity.** `opendot-build` is `phase2-ro-ubi <U-Boot version>`, `serialno` is `opendot-phase2`, `product` is `cannoli`, VID/PID `18d1:4ee0`.
 
@@ -632,7 +636,7 @@ The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only r
 - every gate the Phase 1 USB build passes (entry, size, DT with the five USB nodes and the 8 read-only partitions, memory, read-only, USB DT, telemetry);
 - `FASTBOOT_FLASH`, `FASTBOOT_OEM_RUN`, `FASTBOOT_UUU_SUPPORT`, `FASTBOOT_CMD_OEM_FORMAT`/`PARTCONF`/`BOOTBUS`/`CONSOLE`, `CONSOLE_RECORD_INIT_F`, `CMD_I2C` and `AUTOBOOT_KEYED_CTRLC` are not `y`; `# CONFIG_FASTBOOT_FLASH is not set`, `BOOTDELAY=-2` and `AUTOBOOT_KEYED=y` are present; the fastboot, USB, `FASTBOOT_OEM_BOARD`, `MTK_SPI_NAND`, `MTD_UBI`, `SHA256`, `DM_I2C`, `SYS_I2C_MTK` and `CONSOLE_RECORD` options are `y`;
 - no fastboot storage back-end symbol; the Phase 2 identity and handler names are in `u-boot.bin`, the Phase 1 identity is not (and the Phase 1 build carries no Phase 2 identity);
-- `i2c@11008000` is `mediatek,mt8519-i2c` with clocks `main dma`, alias `i2c4` points at it, its `main` clock is `/oscillator-i2c-pwr`, and that clock's rate is the `OD_I2C4_SRC_HZ` of `diag.c`, which the gate reads from the copied source;
+- `i2c@11008000` is `mediatek,mt8519-i2c` with clocks `main dma`, alias `i2c4` points at it, its `main` clock is `/oscillator-i2c-pwr` (`univpll3_d4`), and that clock's rate is the `OD_I2C4_SRC_HZ` of `cannoli.h` (of `diag.c` before Phase 3 PR C), which the gate reads from the copied source;
 - the main and `phase2-ro-ubi` `u-boot.bin` contain `MT29F4G01ABBFD` (patch `0009`);
 - `SHA256SUMS` lists `u-boot-phase2-ro-ubi.bin`, its `.dtb` and its `.config`.
 
@@ -714,7 +718,7 @@ The `reboot` path was the model: `rx_handler_command()` queues `OKAY` and only r
 
 **Run 3 checks** (needs the I2C4 fix above):
 1. Arm the loader, then `opendot-volplus` with Vol+ held, then with Vol− held; it sends no zero-length message, so it can also run before the fix. The released reading is done (`reg=0x1e`, Q10 follow-up above).
-2. With the fix and the loader armed, `opendot-i2c4-scan`. If the SoC resets again, read `opendot-prev-trail` and `opendot-prev-stage` in the RAM boot that follows.
+2. With patch `0011` and the loader armed, `opendot-i2c4-scan`: it must answer `none` without a reset. A scan that finds devices would need one-byte reads instead of zero-length probes; none is planned. If the SoC resets anyway, read `opendot-prev-trail` and `opendot-prev-stage` in the RAM boot that follows.
 3. The open criteria of gate 2 (section 7.2).
 
 ### 3.9 Phase 3 RAM Linux build (`phase3-ram-linux`)
@@ -772,7 +776,7 @@ At EL2 or EL1 it returns 0 and changes nothing. Without PSCI the kernel resets t
 - Its `.config` differs from that of `phase2-ro-ubi` in exactly these lines, so `EXPERT` or a new `select` cannot flip another default unnoticed (`EXPERT` is already `y` in `phase2-ro-ubi`): `# CONFIG_ARMV8_PSCI is not set` and `# CONFIG_GICV3_SUPPORT_GIC600 is not set` go, and `CONFIG_ARMV8_PSCI=y`, `CONFIG_ARMV8_PSCI_CPUS_PER_CLUSTER=0`, `CONFIG_ARMV8_PSCI_NR_CPUS=4`, `CONFIG_GICV3=y`, `CONFIG_GICV3_SUPPORT_GIC600=y` and `CONFIG_MT8519_EL3_LINUX=y` come.
 - `el3_exception_vectors`, `psci_setup_vectors`, `gic_init_secure` and `gic_init_secure_percpu` are linked; `lowlevel_init` and `armv8_switch_to_el2_prep` are the strong (`T`) MT8519 symbols; `psci_update_dt` is not weak, neither `fdt_psci` nor its `couldn't find /cpus` string is linked, and `/firmware/optee` is in `u-boot.bin` (with `CONFIG_LTO`, GCC may inline or localize the strong `psci_update_dt()`, so its symbol type proves nothing); the `opendot_fit_addr` command is linked and `opendot_fit_addr; bootm ${od_fit}` is in `u-boot.bin`; `__secure_start` and `__secure_end` are page-aligned; the control DTB has no `/signature`.
 - `make-ram-linux-fit.sh` runs with the `mkimage` of this build on a 4 KiB synthetic arm64 `Image` and `u-boot-phase3-ram-linux.dtb`: the FIT has `conf-1`, a gzip kernel at `0x40200000`, the DTB at `0x46000000`, the ramdisk at `0x52000000` and a SHA-256 on each, and two runs give the same bytes. It must refuse an `Image` with `text_offset` `0x80000` and one whose `flags` lack bit 3.
-- The main, `ram-bringup`, `phase1-usb` and `phase2-ro-ubi` builds have none of `ARMV8_PSCI`, `MT8519_EL3_LINUX`, `GICV2`, `GICV3`, `GICV3_SUPPORT_GIC600`, `ARMV8_MULTIENTRY` or `ARMV8_SPIN_TABLE`, none of the four EL3 symbols above and no `opendot_fit_addr` command.
+- The main, `ram-bringup`, `phase1-usb` and `phase2-ro-ubi` builds have none of `ARMV8_PSCI`, `MT8519_EL3_LINUX`, `GICV2`, `GICV3`, `GICV3_SUPPORT_GIC600`, `ARMV8_MULTIENTRY` or `ARMV8_SPIN_TABLE`, none of the four EL3 symbols above, no `opendot_fit_addr` command and, since Phase 3 PR C, none of the strings `ab-dryrun`, `ab-chosen` and `opendot-ab` (section 3.10).
 - `SHA256SUMS` and the CI artifact add `u-boot-phase3-ram-linux.bin`, `.dtb` and `.config`. CI also runs `sh -n` and `shellcheck` on `make-ram-linux-fit.sh`.
 
 **Bench tests** (RAM only, USB test unit, loader armed before each step that can reset; never on `echo1`):
@@ -816,6 +820,71 @@ At EL2 or EL1 it returns 0 and changes nothing. Without PSCI the kernel resets t
   - **What T3 shows for Q7.** All 32 bits of `NONRST_REG` and bits [31:16] of `NONRST_REG2`, `FAIL_COUNT` [19:16] included, survive Linux `reboot -f`, `sysrq b` and a panic, as they survive U-Boot's reset and a watchdog timeout (section 3.8). BL2 again wrote `NONRST_REG2` [1:0] = 3. `WDT_STA` read 0 after all three, as in Phase 2 Run 1. The telemetry record survived each reset (`boot` 2, 3, 4). `ilcgsb` is init, late init, `bootcmd`, gadget bind, `nonrst-set` and `linux`, the stage `board_prep_linux()` writes before the jump.
 - **`bootm` to the `mtk_wdt` probe (Phase 1).** The probe line has the kernel timestamp 0.618700 s; with the FIT checks and the decompression in `bootm`, the whole path from `Booting OKAY` to the gadget serial port took about 2 s. That is far inside U-Boot's 15,984 ms cap, so the cap stays (section 5.5).
 - **Restore.** `oem board:nonrst-set 0 0`, then `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003`; one more `fastboot boot` of the FIT, then the unit was powered off at the plug.
+
+### 3.10 Design A readiness (Phase 3 PR C)
+
+Phase 3 PR C readies the main `u-boot.bin` for Design A and gives `phase3-ram-linux` two RAM-only hooks to test the Design A pipeline and the Linux side of PR #14 on the USB test unit. It adds no build variant, writes no NAND and keeps every read-only layer of section 5.2.
+
+**Main build.**
+- **I2C4 and Vol+.** The defconfig enables `CLK`, `DM_I2C` and `SYS_I2C_MTK`. `CLK` is needed because `mtk_i2c_of_to_plat()` fails without clock handles; it also makes `serial_mtk` take its rate from `clk26m` (26 MHz) instead of `clock-frequency` (the same 26 MHz). `mt8519-cannoli.dts` carries the `univpll3_d4` stand-in and the `i2c4` clocks that Phase 2 added (section 3.8), and `mt8519-cannoli-phase2.dts` now only includes `mt8519-cannoli-usb.dts`. `ram-bringup` inherits all of it; `phase1-usb` turns `DM_I2C` and `SYS_I2C_MTK` off again (section 3.7).
+- **The clock guard runs before every Vol+ read.** `od_i2c4_clocks_on()`, `od_i2c_pwr_ungated()`, `od_univpll_con1()` and `od_i2c4_main_gate()` moved from `diag.c` to `cannoli.c`, the register addresses and `OD_I2C4_SRC_HZ` to `cannoli.h`, and `opendot_diag.c` (with `od_mtk_pll_hz()` and `od_i2c_pwr_hz()`) is now built into every variant. `od_read_key()` checks the four conditions of section 3.8 first; when any gate is closed or `i2c_pwr_sel` is not 124.8 MHz, it logs `OpenDot: I2C4 clocks off, Vol+ released` and returns released without touching the controller. The telemetry stages `k`/`K`, `p`/`P` and `x`/`X` are written only in the USB builds. `board_late_init()` reads Vol+ only below EL3: at EL3 (`ram-bringup`, and the main build when BL2 starts it over USB) E0 discards the key anyway, so I2C4 is not touched there.
+- **No zero-length probe.** `od_read_key()` used `i2c_get_chip_for_busnum()`, which calls `i2c_probe_chip()` and sends the zero-length message that reset the SoC in Phase 2 Run 2 (section 3.8). It now takes the bus with `uclass_get_device_by_seq()` and the CPLD with `i2c_get_chip()`, as `opendot-volplus` does, so the only transfers are the one-byte register reads of `0xF0`.
+- **Patch `0011`.** `mtk_i2c_transfer()` returns `-EOPNOTSUPP` for any message with `len == 0`, before it enables the clocks and before the controller or AP_DMA is set up, as Linux's `i2c-mt65xx` does with `I2C_AQ_NO_ZERO_LEN`. Upstream otherwise reaches `flush_cache(0, 0)` for the `buf = NULL` probe of `i2c_probe_chip()`, and `dc civac` on the unmapped address 0 faults. `dm_i2c_probe()` and `i2c_get_chip_for_busnum()` therefore fail on I2C4 instead of resetting the SoC.
+- **Linux boot state nodes.** PR #14 ships `reboot-mode-opendot` and `bootstate` under `&watchdog` with `status = "disabled"`. `ft_board_setup()` now calls `od_enable_watchdog_children()` before it writes `/chosen/opendot,*`: it looks up `/soc/watchdog@10007000/reboot-mode-opendot` and `/soc/watchdog@10007000/bootstate` with `fdt_path_offset()`, skips a node that is absent (`-FDT_ERR_NOTFOUND`, an older DTB) with the log line `OpenDot: <path> absent`, sets a present one to `okay` with `fdt_status_okay()`, and returns any other libfdt error, which makes `bootm` fail as any other fixup error does. In the main build it runs only when Design A has chosen a slot (`od_boot_ready`), so the nodes and the `/chosen` properties always come together.
+
+**`opendot_ab.c`.** Rule M1 fires on `OD_STATE` `0xC1` (`OD_STATE_ORDERLY_BOOTLOADER`) alone, whatever [3:0] holds. Only Linux `reboot bootloader` writes `0xC1`: PR #14's `reboot-mode-opendot` has `mode-bootloader = <0xc100>`, while every other listed mode but `try-a` and `try-b` writes `0xC0` (section 5.4). [3:0] cannot tell the two apart: echo64's `reboot-mode` writes 3 there on `reboot bootloader`, but BL2 leaves 3 there on the USB download path, after a power-on too (Phase 1 Run 2, Phase 2 Run 1, Phase 3 Run 1), and may do so on a NAND boot too. A rule on [3:0] would therefore have sent a plain `reboot` (`0xC0`), or a crash, to `MANUAL` and kept F1 and F2 from ever running. Like `0xC0`, `0xC1` is a clean end in E6 (`fc = 0`), since `od_state_parse()` accepts only `0xA1`..`0xA4` and `0xB1`..`0xB4`. With any other `OD_STATE`, M1 does not fire, and the decision goes on to M2, T1, F1, F2 and N1 (section 5.5). [3:0] is still cleared on every boot (E4). The exhaustive host test checks both directions over every `NONRST_REG2` state: `0xC1` is always `MANUAL` with `fc = 0`, `0xC0` without Vol+ never is, with any [3:0].
+
+**`phase3-ram-linux` hooks.** Only with `MT8519_EL3_LINUX` and `OD_DIAG`; the handler table entries are compiled out of every other build, and `gate_no_el3` checks that their names are absent.
+
+| Command | Action | Response |
+|---|---|---|
+| `oem board:ab-dryrun` | attach `ubi0` read-only if needed (`ro_mode` 1, else `err=ubi <errno>`); like `getvar opendot-ubi-info` and `oem board:ubi-attach`, that implicitly runs `nand-probe` and `ubi-attach` first when they have not run in this boot, so the `0xB0` rule of section 3.8 (rule 9) applies to every boot that runs `ab-dryrun`. Then run the Design A pipeline of section 5.5 without its writes: read `cache` LEB 0 and 1 with `od_read_record()`, `NONRST_REG2`, and Vol+ with the guarded `od_read_key()`; call `od_decide()` with `el = 2` (so E0 does not stop it at EL3) and the live `NONRST_REG2` (so BL2's 3 in [3:0] with an `OD_STATE` other than `0xC1` is checked live not to give `MANUAL`: rule M1 above); then read `boot_<slot>` into the `loadaddr` window and check it with `od_fit_check()` (`od_load_slot()`). No `NONRST_REG2` write, no `od_load_failed()` retry, no `bootm`, no NAND write. Stages `d` and `D` bracket it | `slot=<a or b> act=<BOOT, MANUAL, BOTH, STOP or DIAG> rec=<seq or none> fc=<0..15> fit=<ok or err:<errno>>`, at most 59 characters; also kept in `getvar opendot-ab`, which `ab-dryrun` clears on entry, so a failed run leaves `-` and not an older verdict |
+| `oem board:ab-chosen <a or b> <0..15>`, `oem board:ab-chosen off` | keep a slot and a fail count in RAM (reset by any reboot); while set, `ft_board_setup()` also writes `/chosen/opendot,slot` (`"a"` or `"b"`) and `/chosen/opendot,fail-count` (one big-endian u32) into the kernel DT of `fastboot boot`. `off`, the default, injects nothing. Anything else, including a count above 15, fails with `err=usage -22` | `chosen=<a or b> fc=<n>` or `chosen=off` |
+| `getvar opendot-ab` | the verdict of the last `ab-dryrun`, or `-` when there was none or it failed | — |
+
+- In `phase3-ram-linux`, `ft_board_setup()` always runs `od_enable_watchdog_children()` on `fastboot boot`, so a kernel with PR #14's DTB probes `reboot-mode-opendot` and `opendot-bootstate`; with `ab-chosen` set it then adds the two properties. `OF_BOARD_SETUP` comes from the defconfig, so the `.config` difference to `phase2-ro-ubi` stays the eight lines of section 3.9.
+- `ab-dryrun` loads up to `0xd0b000` B at `0x48200000`, the window of `opendot-ubi-fit`, and therefore drops that cache. On a stock Fire OS unit the expected verdict is `slot=a act=BOOT rec=none fc=0`, with `NONRST_REG2` `0x00000003` read as a normal boot, not `MANUAL`; `fit=` then reports whether the stock `boot_a` FIT passes the hash rule of E9.
+- The formatter `od_fmt_ab()`, the parser `od_parse_ab_chosen()` and `od_fmt_ab_chosen()` are in `opendot_diag.c`. `tests/test_opendot_diag.c` now links `opendot_ab.c` too and checks the worst-case length, the stock verdict, `reboot bootloader` (`0x0000C103` and `0x0000C100` → `MANUAL`), a plain `reboot` with BL2's 3 in [3:0] (`0x0000C003` → `BOOT`), BL2's 3 in [3:0] after an abnormal end (`0x0003A203` → fallback to B, `0x0005A203` → `BOTH`), and every accepted and rejected `ab-chosen` argument.
+
+**Bench order** (RAM only, USB test unit, loader armed before each step that can reset; never on `echo1`):
+1. `oem board:ab-dryrun`, then `getvar opendot-ab` and `opendot-oem`; with Vol+ released, then held for under and over 5 s. `ab-dryrun` probes the NAND, so this session ends with a full power cut (section 3.8, rule 9): no `fastboot reboot`, no `fastboot boot` and no warm reset after it.
+2. In a fresh RAM U-Boot session after that power cut, which does not run `ab-dryrun` (nor `nand-probe`, `ubi-attach` or any other command that probes the NAND): `fastboot boot` of a FIT with PR #14's `mt8519-amazon-cannoli-ro.dtb` and a kernel with `CONFIG_OPENDOT_BOOTSTATE=y`, packed by `make-ram-linux-fit.sh` with its overlay `/init` (section 3.9). Stage 1's own `/init` would try to mount Fire OS `system_a` as SquashFS and fail. With `ab-chosen off`: in Linux, `/sys/firmware/devicetree/base/soc/watchdog@10007000/reboot-mode-opendot/status` and `bootstate/status` read `okay`, `opendot-bootstate` is bound and `/chosen/opendot,slot` is absent.
+3. In the same session as step 2, again with `ab-chosen a 3`: `/chosen/opendot,slot` is `a` and `opendot,fail-count` is 3; then `reboot` from Linux, and `opendot-nonrst-now` in the next RAM U-Boot shows `OD_STATE` `0xC0`; then once more with `reboot bootloader`, and it shows `0xC1`.
+
+**Gates.**
+- `gate_main` (main build): `CLK`, `DM_I2C`, `SYS_I2C_MTK` and `OF_BOARD_SETUP` are `y`, `CMD_I2C`, `USB_FUNCTION_FASTBOOT` and `FASTBOOT_OEM_BOARD` are not; the I2C4 DT checks of section 3.8 (now `gate_i2c4_dtb`, shared with Phases 2 and 3: `univpll3_d4` at the `OD_I2C4_SRC_HZ` of `cannoli.h`); `_u_boot_list_2_driver_2_mtk_i2c` is linked; `u-boot.bin` contains `OpenDot: I2C4 clocks off, Vol+ released`, both watchdog child paths and `opendot,fail-count`. With `CONFIG_LTO`, `od_i2c4_clocks_on()` may be inlined, so the guard is proven by its log string, not by its symbol.
+- `gate_phase1`: `DM_I2C` and `SYS_I2C_MTK` are not `y`.
+- `gate_no_el3` (main, `ram-bringup`, `phase1-usb`, `phase2-ro-ubi`): none of `ab-dryrun`, `ab-chosen` and `opendot-ab` is in `u-boot.bin`.
+- `gate_phase3`: `OF_BOARD_SETUP` is `y`; `ab-dryrun`, `ab-chosen`, `opendot-ab`, `chosen=off`, the stage `ab-dryrun-done` and both watchdog child paths are in `u-boot.bin`; the `.config` difference to `phase2-ro-ubi` is unchanged.
+- The host tests: `test_opendot_ab` (now 1,689,418,501 checks) and `test_opendot_diag`, both also clean under ASan and UBSan.
+
+**Bench Run 1, 2026-12-18 [P].** RAM only, on the USB test unit, never on `echo1`; no NAND write. Two sessions, each ended by a power cut.
+
+*Step 1.* `u-boot-phase3-ram-linux.bin` from commit `e2abd4a` (429,336 B), started from cold power-on through BL2's USB download path.
+- **Baseline.** `opendot-build` `phase3-ram-linux 2026.10`, `opendot-el` 3, `opendot-relocaddr` `0x5ff7b000`, `opendot-nonrst-now` `0x00000000 0x00000000 0x00000003`.
+- **Patch `0011` [P].** `getvar opendot-i2c4-scan` answered `none` in 0.001 s, with no crash and no reset: the same fastboot device answered `opendot-build` right after. `opendot-volplus` then read `reg=0x1e volup=0 voldown=0`, both buttons released.
+- **`ab-dryrun` [P].** `oem board:ab-dryrun` answered `OKAY` in 1.711 s; `opendot-oem` and `getvar opendot-ab` both read `slot=a act=BOOT rec=none fc=0 fit=ok`, the stock verdict expected above. `NONRST_REG2` `0x00000003` (`OD_STATE` `0x00`, BL2's 3 in [3:0]) was read as a normal boot, not `MANUAL`, and the stock `boot_a` FIT passed the hash rule of E9. `opendot-ubi-info` read `ro=1 vols=18 pebs=2027 bad=0 leb=258048 minio=4096`, and `opendot-nonrst-now` was still `0x00000000 0x00000000 0x00000003`: no `NONRST_REG2` write.
+- **`ab-chosen` [P].** `oem board:ab-chosen c 0` failed with `err=usage -22`; `oem board:ab-chosen off` answered `chosen=off`.
+- `ab-dryrun` had probed the NAND, so the session ended with a power cut (section 3.8, rule 9).
+
+*Steps 2 and 3.* A fresh RAM session after that power cut, with the same U-Boot, which probed no NAND before its warm resets (no `ab-dryrun`, `nand-probe` or `ubi-attach` until the last step of Run B). The FIT, packed by `make-ram-linux-fit.sh` with its overlay `/init`, held PR #14's Linux 6.12 `cannoli-612-Image` (commit `1d9ab18`, `CONFIG_OPENDOT_BOOTSTATE=y`) and `mt8519-amazon-cannoli-ro.dtb`. The runs differ from the bench order above: a fail count of 12 on slot `b` instead of 3 on `a`, and `sysrq b` instead of `reboot bootloader`, so that the fail-count clear and an abnormal end show in the register.
+- **Run A:** `oem board:nonrst-set 0x12345678 0xab5c` (`NONRST_REG2` `0xab5c0003`, [19:16] = 12), `oem board:ab-chosen b 12`, `fastboot boot`.
+  - **`fdt_status_okay()` [P].** `/sys/firmware/devicetree/base/soc/watchdog@10007000/bootstate/status` and `reboot-mode-opendot/status` read `okay`.
+  - **`/chosen` [P].** `opendot,slot` is `b` and `opendot,fail-count` is `00 00 00 0c`, 12 as one big-endian u32.
+  - **Drivers [P].** `opendot-bootstate` is bound to `10007000.watchdog:bootstate`, which has `clear_fail_count` (`--w-------`); the driver's directory has no `bind` or `unbind`, as `.suppress_bind_attrs = true` intends. `syscon-reboot-mode` is bound to both `10007000.watchdog:reboot-mode` and `10007000.watchdog:reboot-mode-opendot`.
+  - **`clear_fail_count` [P].** Writing `0` or `foo` fails with `Invalid argument` (shell `rc=1`); writing `1` succeeds (`rc=0`).
+  - **Abnormal end [P].** After `echo b > /proc/sysrq-trigger`, the next RAM U-Boot (`opendot-boot` 2, `WDT_STA` 0, `prev-trail` `ilcgsb`, `prev-stage` `linux`) read `NONRST_REG` `0x12345678` and `NONRST_REG2` `0xab500003`: `clear_fail_count` had cleared [19:16] from 12 to 0, [31:20] (`0xab5`) was kept, and [15:8] stayed `0x00`, so an abnormal reset writes no `0xC0`.
+  - **Bench observation.** The first attempt at Run A hung after the `sysrq b` catch: the loader's handshake, upload and `D5` jump were accepted, but no fastboot device appeared, the host kept a stale Preloader USB device, and no watchdog reset came within 90 s. A power cut recovered the unit and lost that attempt's register reading. The same run repeated from cold power-on succeeded, with fastboot back 7 s after `sysrq b`; the readings above are from it. This is one hang in three warm catches of the session (two after `sysrq b`, one after `reboot -f`); the cause is not known.
+- **Run B:** the warm boot after Run A, in the same session: `oem board:nonrst-set 0x12345678 0xab5d` (`NONRST_REG2` `0xab5d0003`, [19:16] = 13), `ab-chosen` left `off`, `fastboot boot`; `clear_fail_count` not written.
+  - In Linux, `/chosen/opendot,slot` is absent, as `ab-chosen off` intends.
+  - **Orderly end [P].** After `reboot -f`, U-Boot (`opendot-boot` 3, `WDT_STA` 0) read `NONRST_REG` `0x12345678` and `NONRST_REG2` `0xab5dc003`: `reboot-mode-opendot` wrote `0xC0` into [15:8] and kept [31:16] (`0xab5d`); BL2 again left 3 in [3:0].
+  - **`ab-dryrun` on that state [P].** `oem board:ab-dryrun` (`OKAY` in 1.713 s) read `slot=a act=BOOT rec=none fc=0 fit=ok`: `OD_STATE` `0xC0` is a clean end (E6), so the fail count of 13 became 0, and [3:0] = 3 with `OD_STATE` `0xC0` did not give `MANUAL` (M1). `NONRST_REG2` was unchanged after it.
+  - **Restore.** `oem board:nonrst-set 0 0`, which writes only `NONRST_REG` and [31:16] and so left `0x0000c003`, then a power cut, which also ends the boot that ran `ab-dryrun` (rule 9).
+
+**Not tested on this RAM-only path.**
+- `mode-bootloader = <0xc100>` and the `0xC1` path of M1: BusyBox `reboot` passes no `LINUX_REBOOT_CMD_RESTART2` string, so `reboot bootloader` was not run; it stays covered by the host tests.
+- Vol+ and Vol− held (Q10), and `ab-dryrun` with Vol+ held under and over 5 s.
+- Every NAND write: the `cache` LEB 0/1 claim, OpenDot FITs in `boot_a`/`boot_b` and U-Boot in `uboot_a`/`uboot_b`, each behind `risk-reviewer` and Jakub's explicit approval (the Phase 3 row of section 7.2).
 
 ## 4. Memory map and exception-level contract
 
@@ -965,7 +1034,7 @@ Proposed `NONRST_REG2` layout [A]. Every write is a masked read-modify-write.
 
 | Bits | Owner | Meaning |
 |---|---|---|
-| [3:0] | stock reboot mode | U-Boot reads it, acts on it and clears it |
+| [3:0] | stock reboot mode | U-Boot clears it (E4) and does not act on it: BL2 leaves 3 there on its own, so `MANUAL` comes from `OD_STATE` `0xC1` (E7) |
 | [7:4] | unknown | never touched |
 | [15:8] | OpenDot `OD_STATE` | values below |
 | [19:16] | OpenDot `FAIL_COUNT` | abnormal ends since the last clean end or healthy run. U-Boot increments it, saturating at 15; Linux only clears it to 0 after a locally healthy run (section 5.5) |
@@ -975,6 +1044,7 @@ Proposed `NONRST_REG2` layout [A]. Every write is a masked read-modify-write.
 |---|---|---|
 | `0x00` | power-on reset | clean |
 | `0xC0` | Linux, orderly reboot | clean |
+| `0xC1` | Linux, `reboot bootloader` | clean; requests `MANUAL` (M1) |
 | `0xA1` / `0xB1` | Linux, `reboot try-a` / `try-b` | trial requested |
 | `0xA2` / `0xB2` | U-Boot | booting the committed slot |
 | `0xA3` / `0xB3` | U-Boot | trial in progress |
@@ -989,7 +1059,7 @@ reboot-mode-opendot {
     offset = <0x24>;
     mask = <0xff00>;
     mode-normal = <0xc000>;
-    mode-bootloader = <0xc000>;
+    mode-bootloader = <0xc100>;
     mode-recovery = <0xc000>;
     mode-charger = <0xc000>;
     mode-try-a = <0xa100>;
@@ -998,6 +1068,10 @@ reboot-mode-opendot {
 ```
 
 A panic or watchdog reset runs no reboot notifier, so `OD_STATE` keeps its boot-in-progress value. **An abnormal end is therefore detected without any NAND write.**
+
+**Reboot mode 3 is not proof of `reboot bootloader` [P].** BL2 left 3 in [3:0] on every USB download boot so far, cold and warm (Phase 1 Run 2, Phase 2 Run 1, Phase 3 Run 1), and it may do the same on a NAND boot. Linux `reboot bootloader` writes 3 to [3:0] (echo64's `reboot-mode`) and `0xC1` to [15:8] (`reboot-mode-opendot`, `mode-bootloader = <0xc100>`), and a plain `reboot` writes `0xC0`, so neither [3:0] alone nor [3:0] with `0xC0` can tell them apart. U-Boot therefore takes `OD_STATE` `0xC1` alone as the request for `MANUAL` (E7). A 3 next to `0xC0` is a normal boot, and a 3 next to a boot-in-progress `OD_STATE` still counts as the abnormal end it is.
+
+**Disabled until U-Boot enables them.** PR #14 ships `reboot-mode-opendot` and `bootstate` with `status = "disabled"`, so under the stock loader Linux never writes `NONRST_REG2` [19:8]. Mainline U-Boot's `ft_board_setup()` sets both to `okay` in the kernel DT, together with the `/chosen` properties (sections 3.10 and 5.6).
 
 - **Only listed commands write.** `syscon-reboot-mode` writes nothing for a `reboot <arg>` whose argument is not listed (magic 0); a `reboot` without an argument counts as `normal`. An unlisted argument leaves the boot-in-progress `OD_STATE`, and U-Boot then counts the reboot as abnormal. OpenDot userspace therefore uses only the listed commands: the agent's reboot path rejects any other argument, and nothing else in the image passes one.
 - **Emergency restart.** A panic and sysrq `b` (`echo b > /proc/sysrq-trigger`) go through `emergency_restart()`, which skips the reboot notifiers. OpenDot uses that on purpose where a failure must count (stage 1, section 5.5).
@@ -1011,14 +1085,18 @@ The decision is a pure function, `od_decide(inputs) → outputs`, in the board c
 ```
 E0  el = CurrentEL; el == 3 → diagnostics only, no bootm
 E1  watchdog on (15 s, the driver's cap); fed while U-Boot works
-E2  r = NONRST_REG2; rm = r[3:0]; st = r[15:8]; fc = r[19:16]; log WDT_STA
-E3  VolUp = I2C4 0x08 reg 0xF0, (v & 0x0c) == 0x08, three samples 20 ms apart; an error counts as released
-E4  NONRST_REG2[3:0] = 0
+E2  r = NONRST_REG2; st = r[15:8]; fc = r[19:16]; log WDT_STA.
+    r[3:0] (the stock reboot mode) is not an input of od_decide(): BL2 leaves 3 there on its own (E7)
+E3  VolUp = I2C4 0x08 reg 0xF0, (v & 0x0c) == 0x08, three samples 20 ms apart; an error counts as released.
+    Before any I2C4 access, the clock guard (section 3.8) must pass; otherwise VolUp counts as released.
+    No zero-length probe is sent (section 3.10)
+E4  NONRST_REG2[3:0] = 0, never read first; done by the masked write of E8 (od_reg_compose()),
+    so not at EL3 (E0) and not by ab-dryrun, which writes nothing (section 3.10)
 E5  rec = read_record() → active X, flags, max_fail (1..7)
       no valid copy → X = A, only A BOOTABLE, max_fail = 3, reason "no-record"
 E6  classify the previous boot; X is the committed slot, Y = other(X), S any slot;
     inc(fc) = (fc < 15) ? fc + 1 : 15, so the 4-bit field never wraps:
-      st ∈ {00, C0, invalid} → CLEAN, fc = 0
+      st ∈ {00, C0, C1, invalid} → CLEAN, fc = 0
       st == S1               → CLEAN, fc = 0, trial_req = S
       st == X2               → ABNORMAL: the committed slot ended abnormally, fc = inc(fc)
       st == Y4               → ABNORMAL: the fallback slot ended abnormally (FALLBACK_FAIL), fc = inc(fc)
@@ -1026,7 +1104,8 @@ E6  classify the previous boot; X is the committed slot, Y = other(X), S any slo
       st == Y3               → TRIAL_FAILED(Y), fc unchanged, reason "trial-failed"
       st == X3               → ABNORMAL: committed during its trial, then crashed, fc = inc(fc)
 E7  choose (first match wins):
-      M1 rm == 3 or VolUp held ≥ 5 s → MANUAL: dev build prompt (+ boot-only fastboot), 30 s, then X (state X2)
+      M1 st == C1 or VolUp held ≥ 5 s → MANUAL: dev build prompt (+ boot-only fastboot), 30 s,
+           then X (state X2). [3:0] is not read: BL2 leaves 3 there on its own (E2, section 5.4)
       M2 VolUp pressed < 5 s          → TRY(Y), one-shot, reason "key"
       T1 trial_req = S                → TRY(S)
       F1 fc ≥ 2 · max_fail            → BOTH_FAILING, reason "both-failing"; both slots have failed:
@@ -1048,7 +1127,7 @@ E9  read boot_<slot> → 0x48200000; check the FIT: a default configuration, at 
         state X2; X has failed max_fail times, but it is the only slot left that may still boot
       a failure of both slots in the same boot, or of X with Y not BOOTABLE → STOP: U-Boot stays at
         its prompt, where it services the watchdog; only a power cycle, UART or USB gets out
-E10 /chosen fixups (section 5.6)
+E10 /chosen fixups and reboot-mode-opendot and bootstate set to okay (section 5.6)
 E11 watchdog at its maximum; bootm 0x48200000
 ```
 
@@ -1072,7 +1151,7 @@ E11 watchdog at its maximum; bootm 0x48200000
 - **Full health:** local health, plus an ESPHome API session from Home Assistant.
 
 **Every boot:**
-- **Locally healthy run clears `FAIL_COUNT`.** Once local health holds, and `/chosen/opendot,fail-count` is not 0, the agent writes `1` to `clear_fail_count` (section 5.4). `OD_STATE` stays as U-Boot wrote it (`X2`, `S3` or `Y4`), so a crash after a healthy run still counts, from 0 to 1, and not from a stale count. Isolated crashes weeks apart therefore never add up to a fallback. Home Assistant is not part of this check, so a Home Assistant outage, however long, never turns crashes into a fallback.
+- **Locally healthy run clears `FAIL_COUNT`.** Once local health holds, and `/chosen/opendot,fail-count` is not 0, the agent writes `1` to `clear_fail_count` (section 5.4). Until the Rust agent's health supervisor takes this over, stage 1's `opendot-watchdogd` (PR #14) does it, once per boot, on its first check that finds the board healthy: `wlan0` up with an address and a default route, and a listener on port 22. That is a narrower check than local health above (no agent main loop), so until then a crash of the agent alone does not keep `FAIL_COUNT` from being cleared. `OD_STATE` stays as U-Boot wrote it (`X2`, `S3` or `Y4`), so a crash after a healthy run still counts, from 0 to 1, and not from a stale count. Isolated crashes weeks apart therefore never add up to a fallback. Home Assistant is not part of this check, so a Home Assistant outage, however long, never turns crashes into a fallback.
 - **Repair.** The agent compares both record copies and repairs a stale one (section 5.3). This runs after every boot, fallback boots included.
 
 **Trial boot (`opendot,trial` = 1):**
@@ -1090,6 +1169,7 @@ E11 watchdog at its maximum; bootm 0x48200000
 The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes `/chosen/bootargs` into the FDT, though, and `stage1-init.sh` reads `androidboot.slot_suffix` from `/sys/firmware/devicetree/base/chosen/bootargs` [S]. U-Boot therefore sets both of the following.
 
 - **In `bootargs`:** `androidboot.slot_suffix=_a` or `_b`, for stage 1 as it is today.
+- **Boot state nodes:** `ft_board_setup()` first sets `reboot-mode-opendot` and `bootstate` under `/soc/watchdog@10007000` to `okay` when they exist (section 3.10).
 - **`/chosen` properties** (`ft_board_setup()`):
   - `opendot,slot = "a" | "b"`;
   - `opendot,boot-reason = "normal" | "trial" | "key" | "trial-failed" | "trial-load-failed" | "fallback" | "fallback-load-failed" | "manual" | "both-failing" | "no-record"`;
@@ -1177,7 +1257,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | **2: read-only UBI** (RAM U-Boot) | `snand` enabled, `mtk-snand` read path | • `ubi part ubi0 2048` attaches in `ro_mode`, and volumes and LEB counts match section 1.1<br>• SHA-256 of `uboot_a/b`, `tee1`, `boot_a/b`, `idme_nand`, `misc` and `cache` equals what read-only Linux reports<br>• 0 uncorrectable reads; erased-sector fixup exercised<br>• **raw NAND dump byte-identical before and after 50 attach cycles**<br>• attach takes ≤ 1.5 s |
 | **3: end to end from RAM** | RAM U-Boot boots `boot_X` from NAND; Design A live. Prerequisites: the health-gated watchdog, the stage-1 reset and `opendot-bootstate` (section 5.5), Q3 answered. Linux writes the `cache` record (claim, then both copies per update) and, for the trial, the inactive `boot_Y` and `system_Y`; `risk-reviewer` covers both kinds of write | • one normal boot, one trial, one commit and one rollback<br>• `/chosen` correct<br>• `FAIL_COUNT` cleared after a healthy run<br>• raw NAND dump before and after, compared per PEB through its VID header: changes only in PEBs of `boot_Y`, `system_Y`, `cache` LEB 0/1 and `userdata`, and in erase-counter headers of PEBs UBI erased for them. Two UBI metadata changes are also allowed: the PEBs of the UBI layout volume (`vol_id` `0x7FFFEFFF`, LEB 0 and 1), which `ubi_change_vtbl_record()` rewrites when `ubiupdatevol` sets or clears an update marker (also for the claim's `ubiupdatevol -t`); and `cache` LEB 2 and up, which `ubiupdatevol -t` unmaps, so their PEBs become erased or free with a new erase-counter header. None in `uboot_*`, `boot_X`, `system_X`, `idme_nand`, `persist`, `misc`, `tee*`, `scp`, `mcupm`, BL2 or the bad-block table |
 | **4: first NAND U-Boot** (USB test unit) | **4a:** U-Boot as a second stage in `boot_a`, the stock `uboot_*` unchanged. **A bring-up and verification harness, not Design A** (section 5.1): the A/B decision is off, and U-Boot only proves that it starts from NAND under the vendor `uboot_a`, attaches UBI read-only with the checksums of Phase 2, and boots a Linux FIT supplied over USB (boot-only fastboot) or from RAM. **4b:** U-Boot in the BL2-inactive `uboot_*`, packed by `pack-uboot-fit.sh` with `anti-rollback-version = 2`, then BL2's slot choice flipped (`risk-reviewer` and Jakub). `boot_a` holds a kernel FIT again, and Design A over `boot_a`/`boot_b` starts here | • 20 consecutive cold boots<br>• switching back restores stock<br>• the USB recovery path re-tested after flashing |
-| **5: fault injection** | every row of section 5.7, plus a sysrq crash in a trial, an early-hang kernel, the agent stopped, a wrong Wi-Fi key, an empty `system_Y`, a one-byte FIT corruption, an interrupted `ubiupdatevol`, garbage in one and in both LEBs, Vol+ short and long, `reboot bootloader`, 3× and 6× committed panics, a crashing fallback slot, the `both-failing` alternation, a stage-1 failure in a committed boot, the agent killed, a crash after a healthy run, random `OD_STATE`, and power cuts at 5 boot points | • every case ≥ 3 runs with the expected slot and reason<br>• **≥ 200 power cuts during commit, zero unbootable outcomes**<br>• raw NAND diff limited to Linux-owned regions |
+| **5: fault injection** | every row of section 5.7, plus a sysrq crash in a trial, an early-hang kernel, the agent stopped, a wrong Wi-Fi key, an empty `system_Y`, a one-byte FIT corruption, an interrupted `ubiupdatevol`, garbage in one and in both LEBs, Vol+ short and long, `reboot bootloader` (`0xC1`, M1) and a plain `reboot` with BL2's 3 left in [3:0] (`0xC0`, N1), 3× and 6× committed panics, a crashing fallback slot, the `both-failing` alternation, a stage-1 failure in a committed boot, the agent killed, a crash after a healthy run, random `OD_STATE`, and power cuts at 5 boot points | • every case ≥ 3 runs with the expected slot and reason<br>• **≥ 200 power cuts during commit, zero unbootable outcomes**<br>• raw NAND diff limited to Linux-owned regions |
 | **6: dual-slot OpenDot** | both slots OpenDot; both `uboot_*` identical OpenDot builds; `tee`, `scp` and `mcupm` stock; FIT signature with `required = "conf"` (private key off-repo); optional U-Boot SiP instead of patch 0006 | • 50 alternating updates, all committed or rolled back correctly<br>• rollback triggered from Home Assistant<br>• weekly read-disturb scrub running |
 
 **Phase 1 status after Run 2 (section 3.7) and Phase 3 Run 1 (section 3.9).** The USB test unit has no UART, so fastboot `getvar` stands in for the banner and `bdinfo`.
@@ -1205,19 +1285,23 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `univpll` 2496 MHz, so `i2c_pwr_sel` gives I2C4 124.8 MHz;
   - Q10, released state: `opendot-volplus` read CPLD `0x08` register `0xF0` twice as `reg=0x1e volup=0 voldown=0`, so `mtk_i2c` with AP_DMA works on MT8519 for non-zero-length messages;
   - **passed:** the SHA-256 cross-check with read-only Linux 6.12 (Phase 3 Run 1, T2): Linux attaches `ubi0` read-only (`ro_mode` 1, 0 bad and 0 corrupted PEBs), and the SHA-256 of all ten stock firmware volumes (`uboot_a/b`, `tee1/2`, `boot_a/b`, `scp_a/b`, `mcupm_a/b`) equals U-Boot's byte for byte;
-  - **passed:** whole-volume reads in Linux of `idme_nand`, which Run 2 did not read, `misc`, `cache`, `system_a` and `system_b`, each to its end with rc 0 and no UBI or ECC error. Their digests are per-unit data and were not computed.
+  - **passed:** whole-volume reads in Linux of `idme_nand`, which Run 2 did not read, `misc`, `cache`, `system_a` and `system_b`, each to its end with rc 0 and no UBI or ECC error. Their digests are per-unit data and were not computed;
+  - **passed:** with patch `0011`, `opendot-i2c4-scan` answers `none` in 0.001 s without a reset (Phase 3 PR C Bench Run 1, section 3.10).
 - **Open:**
-  - Q10: `opendot-volplus` with Vol+ and Vol− held, to confirm the active-low polarity on a press; optionally, the upstream `mtk_i2c` fix (no cache maintenance for zero-length messages) if `opendot-i2c4-scan` is ever needed, then the scan with the loader armed;
+  - Q10: `opendot-volplus` with Vol+ and Vol− held, to confirm the active-low polarity on a press;
   - the raw NAND dump before and after 50 attach cycles, and an exercised erased-sector fixup;
   - the volatility of the `0xB0` Continuous Read bit, against the datasheet or on hardware, if a warm reset after `nand-probe` is ever needed; until then a power cut ends every such boot.
 
-**Phase 3 status (section 3.9).** Phase 3 PR A adds the RAM-only `phase3-ram-linux` build, `opendot-pstore` and `tools/make-ram-linux-fit.sh`; it writes no NAND and does not change the main build.
-- **Done [P], Bench Run 1 on the USB test unit (section 3.9), all passed:**
+**Phase 3 status (sections 3.9 and 3.10).** Phase 3 PR A adds the RAM-only `phase3-ram-linux` build, `opendot-pstore` and `tools/make-ram-linux-fit.sh`; PR B (#14) adds `opendot-bootstate` and `reboot-mode-opendot` to Linux; PR C readies the main build for Design A and adds the `ab-dryrun` and `ab-chosen` hooks. None of them writes NAND. Every RAM-only Phase 3 gate has passed on the USB test unit.
+- **Done [P], PR A, Bench Run 1 (section 3.9):**
   - T1: Linux 6.12.120 from `fastboot boot` at EL2 behind U-Boot's EL3 vectors, one CPU, no PSCI or OP-TEE probe, `mtk_wdt` probed at 0.6187 s and fed for 141 s, every MTD partition without `MTD_WRITEABLE`, a root shell over USB gadget serial;
   - T2: read-only UBI attach in Linux and the SHA-256 of gate 2, 10 of 10 stock firmware volumes equal to Phase 2 U-Boot's, plus clean whole-volume reads of `idme_nand`, `misc`, `cache` and `system_a/b`;
   - T3: Q7's scratch survival and pstore across Linux `reboot -f`, `sysrq b` and a panic, with `WDT_STA` 0 after each.
-- **Next:** PR B, `linux-bootstate`, and PR C, `uboot-design-a-ready`.
-- **Then:** the end-to-end criteria of the Phase 3 row above, which need Design A live and Linux writes to `cache`, `boot_Y` and `system_Y`, in a later PR.
+- **Done [P], PR B and PR C, Bench Run 1 (section 3.10):**
+  - PR B: `opendot-bootstate` binds without `bind` or `unbind`, and `clear_fail_count` rejects `0` and `foo` and clears [19:16] on `1`, keeping [31:20]; `reboot-mode-opendot` writes `0xC0` into [15:8] on `reboot -f` and keeps [31:16]; an abnormal end (`sysrq b`) writes nothing to [15:8];
+  - PR C: `fdt_status_okay()` sets both watchdog children to `okay`, and `/chosen/opendot,slot` and `opendot,fail-count` reach Linux; patch `0011` makes `opendot-i2c4-scan` answer `none` without a reset; `ab-dryrun`, with the guarded `od_read_key()` and E9's FIT check, gives the stock verdict `slot=a act=BOOT rec=none fc=0 fit=ok` on `0x00000003` and on `0xab5dc003` (`OD_STATE` `0xC0`, [3:0] = 3, fail count 13 → 0), never `MANUAL`, and writes nothing.
+- **Open on hardware:** `reboot bootloader` (`0xC1`, M1), which BusyBox `reboot` cannot send; Vol+ held (Q10); the one hang in three warm catches (section 3.10).
+- **Next:** the end-to-end criteria of the Phase 3 row above, which need Design A live and Linux writes to `cache`, `boot_Y` and `system_Y`, in a later PR, each behind `risk-reviewer` and Jakub's approval.
 
 ### 7.3 Implementation PRs
 
@@ -1247,6 +1331,6 @@ Still open:
 | Q5 | How does BL2 choose between `uboot_a` and `uboot_b` (the slot priority in `misc`, the LEB-3 switch), and does it fall back to the other copy when one fails to load? | Phase 4b |
 | Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage. **USB RAM path [P], Run 2:** `CurrentEL` 3, because BL2's USB download path skips BL31; `CNTFRQ_EL0` reads 13 MHz, but U-Boot writes that value itself at EL3, so BL2's value is unknown. Linux started from this path has no BL31 PSCI (section 4.3). Still open: NAND boot (EL2 behind BL31 expected, Phase 4b) and the vendor-U-Boot second stage (Phase 4a) | Phase 1 (USB RAM path answered); Phases 4a and 4b |
 | Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? Not testable on the USB RAM path, which has no BL31 (Q8); Run 2's `fastboot reboot` used U-Boot's own reset. Q7's scratch survival across a PSCI `SYSTEM_RESET` is measured with it, in Phase 4b | Phase 1 |
-| Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? **Clocks [P], Phase 2 Runs 1 and 2:** topckgen `0x0D0` 3, infracfg_ao `0x0AC` 0 and `0x094` 0, `0x11009E00` 0: every I2C4 gate is on and `i2c_pwr_sel` is on parent 3, `univpll3_d4`; Run 2 read `univpll` `CON1` `0x00180000`, so `univpll` is 2496 MHz and `univpll3_d4` 124.8 MHz, the rate of the DT stand-in, and the guard passed. **Run 2:** `opendot-i2c4-scan` reset the SoC after 0.113 s, and the power cut that brought the unit back erased the record. Cause [S] (section 3.8): `dm_i2c_probe()` sends a zero-length message with no buffer, `mtk_i2c` calls `flush_cache(0, 0)`, its `dc civac` at address 0 faults because `mt8519_mem_map` does not map it, and U-Boot panics and resets. **CPLD read [P], Run 2 follow-up:** `opendot-volplus` read CPLD `0x08` register `0xF0` twice as `reg=0x1e volup=0 voldown=0` with both buttons released, with no reset: `mtk_i2c` with AP_DMA works on MT8519 for non-zero-length messages, BL2 leaves the I2C4 pinmux usable, and the scan reset is confined to the zero-length probe, which Design A never sends. Still open: the reading with Vol+ and Vol− held, to confirm the active-low polarity on a press; optionally, the upstream `mtk_i2c` zero-length fix if the scan is ever needed | Phase 2 |
+| Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? **Clocks [P], Phase 2 Runs 1 and 2:** topckgen `0x0D0` 3, infracfg_ao `0x0AC` 0 and `0x094` 0, `0x11009E00` 0: every I2C4 gate is on and `i2c_pwr_sel` is on parent 3, `univpll3_d4`; Run 2 read `univpll` `CON1` `0x00180000`, so `univpll` is 2496 MHz and `univpll3_d4` 124.8 MHz, the rate of the DT stand-in, and the guard passed. **Run 2:** `opendot-i2c4-scan` reset the SoC after 0.113 s, and the power cut that brought the unit back erased the record. Cause [S] (section 3.8): `dm_i2c_probe()` sends a zero-length message with no buffer, `mtk_i2c` calls `flush_cache(0, 0)`, its `dc civac` at address 0 faults because `mt8519_mem_map` does not map it, and U-Boot panics and resets. **CPLD read [P], Run 2 follow-up:** `opendot-volplus` read CPLD `0x08` register `0xF0` twice as `reg=0x1e volup=0 voldown=0` with both buttons released, with no reset: `mtk_i2c` with AP_DMA works on MT8519 for non-zero-length messages, BL2 leaves the I2C4 pinmux usable, and the scan reset is confined to the zero-length probe, which Design A never sends. Still open: the reading with Vol+ and Vol− held, to confirm the active-low polarity on a press; the zero-length fix is patch `0011` (section 3.10), and the main build reads Vol+ without a zero-length probe | Phase 2 |
 | Q11 | The vendor U-Boot's read limit for `boot_a` (12,697,600 B by disassembly [S]) bounds the Phase 4a harness FIT, which holds U-Boot alone and no Linux kernel (section 5.1: Phase 4a is not Design A). Does the vendor U-Boot accept such a FIT, and does it check anything else in it? | Phase 4a |
 | Q12 | What should a long Vol+ press do in a production build: a prompt, the other slot, or nothing? | Phase 5 |
