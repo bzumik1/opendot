@@ -12,6 +12,7 @@ CONNECT_PID=$RUN/connect.pid
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 ASSOC_SECONDS=120
+IDME_BYTES=32768
 
 log() {
 	echo "wifi: $*" > /dev/kmsg
@@ -19,19 +20,64 @@ log() {
 }
 
 read_mac() {
-	tr -d '\000 :\n\r' < "$1" 2> /dev/null | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{12}$'
+	tr -d '\000 :\n\r' | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{12}$'
+}
+
+usable_mac() {
+	case "$1" in "" | 000000000000 | ffffffffffff | ?[13579bdf]*) return 1 ;; esac
+}
+
+idme_volume() {
+	for v in /sys/class/ubi/ubi*/ubi*_*; do
+		[ "$(cat "$v/name" 2> /dev/null)" = idme_nand ] && [ -c "/dev/${v##*/}" ] && { echo "/dev/${v##*/}"; return 0; }
+	done
+	return 1
+}
+
+idme_nand_field() {
+	dd if="$1" bs=$IDME_BYTES count=1 2> /dev/null | od -An -v -tx1 | awk -v want="$2" '
+		BEGIN { for (i = 0; i < 16; i++) hex[sprintf("%x", i)] = i }
+		function byte(i) { return hex[substr(b[i], 1, 1)] * 16 + hex[substr(b[i], 2, 1)] }
+		function u32(i) { return byte(i) + byte(i + 1) * 256 + byte(i + 2) * 65536 + byte(i + 3) * 16777216 }
+		function text(i, max, s, j) {
+			s = ""
+			for (j = i; j < i + max && j < n && b[j] != "00"; j++)
+				s = s sprintf("%c", byte(j))
+			return s
+		}
+		{ for (k = 1; k <= NF; k++) b[n++] = $k }
+		END {
+			if (text(0, 8) != "beefdeed")
+				exit 1
+			for (off = 16; off + 28 <= n; off += 28 + size) {
+				name = text(off, 16)
+				size = u32(off + 16)
+				if (name == "" || off + 28 + size > n)
+					exit 1
+				if (name == want) {
+					print text(off + 28, size)
+					exit 0
+				}
+			}
+			exit 1
+		}'
 }
 
 stable_mac() {
 	for field in mac_addr wifi_mac_addr wifi_mac; do
 		for src in "/proc/idme/$field" "/sys/firmware/devicetree/base/idme/$field/value"; do
-			mac=$(read_mac "$src")
-			case "$mac" in 000000000000 | ffffffffffff | ?[13579bdf]*) mac= ;; esac
-			[ -n "$mac" ] && { echo "$mac $src"; return 0; }
+			[ -r "$src" ] || continue
+			mac=$(read_mac < "$src")
+			usable_mac "$mac" && { echo "$mac $src"; return 0; }
 		done
 	done
-	mac=$(read_mac "$KEPT_MAC")
-	[ -n "$mac" ] && echo "$mac $KEPT_MAC"
+	vol=$(idme_volume) && for field in mac_addr wifi_mac_addr wifi_mac; do
+		mac=$(idme_nand_field "$vol" "$field" | read_mac)
+		usable_mac "$mac" && { echo "$mac idme_nand:$field"; return 0; }
+	done
+	[ -r "$KEPT_MAC" ] || return 0
+	mac=$(read_mac < "$KEPT_MAC")
+	usable_mac "$mac" && echo "$mac $KEPT_MAC"
 }
 
 set_mac() {
