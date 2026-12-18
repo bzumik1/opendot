@@ -21,7 +21,7 @@ fail() {
 
 guest_path_ok() {
 	case $1 in
-	/init | */ | *//* | */./* | */../* | */. | */..) return 1 ;;
+	/init | /init/* | */ | *//* | */./* | */../* | */. | */..) return 1 ;;
 	/*) ;;
 	*) return 1 ;;
 	esac
@@ -30,11 +30,51 @@ guest_path_ok() {
 	esac
 }
 
+guest_path_free() {
+	for g in $guests; do
+		case $1 in
+		"$g" | "$g"/*) return 1 ;;
+		esac
+		case $g in
+		"$1"/*) return 1 ;;
+		esac
+	done
+}
+
+readelf_tool() {
+	for t in readelf aarch64-linux-gnu-readelf llvm-readelf; do
+		if command -v "$t" >/dev/null; then
+			echo "$t"
+			return 0
+		fi
+	done
+	return 1
+}
+
+is_elf() {
+	[ "$(od -An -tx1 -N4 "$1" | tr -d ' ')" = 7f454c46 ]
+}
+
+stage1_elf_ok() {
+	tool=$(readelf_tool) || fail "--extra-bin $1 is an ELF file, and no readelf, aarch64-linux-gnu-readelf or llvm-readelf is installed to check it"
+	phdrs=$("$tool" -lW "$1") || fail "$tool cannot read the program headers of $1"
+	dynamic=$("$tool" -dW "$1") || fail "$tool cannot read the dynamic section of $1"
+	interp=$(echo "$phdrs" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')
+	needed=$(echo "$dynamic" | sed -n 's/.*NEEDED.*Shared library: \[\(.*\)\]$/\1/p')
+	if [ -z "$interp" ]; then
+		[ -z "$needed" ] || fail "--extra-bin $1 has no interpreter but needs $(echo $needed)"
+		return 0
+	fi
+	[ "$interp" = /lib/ld-musl-aarch64.so.1 ] || fail "--extra-bin $1 needs the interpreter $interp; stage 1 has only /lib/ld-musl-aarch64.so.1"
+	[ "$needed" = libc.so ] || fail "--extra-bin $1 needs $(echo $needed); stage 1 has only libc.so"
+}
+
 image=
 dtb=
 out=
 deadman=0
 extras=
+guests=
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
 	case $1 in
@@ -45,6 +85,8 @@ while [ $# -gt 0 ]; do
 		case $2 in
 		'' | *[!0-9]* | 0?*) fail "--deadman needs a whole number of seconds: $2" ;;
 		esac
+		[ ${#2} -le 5 ] && { [ "$2" -eq 0 ] || { [ "$2" -ge 30 ] && [ "$2" -le 86400 ]; }; } ||
+			fail "--deadman must be 0 or 30 to 86400 seconds: $2"
 		deadman=$2
 		;;
 	--extra-bin)
@@ -56,6 +98,9 @@ while [ $# -gt 0 ]; do
 		guest=${2##*:}
 		[ -f "$host" ] || fail "no such file for --extra-bin: $host"
 		guest_path_ok "$guest" || fail "bad guest path for --extra-bin: $guest"
+		guest_path_free "$guest" || fail "--extra-bin $guest repeats or collides with another --extra-bin path"
+		! is_elf "$host" || stage1_elf_ok "$host"
+		guests="$guests $guest"
 		extras="$extras$guest:$host
 "
 		;;
@@ -124,14 +169,13 @@ EOF
 
 if [ "$deadman" -gt 0 ]; then
 	cat >>"$tmp/init" <<EOF
-mkdir -p /tmp
 (
 	sleep $deadman
-	[ -e /tmp/keepalive ] && exit 0
-	log "deadman reboot"
-	reboot -f
+	[ -e /keepalive ] && exit 0
+	log "deadman reset"
+	echo b > /proc/sysrq-trigger
 ) &
-log "deadman $deadman s, touch /tmp/keepalive to stay"
+log "deadman $deadman s, run ': > /keepalive' to stay"
 EOF
 fi
 

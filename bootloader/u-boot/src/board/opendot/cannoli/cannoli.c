@@ -49,22 +49,9 @@
 
 static struct od_decision od_boot;
 static bool od_boot_ready;
-static unsigned int od_entry_el;
-static u32 od_entry_cntfrq;
-
-static u32 od_read_cntfrq(void)
-{
-	u64 v;
-
-	asm volatile("mrs %0, cntfrq_el0" : "=r" (v));
-
-	return v;
-}
 
 int board_init(void)
 {
-	od_entry_el = current_el();
-	od_entry_cntfrq = od_read_cntfrq();
 	od_telemetry_init();
 	if (IS_ENABLED(OD_DIAG))
 		od_diag_init();
@@ -276,13 +263,18 @@ static int od_attach(void)
 
 	od_stage("nand-probe", 'n');
 	err = od_mtd_probe();
-	od_stage(err ? "nand-failed" : "nand-ok", 'N');
-	if (err)
+	if (err) {
+		od_stage("nand-failed", 'M');
 		return err;
+	}
+	od_stage("nand-ok", 'N');
 
 	od_stage("ubi-attach", 'u');
 	err = od_ubi_attach();
-	od_stage(err ? "ubi-failed" : "ubi-ok", 'U');
+	if (err)
+		od_stage("ubi-failed", 'A');
+	else
+		od_stage("ubi-ok", 'U');
 
 	return err;
 }
@@ -394,7 +386,10 @@ static int od_load(enum od_slot slot)
 
 	od_stage("slot-load", 'r');
 	err = od_load_slot(slot);
-	od_stage(err ? "slot-failed" : "slot-ok", 'R');
+	if (err)
+		od_stage("slot-failed", 'F');
+	else
+		od_stage("slot-ok", 'R');
 
 	return err;
 }
@@ -534,10 +529,10 @@ static int od_fdt_entry(void *blob)
 	if (node < 0)
 		return node;
 
-	err = fdt_setprop_u32(blob, node, "opendot,el", od_entry_el);
+	err = fdt_setprop_u32(blob, node, "opendot,el", od_telemetry_el());
 	if (!err)
 		err = fdt_setprop_u32(blob, node, "opendot,cntfrq",
-				      od_entry_cntfrq);
+				      od_telemetry_cntfrq());
 
 	return err;
 }

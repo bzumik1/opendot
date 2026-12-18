@@ -191,31 +191,6 @@ void od_telemetry_stage(const char *stage, char mark)
 	od_tel_write();
 }
 
-#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
-static void od_tel_env(const char *name, const char *value)
-{
-	char var[OD_TEL_ENV_MAX];
-
-	snprintf(var, sizeof(var), "fastboot.%s", name);
-	env_set(var, value);
-}
-
-static void od_tel_env_hex(const char *name, ulong value)
-{
-	char buf[OD_TEL_VALUE_MAX];
-
-	snprintf(buf, sizeof(buf), "0x%08lx", value);
-	od_tel_env(name, buf);
-}
-
-static void od_tel_env_triple(const char *name, const u32 *v)
-{
-	char buf[OD_TEL_ENV_MAX];
-
-	snprintf(buf, sizeof(buf), "0x%08x 0x%08x 0x%08x", v[0], v[1], v[2]);
-	od_tel_env(name, buf);
-}
-
 void od_telemetry_init(void)
 {
 	char old[OD_TELEMETRY_SIZE + 1];
@@ -251,6 +226,41 @@ void od_telemetry_init(void)
 	od_telemetry_stage("init", 'i');
 	printf("OpenDot: telemetry 0x%lx boot %lu prev %s\n", OD_TELEMETRY_ADDR,
 	       od_tel.boot, od_tel.prev_trail);
+}
+
+unsigned int od_telemetry_el(void)
+{
+	return od_tel.el;
+}
+
+ulong od_telemetry_cntfrq(void)
+{
+	return od_tel.cntfrq;
+}
+
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+static void od_tel_env(const char *name, const char *value)
+{
+	char var[OD_TEL_ENV_MAX];
+
+	snprintf(var, sizeof(var), "fastboot.%s", name);
+	env_set(var, value);
+}
+
+static void od_tel_env_hex(const char *name, ulong value)
+{
+	char buf[OD_TEL_VALUE_MAX];
+
+	snprintf(buf, sizeof(buf), "0x%08lx", value);
+	od_tel_env(name, buf);
+}
+
+static void od_tel_env_triple(const char *name, const u32 *v)
+{
+	char buf[OD_TEL_ENV_MAX];
+
+	snprintf(buf, sizeof(buf), "0x%08x 0x%08x 0x%08x", v[0], v[1], v[2]);
+	od_tel_env(name, buf);
 }
 
 static void od_tel_usb_stage(const char *stage, char mark)

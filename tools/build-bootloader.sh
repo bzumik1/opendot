@@ -292,12 +292,13 @@ gate_main() {
 	for s in CLK DM_I2C SYS_I2C_MTK OF_BOARD_SETUP GZIP FIT SHA256 CMD_BOOTM CMD_BOOTI; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
-	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_SYS_BOOTM_LEN=0x8000000'; do
+	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_AUTOBOOT_STOP_STR=""' 'CONFIG_AUTOBOOT_DELAY_STR=""' 'CONFIG_SYS_BOOTM_LEN=0x8000000'; do
 		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
 	done
-	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|USE_BOOTCOMMAND)=y' "$ub/.config" || true)
+	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|AUTOBOOT_ENCRYPTION|AUTOBOOT_MENU_SHOW|USE_BOOTCOMMAND)=' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
-	! fdtget -l "$ub/u-boot.dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
+	fdtget -l "$ub/u-boot.dtb" / >"$work/root-main.txt" || fail "$ub: cannot list the control DTB root"
+	! grep -qx signature "$work/root-main.txt" || fail "$ub: control DTB has a /signature node"
 	gate_i2c4_dtb "$ub"
 	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-main.txt"
 	grep -qx _u_boot_list_2_driver_2_mtk_i2c "$work/nm-main.txt" || fail "$ub: mtk_i2c is not linked"
@@ -425,7 +426,8 @@ gate_phase3() {
 	[ "$((secure_start & 0xfff))" -eq 0 ] && [ "$((secure_end & 0xfff))" -eq 0 ] &&
 		[ "$((secure_start))" -lt "$((secure_end))" ] ||
 		fail "$ub: secure section [$secure_start, $secure_end) is not page-aligned"
-	! fdtget -l "$dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
+	fdtget -l "$dtb" / >"$work/root-phase3.txt" || fail "$ub: cannot list the control DTB root"
+	! grep -qx signature "$work/root-phase3.txt" || fail "$ub: control DTB has a /signature node"
 	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt without the weak default or fdt_psci, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, ab-dryrun, ab-chosen and opendot-ab linked, ft_board_setup enables reboot-mode-opendot and bootstate, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
 }
 
@@ -478,7 +480,7 @@ gate_ram_linux_fit() {
 	done
 	"$ub/tools/dumpimage" -T flat_dt -p 2 -o "$fit/plain.cpio.gz" "$fit/ram-linux.itb" >/dev/null || fail "no ramdisk in the FIT"
 	gzip -dc "$fit/plain.cpio.gz" >"$fit/plain.cpio" || fail "the FIT ramdisk is not gzip"
-	for s in keepalive 'reboot -f' ubiupdatevol; do
+	for s in keepalive sysrq-trigger 'reboot -f' ubiupdatevol; do
 		! grep -aqF "$s" "$fit/plain.cpio" || fail "the overlay without --deadman or --extra-bin carries '$s'"
 	done
 	printf 'opendot-extra-bin\n' >"$fit/extra"
@@ -489,17 +491,35 @@ gate_ram_linux_fit() {
 	cmp -s "$fit/deadman.itb" "$fit/deadman-again.itb" || fail "two FITs with --deadman and --extra-bin differ"
 	"$ub/tools/dumpimage" -T flat_dt -p 2 -o "$fit/overlay.cpio.gz" "$fit/deadman.itb" >/dev/null || fail "no ramdisk in the --deadman FIT"
 	gzip -dc "$fit/overlay.cpio.gz" >"$fit/overlay.cpio" || fail "the --deadman FIT ramdisk is not gzip"
-	for s in 'sleep 300' '[ -e /tmp/keepalive ] && exit 0' 'reboot -f' opendot-extra-bin; do
+	for s in 'sleep 300' '[ -e /keepalive ] && exit 0' 'echo b > /proc/sysrq-trigger' "run ': > /keepalive' to stay" opendot-extra-bin; do
 		grep -aqF "$s" "$fit/overlay.cpio" || fail "the --deadman overlay has no '$s'"
+	done
+	for s in 'reboot -f' /tmp/keepalive 'mkdir -p /tmp' touch; do
+		! grep -aqF "$s" "$fit/overlay.cpio" || fail "the --deadman overlay carries '$s'"
 	done
 	for e in '000041ED[0-9A-F]{72}00000004[0-9A-F]{8}usr' '000041ED[0-9A-F]{72}00000009[0-9A-F]{8}usr/sbin' '000081ED[0-9A-F]{32}00000012[0-9A-F]{32}00000016[0-9A-F]{8}usr/sbin/ubiupdatevol'; do
 		grep -aqE "070701[0-9A-F]{8}$e" "$fit/overlay.cpio" || fail "the --extra-bin overlay has no newc entry $e"
 	done
-	for bad in "--deadman 1x" "--deadman -1" "--deadman 030" "--extra-bin $fit/extra:usr/sbin/x" "--extra-bin $fit/extra:/usr/../x" "--extra-bin $fit/extra:/init" "--extra-bin $fit/extra:/usr/sbin/" "--extra-bin $fit/missing:/usr/sbin/x"; do
+	printf 'void _start(void) { for (;;) ; }\n' >"$fit/static.c"
+	printf 'int od_libc(void) { return 0; }\n' >"$fit/lib.c"
+	printf 'int od_libc(void);\nvoid _start(void) { od_libc(); for (;;) ; }\n' >"$fit/dynamic.c"
+	"${cross}gcc" -nostdlib -static -no-pie -o "$fit/elf-static" "$fit/static.c" || fail "cannot build the static ELF fixture"
+	for l in libc libz; do
+		"${cross}gcc" -nostdlib -shared -fPIC -Wl,-soname,$l.so -o "$fit/$l.so" "$fit/lib.c" || fail "cannot build the $l.so fixture"
+	done
+	"${cross}gcc" -nostdlib -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -Wl,--no-as-needed -o "$fit/elf-musl" "$fit/dynamic.c" "$fit/libc.so" ||
+		fail "cannot build the musl ELF fixture"
+	"${cross}gcc" -nostdlib -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 -Wl,--no-as-needed -o "$fit/elf-libz" "$fit/dynamic.c" "$fit/libc.so" "$fit/libz.so" ||
+		fail "cannot build the libz ELF fixture"
+	"${cross}gcc" -nostdlib -fPIE -pie -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 -Wl,--no-as-needed -o "$fit/elf-glibc" "$fit/dynamic.c" "$fit/libc.so" ||
+		fail "cannot build the glibc ELF fixture"
+	PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/elf.itb" --extra-bin "$fit/elf-static:/usr/sbin/static" --extra-bin "$fit/elf-musl:/usr/sbin/musl" >"$fit/log" 2>&1 ||
+		fail "make-ram-linux-fit.sh refused a static or musl libc.so-only ELF: $(cat "$fit/log")"
+	for bad in "--deadman 1x" "--deadman -1" "--deadman 030" "--deadman 1" "--deadman 29" "--deadman 86401" "--deadman 999999999999999999999" "--extra-bin $fit/extra:usr/sbin/x" "--extra-bin $fit/extra:/usr/../x" "--extra-bin $fit/extra:/init" "--extra-bin $fit/extra:/init/x" "--extra-bin $fit/extra:/usr/sbin/" "--extra-bin $fit/missing:/usr/sbin/x" "--extra-bin $fit/extra:/usr/sbin/x --extra-bin $fit/extra:/usr/sbin/x" "--extra-bin $fit/extra:/usr/sbin --extra-bin $fit/extra:/usr/sbin/x" "--extra-bin $fit/extra:/usr/sbin/x --extra-bin $fit/extra:/usr/sbin" "--extra-bin $fit/elf-libz:/usr/sbin/x" "--extra-bin $fit/elf-glibc:/usr/sbin/x" "--extra-bin $ub/tools/mkimage:/usr/sbin/x"; do
 		! PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/bad.itb" $bad >/dev/null 2>&1 ||
 			fail "make-ram-linux-fit.sh accepted $bad"
 	done
-	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3; --deadman 300 adds the keepalive timer to /init, --extra-bin packs usr, usr/sbin (0755) and usr/sbin/ubiupdatevol (0100755), both reproducible; rejects bad --deadman values and guest paths"
+	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3; --deadman 300 adds the /keepalive timer with a sysrq reset to /init, --extra-bin packs usr, usr/sbin (0755) and usr/sbin/ubiupdatevol (0100755), both reproducible, and takes a static ELF and a musl ELF that needs only libc.so; rejects --deadman outside 0 and 30 to 86400, bad, repeated and colliding guest paths, and ELFs needing another interpreter or library"
 }
 
 gate_telemetry() {
@@ -613,6 +633,9 @@ done
 step "gates main-a I2C4, autoboot, telemetry and Linux DT"
 gate_main "$work/main-a"
 gate_telemetry "$work/main-a"
+
+step "gates ram-bringup telemetry"
+gate_telemetry "$work/ram-bringup"
 
 step "gates phase1-usb USB"
 gate_usb_dtb "$work/phase1-usb"
