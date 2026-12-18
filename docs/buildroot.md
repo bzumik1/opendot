@@ -19,6 +19,8 @@ Nothing here has run on an Echo yet.
 - a supervisor started by stage 1 feeds the hardware watchdog for 180 s, then only while `wlan0` is up with carrier, an IPv4 address and a default route and something listens on TCP port 22, with 60 s of tolerance; when it stops feeding, the board resets about 30 s later, and `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
 - a kernel panic resets after 5 s (`panic=5`).
 
+The watchdog cannot tell a fault on the board from one on the network: an access point that is away for more than 60 s after the grace period (a router restart or update) also resets the board into TECHO5 and ends the trial.
+
 The remaining way back is Jakub cutting the power, for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. OpenDot does not write NAND at all: the DTB marks every partition read-only, so UBI attaches read-only (see below). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
