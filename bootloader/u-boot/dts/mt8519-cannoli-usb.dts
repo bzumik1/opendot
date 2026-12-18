@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "mt8519-cannoli.dts"
+
+&{/soc} {
+	topckgen: syscon@10000000 {
+		compatible = "mediatek,mt8519-topckgen", "syscon";
+		reg = <0 0x10000000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	infracfg_ao: syscon@10001000 {
+		compatible = "mediatek,mt8519-infracfg_ao", "syscon";
+		reg = <0 0x10001000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	scpsys: syscon@10006000 {
+		compatible = "syscon", "simple-mfd";
+		reg = <0 0x10006000 0 0x1000>;
+
+		spm: power-controller {
+			compatible = "mediatek,mt8519-power-controller";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			#power-domain-cells = <1>;
+
+			power-domain@7 {
+				reg = <7>;
+				clocks = <&topckgen 0x6e>;
+				clock-names = "ssusbx0";
+				mediatek,infracfg = <&infracfg_ao>;
+				#power-domain-cells = <0>;
+			};
+		};
+	};
+
+	u3phy0: t-phy@11e00000 {
+		compatible = "mediatek,mt8519-tphy", "mediatek,generic-tphy-v2";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		u2port0: usb-phy@11e00000 {
+			reg = <0 0x11e00000 0 0x700>;
+			clocks = <&topckgen 0x6f>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+		};
+
+		u2port1: usb-phy@11e10000 {
+			reg = <0 0x11e10000 0 0x700>;
+			clocks = <&topckgen 0x7a>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+		};
+	};
+
+	ssusb: usb@11211000 {
+		compatible = "mediatek,mt8519-mtu3", "mediatek,mtu3";
+		reg = <0 0x11211000 0 0x2dff>, <0 0x11213e00 0 0x100>;
+		reg-names = "mac", "ippc";
+		interrupts = <0 96 4>;
+		phys = <&u2port0 3>, <&u2port1 3>;
+		power-domains = <&spm 7>;
+		clocks = <&topckgen 0x16>,
+			 <&topckgen 0x17>,
+			 <&infracfg_ao 0x03>,
+			 <&infracfg_ao 0x33>,
+			 <&infracfg_ao 0x34>;
+		clock-names = "sys_sel", "xhci_sel", "sys_ck", "ref_ck", "mcu_ck";
+		dr_mode = "peripheral";
+		maximum-speed = "high-speed";
+		mediatek,force-vbus;
+	};
+};

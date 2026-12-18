@@ -24,6 +24,10 @@ RELOC_SLACK=0x200000
 LOAD_SIZE=0x7c00000
 KERNEL_SIZE=0x2dc0000
 FDT_SIZE=0x800000
+BASE_SOC="i2c@11008000 interrupt-controller@c000000 serial@11002000 snand@11018000 watchdog@10007000"
+USB_SOC="syscon@10000000 syscon@10001000 syscon@10006000 t-phy@11e00000 usb@11211000"
+DTB_POINTER=0x444f0020
+DTB_POINTER_END=0x444f0028
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bl=$repo/bootloader/u-boot
@@ -101,7 +105,7 @@ build() {
 	cp -R "$work/src/u-boot" "$ub"
 	cp -R "$snand/drivers/mtd/mtk-snand" "$ub/drivers/mtd/"
 	cp -R "$bl/src/." "$ub/"
-	cp "$bl/dts/mt8519-cannoli.dts" "$ub/arch/arm/dts/"
+	cp "$bl"/dts/*.dts "$ub/arch/arm/dts/"
 	cp "$bl/configs/opendot_cannoli_defconfig" "$ub/configs/"
 	for p in "$bl"/patches/*.patch $trial_patches; do
 		git -C "$ub" apply --whitespace=nowarn "$p"
@@ -195,6 +199,7 @@ gate_size() {
 
 gate_dtb() {
 	ub=$1
+	extra_soc=$2
 	dtb=$ub/u-boot.dtb
 	dtb_size=$(wc -c <"$dtb")
 	tail -c "$dtb_size" "$ub/u-boot.bin" | cmp -s - "$dtb" ||
@@ -219,8 +224,8 @@ gate_dtb() {
 		fdtget -p "$dtb" "$n" | grep -qx bootph-all || fail "$n has no bootph-all"
 	done
 	soc=$(fdtget -l "$dtb" /soc | sort | tr '\n' ' ')
-	[ "$soc" = "i2c@11008000 interrupt-controller@c000000 serial@11002000 snand@11018000 watchdog@10007000 " ] ||
-		fail "soc nodes: $soc"
+	expected=$(printf '%s\n' $BASE_SOC $extra_soc | sort | tr '\n' ' ')
+	[ "$soc" = "$expected" ] || fail "soc nodes: $soc"
 	for n in $soc; do
 		status=$(fdtget -t s -d okay "$dtb" "/soc/$n" status)
 		[ "$status" = okay ] || fail "/soc/$n status $status"
@@ -232,7 +237,62 @@ gate_dtb() {
 	for r in $reserved; do
 		fdtget -p "$dtb" "/reserved-memory/$r" | grep -qx no-map || fail "$r is not no-map"
 	done
-	echo "DTB appended, 8 read-only fixed-partitions, ubi0 read-only, nfi/ecc, bootph-all, 12 no-map reserved regions"
+	echo "DTB appended, 8 read-only fixed-partitions, ubi0 read-only, nfi/ecc, bootph-all, 12 no-map reserved regions, /soc: $soc"
+}
+
+gate_usb_dtb() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	usb=/soc/usb@11211000
+	fdtget -t s "$dtb" "$usb" compatible | tr ' ' '\n' | grep -qx mediatek,mtu3 ||
+		fail "$usb is not mediatek,mtu3"
+	[ "$(fdtget -t s "$dtb" "$usb" reg-names)" = "mac ippc" ] || fail "$usb reg-names"
+	[ "$(fdtget -t s "$dtb" "$usb" dr_mode)" = peripheral ] || fail "$usb dr_mode"
+	[ "$(fdtget -t s "$dtb" "$usb" maximum-speed)" = high-speed ] || fail "$usb maximum-speed"
+	fdtget -p "$dtb" "$usb" | grep -qx mediatek,force-vbus || fail "$usb has no mediatek,force-vbus"
+	fdtget -p "$dtb" "$usb" | grep -qx power-domains || fail "$usb has no power-domains"
+	fdtget -t s "$dtb" /soc/t-phy@11e00000 compatible | tr ' ' '\n' | grep -qx mediatek,generic-tphy-v2 ||
+		fail "t-phy is not mediatek,generic-tphy-v2"
+	[ "$(fdtget -t s "$dtb" /soc/syscon@10006000/power-controller compatible)" = mediatek,mt8519-power-controller ] ||
+		fail "no mediatek,mt8519-power-controller"
+	[ "$(fdtget -t u "$dtb" /soc/syscon@10006000/power-controller/power-domain@7 reg)" = 7 ] ||
+		fail "no SSUSBX power domain"
+	echo "mtu3 peripheral, high-speed, force-vbus, SSUSBX power domain, generic-tphy-v2"
+}
+
+gate_phase1() {
+	ub=$1
+	bad=$(grep -E '^CONFIG_(MTK_SPI_NAND|MTD_UBI|FASTBOOT_FLASH|FASTBOOT_OEM_RUN|FASTBOOT_UUU_SUPPORT)=y' "$ub/.config" || true)
+	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	grep -qx '# CONFIG_FASTBOOT_FLASH is not set' "$ub/.config" || fail "$ub: FASTBOOT_FLASH is not explicitly off"
+	for s in USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN; do
+		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
+	done
+	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-phase1.txt"
+	bad=$(grep -E '^(mtk_snand_|ubi_|bcb_store|fastboot_(mmc|nand|block|spi_flash)_|fb_(mmc|nand)_)' "$work/nm-phase1.txt" | sort -u | tr '\n' ' ' || true)
+	[ -z "$bad" ] || fail "$ub: NAND, UBI or fastboot storage symbols: $bad"
+	grep -aq 'opendot-telemetry 1' "$ub/u-boot.bin" || fail "$ub: no telemetry record format in u-boot.bin"
+	echo "no SPI-NAND, no UBI, no fastboot flash/erase/oem run/UUU, no NAND/UBI/fastboot storage symbols, telemetry linked"
+}
+
+gate_telemetry() {
+	ub=$1
+	dtb=$ub/u-boot.dtb
+	h=$ub/board/opendot/cannoli/telemetry.h
+	addr=$(sed -n 's/^#define OD_TELEMETRY_ADDR \(0x[0-9a-fA-F]*\)UL$/\1/p' "$h")
+	size=$(sed -n 's/^#define OD_TELEMETRY_SIZE \(0x[0-9a-fA-F]*\)UL$/\1/p' "$h")
+	[ -n "$addr" ] && [ -n "$size" ] || fail "$h: no OD_TELEMETRY_ADDR or OD_TELEMETRY_SIZE"
+	end=$((addr + size))
+	reg=$(fdtget -t x "$dtb" /reserved-memory/minidump@444f0000 reg) || fail "no minidump@444f0000"
+	set -- $reg
+	[ $# -eq 4 ] || fail "minidump reg is not <base size> with two cells each"
+	base=$((0x$1 << 32 | 0x$2))
+	limit=$((base + (0x$3 << 32 | 0x$4)))
+	[ "$((addr))" -ge "$base" ] && [ "$end" -le "$limit" ] ||
+		fail "telemetry [$addr, $(hex "$end")) is outside minidump@444f0000"
+	! intersects "$addr" "$end" "$DTB_POINTER" "$DTB_POINTER_END" ||
+		fail "telemetry [$addr, $(hex "$end")) intersects the DTB pointer at $DTB_POINTER"
+	echo "telemetry record [$addr, $(hex "$end")) inside minidump@444f0000, clear of the DTB pointer at $DTB_POINTER"
 }
 
 gate_memory() {
@@ -248,6 +308,12 @@ gate_memory() {
 	kernel_addr=$(env_addr "$ub" kernel_addr_r) || exit 1
 	fdt_addr=$(env_addr "$ub" fdt_addr_r) || exit 1
 	ramdisk_addr=$(env_addr "$ub" ramdisk_addr_r) || exit 1
+	fb_addr=
+	if grep -q '^CONFIG_FASTBOOT_BUF_ADDR=' "$ub/.config"; then
+		fb_addr=$(config_hex "$ub" FASTBOOT_BUF_ADDR) || exit 1
+		fb_size=$(config_hex "$ub" FASTBOOT_BUF_SIZE) || exit 1
+		fb_end=$(hex $((fb_addr + fb_size)))
+	fi
 	reloc_need=$((malloc_len + env_size + stack_size + bss_end - TEXT_BASE + RELOC_SLACK))
 	[ $((RAM_END - reloc_need)) -ge "$((RELOC_BASE))" ] ||
 		fail "$ub: relocation needs $(hex "$reloc_need") B, more than [$RELOC_BASE, $RAM_END)"
@@ -257,6 +323,14 @@ loadaddr:$load_addr:$(hex $((load_addr + LOAD_SIZE)))
 kernel:$kernel_addr:$(hex $((kernel_addr + KERNEL_SIZE)))
 fdt:$fdt_addr:$(hex $((fdt_addr + FDT_SIZE)))
 initramfs:$ramdisk_addr:$RELOC_BASE"
+	if [ -n "$fb_addr" ]; then
+		echo "$windows" | while IFS=: read -r what from to; do
+			! intersects "$from" "$to" "$fb_addr" "$fb_end" ||
+				fail "fastboot buffer [$fb_addr, $fb_end) intersects the $what window [$from, $to)"
+		done
+		windows="$windows
+fastboot:$fb_addr:$fb_end"
+	fi
 	echo "$windows" | while IFS=: read -r what from to; do
 		[ "$((from))" -lt "$((to))" ] || fail "$what window [$from, $to) is empty"
 		[ "$((from))" -ge "$((CFG_SDRAM_BASE))" ] && [ "$((to))" -le "$((RAM_END))" ] ||
@@ -293,15 +367,23 @@ gate_read_only() {
 build main-a "$fragment_main"
 build main-b "$fragment_main"
 build ram-bringup "$bl/fragments/ram-bringup.config"
+build phase1-usb "$bl/fragments/phase1-usb.config"
 
-for v in main-a ram-bringup; do
+for v in main-a ram-bringup phase1-usb; do
 	step "gates $v"
+	extra_soc=
+	[ "$v" != phase1-usb ] || extra_soc=$USB_SOC
 	gate_entry "$work/$v"
 	gate_size "$work/$v"
-	gate_dtb "$work/$v"
+	gate_dtb "$work/$v" "$extra_soc"
 	gate_memory "$work/$v"
 	gate_read_only "$work/$v"
 done
+
+step "gates phase1-usb USB"
+gate_usb_dtb "$work/phase1-usb"
+gate_phase1 "$work/phase1-usb"
+gate_telemetry "$work/phase1-usb"
 
 grep -qx 'CONFIG_MTK_SPI_NAND=y' "$work/main-a/.config" || fail "main build has no SPI-NAND"
 grep -qx 'CONFIG_MTD_UBI=y' "$work/main-a/.config" || fail "main build has no UBI"
@@ -317,5 +399,7 @@ cp "$work/main-a/u-boot.dtb" "$out/u-boot.dtb"
 cp "$work/main-a/.config" "$out/u-boot.config"
 cp "$work/ram-bringup/u-boot.bin" "$out/u-boot-ram-bringup.bin"
 cp "$work/ram-bringup/.config" "$out/u-boot-ram-bringup.config"
-(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot.dtb u-boot.config u-boot-ram-bringup.config >SHA256SUMS)
+cp "$work/phase1-usb/u-boot.bin" "$out/u-boot-phase1-usb.bin"
+cp "$work/phase1-usb/.config" "$out/u-boot-phase1-usb.config"
+(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config >SHA256SUMS)
 cat "$out/SHA256SUMS"

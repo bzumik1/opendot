@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#ifndef __OPENDOT_TELEMETRY_H
+#define __OPENDOT_TELEMETRY_H
+
+#define OD_TELEMETRY_ADDR 0x444f0100UL
+#define OD_TELEMETRY_SIZE 0x400UL
+
+void od_telemetry_init(void);
+void od_telemetry_late(void);
+
+#endif
