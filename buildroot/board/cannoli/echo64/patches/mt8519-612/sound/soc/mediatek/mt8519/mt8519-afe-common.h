@@ -1,0 +1,252 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * MediaTek MT8519 AFE common definitions
+ *
+ * Copyright (c) 2021 MediaTek Inc.
+ * Author: Jia Zeng <jia.zeng@mediatek.com>
+ */
+
+#ifndef _MT8519_AFE_COMMON_H_
+#define _MT8519_AFE_COMMON_H_
+
+#include <linux/clk.h>
+#include <linux/mutex.h>
+#include <linux/regmap.h>
+#include <linux/spinlock.h>
+#include <sound/asound.h>
+#include <sound/memalloc.h>
+#include "../common/mtk-base-afe.h"
+
+enum {
+	MT8519_AFE_MEMIF_DLM,
+	MT8519_AFE_MEMIF_DL2,
+	MT8519_AFE_MEMIF_DL3,
+	MT8519_AFE_MEMIF_DL6,
+	MT8519_AFE_MEMIF_UL1,
+	MT8519_AFE_MEMIF_UL2,
+	MT8519_AFE_MEMIF_UL3,
+	MT8519_AFE_MEMIF_UL4,
+	MT8519_AFE_MEMIF_UL5,
+	MT8519_AFE_MEMIF_UL8,
+	MT8519_AFE_MEMIF_UL9,
+	MT8519_AFE_MEMIF_UL10,
+	MT8519_AFE_MEMIF_NUM,
+	MT8519_AFE_BACKEND_BASE = MT8519_AFE_MEMIF_NUM,
+	MT8519_AFE_IO_ETDM1_IN = MT8519_AFE_BACKEND_BASE,
+	MT8519_AFE_IO_ETDM2_OUT,
+	MT8519_AFE_IO_ETDM2_IN,
+	MT8519_AFE_IO_VIRTUAL_DL_SRC,
+	MT8519_AFE_BACKEND_END,
+	MT8519_AFE_BACKEND_NUM = (MT8519_AFE_BACKEND_END -
+				  MT8519_AFE_BACKEND_BASE),
+};
+
+enum {
+	MT8519_AFE_IRQ1,
+	MT8519_AFE_IRQ2,
+	MT8519_AFE_IRQ3,
+	MT8519_AFE_IRQ4,
+	MT8519_AFE_IRQ5,
+	MT8519_AFE_IRQ6,
+	MT8519_AFE_IRQ7,
+	MT8519_AFE_IRQ8,
+	MT8519_AFE_IRQ9,
+	MT8519_AFE_IRQ10,
+	MT8519_AFE_IRQ11,
+	MT8519_AFE_IRQ12,
+	MT8519_AFE_IRQ13,
+	MT8519_AFE_IRQ14,
+	MT8519_AFE_IRQ15,
+	MT8519_AFE_IRQ16,
+	MT8519_AFE_IRQ17,
+	MT8519_AFE_IRQ18,
+	MT8519_AFE_IRQ19,
+	MT8519_AFE_IRQ20,
+	MT8519_AFE_IRQ21,
+	MT8519_AFE_IRQ22,
+	MT8519_AFE_IRQ23,
+	MT8519_AFE_IRQ24,
+	MT8519_AFE_IRQ25,
+	MT8519_AFE_IRQ_NUM,
+};
+
+enum {
+	MT8519_TOP_CG_AFE,
+	MT8519_TOP_CG_APLL,
+	MT8519_TOP_CG_APLL2,
+	MT8519_TOP_CG_APLL_TUNER,
+	MT8519_TOP_CG_APLL2_TUNER,
+	MT8519_TOP_CG_A1SYS_HOPPING,
+	MT8519_TOP_CG_I2S_IN,
+	MT8519_TOP_CG_TDM_IN,
+	MT8519_TOP_CG_I2S_OUT,
+	MT8519_TOP_CG_A1SYS,
+	MT8519_TOP_CG_A2SYS,
+	MT8519_TOP_CG_AFE_CONN,
+	MT8519_TOP_CG_A1SYS_TIMING,
+	MT8519_TOP_CG_A2SYS_TIMING,
+	MT8519_TOP_CG_26M_TIMING,
+	MT8519_TOP_CG_LP_MODE,
+	MT8519_TOP_CG_NUM
+};
+
+enum {
+	MT8519_CLK_TOP_AUD_26M,
+	MT8519_CLK_TOP_AUD_BUS,
+	MT8519_CLK_FA1SYS,
+	MT8519_CLK_FA2SYS,
+	MT8519_CLK_FAPLL1,
+	MT8519_CLK_FAPLL2,
+	MT8519_CLK_AUD1,
+	MT8519_CLK_AUD2,
+	MT8519_CLK_FASM_L,
+	MT8519_CLK_FASM_M,
+	MT8519_CLK_FASM_H,
+	MT8519_CLK_SPDIF_IN,
+	MT8519_CLK_I2SIN_M_SEL,
+	MT8519_CLK_TDMIN_M_SEL,
+	MT8519_CLK_I2SOUT_M_SEL,
+	MT8519_CLK_APLL12_DIV0,
+	MT8519_CLK_APLL12_DIV1,
+	MT8519_CLK_APLL12_DIV2,
+	MT8519_CLK_I2SIN_MCK,
+	MT8519_CLK_TDMIN_MCK,
+	MT8519_CLK_I2SOUT_MCK,
+	MT8519_CLK_CLK26M,
+	MT8519_CLK_AUD_SYSPLL1_D4,
+	MT8519_CLK_AUD_UNIVPLL_D6,
+	MT8519_CLK_NUM
+};
+
+enum {
+	MT8519_AFE_APLL1 = 0,
+	MT8519_AFE_APLL2,
+	MT8519_AFE_APLL_NUM,
+};
+
+enum {
+	MT8519_ETDM1 = 0,
+	MT8519_ETDM2,
+	MT8519_ETDM_SETS,
+};
+
+enum {
+	MT8519_ETDM_DATA_ONE_PIN = 0,
+	MT8519_ETDM_DATA_MULTI_PIN,
+};
+
+enum {
+	MT8519_ETDM_SEPARATE_CLOCK = 0,
+	MT8519_ETDM_SHARED_CLOCK,
+};
+
+enum {
+	MT8519_ETDM_FORMAT_I2S = 0,
+	MT8519_ETDM_FORMAT_LJ,
+	MT8519_ETDM_FORMAT_RJ,
+	MT8519_ETDM_FORMAT_EIAJ,
+	MT8519_ETDM_FORMAT_DSPA,
+	MT8519_ETDM_FORMAT_DSPB,
+};
+
+enum {
+	MT8519_FS_8K = 0,
+	MT8519_FS_12K,
+	MT8519_FS_16K,
+	MT8519_FS_24K,
+	MT8519_FS_32K,
+	MT8519_FS_48K,
+	MT8519_FS_96K,
+	MT8519_FS_192K,
+	MT8519_FS_384K,
+	MT8519_FS_ETDMOUT1_1X_EN,
+	MT8519_FS_ETDMOUT2_1X_EN,
+	MT8519_FS_ETDMIN1_1X_EN = 12,
+	MT8519_FS_ETDMIN2_1X_EN,
+	MT8519_FS_EXT_PCM_1X_EN = 15,
+	MT8519_FS_7P35K,
+	MT8519_FS_11P025K,
+	MT8519_FS_14P7K,
+	MT8519_FS_22P05K,
+	MT8519_FS_29P4K,
+	MT8519_FS_44P1K,
+	MT8519_FS_88P2K,
+	MT8519_FS_176P4K,
+	MT8519_FS_352P8K,
+	MT8519_FS_ETDMIN1_NX_EN,
+	MT8519_FS_ETDMIN2_NX_EN,
+	MT8519_FS_AMIC_1X_EN_ASYNC = 28,
+	MT8519_FS_DL_1X_EN = 30,
+};
+
+enum {
+	MT8519_ETDM_FORCE_ON_DEFAULT = 0,
+	MT8519_ETDM_FORCE_ON_1ST_TRIGGER,
+};
+
+enum {
+	MT8519_AFE_IRQ_DIR_MCU = 0,
+	MT8519_AFE_IRQ_DIR_DSP,
+	MT8519_AFE_IRQ_DIR_BOTH,
+};
+
+struct mt8519_fe_dai_data {
+	bool slave_mode;
+	bool use_sram;
+	unsigned int sram_phy_addr;
+	void __iomem *sram_vir_addr;
+	unsigned int sram_size;
+	struct snd_dma_buffer sram_buf;
+};
+
+struct mt8519_be_dai_data {
+	bool prepared[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int prepared_rate[SNDRV_PCM_STREAM_LAST + 1];
+};
+
+struct mt8519_etdm_data {
+	int occupied[SNDRV_PCM_STREAM_LAST + 1];
+	int active[SNDRV_PCM_STREAM_LAST + 1];
+	bool slave_mode[SNDRV_PCM_STREAM_LAST + 1];
+	bool lrck_inv[SNDRV_PCM_STREAM_LAST + 1];
+	bool bck_inv[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int lrck_width[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int data_mode[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int format[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int mclk_freq[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int clock_mode;
+	bool force_on[SNDRV_PCM_STREAM_LAST + 1];
+	bool force_on_status[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int force_on_policy[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int force_rate[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int force_channels[SNDRV_PCM_STREAM_LAST + 1];
+	unsigned int force_bit_width[SNDRV_PCM_STREAM_LAST + 1];
+};
+
+struct mt8519_etdm_ctrl_reg {
+	unsigned int con0;
+	unsigned int con1;
+	unsigned int con2;
+	unsigned int con3;
+	unsigned int con4;
+};
+
+struct mt8519_afe_private {
+	struct clk *clocks[MT8519_CLK_NUM];
+	struct mt8519_fe_dai_data fe_data[MT8519_AFE_MEMIF_NUM];
+	struct mt8519_be_dai_data be_data[MT8519_AFE_BACKEND_NUM];
+	struct mt8519_etdm_data etdm_data[MT8519_ETDM_SETS];
+	int afe_on_ref_cnt;
+	int top_cg_ref_cnt[MT8519_TOP_CG_NUM];
+	void __iomem *afe_sram_vir_addr;
+	u32 afe_sram_phy_addr;
+	u32 afe_sram_size;
+	bool use_bypass_afe_pinmux;
+	spinlock_t afe_ctrl_lock;
+	struct mutex afe_clk_mutex;
+	int block_dpidle_ref_cnt;
+	struct mutex block_dpidle_mutex;
+	int apll_tuner_ref_cnt[MT8519_AFE_APLL_NUM];
+};
+
+#endif

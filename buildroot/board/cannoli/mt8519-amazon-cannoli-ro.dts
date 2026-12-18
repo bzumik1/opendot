@@ -1,0 +1,31 @@
+/include/ "mt8519-amazon-cannoli.dts"
+
+&snfi {
+	flash@0 {
+		partitions {
+			partition@340000 {
+				read-only;
+			};
+		};
+	};
+};
+
+&watchdog {
+	reboot-mode-opendot {
+		compatible = "syscon-reboot-mode";
+		offset = <0x24>;
+		mask = <0xff00>;
+		mode-normal = <0xc000>;
+		mode-bootloader = <0xc100>;
+		mode-recovery = <0xc000>;
+		mode-charger = <0xc000>;
+		mode-try-a = <0xa100>;
+		mode-try-b = <0xb100>;
+		status = "disabled";
+	};
+
+	bootstate {
+		compatible = "opendot,bootstate";
+		status = "disabled";
+	};
+};

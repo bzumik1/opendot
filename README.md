@@ -13,7 +13,7 @@ object with the agent version, OS, target architecture, uptime in seconds and
 total and available memory in KiB. Missing Linux procfs metrics appear as
 `null`. It opens no network sockets and needs no credentials or root access.
 
-There is no installable firmware image yet. Hardware testing is pending.
+A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 
 ## Development
 

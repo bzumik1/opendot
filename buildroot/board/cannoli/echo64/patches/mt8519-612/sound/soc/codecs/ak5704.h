@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * AKM AK5704 4-channel microphone ADC register definitions
+ *
+ * Copyright (C) 2018-2019 Asahi Kasei Microdevices Corporation
+ */
+
+#ifndef _AK5704_H
+#define _AK5704_H
+
+#define AK5704_00_FLOW_CONTROL			0x00
+#define AK5704_01_POWER_MANAGEMENT_1		0x01
+#define AK5704_02_POWER_MANAGEMENT_2		0x02
+#define AK5704_03_POWER_MANAGEMENT_3		0x03
+#define AK5704_04_MIC_INPUT_MIC_POWER		0x04
+#define AK5704_05_MIC_AMP_1_GAIN		0x05
+#define AK5704_06_MIC_AMP_2_GAIN		0x06
+#define AK5704_07_DIGITAL_MIC			0x07
+#define AK5704_08_CLOCK_MODE_SELECT		0x08
+#define AK5704_09_PLL_CLK_SOURCE		0x09
+#define AK5704_0A_PLL_REF_DIV_1			0x0a
+#define AK5704_0B_PLL_REF_DIV_2			0x0b
+#define AK5704_0C_PLL_FB_DIV_1			0x0c
+#define AK5704_0D_PLL_FB_DIV_2			0x0d
+#define AK5704_0E_AUDIO_IF_FORMAT		0x0e
+#define AK5704_13_ADC_HPF			0x13
+#define AK5704_14_DIGITAL_FILTER_SELECT		0x14
+#define AK5704_15_MIC_SENS_1A			0x15
+#define AK5704_16_MIC_SENS_1B			0x16
+#define AK5704_17_MIC_SENS_2A			0x17
+#define AK5704_18_MIC_SENS_2B			0x18
+#define AK5704_25_ALC_SELECT			0x25
+#define AK5704_26_ALC_CONTROL_1			0x26
+#define AK5704_27_INPUT_VOL_1A			0x27
+#define AK5704_28_INPUT_VOL_1B			0x28
+#define AK5704_2A_ALC_1_CONTROL			0x2a
+#define AK5704_2B_INPUT_VOL_2A			0x2b
+#define AK5704_2C_INPUT_VOL_2B			0x2c
+#define AK5704_2E_ALC_2_CONTROL			0x2e
+#define AK5704_41_VAHPF_COEFF_B1		0x41
+#define AK5704_42_VAHPF_COEFF_B2		0x42
+#define AK5704_MAX_REGISTER			0x46
+
+/* AK5704_00_FLOW_CONTROL */
+#define AK5704_PSW_MASK				0x07
+#define AK5704_MSN				BIT(5)
+
+/* AK5704_01..03_POWER_MANAGEMENT */
+#define AK5704_PM_ALL_CH_MASK			0x0f
+#define AK5704_PMPLL				BIT(6)
+#define AK5704_PMVCOM				BIT(7)
+
+/* AK5704_04_MIC_INPUT_MIC_POWER */
+#define AK5704_DIFF_INPUT_ALL_MASK		0xf0
+
+/* AK5704_08_CLOCK_MODE_SELECT */
+#define AK5704_FS_MASK				0x0f
+#define AK5704_CM_MASK				0x30
+
+/* AK5704_09_PLL_CLK_SOURCE */
+#define AK5704_PLS_BCLK				BIT(1)
+
+/* AK5704_0E_AUDIO_IF_FORMAT */
+#define AK5704_DIF_MASK				0x03
+#define AK5704_DIF_I2S				0x00
+#define AK5704_DIF_MSB				0x01
+#define AK5704_DIF_PCM_SHORT			0x02
+#define AK5704_DIF_PCM_LONG			0x03
+#define AK5704_TDM_MASK				0x0c
+#define AK5704_TDM_SHIFT			2
+#define AK5704_TDM_STEREO			(0 << 2)
+#define AK5704_TDM_128				(1 << 2)
+#define AK5704_TDM_256				(2 << 2)
+#define AK5704_TDM_512				(3 << 2)
+#define AK5704_DLC_MASK				0x30
+#define AK5704_DLC_24BIT			(0 << 4)
+#define AK5704_DLC_16BIT			(1 << 4)
+#define AK5704_DLC_32BIT			(2 << 4)
+#define AK5704_BCKP_RISE			BIT(6)
+
+#define AK5704_PLL_OUT_48K			61440000
+#define AK5704_PLL_OUT_44K1			56448000
+
+#endif /* _AK5704_H */

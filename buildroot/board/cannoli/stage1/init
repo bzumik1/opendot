@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+export PATH=/usr/sbin:/sbin:/bin
+
+DATA=/mnt/data
+NEWROOT=/newroot
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2> /dev/null
+
+log() {
+	echo "opendot-stage1: $*" > /dev/kmsg
+}
+
+fail() {
+	log "$*; resetting"
+	sleep 2
+	[ -e /proc/sysrq-trigger ] || mount -t proc proc /proc 2> /dev/null
+	echo b > /proc/sysrq-trigger 2> /dev/null
+	reboot -f
+	while :; do
+		sleep 60
+	done
+}
+
+take() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
+	mkdir -p "$(dirname "$2")"
+	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
+}
+
+/sbin/opendot-watchdogd || fail "watchdog supervisor did not start"
+
+slot=
+slot_file=/sys/firmware/devicetree/base/chosen/opendot,slot
+[ -r "$slot_file" ] && read -r slot < "$slot_file"
+case "$slot" in
+a | b) SYSTEM_VOLUME=system_$slot ;;
+*) SYSTEM_VOLUME=system_a ;;
+esac
+log "booting $SYSTEM_VOLUME"
+
+mtd=$(awk -F: '/"ubi0"/ { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd)
+[ -n "$mtd" ] || fail "no ubi0 MTD partition"
+flags=$(cat "/sys/class/mtd/mtd$mtd/flags")
+[ $((flags & 0x400)) -eq 0 ] || fail "mtd$mtd is writable, refusing to attach UBI"
+ubiattach -d 0 -m "$mtd" > /dev/kmsg 2>&1 || fail "ubiattach -m $mtd failed"
+[ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || fail "ubi0 attached read-write"
+
+vol=
+for v in /sys/class/ubi/ubi0/ubi0_*; do
+	[ "$(cat "$v/name" 2> /dev/null)" = "$SYSTEM_VOLUME" ] && vol=${v##*/} && break
+done
+[ -n "$vol" ] || fail "UBI volume $SYSTEM_VOLUME not found"
+block=ubiblock${vol#ubi}
+ubiblock --create "/dev/$vol" > /dev/kmsg 2>&1 || fail "ubiblock --create /dev/$vol failed"
+tries=0
+while [ ! -b "/dev/$block" ] && [ "$tries" -lt 20 ]; do
+	usleep 100000
+	tries=$((tries + 1))
+done
+[ -b "/dev/$block" ] || fail "/dev/$block did not appear"
+
+mount -t squashfs -o ro "/dev/$block" /mnt/lower || fail "SquashFS on $SYSTEM_VOLUME did not mount"
+mount -t tmpfs -o mode=0755 tmpfs /mnt/overlay || fail "tmpfs for the overlay did not mount"
+mkdir -p /mnt/overlay/upper /mnt/overlay/work
+mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work "$NEWROOT" ||
+	fail "overlay did not mount"
+[ -x "$NEWROOT/sbin/init" ] || fail "$SYSTEM_VOLUME has no /sbin/init"
+
+umask 077
+if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
+	take "$DATA/techo5-linux/wpa_supplicant.conf" "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" 0600 ||
+		take "$DATA/misc/wifi/wpa_supplicant.conf" "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" 0600
+	mkdir -p "$NEWROOT/root/.ssh"
+	chmod 0700 "$NEWROOT/root/.ssh"
+	keys=$NEWROOT/root/.ssh/authorized_keys
+	for k in "$keys" "$DATA/misc/echolocal/ssh/authorized_keys" "$DATA/techo5-linux/authorized_keys" "$DATA/techo5-linux/ssh/authorized_keys"; do
+		[ -f "$k" ] && [ ! -L "$k" ] || continue
+		cat "$k"
+		echo
+		[ "$k" = "$keys" ] || log "copied $k"
+	done | grep -v '^[[:space:]]*$' | sort -u > "$keys.new"
+	mv "$keys.new" "$keys"
+	chmod 0600 "$keys"
+	take "$DATA/techo5-linux/dropbear/dropbear_ed25519_host_key" "$NEWROOT/etc/dropbear/dropbear_ed25519_host_key" 0600
+	take "$DATA/techo5-linux/wlan-mac" "$NEWROOT/etc/opendot/wlan-mac" 0644
+	umount "$DATA" || fail "userdata did not unmount"
+else
+	log "userdata did not mount read-only; using the image's own settings"
+fi
+umask 022
+
+[ -s "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" ] || fail "no Wi-Fi configuration"
+[ -s "$NEWROOT/root/.ssh/authorized_keys" ] || fail "no SSH authorized_keys"
+
+mount --move /proc "$NEWROOT/proc"
+mount --move /sys "$NEWROOT/sys"
+mount --move /dev "$NEWROOT/dev"
+exec switch_root "$NEWROOT" /sbin/init
