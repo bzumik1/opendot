@@ -1,0 +1,39 @@
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index d4cac6aa..60f2bef6 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -18,3 +18,4 @@ obj-$(CONFIG_TARGET_MT8365) += clk-mt8365.o
+ obj-$(CONFIG_TARGET_MT8512) += clk-mt8512.o
+ obj-$(CONFIG_TARGET_MT8516) += clk-mt8516.o
+ obj-$(CONFIG_TARGET_MT8518) += clk-mt8518.o
++obj-$(CONFIG_TARGET_MT8519) += clk-mt8519.o
+diff --git a/drivers/power/domain/Kconfig b/drivers/power/domain/Kconfig
+index 12b0e2c9..93e373d2 100644
+--- a/drivers/power/domain/Kconfig
++++ b/drivers/power/domain/Kconfig
+@@ -113,6 +113,13 @@ config MT8188_POWER_DOMAIN
+ 	  the SoC power domains on and off and handles the associated bus
+ 	  protection steps, per-domain clocks and parent domains.
+ 
++config MT8519_POWER_DOMAIN
++	bool "Enable the MediaTek power domain driver for MT8519"
++	depends on POWER_DOMAIN && TARGET_MT8519
++	help
++	  Enable the MT8519 SSUSBX power domain, which the USB controller
++	  needs. Only power-on is implemented.
++
+ config MTK_POWER_DOMAIN
+ 	bool
+ 	depends on POWER_DOMAIN && ARCH_MEDIATEK
+diff --git a/drivers/power/domain/Makefile b/drivers/power/domain/Makefile
+index e6fe71c3..d428b971 100644
+--- a/drivers/power/domain/Makefile
++++ b/drivers/power/domain/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_MESON_SECURE_POWER_DOMAIN) += meson-secure-pwrc.o
+ obj-$(CONFIG_MT2701_POWER_DOMAIN) += mt2701-power-domain.o
+ obj-$(CONFIG_MT7622_POWER_DOMAIN) += mt7622-power-domain.o
+ obj-$(CONFIG_MT8188_POWER_DOMAIN) += mt8188-power-domain.o
++obj-$(CONFIG_MT8519_POWER_DOMAIN) += mt8519-power-domain.o
+ obj-$(CONFIG_MTK_POWER_DOMAIN) += mtk-power-domain.o
+ obj-$(CONFIG_QCOM_RPMH_POWER_DOMAIN) += qcom-rpmhpd.o
+ obj-$(CONFIG_RENESAS_R8A78000_POWER_DOMAIN) += renesas-r8a78000-power-domain.o

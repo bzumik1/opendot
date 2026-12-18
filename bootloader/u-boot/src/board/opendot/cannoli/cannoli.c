@@ -27,6 +27,7 @@
 #endif
 
 #include "opendot_ab.h"
+#include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG2 0x10007024UL
@@ -47,6 +48,9 @@ static bool od_boot_ready;
 
 int board_init(void)
 {
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
+		od_telemetry_init();
+
 	return 0;
 }
 
@@ -280,6 +284,9 @@ int board_late_init(void)
 {
 	struct od_inputs in = { 0 };
 	char bootargs[32];
+
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
+		od_telemetry_late();
 
 	in.el = current_el();
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);

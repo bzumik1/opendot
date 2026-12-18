@@ -1,6 +1,6 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Status 2026-12-18: analysis and design. Nothing here has been built or run on hardware. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
+Status 2026-12-18: analysis and design. Only `u-boot-phase1-usb.bin` has run on hardware, from RAM (section 3.7, Runs 1 and 2). `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
 Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
@@ -95,9 +95,9 @@ Stages 0–3 and the factory data stay as they are. Stages 4–7 become fully op
 | Reboot mode | No `syscon-reboot-mode` driver in U-Boot | The board code reads and clears `0x10007024 & 0xf` directly |
 | I2C4 (`mtk_i2c.c`) | Register layout `mt_i2c_regs_v3` exists. The driver always uses DMA (second range `0x11000480`). **Both clocks are mandatory** | `mt8519_soc_data {regs_v3, dma_sync = 0, ltiming_adjust = 1}`, compatible `mediatek,mt8519-i2c`. i2c0–i2c3 are `disabled` in U-Boot's DT, because MCUPM shares i2c1 with the PMIC and the driver has no `enable-multi-user` |
 | Vol+ through the CPLD | `cpld45575` register `0xF0` at I2C address `0x08`: active-low, bit 2 is Vol+, bit 3 is Vol−. Only Vol+ is held when `(v & 0x0c) == 0x08` | Board code takes three reads 20 ms apart, and all three must agree. Any I2C error counts as not pressed |
-| Clocks | Framework in `clk-mtk.c` (`CLK_GATE_SETCLR`, `NO_SETCLR`, `NO_SETCLR_INV`, parent flags); mt8188 and mt7986 are the models | Phase 1: none. Phase 2: a minimal `clk-mt8519.c` with the gates in section 2.3, reusing the IDs from `mt8519-clk.h` |
+| Clocks | Framework in `clk-mtk.c` (`CLK_GATE_SETCLR`, `NO_SETCLR`, `NO_SETCLR_INV`, parent flags); mt8188 and mt7986 are the models | Phase 1: none, except the gate-only `clk-mt8519.c` of the Phase 1 USB build (section 3.7), which knows only the eight USB gates. Phase 2: extend it with the other gates in section 2.3, reusing the IDs from `mt8519-clk.h` |
 | Pinctrl | `pinctrl-mtk-common` V1: per-base field tables (`i_base`), the DT `pinmux` property, `bias_set_v1` | Phase 2: `pinctrl-mt8519.c` with 109 pins and 9 register bases named as in the DT `reg-names`. Mode register at `0x300 + (pin / 8) * 0x10`, 4 bits per pin; direction `0x000`, output `0x100`, input `0x200`. Pull and drive tables come from echo64's Linux driver; how Linux's `bias_set_combo` maps onto `bias_set_v1` is unverified [A] |
-| USB fastboot (optional, development only) | `mtu3` matches `mediatek,mtu3` and already supports `mediatek,force-vbus` and forced device mode. `phy-mtk-tphy` matches `generic-tphy-v2`. The DM core powers a device's `power-domains` | Phase 3: a power-domain driver for `mediatek,mt8519-power-controller` with SSUSBX only, modelled on `mt8188-power-domain.c`, plus the three USB clocks. Whether `ssusb_set_force_mode()` matches the `OTG_SEL` clear in echo64 patch 0001 is unverified [A]. **Boot only, never `FASTBOOT_FLASH`** |
+| USB fastboot (optional, development only) | `mtu3` matches `mediatek,mtu3` and already supports `mediatek,force-vbus` and forced device mode. `phy-mtk-tphy` matches `generic-tphy-v2`. The DM core powers a device's `power-domains` | Implemented early, in the Phase 1 USB build (section 3.7): a power-on-only driver for `mediatek,mt8519-power-controller` with SSUSBX only, the USB gates, and patch `0005`, which clears `OTG_SEL` as echo64 patch 0001 does, because `ssusb_set_force_mode()` does not. **Boot only, never `FASTBOOT_FLASH`** |
 | EFI, network, bootstd | Not needed | Disabled: `EFI_LOADER=n`, `NO_NET=y`, `BOOTSTD=n` |
 
 ### 2.2 The `mtk-snand` port
@@ -255,7 +255,7 @@ CONFIG_NO_NET=y
 - **Size budget:** at most 921,600 B (900 KiB). The stock 8349 payload is 988,520 B, inside a 991,232 B FIT, inside the 1,032,192 B volume [S]. Estimated sizes (not measured): 380–480 KiB in Phase 1, 450–560 KiB in Phase 2, 550–700 KiB in Phase 3.
 - **Phase 2 adds:** `CLK`, `PINCTRL`, `PINCONF`, `PINCTRL_MT8519`, `DM_I2C`, `SYS_I2C_MTK`.
 - **`fragments/dev.config`:** `CMD_UBI`, `CMD_PSTORE` and a UART prompt (`BOOTDELAY=2`). UBI stays read-only through all five layers of section 5.2.
-- **`fragments/fastboot.config`** (Phase 3): `POWER_DOMAIN`, `PHY`, `PHY_MTK_TPHY`, `USB`, `DM_USB_GADGET`, `USB_MTU3`, `USB_GADGET`, `USB_FUNCTION_FASTBOOT`, `CMD_FASTBOOT`, `FASTBOOT_BUF_ADDR=0x48200000`. **Never** `FASTBOOT_FLASH`.
+- **`fragments/fastboot.config`** (Phase 3): `POWER_DOMAIN`, `PHY`, `PHY_MTK_TPHY`, `USB`, `DM_USB_GADGET`, `USB_MTU3`, `USB_GADGET`, `USB_FUNCTION_FASTBOOT`, `CMD_FASTBOOT`, `FASTBOOT_BUF_ADDR=0x48200000`. **Never** `FASTBOOT_FLASH`. The RAM-only `fragments/phase1-usb.config` (section 3.7) already carries the same USB set, with its buffer at `0x47000000`.
 - **Never in any build:** `ENV_IS_IN_UBI`, `ENV_IS_IN_MTD`, `CMD_SAVEENV`, `BOOTCOUNT_ENV`, `CMD_NAND`, `CMD_MTD`, `MTD_UBI_FASTMAP`, `FASTBOOT_FLASH`, `MTK_SPI_NAND_WRITE`.
 - **Boot environment:** `fdt_high=0xffffffffffffffff`, `initrd_high=0xffffffffffffffff`. The board code does the slot decision and the load (section 5.5). No `bootcmd` touches NAND beyond that read.
 
@@ -309,7 +309,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 
 ### 3.6 Phase 0 as implemented
 
-Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config` and `SHA256SUMS`. Nothing here has run on hardware.
+Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot.dtb`, `u-boot.config`, `u-boot-ram-bringup.config`, `u-boot-phase1-usb.config` and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` has run on hardware (section 3.7, Run 1).
 - **CI** (`.github/workflows/bootloader.yml`) runs the script natively on GitHub's `ubuntu-24.04` runner, with `actions/checkout` (v6.1.0) and `actions/upload-artifact` (v7.0.2) pinned to full commit SHAs. `bootloader/u-boot/Containerfile` is the local build environment, on a digest-pinned `ubuntu:24.04` base. Gate 7 builds twice on the same host, so it proves single-host determinism, not that CI and the container give the same bytes.
 - **Fixed build identity:** `TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH` from the U-Boot commit, `KBUILD_BUILD_USER=opendot`, `KBUILD_BUILD_HOST=opendot` and an empty `.scmversion`.
 - **Optional inputs:** `UBOOT_FRAGMENT=file` is appended to both main builds, followed by `olddefconfig`, and the build fails if any of its lines is missing from `.config`. `UBOOT_TRIAL_PATCH='file ...'` is applied after `patches/`. Both are resolved to absolute paths before the build, so relative paths work from any directory.
@@ -341,6 +341,198 @@ Gates run by the script; any failure stops the build:
 5. None of these windows intersects a `reserved-memory` region, each is non-empty and inside DRAM: U-Boot before relocation `[0x44e00000, max(__bss_end, early stack top))` (`[0x44e00000, 0x44ec8078)` in the Phase 0 CI build); the relocation window `[0x5C000000, 0x60000000)`, which must hold `SYS_MALLOC_LEN + ENV_SIZE + STACK_SIZE + (__bss_end − 0x44e00000) + 2 MiB`, all read from `.config`; `[CONFIG_SYS_LOAD_ADDR, + 0x7C00000)`; and, with the addresses parsed from `include/configs/mt8519.h`, the kernel `[kernel_addr_r, + 0x2DC0000)`, the FDT `[fdt_addr_r, + 0x800000)` and the initramfs `[ramdisk_addr_r, 0x5C000000)`. Moving any of those addresses into a reserved region fails the gate.
 6. No forbidden option in `.config` (section 3.2, plus `CMD_UBI`, `CMD_UBIFS`, `MTD_SPI_NAND`, `MTD_RAW_NAND`). `nm` shows no driver program, erase, unlock or mark-bad symbol, and no UBI or MTD write command or `ubi_leb_write`/`change`/`erase`/`map`/`unmap`. The MTD and UBI core entry points that remain (`mtd_write`, `mtd_erase`, `ubi_io_write` and the like) are listed in the log; on this read-only MTD device they return `-EROFS`.
 7. Two clean builds in different directories give a byte-identical `u-boot.bin`.
+
+### 3.7 Phase 1 USB build as implemented
+
+The USB test unit has only GND, D− and D+ wired; it has no 1.8 V UART0. `u-boot-ram-bringup.bin` reports only on UART0, so it is blind there. `u-boot-phase1-usb.bin` reports over USB fastboot `getvar` instead, and through a record in reserved RAM that a RAM-booted Linux reads after a warm reset. It is started the same way: as the kernel of echo64's RAM FIT, through its `Image` header. It has run twice on the USB test unit, from RAM (Runs 1 and 2 below).
+
+**Files.**
+- `fragments/phase1-usb.config`: the fragment on top of `opendot_cannoli_defconfig`.
+- `dts/mt8519-cannoli-usb.dts`: includes `mt8519-cannoli.dts` and adds five `/soc` nodes, with data from echo64's `mt8519.dtsi`:
+  - topckgen (`syscon@10000000`) and infracfg_ao (`syscon@10001000`), as clock providers;
+  - scpsys (`syscon@10006000`), with `power-controller` and its `power-domain@7` (SSUSBX);
+  - `t-phy@11e00000` (`generic-tphy-v2`, USB2 ports `u2port0` and `u2port1`);
+  - `usb@11211000` (`mediatek,mtu3`, `dr_mode = "peripheral"`, `maximum-speed = "high-speed"`, `mediatek,force-vbus`).
+- `src/drivers/clk/mediatek/clk-mt8519.c`: a gate-only clock driver for the eight USB clocks of section 2.3. It uses the DT indices of `mt8519-clk.h` and needs neither rates nor parents:
+  - topckgen `0x16` and `0x17`: the `ssusb_sys_sel` and `ssusb_xhci_sel` power-down bits 23 and 31, at `0x090`/`0x094`/`0x098`;
+  - topckgen `0x6e`, `0x6f` and `0x7a`: inverted;
+  - infracfg_ao `0x03`, `0x33` and `0x34`: set/clear.
+  It does not use the `clk-mtk.c` framework, which needs a full mux and PLL tree. Phase 2 extends this driver.
+- `src/drivers/power/domain/mt8519-power-domain.c`: `mediatek,mt8519-power-controller`, SSUSBX (id 7) only. It implements power-on only, with no `.off`, in the order Linux's `scpsys` uses:
+  1. enable the `ssusbx0` clock (topckgen `0x6e`);
+  2. set `PWR_ON`, then `PWR_ON_2ND`;
+  3. wait for status bit 11 in `0xEEC` and `0xEF0`;
+  4. clear `CLK_DIS` and `ISO`, then set `RST_B`;
+  5. clear `SRAM_PDN` bit 8 and wait for acknowledge bit 12 to clear;
+  6. release INFRA bus protection, step 2 then step 1, through `0x430`, polling `0x428`.
+
+  Each wait times out after 1 s. It does not write `SPM_EN` or any DCM register. Mainline's `mtk-power-domain.c` was rejected because it does both, and it sets an unknown bit in infracfg `0x10`.
+- Patch `0005`: when `mediatek,force-vbus` is set, `mtu3_regs_init()` also clears `SSUSB_U2_PORT_OTG_SEL`, as echo64 Linux patch 0001 does. The clear sits in the existing `force_vbus` branch, before `VBUS_FRC_EN | VBUS_ON` are set, the order of Linux's `ssusb_set_force_vbus()`. Mainline's `ssusb_set_force_mode()` only forces `IDDIG`, so the port could otherwise stay under the OTG controller [A].
+- Patch `0006`: builds `clk-mt8519.c` under `TARGET_MT8519` and adds `MT8519_POWER_DOMAIN`.
+- `src/board/opendot/cannoli/telemetry.c` and `telemetry.h`: built only with `USB_FUNCTION_FASTBOOT`. The other two builds do not link them. `telemetry.c` also adds the `opendot_telem` command that `bootcmd` uses to mark stages `c` and `f`.
+
+**Read-only by construction.**
+- The fragment turns off `MTK_SPI_NAND` and `MTD_UBI`, as `ram-bringup.config` does. The board code then only logs the decision it would take.
+- `USB` selects `BLK`, which makes `FASTBOOT_FLASH` visible, so the fragment pins it with `# CONFIG_FASTBOOT_FLASH is not set`. Without it, the `flash` and `erase` commands are absent and `getvar partition-*` does not exist.
+- `reboot-bootloader`, `reboot-fastboot` and `reboot-recovery` fail before any write, because there is no flash block device for a BCB.
+- `set_active` is a no-op.
+- `MMC=y` comes from the Phase 0 defconfig. The DT has no MMC controller.
+
+**Boot flow.**
+- `BOOTDELAY=-2` and `AUTOBOOT_KEYED=y` without `AUTOBOOT_KEYED_CTRLC`, with `bootcmd` set to `opendot_telem bootcmd; fastboot usb 0; opendot_telem post-usb; reset`.
+- Fastboot runs until the host sends `continue` or `reboot`, or until a `fastboot boot` fails. `fastboot boot` runs `bootm` on the buffer at `0x47000000` (`FASTBOOT_BUF_SIZE` 16 MiB), so a RAM Linux FIT of up to 16 MiB boots straight from USB.
+- `; reset` turns every way out of fastboot into a warm reset, never a power-off, so the record below survives for the next RAM boot.
+- The buffer is echo64's stock-U-Boot fastboot window. Gate 5 checks it against every other OpenDot window, `reserved-memory` and DRAM.
+- **No serial abort.** UART0 RX is not wired on the USB test unit and may float [A]. With `BOOTDELAY=2`, any stray byte would stop autoboot and leave U-Boot at a prompt with no USB. The prompt keeps feeding the watchdog (`WATCHDOG_AUTOSTART`), so the unit would sit there silently with trail `il`, which looks like a USB failure. Two settings close that path:
+  - `BOOTDELAY=-2` runs `bootcmd` at once and never reads the console for an abort key, so no stop string is needed.
+  - `AUTOBOOT_KEYED=y` without `AUTOBOOT_KEYED_CTRLC` makes autoboot run `bootcmd` with Ctrl-C checking off. Without it, a stray `0x03` would end `fastboot usb 0` through `ctrlc()`, and the simple command parser would then skip the rest of `bootcmd`, `reset` included, which again leaves a silent prompt.
+
+**USB identity.**
+- VID/PID `0x18d1`/`0x4ee0`: the generic fastboot IDs, which host `fastboot` accepts. MediaTek's `0x0e8d` is avoided because BROM and preloader tools match it.
+- `product` is `cannoli`.
+- `serialno` (and the USB iSerial) is the constant `opendot-phase1`, never the device's serial.
+
+**`fastboot getvar` variables.** Fastboot answers `getvar X` from the environment variable `fastboot.X` first. `od_telemetry_late()` sets these at the start of `board_late_init()`, which runs before `bootcmd`. The three `opendot-usb-*` variables are read again and rewritten at stages `g` and `f` (below), so `getvar` returns the values read when the gadget bound, after `mtu3` was probed, SSUSBX powered on and the USB clocks enabled:
+
+| Variable | Value |
+|---|---|
+| `opendot-build` | `phase1-usb <U-Boot version>` |
+| `opendot-el` | `CurrentEL` at `board_init()`, decimal |
+| `opendot-cntfrq` | `CNTFRQ_EL0` in Hz, decimal (Q8) |
+| `opendot-boot` | boot counter carried in the record; 1 when there was no valid record |
+| `opendot-dram` | `gd->ram_size` |
+| `opendot-relocaddr` | `gd->relocaddr` |
+| `opendot-wdt-sta` | `WDT_STA` (`0x1000700C`) |
+| `opendot-nonrst-reg` | `NONRST_REG` (`0x10007020`) |
+| `opendot-nonrst-reg2` | `NONRST_REG2` (`0x10007024`) |
+| `opendot-usb-spm` | SPM `0xEEC`, `0xEF0` and `0xE3C` |
+| `opendot-usb-infra` | infracfg_ao `0x090`, `0x0D8` and `0x428` (gate status banks 2 and 6, bus protection) |
+| `opendot-usb-top` | topckgen `0x090`, `0x104` and `0x360` |
+| `opendot-telemetry` | `0x444f0100` |
+| `opendot-prev-trail` | the stage trail of the previous boot's record, or `-` |
+| `opendot-bootdelay` | `bootdelay` |
+| `product` | `cannoli` |
+| `serialno` | `opendot-phase1` |
+
+Register values are `0x%08x`, and a triple is three of them separated by spaces, which stays within fastboot's 60-character response. The built-in `version`, `version-bootloader`, `downloadsize`, `max-download-size` and `current-slot` (always `a`) also answer.
+
+**Telemetry record.**
+- **Where:** `0x444f0100`, 1 KiB (`OD_TELEMETRY_ADDR` and `OD_TELEMETRY_SIZE` in `telemetry.h`), inside `minidump` (`0x444f0000`, `no-map`). It is clear of the DTB pointer slot `0x444f0020–0x444f0028` of echo64 patch 0006.
+- **Format:** ASCII lines `key value`, zero-padded to 1 KiB:
+  - the first line is `opendot-telemetry 1`;
+  - then `boot`, `stage`, `trail`, `build`, `el`, `cntfrq`, `dram`, `relocaddr`, `wdt_sta`, `nonrst_reg` and `nonrst_reg2`;
+  - from stage `l` on, also `usb_spm`, `usb_infra` and `usb_top`, as last read (stages `l`, `g` and `f`);
+  - then `prev_trail`, `prev_wdt_sta`, `prev_nonrst_reg` and `prev_nonrst_reg2` (`-` with no valid previous record);
+  - the last line is `crc32 %08x`, the zlib CRC-32 of every byte before that line.
+- **Stages:** each one rewrites the record and flushes the data cache to memory. The trail grows by one letter per stage, at most 15 letters:
+  - `i`: `board_init()`;
+  - `l`: `board_late_init()`. The USB registers are read before `mtu3` is probed, so they show SSUSBX and the USB clocks as BL2 left them;
+  - `c`: `opendot_telem bootcmd`, the first command of `bootcmd`;
+  - `g`: `g_dnl_bind_fixup()`, which runs when the fastboot gadget binds. `mtu3` has been probed by then, so SSUSBX is on and the USB clocks are enabled. The USB registers are read again;
+  - `f`: `opendot_telem post-usb`, after `fastboot usb 0` returns or fails. The USB registers are read again, so the record keeps their state after the attempt even when `mtu3` never bound;
+  - `b`: `board_prep_linux()`, just before `bootm` jumps to Linux.
+- **Previous boot:** on the next boot, a record with a valid magic and CRC raises `boot` by one and becomes the `prev_*` fields.
+- **Reading it:** from RAM Linux, for example `dd if=/dev/mem bs=256 skip=$((0x444f0100 / 256)) count=4`. This needs `/dev/mem` access to a `no-map` region [A].
+- **Interpreting the trail:**
+  - `il`: `bootcmd` never ran;
+  - `ilc`: U-Boot hung inside `fastboot usb 0` before the gadget bound;
+  - `ilcf`: `fastboot usb 0` failed before the gadget bound (`mtu3`, T-PHY or SSUSBX), and `usb_*` hold the registers after the attempt;
+  - `ilcg` and no Linux: the gadget bound, but no host talked to it, or the host sent `reboot`, or `fastboot boot` failed. The last two reset from inside fastboot, so they never reach `f`;
+  - `ilcgf`: fastboot returned after the host sent `continue`;
+  - `ilcgb`: Linux was entered.
+- `TOPRGU` registers are only read.
+
+**Bench notes, 2026-12-18 [P].** A read-only observation on a stock Echo Dot 5 with only the three USB pads wired (`GND`, `D−`, `D+`, no 5 V), power-cycled through a smart plug and watched from an Apple Silicon Mac:
+- A CDC-ACM port (`/dev/cu.usbmodem*`) appears about 5.06 s after power-on and stays for about 570 ms (±80 ms).
+- No USB device is enumerated after stock Fire OS has finished booting.
+- On macOS (Darwin 27), `ioreg -p IOUSB` does not list `idVendor` and `idProduct`. `ioreg -p IOService -r -c IOUSBHostDevice -l` does, and gives the VID:PID.
+
+**Run 1, 2026-12-18 [P].** `u-boot-phase1-usb.bin` from commit `434fbf4`, started from RAM on the USB test unit and watched from the Apple Silicon Mac of the bench notes:
+- Clean mainline U-Boot `v2026.10` booted from RAM on the first attempt.
+- About 1.8 s after start, macOS enumerated the gadget at High Speed as `18d1:4ee0`, manufacturer `U-Boot`, product `USB download gadget`, serial `opendot-phase1`, `bDeviceClass` 0, `bcdDevice` `0x7eaa`.
+- The gadget stayed attached, and U-Boot kept feeding the watchdog for more than 80 s, with no crash and no watchdog reset.
+- macOS left the `IOUSBHostDevice` in `!registered, !matched`, with no configuration set and no interfaces. `fastboot devices` stayed empty, and `fastboot -s opendot-phase1 getvar product` stayed at `< waiting for any device >`.
+
+**Run 1 analysis.** The U-Boot side of enumeration was traced in `v2026.10` [S]:
+- Every descriptor macOS read is valid and comes over PIO on ep0. `mtu3_ep0_isr()` and `ep0_tx_state()` (`drivers/usb/mtu3/mtu3_gadget_ep0.c:716-797`, `584-622`) send each reply in one packet, and the device, configuration, qualifier and string descriptors are all at most 64 bytes:
+  - `composite_setup()` (`drivers/usb/gadget/composite.c:1044-1082`) returns the device descriptor with `bcdUSB` `0x0200` and `bMaxPacketSize0` 64, set in `mtu3_link_isr()` (`mtu3_core.c:628`, `674`);
+  - the High Speed configuration is 32 bytes: the configuration (`bmAttributes` `0xc0`, self-powered, from `g_dnl.c:149`; `bMaxPower` 1 from `USB_GADGET_VBUS_DRAW` 2, `composite.c:214`), one interface `ff/42/03` and bulk `0x81`/`0x01` with `wMaxPacketSize` 512 (`f_fastboot.c:91-130`). It is chosen because `maximum-speed = "high-speed"` keeps `gadget_is_superspeed()` false while `USB_MTU3` selects `USB_GADGET_DUALSPEED` (`composite.c:258-267`);
+  - the qualifier and other-speed configuration are valid. A BOS request at High Speed is stalled (`composite.c:1083-1094`), and macOS does not ask for BOS when `bcdUSB` is `0x0200`.
+- `bcdDevice` `0x7eaa` is `(2026 << 4) | 10`, `U_BOOT_VERSION_NUM` and `U_BOOT_VERSION_NUM_PATCH` (`g_dnl.c:253-256`). That is the expected value, not a fault.
+- Bulk endpoints, QMU and DMA are only used from `SET_CONFIGURATION` on: `set_config()` (`composite.c:367-466`), then `fastboot_set_alt()` (`f_fastboot.c:316-366`), `mtu3_ep_enable()` (`mtu3_gadget.c:57-121`) and `mtu3_config_ep()` (`mtu3_core.c:343-442`). Cache maintenance for the GPDs and buffers is in `mtu3_prepare_*_gpd()` (`mtu3_qmu.c:182-249`) and `dma_map_single()`. A failure there would stall `SET_CONFIGURATION`. A registered device would then fail configuration in a matched driver, rather than staying `!registered, !matched`.
+- `!registered, !matched` means macOS never registered the device for driver matching. A configuration is only set after matching, so the host never sent `SET_CONFIGURATION`, and nothing beyond ep0 was used.
+- No defect was found in `mtu3`, `g_dnl`, `composite` or `f_fastboot` that explains the run. No patch was added.
+- Leading explanation [A]: macOS gated the accessory. On Apple silicon laptops, macOS asks before a new USB accessory may connect, and it does not use the accessory until it is allowed; a locked Mac must be unlocked first ([Apple](https://support.apple.com/102282)). The gadget's VID, PID and serial were new to this Mac, while the stock CDC-ACM port of the bench notes connected on the same Mac. Apple does not document the `ioreg` state of a gated accessory, so this is unconfirmed.
+
+**Run 2 checks** (same binary, no rebuild):
+- Before the run: unlock the Mac, keep the screen on, and watch for the accessory prompt. Choose Allow. Alternatively, set System Settings → Privacy & Security → Allow accessories to connect to "Automatically when unlocked" for the run.
+- Record `ioreg -p IOService -r -c IOUSBHostDevice -l` before and after Allow. Pass: `registered, matched`, an `IOUSBHostInterface` of class `ff/42/03` appears, `fastboot devices` lists `opendot-phase1`, and every `getvar` in the table above answers.
+- If the device stays `!registered` with no prompt, a USB analyser or macOS `IOUSBHostFamily` log of the control transfers after the strings is the next step, because the telemetry record has no stage for `SET_CONFIGURATION`.
+
+**Run 2, 2026-12-18 [P].** The same `u-boot-phase1-usb.bin` (commit `434fbf4`, 306,864 B), on the USB test unit and the Mac of Run 1, with "Allow accessories to connect" set before the run. RAM only: no NAND or other flash write.
+- **Cold boot.** About 4 s after the smart plug powered the unit on, BL2's CDC-ACM port answered. Handshake, upload, checksum and jump all succeeded on the first attempt.
+- **Enumeration.** macOS registered the gadget this time:
+  - `18d1:4ee0`, `USB download gadget`, serial `opendot-phase1`;
+  - device `registered, matched, active`, High Speed (`Device Speed` 2, 480 Mb/s link), `kUSBCurrentConfiguration` 1;
+  - interface `Android Fastboot@0`, class `ff/42/03`, `registered, matched`.
+
+  `fastboot devices` listed `opendot-phase1` on the first try, about 6 s after the jump. This confirms the leading explanation of Run 1: macOS had gated the new accessory. No U-Boot change was needed.
+- **Warm reset.** `fastboot reboot` answered `OKAY` and reset the SoC. About 6 s later BL2's USB window was back, the same binary was loaded again the same way, and fastboot re-enumerated about 7 s after the jump.
+
+Every `getvar` of the table above answered. The warm column was read after `fastboot reboot`; "same" means an identical value, and "—" means not queried:
+
+| Variable | Cold boot | Warm boot |
+|---|---|---|
+| `product` | `cannoli` | — |
+| `serialno` | `opendot-phase1` | — |
+| `version-bootloader` | `U-Boot 2026.10` | — |
+| `max-download-size` | `0x01000000` | — |
+| `opendot-build` | `phase1-usb 2026.10` | — |
+| `opendot-el` | `3` | same |
+| `opendot-cntfrq` | `13000000` | same |
+| `opendot-boot` | `1` | **`2`** |
+| `opendot-dram` | `0x20000000` | same |
+| `opendot-relocaddr` | `0x5ff98000` | same |
+| `opendot-wdt-sta` | `0x00000000` | same |
+| `opendot-nonrst-reg` | `0x00000000` | same |
+| `opendot-nonrst-reg2` | `0x00000003` | same |
+| `opendot-usb-spm` | `0x001ff807 0x001ff807 0x0000000d` | same |
+| `opendot-usb-infra` | `0x00000000 0x00000000 0xffff0000` | same |
+| `opendot-usb-top` | `0x03030101 0x00f13f30 0x00000001` | same |
+| `opendot-telemetry` | `0x444f0100` | same |
+| `opendot-prev-trail` | `-` | **`ilcg`** |
+| `opendot-bootdelay` | `-2` | — |
+
+What the values show:
+- **`CurrentEL` 3.** BL2's USB download path jumps to the payload without passing through TF-A BL31 (Q8, section 4.3).
+- **`CNTFRQ` 13 MHz is U-Boot's own value.** At the highest EL, `start.S` writes `CONFIG_COUNTER_FREQUENCY` (13000000 in the defconfig) into `CNTFRQ_EL0` before `board_init()` (`arch/arm/cpu/armv8/start.S:141-145` at `v2026.10`) [S]. What BL2 leaves in it is not measured.
+- **DRAM and relocation.** `0x20000000` is 512 MiB, as in section 4.1. `relocaddr` `0x5ff98000` lies in the relocation window `[0x5C000000, 0x60000000)` of section 4.2, cold and warm. `malloc` and `sp` are not reported.
+- **The record survives U-Boot's reset.** `boot` went from 1 to 2, so the record at `0x444f0100` kept a valid magic and CRC. Its trail, `ilcg`, is `board_init`, `board_late_init`, `bootcmd` and gadget bind; there is no `f` or `b`, because the host's `reboot` reset from inside fastboot (trail list above).
+- **TOPRGU baseline (Q7).** `NONRST_REG` is 0 and `NONRST_REG2` is `0x3` after both the cold and the warm boot: bits [1:0] set, bits [31:2] clear, so `OD_STATE` [15:8] and `FAIL_COUNT` [19:16] read 0. In section 5.4, 3 in bits [3:0] is BL2's "bootloader" reboot mode. Both boots came through BL2's USB download path, so it is unknown whether BL2 writes 3 on every boot or only on this path [A]. The value after a NAND boot must be read before U-Boot acts on bits [3:0]. `WDT_STA` is 0 after `fastboot reboot`: either U-Boot's reset path does not latch a status bit, or BL2 clears it before the jump [A]. Which bits survive which reset is still unmeasured.
+- **USB register baseline.** The three triples are identical cold and warm. They are read at stage `g`, with SSUSBX on and the USB clocks enabled, so they are the known-good reference for the Phase 2 clock and power-domain work:
+  - SPM `0xEEC`, `0xEF0`, `0xE3C`: `0x001ff807 0x001ff807 0x0000000d`;
+  - infracfg_ao `0x090`, `0x0D8`, `0x428`: `0x00000000 0x00000000 0xffff0000`;
+  - topckgen `0x090`, `0x104`, `0x360`: `0x03030101 0x00f13f30 0x00000001`.
+- **`getvar all` is not a substitute for explicit queries.** It lists only U-Boot's generic variables (`version` `0.4`, `downloadsize` `0x01000000`, `current-slot` `a`, `is-userspace` `no`, `product` `Board not set`, `platform` `platform not set`) and none of the `opendot-*` ones. An explicit `getvar product` returns `cannoli`, and every explicit `opendot-*` query answers. Bench scripts query each variable by name.
+
+**Assumptions [A], to settle on hardware:**
+- BL2 leaves the USB PLL and `univpll` running, because the clock driver only ungates. **[P], Run 2:** with only ungating, the gadget ran at High Speed and answered bulk `getvar` traffic.
+- `minidump` RAM keeps its contents across a watchdog (`SWRST`) warm reset, the same assumption as pstore in section 7.2. **[P], Run 2, for U-Boot's own reset (`fastboot reboot`)**; a watchdog timeout is still to test.
+- The OTG_SEL clear matches echo64's Linux behaviour.
+
+**Gates added to section 3.6** (all in `tools/build-bootloader.sh`, all on the Phase 1 USB build):
+- every gate the other builds pass, with `/soc` extended by the five USB nodes;
+- the USB DT gate: `mediatek,mtu3`, `reg-names`, `dr_mode`, `maximum-speed`, `mediatek,force-vbus`, `power-domains`, `generic-tphy-v2`, the power controller and `power-domain@7`;
+- the configuration gate:
+  - `# CONFIG_FASTBOOT_FLASH is not set` must be present;
+  - `FASTBOOT_FLASH`, `FASTBOOT_OEM_RUN`, `FASTBOOT_UUU_SUPPORT`, `MTK_SPI_NAND` and `MTD_UBI` must not be `y`;
+  - `USB_FUNCTION_FASTBOOT`, `CMD_FASTBOOT`, `USB_MTU3_GADGET`, `PHY_MTK_TPHY` and `MT8519_POWER_DOMAIN` must be `y`;
+  - `nm` must show no `mtk_snand_`, `ubi_`, `bcb_store` or fastboot storage back-end symbol;
+  - the record magic must be in `u-boot.bin`;
+- the telemetry gate: the record lies inside `minidump`, read from the DTB, and outside the DTB pointer slot;
+- gate 5 with the fastboot buffer as an extra window;
+- size ≤ 921,600 B;
+- `SHA256SUMS` lists `u-boot-phase1-usb.bin` and its `.config`.
 
 ## 4. Memory map and exception-level contract
 
@@ -374,8 +566,9 @@ DRAM is `0x40000000–0x60000000` (512 MiB). Every region below is `no-map`.
 | Early stack, early malloc, global data (before relocation) | **above** `__bss_start`: `INIT_SP_RELATIVE` (defaulted to `y` by `POSITION_INDEPENDENT`, asserted by gate 2) starts the stack at `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000`), growing down; early malloc and global data sit just below that top | U-Boot's whole pre-relocation footprint is `[0x44e00000, max(__bss_end, __bss_start + 0x80000))`. Gate: the top stays below `0x47000000` and clear of every `reserved-memory` region (section 3.4, gates 2 and 5) |
 | `fdt_addr_r` (`fdt-1` load) | `0x46000000` [S] | used in place, with `SYS_FDT_PAD = 0x3000` for the `/chosen` fixups |
 | `scriptaddr` | `0x46800000` | 1 MiB |
-| echo64 stock-U-Boot fastboot buffer | `0x47000000–0x48000000` [S] | not used by OpenDot U-Boot |
-| `loadaddr` (FIT staging), `FASTBOOT_BUF_ADDR` | `0x48200000`, size `0x7C00000` | ends at `0x4FE00000`, below `adsp`. A `boot_*` FIT of at most `0xD0B000` ends by `0x48F0B000` |
+| echo64 stock-U-Boot fastboot buffer | `0x47000000–0x48000000` [S] | `FASTBOOT_BUF_ADDR` of `u-boot-phase1-usb.bin` only (16 MiB, section 3.7). Gate 5 checks it against every other window, `reserved-memory` and DRAM |
+| Phase 1 USB telemetry record | `0x444f0100–0x444f0500`, inside `minidump` | written only by `u-boot-phase1-usb.bin`; clear of the DTB pointer at `0x444f0020` (section 3.7) |
+| `loadaddr` (FIT staging), Phase 3 `FASTBOOT_BUF_ADDR` | `0x48200000`, size `0x7C00000` | ends at `0x4FE00000`, below `adsp`. A `boot_*` FIT of at most `0xD0B000` ends by `0x48F0B000` |
 | initramfs (`ramdisk-1` load) | `0x52000000` [S] | kept in place; limit `0x5C000000` |
 | U-Boot after relocation | `0x5C000000–0x60000000` | `ram_top = 0x60000000`. From the top down: MMU tables, relocated U-Boot, a 32 MiB malloc area (attaching UBI's 2027 PEBs needs a few MiB), global data, the relocated DTB, then the stack. Gate: `bdinfo` shows `relocaddr`, `malloc` and `sp` at or above `0x5C000000`. If firmware is found using the top of DRAM, cap it with `board_get_usable_ram_top()` |
 
@@ -391,6 +584,11 @@ U-Boot reads `CurrentEL` in `board_init_f` and logs it.
 | **NS-EL2, AArch64** (expected [A]) | behind BL31, from NAND or as a second stage | no GIC secure init, no `CNTFRQ` write; the `psci` node and `enable-method = "psci"` are passed through unchanged | allowed |
 | NS-EL1 [A] | if BL31 enters non-secure code at EL1 | as above; the `MTK_SIP_KERNEL_BOOT` call then raises the kernel to EL2 | allowed after the Phase 1 gate |
 | EL3, no BL31 | direct RAM bring-up only | `gic_init_secure`, `CNTFRQ_EL0 = 13000000`; diagnostics only | **refused** by the board code |
+
+**The USB RAM path runs at EL3 [P, Run 2 in section 3.7].** BL2's USB download path enters U-Boot at EL3 with no BL31 before it. On NAND boot, BL31 is expected to enter U-Boot at EL2 and to stay resident; that is checked in Phase 4b. Consequences for Phase 1:
+- The refusal in the last row is Design A's decision (`E0`, section 5.5). The Phase 1 USB build only reports it, because `MTD_UBI` is off, so its `fastboot boot` still runs `bootm`.
+- A Linux started that way has no BL31 behind it [A]: no PSCI `CPU_ON` for CPUs 1–3, no PSCI reset, and nothing to answer the `MTK_SIP_KERNEL_BOOT` call of patch 0006.
+- Phase 1 RAM Linux tests on this path therefore boot one CPU (`maxcpus=1`, with a kernel that skips the SiP call) and reset through the watchdog, unless U-Boot's EL3 handling (its drop to EL2, GIC secure init, a spin table) is first shown to be enough. `nproc` = 4 at EL2 needs BL31, so it is not reachable on this path.
 
 **Kernel entry contract** (arm64 `booting.rst`):
 - MMU and D-cache off, cleaned to the point of coherency.
@@ -699,6 +897,21 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | **5: fault injection** | every row of section 5.7, plus a sysrq crash in a trial, an early-hang kernel, the agent stopped, a wrong Wi-Fi key, an empty `system_Y`, a one-byte FIT corruption, an interrupted `ubiupdatevol`, garbage in one and in both LEBs, Vol+ short and long, `reboot bootloader`, 3× and 6× committed panics, a crashing fallback slot, the `both-failing` alternation, a stage-1 failure in a committed boot, the agent killed, a crash after a healthy run, random `OD_STATE`, and power cuts at 5 boot points | • every case ≥ 3 runs with the expected slot and reason<br>• **≥ 200 power cuts during commit, zero unbootable outcomes**<br>• raw NAND diff limited to Linux-owned regions |
 | **6: dual-slot OpenDot** | both slots OpenDot; both `uboot_*` identical OpenDot builds; `tee`, `scp` and `mcupm` stock; FIT signature with `required = "conf"` (private key off-repo); optional U-Boot SiP instead of patch 0006 | • 50 alternating updates, all committed or rolled back correctly<br>• rollback triggered from Home Assistant<br>• weekly read-disturb scrub running |
 
+**Phase 1 status after Run 2 (section 3.7).** The USB test unit has no UART, so fastboot `getvar` stands in for the banner and `bdinfo`.
+- **Done [P]:**
+  - U-Boot runs from RAM through BL2's USB download path, after a cold power-on and after a warm reset (`fastboot reboot`);
+  - boot-only fastboot at High Speed;
+  - `CurrentEL` 3 on this path (Q8); `CNTFRQ` 13 MHz, written by U-Boot itself at EL3;
+  - 512 MiB of DRAM; `relocaddr` `0x5ff98000`, at or above `0x5C000000` (`malloc` and `sp` not read);
+  - the telemetry record survives U-Boot's reset.
+- **Open:**
+  - the scratch survey (Q7); Run 2 only gives a baseline;
+  - Vol+ over I2C4 (Q10);
+  - a watchdog timeout reset;
+  - the `mboot-params` dump and the SiP matrix;
+  - a RAM Linux boot over `fastboot boot`, single CPU first (section 4.3). `nproc` = 4 at EL2 needs BL31, so not on this path;
+  - pstore across a warm reset, and the time from `bootm` to the watchdog probe.
+
 ### 7.3 Implementation PRs
 
 There is one PR per phase, each with `Refs #6`. The first PR adds `bootloader/`, `tools/build-bootloader.sh`, the CI job and the Phase 0 gates. In the same PR, `docs/upstream.md` gets rows for:
@@ -720,13 +933,13 @@ Still open:
 
 | # | Question | Needed before |
 |---|---|---|
-| Q2b | Does BL2 on an unlocked `cannoli` accept a FIT with a non-Amazon payload, and with which seal or signature? | Phase 4b |
+| Q2b | Does BL2 on an unlocked `cannoli` accept a FIT with a non-Amazon payload, and with which seal or signature? **RAM path [P], Run 2:** BL2's USB download mode runs the non-Amazon `u-boot-phase1-usb.bin` from RAM, after a cold power-on and after a warm reset. That does not answer the question for a FIT in `uboot_*` read from NAND, which stays open | Phase 4b |
 | Q3 | Do TECHO5, Fire OS or their recovery modes mount or format `cache`? | Phase 3 |
 | Q5 | How does BL2 choose between `uboot_a` and `uboot_b` (the slot priority in `misc`, the LEB-3 switch), and does it fall back to the other copy when one fails to load? | Phase 4b |
 | Q6 | Which SPI-NAND part is in `cannoli`, and what are its `latch_lat` and `sample_delay`? | Phase 2 |
-| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? | Phase 3 |
-| Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage | Phase 1 |
-| Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? | Phase 1 |
+| Q7 | Which bits of `0x10007020`/`0x10007024` survive which reset types, and do BL2 or BL31 write them? **Baseline [P], Run 2:** `NONRST_REG` 0 and `NONRST_REG2` `0x3` after both a cold power-on and `fastboot reboot`, so BL2 writes bits [1:0] on the USB download path and bits [31:2] read clear; `WDT_STA` 0 after `fastboot reboot` (section 3.7). Still open: a per-bit write and read-back survival test across `fastboot reboot`, a watchdog timeout, Linux `reboot` and a power-on reset, and the value after a NAND boot | Phase 3 |
+| Q8 | Entry EL and `CNTFRQ` at U-Boot entry, from BL2 and as a second stage. **USB RAM path [P], Run 2:** `CurrentEL` 3, because BL2's USB download path skips BL31; `CNTFRQ_EL0` reads 13 MHz, but U-Boot writes that value itself at EL3, so BL2's value is unknown. Linux started from this path has no BL31 PSCI (section 4.3). Still open: NAND boot (EL2 behind BL31 expected, Phase 4b) and the vendor-U-Boot second stage (Phase 4a) | Phase 1 (USB RAM path answered); Phases 4a and 4b |
+| Q9 | Does BL31 v1.6's PSCI `SYSTEM_RESET` work, or must reset always go through the watchdog? Not testable on the USB RAM path, which has no BL31 (Q8); Run 2's `fastboot reboot` used U-Boot's own reset | Phase 1 |
 | Q10 | Are I2C4's clocks and pinmux left on by BL2, so Vol+ works before the Phase 2 drivers exist? | Phase 1 |
 | Q11 | The vendor U-Boot's read limit for `boot_a` (12,697,600 B by disassembly [S]) bounds the Phase 4a harness FIT, which holds U-Boot alone and no Linux kernel (section 5.1: Phase 4a is not Design A). Does the vendor U-Boot accept such a FIT, and does it check anything else in it? | Phase 4a |
 | Q12 | What should a long Vol+ press do in a production build: a prompt, the other slot, or nothing? | Phase 5 |

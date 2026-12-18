@@ -31,7 +31,7 @@ jobs:
         run: |
           sh -n tools/build-bootloader.sh
           shellcheck -S warning tools/build-bootloader.sh
-      - name: Build and run the Phase 0 gates
+      - name: Build and run the gates
         run: |
           set -o pipefail
           OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader.log
@@ -45,9 +45,11 @@ jobs:
           path: |
             out/bootloader/u-boot.bin
             out/bootloader/u-boot-ram-bringup.bin
+            out/bootloader/u-boot-phase1-usb.bin
             out/bootloader/u-boot.dtb
             out/bootloader/u-boot.config
             out/bootloader/u-boot-ram-bringup.config
+            out/bootloader/u-boot-phase1-usb.config
             out/bootloader/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
