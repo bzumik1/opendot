@@ -10,7 +10,7 @@ FASTBOOT_BUF_SIZE=0x1000000
 BOOT_IMG_SLACK=0x2000
 
 usage() {
-	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb" >&2
+	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb [--deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
 	exit 2
 }
 
@@ -19,15 +19,91 @@ fail() {
 	exit 1
 }
 
+guest_path_ok() {
+	case $1 in
+	/init | /init/* | */ | *//* | */./* | */../* | */. | */..) return 1 ;;
+	/*) ;;
+	*) return 1 ;;
+	esac
+	case $1 in
+	*[!A-Za-z0-9._/+-]*) return 1 ;;
+	esac
+}
+
+guest_path_free() {
+	for g in $guests; do
+		case $1 in
+		"$g" | "$g"/*) return 1 ;;
+		esac
+		case $g in
+		"$1"/*) return 1 ;;
+		esac
+	done
+}
+
+readelf_tool() {
+	for t in readelf aarch64-linux-gnu-readelf llvm-readelf; do
+		if command -v "$t" >/dev/null; then
+			echo "$t"
+			return 0
+		fi
+	done
+	return 1
+}
+
+is_elf() {
+	[ "$(od -An -tx1 -N4 "$1" | tr -d ' ')" = 7f454c46 ]
+}
+
+stage1_elf_ok() {
+	tool=$(readelf_tool) || fail "--extra-bin $1 is an ELF file, and no readelf, aarch64-linux-gnu-readelf or llvm-readelf is installed to check it"
+	phdrs=$("$tool" -lW "$1") || fail "$tool cannot read the program headers of $1"
+	dynamic=$("$tool" -dW "$1") || fail "$tool cannot read the dynamic section of $1"
+	interp=$(echo "$phdrs" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')
+	needed=$(echo "$dynamic" | sed -n 's/.*NEEDED.*Shared library: \[\(.*\)\]$/\1/p')
+	if [ -z "$interp" ]; then
+		[ -z "$needed" ] || fail "--extra-bin $1 has no interpreter but needs $(echo $needed)"
+		return 0
+	fi
+	[ "$interp" = /lib/ld-musl-aarch64.so.1 ] || fail "--extra-bin $1 needs the interpreter $interp; stage 1 has only /lib/ld-musl-aarch64.so.1"
+	[ "$needed" = libc.so ] || fail "--extra-bin $1 needs $(echo $needed); stage 1 has only libc.so"
+}
+
 image=
 dtb=
 out=
+deadman=0
+extras=
+guests=
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
 	case $1 in
 	--image) image=$2 ;;
 	--dtb) dtb=$2 ;;
 	--out) out=$2 ;;
+	--deadman)
+		case $2 in
+		'' | *[!0-9]* | 0?*) fail "--deadman needs a whole number of seconds: $2" ;;
+		esac
+		[ ${#2} -le 5 ] && { [ "$2" -eq 0 ] || { [ "$2" -ge 30 ] && [ "$2" -le 86400 ]; }; } ||
+			fail "--deadman must be 0 or 30 to 86400 seconds: $2"
+		deadman=$2
+		;;
+	--extra-bin)
+		case $2 in
+		*:*) ;;
+		*) fail "--extra-bin needs HOST_PATH:/GUEST/PATH: $2" ;;
+		esac
+		host=${2%:*}
+		guest=${2##*:}
+		[ -f "$host" ] || fail "no such file for --extra-bin: $host"
+		guest_path_ok "$guest" || fail "bad guest path for --extra-bin: $guest"
+		guest_path_free "$guest" || fail "--extra-bin $guest repeats or collides with another --extra-bin path"
+		! is_elf "$host" || stage1_elf_ok "$host"
+		guests="$guests $guest"
+		extras="$extras$guest:$host
+"
+		;;
 	*) usage ;;
 	esac
 	shift 2
@@ -89,6 +165,21 @@ log() {
 
 log up
 [ -c /dev/pmsg0 ] && echo "opendot-ramtest: up" > /dev/pmsg0
+EOF
+
+if [ "$deadman" -gt 0 ]; then
+	cat >>"$tmp/init" <<EOF
+(
+	sleep $deadman
+	[ -e /keepalive ] && exit 0
+	log "deadman reset"
+	echo b > /proc/sysrq-trigger
+) &
+log "deadman $deadman s, run ': > /keepalive' to stay"
+EOF
+fi
+
+cat >>"$tmp/init" <<'EOF'
 log "version $(cat /proc/version)"
 log "cpus online $(cat /sys/devices/system/cpu/online) processors $(grep -c ^processor /proc/cpuinfo)"
 log "cmdline $(cat /proc/cmdline)"
@@ -138,8 +229,38 @@ cpio_entry() {
 	pad "$size"
 }
 
+extra_entries() {
+	ino=2
+	dirs=
+	printf '%s' "$extras" | while IFS= read -r e; do
+		guest=${e%%:*}
+		host=${e#*:}
+		parent=
+		rest=${guest#/}
+		while :; do
+			case $rest in
+			*/*) ;;
+			*) break ;;
+			esac
+			parent=$parent${parent:+/}${rest%%/*}
+			rest=${rest#*/}
+			case " $dirs " in
+			*" $parent "*) ;;
+			*)
+				cpio_entry "$ino" $((040755)) "$parent" ''
+				ino=$((ino + 1))
+				dirs="$dirs $parent"
+				;;
+			esac
+		done
+		cpio_entry "$ino" $((0100755)) "${guest#/}" "$host"
+		ino=$((ino + 1))
+	done
+}
+
 {
 	cpio_entry 1 $((0100755)) init "$tmp/init"
+	extra_entries
 	cpio_entry 0 0 'TRAILER!!!' ''
 } >"$tmp/overlay.cpio"
 gzip -n -9 <"$tmp/overlay.cpio" >"$tmp/overlay.cpio.gz"
@@ -209,5 +330,9 @@ mv "$tmp/ram-linux.itb" "$out"
 
 echo "Image $(sha256 "$image") $image"
 echo "dtb $(sha256 "$dtb") $dtb"
+[ "$deadman" -eq 0 ] || echo "deadman $deadman s"
+printf '%s' "$extras" | while IFS= read -r e; do
+	echo "extra $(sha256 "${e#*:}") ${e#*:} as ${e%%:*}"
+done
 echo "overlay $(sha256 "$tmp/overlay.cpio.gz") overlay.cpio.gz"
 echo "fit $(sha256 "$out") $out $bytes B"

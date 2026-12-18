@@ -1,0 +1,60 @@
+diff --git a/drivers/mtd/mtk-snand/mtk-snand-def.h b/drivers/mtd/mtk-snand/mtk-snand-def.h
+index 8058f7bc..5a1e2ff7 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand-def.h
++++ b/drivers/mtd/mtk-snand/mtk-snand-def.h
+@@ -93,8 +93,11 @@ struct snand_flash_info {
+ 	const struct snand_io_cap *cap_rd;
+ 	const struct snand_io_cap *cap_pl;
+ 	snand_select_die_t select_die;
++	uint32_t flags;
+ };
+ 
++#define SNAND_F_NO_QE_BIT		BIT(0)
++
+ #define SNAND_INFO(_model, _id, _memorg, _cap_rd, _cap_pl, ...) \
+ 	{ .model = (_model), .id = _id, .memorg = _memorg, \
+ 	  .cap_rd = (_cap_rd), .cap_pl = (_cap_pl), __VA_ARGS__ }
+diff --git a/drivers/mtd/mtk-snand/mtk-snand-ids.c b/drivers/mtd/mtk-snand/mtk-snand-ids.c
+index 03bd1a67..ae642b05 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand-ids.c
++++ b/drivers/mtd/mtk-snand/mtk-snand-ids.c
+@@ -204,11 +204,13 @@ static const struct snand_flash_info snand_flash_ids[] = {
+ 	SNAND_INFO("MT29F4G01ABAFD", SNAND_ID(SNAND_ID_DYMMY, 0x2c, 0x34),
+ 		   SNAND_MEMORG_4G_4K_256,
+ 		   &snand_cap_read_from_cache_quad,
+-		   &snand_cap_program_load_x4),
++		   &snand_cap_program_load_x4,
++		   .flags = SNAND_F_NO_QE_BIT),
+ 	SNAND_INFO("MT29F4G01ABBFD", SNAND_ID(SNAND_ID_DYMMY, 0x2c, 0x35),
+ 		   SNAND_MEMORG_4G_4K_256,
+ 		   &snand_cap_read_from_cache_quad,
+-		   &snand_cap_program_load_x4),
++		   &snand_cap_program_load_x4,
++		   .flags = SNAND_F_NO_QE_BIT),
+ 	SNAND_INFO("MT29F4G01ADAGD", SNAND_ID(SNAND_ID_DYMMY, 0x2c, 0x36),
+ 		   SNAND_MEMORG_4G_2K_128_2P_2D,
+ 		   &snand_cap_read_from_cache_quad,
+@@ -218,7 +220,8 @@ static const struct snand_flash_info snand_flash_ids[] = {
+ 		   SNAND_MEMORG_8G_4K_256_2D,
+ 		   &snand_cap_read_from_cache_quad,
+ 		   &snand_cap_program_load_x4,
+-		   mtk_snand_micron_select_die),
++		   mtk_snand_micron_select_die,
++		   .flags = SNAND_F_NO_QE_BIT),
+ 
+ 	SNAND_INFO("TC58CVG0S3HRAIG", SNAND_ID(SNAND_ID_DYMMY, 0x98, 0xc2),
+ 		   SNAND_MEMORG_1G_2K_128,
+diff --git a/drivers/mtd/mtk-snand/mtk-snand.c b/drivers/mtd/mtk-snand/mtk-snand.c
+index f2ac8b92..b85ac3de 100644
+--- a/drivers/mtd/mtk-snand/mtk-snand.c
++++ b/drivers/mtd/mtk-snand/mtk-snand.c
+@@ -1810,7 +1810,8 @@ static int mtk_snand_setup(struct mtk_snand *snf,
+ 			mtk_snand_unlock(snf);
+ 
+ 		/* Enable/disable quad-spi */
+-		mtk_snand_qspi_control(snf, snf->quad_spi_op);
++		mtk_snand_qspi_control(snf, snf->quad_spi_op &&
++				       !(snand_info->flags & SNAND_F_NO_QE_BIT));
+ 	}
+ 
+ 	mtk_snand_select_die(snf, 0);

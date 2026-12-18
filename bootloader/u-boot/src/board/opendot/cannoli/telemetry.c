@@ -32,9 +32,13 @@ DECLARE_GLOBAL_DATA_PTR;
 #elif IS_ENABLED(OD_DIAG)
 #define OD_TEL_VARIANT "phase2-ro-ubi"
 #define OD_TEL_SERIAL "opendot-phase2"
-#else
+#elif IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 #define OD_TEL_VARIANT "phase1-usb"
 #define OD_TEL_SERIAL "opendot-phase1"
+#elif IS_ENABLED(CONFIG_MTD_UBI)
+#define OD_TEL_VARIANT "main"
+#else
+#define OD_TEL_VARIANT "ram-bringup"
 #endif
 #define OD_TEL_BUILD OD_TEL_VARIANT " " PLAIN_VERSION
 #define OD_TEL_PRODUCT "cannoli"
@@ -187,30 +191,6 @@ void od_telemetry_stage(const char *stage, char mark)
 	od_tel_write();
 }
 
-static void od_tel_env(const char *name, const char *value)
-{
-	char var[OD_TEL_ENV_MAX];
-
-	snprintf(var, sizeof(var), "fastboot.%s", name);
-	env_set(var, value);
-}
-
-static void od_tel_env_hex(const char *name, ulong value)
-{
-	char buf[OD_TEL_VALUE_MAX];
-
-	snprintf(buf, sizeof(buf), "0x%08lx", value);
-	od_tel_env(name, buf);
-}
-
-static void od_tel_env_triple(const char *name, const u32 *v)
-{
-	char buf[OD_TEL_ENV_MAX];
-
-	snprintf(buf, sizeof(buf), "0x%08x 0x%08x 0x%08x", v[0], v[1], v[2]);
-	od_tel_env(name, buf);
-}
-
 void od_telemetry_init(void)
 {
 	char old[OD_TELEMETRY_SIZE + 1];
@@ -246,6 +226,41 @@ void od_telemetry_init(void)
 	od_telemetry_stage("init", 'i');
 	printf("OpenDot: telemetry 0x%lx boot %lu prev %s\n", OD_TELEMETRY_ADDR,
 	       od_tel.boot, od_tel.prev_trail);
+}
+
+unsigned int od_telemetry_el(void)
+{
+	return od_tel.el;
+}
+
+ulong od_telemetry_cntfrq(void)
+{
+	return od_tel.cntfrq;
+}
+
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+static void od_tel_env(const char *name, const char *value)
+{
+	char var[OD_TEL_ENV_MAX];
+
+	snprintf(var, sizeof(var), "fastboot.%s", name);
+	env_set(var, value);
+}
+
+static void od_tel_env_hex(const char *name, ulong value)
+{
+	char buf[OD_TEL_VALUE_MAX];
+
+	snprintf(buf, sizeof(buf), "0x%08lx", value);
+	od_tel_env(name, buf);
+}
+
+static void od_tel_env_triple(const char *name, const u32 *v)
+{
+	char buf[OD_TEL_ENV_MAX];
+
+	snprintf(buf, sizeof(buf), "0x%08x 0x%08x 0x%08x", v[0], v[1], v[2]);
+	od_tel_env(name, buf);
 }
 
 static void od_tel_usb_stage(const char *stage, char mark)
@@ -301,11 +316,6 @@ int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
 	return 0;
 }
 
-void board_prep_linux(struct bootm_headers *images)
-{
-	od_telemetry_stage("linux", 'b');
-}
-
 static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
 			    char *const argv[])
 {
@@ -326,3 +336,9 @@ U_BOOT_CMD(opendot_telem, 2, 0, do_opendot_telem,
 	   "record an OpenDot telemetry stage",
 	   "bootcmd - bootcmd has started\n"
 	   "opendot_telem post-usb - fastboot usb has returned; re-read the USB registers");
+#endif
+
+void board_prep_linux(struct bootm_headers *images)
+{
+	od_telemetry_stage("linux", 'b');
+}
