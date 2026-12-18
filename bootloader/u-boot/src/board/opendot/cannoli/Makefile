@@ -7,7 +7,7 @@ od_diag_missing := $(foreach d,$(od_diag_deps),$(if $(filter y,$(CONFIG_$(d))),,
 obj-y += cannoli.o
 obj-y += opendot_ab.o
 obj-y += opendot_diag.o
-obj-$(CONFIG_USB_FUNCTION_FASTBOOT) += telemetry.o
+obj-y += telemetry.o
 
 ifeq ($(strip $(od_diag_missing)),)
 obj-y += diag.o

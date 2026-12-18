@@ -289,18 +289,25 @@ gate_i2c4_dtb() {
 
 gate_main() {
 	ub=$1
-	for s in CLK DM_I2C SYS_I2C_MTK OF_BOARD_SETUP; do
+	for s in CLK DM_I2C SYS_I2C_MTK OF_BOARD_SETUP GZIP FIT SHA256 CMD_BOOTM CMD_BOOTI; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
-	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD)=y' "$ub/.config" || true)
+	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_SYS_BOOTM_LEN=0x8000000'; do
+		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
+	done
+	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|USE_BOOTCOMMAND)=y' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
+	! fdtget -l "$ub/u-boot.dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
 	gate_i2c4_dtb "$ub"
 	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-main.txt"
 	grep -qx _u_boot_list_2_driver_2_mtk_i2c "$work/nm-main.txt" || fail "$ub: mtk_i2c is not linked"
-	for s in 'OpenDot: I2C4 clocks off, Vol+ released' /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,fail-count; do
+	for s in 'OpenDot: I2C4 clocks off, Vol+ released' /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,fail-count opendot,el opendot,cntfrq 'opendot-telemetry 1' 'bootm ${loadaddr}; reset'; do
 		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
 	done
-	echo "I2C4 with mtk_i2c and the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Vol+ behind the I2C4 clock guard, no CMD_I2C, ft_board_setup enables reboot-mode-opendot and bootstate"
+	for s in opendot-phase1 opendot-phase2 opendot-phase3 opendot_telem; do
+		! grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: carries the USB build string '$s'"
+	done
+	echo "I2C4 with mtk_i2c and the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Vol+ behind the I2C4 clock guard, no CMD_I2C, BOOTDELAY=-2 keyed without Ctrl-C, GZIP, FIT with SHA256 and no /signature node, bootm and booti, SYS_BOOTM_LEN 0x8000000, bootcmd 'bootm \${loadaddr}; reset', RAM telemetry linked without the USB identities or opendot_telem, ft_board_setup enables reboot-mode-opendot and bootstate and writes opendot,el and opendot,cntfrq"
 }
 
 gate_phase1() {
@@ -409,7 +416,7 @@ gate_phase3() {
 		fail "$ub: no opendot_fit_addr command"
 	grep -aqF 'opendot_fit_addr; bootm ${od_fit}' "$ub/u-boot.bin" || fail "$ub: no fastboot_bootcmd for a boot image"
 	grep -qx CONFIG_OF_BOARD_SETUP=y "$ub/.config" || fail "$ub: CONFIG_OF_BOARD_SETUP is not y"
-	for s in ab-dryrun ab-chosen opendot-ab chosen=off ab-dryrun-done /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate; do
+	for s in ab-dryrun ab-chosen opendot-ab chosen=off ab-dryrun-done /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,el opendot,cntfrq; do
 		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
 	done
 	secure_start=$(symbol "$ub/u-boot" __secure_start)
@@ -469,7 +476,30 @@ gate_ram_linux_fit() {
 		! PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/bad" --dtb "$ub/u-boot.dtb" --out "$fit/bad.itb" >/dev/null 2>&1 ||
 			fail "make-ram-linux-fit.sh accepted text_offset $1 flags $2"
 	done
-	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3"
+	"$ub/tools/dumpimage" -T flat_dt -p 2 -o "$fit/plain.cpio.gz" "$fit/ram-linux.itb" >/dev/null || fail "no ramdisk in the FIT"
+	gzip -dc "$fit/plain.cpio.gz" >"$fit/plain.cpio" || fail "the FIT ramdisk is not gzip"
+	for s in keepalive 'reboot -f' ubiupdatevol; do
+		! grep -aqF "$s" "$fit/plain.cpio" || fail "the overlay without --deadman or --extra-bin carries '$s'"
+	done
+	printf 'opendot-extra-bin\n' >"$fit/extra"
+	for f in deadman.itb deadman-again.itb; do
+		PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/$f" --deadman 300 --extra-bin "$fit/extra:/usr/sbin/ubiupdatevol" >"$fit/log" 2>&1 ||
+			fail "make-ram-linux-fit.sh failed with --deadman and --extra-bin: $(cat "$fit/log")"
+	done
+	cmp -s "$fit/deadman.itb" "$fit/deadman-again.itb" || fail "two FITs with --deadman and --extra-bin differ"
+	"$ub/tools/dumpimage" -T flat_dt -p 2 -o "$fit/overlay.cpio.gz" "$fit/deadman.itb" >/dev/null || fail "no ramdisk in the --deadman FIT"
+	gzip -dc "$fit/overlay.cpio.gz" >"$fit/overlay.cpio" || fail "the --deadman FIT ramdisk is not gzip"
+	for s in 'sleep 300' '[ -e /tmp/keepalive ] && exit 0' 'reboot -f' opendot-extra-bin; do
+		grep -aqF "$s" "$fit/overlay.cpio" || fail "the --deadman overlay has no '$s'"
+	done
+	for e in '000041ED[0-9A-F]{72}00000004[0-9A-F]{8}usr' '000041ED[0-9A-F]{72}00000009[0-9A-F]{8}usr/sbin' '000081ED[0-9A-F]{32}00000012[0-9A-F]{32}00000016[0-9A-F]{8}usr/sbin/ubiupdatevol'; do
+		grep -aqE "070701[0-9A-F]{8}$e" "$fit/overlay.cpio" || fail "the --extra-bin overlay has no newc entry $e"
+	done
+	for bad in "--deadman 1x" "--deadman -1" "--deadman 030" "--extra-bin $fit/extra:usr/sbin/x" "--extra-bin $fit/extra:/usr/../x" "--extra-bin $fit/extra:/init" "--extra-bin $fit/extra:/usr/sbin/" "--extra-bin $fit/missing:/usr/sbin/x"; do
+		! PATH=$tools_path sh "$repo/tools/make-ram-linux-fit.sh" --image "$fit/Image" --dtb "$ub/u-boot.dtb" --out "$fit/bad.itb" $bad >/dev/null 2>&1 ||
+			fail "make-ram-linux-fit.sh accepted $bad"
+	done
+	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3; --deadman 300 adds the keepalive timer to /init, --extra-bin packs usr, usr/sbin (0755) and usr/sbin/ubiupdatevol (0100755), both reproducible; rejects bad --deadman values and guest paths"
 }
 
 gate_telemetry() {
@@ -580,8 +610,9 @@ for v in main-a ram-bringup phase1-usb phase2-ro-ubi phase3-ram-linux; do
 	[ "$v" = phase3-ram-linux ] || gate_no_el3 "$work/$v"
 done
 
-step "gates main-a I2C4 and Linux DT"
+step "gates main-a I2C4, autoboot, telemetry and Linux DT"
 gate_main "$work/main-a"
+gate_telemetry "$work/main-a"
 
 step "gates phase1-usb USB"
 gate_usb_dtb "$work/phase1-usb"

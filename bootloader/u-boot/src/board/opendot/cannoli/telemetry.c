@@ -32,9 +32,13 @@ DECLARE_GLOBAL_DATA_PTR;
 #elif IS_ENABLED(OD_DIAG)
 #define OD_TEL_VARIANT "phase2-ro-ubi"
 #define OD_TEL_SERIAL "opendot-phase2"
-#else
+#elif IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 #define OD_TEL_VARIANT "phase1-usb"
 #define OD_TEL_SERIAL "opendot-phase1"
+#elif IS_ENABLED(CONFIG_MTD_UBI)
+#define OD_TEL_VARIANT "main"
+#else
+#define OD_TEL_VARIANT "ram-bringup"
 #endif
 #define OD_TEL_BUILD OD_TEL_VARIANT " " PLAIN_VERSION
 #define OD_TEL_PRODUCT "cannoli"
@@ -187,6 +191,7 @@ void od_telemetry_stage(const char *stage, char mark)
 	od_tel_write();
 }
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static void od_tel_env(const char *name, const char *value)
 {
 	char var[OD_TEL_ENV_MAX];
@@ -301,11 +306,6 @@ int g_dnl_bind_fixup(struct usb_device_descriptor *dev, const char *name)
 	return 0;
 }
 
-void board_prep_linux(struct bootm_headers *images)
-{
-	od_telemetry_stage("linux", 'b');
-}
-
 static int do_opendot_telem(struct cmd_tbl *cmdtp, int flag, int argc,
 			    char *const argv[])
 {
@@ -326,3 +326,9 @@ U_BOOT_CMD(opendot_telem, 2, 0, do_opendot_telem,
 	   "record an OpenDot telemetry stage",
 	   "bootcmd - bootcmd has started\n"
 	   "opendot_telem post-usb - fastboot usb has returned; re-read the USB registers");
+#endif
+
+void board_prep_linux(struct bootm_headers *images)
+{
+	od_telemetry_stage("linux", 'b');
+}

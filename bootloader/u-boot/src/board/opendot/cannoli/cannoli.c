@@ -44,15 +44,28 @@
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
 #define OD_FIT_ENV "od_fit"
+#define OD_BOOTCMD "bootm ${loadaddr}; reset"
 #define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
 static struct od_decision od_boot;
 static bool od_boot_ready;
+static unsigned int od_entry_el;
+static u32 od_entry_cntfrq;
+
+static u32 od_read_cntfrq(void)
+{
+	u64 v;
+
+	asm volatile("mrs %0, cntfrq_el0" : "=r" (v));
+
+	return v;
+}
 
 int board_init(void)
 {
-	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
-		od_telemetry_init();
+	od_entry_el = current_el();
+	od_entry_cntfrq = od_read_cntfrq();
+	od_telemetry_init();
 	if (IS_ENABLED(OD_DIAG))
 		od_diag_init();
 
@@ -61,8 +74,7 @@ int board_init(void)
 
 static void od_stage(const char *stage, char mark)
 {
-	if (IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
-		od_telemetry_stage(stage, mark);
+	od_telemetry_stage(stage, mark);
 }
 
 static u32 od_read(ulong addr)
@@ -258,6 +270,23 @@ bool od_read_record(struct od_record *rec)
 				rec) >= 0;
 }
 
+static int od_attach(void)
+{
+	int err;
+
+	od_stage("nand-probe", 'n');
+	err = od_mtd_probe();
+	od_stage(err ? "nand-failed" : "nand-ok", 'N');
+	if (err)
+		return err;
+
+	od_stage("ubi-attach", 'u');
+	err = od_ubi_attach();
+	od_stage(err ? "ubi-failed" : "ubi-ok", 'U');
+
+	return err;
+}
+
 static bool od_fit_image_hashed(const void *fit, int image)
 {
 	int node;
@@ -358,6 +387,17 @@ int od_load_slot(enum od_slot slot)
 
 	return err;
 }
+
+static int od_load(enum od_slot slot)
+{
+	int err;
+
+	od_stage("slot-load", 'r');
+	err = od_load_slot(slot);
+	od_stage(err ? "slot-failed" : "slot-ok", 'R');
+
+	return err;
+}
 #endif
 
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
@@ -405,6 +445,8 @@ int board_late_init(void)
 
 	if (usb_diag)
 		od_telemetry_late();
+	else
+		od_stage("late", 'l');
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 	od_fastboot_bootcmd();
 #endif
@@ -418,12 +460,14 @@ int board_late_init(void)
 	printf("OpenDot: key %d\n", in.key);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
-	if (!usb_diag && in.el != 3 && !od_ubi_attach())
+	if (!usb_diag && in.el != 3 && !od_attach())
 		in.record_valid = od_read_record(&in.record);
 #endif
 
 	od_decide(&in, &od_boot);
 	od_report(&od_boot);
+	if (!usb_diag)
+		od_stage("decide", 'd');
 
 	if (usb_diag || !IS_ENABLED(CONFIG_MTD_UBI) ||
 	    od_boot.action == OD_ACTION_DIAGNOSTICS)
@@ -436,7 +480,7 @@ int board_late_init(void)
 		env_set("bootdelay", OD_MANUAL_DELAY);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
-	while (od_boot.action != OD_ACTION_STOP && od_load_slot(od_boot.slot)) {
+	while (od_boot.action != OD_ACTION_STOP && od_load(od_boot.slot)) {
 		od_load_failed(&od_boot);
 		od_write_state(&od_boot);
 		od_report(&od_boot);
@@ -449,7 +493,7 @@ int board_late_init(void)
 	snprintf(bootargs, sizeof(bootargs), "androidboot.slot_suffix=_%c",
 		 od_slot_letter(od_boot.slot));
 	env_set("bootargs", bootargs);
-	env_set("bootcmd", "bootm ${loadaddr}");
+	env_set("bootcmd", OD_BOOTCMD);
 	od_boot_ready = true;
 
 	return 0;
@@ -479,6 +523,23 @@ static int od_enable_watchdog_children(void *blob)
 	}
 
 	return 0;
+}
+
+static int od_fdt_entry(void *blob)
+{
+	int node;
+	int err;
+
+	node = fdt_find_or_add_subnode(blob, 0, "chosen");
+	if (node < 0)
+		return node;
+
+	err = fdt_setprop_u32(blob, node, "opendot,el", od_entry_el);
+	if (!err)
+		err = fdt_setprop_u32(blob, node, "opendot,cntfrq",
+				      od_entry_cntfrq);
+
+	return err;
 }
 
 static int od_fdt_chosen(void *blob)
@@ -520,6 +581,8 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 		return 0;
 
 	err = od_enable_watchdog_children(blob);
+	if (!err)
+		err = od_fdt_entry(blob);
 	if (err)
 		return err;
 

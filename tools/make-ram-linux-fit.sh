@@ -10,7 +10,7 @@ FASTBOOT_BUF_SIZE=0x1000000
 BOOT_IMG_SLACK=0x2000
 
 usage() {
-	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb" >&2
+	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb [--deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
 	exit 2
 }
 
@@ -19,15 +19,46 @@ fail() {
 	exit 1
 }
 
+guest_path_ok() {
+	case $1 in
+	/init | */ | *//* | */./* | */../* | */. | */..) return 1 ;;
+	/*) ;;
+	*) return 1 ;;
+	esac
+	case $1 in
+	*[!A-Za-z0-9._/+-]*) return 1 ;;
+	esac
+}
+
 image=
 dtb=
 out=
+deadman=0
+extras=
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
 	case $1 in
 	--image) image=$2 ;;
 	--dtb) dtb=$2 ;;
 	--out) out=$2 ;;
+	--deadman)
+		case $2 in
+		'' | *[!0-9]* | 0?*) fail "--deadman needs a whole number of seconds: $2" ;;
+		esac
+		deadman=$2
+		;;
+	--extra-bin)
+		case $2 in
+		*:*) ;;
+		*) fail "--extra-bin needs HOST_PATH:/GUEST/PATH: $2" ;;
+		esac
+		host=${2%:*}
+		guest=${2##*:}
+		[ -f "$host" ] || fail "no such file for --extra-bin: $host"
+		guest_path_ok "$guest" || fail "bad guest path for --extra-bin: $guest"
+		extras="$extras$guest:$host
+"
+		;;
 	*) usage ;;
 	esac
 	shift 2
@@ -89,6 +120,22 @@ log() {
 
 log up
 [ -c /dev/pmsg0 ] && echo "opendot-ramtest: up" > /dev/pmsg0
+EOF
+
+if [ "$deadman" -gt 0 ]; then
+	cat >>"$tmp/init" <<EOF
+mkdir -p /tmp
+(
+	sleep $deadman
+	[ -e /tmp/keepalive ] && exit 0
+	log "deadman reboot"
+	reboot -f
+) &
+log "deadman $deadman s, touch /tmp/keepalive to stay"
+EOF
+fi
+
+cat >>"$tmp/init" <<'EOF'
 log "version $(cat /proc/version)"
 log "cpus online $(cat /sys/devices/system/cpu/online) processors $(grep -c ^processor /proc/cpuinfo)"
 log "cmdline $(cat /proc/cmdline)"
@@ -138,8 +185,38 @@ cpio_entry() {
 	pad "$size"
 }
 
+extra_entries() {
+	ino=2
+	dirs=
+	printf '%s' "$extras" | while IFS= read -r e; do
+		guest=${e%%:*}
+		host=${e#*:}
+		parent=
+		rest=${guest#/}
+		while :; do
+			case $rest in
+			*/*) ;;
+			*) break ;;
+			esac
+			parent=$parent${parent:+/}${rest%%/*}
+			rest=${rest#*/}
+			case " $dirs " in
+			*" $parent "*) ;;
+			*)
+				cpio_entry "$ino" $((040755)) "$parent" ''
+				ino=$((ino + 1))
+				dirs="$dirs $parent"
+				;;
+			esac
+		done
+		cpio_entry "$ino" $((0100755)) "${guest#/}" "$host"
+		ino=$((ino + 1))
+	done
+}
+
 {
 	cpio_entry 1 $((0100755)) init "$tmp/init"
+	extra_entries
 	cpio_entry 0 0 'TRAILER!!!' ''
 } >"$tmp/overlay.cpio"
 gzip -n -9 <"$tmp/overlay.cpio" >"$tmp/overlay.cpio.gz"
@@ -209,5 +286,9 @@ mv "$tmp/ram-linux.itb" "$out"
 
 echo "Image $(sha256 "$image") $image"
 echo "dtb $(sha256 "$dtb") $dtb"
+[ "$deadman" -eq 0 ] || echo "deadman $deadman s"
+printf '%s' "$extras" | while IFS= read -r e; do
+	echo "extra $(sha256 "${e#*:}") ${e#*:} as ${e%%:*}"
+done
 echo "overlay $(sha256 "$tmp/overlay.cpio.gz") overlay.cpio.gz"
 echo "fit $(sha256 "$out") $out $bytes B"
