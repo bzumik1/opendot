@@ -28,7 +28,7 @@ tools/build-image.sh
 
 It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. `tools/build-image.sh linux-rebuild all` and other Buildroot targets work as the first argument.
 
-A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about MINUTES minutes. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the two files for 14 days.
+A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) took 11.5 minutes (`make clean all`, downloads already in `out/dl/`). The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the three files for 14 days.
 
 ### Per-device files
 
@@ -75,7 +75,15 @@ There is no NTP, Bluetooth stack, audio daemon or update tool yet.
 
 ## Sizes
 
-SIZES
+From the build of commit `bf5ac0c` (no `local/`):
+
+| File | Bytes | Limit |
+|---|---|---|
+| `cannoli-612-boot-a.itb` | 11 296 968 (kernel `Image` 9 875 464, stage-1 initramfs 1 394 107, DTB 23 675) | 13 676 544 (`boot_a`) |
+| `system-cannoli-base.sqfs` | 6 512 640 | 25 165 824 (24 MiB, `migrate` via TECHO5's `/tmp`) |
+| `cannoli-612-ram.itb` | 15 723 512 | 16 777 216 (fastboot buffer below `tinysys`) |
+
+Two clean builds gave the same `cannoli-612-boot-a.itb` byte for byte (SHA-256 `19bd5065…`). The largest parts of the root file system are OpenSSL's `libcrypto` and `libssl` (about 6.7 MB unpacked, for WPA3 in `wpa_supplicant`), `wpa_supplicant`, `libasound` and BusyBox. The RAM FIT has about 1 MiB to spare; dropping WPA3 would free about 2 MB more. `post-build.sh` removes the toolchain's `libstdc++` and `libgomp` when no installed binary needs them, and `alsamixer` is off so ncurses stays out.
 
 ## Verified by echo64 and unverified here
 
@@ -88,15 +96,15 @@ Not verified for OpenDot:
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's in the stage-1 initramfs; the script is the same, the binaries are not.
 - Bootlin's GCC 14 builds the kernel instead of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init behind echo64's stage-1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
-- The watchdog hand-over, and whether the kernel config enables a driver for `/dev/watchdog` (see below).
+- The watchdog hand-over. The kernel has `CONFIG_MEDIATEK_WATCHDOG=y` (enabled by default from echo64's config) with `WATCHDOG_NOWAYOUT` off, so stopping the stage-1 BusyBox watchdog disarms the timer until `S01watchdog` starts the next one; whether the MT8519 timer behaves like this has not been checked.
 - The Wi-Fi start script with TECHO5's `wpa_supplicant.conf` from `/data`.
 - Dropbear with the host key and `authorized_keys` copied from `/data`.
 
 ## Open questions
 
-- WATCHDOG
+- Should the watchdog be `NOWAYOUT`, so that a userspace crash during the hand-over or a clean `SIGTERM` cannot leave the board unwatched?
 - The RAM U-Boot's fastboot `max-download-size` and whether the region from `0x47000000` is free up to `0x48000000` during a USB RAM boot.
 - How the slot A system should use `/data` (shared with TECHO5, little free space): echo64's stage-1 script mounts `userdata` read-write and seeds a few files there.
 - Should the Dropbear host key, Wi-Fi settings and keys live in an OpenDot folder on `/data` rather than in TECHO5's?
 - Is the root console on `/dev/ttyGS0` without a password acceptable beyond development?
-- `BR2_REPRODUCIBLE`: two clean builds have not yet been compared byte for byte.
+- `BR2_REPRODUCIBLE`: the boot FIT reproduced; the SquashFS and RAM FIT have not been compared across two builds of the same commit.
