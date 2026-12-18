@@ -366,10 +366,16 @@ gate_phase3() {
 	for s in el3_exception_vectors psci_setup_vectors gic_init_secure gic_init_secure_percpu; do
 		awk -v s="$s" '$3 == s { f = 1 } END { exit !f }' "$work/nm-phase3.txt" || fail "$ub: no $s"
 	done
-	for s in lowlevel_init armv8_switch_to_el2_prep psci_update_dt; do
+	for s in lowlevel_init armv8_switch_to_el2_prep; do
 		awk -v s="$s" '$3 == s && $2 == "T" { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
 			fail "$ub: $s is not the strong MT8519 definition"
 	done
+	! awk '$3 == "psci_update_dt" && $2 ~ /^[VvWw]$/ { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
+		fail "$ub: psci_update_dt is the weak default"
+	! awk '$3 == "fdt_psci" || index($3, "fdt_psci.") == 1 { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
+		fail "$ub: fdt_psci of the weak psci_update_dt is linked"
+	! grep -aqF "couldn't find /cpus" "$ub/u-boot.bin" ||
+		fail "$ub: the fdt_psci body of the weak psci_update_dt is linked"
 	grep -aqF /firmware/optee "$ub/u-boot.bin" || fail "$ub: the MT8519 psci_update_dt is not linked"
 	awk '$3 == "_u_boot_list_2_cmd_2_opendot_fit_addr" { f = 1 } END { exit !f }' "$work/nm-phase3.txt" ||
 		fail "$ub: no opendot_fit_addr command"
@@ -381,7 +387,7 @@ gate_phase3() {
 		[ "$((secure_start))" -lt "$((secure_end))" ] ||
 		fail "$ub: secure section [$secure_start, $secure_end) is not page-aligned"
 	! fdtget -l "$dtb" / | grep -qx signature || fail "$ub: control DTB has a /signature node"
-	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
+	echo "ARMV8_PSCI with the secure section [$secure_start, $secure_end) in U-Boot's DRAM image, EL3-only GICv3 (GIC-600) lowlevel_init, MDCR_EL3 cleared before the EL2 drop, MT8519 psci_update_dt without the weak default or fdt_psci, SYS_BOOTM_LEN $bootm_len, unsigned FIT accepted with hashes, fastboot_bootcmd boots the FIT inside a checked boot image header, .config is $(basename "$base") plus exactly: $(echo "$expected" | tr '\n' ' ')"
 }
 
 le64_bytes() {
