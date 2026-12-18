@@ -84,3 +84,62 @@ fn bad_options_are_refused() {
     assert!(!ok);
     assert!(err.contains("unknown mute reading"));
 }
+
+fn mute(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(BIN).arg("mute").args(args).output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn mute_needs_an_explicit_input_and_valid_options() {
+    let (ok, _, err) = mute(&["--polarity", "maybe"]);
+    assert!(!ok);
+    assert!(err.contains("unknown polarity"));
+    let (ok, _, err) = mute(&["--input", "/x", "--samples", "0"]);
+    assert!(!ok);
+    assert!(err.contains("--samples"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mute_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
+    let (ok, _, err) = mute(&[]);
+    assert!(!ok);
+    assert!(err.contains("explicit --input"));
+    let (ok, out, _) = mute(&[
+        "--input",
+        "/nonexistent/event9",
+        "--samples",
+        "2",
+        "--interval-ms",
+        "1",
+        "--polarity",
+        "set-is-muted",
+    ]);
+    assert!(ok);
+    assert!(
+        out.contains("sample=0 reading=Unknown raw=none status=open-failed:NotFound"),
+        "{out}"
+    );
+    assert!(out.contains("sample=1 reading=Unknown"), "{out}");
+    assert!(out.contains("opens=0 failures=2"), "{out}");
+    let (ok, out, _) = mute(&["--input", "/dev/null"]);
+    assert!(ok);
+    assert!(out.contains("polarity=unverified"), "{out}");
+    assert!(
+        out.contains("reading=Unknown raw=none status=capability-failed"),
+        "{out}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn mute_diagnostic_is_linux_only() {
+    let (ok, _, err) = mute(&["--input", "/dev/null"]);
+    assert!(!ok);
+    assert!(err.contains("needs Linux"));
+}
