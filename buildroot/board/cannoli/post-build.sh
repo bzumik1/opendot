@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+TARGET=$1
+OPENDOT=$(cd "$BR2_EXTERNAL_OPENDOT_PATH/.." && pwd)
+LOCAL=${OPENDOT_LOCAL_DIR:-$OPENDOT/local}
+RUST_TARGET=aarch64-unknown-linux-musl
+AGENT_BUILD=$BUILD_DIR/opendot-agent
+
+env -i HOME="$HOME" PATH="$PATH" \
+	RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+	CARGO_TARGET_DIR="$AGENT_BUILD" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}" \
+	RUSTFLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+	cargo build --release --locked --target "$RUST_TARGET" --manifest-path "$OPENDOT/Cargo.toml" -p opendot-agent
+install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
+
+rm -f "$TARGET/etc/dropbear"
+install -d -m 0700 "$TARGET/etc/dropbear"
+
+rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local"
+rm -rf "$TARGET/root/.ssh"
+install -d -m 0755 "$TARGET/etc/wpa_supplicant"
+sed -n 's/^BR2_TARGET_GENERIC_HOSTNAME="\(.*\)"$/\1/p' "$BR2_CONFIG" > "$TARGET/etc/hostname"
+
+injected=
+if [ -f "$LOCAL/wpa_supplicant.conf" ]; then
+	install -m 0600 "$LOCAL/wpa_supplicant.conf" "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf"
+	injected="$injected wpa_supplicant.conf"
+fi
+if [ -f "$LOCAL/authorized_keys" ]; then
+	install -d -m 0700 "$TARGET/root/.ssh"
+	install -m 0600 "$LOCAL/authorized_keys" "$TARGET/root/.ssh/authorized_keys"
+	injected="$injected authorized_keys"
+fi
+if [ -f "$LOCAL/hostname" ]; then
+	tr -d '\r\n' < "$LOCAL/hostname" > "$TARGET/etc/hostname"
+	echo >> "$TARGET/etc/hostname"
+	injected="$injected hostname"
+fi
+if [ -n "$injected" ]; then
+	echo "$injected" | tr ' ' '\n' | sed '/^$/d' > "$TARGET/etc/opendot-local"
+	echo "post-build: per-device files from $LOCAL:$injected; do not publish this image" >&2
+fi

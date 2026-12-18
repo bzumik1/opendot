@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+BUILDROOT_VERSION=2026.02.3
+BUILDROOT_COMMIT=679b9ead7620bbf193620d1ebf56f53c1764d37a
+IMAGE=opendot-buildroot
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+out=${OPENDOT_OUT:-$repo/out}
+jobs=${OPENDOT_JOBS:-8}
+target=${1:-all}
+
+mkdir -p "$out"
+docker build -q -t "$IMAGE" - < "$repo/buildroot/Containerfile" > /dev/null
+
+docker run --rm \
+	-v "$repo:/opendot:ro" \
+	-v "$out:/out" \
+	-e BUILDROOT_VERSION="$BUILDROOT_VERSION" \
+	-e BUILDROOT_COMMIT="$BUILDROOT_COMMIT" \
+	-e BR2_DL_DIR=/out/dl \
+	-e JOBS="$jobs" \
+	-e TARGET="$target" \
+	"$IMAGE" sh -euc '
+		src=/out/buildroot-$BUILDROOT_VERSION
+		if [ ! -d "$src/.git" ]; then
+			git clone -q --depth 1 --branch "$BUILDROOT_VERSION" https://gitlab.com/buildroot.org/buildroot.git "$src"
+		fi
+		[ "$(git -C "$src" rev-parse HEAD)" = "$BUILDROOT_COMMIT" ] || {
+			echo "Buildroot $BUILDROOT_VERSION is not commit $BUILDROOT_COMMIT" >&2
+			exit 1
+		}
+		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
+		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" "$TARGET"
+	'
+
+ls -l "$out/build/images/cannoli-612-boot-a.itb" "$out/build/images/system-cannoli-base.sqfs"

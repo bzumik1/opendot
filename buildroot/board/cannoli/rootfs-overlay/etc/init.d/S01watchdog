@@ -1,0 +1,23 @@
+#!/bin/sh
+
+DEVICE=/dev/watchdog
+
+start() {
+	[ -c "$DEVICE" ] || { echo "watchdog: no $DEVICE"; return 0; }
+	for pid in $(pidof watchdog); do
+		kill -TERM "$pid"
+	done
+	tries=0
+	while pidof watchdog > /dev/null && [ "$tries" -lt 50 ]; do
+		usleep 100000
+		tries=$((tries + 1))
+	done
+	printf "Starting watchdog: "
+	watchdog -T 30 -t 10 "$DEVICE" && echo "OK" || echo "FAIL"
+}
+
+case "$1" in
+start) start ;;
+stop | restart | reload) ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
