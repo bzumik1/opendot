@@ -22,6 +22,14 @@
 #define OD_TRAIL_MORE '+'
 #define OD_SNAND_PREFIX "SPI-NAND: "
 #define OD_CLK26M_HZ 26000000U
+#define OD_PSTORE_SIG 0x43474244U
+#define OD_BOOTIMG_MAGIC "ANDROID!"
+#define OD_BOOTIMG_MAGIC_LEN 8
+#define OD_BOOTIMG_KERNEL_SIZE_OFF 0x08
+#define OD_BOOTIMG_PAGE_SIZE_OFF 0x24
+#define OD_BOOTIMG_VERSION_OFF 0x28
+#define OD_BOOTIMG_HDR_MIN 0x2c
+#define OD_BOOTIMG_VERSION_MAX 2
 
 enum od_i2c_pwr_parent {
 	OD_I2C_PWR_CLK26M,
@@ -49,6 +57,9 @@ bool od_fmt_readlen(char *buf, long long len, int lebs, int errors,
 		    int first_bad, int rc);
 bool od_fmt_fit(char *buf, uint32_t totalsize, long long arb, long long ts,
 		int images);
+bool od_fmt_pstore(char *buf, uint32_t sig, uint32_t start, uint32_t size);
+uint64_t od_bootimg_fit_addr(const uint8_t *buf, uint64_t buf_addr,
+			     uint64_t buf_size);
 bool od_list_add(char *buf, const char *item, char sep, bool last);
 void od_list_more(char *buf, unsigned int omitted);
 void od_trail_push(char *trail, size_t max, char mark);

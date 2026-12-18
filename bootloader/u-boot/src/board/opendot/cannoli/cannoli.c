@@ -28,6 +28,10 @@
 
 #include "cannoli.h"
 #include "opendot_ab.h"
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#include <command.h>
+#include "opendot_diag.h"
+#endif
 #include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
@@ -37,6 +41,8 @@
 #define OD_BOOT_MAX 0xd0b000
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
+#define OD_FIT_ENV "od_fit"
+#define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
 static struct od_decision od_boot;
 static bool od_boot_ready;
@@ -283,6 +289,35 @@ static int od_load_slot(enum od_slot slot)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+static int do_opendot_fit_addr(struct cmd_tbl *cmdtp, int flag, int argc,
+			       char *const argv[])
+{
+	const ulong addr = CONFIG_FASTBOOT_BUF_ADDR;
+	const uint8_t *buf;
+	ulong fit;
+
+	if (argc != 1)
+		return CMD_RET_USAGE;
+
+	buf = map_sysmem(addr, CONFIG_FASTBOOT_BUF_SIZE);
+	fit = od_bootimg_fit_addr(buf, addr, CONFIG_FASTBOOT_BUF_SIZE);
+	unmap_sysmem(buf);
+
+	return env_set_hex(OD_FIT_ENV, fit) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}
+
+U_BOOT_CMD(opendot_fit_addr, 1, 0, do_opendot_fit_addr,
+	   "set od_fit to the FIT in the fastboot buffer",
+	   "- the FIT behind a valid Android boot image header, else the buffer itself");
+
+static void od_fastboot_bootcmd(void)
+{
+	env_set_hex(OD_FIT_ENV, CONFIG_FASTBOOT_BUF_ADDR);
+	env_set("fastboot_bootcmd", OD_FASTBOOT_BOOTCMD);
+}
+#endif
+
 static void od_report(const struct od_decision *d)
 {
 	printf("OpenDot: action %d slot %c committed %c reason %s trial %d fc %u seq %u state 0x%02x\n",
@@ -299,6 +334,9 @@ int board_late_init(void)
 
 	if (usb_diag)
 		od_telemetry_late();
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+	od_fastboot_bootcmd();
+#endif
 
 	in.el = current_el();
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);

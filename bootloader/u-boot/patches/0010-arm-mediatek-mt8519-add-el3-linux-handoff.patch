@@ -1,0 +1,23 @@
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index 221e6c6d..cf157ad5 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -219,6 +219,18 @@ config SYS_CONFIG_NAME
+ config LNX_KRNL_IMG_TEXT_OFFSET_BASE
+ 	default TEXT_BASE if TARGET_MT8519
+ 
++config MT8519_EL3_LINUX
++	bool "Boot Linux at EL2 from a U-Boot entered at EL3"
++	depends on TARGET_MT8519 && ARMV8_PSCI && !ARMV8_PSCI_RELOCATE
++	select GICV3
++	select GICV3_SUPPORT_GIC600
++	help
++	  For a U-Boot that BL2 starts at EL3 without BL31. At EL3, set up
++	  the secure side of the GICv3 and clear MDCR_EL3, keep the PSCI
++	  vectors of ARMV8_PSCI in DRAM to answer the SMCs of the kernel,
++	  and disable the /psci and /firmware/optee nodes of its device
++	  tree. At EL2 or EL1 it does nothing.
++
+ config MTK_BROM_HEADER_INFO
+ 	string
+ 	default "media=nor" if TARGET_MT8518 || TARGET_MT8512 || TARGET_MT7629

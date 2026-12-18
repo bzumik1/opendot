@@ -4,6 +4,8 @@
 #define __MT8519_H
 
 #define CFG_SYS_SDRAM_BASE 0x40000000
+#define GICD_BASE 0x0c000000
+#define GICR_BASE 0x0c040000
 
 #define CFG_EXTRA_ENV_SETTINGS \
 	"fdt_high=0xffffffffffffffff\0" \
