@@ -47,19 +47,32 @@ static long uptime_seconds(void)
 	return (long)ts.tv_sec;
 }
 
-static bool has_ipv4(void)
+static bool iface_ioctl(unsigned long request, struct ifreq *ifr)
 {
-	struct ifreq ifr;
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	bool ok;
 
 	if (fd < 0)
 		return false;
-	memset(&ifr, 0, sizeof(ifr));
-	strncpy(ifr.ifr_name, IFACE, IFNAMSIZ - 1);
-	ok = ioctl(fd, SIOCGIFADDR, &ifr) == 0;
+	memset(ifr, 0, sizeof(*ifr));
+	strncpy(ifr->ifr_name, IFACE, IFNAMSIZ - 1);
+	ok = ioctl(fd, request, ifr) == 0;
 	close(fd);
 	return ok;
+}
+
+static bool link_up(void)
+{
+	struct ifreq ifr;
+
+	return iface_ioctl(SIOCGIFFLAGS, &ifr) && (ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+}
+
+static bool has_ipv4(void)
+{
+	struct ifreq ifr;
+
+	return iface_ioctl(SIOCGIFADDR, &ifr);
 }
 
 static FILE *open_proc(int proc, const char *path)
@@ -108,6 +121,8 @@ static bool listens(int proc, const char *path, unsigned int port)
 
 static const char *health(int proc)
 {
+	if (!link_up())
+		return "wlan0 is down or has no carrier";
 	if (!has_ipv4())
 		return "wlan0 has no IPv4 address";
 	if (!has_default_route(proc))
@@ -162,7 +177,7 @@ int main(void)
 	}
 	if (chdir("/") != 0)
 		say("cannot change to /");
-	say("timeout %d s; fed for %d s after boot, then while wlan0 has IPv4 and a default route and port 22 listens, "
+	say("timeout %d s; fed for %d s after boot, then while wlan0 has carrier, IPv4 and a default route and port 22 listens, "
 	    "with %d s of tolerance", timeout, GRACE_SECONDS, TOLERANCE_SECONDS);
 
 	for (;;) {

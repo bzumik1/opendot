@@ -76,6 +76,9 @@ connect() {
 	set_mac
 	build_conf || { log "no network block in $CONF"; return 1; }
 	mkdir -p -m 0700 "$CTRL"
+	: >> "$RUN/wpa_supplicant.log"
+	: >> "$RUN/udhcpc.log"
+	umask 022
 	ip link set "$IFACE" up
 	wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" ||
 		{ log "wpa_supplicant did not start"; return 1; }
@@ -89,7 +92,7 @@ connect() {
 	else
 		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
 	fi
-	udhcpc -b -i "$IFACE" -p "$DHCP_PID" >> "$RUN/udhcpc.log" 2>&1
+	udhcpc -b -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 }
 
 start() {
