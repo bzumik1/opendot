@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -194,7 +195,9 @@ static bool network_up(int proc)
 
 static bool confirmed(int proc)
 {
-	return faccessat(proc, CONFIRM_PATH, F_OK, 0) == 0;
+	struct stat st;
+
+	return fstatat(proc, CONFIRM_PATH, &st, 0) == 0 && S_ISREG(st.st_mode);
 }
 
 static bool read_chosen_u32(int sys, const char *path, uint32_t *value)
@@ -264,7 +267,7 @@ int main(void)
 	const char *last = "";
 	long last_alive = 0, net_since = -1, net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
-	bool trial, is_confirmed = false, expired = false, net_seen = false;
+	bool trial, trial_valid, is_confirmed = false, expired = false, net_seen = false;
 	bool clear_pending, clear_failed = false;
 	pid_t pid;
 
@@ -284,8 +287,9 @@ int main(void)
 		say("cannot open /sys");
 	read_chosen_u32(sys, FAIL_COUNT_PATH, &fail_count);
 	clear_pending = fail_count > 0;
-	trial = !read_chosen_u32(sys, TRIAL_PATH, &trial_cell) || trial_cell != 0;
-	if (trial && sys >= 0 && faccessat(sys, SLOT_PATH, F_OK, 0) == 0 && !read_chosen_u32(sys, TRIAL_PATH, &trial_cell))
+	trial_valid = read_chosen_u32(sys, TRIAL_PATH, &trial_cell) && trial_cell <= 1;
+	trial = !trial_valid || trial_cell != 0;
+	if (!trial_valid && sys >= 0 && faccessat(sys, SLOT_PATH, F_OK, 0) == 0)
 		say("WARNING: /chosen has opendot,slot but no valid opendot,trial; treating this boot as a trial");
 	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) != 0)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
