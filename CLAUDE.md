@@ -30,7 +30,7 @@ Jakub has three Echo Dot 5 units. The **development Echo** is `echo1`, the unit 
 - A risky change (anything on an Echo that is not trivially undone, kernel, device tree, init, boot) is reviewed by an independent senior reviewer subagent before it runs, and must have a written way back. The reviewer is `reviewer` (Opus 5.5). These very risky steps get `risk-reviewer` (Fable 5.2):
   - writes to `boot_a`/`boot_b`, `uboot_a`/`uboot_b`, `system_a`/`system_b`, the LEB-3 slot switch or any other boot metadata, except an update into the inactive slot of an OpenDot system whose image has passed its boot and health trial;
   - writes to `brhgptlk_0..3`, `tee1`/`tee2`, `scp`, `mcupm`, raw MTD partitions or the UBI layout;
-  - removing Fire OS or the TWRP recovery from a slot;
+  - removing Fire OS, TECHO5 or the TWRP recovery from a slot, or anything else that would leave `echo1` without a TECHO5 or Fire OS slot that boots;
   - installing a change that could cut the only remote path (Wi-Fi, network, sshd, init, the watchdog, boot counters) without a tested automatic way back.
 - One-way steps (anything that burns an eFuse or upgrades the anti-rollback version) need Jakub's explicit approval in your own thread, whatever the reviews say.
 - After three review rounds, an open blocker or should-fix on a step under the Echo lock means the step does not run; it goes to Jakub with the findings.
