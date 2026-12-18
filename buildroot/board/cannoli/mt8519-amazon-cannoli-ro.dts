@@ -21,9 +21,11 @@
 		mode-charger = <0xc000>;
 		mode-try-a = <0xa100>;
 		mode-try-b = <0xb100>;
+		status = "disabled";
 	};
 
 	bootstate {
 		compatible = "opendot,bootstate";
+		status = "disabled";
 	};
 };

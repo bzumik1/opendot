@@ -2,16 +2,21 @@ Subject: [PATCH] misc: add OpenDot MT8519 bootstate helper
 
 ---
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index c3c1757..cf03ec9 100644
+index c3c1757..2ff81f0 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -620,6 +620,10 @@ config MT8519_CANNOLI_BOARD_PROBE
+@@ -620,6 +620,15 @@ config MT8519_CANNOLI_BOARD_PROBE
  	  speaker amp, AK5704 vs TLV320ADC5140 mic ADC) and enables the fitted
  	  device tree nodes via of_changeset before bringing up the sound card.
  
 +config OPENDOT_BOOTSTATE
 +	bool "OpenDot MT8519 bootstate helper"
 +	depends on OF && MFD_SYSCON
++	help
++	  Exposes a write-only sysfs attribute, clear_fail_count, that clears
++	  the FAIL_COUNT field (bits [19:16]) of the MT8519 TOPRGU NONRST_REG2
++	  register through the watchdog's syscon regmap, so userspace can tell
++	  mainline U-Boot that the boot succeeded.
 +
  source "drivers/misc/c2port/Kconfig"
  source "drivers/misc/eeprom/Kconfig"
@@ -28,7 +33,7 @@ index fd6782a..9822a8d 100644
  obj-y				+= keba/
 diff --git a/drivers/misc/opendot-bootstate.c b/drivers/misc/opendot-bootstate.c
 new file mode 100644
-index 0000000..31673ba
+index 0000000..383a649
 --- /dev/null
 +++ b/drivers/misc/opendot-bootstate.c
 @@ -0,0 +1,75 @@
@@ -36,12 +41,14 @@ index 0000000..31673ba
 +#include <linux/bits.h>
 +#include <linux/device.h>
 +#include <linux/err.h>
++#include <linux/init.h>
 +#include <linux/kstrtox.h>
 +#include <linux/mfd/syscon.h>
 +#include <linux/mod_devicetable.h>
-+#include <linux/module.h>
++#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/regmap.h>
++#include <linux/sysfs.h>
 +
 +#define OPENDOT_NONRST_REG2		0x24
 +#define OPENDOT_FAIL_COUNT_MASK		GENMASK(19, 16)
@@ -79,11 +86,12 @@ index 0000000..31673ba
 +	struct regmap *map;
 +
 +	if (!dev->parent || !dev->parent->of_node)
-+		return -ENODEV;
++		return dev_err_probe(dev, -ENODEV, "no syscon parent node\n");
 +
 +	map = syscon_node_to_regmap(dev->parent->of_node);
 +	if (IS_ERR(map))
-+		return PTR_ERR(map);
++		return dev_err_probe(dev, PTR_ERR(map),
++				     "failed to get the syscon regmap\n");
 +
 +	platform_set_drvdata(pdev, map);
 +	return 0;
@@ -93,7 +101,6 @@ index 0000000..31673ba
 +	{ .compatible = "opendot,bootstate" },
 +	{ }
 +};
-+MODULE_DEVICE_TABLE(of, opendot_bootstate_of_match);
 +
 +static struct platform_driver opendot_bootstate_driver = {
 +	.probe = opendot_bootstate_probe,
@@ -101,9 +108,7 @@ index 0000000..31673ba
 +		.name = "opendot-bootstate",
 +		.of_match_table = opendot_bootstate_of_match,
 +		.dev_groups = opendot_bootstate_groups,
++		.suppress_bind_attrs = true,
 +	},
 +};
-+module_platform_driver(opendot_bootstate_driver);
-+
-+MODULE_DESCRIPTION("OpenDot MT8519 bootstate helper");
-+MODULE_LICENSE("GPL");
++builtin_platform_driver(opendot_bootstate_driver);
