@@ -968,6 +968,96 @@ Both runs on 2026-12-18, on the USB test unit only, never on `echo1`. Every NAND
 - **Not answered.** Q9: `dmesg` shows `PSCIv1.1 detected in firmware` and the `mtk-wdt` probe, not which handler carries out a reset, and no PSCI `SYSTEM_RESET` was sent (`sysrq b` is the only reset of this run). The deadman timer of the FIT (120 s) was disarmed with `: > /keepalive` and never fired.
 - **Left in place.** The unit was powered off with the OpenDot `boot_a` and `uboot_a` above, ready for Phase 5 (`system_a/b` and the rollback matrix). Way back: the stock `boot_a` and `uboot_a` backups, restored from the RAM flasher as Drill B restored `boot_a`.
 
+### 3.13 Phase 5a Design A rollback and fault-injection matrix (2026-12-18 `[P]`)
+
+One run on 2026-12-18, on the USB test unit only, never on `echo1`, with the main `u-boot.bin` of section 3.12 in `uboot_a` and PR #14's RO FIT in `boot_a`, and no button press. The NAND-booted Linux writes nothing (`mtd0..mtd7` flags `0x0`), so every write was a flasher session as in section 3.12: a catch of BL2's USB window, the RAM U-Boot (`phase3-ram-linux`), `fastboot boot` of the RAM flasher FIT, a gated `ubiupdatevol`, then `reboot -f` back to NAND. The in-trial commit of section 5.5 is therefore simulated: trial boot, `reboot -f`, then a flasher session writes the committed record. The resets were `busybox reboot -f`, `echo b > /proc/sysrq-trigger`, `reboot(2)` with `try-b` or `bootloader` from a small static helper (BusyBox `reboot` cannot pass an argument), the RAM U-Boot's `fastboot reboot`, and genuine power cuts. Each NAND boot was checked by one line built from `/chosen` (`opendot,slot`, `boot-reason`, `trial`, `fail-count`, `record-seq`, `el`), `nproc` and the `bootargs` slot suffix, against the verdict of a host harness linked against the real `opendot_ab.c` (53 of 53 parse and decision cases passed before the run).
+
+**Write gates.** Every write went through one wrapper around `ubiupdatevol`, with the pre-write gates kept apart from the post-write checks:
+- pre-write gates, which abort with nothing written: the target hard-allowlisted to `8:boot_b` and `11:cache`; `ubi0/mtd_num` 7; `mtd0..mtd6` flags `0x0` and `mtd7` `0x400`; the volume's name; the image size (`boot_b` at most 13,676,544 B, `cache` 516,096 B for a test record or 5,160,960 B for the stock restore); the image's SHA-256 equal to the trusted manifest;
+- post-write checks: readback SHA-256, `upd_marker` 0 and `corrupted` 0.
+
+All 14 writes (4 to `boot_b`, 10 to `cache`) passed both; no gate or check failed. `uboot_a`, `boot_a`, `uboot_b`, `tee*`, `idme_nand`, `persist`, `misc`, `system_*` and `mtd0..mtd6` were never written, and the T10 readback shows `uboot_a` and `boot_a` unchanged. Every attach reported 2027 good PEBs, 0 bad and 0 corrupted.
+
+**Test records.** A test `cache` image is two LEBs (516,096 B): one 64-B record of section 5.3 at offset 0 of LEB 0 and of LEB 1, each padded with `0xFF`, exactly what `od_read_record()` reads; LEBs 2 to 19 stay unmapped. The record has no trial field: a trial is `OD_STATE` `0xB1`, which `reboot try-b` writes through `reboot-mode-opendot`. The stock `cache` (Fire OS's UBIFS) reads as two invalid copies, so it gives `no-record`.
+
+In the table, a boot line reads slot, `boot-reason`, then the other `/chosen` values; every NAND boot also had `el` 2 and four CPUs. `NONRST_REG2` values in capitals were read in Linux with `devmem`, the others by the RAM U-Boot after a catch. A normal boot reached the USB gadget about 11 s after the reset.
+
+| Test | Setup and trigger | Next boot | Other evidence | Result |
+|---|---|---|---|---|
+| FL1, T2 (N1) | `boot_b` and `cache` first checked against the local backups; `boot_b` ← the RO FIT (`469cd55f…`), `cache` ← `a`, seq 1 | `a normal trial=0 fc=0 seq=1`, suffix `_a` | | [P] |
+| T1 | `busybox reboot -f` from NAND Linux, caught | | BL2's USB window 5.2 s after the command; `NONRST_REG2` `0x0000e003`, not the expected `0x0000c003` (bit 13, below); `prev-stage` `linux`, `prev-trail` `ilkKpPxXnNuUdrRb`; `wdt-sta` 0 | [P], bit 13 |
+| T1b | `fastboot reboot` from that RAM U-Boot | `a normal trial=0 fc=0 seq=1`, not `manual` | the pstore console of the T1 boot ends with `reboot: Restarting system` | [P] |
+| T1c | kprobes on the PSCI and `mtk-wdt` restart handlers | | the kernel has no `/sys/kernel/tracing/kprobe_events` | skipped |
+| T3 trial | `reboot try-b` | `b trial trial=1 fc=0 seq=1`, suffix `_b` | `0x0000B300` | [P] |
+| T3 commit | `reboot -f`, flasher: `cache` ← `b`, seq 2 | `b normal trial=0 fc=0 seq=2`, suffix `_b` | | [P] |
+| FL3 | `cache` ← `a`, seq 3 | `a normal trial=0 fc=0 seq=3` | | [P] |
+| T4 | `reboot try-b` gave `b trial trial=1 seq=3` (`0x0000B300`); then `sysrq b`, no commit | `a trial-failed trial=0 fc=0 seq=3` | `0x0000A200`; a failed trial leaves `fail-count` at 0 | [P] |
+| FL4 | `boot_b` ← the RO FIT with one byte of `kernel-1` flipped | `a normal trial=0 fc=0 seq=3` | | [P] |
+| T5a | `reboot try-b` onto the corrupt `boot_b` | `a trial-load-failed trial=0 fc=0 seq=3`, suffix `_a` | `prev-trail` `ilkKpPxXnNuUdrFrRb`: B's FIT failed its hash (`rF`), A loaded (`rR`) | [P] |
+| T5b | flasher: `cache` ← `b`, seq 4 (B committed, still corrupt) | `a fallback trial=0 fc=0 seq=4`, twice (again after a `reboot -f`) | `0x0000A400`; the next catch read the same `drFrRb` trail | [P] |
+| T6a | `boot_b` ← the RO FIT; `cache` LEB 0 garbage, LEB 1 `a` seq 6 | `a normal fc=0 seq=6` | LEB 1 used | [P] |
+| T6b | LEB 0 `a` seq 7, LEB 1 garbage | `a normal fc=0 seq=7` | LEB 0 used | [P] |
+| T6c | both LEBs garbage | `a no-record trial=0 fc=0 seq=0` | | [P] |
+| T6d | LEB 0 `a` seq 8, LEB 1 `b` seq 9 | `b normal fc=0 seq=9`, suffix `_b` | the newest valid seq wins | [P] |
+| FL10 | `cache` ← `a`, seq 10 (`max_fail` 3) | `a normal trial=0 fc=0 seq=10` | baseline for T7 to T9 | [P] |
+| T7 | `sysrq b` in three committed boots | `a normal fc=1`, `a normal fc=2`, then `b fallback trial=0 fc=3`, suffix `_b` | `0x0001A200`, `0x0002A200`, `0x0003B400` | [P] |
+| T7b | three more `sysrq b` | `b fallback fc=4`, `b fallback fc=5`, `a both-failing fc=6`, then `b both-failing fc=7` | `0x0006A200`, `0x0007B400`; each `both-failing` boot reached the gadget in 41 s instead of 11 s (the 30 s `bootdelay`) | [P] |
+| T7c | in the `b both-failing` boot, `1` into `clear_fail_count` (`0x0007B400` → `0x0000B400`), then `sysrq b`; then `reboot -f` | `a normal fc=1`, then `a normal fc=0` | the count restarts from 0, not from 7 | [P] |
+| T8 (M1) | `reboot bootloader` from `a normal fc=0 seq=10` | `a manual trial=0 fc=0 seq=10` after 41 s, against 11 s for `reboot -f` | caught: `NONRST_REG2` `0x0000c103`, `prev-trail` `ilkKpPxXnNuUdrRb`; the RAM U-Boot's `fastboot reboot` then gave `manual` again (41 s), so U-Boot's reset keeps [15:8] | [P] |
+| T9 | 5 genuine cold power cycles, 10 s off each, from NAND Linux | 5 × `a normal trial=0 fc=0 seq=10 el=2 cpus=4`, `6.12.120-echo64` | gadget up 9.6 to 10.0 s after power-on | [P] |
+| T10 | flasher: `boot_b` and `cache` ← the unit's own backups | `a no-record trial=0 fc=0 seq=0` | readback below | [P] |
+
+**`NONRST_REG2` bit 13 after a NAND `reboot -f` [P].** After a plain `reboot -f` from NAND-booted Linux, whose [3:0] is 0 because the main U-Boot clears it when it writes `OD_STATE` (E4), the next RAM U-Boot read `NONRST_REG2` as `0x0000e003` instead of `0x0000c003`: bit 13 was set on top of the `0xC0` that `reboot-mode-opendot` writes. It did so on all 11 catches after such a reset (T1, T3, FL3 to FL10, T5a, T10). By contrast:
+- `reboot bootloader` from the same NAND Linux (`0xC1` in [15:8], and 3 in [3:0] from echo64's `reboot-mode`) arrived as `0x0000c103`;
+- `reboot -f` from the RAM flasher Linux, booted through BL2's USB path with 3 left in [3:0], arrived as `0x0000c003`.
+
+Bit 13 thus appears exactly when [3:0] is 0 at a warm reset. The likely source is BL2's or the preloader's warm-reset path, which also writes its 3 into [3:0]; this is not proven. Design A does not change: `od_state_parse()` accepts only `0xA*` and `0xB*`, so `0xE0` is an orderly end like `0xC0`, `fail-count` restarts from 0 and nothing asks for `MANUAL` (T1b, and every boot after a flasher session). Only `0xC1` asks for `MANUAL`, and T8 shows that it arrives unchanged. Future code and tests must not assert `OD_STATE == 0xC0`: an orderly end reads `0xC0` or `0xE0`.
+
+**T10 restore [P].** One flasher session wrote the backed-up stock `boot_b` (13,676,544 B, `ae0d3ba1…`) and `cache` (5,160,960 B), each through the same gates, with the readback SHA-256 in Linux matching the local backup, `upd_marker` 0 and `corrupted` 0. After the flasher's `reboot -f` and another catch, the RAM U-Boot's `mtk-snand` (`ro=1 vols=18 pebs=2027 bad=0`) read `boot_b` as `ae0d3ba1…` (`sha1` `ae0d3ba1bff2e6993d1df18da5b175c1`, `sha2` `578afa0759d0fddc01511561d7f9abf3`; the stock FIT, 7 images), `cache` as matching the local backup (5,160,960 B, 20 LEBs), `boot_a` still `f390c4b3…` and `uboot_a` still `0386851f…`, and `ab-dryrun` gave `slot=a act=BOOT rec=none fc=0 fit=ok`. A `fastboot reboot` then brought back the Phase 4b baseline in NAND Linux, `a no-record trial=0 fc=0 seq=0`. The unit was powered off with OpenDot `uboot_a` and `boot_a` left in place and stock `boot_b` and `cache`.
+
+**Still open.**
+- Q9: which handler carries out a reset. The kernel has no kprobes (T1c), so it was not traced; `reboot -f` reset the board in about 5.2 s and kept `NONRST_REG2`.
+- Vol+ held (Q10), and with it the `key` and M2 paths: no button was pressed.
+- Both FITs corrupt: STOP parks at a prompt that, on the main build, only a power cut ends; checked in the host harness only.
+- The ≥ 200 power cuts during commit, and the rest of the Phase 5 row of section 7.2.
+- Phase 5b: `system_a/b` with the SquashFS rootfs; this run booted only the RO initramfs FIT. **Outcome (section 3.14):** stage 1 reaches `userdata` on both slots.
+
+### 3.14 Phase 5b dual-slot OpenDot OS boot verification (2026-12-18 `[P]`)
+
+Option A of Phase 5b: one run on 2026-12-18, on the USB test unit only, never on `echo1`, with the main `u-boot.bin` of section 3.12 in `uboot_a`. All writes were made in one RAM flasher session as in section 3.13, each through the gated `ubiupdatevol` wrapper (`GATES OK`, then `WROTE` with the readback SHA-256); the volumes first matched the Phase 5a end state and the local backups.
+
+**Images and writes [P].**
+- `system_a` (`ubi0_9`) and `system_b` (`ubi0_10`) ← PR #14's CI `system-cannoli-base.sqfs`, unmodified (6,512,640 B, SHA-256 `f6374f59…`, as in PR #14's `SHA256SUMS`).
+- `boot_b` (`ubi0_8`) and `boot_a` (`ubi0_7`) ← `cannoli-612-phase5b-boot.itb` (5,690,196 B, SHA-256 `9e02a5d6…`): `kernel-1` and `fdt-1` with `mt8519-amazon-cannoli-ro.dtb` and no ramdisk overlay, so the real `stage1/init` of the image runs.
+- `cache` (`ubi0_11`) ← a Design A test record (section 3.13), `a`, seq 1.
+
+`stage1/init` needs the read-only device tree: it reads `/sys/class/mtd/mtd7/flags` and refuses to attach UBI (`mtd7 is writable, refusing to attach UBI`) if `MTD_WRITEABLE` is set, and then checks that `ubi0` is in `ro_mode`. The flasher's device tree, which leaves `mtd7` writable, therefore cannot be used to boot `system_*`.
+
+**Cross-check in U-Boot after a cold power cut [P].** The RAM U-Boot's `mtk-snand` (`ro=1 vols=18 pebs=2027 bad=0`) read `boot_a` and `boot_b` both as `f709a442…0eee4040`, the host-computed hash of the FIT padded with `0xFF` to the 53-LEB volume; `ubi-fit` gave `size=5690196 images=2` for each, `system_a/b` 508 LEBs and `cache` 20 LEBs, and `ab-dryrun` gave `slot=a act=BOOT rec=1 fc=0 fit=ok`.
+
+**Autonomous cold NAND boot of each slot [P].** Power off for 10 s, no loader at power-on; the USB loader was armed 3 s after BL2's USB window had passed, so it caught only the warm reset that `stage1/init` makes with `sysrq b` when it stops. The RAM U-Boot then read the telemetry, and the read-only RAM verify FIT read `/sys/fs/pstore/console-ramoops-0`. Before slot B, a flasher session wrote `cache` ← `b`, seq 2.
+
+| | Slot A (`a`, seq 1) | Slot B (`b`, seq 2) |
+|---|---|---|
+| `nonrst-now` | `0x0000a203` | `0x0000b203` |
+| `prev-stage` / `prev-trail` | `linux` / `ilkKpPxXnNuUdrRb` | `linux` / `ilkKpPxXnNuUdrRb` |
+| pstore size | 18,592 B | 18,761 B |
+| kernel | `6.12.120-echo64`, `PSCIv1.1`, 4 CPUs, `All CPU(s) started at EL2` | same |
+| watchdog | `mtk-wdt` `Watchdog enabled (timeout=31 sec, nowayout=1)`, `opendot-watchdogd: starting` | same |
+| stage 1 | `opendot-stage1: booting system_a` | `opendot-stage1: booting system_b` |
+| UBI | `MTD device 7 is write-protected, attach in read-only mode`, 2027 good PEBs, 0 bad, 0 corrupted | same |
+| `ubiblock` | `block ubiblock0_9: created from ubi0:9(system_a)` | `block ubiblock0_10: created from ubi0:10(system_b)` |
+| SquashFS, overlay, `/sbin/init` | passed, inferred (below) | same |
+| `userdata` | UBIFS `mounted UBI device 0, volume 12, name "userdata", R/O mode` | same |
+| Wi-Fi | `opendot-stage1: copied /mnt/data/misc/wifi/wpa_supplicant.conf` | same |
+| end | `opendot-stage1: no SSH authorized_keys; resetting`, then `sysrq: Resetting` | same |
+
+The kernel logs no line when the SquashFS mounts. That it mounted, with the overlay and an executable `/sbin/init`, is inferred from the order of `stage1/init`: it reaches `userdata` only after all three succeed, and neither `did not mount` nor `has no /sbin/init` appeared.
+
+**Finding.** The stock `userdata`, mounted read-only, already holds `/data/misc/wifi/wpa_supplicant.conf`, which stage 1 copied into the new root. The only thing missing before `switch_root` into the full userspace is an SSH `authorized_keys`, in the image or in one of the `userdata` paths that stage 1 checks.
+
+**End state.** A last flasher session wrote `cache` ← `a`, seq 3; `ab-dryrun` then gave `slot=a act=BOOT rec=3 fc=0 fit=ok`. `boot_a` and `boot_b` hold the Phase 5b FIT, `system_a` and `system_b` the OpenDot SquashFS. Each flasher session ended with `ubidetach`, `sync` and `reboot -f` into the RAM U-Boot, and power was cut only there. The unit is powered off. `uboot_a/b`, `tee*`, `idme_nand`, `persist`, `misc`, `userdata` and `mtd0..mtd6` were not written.
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]
@@ -1125,7 +1215,7 @@ Proposed `NONRST_REG2` layout [A]. Every write is a masked read-modify-write.
 | `OD_STATE` | Written by | Meaning |
 |---|---|---|
 | `0x00` | power-on reset | clean |
-| `0xC0` | Linux, orderly reboot | clean |
+| `0xC0` | Linux, orderly reboot | clean; after a NAND boot it arrives as `0xE0` (section 3.13) |
 | `0xC1` | Linux, `reboot bootloader` | clean; requests `MANUAL` (M1) |
 | `0xA1` / `0xB1` | Linux, `reboot try-a` / `try-b` | trial requested |
 | `0xA2` / `0xB2` | U-Boot | booting the committed slot |
@@ -1152,6 +1242,8 @@ reboot-mode-opendot {
 A panic or watchdog reset runs no reboot notifier, so `OD_STATE` keeps its boot-in-progress value. **An abnormal end is therefore detected without any NAND write.**
 
 **Reboot mode 3 is not proof of `reboot bootloader` [P].** BL2 left 3 in [3:0] on every USB download boot so far, cold and warm (Phase 1 Run 2, Phase 2 Run 1, Phase 3 Run 1), and it may do the same on a NAND boot. Linux `reboot bootloader` writes 3 to [3:0] (echo64's `reboot-mode`) and `0xC1` to [15:8] (`reboot-mode-opendot`, `mode-bootloader = <0xc100>`), and a plain `reboot` writes `0xC0`, so neither [3:0] alone nor [3:0] with `0xC0` can tell them apart. U-Boot therefore takes `OD_STATE` `0xC1` alone as the request for `MANUAL` (E7). A 3 next to `0xC0` is a normal boot, and a 3 next to a boot-in-progress `OD_STATE` still counts as the abnormal end it is.
+
+**An orderly end can read `0xE0` [P], Phase 5a (section 3.13).** After `reboot -f` from NAND-booted Linux, whose [3:0] is 0, `NONRST_REG2` arrives as `0x0000e003`: bit 13 is set on top of `0xC0`, likely by BL2's or the preloader's warm-reset path (not proven). `reboot bootloader` (`0x0000c103`) and a `reboot -f` from the USB-booted RAM flasher, whose [3:0] is 3 (`0x0000c003`), arrive without it. Design A is unaffected: `od_state_parse()` treats `0xE0` exactly like `0xC0` (`FAIL_COUNT` back to 0, not `MANUAL`), and only `0xC1` asks for `MANUAL`. Code and tests must not assert `OD_STATE == 0xC0`.
 
 **Disabled until U-Boot enables them.** PR #14 ships `reboot-mode-opendot` and `bootstate` with `status = "disabled"`, so under the stock loader Linux never writes `NONRST_REG2` [19:8]. Mainline U-Boot's `ft_board_setup()` sets both to `okay` in the kernel DT, together with the `/chosen` properties (sections 3.10 and 5.6).
 
@@ -1385,7 +1477,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 - **Done [P], PR B and PR C, Bench Run 1 (section 3.10):**
   - PR B: `opendot-bootstate` binds without `bind` or `unbind`, and `clear_fail_count` rejects `0` and `foo` and clears [19:16] on `1`, keeping [31:20]; `reboot-mode-opendot` writes `0xC0` into [15:8] on `reboot -f` and keeps [31:16]; an abnormal end (`sysrq b`) writes nothing to [15:8];
   - PR C: `fdt_status_okay()` sets both watchdog children to `okay`, and `/chosen/opendot,slot` and `opendot,fail-count` reach Linux; patch `0011` makes `opendot-i2c4-scan` answer `none` without a reset; `ab-dryrun`, with the guarded `od_read_key()` and E9's FIT check, gives the stock verdict `slot=a act=BOOT rec=none fc=0 fit=ok` on `0x00000003` and on `0xab5dc003` (`OD_STATE` `0xC0`, [3:0] = 3, fail count 13 → 0), never `MANUAL`, and writes nothing.
-- **Open on hardware:** `reboot bootloader` (`0xC1`, M1), which BusyBox `reboot` cannot send; Vol+ held (Q10); the one hang in three warm catches (section 3.10).
+- **Open on hardware:** Vol+ held (Q10); the one hang in three warm catches (section 3.10). `reboot bootloader` (`0xC1`, M1), which BusyBox `reboot` cannot send, passed [P] in Phase 5a T8 (section 3.13) through a `reboot(2)` helper.
 - **Next:** the end-to-end criteria of the Phase 3 row above, which need Design A live and Linux writes to `cache`, `boot_Y` and `system_Y`, in a later PR, each behind `risk-reviewer` and Jakub's approval.
 
 **Phase 4b status after the first NAND boot (section 3.12).** On the USB test unit only. The OpenDot FIT went into `uboot_a`, the copy BL2 already boots, with no BL2 slot flip; `boot_a` holds PR #14's Linux 6.12 RO FIT.
@@ -1394,8 +1486,27 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `boot_a` and then `uboot_a` written and read back the same way, `uboot_a` as a 4-LEB FIT with `anti-rollback-version = 2`;
   - one autonomous cold NAND boot without a USB loader: BL2 runs OpenDot U-Boot from `uboot_a`, Design A picks slot A (`no-record`), and Linux 6.12 comes up at EL2 with four CPUs, `mtk-wdt` and `opendot-bootstate` bound (Q8);
   - the main build's telemetry trail `ilkKpPxXnNuUdrRb` and `OD_STATE` `0xA2` read back after a warm reset.
-- **Open:** 20 consecutive cold boots; switching back to stock; the USB recovery path re-tested after flashing beyond the one warm catch; Q9 (PSCI `SYSTEM_RESET`); Q5 (BL2's choice between `uboot_a` and `uboot_b`).
+- **Open:** 20 consecutive cold boots (5 done in Phase 5a T9, section 3.13); switching back to stock; the USB recovery path re-tested after flashing beyond the one warm catch; Q9 (PSCI `SYSTEM_RESET`); Q5 (BL2's choice between `uboot_a` and `uboot_b`).
 - **Next:** Phase 5, `system_a/b` and the rollback matrix; the unit is powered off with OpenDot `boot_a` and `uboot_a` in place.
+
+**Phase 5a status (section 3.13).** On the USB test unit only; `boot_b` and `cache` written by the gated RAM flasher (14 of 14 writes passed), then restored to the unit's own backups.
+- **Done [P]:**
+  - a trial of B (`0xB3`), its commit (seq 2) and a return to A;
+  - rollback of a crashed trial (`trial-failed`) and of a trial whose FIT fails its hash (`trial-load-failed`), and `fallback` from a committed slot whose FIT fails;
+  - record selection with either copy bad, both bad (`no-record`) and the newest valid seq;
+  - 3 committed crashes to `fallback` (`fail-count` 3), 6 and 7 to the `both-failing` alternation with its 30 s delay, and `clear_fail_count` restarting the count;
+  - `reboot bootloader` (`0xC1`) to `manual` (M1), with `0xC1` kept across U-Boot's `fastboot reboot`;
+  - 5 genuine cold power cycles, each `a normal`;
+  - `boot_b` and `cache` restored and checked in Linux and in U-Boot's `mtk-snand`;
+  - bit 13 of `NONRST_REG2` after a NAND `reboot -f` (`0xE0`), with no effect on Design A.
+- **Open:** Q9 (no kprobes in the kernel); Vol+ held (Q10) and the `key` paths; both FITs corrupt; ≥ 200 power cuts during commit; ≥ 3 runs of each case, the raw NAND diff and the other rows of the Phase 5 gate.
+- **Next:** Phase 5b, `system_a/b` with the SquashFS rootfs and a full OpenDot OS boot.
+
+**Phase 5b status (Option A, section 3.14).** On the USB test unit only; `system_a/b`, `boot_a/b` and `cache` written by the gated RAM flasher.
+- **Done [P]:**
+  - PR #14's unmodified SquashFS in `system_a` and `system_b`, and the Phase 5b FIT (`mt8519-amazon-cannoli-ro.dtb`, no ramdisk overlay) in `boot_a` and `boot_b`, both FITs read back in U-Boot's `mtk-snand` after a cold power cut;
+  - an autonomous cold NAND boot of each slot: `stage1/init`, read-only UBI attach, `ubiblock` and the SquashFS root on `system_a` (`cache` `a`, seq 1) and on `system_b` (`b`, seq 2), each reaching `userdata` and copying the stock Wi-Fi configuration.
+- **Open:** an SSH `authorized_keys` for stage 1; then the post-`switch_root` userspace, `opendot-watchdogd` fed by a healthy system, and SSH, before a full OpenDot OS boot.
 
 ### 7.3 Implementation PRs
 
@@ -1412,7 +1523,7 @@ Resolved on 2026-12-18:
 - **Q2** (BL2's container for `uboot_*`): a FIT with `anti-rollback-version = <2>` [S], section 3.5.
 - **Q4** (where stage 1 reads the slot suffix): from `/chosen/bootargs` in the FDT [S], section 5.6.
 - **Q6** (the SPI-NAND part, `latch_lat` and `sample_delay`) [P], Phase 2 Runs 1 and 2 (section 3.8): Micron `MT29F4G01ABBFD` (`2c 35`), probed by `mtk-snand` with patch `0009` as `SPI-NAND: MT29F4G01ABBFD (512MB)`, `sz=0x20000000 eb=0x40000 pg=0x1000 oob=256`. MT7986's `latch_lat` 0 and `sample_delay` 40 read it, and reads decode with Continuous Read on: the read-only attach and twelve whole-volume reads gave no ECC, VID header or EC header error. Whether the `0xB0` bit is volatile is tracked in section 2.2, not here.
-- **Q7** (which bits of `0x10007020`/`0x10007024` survive which reset types, and whether BL2 writes them) [P], Phase 1 Run 2 (section 3.7), Phase 2 Run 1 (section 3.8) and Phase 3 Run 1 (section 3.9), for all six reset paths measured: all 32 bits of `NONRST_REG` and bits [31:16] of `NONRST_REG2`, `FAIL_COUNT` [19:16] included, survive U-Boot's `fastboot reboot`, a genuine TOPRGU watchdog timeout (`oem board:wdt-timeout`), Linux `reboot -f`, Linux `sysrq b` and a Linux kernel panic, and a 10 s power cut clears them to `0` and `0x00000003`. BL2 writes `NONRST_REG2` [1:0] = 3 on every boot through its USB download path. `WDT_STA` read 0 after every one of these resets, so it cannot tell a watchdog reset from any other on this path, and Design A relies on `NONRST_REG2` alone, never on `WDT_STA`. Not covered by this answer: a PSCI `SYSTEM_RESET`, paired with Q9 in Phase 4b because the USB path has no BL31; `OD_STATE` [15:8], which `nonrst-set` does not write; and the full survey after a NAND boot. One NAND-boot point is measured (Phase 4b, section 3.12): after `sysrq b` from a NAND-booted Linux, `NONRST_REG2` read `0x0000a203`, the main U-Boot's `OD_STATE` `0xA2` kept and BL2's 3 in [3:0].
+- **Q7** (which bits of `0x10007020`/`0x10007024` survive which reset types, and whether BL2 writes them) [P], Phase 1 Run 2 (section 3.7), Phase 2 Run 1 (section 3.8) and Phase 3 Run 1 (section 3.9), for all six reset paths measured: all 32 bits of `NONRST_REG` and bits [31:16] of `NONRST_REG2`, `FAIL_COUNT` [19:16] included, survive U-Boot's `fastboot reboot`, a genuine TOPRGU watchdog timeout (`oem board:wdt-timeout`), Linux `reboot -f`, Linux `sysrq b` and a Linux kernel panic, and a 10 s power cut clears them to `0` and `0x00000003`. BL2 writes `NONRST_REG2` [1:0] = 3 on every boot through its USB download path. `WDT_STA` read 0 after every one of these resets, so it cannot tell a watchdog reset from any other on this path, and Design A relies on `NONRST_REG2` alone, never on `WDT_STA`. Not covered by this answer: a PSCI `SYSTEM_RESET`, paired with Q9 in Phase 4b because the USB path has no BL31; `OD_STATE` [15:8], which `nonrst-set` does not write; and the full survey after a NAND boot. One NAND-boot point is measured (Phase 4b, section 3.12): after `sysrq b` from a NAND-booted Linux, `NONRST_REG2` read `0x0000a203`, the main U-Boot's `OD_STATE` `0xA2` kept and BL2's 3 in [3:0]. Phase 5a (section 3.13) adds three more: after `reboot -f` from NAND Linux it read `0x0000e003`, with bit 13 set on top of `0xC0` (likely BL2's warm-reset path when [3:0] is 0, not proven; Design A treats `0xE0` as `0xC0`, so nothing may assert `== 0xC0`); after `reboot bootloader` `0x0000c103`; and after `reboot -f` from the USB-booted RAM flasher `0x0000c003`. `OD_STATE` `0xC1` also survived the RAM U-Boot's `fastboot reboot` (T8), and `FAIL_COUNT` climbed from 0 to 7 across seven NAND-boot `sysrq b` resets (T7).
 - **Q8** (entry EL and `CNTFRQ` at U-Boot entry) [P]. **USB RAM path**, Phase 1 Run 2 (section 3.7): `CurrentEL` 3, because BL2's USB download path skips BL31; `CNTFRQ_EL0` reads 13 MHz, but U-Boot writes that value itself at EL3. **NAND boot**, Phase 4b (section 3.12): the main `u-boot.bin` in `uboot_a` runs at EL2 behind BL31 (`/chosen/opendot,el` `00 00 00 02`), BL31 leaves `CNTFRQ_EL0` at 13,000,000 Hz (`opendot,cntfrq` `00 c6 5d 40`), and Linux logs `CPU: All CPU(s) started at EL2` with four CPUs online through `PSCIv1.1`. The vendor-U-Boot second stage of Phase 4a was not measured.
 - **Q13** (`SPDX-License-Identifier` headers): approved by Jakub (2026-12-18) as the sole allowed header line in new source, DTS and script files alongside `CLAUDE.md`'s no-comments rule.
 - **Q14** (`opendot-bootstate` kernel helper): approved by Jakub (2026-12-18) as the Phase 3 interface for clearing `FAIL_COUNT` at run time (instead of `/dev/mem`).
