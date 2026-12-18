@@ -4,6 +4,7 @@ pub mod frame;
 pub mod ident;
 pub mod level;
 pub mod mute;
+pub mod mute_sensor;
 pub mod report;
 pub mod split;
 pub mod sync;

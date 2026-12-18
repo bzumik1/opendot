@@ -41,15 +41,32 @@ The full UL9 layout the tool checks against (`Layout::ul9`):
 
 ### Why one stream
 
-WallView's canceller (`docs/aec.md` there, #165/#334) had to take its reference from a second card through a second `arecord`. That cost it a 4–9.5 ms start skew between the streams, a delay estimator, realignment after every overrun, a FIFO between two threads and 40–72 ms of added latency. Here the reference arrives in the same frames as the microphones, from the same memory interface and clock, so the lag is fixed by the hardware (TECHO5: 0.5 ms) and an overrun drops microphones and reference together. OpenDot should keep it that way: open UL9 with all six channels and never take the reference from anywhere else. Two other WallView findings carry over: every threshold is relative to tracked levels, never to an absolute scale, and the AEC's output must never be louder than its input.
+WallView's canceller (`docs/aec.md` there, #165/#334) had to take its reference from a second card through a second `arecord`. That cost it a 4–9.5 ms start skew between the streams, a delay estimator, realignment after every overrun, a FIFO between two threads and 40–72 ms of added latency. Here the reference arrives in the same frames as the microphones, from the same memory interface and clock, so the two cannot drift or start apart, and an overrun drops microphones and reference together. OpenDot should keep it that way: open UL9 with all six channels and never take the reference from anywhere else. Two other WallView findings carry over: every threshold is relative to tracked levels, never to an absolute scale, and the AEC's output must never be louder than its input.
+
+### A synchronous reference is not a zero delay
+
+Capturing DL2 in UL9 makes the reference **sample-synchronous** with the microphones: one clock, one memory interface, one frame counter. It does not make the echo arrive at the same time as the reference. The reference is tapped at the AFE interconnect (`O30`/`O31` from `I40`/`I41`), before `ETDM2_OUT`. Everything after that tap delays the echo and is not in the reference:
+
+- the `ETDM2_OUT` serialiser and the MAX98396's input stage, its interpolation and its own DSP (the safe mode and ramps that #26 sets are part of this path);
+- the class-D stage, the driver and the enclosure, then a few centimetres of air to each port (about 0.1 ms per 3.4 cm);
+- the TLV320ADC5140's (or AK5704's) decimation filter and the `ETDM1_IN` deserialiser before the AFE.
+
+TECHO5 measured the sum as 8–9 samples at 16 kHz (0.5 ms) under Amazon's 5.4 kernel. Under OpenDot the AFE configuration, the amplifier settings of #26 and the converter driver all differ, so that number is a starting point, not a constant. What the synchronous capture removes is everything WallView had to fight: start skew between two streams, drift between two clocks, realignment after every overrun, and a FIFO between threads. What remains:
+
+- **A bulk delay still has to be estimated**, once per configuration: on the first playback after the capture opens, by the same cross-correlation `micprobe` uses (`sync.rs`, refined at 96 kHz), and the AEC's filter starts that many samples back minus a margin of a few samples, so it never has to model a non-causal tap.
+- **It must be checked, not tracked.** With one clock the lag cannot drift; a lag that changes while the stream runs is a fault (a slot or sample shift, a changed amplifier setting, a reopened stream with another configuration), so the AEC resets and re-estimates rather than following it. `micprobe`'s lag track reports exactly that as a `jump`.
+- **The echo tail is separate from the bulk delay.** The adaptive filter still covers the room's response after the direct path (WallView measured 20 dB down within 2–4 ms and a tail 30–35 dB down at 64 ms); the bulk delay only says where that filter starts.
+- **Per microphone.** ch2 hears the speaker about 1 sample later at 16 kHz and 6 dB quieter than ch0/ch1 (TECHO5), so a per-microphone canceller uses per-microphone delays, and a mix before the canceller takes the earliest.
+- **The reference is the digital signal, not the speaker's.** It holds none of the amplifier's limiting or the speaker's distortion; the nonlinear residual is the suppressor's job, as in WallView.
 
 ## `micprobe`
 
-`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and CI do not build it). It builds for the host and statically for `aarch64-unknown-linux-musl` (437 kB).
+`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and its CI do not build it; `.github/workflows/micprobe.yml` does, see [CI](#ci)). It builds for the host and statically for `aarch64-unknown-linux-musl` (437 kB).
 
 ```
 micprobe synth   --scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic [--sku ...] [--seconds S]
 micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--expect-frames N] [--max-seconds S]
+micprobe mute    --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--samples N] [--interval-ms M]
 ```
 
 `synth` writes a synthetic UL9 capture (raw `S32_LE`, 6 channels, 96 kHz) to stdout. `analyze` reads raw UL9 frames from stdin, keeps them in memory only (at most `--max-seconds`, default 10, hard limit 120), writes nothing to disk and prints statistics, never samples. Exit code 2 on any error. On the bench this would one day be a pipe, `arecord … | micprobe analyze`, with no file in between; that step is not taken here (see [Before any device step](#before-any-device-step)).
@@ -92,13 +109,38 @@ OpenDot never writes the mute state, and this tool cannot. The gate reacts to re
 | `unmuted` for 250 ms, data present | open |
 
 - **Retraction.** Released audio is delayed by 100 ms. When the gate closes, those 100 ms still in the delay line are discarded, and while it is closed it feeds zeros, so a released sample was captured while the gate was open and the gate stayed open for the 100 ms after it. This covers the 50 ms debounce of the `gpio-keys` switch and the event's way to user space; it is an engineering margin, not a measured latency.
-- **Readings.** `MuteReading::from_switch_bits` reads `SW_MUTE_DEVICE` from an `EVIOCGSW` bitmap: bit set is muted (the polarity assumption above), a missing or short bitmap is unknown. The live `EVIOCGSW` read itself is not in this crate yet.
+- **Readings.** `MuteReading::from_switch_bits` reads `SW_MUTE_DEVICE` from an `EVIOCGSW` bitmap (bit set is muted, a missing or short bitmap is unknown); the device read below gives the gate its readings.
 - **`NonZeroWhileMuted`.** An event, not a failure: microphones not exactly zero for 50 ms while muted. Whether that is normal (the cut removes mic power but the ADC still digitises its own noise) or a cut that does not reach the data is the first thing to measure. The gate is closed either way.
 - **References** pass untouched: they carry the playback, not the room.
 
+### Reading the switch (`mute_sensor.rs`)
+
+`MuteSensor` reads the latch from an input device the caller names; it never searches `/dev/input` for one, and it never writes to the device, grabs it (`EVIOCGRAB`) or reads its event queue. On Linux, `linux::EvdevOpener` opens the given path read-only and refuses anything that is not a character device before the first `ioctl`. On each attach the sensor checks that the device reports `EV_SW` (`EVIOCGBIT(0)`) and has `SW_MUTE_DEVICE` among its switches (`EVIOCGBIT(EV_SW)`). Each read then asks for the switch state with `EVIOCGSW`. The `ioctl` requests are computed from the kernel's `_IOC` encoding and tested against their known values (`EVIOCGSW(8)` = `0x8008451b`). The device sits behind two traits, `Opener` and `SwitchDevice`, so the tests drive the same logic with fakes.
+
+Every way it can fail gives `Unknown`, which the gate treats as closed:
+
+| Situation | Reading | Status |
+|---|---|---|
+| polarity not declared (the default, `--polarity unverified`) | `Unknown`, raw bit still reported | `polarity-unverified` |
+| open fails (missing, permission, not a character device) | `Unknown` | `open-failed:<kind>` |
+| no `EV_SW`, no `SW_MUTE_DEVICE`, capability query fails | `Unknown` | `no-switch-events`, `no-mute-switch`, `capability-failed:<kind>` |
+| `EVIOCGSW` fails or returns too few bytes | `Unknown`, device dropped | `query-failed:<kind>`, `short-bitmap` |
+| next read after any failure | opens and verifies again | |
+| no read for 200 ms | the gate goes `stale` | |
+
+**Polarity.** Until a bench step has shown which value the line takes while muted (step 1 below), the polarity stays `unverified`, so the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
+
+**State, not events.** The sensor asks for the current state on every read and never reads the evdev event queue, so an overflow of the kernel's queue (`SYN_DROPPED`) cannot give it an old state. The cost: a change and its reversal inside one polling interval would go unseen. Polling once per 10 ms capture block is far shorter than the switch's 50 ms debounce plus a second button press.
+
+**Queue between threads.** If the sensor runs on its own thread, its readings reach the capture thread through `ReadingQueue`, which is bounded. On overflow it drops the oldest readings and hands the consumer `Unknown` before the survivors. A swallowed `Muted` therefore still closes the gate and retracts, and the 250 ms hold starts again.
+
+### Diagnostic without audio
+
+`micprobe mute --input /dev/input/eventN` prints the sensor's view of the switch: the device name, then for each sample the reading, the raw bit and the status, and finally the counts of opens and failures. It opens no PCM, captures and stores no audio, and changes nothing. On other systems it refuses to run.
+
 ## Tests on the host
 
-`cargo test --manifest-path tools/micprobe/Cargo.toml`: 40 tests, all on synthetic signals (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 54 tests on macOS, plus 4 that run only on Linux (CI), all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 | Area | What is checked |
 |---|---|
@@ -109,7 +151,12 @@ OpenDot never writes the mute state, and this tool cannot. The gate reacts to re
 | Wideband tap | a −50 dBFS 30 kHz tone reads −50 ± 0.5 dB on the tap and below −110 dBFS at its 2 kHz alias in the voice branch; the tap is the gated input bit for bit; a closed gate silences both branches |
 | Continuity | clean captures show nothing; two dropouts found to the frame, one at the end; leading zeros and a 50-frame gap are not dropouts; a slot rotation is found at its block; missing frames |
 | Mute | bitmap parsing, unknown as default; no reading or unknown keeps every microphone sample at zero; references untouched; opening after exactly 250 ms with output equal to the input 100 ms late; a mute closes at that frame and retracts 100 ms; a stale reading closes; a cut while unmuted gives `SuspectCut` and a new hold; 3 s of random readings (muted, unknown, unmuted, sometimes no refresh) release only samples that were captured, and stayed, under an open gate and an unmuted reading |
-| CLI | `synth | analyze` end to end, the default `unknown` releases nothing, dropout and trailing bytes on an AK5704 capture, the input limit, bad options |
+| Mute sensor | `ioctl` request encoding; `unverified` polarity gives `Unknown` whatever the bit says, and keeps a gate closed through a toggling switch; both declared polarities; inputs without `EV_SW`, without `SW_MUTE_DEVICE` or with a short bitmap are refused; open failures are `Unknown` and a later read recovers; a query error drops the device and the next read reopens it; a sensor error closes the gate at that frame with a 100 ms retraction, and reopening takes a new 250 ms hold; a sensor that stops answering makes the gate `stale`; a queue overflow puts `Unknown` before the survivors, and an overflow that swallowed a `Muted` still closes and retracts. Linux only: a missing path, a regular file and `/dev/null` (a character device without evdev `ioctl`s) are all `Unknown` |
+| CLI | `synth | analyze` end to end, the default `unknown` releases nothing, dropout and trailing bytes on an AK5704 capture, the input limit, bad options; `mute` needs an explicit input and valid options, reports `Unknown` with its status for a missing path and for `/dev/null` (Linux), and refuses elsewhere |
+
+### CI
+
+`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself or `.cargo/config.toml` change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run). Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, and a check that the binary is a static aarch64 ELF.
 
 ## Proposed tests, not implemented
 
@@ -134,7 +181,7 @@ Passive first: the wideband tap and `micprobe`'s probes show whether anything ab
 
 Nothing below has run. Each step is for the USB bench unit only, never `echo1`, needs its own `reviewer` pass, Jakub's go and the Echo lock, and stores no sound: the capture goes through a pipe into `micprobe analyze` and only its text report is kept.
 
-1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `evtest`-style query of `SW_MUTE_DEVICE` (with the button untouched, then pressed by Jakub), `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
+1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `micprobe mute --input /dev/input/eventN --samples 50` on the `gpio-keys` input (with the button untouched, then pressed by Jakub), so the raw bit sets the polarity, and `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
 2. A RAM-only capture of a few seconds from UL9 with the six routes on, through the pipe, mute unmuted, nobody speaking, nothing playing: identification (expect `unverifiable` for the reference, `consistent` otherwise), levels, continuity.
 3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the 100 ms retraction margin with a measured one.
 4. Proving ch4/ch5 needs DL2 to run. #26 refuses `ETDM2_OUT` without `opendot,playback-enabled`, so this waits for its playback conditions; it does not change #26.
@@ -147,4 +194,7 @@ Nothing below has run. Each step is for the USB bench unit only, never `echo1`, 
 - A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
 - The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
 - `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.
-- No CI job runs these tests yet; the root workspace's `cargo test` does not include the crate.
+- The bulk delay of the echo path on OpenDot is unmeasured; 0.5 ms is TECHO5's figure under another kernel and other amplifier settings.
+- The real `EVIOCGSW` path has run only against a missing path, a regular file and `/dev/null`, never against an evdev device; the polarity is unverified, so on a device the gate stays closed until step 1 is done.
+- The sensor runs in the calling thread; `ReadingQueue` is a plain struct that a threaded caller must put behind a lock. The agent will need its own wiring.
+- The CI workflow first runs on this PR; its results are the Linux evidence.

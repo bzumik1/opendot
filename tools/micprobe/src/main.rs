@@ -1,5 +1,6 @@
 use micprobe::frame::{Capture, Layout, Sku, UL9_RATE};
 use micprobe::mute::MuteReading;
+use micprobe::mute_sensor::Polarity;
 use micprobe::report::{Options, analyze};
 use micprobe::synth::{Scene, render};
 use std::io::{self, Read, Write};
@@ -9,7 +10,9 @@ const USAGE: &str = "usage:
   micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--expect-frames N] [--max-seconds S]
       reads raw S32_LE, 6 channels, 96 kHz from stdin, keeps it in memory only and prints statistics
   micprobe synth [--sku ...] [--scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic] [--seconds S]
-      writes a synthetic raw S32_LE capture to stdout";
+      writes a synthetic raw S32_LE capture to stdout
+  micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--samples N] [--interval-ms M]
+      Linux only: reads SW_MUTE_DEVICE with EVIOCGSW from that input, read-only; opens no PCM";
 
 struct Args {
     sku: Sku,
@@ -18,6 +21,10 @@ struct Args {
     max_seconds: f64,
     scenario: String,
     seconds: f64,
+    input: Option<String>,
+    polarity: Polarity,
+    samples: u32,
+    interval_ms: u64,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -28,6 +35,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         max_seconds: 10.0,
         scenario: "idle".to_string(),
         seconds: 2.0,
+        input: None,
+        polarity: Polarity::Unverified,
+        samples: 1,
+        interval_ms: 100,
     };
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -43,11 +54,21 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--max-seconds" => a.max_seconds = value.parse().map_err(|_| "bad --max-seconds")?,
             "--scenario" => a.scenario = value,
             "--seconds" => a.seconds = value.parse().map_err(|_| "bad --seconds")?,
+            "--input" => a.input = Some(value),
+            "--polarity" => {
+                a.polarity =
+                    Polarity::parse(&value).ok_or_else(|| format!("unknown polarity {value}"))?
+            }
+            "--samples" => a.samples = value.parse().map_err(|_| "bad --samples")?,
+            "--interval-ms" => a.interval_ms = value.parse().map_err(|_| "bad --interval-ms")?,
             _ => return Err(format!("unknown option {flag}")),
         }
     }
     if !(a.max_seconds > 0.0 && a.max_seconds <= 120.0 && a.seconds > 0.0 && a.seconds <= 120.0) {
         return Err("seconds must be in (0, 120]".to_string());
+    }
+    if !(1..=10_000).contains(&a.samples) || a.interval_ms > 10_000 {
+        return Err("--samples must be 1..=10000 and --interval-ms at most 10000".to_string());
     }
     Ok(a)
 }
@@ -86,8 +107,42 @@ fn run() -> Result<(), String> {
                 .write_all(&render(&scene).capture.to_s32le())
                 .map_err(|e| e.to_string())
         }
+        "mute" => mute(&args),
         _ => Err(USAGE.to_string()),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn mute(args: &Args) -> Result<(), String> {
+    use micprobe::mute_sensor::{MuteSensor, linux::EvdevOpener};
+    let input = args
+        .input
+        .as_ref()
+        .ok_or("mute needs an explicit --input /dev/input/eventN")?;
+    let mut sensor = MuteSensor::new(EvdevOpener { path: input.into() }, args.polarity);
+    println!("input={input} polarity={}", args.polarity.name());
+    for n in 0..args.samples {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
+        }
+        let s = sensor.read();
+        println!(
+            "sample={n} reading={:?} raw={} status={} name={}",
+            s.reading,
+            s.raw
+                .map_or("none".to_string(), |r| u8::from(r).to_string()),
+            s.status.name(),
+            sensor.device_name().unwrap_or("none")
+        );
+    }
+    println!("opens={} failures={}", sensor.opens(), sensor.failures());
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mute(args: &Args) -> Result<(), String> {
+    let _ = (&args.input, args.polarity, args.samples, args.interval_ms);
+    Err("mute reads evdev and needs Linux".to_string())
 }
 
 fn main() -> ExitCode {
