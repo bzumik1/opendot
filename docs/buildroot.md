@@ -13,7 +13,7 @@ Nothing here has run on an Echo yet.
 ### How these files are meant to reach `echo1`
 
 `echo1` keeps TECHO5 in slot B as its default and its way back. The plan (thread B, coordinator's brief of 2026-12-18) is:
-1. RAM-only boot of `cannoli-612-ram.itb` with echo64's flasher, Jakub at the desk. It attaches no UBI, mounts nothing from NAND and cannot write NAND (see [RAM-only FIT](#ram-only-fit)). A power cycle returns to TECHO5.
+1. RAM-only boot of `cannoli-612-ram.itb` with echo64's flasher, Jakub at the desk. It attaches no UBI, mounts nothing from NAND and cannot write NAND (see [RAM-only FIT](#ram-only-fit)). A power cycle returns to TECHO5. **Conflict:** since the agent rules of 2026-12-18 (`CLAUDE.md`), `echo1` is closed and has no USB, so this step cannot run on `echo1` as written; the RAM FIT is still built for a unit with USB, and how to give OpenDot a first boot on `echo1` that cannot touch NAND is open.
 2. Later, `cannoli-612-boot-a.itb` and `system-cannoli-base.sqfs` go into slot A (`boot_a`, `system_a`) in place of Fire OS; TECHO5 stays the default.
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. The 24 MiB limit on the SquashFS comes from step 2: echo64's `migrate` stages the image in TECHO5's 32 MiB `/tmp`.
@@ -103,6 +103,7 @@ Not verified for OpenDot:
 ## Open questions
 
 - Should the watchdog be `NOWAYOUT`, so that a userspace crash during the hand-over or a clean `SIGTERM` cannot leave the board unwatched?
+- `echo1` has no USB: what replaces the USB RAM boot as its first, NAND-free test (for example another unit with USB, or a RAM-only start from TECHO5)?
 - The RAM U-Boot's fastboot `max-download-size` and whether the region from `0x47000000` is free up to `0x48000000` during a USB RAM boot.
 - How the slot A system should use `/data` (shared with TECHO5, little free space): echo64's stage-1 script mounts `userdata` read-write and seeds a few files there.
 - Should the Dropbear host key, Wi-Fi settings and keys live in an OpenDot folder on `/data` rather than in TECHO5's?
