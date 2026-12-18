@@ -2,7 +2,7 @@
 
 Status 2026-12-18: analysis and design. Nothing here has been built or run on hardware. `echo1` has no USB and is excluded from every step until the full chain has been validated on the USB test unit.
 
-Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–5) needs that approval in the executing thread, on top of the reviews in section 7.1.
+Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB and UART wired. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
 Tracking issue: #6.
 
@@ -277,7 +277,7 @@ Steps:
 ### 3.4 Offline gates (Phase 0, container only, never flashed)
 
 1. **Entry:** `readelf -h u-boot` shows `0x44e00000`, and `_start` is at `0x44e00000`. The first word of `u-boot.bin`, at `_start`, is an arm64 `b` whose target lies past the 64-byte `Image` header, inside the image (U-Boot's `reset`), and the `Image` magic `ARM\x64` is at offset 56.
-2. **Size:** `u-boot.bin` ≤ 921,600 B, enforced by `BOARD_SIZE_LIMIT`. `__bss_end` stays below `0x44F40000`. `POSITION_INDEPENDENT` selects `INIT_SP_RELATIVE`, which puts the pre-relocation stack, early malloc and global data **above** `__bss_start`, growing down from `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000` by default); that top stays below `0x47000000`, the start of echo64's stock fastboot buffer.
+2. **Size:** `u-boot.bin` ≤ 921,600 B, enforced by `BOARD_SIZE_LIMIT`. `__bss_end` stays below `0x44F40000`. `POSITION_INDEPENDENT` defaults `INIT_SP_RELATIVE` to `y`, which puts the pre-relocation stack, early malloc and global data **above** `__bss_start`, growing down from `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000` by default); that top stays below `0x47000000`, the start of echo64's stock fastboot buffer. Because it is only a default, the gate asserts `CONFIG_INIT_SP_RELATIVE=y` in `.config` and a non-empty `CONFIG_SYS_INIT_SP_BSS_OFFSET`, and fails otherwise.
 3. **DTB:** the DTB appended to `u-boot.bin` equals `u-boot.dtb` (`cmp` at the size of `u-boot-nodtb.bin`). Then assert:
    - `snand` has `reg-names` `nfi` and `ecc`;
    - all 8 partitions exist, and each one, `ubi0` included, has `read-only`;
@@ -336,7 +336,7 @@ DRAM is `0x40000000–0x60000000` (512 MiB). Every region below is `no-map`.
 | Linux `Image` (`kernel-1` load = entry) | `0x40200000` [S] | 2 MiB-aligned. Gate: `0x40200000 + image_size < 0x42fc0000` (45.75 MiB; today's `Image` is 9,875,464 B [S]) |
 | Gap | `0x43340000–0x44400000` | unused |
 | `CONFIG_TEXT_BASE` | `0x44e00000` | `u-boot.bin` ≤ 921,600 B, so it ends by `0x44EE1000`; BSS below `0x44F40000` |
-| Early stack, early malloc, global data (before relocation) | **above** `__bss_start`: `INIT_SP_RELATIVE` (selected by `POSITION_INDEPENDENT`) starts the stack at `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000`), growing down; early malloc and global data sit just below that top | U-Boot's whole pre-relocation footprint is `[0x44e00000, max(__bss_end, __bss_start + 0x80000))`. Gate: the top stays below `0x47000000` and clear of every `reserved-memory` region (section 3.4, gates 2 and 5) |
+| Early stack, early malloc, global data (before relocation) | **above** `__bss_start`: `INIT_SP_RELATIVE` (defaulted to `y` by `POSITION_INDEPENDENT`, asserted by gate 2) starts the stack at `__bss_start + SYS_INIT_SP_BSS_OFFSET` (`0x80000`), growing down; early malloc and global data sit just below that top | U-Boot's whole pre-relocation footprint is `[0x44e00000, max(__bss_end, __bss_start + 0x80000))`. Gate: the top stays below `0x47000000` and clear of every `reserved-memory` region (section 3.4, gates 2 and 5) |
 | `fdt_addr_r` (`fdt-1` load) | `0x46000000` [S] | used in place, with `SYS_FDT_PAD = 0x3000` for the `/chosen` fixups |
 | `scriptaddr` | `0x46800000` | 1 MiB |
 | echo64 stock-U-Boot fastboot buffer | `0x47000000–0x48000000` [S] | not used by OpenDot U-Boot |
@@ -452,7 +452,7 @@ Proposed `NONRST_REG2` layout [A]. Every write is a masked read-modify-write.
 | [3:0] | stock reboot mode | U-Boot reads it, acts on it and clears it |
 | [7:4] | unknown | never touched |
 | [15:8] | OpenDot `OD_STATE` | values below |
-| [19:16] | OpenDot `FAIL_COUNT` | abnormal ends since the last clean end or healthy run. U-Boot increments it, saturating at 15; Linux only clears it to 0 after a healthy run (section 5.5) |
+| [19:16] | OpenDot `FAIL_COUNT` | abnormal ends since the last clean end or healthy run. U-Boot increments it, saturating at 15; Linux only clears it to 0 after a locally healthy run (section 5.5) |
 | [31:20] | unknown | never touched |
 
 | `OD_STATE` | Written by | Meaning |
@@ -522,11 +522,16 @@ E7  choose (first match wins):
       N1 otherwise                    → NORMAL(X)
 E8  write OD_STATE before any load: TRY(S) → S3, FALLBACK → Y4, BOTH_FAILING → X2 or Y4 as chosen,
     NORMAL and MANUAL → X2; write fc
-E9  read boot_<slot> → 0x48200000; check FIT hashes (and signature, required = "conf", from Phase 6)
+E9  read boot_<slot> → 0x48200000; check the FIT: a default configuration, at least one hash on its kernel,
+    fdt and (when present) ramdisk, and every one of those hashes verified (and the signature,
+    required = "conf", from Phase 6). Each slot is loaded at most once per boot; before each further
+    load, OD_STATE is written again, so the slot that boots stays inside the counted loop of E6:
       a failure in TRY → X in the same boot, reason "trial-load-failed", state X2
       a failure of X (NORMAL, MANUAL, BOTH_FAILING) → Y in the same boot if BOOTABLE, reason "fallback", state Y4
-      a failure of Y, or of X with Y not BOOTABLE → STOP: U-Boot stays at its prompt, where it services
-        the watchdog; only a power cycle, UART or USB gets out
+      a failure of Y chosen by FALLBACK or BOTH_FAILING → X in the same boot, reason "fallback-load-failed",
+        state X2; X has failed max_fail times, but it is the only slot left that may still boot
+      a failure of both slots in the same boot, or of X with Y not BOOTABLE → STOP: U-Boot stays at
+        its prompt, where it services the watchdog; only a power cycle, UART or USB gets out
 E10 /chosen fixups (section 5.6)
 E11 watchdog at its maximum; bootm 0x48200000
 ```
@@ -546,24 +551,22 @@ E11 watchdog at its maximum; bootm 0x48200000
   - In a trial, it also stops feeding when the commit deadline below passes without a commit.
 - **Stage-1 failure resets at once.** The endless rescue shell goes. When a mount or `switch_root` fails, stage 1 logs to the console and to pstore, then runs `echo b > /proc/sysrq-trigger`. That is an emergency restart without reboot notifiers, so `OD_STATE` keeps `X2`, `S3` or `Y4` and the failure counts in E6. A plain `reboot -f` would run the notifier, write `C0` and turn the failure into a clean end: a committed slot with a broken `system_X` would then boot again forever. Development builds may keep the rescue shell for at most 120 s before the same reset.
 
-**Health check.** All of these hold:
-- boot completed;
-- Wi-Fi associated, with a DHCP lease;
-- `sshd` alive;
-- an ESPHome API session from Home Assistant.
+**Health checks.** There are two, and only the trial commit needs the second:
+- **Local health:** boot completed; Wi-Fi associated, with a DHCP lease; `sshd` alive; the agent's main loop running without errors. None of these depends on Home Assistant.
+- **Full health:** local health, plus an ESPHome API session from Home Assistant.
 
 **Every boot:**
-- **Healthy run clears `FAIL_COUNT`.** Once the health check passes, and `/chosen/opendot,fail-count` is not 0, the agent writes `1` to `clear_fail_count` (section 5.4). `OD_STATE` stays as U-Boot wrote it (`X2`, `S3` or `Y4`), so a crash after a healthy run still counts, from 0 to 1, and not from a stale count. Isolated crashes weeks apart therefore never add up to a fallback.
-- **Repair.** The agent compares both record copies and repairs a stale one (section 5.3).
+- **Locally healthy run clears `FAIL_COUNT`.** Once local health holds, and `/chosen/opendot,fail-count` is not 0, the agent writes `1` to `clear_fail_count` (section 5.4). `OD_STATE` stays as U-Boot wrote it (`X2`, `S3` or `Y4`), so a crash after a healthy run still counts, from 0 to 1, and not from a stale count. Isolated crashes weeks apart therefore never add up to a fallback. Home Assistant is not part of this check, so a Home Assistant outage, however long, never turns crashes into a fallback.
+- **Repair.** The agent compares both record copies and repairs a stale one (section 5.3). This runs after every boot, fallback boots included.
 
 **Trial boot (`opendot,trial` = 1):**
-- **Commit** happens only when the health check passes within 300 s. The commit is one record update (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`.
+- **Commit** happens only when full health holds within 300 s. The commit is one record update (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`.
 - **No commit by the deadline:** either an orderly reboot (`C0`, so the record still says X) or the supervisor stops feeding (`Y3`, a rollback).
 
 **After a fallback boot (`opendot,boot-reason` = `fallback`, or `both-failing` on slot Y):**
-- Linux runs slot Y, the older image, normally, and clears `FAIL_COUNT` once healthy, as on every boot.
+- Linux runs slot Y, the older image, normally, and clears `FAIL_COUNT` once locally healthy, as on every boot.
 - The agent reports the state to Home Assistant (boot reason, booted and committed slot, fail count) and logs it.
-- It does **not** commit Y, or change the record in any way, by itself. Committing Y, or installing a fixed X, is an operator or updater action.
+- It never changes the record's logical content or its `seq` by itself: there is no auto-commit of Y. Committing Y, or installing a fixed X, is an operator or updater action. The stale-copy repair of every boot still runs: when one copy is invalid or older, the agent copies the newest valid copy over it with `UBI_IOCEBCH`, so both copies end with identical content and the same `seq`.
 - Until then, the record still says X. The next orderly reboot (`C0`) boots X again, and if X still fails, `max_fail` abnormal ends bring the device back to Y. A crash of Y after its healthy run counts from 0, so the next boot also tries X. The device keeps cycling this way, and keeps reporting it, until the operator acts.
 
 ### 5.6 `/chosen` handoff under `CONFIG_CMDLINE_FORCE=y`
@@ -573,7 +576,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 - **In `bootargs`:** `androidboot.slot_suffix=_a` or `_b`, for stage 1 as it is today.
 - **`/chosen` properties** (`ft_board_setup()`):
   - `opendot,slot = "a" | "b"`;
-  - `opendot,boot-reason = "normal" | "trial" | "key" | "trial-failed" | "trial-load-failed" | "fallback" | "manual" | "both-failing" | "no-record"`;
+  - `opendot,boot-reason = "normal" | "trial" | "key" | "trial-failed" | "trial-load-failed" | "fallback" | "fallback-load-failed" | "manual" | "both-failing" | "no-record"`;
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`.
 - Watchdog settings such as `nowayout` are kernel config, never boot arguments.
@@ -586,18 +589,20 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Kernel hangs before its watchdog driver probes | U-Boot's hardware watchdog fires | same |
 | Userspace never opens the watchdog | the kernel stops feeding after the 120 s open timeout | same |
 | Userspace up, but Wi-Fi or Home Assistant never healthy | no commit; reboot (`C0`) or no feeding (`Y3`) | X |
+| Home Assistant down for hours or days | local health still holds, so every run clears `FAIL_COUNT`; trials do not commit | no spurious fallback; the committed slot keeps booting |
 | Stage-1 mount or `switch_root` failure in a trial (empty or corrupt `system_Y`) | stage 1 resets at once through sysrq `b`; `OD_STATE` stays `Y3` | X, reason `trial-failed` |
 | Stage-1 mount or `switch_root` failure in a committed boot (corrupt `system_X`) | the same reset; `OD_STATE` stays `X2`, so fc goes up | Y after `max_fail` boots, if `FALLBACK_ALLOWED` and Y `BOOTABLE` |
 | Agent or its health supervisor crashes or hangs | under `NOWAYOUT` the watchdog keeps running unfed and resets the board | counted as abnormal: `X2` → fc + 1; in a trial `Y3` → X |
 | Cold power loss during a trial | power-on reset clears the scratch [A] | X; the agent reports "trial not committed" |
 | Power loss during a commit | the two copies are written one after the other, each by an atomic LEB change, so the copies are old and old, new and old, or new and new | X or Y, both healthy; the agent repairs the stale copy at the next boot |
 | Power loss while Linux writes slot Y | update marker set; Y not `BOOTABLE` (W1) | X. A forced Y (Vol+) fails the FIT check and falls back in the same boot |
+| The fallback slot Y fails to load or verify (FALLBACK or BOTH_FAILING chose it) | E9 loads X in the same boot, state `X2`, reason `fallback-load-failed` | X boots if it loads; a crash of X still counts. STOP only when both FITs fail to load or verify in the same boot |
 | One record copy corrupt | the other copy is used; the agent rewrites the corrupt one | no change |
 | Both copies corrupt or missing | slot A, reason `no-record`; Linux rewrites both | safe if A boots |
 | Committed slot crashes repeatedly (`max_fail` = 3) | fc 1, 2 → X; fc 3 → Y if `FALLBACK_ALLOWED` and Y `BOOTABLE` (`Y4`, reason `fallback`) | degraded, reported to Home Assistant; section 5.5 says what Linux does next |
 | The fallback slot crashes too | `Y4` counts like `X2`: fc 4, 5 → Y again; fc 6 = 2 · `max_fail` → `both-failing` | see the next row |
 | Both slots keep crashing (fc ≥ 2 · `max_fail`) | development builds wait 30 s at the prompt (boot-only fastboot when built in). Then, and at once in production, U-Boot alternates one slot per reset: the slot the previous boot did not run, X ↔ Y. fc saturates at 15 and never wraps | bounded alternation, never a loop on one slot while the other is bootable. With Y not `BOOTABLE` or `FALLBACK_ALLOWED` clear there is nothing else to boot, and X is retried on every reset; getting out needs a healthy boot, UART or USB |
-| Isolated crashes weeks apart | each healthy run clears `FAIL_COUNT` | every crash counts from 1; no spurious fallback |
+| Isolated crashes weeks apart | each locally healthy run clears `FAIL_COUNT` | every crash counts from 1; no spurious fallback |
 | `reboot <arg>` with an unlisted argument | `syscon-reboot-mode` writes nothing; `OD_STATE` keeps its boot value | counted as abnormal. Avoided: the agent only uses listed commands |
 | U-Boot hangs reading NAND | the 15 s watchdog fires; `OD_STATE` is already `X2`, so fc goes up | fallback after `max_fail` |
 | Vol+ stuck or misread | the other slot boots, uncommitted; a bad FIT falls back | safe |
@@ -626,7 +631,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Step | Class | Needs |
 |---|---|---|
 | Phase 0 build, tests, documentation | none | CI |
-| Any step on the USB test unit (Phases 1–5) | — | Jakub's approval in the executing thread, because it is one of the other two units (`CLAUDE.md`), on top of whichever row below applies |
+| Any step on the USB test unit (Phases 1–6) | — | Jakub's approval in the executing thread, because it is one of the other two units (`CLAUDE.md`), on top of whichever row below applies |
 | Booting U-Boot from RAM (Phases 1–3) | risky | `reviewer`, Echo lock, a written way back |
 | The `cache` claim and record writes (Phase 3 on) | very risky (boot metadata) | `risk-reviewer` |
 | Writing the inactive `boot_Y`/`system_Y` with an image that has not passed its boot and health trial (Phase 3 and 5 trials) | very risky (`CLAUDE.md` exempts only images that have passed their trial) | `risk-reviewer` |
@@ -636,7 +641,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 
 **`echo1`** has no USB, so it never receives `uboot_*`, a `cache` record or a BL2 slot change unless Jakub writes in the thread that the unit may be lost. On `echo1`, only Phase 0 artefacts exist until Phase 6 has passed. Even then, a proposal for `echo1` needs Jakub's written approval, because it would remove TECHO5.
 
-**The USB test unit** is one of Jakub's other two units, never `echo1` (which `CLAUDE.md` calls the development Echo). `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so each phase on it (1–5) starts only after Jakub approves it in the thread that runs it. It has USB and a 1.8 V UART0 at 921600 baud. Before any NAND write on it:
+**The USB test unit** is one of Jakub's other two units, never `echo1` (which `CLAUDE.md` calls the development Echo). `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so each phase on it (1–6) starts only after Jakub approves it in the thread that runs it. It has USB and a 1.8 V UART0 at 921600 baud. Before any NAND write on it:
 1. a full raw NAND dump including OOB, kept off-repo;
 2. the USB RAM recovery path rehearsed once (echo64 BL2 RAM boot, then rewriting stock `uboot_*` from RAM Linux);
 3. a written way back;
@@ -654,7 +659,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | **0: offline** | container build, CI, never flashed | every gate in section 3.4 |
 | **1: RAM bring-up** (USB test unit, `snand` disabled) | `u-boot.bin` as the kernel of echo64's RAM FIT (`ramboot`), through its Image header | All of these are recorded:<br>• UART banner, `CurrentEL`, `CNTFRQ` = 13 MHz, 512 MiB of DRAM; `bdinfo` window at or above `0x5C000000`<br>• Vol+ readable over I2C4; the watchdog resets the board<br>• **scratch survey:** a per-bit survival table for `0x20`/`0x24` across U-Boot `reset`, watchdog timeout, Linux `reboot`, panic, PSCI `SYSTEM_RESET` and power-on reset<br>• `mboot-params` dumped<br>• the SiP matrix (section 4.3)<br>• the RAM FIT boots Linux with `nproc` = 4 at EL2<br>• pstore survives a warm reset<br>• the time from `bootm` to the watchdog probe |
 | **2: read-only UBI** (RAM U-Boot) | `snand` enabled, `mtk-snand` read path | • `ubi part ubi0 2048` attaches in `ro_mode`, and volumes and LEB counts match section 1.1<br>• SHA-256 of `uboot_a/b`, `tee1`, `boot_a/b`, `idme_nand`, `misc` and `cache` equals what read-only Linux reports<br>• 0 uncorrectable reads; erased-sector fixup exercised<br>• **raw NAND dump byte-identical before and after 50 attach cycles**<br>• attach takes ≤ 1.5 s |
-| **3: end to end from RAM** | RAM U-Boot boots `boot_X` from NAND; Design A live. Prerequisites: the health-gated watchdog, the stage-1 reset and `opendot-bootstate` (section 5.5), Q3 answered. Linux writes the `cache` record (claim, then both copies per update) and, for the trial, the inactive `boot_Y` and `system_Y`; `risk-reviewer` covers both kinds of write | • one normal boot, one trial, one commit and one rollback<br>• `/chosen` correct<br>• `FAIL_COUNT` cleared after a healthy run<br>• raw NAND dump before and after, compared per PEB through its VID header: changes only in PEBs of `boot_Y`, `system_Y`, `cache` LEB 0/1 and `userdata`, and in erase-counter headers of PEBs UBI erased for them; none in `uboot_*`, `boot_X`, `system_X`, `idme_nand`, `persist`, `misc`, `tee*`, `scp`, `mcupm`, BL2 or the bad-block table |
+| **3: end to end from RAM** | RAM U-Boot boots `boot_X` from NAND; Design A live. Prerequisites: the health-gated watchdog, the stage-1 reset and `opendot-bootstate` (section 5.5), Q3 answered. Linux writes the `cache` record (claim, then both copies per update) and, for the trial, the inactive `boot_Y` and `system_Y`; `risk-reviewer` covers both kinds of write | • one normal boot, one trial, one commit and one rollback<br>• `/chosen` correct<br>• `FAIL_COUNT` cleared after a healthy run<br>• raw NAND dump before and after, compared per PEB through its VID header: changes only in PEBs of `boot_Y`, `system_Y`, `cache` LEB 0/1 and `userdata`, and in erase-counter headers of PEBs UBI erased for them. Two UBI metadata changes are also allowed: the PEBs of the UBI layout volume (`vol_id` `0x7FFFEFFF`, LEB 0 and 1), which `ubi_change_vtbl_record()` rewrites when `ubiupdatevol` sets or clears an update marker (also for the claim's `ubiupdatevol -t`); and `cache` LEB 2 and up, which `ubiupdatevol -t` unmaps, so their PEBs become erased or free with a new erase-counter header. None in `uboot_*`, `boot_X`, `system_X`, `idme_nand`, `persist`, `misc`, `tee*`, `scp`, `mcupm`, BL2 or the bad-block table |
 | **4: first NAND U-Boot** (USB test unit) | **4a:** U-Boot as a second stage in `boot_a`, the stock `uboot_*` unchanged. **A bring-up and verification harness, not Design A** (section 5.1): the A/B decision is off, and U-Boot only proves that it starts from NAND under the vendor `uboot_a`, attaches UBI read-only with the checksums of Phase 2, and boots a Linux FIT supplied over USB (boot-only fastboot) or from RAM. **4b:** U-Boot in the BL2-inactive `uboot_*`, packed by `pack-uboot-fit.sh` with `anti-rollback-version = 2`, then BL2's slot choice flipped (`risk-reviewer` and Jakub). `boot_a` holds a kernel FIT again, and Design A over `boot_a`/`boot_b` starts here | • 20 consecutive cold boots<br>• switching back restores stock<br>• the USB recovery path re-tested after flashing |
 | **5: fault injection** | every row of section 5.7, plus a sysrq crash in a trial, an early-hang kernel, the agent stopped, a wrong Wi-Fi key, an empty `system_Y`, a one-byte FIT corruption, an interrupted `ubiupdatevol`, garbage in one and in both LEBs, Vol+ short and long, `reboot bootloader`, 3× and 6× committed panics, a crashing fallback slot, the `both-failing` alternation, a stage-1 failure in a committed boot, the agent killed, a crash after a healthy run, random `OD_STATE`, and power cuts at 5 boot points | • every case ≥ 3 runs with the expected slot and reason<br>• **≥ 200 power cuts during commit, zero unbootable outcomes**<br>• raw NAND diff limited to Linux-owned regions |
 | **6: dual-slot OpenDot** | both slots OpenDot; both `uboot_*` identical OpenDot builds; `tee`, `scp` and `mcupm` stock; FIT signature with `required = "conf"` (private key off-repo); optional U-Boot SiP instead of patch 0006 | • 50 alternating updates, all committed or rolled back correctly<br>• rollback triggered from Home Assistant<br>• weekly read-disturb scrub running |
