@@ -1,0 +1,13 @@
+config BR2_PACKAGE_OPENDOT_STAGE1
+	bool "opendot-stage1"
+	depends on BR2_PACKAGE_BUSYBOX
+	select BR2_PACKAGE_MTD
+	select BR2_PACKAGE_MTD_UBIATTACH
+	select BR2_PACKAGE_MTD_UBIBLOCK
+	select BR2_PACKAGE_OPENDOT_MT7663_FIRMWARE
+	select BR2_PACKAGE_WIRELESS_REGDB
+	help
+	  The stage-1 initramfs built into the kernel Image: it attaches
+	  UBI read-only, mounts system_a with a RAM overlay, copies the
+	  Wi-Fi and SSH settings from userdata read-only and starts the
+	  health-gated watchdog supervisor.

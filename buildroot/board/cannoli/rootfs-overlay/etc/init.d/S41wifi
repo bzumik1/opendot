@@ -1,0 +1,127 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+IFACE=wlan0
+CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+KEPT_MAC=/etc/opendot/wlan-mac
+RUN=/run/wifi
+CTRL=/run/wpa_supplicant
+RUN_CONF=$RUN/wpa_supplicant.conf
+LOG=$RUN/wifi.log
+CONNECT_PID=$RUN/connect.pid
+WPA_PID=$RUN/wpa_supplicant.pid
+DHCP_PID=$RUN/udhcpc.pid
+ASSOC_SECONDS=120
+
+log() {
+	echo "wifi: $*" > /dev/kmsg
+	echo "$(date +%T) $*" >> "$LOG"
+}
+
+read_mac() {
+	tr -d '\000 :\n\r' < "$1" 2> /dev/null | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{12}$'
+}
+
+stable_mac() {
+	for field in mac_addr wifi_mac_addr wifi_mac; do
+		for src in "/proc/idme/$field" "/sys/firmware/devicetree/base/idme/$field/value"; do
+			mac=$(read_mac "$src")
+			case "$mac" in 000000000000 | ffffffffffff | ?[13579bdf]*) mac= ;; esac
+			[ -n "$mac" ] && { echo "$mac $src"; return 0; }
+		done
+	done
+	mac=$(read_mac "$KEPT_MAC")
+	[ -n "$mac" ] && echo "$mac $KEPT_MAC"
+}
+
+set_mac() {
+	set -- $(stable_mac)
+	[ -n "${1:-}" ] || { log "no factory address in IDME and none kept; keeping the driver's"; return 0; }
+	mac=$(echo "$1" | sed 's/../&:/g; s/:$//')
+	[ "$(cat "/sys/class/net/$IFACE/address")" = "$mac" ] && { log "$IFACE already has the address from $2"; return 0; }
+	tries=0
+	until ip link set "$IFACE" down && ip link set "$IFACE" address "$mac"; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 10 ] || { log "setting the address from $2 failed; keeping the driver's"; return 0; }
+		sleep 1
+	done >> "$LOG" 2>&1
+	log "$IFACE address set from $2"
+}
+
+build_conf() {
+	{
+		echo "ctrl_interface=DIR=$CTRL"
+		echo "update_config=0"
+		awk '
+			/^[[:space:]]*country=/ { print; next }
+			/^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { block = 1 }
+			block { print }
+			block && /^[[:space:]]*\}/ { block = 0 }
+		' "$CONF"
+	} > "$RUN_CONF"
+	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF"
+}
+
+associated() {
+	wpa_cli -p "$CTRL" -i "$IFACE" status 2> /dev/null | grep -qx 'wpa_state=COMPLETED'
+}
+
+connect() {
+	tries=0
+	while [ ! -d "/sys/class/net/$IFACE" ] && [ "$tries" -lt 60 ]; do
+		sleep 1
+		tries=$((tries + 1))
+	done
+	[ -d "/sys/class/net/$IFACE" ] || { log "no $IFACE after 60 s"; return 1; }
+	set_mac
+	build_conf || { log "no network block in $CONF"; return 1; }
+	mkdir -p -m 0700 "$CTRL"
+	: >> "$RUN/wpa_supplicant.log"
+	: >> "$RUN/udhcpc.log"
+	umask 022
+	ip link set "$IFACE" up
+	wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" ||
+		{ log "wpa_supplicant did not start"; return 1; }
+	tries=0
+	until associated || [ "$tries" -ge "$ASSOC_SECONDS" ]; do
+		sleep 1
+		tries=$((tries + 1))
+	done
+	if associated; then
+		log "associated after $tries s"
+	else
+		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
+	fi
+	udhcpc -b -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
+}
+
+start() {
+	umask 077
+	mkdir -p -m 0700 "$RUN"
+	[ -r "$CONF" ] || { log "no $CONF"; return 0; }
+	printf "Starting Wi-Fi on %s: " "$IFACE"
+	connect >> "$LOG" 2>&1 &
+	echo $! > "$CONNECT_PID"
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping Wi-Fi: "
+	if [ -f "$CONNECT_PID" ]; then
+		pid=$(cat "$CONNECT_PID")
+		if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
+			kill "$pid"
+		fi
+		rm -f "$CONNECT_PID"
+	fi
+	start-stop-daemon -K -q -p "$DHCP_PID"
+	start-stop-daemon -K -q -p "$WPA_PID"
+	echo "OK"
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload) stop; start ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

@@ -1,0 +1,376 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * MediaTek MT8519 AFE register definitions
+ *
+ * Copyright (c) 2021 MediaTek Inc.
+ * Author: Jia Zeng <jia.zeng@mediatek.com>
+ */
+
+#ifndef _MT8519_REG_H_
+#define _MT8519_REG_H_
+
+#define AUDIO_TOP_CON0			0x0000
+#define AUDIO_TOP_CON1			0x0004
+#define AUDIO_TOP_CON2			0x0008
+#define AUDIO_TOP_CON3			0x000c
+#define AUDIO_TOP_CON4			0x0010
+#define AUDIO_TOP_CON5			0x0014
+
+#define ASYS_IRQ1_CON			0x0114
+#define ASYS_IRQ2_CON			0x0118
+#define ASYS_IRQ3_CON			0x011c
+#define ASYS_IRQ4_CON			0x0120
+#define ASYS_IRQ5_CON			0x0124
+#define ASYS_IRQ6_CON			0x0128
+#define ASYS_IRQ7_CON			0x012c
+#define ASYS_IRQ8_CON			0x0130
+#define ASYS_IRQ9_CON			0x0134
+#define ASYS_IRQ10_CON			0x0138
+#define ASYS_IRQ11_CON			0x013c
+#define ASYS_IRQ12_CON			0x0140
+#define ASYS_IRQ13_CON			0x0144
+#define ASYS_IRQ14_CON			0x0148
+#define ASYS_IRQ15_CON			0x014c
+#define ASYS_IRQ16_CON			0x0150
+
+#define ASYS_IRQ_CLR			0x0154
+#define ASYS_IRQ_STATUS			0x0158
+
+#define AFE_IRQ1_CON			0x0164
+#define AFE_IRQ2_CON			0x0168
+#define AFE_IRQ3_CON			0x016c
+
+#define AFE_IRQ_MCU_CLR			0x0170
+#define AFE_IRQ_STATUS			0x0174
+#define AFE_IRQ_MASK			0x0178
+#define ASYS_IRQ_MASK			0x017c
+
+#define AFE_TSF_CON1			0x0194
+#define AFE_IRQ4_CON			0x01a0
+#define AFE_IRQ5_CON			0x01a4
+#define AFE_IRQ6_CON			0x01a8
+#define AFE_IRQ7_CON			0x01ac
+
+#define AFE_SINEGEN_CON0		0x01f0
+
+#define AFE_APLL_TUNER_CFG		0x03f8
+#define AFE_APLL_TUNER_CFG1		0x03fc
+
+#define ASYS_TOP_CON			0x0600
+#define PWR2_TOP_CON0			0x0634
+
+#define AFE_I2S_UL9_REORDER		0x0660
+#define AFE_I2S_UL2_REORDER		0x0664
+
+#define AFE_CONN_24BIT			0x06b8
+#define AFE_CONN_16BIT			0x06bc
+
+#define AFE_CONN0			0x06c0
+#define AFE_CONN1			0x06c4
+#define AFE_CONN2			0x06c8
+#define AFE_CONN3			0x06cc
+#define AFE_CONN4			0x06d0
+#define AFE_CONN5			0x06d4
+#define AFE_CONN6			0x06d8
+#define AFE_CONN7			0x06dc
+#define AFE_CONN8			0x06e0
+#define AFE_CONN9			0x06e4
+#define AFE_CONN10			0x06e8
+#define AFE_CONN11			0x06ec
+#define AFE_CONN12			0x06f0
+#define AFE_CONN13			0x06f4
+#define AFE_CONN14			0x06f8
+#define AFE_CONN15			0x06fc
+#define AFE_CONN16			0x0700
+#define AFE_CONN17			0x0704
+#define AFE_CONN18			0x0708
+#define AFE_CONN19			0x070c
+#define AFE_CONN20			0x0710
+#define AFE_CONN21			0x0714
+#define AFE_CONN26			0x0728
+#define AFE_CONN27			0x072c
+#define AFE_CONN28			0x0730
+#define AFE_CONN29			0x0734
+#define AFE_CONN30			0x0738
+#define AFE_CONN31			0x073c
+#define AFE_CONN32			0x0740
+#define AFE_CONN33			0x0744
+#define AFE_CONN34			0x0748
+#define AFE_CONN35			0x074c
+#define AFE_CONN36			0x0750
+#define AFE_CONN37			0x0754
+#define AFE_CONN38			0x0758
+#define AFE_CONN39			0x075c
+#define AFE_CONN40			0x0760
+#define AFE_CONN41			0x0764
+#define AFE_CONN42			0x0768
+#define AFE_CONN43			0x076c
+#define AFE_CONN44			0x0770
+#define AFE_CONN45			0x0774
+#define AFE_CONN46			0x0778
+#define AFE_CONN47			0x077c
+#define AFE_CONN48			0x0780
+#define AFE_CONN49			0x0784
+#define AFE_CONN53			0x0794
+#define AFE_CONN54			0x0798
+#define AFE_CONN55			0x079c
+#define AFE_CONN56			0x07a0
+#define AFE_CONN57			0x07a4
+#define AFE_CONN58			0x07a8
+#define AFE_CONN59			0x07ac
+#define AFE_CONN60			0x07b0
+#define AFE_CONN61			0x07b4
+#define AFE_CONN64			0x07c0
+#define AFE_CONN0_1			0x07c4
+#define AFE_CONN1_1			0x07c8
+#define AFE_CONN2_1			0x07cc
+#define AFE_CONN3_1			0x07d0
+#define AFE_CONN4_1			0x07d4
+#define AFE_CONN5_1			0x07d8
+#define AFE_CONN6_1			0x07dc
+#define AFE_CONN7_1			0x07e0
+#define AFE_CONN8_1			0x07e4
+#define AFE_CONN9_1			0x07e8
+#define AFE_CONN10_1			0x07ec
+#define AFE_CONN11_1			0x07f0
+#define AFE_CONN12_1			0x07f4
+#define AFE_CONN13_1			0x07f8
+#define AFE_CONN14_1			0x07fc
+#define AFE_CONN15_1			0x0800
+#define AFE_CONN16_1			0x0804
+#define AFE_CONN17_1			0x0808
+#define AFE_CONN18_1			0x080c
+#define AFE_CONN19_1			0x0810
+#define AFE_CONN20_1			0x0814
+#define AFE_CONN21_1			0x0818
+#define AFE_CONN22_1			0x081c
+#define AFE_CONN23_1			0x0820
+#define AFE_CONN24_1			0x0824
+#define AFE_CONN25_1			0x0828
+#define AFE_CONN26_1			0x082c
+#define AFE_CONN27_1			0x0830
+#define AFE_CONN28_1			0x0834
+#define AFE_CONN29_1			0x0838
+#define AFE_CONN30_1			0x083c
+#define AFE_CONN31_1			0x0840
+#define AFE_CONN32_1			0x0844
+#define AFE_CONN33_1			0x0848
+#define AFE_CONN34_1			0x084c
+#define AFE_CONN35_1			0x0850
+#define AFE_CONN36_1			0x0854
+#define AFE_CONN37_1			0x0858
+#define AFE_CONN38_1			0x085c
+#define AFE_CONN39_1			0x0860
+#define AFE_CONN40_1			0x0864
+#define AFE_CONN41_1			0x0868
+#define AFE_CONN42_1			0x086c
+#define AFE_CONN43_1			0x0870
+#define AFE_CONN44_1			0x0874
+#define AFE_CONN45_1			0x0878
+#define AFE_CONN46_1			0x087c
+#define AFE_CONN47_1			0x0880
+#define AFE_CONN48_1			0x0884
+#define AFE_CONN49_1			0x0888
+#define AFE_CONN_RS			0x0900
+#define AFE_CONN_RS_1			0x0904
+#define AFE_CONN_16BIT_1		0x0908
+#define AFE_CONN_24BIT_1		0x090c
+
+#define AFE_DAC_CON0			0x1200
+#define AFE_DAC_CON1			0x1204
+
+#define AFE_DL2_BASE			0x1250
+#define AFE_DL2_CUR			0x1254
+#define AFE_DL2_END			0x1258
+#define AFE_DL2_CON0			0x125c
+
+#define AFE_DL3_BASE			0x1260
+#define AFE_DL3_CUR			0x1264
+#define AFE_DL3_END			0x1268
+#define AFE_DL3_CON0			0x126c
+
+#define AFE_DL6_BASE			0x1290
+#define AFE_DL6_CUR			0x1294
+#define AFE_DL6_END			0x1298
+#define AFE_DL6_CON0			0x129c
+
+#define AFE_DL10_BASE			0x12d0
+#define AFE_DL10_CUR			0x12d4
+#define AFE_DL10_END			0x12d8
+#define AFE_DL10_CON0			0x12dc
+
+#define AFE_UL1_BASE			0x1300
+#define AFE_UL1_CUR			0x1304
+#define AFE_UL1_END			0x1308
+#define AFE_UL1_CON0			0x130c
+
+#define AFE_UL2_BASE			0x1310
+#define AFE_UL2_CUR			0x1314
+#define AFE_UL2_END			0x1318
+#define AFE_UL2_CON0			0x131c
+
+#define AFE_UL3_BASE			0x1320
+#define AFE_UL3_CUR			0x1324
+#define AFE_UL3_END			0x1328
+#define AFE_UL3_CON0			0x132c
+
+#define AFE_UL4_BASE			0x1330
+#define AFE_UL4_CUR			0x1334
+#define AFE_UL4_END			0x1338
+#define AFE_UL4_CON0			0x133c
+
+#define AFE_UL5_BASE			0x1340
+#define AFE_UL5_CUR			0x1344
+#define AFE_UL5_END			0x1348
+#define AFE_UL5_CON0			0x134c
+
+#define AFE_UL8_BASE			0x1370
+#define AFE_UL8_CUR			0x1374
+#define AFE_UL8_END			0x1378
+#define AFE_UL8_CON0			0x137c
+
+#define AFE_UL9_BASE			0x1380
+#define AFE_UL9_CUR			0x1384
+#define AFE_UL9_END			0x1388
+#define AFE_UL9_CON0			0x138c
+
+#define AFE_UL10_BASE			0x13d0
+#define AFE_UL10_CUR			0x13d4
+#define AFE_UL10_END			0x13d8
+#define AFE_UL10_CON0			0x13dc
+
+#define AFE_MEMIF_AGENT_FS_CON0		0x15a0
+#define AFE_MEMIF_AGENT_FS_CON1		0x15a4
+#define AFE_MEMIF_AGENT_FS_CON2		0x15a8
+#define AFE_MEMIF_AGENT_FS_CON3		0x15ac
+
+#define AFE_NORMAL_BASE_ADR_MSB		0x192c
+#define AFE_NORMAL_END_ADR_MSB		0x1930
+
+#define ETDM_COWORK_CON0		0x22f0
+#define ETDM_COWORK_CON1		0x22f4
+#define ETDM_COWORK_CON3		0x22fc
+
+#define ETDM_IN1_CON0			0x2300
+#define ETDM_IN1_CON1			0x2304
+#define ETDM_IN1_CON2			0x2308
+#define ETDM_IN1_CON3			0x230c
+#define ETDM_IN1_CON4			0x2310
+
+#define ETDM_IN2_CON0			0x2320
+#define ETDM_IN2_CON1			0x2324
+#define ETDM_IN2_CON2			0x2328
+#define ETDM_IN2_CON3			0x232c
+#define ETDM_IN2_CON4			0x2330
+
+#define ETDM_OUT2_CON0			0x23a0
+#define ETDM_OUT2_CON1			0x23a4
+#define ETDM_OUT2_CON2			0x23a8
+#define ETDM_OUT2_CON3			0x23ac
+#define ETDM_OUT2_CON4			0x23b0
+
+#define MAX_REGISTER			0x2f50
+
+#define AFE_IRQ_MCU_CLR_BITS		0x1fe
+#define ASYS_IRQ_CLR_BITS		0xffff
+
+/* AUDIO_TOP_CON0 (0x0000) */
+#define AUD_TCON0_PDN_APLL2		BIT(24)
+#define AUD_TCON0_PDN_APLL		BIT(23)
+#define AUD_TCON0_PDN_APLL2_TUNER	BIT(20)
+#define AUD_TCON0_PDN_APLL_TUNER	BIT(19)
+#define AUD_TCON0_PDN_AFE		BIT(2)
+
+/* AUDIO_TOP_CON1 (0x0004) */
+#define AUD_TCON1_PDN_A1SYS_HOPPING_CK	BIT(2)
+
+/* AUDIO_TOP_CON4 (0x0010) */
+#define AUD_TCON4_PDN_AFE_CONN		BIT(23)
+#define AUD_TCON4_PDN_A2SYS		BIT(22)
+#define AUD_TCON4_PDN_A1SYS		BIT(21)
+#define AUD_TCON4_PDN_I2S_OUT		BIT(6)
+#define AUD_TCON4_PDN_TDM_IN		BIT(1)
+#define AUD_TCON4_PDN_I2S_IN		BIT(0)
+
+/* AFE_IRQ_MASK (0x0178) */
+#define AFE_IRQ_MASK_EN_BITS		0x1feffff
+#define AFE_IRQ_MASK_EN_MASK		GENMASK(24, 0)
+
+/* AFE_SINEGEN_CON0 (0x01f0) */
+#define AFE_SINEGEN_CON0_INIT_MASK	0x1f01f
+#define AFE_SINEGEN_CON0_INIT_VAL	0x1001
+
+/* AFE_APLL_TUNER_CFG (0x03f8) / CFG1 (0x03fc) */
+#define AFE_APLL_TUNER_CFG_MASK		GENMASK(15, 1)
+#define AFE_APLL_TUNER_CFG_EN_MASK	GENMASK(0, 0)
+#define AFE_APLL_TUNER_CFG1_MASK	GENMASK(15, 1)
+#define AFE_APLL_TUNER_CFG1_EN_MASK	GENMASK(0, 0)
+
+/* ASYS_TOP_CON (0x0600) */
+#define ASYS_TCON_A1SYS_TIMING_ON	BIT(0)
+#define ASYS_TCON_A2SYS_TIMING_ON	BIT(1)
+#define ASYS_TCON_LP_26M_ENGEN_ON	BIT(2)
+#define ASYS_TCON_LP_MODE_ON		BIT(3)
+#define ASYS_TCON_O34_O41_1X_EN_MASK	BIT(15)
+#define ASYS_TCON_O34_O41_1X_EN_UL9	(0 << 15)
+#define ASYS_TCON_O34_O41_1X_EN_UL2	(1 << 15)
+#define ASYS_TCON_O26_O33_1X_EN_MASK	BIT(14)
+#define ASYS_TCON_O26_O33_1X_EN_UL9	(0 << 14)
+#define ASYS_TCON_REG_START_POINT_MASK	GENMASK(20, 16)
+#define ASYS_TCON_REG_START_POINT_VAL(x) ((x) << 16)
+
+/* ETDM_COWORK_CON1 (0x22f4) */
+#define ETDM_COWORK_CON1_TDM_IN2_BYPASS_INTERCONN BIT(24)
+
+/* AFE_I2S_UL9_REORDER / AFE_I2S_UL2_REORDER */
+#define UL_REORDER_START_DATA(x)	(((x) & 0xf) << 8)
+#define UL_REORDER_NO_BYPASS		BIT(6)
+#define UL_REORDER_EN			BIT(4)
+#define UL_REORDER_CHANNEL(x)		((x) - 1)
+#define UL_REORDER_CTRL_MASK		0xfef
+
+/* ETDM CON0..4 */
+#define ETDM_CON0_CH_NUM(x)		(((x) - 1) << 23)
+#define ETDM_CON0_WORD_LEN(x)		(((x) - 1) << 16)
+#define ETDM_CON0_BIT_LEN(x)		(((x) - 1) << 11)
+#define ETDM_CON0_FORMAT(x)		((x) << 6)
+#define ETDM_CON0_MASTER_LRCK_INV	BIT(30)
+#define ETDM_CON0_MASTER_BCK_INV	BIT(29)
+#define ETDM_CON0_SLAVE_LRCK_INV	BIT(28)
+#define ETDM_CON0_SLAVE_BCK_INV		BIT(27)
+#define ETDM_CON0_SLAVE_MODE		BIT(5)
+#define ETDM_CON0_LOW_POWER_MODE	BIT(2)
+#define ETDM_CON0_SYNC_MODE		BIT(1)
+
+#define ETDM_CON1_MCLK_OUTPUT		BIT(16)
+#define ETDM_CON1_LRCK_MANUAL_MODE	(0 << 29)
+#define ETDM_CON1_BCK_FROM_DIVIDER	BIT(30)
+
+#define ETDM_CON4_ASYNC_RESET		BIT(11)
+
+#define ETDM_IN_CON0_CTRL_MASK		0x7f9ff9e2
+#define ETDM_IN_CON1_CTRL_MASK		0x7ff18000
+#define ETDM_IN_CON2_CTRL_MASK		0x840f801f
+#define ETDM_IN_CON3_CTRL_MASK		0x7c000000
+#define ETDM_IN_CON4_CTRL_MASK		0x1f000000
+
+#define ETDM_IN_CON1_LRCK_RESET_MASK	BIT(15)
+#define ETDM_IN_CON1_LRCK_WIDTH(x)	(((x) - 1) << 20)
+#define ETDM_IN_CON2_MULTI_IP_CH(x)	(((x) - 1) << 16)
+#define ETDM_IN_CON2_MULTI_IP_2CH_MODE	BIT(31)
+#define ETDM_IN_CON2_MULTI_IP_ONE_DATA	BIT(15)
+#define ETDM_IN_CON2_UPDATE_POINT_AUTO_DIS (0 << 26)
+#define ETDM_IN_CON2_UPDATE_POINT(x)	((x) & 0x1f)
+#define ETDM_IN_CON3_FS(x)		(((x) & 0x1f) << 26)
+#define ETDM_IN_CON4_CONN_FS(x)		(((x) & 0x1f) << 24)
+
+#define ETDM_OUT_CON0_CTRL_MASK		0x7f9ff9e2
+#define ETDM_OUT_CON1_CTRL_MASK		0x7ff10000
+#define ETDM_OUT_CON4_CTRL_MASK		0x1f
+
+#define ETDM_OUT_CON1_LRCK_WIDTH(x)	(((x) - 1) << 20)
+#define ETDM_OUT_CON4_FS(x)		(((x) & 0x1f) << 0)
+#define ETDM_OUT_CON4_CONN_FS(x)	(((x) & 0x1f) << 24)
+#define ETDM_OUT_CON4_INTERCONN_EN_SEL_MASK 0x1f000000
+
+#endif

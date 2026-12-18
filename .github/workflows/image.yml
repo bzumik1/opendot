@@ -1,0 +1,56 @@
+name: Image
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - buildroot/**
+      - agent/**
+      - Cargo.toml
+      - Cargo.lock
+      - tools/build-image.sh
+      - .github/workflows/image.yml
+permissions:
+  contents: read
+
+jobs:
+  cannoli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Restore downloads
+        uses: actions/cache@v4
+        with:
+          path: out/dl
+          key: buildroot-dl-${{ hashFiles('tools/build-image.sh', 'buildroot/configs/*', 'buildroot/package/**', 'buildroot/patches/**') }}
+          restore-keys: buildroot-dl-
+      - name: Build
+        run: |
+          set -o pipefail
+          OPENDOT_JOBS=$(nproc) tools/build-image.sh 2>&1 | tee build.log | grep --line-buffered -E '^(>>>|post-image:)' || {
+            status=$?
+            tail -80 build.log
+            exit $status
+          }
+      - name: Check the images
+        run: |
+          cd out/build/images
+          sha256sum -c SHA256SUMS
+          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: opendot-cannoli
+          path: |
+            out/build/images/cannoli-612-Image
+            out/build/images/mt8519-amazon-cannoli-ro.dtb
+            out/build/images/system-cannoli-base.sqfs
+            out/build/images/SHA256SUMS
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
