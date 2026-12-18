@@ -1,0 +1,393 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+IFACE=${OPENDOT_WIFI_IFACE:-wlan0}
+RUN=${OPENDOT_WIFI_RUN:-/run/wifi}
+CTRL=${OPENDOT_WIFI_CTRL:-/run/wpa_supplicant}
+PROC=${OPENDOT_PROC:-/proc}
+SYSNET=${OPENDOT_SYSNET:-/sys/class/net}
+KMSG=${OPENDOT_KMSG:-/dev/kmsg}
+KILL=${OPENDOT_KILL:-kill}
+
+RUN_CONF=$RUN/wpa_supplicant.conf
+WPA_PID=$RUN/wpa_supplicant.pid
+DHCP_PID=$RUN/udhcpc.pid
+CONNECT_PID=$RUN/connect.pid
+STATE=$RUN/recover.state
+LOG=$RUN/recover.log
+HOLD=$RUN/recover-hold
+
+CHECK_SECONDS=15
+SCAN_AFTER=60
+REASSOCIATE_AFTER=120
+LINK_CYCLE_AFTER=300
+RESTART_AFTER=600
+RESTART_SPACING=1800
+EPISODE_RESTARTS=3
+BOOT_RESTARTS=6
+RENEW_AFTER=60
+REBIND_AFTER=180
+DHCP_SPACING=1800
+STOP_WAIT_SECONDS=10
+
+if command -v timeout > /dev/null 2>&1; then
+	BOUNDED="timeout 10"
+else
+	BOUNDED=
+fi
+
+uptime_now() {
+	cut -d. -f1 "$PROC/uptime"
+}
+
+log() {
+	[ -w "$KMSG" ] && echo "wifi-recover: $*" > "$KMSG"
+	echo "$(uptime_now) $*" >> "$LOG"
+}
+
+wpa() {
+	$BOUNDED wpa_cli -p "$CTRL" -i "$IFACE" "$@" 2> /dev/null
+}
+
+pid_of() {
+	pid=$(cat "$1" 2> /dev/null) || return 1
+	case "$pid" in "" | *[!0-9]*) return 1 ;; esac
+	[ "$(cat "$PROC/$pid/comm" 2> /dev/null)" = "$2" ] || return 1
+	echo "$pid"
+}
+
+connect_running() {
+	pid=$(cat "$CONNECT_PID" 2> /dev/null) || return 1
+	case "$pid" in "" | *[!0-9]*) return 1 ;; esac
+	grep -q S41wifi "$PROC/$pid/cmdline" 2> /dev/null
+}
+
+held() {
+	[ -e "$HOLD" ]
+}
+
+default_gateway() {
+	awk -v iface="$IFACE" '$1 == iface && $2 == "00000000" { print $3; found = 1; exit } END { exit !found }' "$PROC/net/route" 2> /dev/null
+}
+
+hex_to_ipv4() {
+	h=$1
+	printf '%d.%d.%d.%d' "0x$(echo "$h" | cut -c7-8)" "0x$(echo "$h" | cut -c5-6)" "0x$(echo "$h" | cut -c3-4)" "0x$(echo "$h" | cut -c1-2)"
+}
+
+has_ipv4() {
+	ip -4 addr show dev "$IFACE" 2> /dev/null | grep -q 'inet '
+}
+
+gateway_answers() {
+	command -v arping > /dev/null 2>&1 || return 0
+	gw=$(default_gateway) || return 1
+	arping -q -c 2 -w 3 -I "$IFACE" "$(hex_to_ipv4 "$gw")" > /dev/null 2>&1
+}
+
+network_ok() {
+	has_ipv4 && default_gateway > /dev/null && gateway_answers
+}
+
+scan_count() {
+	wpa scan_results | awk 'NR > 1 && NF' | wc -l | tr -d ' '
+}
+
+configured_visible() {
+	{
+		wpa list_networks | awk 'NR > 1'
+		echo "@scan"
+		wpa scan_results | awk 'NR > 1'
+	} | awk -F '\t' '
+		$0 == "@scan" { scan = 1; next }
+		!scan && $2 != "" { want[$2] = 1; next }
+		scan && NF >= 5 && ($5 in want) { found = 1 }
+		END { exit !found }'
+}
+
+load_state() {
+	cls=
+	assoc=
+	act_since=-1
+	scan_done=0
+	reassociate_done=0
+	cycle_done=0
+	episode_restarts=0
+	next_restart=0
+	boot_restarts=0
+	lease_since=-1
+	renew_done=0
+	rebind_done=0
+	next_dhcp=0
+	daemons_missing=0
+	[ -r "$STATE" ] && . "$STATE"
+}
+
+save_state() {
+	{
+		echo "cls=$cls"
+		echo "assoc=$assoc"
+		echo "act_since=$act_since"
+		echo "scan_done=$scan_done"
+		echo "reassociate_done=$reassociate_done"
+		echo "cycle_done=$cycle_done"
+		echo "episode_restarts=$episode_restarts"
+		echo "next_restart=$next_restart"
+		echo "boot_restarts=$boot_restarts"
+		echo "lease_since=$lease_since"
+		echo "renew_done=$renew_done"
+		echo "rebind_done=$rebind_done"
+		echo "next_dhcp=$next_dhcp"
+		echo "daemons_missing=$daemons_missing"
+	} > "$STATE.new" && mv "$STATE.new" "$STATE"
+}
+
+act() {
+	what=$1
+	shift
+	if held; then
+		log "hold: would $what"
+		return 0
+	fi
+	result=$("$@" 2>&1 | head -1)
+	log "$what: ${result:-done}"
+}
+
+request_scan() {
+	wpa scan
+}
+
+reassociate() {
+	wpa reassociate
+}
+
+cycle_link() {
+	ip link set "$IFACE" down || return 1
+	sleep 2
+	ip link set "$IFACE" up || return 1
+	wpa reassociate
+}
+
+restart_supplicant() {
+	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration; not restarting"; return 1; }
+	pid=$(pid_of "$WPA_PID" wpa_supplicant) || { echo "wpa_supplicant is not running; not restarting"; return 1; }
+	$KILL "$pid"
+	waited=0
+	while [ -d "$PROC/$pid" ] && [ "$waited" -lt "$STOP_WAIT_SECONDS" ]; do
+		sleep 1
+		waited=$((waited + 1))
+	done
+	[ -d "$PROC/$pid" ] && { echo "wpa_supplicant did not stop in $STOP_WAIT_SECONDS s; left alone"; return 1; }
+	for attempt in 1 2; do
+		wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" && { echo "restarted after $waited s"; return 0; }
+		[ "$attempt" = 1 ] && sleep 2
+	done
+	echo "wpa_supplicant did not start"
+	return 1
+}
+
+signal_dhcp() {
+	pid=$(pid_of "$DHCP_PID" udhcpc) || { echo "udhcpc is not running"; return 1; }
+	for sig in "$@"; do
+		$KILL "-$sig" "$pid" || return 1
+	done
+	echo "sent $*"
+}
+
+classify() {
+	state=$(wpa status | sed -n 's/^wpa_state=//p')
+	if [ -z "$state" ]; then
+		echo no-answer
+	elif [ "$state" = COMPLETED ]; then
+		echo associated
+	elif [ "$(scan_count)" = 0 ]; then
+		echo no-scan
+	elif configured_visible; then
+		echo no-association
+	else
+		echo ap-missing
+	fi
+}
+
+reset_ladder() {
+	act_since=-1
+	scan_done=0
+	reassociate_done=0
+	cycle_done=0
+}
+
+reset_dhcp() {
+	lease_since=-1
+	renew_done=0
+	rebind_done=0
+	next_dhcp=0
+}
+
+note_class() {
+	[ "$1" = "$cls" ] && return 0
+	case "$1" in
+	associated | starting | daemon-missing) log "state $1" ;;
+	*) log "state $1 (wpa_state ${state:-none}, scan results $(scan_count))" ;;
+	esac
+	cls=$1
+}
+
+associated_step() {
+	reset_ladder
+	episode_restarts=0
+	next_restart=0
+	if [ "$assoc" = 0 ]; then
+		act "renewing the lease after reassociation" signal_dhcp USR1
+		reset_dhcp
+		renew_done=1
+		lease_since=$now
+		assoc=1
+		return 0
+	fi
+	assoc=1
+	if network_ok; then
+		[ "$lease_since" -ge 0 ] && log "lease and gateway usable again"
+		reset_dhcp
+		return 0
+	fi
+	[ "$lease_since" -lt 0 ] && lease_since=$now
+	t=$((now - lease_since))
+	if [ "$renew_done" = 0 ] && [ "$t" -ge "$RENEW_AFTER" ]; then
+		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1
+		renew_done=1
+	elif [ "$renew_done" = 1 ] && [ "$rebind_done" = 0 ] && [ "$t" -ge "$REBIND_AFTER" ]; then
+		act "associated without a usable lease for $t s, releasing and renewing" signal_dhcp USR2 USR1
+		rebind_done=1
+		next_dhcp=$((now + DHCP_SPACING))
+	elif [ "$rebind_done" = 1 ] && [ "$now" -ge "$next_dhcp" ]; then
+		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1
+		next_dhcp=$((now + DHCP_SPACING))
+	fi
+}
+
+restart_due() {
+	[ "$t" -ge "$RESTART_AFTER" ] && [ "$now" -ge "$next_restart" ] &&
+		[ "$episode_restarts" -lt "$EPISODE_RESTARTS" ] && [ "$boot_restarts" -lt "$BOOT_RESTARTS" ]
+}
+
+disassociated_step() {
+	assoc=0
+	reset_dhcp
+	if [ "$1" = ap-missing ]; then
+		reset_ladder
+		return 0
+	fi
+	[ "$act_since" -lt 0 ] && act_since=$now
+	t=$((now - act_since))
+	if [ "$1" != no-answer ] && [ "$scan_done" = 0 ] && [ "$t" -ge "$SCAN_AFTER" ]; then
+		act "$1 for $t s, requesting a scan" request_scan
+		scan_done=1
+	elif [ "$1" != no-answer ] && [ "$reassociate_done" = 0 ] && [ "$t" -ge "$REASSOCIATE_AFTER" ]; then
+		act "$1 for $t s, reassociating" reassociate
+		reassociate_done=1
+	elif [ "$1" != no-answer ] && [ "$cycle_done" = 0 ] && [ "$t" -ge "$LINK_CYCLE_AFTER" ]; then
+		act "$1 for $t s, cycling $IFACE down and up" cycle_link
+		cycle_done=1
+	elif restart_due && held; then
+		log "hold: would restart wpa_supplicant ($1 for $t s)"
+		next_restart=$((now + RESTART_SPACING))
+	elif restart_due; then
+		episode_restarts=$((episode_restarts + 1))
+		boot_restarts=$((boot_restarts + 1))
+		next_restart=$((now + RESTART_SPACING * episode_restarts))
+		act "$1 for $t s, restarting wpa_supplicant ($episode_restarts of $EPISODE_RESTARTS)" restart_supplicant
+		[ "$episode_restarts" = "$EPISODE_RESTARTS" ] || [ "$boot_restarts" = "$BOOT_RESTARTS" ] &&
+			log "no further wpa_supplicant restarts in this episode; watching only"
+	fi
+}
+
+step() {
+	now=$(uptime_now)
+	load_state
+	if connect_running; then
+		note_class starting
+		save_state
+		return 0
+	fi
+	if ! pid_of "$WPA_PID" wpa_supplicant > /dev/null || ! pid_of "$DHCP_PID" udhcpc > /dev/null; then
+		[ "$daemons_missing" = 1 ] || log "wpa_supplicant or udhcpc is not running; left to the watchdog"
+		daemons_missing=1
+		cls=daemon-missing
+		save_state
+		return 0
+	fi
+	daemons_missing=0
+	c=$(classify)
+	if [ -z "$assoc" ]; then
+		[ "$c" = associated ] && assoc=1 || assoc=0
+	fi
+	note_class "$c"
+	if [ "$c" = associated ]; then
+		associated_step
+	else
+		disassociated_step "$c"
+	fi
+	save_state
+}
+
+redact() {
+	sed -E \
+		-e 's/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/<mac>/g' \
+		-e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<ipv4>/g' \
+		-e 's/(ssid|SSID)=.*/\1=<redacted>/' \
+		-e "s/'[^']*'/'<redacted>'/g"
+}
+
+diag() {
+	echo "uptime $(uptime_now)"
+	echo "boot_id $(cat "$PROC/sys/kernel/random/boot_id" 2> /dev/null)"
+	echo "--- recover state"
+	cat "$STATE" 2> /dev/null
+	[ -e "$HOLD" ] && echo "hold file present"
+	echo "--- daemons"
+	for d in "$WPA_PID wpa_supplicant" "$DHCP_PID udhcpc"; do
+		set -- $d
+		if pid_of "$1" "$2" > /dev/null; then echo "$2 running"; else echo "$2 not running"; fi
+	done
+	connect_running && echo "S41wifi connect running"
+	echo "--- link"
+	for f in operstate carrier carrier_changes flags; do
+		echo "$f $(cat "$SYSNET/$IFACE/$f" 2> /dev/null)"
+	done
+	grep "$IFACE" "$PROC/net/wireless" 2> /dev/null
+	echo "--- wpa_supplicant"
+	wpa status | grep -E '^(wpa_state|freq|key_mgmt|mode|pairwise_cipher)='
+	echo "networks: $(wpa list_networks | awk 'NR > 1' | wc -l | tr -d ' ')"
+	wpa list_networks | awk -F '\t' 'NR > 1 { print "network " $1 " flags " ($4 == "" ? "none" : $4) }'
+	echo "scan results: $(scan_count)"
+	if configured_visible; then echo "configured network visible"; else echo "configured network not visible"; fi
+	echo "--- ip"
+	if has_ipv4; then echo "ipv4 yes"; else echo "ipv4 no"; fi
+	if default_gateway > /dev/null; then echo "default route yes"; else echo "default route no"; fi
+	if ! command -v arping > /dev/null 2>&1; then echo "gateway arp n/a"; elif gateway_answers; then echo "gateway arp yes"; else echo "gateway arp no"; fi
+	echo "--- recover.log"
+	tail -n 20 "$LOG" 2> /dev/null | redact
+	echo "--- wpa_supplicant.log"
+	tail -n 20 "$RUN/wpa_supplicant.log" 2> /dev/null | redact
+	echo "--- udhcpc.log"
+	tail -n 10 "$RUN/udhcpc.log" 2> /dev/null | redact
+	echo "--- kernel"
+	dmesg 2> /dev/null | grep -iE "$IFACE|mt76|mt7663|cfg80211|ieee80211|wifi|sdio|mmc" | tail -n 30 | redact
+}
+
+run() {
+	while :; do
+		step
+		sleep "$CHECK_SECONDS"
+	done
+}
+
+umask 077
+mkdir -p -m 0700 "$RUN"
+case "$1" in
+run) run ;;
+step) step ;;
+diag) diag ;;
+redact) redact ;;
+*) echo "Usage: $0 {run|step|diag|redact}"; exit 1 ;;
+esac
