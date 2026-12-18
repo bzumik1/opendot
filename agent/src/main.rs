@@ -1,9 +1,10 @@
 mod api;
+mod noise;
 mod proto;
 
-use std::{env, ffi::OsString, fs, net::SocketAddr, process::ExitCode, sync::Arc};
+use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC]";
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -49,6 +50,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut name = None;
     let mut interface = None;
     let mut mac = None;
+    let mut key_file = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -62,6 +64,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--name" => name = Some(value),
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
+            "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -76,10 +79,18 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
     };
     let identity = api::Identity::new(name, mac)?;
-    let config = api::Config::new(identity.clone(), Arc::new(read_uptime));
+    let mut config = api::Config::new(identity.clone(), Arc::new(read_uptime));
+    if let Some(path) = key_file {
+        config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
+    }
+    let mode = if config.encryption.is_some() {
+        "Noise encryption"
+    } else {
+        "plaintext"
+    };
     let server = api::Server::bind(listen, config)?;
     eprintln!(
-        "serving the ESPHome native API as {} on {}",
+        "serving the ESPHome native API as {} on {} with {mode}",
         identity.name,
         server.local_addr().map_err(|e| e.to_string())?
     );

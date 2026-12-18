@@ -3,3 +3,7 @@ name = "opendot-agent"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
