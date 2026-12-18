@@ -218,7 +218,7 @@ int board_late_init(void)
 	writel(od_boot.reg, reg);
 
 	if (od_boot.action == OD_ACTION_MANUAL ||
-	    od_boot.action == OD_ACTION_RECOVERY)
+	    od_boot.action == OD_ACTION_BOTH_FAILING)
 		env_set("bootdelay", OD_MANUAL_DELAY);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)

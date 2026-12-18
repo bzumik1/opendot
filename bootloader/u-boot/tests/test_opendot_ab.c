@@ -70,7 +70,7 @@ static void test_golden_record(void)
 {
 	static const uint8_t golden[OD_RECORD_LENGTH] = {
 		0x4f, 0x44, 0x42, 0x52, 0x01, 0x00, 0x40, 0x00,
-		0x07, 0x00, 0x00, 0x00, 0x01, 0x07, 0x00, 0x00,
+		0x07, 0x00, 0x00, 0x00, 0x01, 0x07, 0x03, 0x00,
 		0x00, 0xe4, 0x66, 0x67, 0x00, 0x00, 0x00, 0x00,
 		0x67, 0x45, 0x23, 0x01, 0x00, 0x00, 0x00, 0x00,
 		0xef, 0xcd, 0xab, 0x89, 0x00, 0x00, 0x00, 0x00,
@@ -82,14 +82,14 @@ static void test_golden_record(void)
 	uint8_t expected[OD_RECORD_LENGTH];
 	struct od_record rec;
 
-	build_record(buf, 7, OD_SLOT_B, 0x07, 0);
+	build_record(buf, 7, OD_SLOT_B, 0x07, 3);
 	memcpy(expected, golden, sizeof(expected));
 	put_le32(expected + 60, od_crc32(golden, 60));
 	CHECK(memcmp(buf, expected, OD_RECORD_LENGTH) == 0,
 	      "record layout matches the golden bytes");
 	CHECK(od_record_parse(buf, sizeof(buf), &rec), "golden record parses");
 	CHECK(rec.seq == 7 && rec.active_slot == OD_SLOT_B &&
-		      rec.flags == 0x07 && rec.max_fail == 0,
+		      rec.flags == 0x07 && rec.max_fail == 3,
 	      "golden record fields");
 	CHECK(!od_record_parse(buf, OD_RECORD_LENGTH - 1, &rec),
 	      "short buffer is rejected");
@@ -130,6 +130,7 @@ static void test_record_fields(void)
 	struct od_record rec;
 	unsigned int active;
 	unsigned int flags;
+	unsigned int max_fail;
 	uint32_t seqs[] = { 0, 1, 2, 0x7fffffffU, 0x80000000U, 0xfffffffeU,
 			    0xffffffffU };
 	size_t i;
@@ -155,22 +156,33 @@ static void test_record_fields(void)
 	for (i = 0; i < sizeof(seqs) / sizeof(seqs[0]); i++) {
 		bool expect = seqs[i] != 0 && seqs[i] != 0xffffffffU;
 
-		build_record(buf, seqs[i], OD_SLOT_A, 0x01, 0);
+		build_record(buf, seqs[i], OD_SLOT_A, 0x01, 3);
 		CHECK(od_record_parse(buf, sizeof(buf), &rec) == expect,
 		      "seq 0x%08x", seqs[i]);
 	}
 
-	build_record(buf, 5, OD_SLOT_A, 0x01, 0);
+	for (max_fail = 0; max_fail < 256; max_fail++) {
+		bool expect = max_fail >= 1 && max_fail <= 7;
+
+		build_record(buf, 5, OD_SLOT_B, 0x06, (uint8_t)max_fail);
+		CHECK(od_record_parse(buf, sizeof(buf), &rec) == expect,
+		      "max_fail %u", max_fail);
+		if (expect)
+			CHECK(rec.max_fail == max_fail, "max_fail %u kept",
+			      max_fail);
+	}
+
+	build_record(buf, 5, OD_SLOT_A, 0x01, 3);
 	put_le16(buf + 4, 2);
 	put_le32(buf + 60, od_crc32(buf, 60));
 	CHECK(!od_record_parse(buf, sizeof(buf), NULL), "version 2 is rejected");
 
-	build_record(buf, 5, OD_SLOT_A, 0x01, 0);
+	build_record(buf, 5, OD_SLOT_A, 0x01, 3);
 	put_le16(buf + 6, 128);
 	put_le32(buf + 60, od_crc32(buf, 60));
 	CHECK(!od_record_parse(buf, sizeof(buf), NULL), "length 128 is rejected");
 
-	build_record(buf, 5, OD_SLOT_A, 0x01, 0);
+	build_record(buf, 5, OD_SLOT_A, 0x01, 3);
 	put_le32(buf, 0x52424f44U);
 	put_le32(buf + 60, od_crc32(buf, 60));
 	CHECK(!od_record_parse(buf, sizeof(buf), NULL),
@@ -247,33 +259,32 @@ struct model {
 	int fc;
 };
 
-static int model_max_fail(const struct od_inputs *in)
+static int model_record_ok(const struct od_inputs *in)
 {
-	int mf = 3;
+	const struct od_record *r = &in->record;
 
-	if (in->record_valid && in->record.max_fail)
-		mf = in->record.max_fail;
-	if (mf > 7)
-		mf = 7;
-
-	return mf;
+	return in->record_valid && r->seq != 0 && r->seq != 0xffffffffU &&
+	       r->active_slot <= 1 && ((r->flags >> r->active_slot) & 1) &&
+	       r->max_fail >= 1 && r->max_fail <= 7;
 }
 
 static struct model reference(const struct od_inputs *in)
 {
 	struct model m = { 0 };
-	int x = in->record_valid ? in->record.active_slot : 0;
+	int ok = model_record_ok(in);
+	int x = ok ? in->record.active_slot : 0;
 	int y = 1 - x;
-	int flags = in->record_valid ? in->record.flags : 0x01;
+	int flags = ok ? in->record.flags : 0x01;
 	int rm = in->reg & 0xf;
 	int st = (in->reg >> 8) & 0xff;
 	int fc = (in->reg >> 16) & 0xf;
-	int mf = model_max_fail(in);
+	int mf = ok ? in->record.max_fail : 3;
 	int st_slot = -1;
 	int st_kind = 0;
 	int trial_request = -1;
 	int trial_failed = 0;
 	int y_bootable = (flags >> y) & 1;
+	int fallback_ok = (flags & 0x04) && y_bootable;
 
 	if (in->el == 3) {
 		m.action = OD_ACTION_DIAGNOSTICS;
@@ -330,11 +341,16 @@ static struct model reference(const struct od_inputs *in)
 		m.trial = 1;
 		m.kind = 3;
 	} else if (fc >= 2 * mf) {
-		m.action = OD_ACTION_RECOVERY;
+		m.action = OD_ACTION_BOTH_FAILING;
 		m.reason = OD_REASON_BOTH_FAILING;
-		m.slot = x;
-		m.kind = 2;
-	} else if (fc >= mf && (flags & 0x04) && y_bootable) {
+		if (fallback_ok && st_slot == x) {
+			m.slot = y;
+			m.kind = 4;
+		} else {
+			m.slot = x;
+			m.kind = 2;
+		}
+	} else if (fc >= mf && fallback_ok) {
 		m.action = OD_ACTION_BOOT;
 		m.reason = OD_REASON_FALLBACK;
 		m.slot = y;
@@ -342,8 +358,8 @@ static struct model reference(const struct od_inputs *in)
 	} else {
 		m.action = OD_ACTION_BOOT;
 		m.reason = trial_failed ? OD_REASON_TRIAL_FAILED :
-			   !in->record_valid ? OD_REASON_NO_RECORD :
-					       OD_REASON_NORMAL;
+			   !ok ? OD_REASON_NO_RECORD :
+				 OD_REASON_NORMAL;
 		m.slot = x;
 		m.kind = 2;
 	}
@@ -355,6 +371,7 @@ static void check_decision(const struct od_inputs *in,
 			   const struct od_decision *d)
 {
 	struct model m = reference(in);
+	int ok = model_record_ok(in);
 	uint32_t keep = in->reg & ~(OD_REG_MODE_MASK | OD_REG_STATE_MASK |
 				    OD_REG_FAIL_MASK);
 
@@ -367,6 +384,9 @@ static void check_decision(const struct od_inputs *in,
 	      d->action, od_reason_name(d->reason), d->slot, d->trial,
 	      d->fail_count, m.action, od_reason_name((enum od_reason)m.reason),
 	      m.slot, m.trial, m.fc);
+
+	CHECK(d->record_valid == ok, "record validity %d", d->record_valid);
+	CHECK(d->fail_count <= OD_FAIL_COUNT_MAX, "fail count in range");
 
 	if (m.action == OD_ACTION_DIAGNOSTICS) {
 		CHECK(d->reg == in->reg, "EL3 leaves the register alone");
@@ -384,14 +404,24 @@ static void check_decision(const struct od_inputs *in,
 	CHECK(((d->reg & OD_REG_FAIL_MASK) >> OD_REG_FAIL_SHIFT) ==
 		      d->fail_count,
 	      "fail count written");
-	CHECK(d->committed == (in->record_valid ? in->record.active_slot : 0),
+	CHECK(d->committed == (ok ? in->record.active_slot : 0),
 	      "committed slot");
 	CHECK(d->trial == ((d->state & 0x0f) == OD_KIND_TRIAL),
 	      "trial flag matches the state kind");
-	if (d->reason == OD_REASON_FALLBACK)
+	if (d->reason == OD_REASON_FALLBACK ||
+	    (d->reason == OD_REASON_BOTH_FAILING && d->slot != d->committed))
 		CHECK(od_slot_bootable(d->flags, d->slot) &&
-			      d->slot != d->committed,
+			      (d->flags & OD_FLAG_FALLBACK_ALLOWED) &&
+			      d->slot != d->committed &&
+			      (d->state & 0x0f) == OD_KIND_FALLBACK,
 		      "fallback only to a bootable other slot");
+	if (((in->reg >> 8) & 0xff) ==
+	    od_state(od_other(d->committed), OD_KIND_FALLBACK))
+		CHECK(d->fail_count ==
+			      (((in->reg >> 16) & 0xf) == 15 ?
+				       15 :
+				       ((in->reg >> 16) & 0xf) + 1),
+		      "a fallback slot crash counts, saturating");
 }
 
 static void test_decide_exhaustive(void)
@@ -456,6 +486,7 @@ static struct od_decision decide(uint32_t reg, enum od_key key, int active,
 		in.record.seq = 1;
 		in.record.active_slot = (uint8_t)active;
 		in.record.flags = flags;
+		in.record.max_fail = OD_MAX_FAIL_DEFAULT;
 	}
 	od_decide(&in, &d);
 
@@ -501,22 +532,69 @@ static void test_failure_modes(void)
 	CHECK(d.action == OD_ACTION_MANUAL, "Vol+ long is manual");
 
 	reg = 0;
-	for (boot = 1; boot <= 8; boot++) {
-		d = decide(reg | 0xa200, OD_KEY_NONE, OD_SLOT_A, 0x07);
-		reg = d.reg & ~OD_REG_STATE_MASK;
+	for (boot = 0; boot <= 24; boot++) {
+		d = decide(reg, OD_KEY_NONE, OD_SLOT_A, 0x07);
+		reg = d.reg;
+		CHECK(d.fail_count == (boot < 15 ? boot : 15),
+		      "boot %d after %d crashes has fc %u", boot, boot,
+		      d.fail_count);
 		if (boot < 3)
-			CHECK(d.slot == OD_SLOT_A &&
+			CHECK(d.slot == OD_SLOT_A && d.state == 0xa2 &&
 				      d.action == OD_ACTION_BOOT,
 			      "crash %d of A keeps A", boot);
 		else if (boot < 6)
-			CHECK(d.slot == OD_SLOT_B &&
+			CHECK(d.slot == OD_SLOT_B && d.state == 0xb4 &&
 				      d.reason == OD_REASON_FALLBACK,
-			      "crash %d of A falls back to B", boot);
+			      "crash %d falls back to B", boot);
 		else
-			CHECK(d.action == OD_ACTION_RECOVERY &&
-				      d.reason == OD_REASON_BOTH_FAILING,
-			      "crash %d is recovery", boot);
+			CHECK(d.action == OD_ACTION_BOTH_FAILING &&
+				      d.reason == OD_REASON_BOTH_FAILING &&
+				      d.slot == (boot % 2 ? OD_SLOT_B :
+							    OD_SLOT_A) &&
+				      d.state == (boot % 2 ? 0xb4 : 0xa2),
+			      "crash %d alternates the slots", boot);
 	}
+
+	reg = 0;
+	for (boot = 0; boot <= 20; boot++) {
+		d = decide(reg, OD_KEY_NONE, OD_SLOT_A, 0x03);
+		reg = d.reg;
+		CHECK(d.slot == OD_SLOT_A && d.state == 0xa2 &&
+			      d.action == (boot < 6 ? OD_ACTION_BOOT :
+						      OD_ACTION_BOTH_FAILING) &&
+			      d.fail_count == (boot < 15 ? boot : 15),
+		      "without FALLBACK_ALLOWED crash %d retries A", boot);
+	}
+
+	reg = 0;
+	for (boot = 0; boot <= 20; boot++) {
+		d = decide(reg, OD_KEY_NONE, OD_SLOT_A, 0x07);
+		CHECK(d.slot == OD_SLOT_A && d.fail_count == (boot ? 1 : 0) &&
+			      d.reason == OD_REASON_NORMAL,
+		      "isolated crash %d after a healthy run counts from 1",
+		      boot);
+		reg = d.reg & ~OD_REG_FAIL_MASK;
+	}
+
+	d = decide(reg_of(0xb4, 5, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_A &&
+		      d.state == 0xa2 && d.fail_count == 6,
+	      "the fallback slot crashing to 2 * max_fail goes back to A");
+
+	d = decide(reg_of(0xb4, 0, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.slot == OD_SLOT_A && d.reason == OD_REASON_NORMAL &&
+		      d.fail_count == 1,
+	      "a crash of the fallback slot after a healthy run tries A");
+
+	d = decide(reg_of(0xb3, 9, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_A &&
+		      d.fail_count == 9,
+	      "a failed trial while both fail goes back to A");
+
+	d = decide(reg_of(0xa2, 13, 0), OD_KEY_NONE, OD_SLOT_B, 0x06);
+	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_B &&
+		      d.state == 0xb2,
+	      "both failing without a bootable other slot stays on B");
 
 	d = decide(reg_of(0xa2, 2, 0), OD_KEY_NONE, OD_SLOT_A, 0x03);
 	CHECK(d.slot == OD_SLOT_A && d.reason == OD_REASON_NORMAL,
@@ -538,6 +616,58 @@ static void test_failure_modes(void)
 
 	d = decide(reg_of(0xa2, 15, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
 	CHECK(d.fail_count == 15, "fail count saturates");
+
+	d = decide(reg_of(0xb4, 15, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.fail_count == 15 && d.slot == OD_SLOT_A,
+	      "fail count saturates after a fallback crash");
+}
+
+static void test_record_sanity_in_decide(void)
+{
+	struct od_inputs in = { 0 };
+	struct od_decision d;
+	static const uint8_t bad_max_fail[] = { 0, 8, 15, 255 };
+	size_t i;
+
+	in.el = 2;
+	in.reg = reg_of(0xb2, 2, 0);
+	in.record_valid = true;
+	in.record.seq = 4;
+	in.record.active_slot = OD_SLOT_B;
+	in.record.flags = 0x07;
+
+	for (i = 0; i < sizeof(bad_max_fail); i++) {
+		in.record.max_fail = bad_max_fail[i];
+		od_decide(&in, &d);
+		CHECK(!d.record_valid && d.committed == OD_SLOT_A &&
+			      d.slot == OD_SLOT_A &&
+			      d.reason == OD_REASON_NO_RECORD,
+		      "max_fail %u is no record", bad_max_fail[i]);
+	}
+
+	in.record.max_fail = 3;
+	in.record.active_slot = 2;
+	od_decide(&in, &d);
+	CHECK(!d.record_valid && d.slot == OD_SLOT_A,
+	      "active slot 2 is no record");
+
+	in.record.active_slot = OD_SLOT_B;
+	in.record.flags = 0x05;
+	od_decide(&in, &d);
+	CHECK(!d.record_valid && d.slot == OD_SLOT_A,
+	      "an unbootable active slot is no record");
+
+	in.record.flags = 0x07;
+	in.record.seq = 0;
+	od_decide(&in, &d);
+	CHECK(!d.record_valid, "seq 0 is no record");
+
+	in.record.seq = 4;
+	in.record.max_fail = 1;
+	od_decide(&in, &d);
+	CHECK(d.record_valid && d.slot == OD_SLOT_A &&
+		      d.reason == OD_REASON_BOTH_FAILING && d.fail_count == 3,
+	      "max_fail 1: fc 3 of B alternates to A");
 }
 
 static void test_load_failed(void)
@@ -576,6 +706,22 @@ static void test_load_failed(void)
 	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
 		      d.reason == OD_REASON_FALLBACK,
 	      "trial then committed load failure falls back");
+
+	d = decide(reg_of(0xa2, 5, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_B,
+	      "both failing after A chooses B");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP && d.reason == OD_REASON_BOTH_FAILING,
+	      "both failing: a B load failure stops");
+
+	d = decide(reg_of(0xb4, 5, 0), OD_KEY_NONE, OD_SLOT_A, 0x07);
+	CHECK(d.action == OD_ACTION_BOTH_FAILING && d.slot == OD_SLOT_A,
+	      "both failing after B chooses A");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_BOOT && d.slot == OD_SLOT_B &&
+		      d.reason == OD_REASON_FALLBACK && d.state == 0xb4 &&
+		      d.fail_count == 6 && ((d.reg >> 16) & 0xf) == 6,
+	      "both failing: an A load failure falls back to B");
 }
 
 static void test_helpers(void)
@@ -609,6 +755,7 @@ int main(void)
 	test_record_select();
 	test_helpers();
 	test_failure_modes();
+	test_record_sanity_in_decide();
 	test_load_failed();
 	test_decide_exhaustive();
 

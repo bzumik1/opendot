@@ -128,9 +128,14 @@ gate_entry() {
 	word=0x$(od -An -tx4 -N4 "$ub/u-boot.bin" | tr -d ' ')
 	[ "$((word & 0xfc000000))" -eq "$((0x14000000))" ] ||
 		fail "$ub: first word $word is not a branch"
+	[ "$((word & 0x02000000))" -eq 0 ] || fail "$ub: first word $word branches backwards"
+	target=$(((word & 0x03ffffff) * 4))
+	size=$(wc -c <"$ub/u-boot.bin")
+	[ "$target" -ge 64 ] && [ "$target" -lt "$size" ] ||
+		fail "$ub: first branch target $(hex "$target") is not past the 64-byte Image header inside u-boot.bin"
 	magic=$(od -An -c -j56 -N4 "$ub/u-boot.bin" | tr -d ' ')
 	[ "$magic" = "ARMd" ] || fail "$ub: no arm64 Image magic"
-	echo "entry $entry, first word $word, Image header present"
+	echo "entry $entry, first word $word branches to _start + $(hex "$target"), past the Image header"
 }
 
 gate_size() {

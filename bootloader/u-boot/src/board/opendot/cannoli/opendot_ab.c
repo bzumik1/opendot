@@ -59,11 +59,22 @@ bool od_slot_bootable(uint8_t flags, enum od_slot slot)
 	return (flags & bit) != 0;
 }
 
+bool od_record_sane(const struct od_record *rec)
+{
+	if (rec->seq == 0 || rec->seq == 0xffffffffU)
+		return false;
+	if (rec->active_slot > OD_SLOT_B)
+		return false;
+	if (!od_slot_bootable(rec->flags, (enum od_slot)rec->active_slot))
+		return false;
+
+	return rec->max_fail >= OD_MAX_FAIL_MIN &&
+	       rec->max_fail <= OD_MAX_FAIL_MAX;
+}
+
 bool od_record_parse(const uint8_t *buf, size_t len, struct od_record *rec)
 {
-	uint32_t seq;
-	uint8_t active;
-	uint8_t flags;
+	struct od_record parsed;
 
 	if (!buf || len < OD_RECORD_LENGTH)
 		return false;
@@ -77,23 +88,16 @@ bool od_record_parse(const uint8_t *buf, size_t len, struct od_record *rec)
 	    od_crc32(buf, OD_RECORD_CRC_OFFSET))
 		return false;
 
-	seq = od_get_le32(buf + 8);
-	active = buf[12];
-	flags = buf[13];
+	parsed.seq = od_get_le32(buf + 8);
+	parsed.active_slot = buf[12];
+	parsed.flags = buf[13];
+	parsed.max_fail = buf[14];
 
-	if (seq == 0 || seq == 0xffffffffU)
-		return false;
-	if (active > OD_SLOT_B)
-		return false;
-	if (!od_slot_bootable(flags, (enum od_slot)active))
+	if (!od_record_sane(&parsed))
 		return false;
 
-	if (rec) {
-		rec->seq = seq;
-		rec->active_slot = active;
-		rec->flags = flags;
-		rec->max_fail = buf[14];
-	}
+	if (rec)
+		*rec = parsed;
 
 	return true;
 }
@@ -176,21 +180,21 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 	enum od_state_kind prev_kind = OD_KIND_COMMITTED;
 	bool trial_request = false;
 	bool trial_failed = false;
+	bool fallback_ok;
 
 	*d = (struct od_decision){ 0 };
 	d->flags = OD_FLAG_SLOT_A_BOOTABLE;
-	d->record_valid = in->record_valid;
+	d->record_valid = in->record_valid && od_record_sane(&in->record);
 
-	if (in->record_valid) {
+	if (d->record_valid) {
 		x = (enum od_slot)in->record.active_slot;
 		d->flags = in->record.flags;
 		d->seq = in->record.seq;
-		if (in->record.max_fail)
-			max_fail = in->record.max_fail;
-		if (max_fail > OD_MAX_FAIL_LIMIT)
-			max_fail = OD_MAX_FAIL_LIMIT;
+		max_fail = in->record.max_fail;
 	}
 	d->committed = x;
+	fallback_ok = (d->flags & OD_FLAG_FALLBACK_ALLOWED) &&
+		      od_slot_bootable(d->flags, od_other(x));
 
 	if (in->el == 3) {
 		d->action = OD_ACTION_DIAGNOSTICS;
@@ -222,18 +226,20 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 	else if (trial_request)
 		od_set(d, OD_ACTION_BOOT, prev_slot, true, OD_REASON_TRIAL,
 		       OD_KIND_TRIAL);
+	else if (fc >= 2 * max_fail && fallback_ok && prev_slot == x)
+		od_set(d, OD_ACTION_BOTH_FAILING, od_other(x), false,
+		       OD_REASON_BOTH_FAILING, OD_KIND_FALLBACK);
 	else if (fc >= 2 * max_fail)
-		od_set(d, OD_ACTION_RECOVERY, x, false, OD_REASON_BOTH_FAILING,
-		       OD_KIND_COMMITTED);
-	else if (fc >= max_fail && (d->flags & OD_FLAG_FALLBACK_ALLOWED) &&
-		 od_slot_bootable(d->flags, od_other(x)))
+		od_set(d, OD_ACTION_BOTH_FAILING, x, false,
+		       OD_REASON_BOTH_FAILING, OD_KIND_COMMITTED);
+	else if (fc >= max_fail && fallback_ok)
 		od_set(d, OD_ACTION_BOOT, od_other(x), false,
 		       OD_REASON_FALLBACK, OD_KIND_FALLBACK);
 	else
 		od_set(d, OD_ACTION_BOOT, x, false,
 		       trial_failed ? OD_REASON_TRIAL_FAILED :
-		       !in->record_valid ? OD_REASON_NO_RECORD :
-					   OD_REASON_NORMAL,
+		       !d->record_valid ? OD_REASON_NO_RECORD :
+					  OD_REASON_NORMAL,
 		       OD_KIND_COMMITTED);
 
 	d->fail_count = fc;

@@ -21,7 +21,8 @@
 #define OD_FLAG_FALLBACK_ALLOWED 0x04
 
 #define OD_MAX_FAIL_DEFAULT 3
-#define OD_MAX_FAIL_LIMIT 7
+#define OD_MAX_FAIL_MIN 1
+#define OD_MAX_FAIL_MAX 7
 #define OD_FAIL_COUNT_MAX 15
 
 #define OD_REG_MODE_MASK 0x0000000fU
@@ -56,7 +57,7 @@ enum od_key {
 enum od_action {
 	OD_ACTION_DIAGNOSTICS,
 	OD_ACTION_MANUAL,
-	OD_ACTION_RECOVERY,
+	OD_ACTION_BOTH_FAILING,
 	OD_ACTION_BOOT,
 	OD_ACTION_STOP,
 };
@@ -105,6 +106,7 @@ struct od_decision {
 };
 
 uint32_t od_crc32(const uint8_t *buf, size_t len);
+bool od_record_sane(const struct od_record *rec);
 bool od_record_parse(const uint8_t *buf, size_t len, struct od_record *rec);
 int od_record_select(bool valid0, const struct od_record *rec0, bool valid1,
 		     const struct od_record *rec1, struct od_record *out);
