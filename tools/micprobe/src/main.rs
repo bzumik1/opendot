@@ -342,7 +342,7 @@ fn mute_events(_: &Args) -> Result<(), Failure> {
 ))]
 fn mute_direct(args: &Args) -> Result<(), Failure> {
     use micprobe::cpld::CpldSensor;
-    use micprobe::cpld_sysfs::{EventNode, SysfsOpener, is_sysfs, still_bound};
+    use micprobe::cpld_sysfs::{DriverHealth, EventNode, SysfsOpener, is_sysfs, still_bound};
     use micprobe::evdev::{BoundPairOpener, EvdevPairOpener, Syscalls, linux::Kernel};
     use micprobe::mute_compare::{Comparator, Tally};
     use micprobe::mute_events::MuteEvents;
@@ -379,6 +379,7 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
     let mut sensor = CpldSensor::new(opener.clone());
     let mut comparator = Comparator::new();
     let mut tally = Tally::default();
+    let mut health_failures = 0u32;
     println!(
         "input={input} cpld={cpld} source=direct state=cpld-register polarity=unverified gate=not-fed"
     );
@@ -397,12 +398,18 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
                 i.active_low
             );
         }
-        let mut clock = Ok(0);
-        let poll = events.poll(|| {
-            clock = Kernel.monotonic_ns();
-            *clock.as_ref().unwrap_or(&0)
-        });
-        let now = clock.map_err(|e| e.to_string())?;
+        let mut clock = Some(direct.map_or(0, |r| r.end_ns));
+        let mut tick = || {
+            clock =
+                clock.and_then(|previous| Kernel.monotonic_ns().ok().filter(|t| *t >= previous));
+            clock
+        };
+        let (poll, health) = sensor.check_during(|| events.poll(|| tick().unwrap_or(0)));
+        let now = tick().ok_or(Failure::Diagnostic)?;
+        let busy = health == DriverHealth::Busy && direct == Err(micprobe::cpld::Fault::Busy);
+        if health != DriverHealth::Clear && !busy {
+            health_failures += 1;
+        }
         let active_low = sensor.identity().is_some_and(|i| i.active_low);
         let found = comparator.observe(direct.ok(), active_low, &poll, now);
         for e in &poll.edges {
@@ -420,19 +427,20 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             Err(fault) => format!("line=none status={}", fault.name()),
         };
         println!(
-            "sample={n} {line} evdev={} evdev_status={} compare={} between={}",
+            "sample={n} {line} evdev={} evdev_status={} compare={} between={} health={}",
             poll.raw
                 .map_or("none".to_string(), |r| u8::from(r).to_string()),
             poll.status.name(),
             found.verdict.name(),
-            found.between.name()
+            found.between.name(),
+            health.name()
         );
         tally.add(&direct, &poll, &found);
     }
     let gpio_fault = sensor.gpio_fault();
     let irq_faults = sensor.irq_faults();
     println!(
-        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} irq_faults={} gpio_fault={} absence_of_pulses=not-proven",
+        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} irq_faults={} gpio_fault={} health_failures={health_failures} absence_of_pulses=not-proven",
         tally.reads,
         tally.busy,
         tally.faults,
@@ -450,7 +458,8 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             None => "unknown",
         }
     );
-    if !tally.passed() || irq_faults != Some(0) || gpio_fault != Some(false) {
+    if health_failures != 0 || !tally.passed() || irq_faults != Some(0) || gpio_fault != Some(false)
+    {
         return Err(Failure::Diagnostic);
     }
     Ok(())

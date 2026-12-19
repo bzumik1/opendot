@@ -273,3 +273,62 @@ fn the_mute_gpio_flag_is_binary_and_separate_from_interrupt_faults() {
     tree.link("bus/i2c/drivers/other", "devices/i2c-4/4-0008/driver");
     assert_eq!(sensor.gpio_fault(), None);
 }
+
+#[test]
+fn faults_on_either_side_of_a_cached_poll_veto_the_same_level() {
+    use micprobe::cpld::CpldSensor;
+    use micprobe::cpld_sysfs::DriverHealth::{Clear, Fault, Unknown};
+
+    let tree = Tree::new();
+    let mut sensor = CpldSensor::new(tree.opener());
+    let irq = "devices/i2c-4/4-0008/mute_irq_faults";
+    let gpio = "devices/i2c-4/4-0008/mute_gpio_fault";
+    tree.write(irq, b"0\n");
+    tree.write(gpio, b"0\n");
+    assert_eq!(sensor.check_during(|| false), (false, Unknown));
+    let mut clock = [4, 10].into_iter();
+    sensor.read(|| Ok(clock.next().unwrap())).unwrap();
+    for level in [false, true] {
+        assert_eq!(sensor.check_during(|| level), (level, Clear));
+        for (attribute, bad, expected) in [
+            (irq, "2\n", Fault),
+            (gpio, "1\n", Fault),
+            (gpio, "2\n", Unknown),
+            (irq, "00\n", Unknown),
+        ] {
+            let after = sensor.check_during(|| {
+                tree.write(attribute, bad.as_bytes());
+                level
+            });
+            assert_eq!(after, (level, expected));
+            let before = sensor.check_during(|| {
+                tree.write(attribute, b"0\n");
+                level
+            });
+            assert_eq!(before, (level, expected));
+        }
+    }
+}
+
+#[test]
+fn losing_a_health_attribute_or_replacing_the_cpld_during_a_poll_is_unknown() {
+    use micprobe::cpld::CpldSensor;
+    use micprobe::cpld_sysfs::DriverHealth::Unknown;
+    for name in ["mute_gpio_fault", "mute_irq_faults", "mute_diag"] {
+        let tree = Tree::new();
+        tree.write("devices/i2c-4/4-0008/mute_irq_faults", b"0\n");
+        tree.write("devices/i2c-4/4-0008/mute_gpio_fault", b"0\n");
+        let mut sensor = CpldSensor::new(tree.opener());
+        let mut clock = [4, 10].into_iter();
+        sensor.read(|| Ok(clock.next().unwrap())).unwrap();
+        let result = sensor.check_during(|| {
+            let path = format!("devices/i2c-4/4-0008/{name}");
+            fs::remove_file(tree.path(&path)).unwrap();
+            if name == "mute_diag" {
+                tree.write(&path, REPORT.as_bytes());
+            }
+            false
+        });
+        assert_eq!(result, (false, Unknown));
+    }
+}

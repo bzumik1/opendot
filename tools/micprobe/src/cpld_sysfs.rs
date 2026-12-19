@@ -42,38 +42,99 @@ pub struct SysfsCpld {
     is_sysfs: SysfsCheck,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverHealth {
+    Clear,
+    Busy,
+    Unknown,
+    Fault,
+}
+
+impl DriverHealth {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Busy => "busy",
+            Self::Unknown => "unknown",
+            Self::Fault => "fault",
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        use DriverHealth::*;
+        match (self, other) {
+            (Fault, _) | (_, Fault) => Fault,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Busy, _) | (_, Busy) => Busy,
+            (Clear, Clear) => Clear,
+        }
+    }
+}
+
 impl crate::cpld::CpldSensor<SysfsOpener> {
     pub fn irq_faults(&mut self) -> Option<u64> {
-        self.fault_value("mute_irq_faults")
+        self.fault_value("mute_irq_faults").ok()
     }
 
     pub fn gpio_fault(&mut self) -> Option<bool> {
-        match self.fault_value("mute_gpio_fault")? {
+        match self.fault_value("mute_gpio_fault").ok()? {
             0 => Some(false),
             1 => Some(true),
             _ => None,
         }
     }
 
-    fn fault_value(&mut self, attribute: &str) -> Option<u64> {
-        let known = self.identity()?.clone();
-        let held = self.held_device()?;
-        if held.identity().ok()? != known {
-            return None;
+    pub fn check_during<T>(&mut self, poll: impl FnOnce() -> T) -> (T, DriverHealth) {
+        let before = self.health();
+        let value = poll();
+        (value, before.combine(self.health()))
+    }
+
+    fn health(&mut self) -> DriverHealth {
+        let irq = match self.fault_value("mute_irq_faults") {
+            Ok(0) => DriverHealth::Clear,
+            Ok(_) => DriverHealth::Fault,
+            Err(status) => status,
+        };
+        irq.combine(match self.gpio_fault() {
+            Some(false) => DriverHealth::Clear,
+            Some(true) => DriverHealth::Fault,
+            None => DriverHealth::Unknown,
+        })
+    }
+
+    fn fault_value(&mut self, attribute: &str) -> Result<u64, DriverHealth> {
+        use DriverHealth::Unknown;
+        let known = self.identity().ok_or(Unknown)?.clone();
+        let held = self.held_device().ok_or(Unknown)?;
+        if held.identity().as_ref() != Ok(&known) {
+            return Err(Unknown);
         }
         let path = held.dir.join(attribute);
-        if !path.symlink_metadata().ok()?.is_file() {
-            return None;
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(Unknown);
         }
-        let file = File::open(&path).ok()?;
-        if !(held.is_sysfs)(&file).ok()? {
-            return None;
+        let file = File::open(&path).map_err(|_| Unknown)?;
+        if !(held.is_sysfs)(&file).unwrap_or(false) {
+            return Err(Unknown);
         }
         let mut bytes = [0; 22];
-        let n = file.read_at(&mut bytes, 0).ok()?;
-        let text = std::str::from_utf8(&bytes[..n]).ok()?.strip_suffix("\n")?;
-        let faults: u64 = text.parse().ok()?;
-        (text == faults.to_string() && held.identity().ok()? == known).then_some(faults)
+        let result = file.read_at(&mut bytes, 0);
+        if held.identity().as_ref() != Ok(&known) {
+            return Err(Unknown);
+        }
+        let n = result.map_err(|e| match e.kind() {
+            io::ErrorKind::ResourceBusy => DriverHealth::Busy,
+            _ => Unknown,
+        })?;
+        let text = std::str::from_utf8(&bytes[..n])
+            .map_err(|_| Unknown)?
+            .strip_suffix("\n")
+            .ok_or(Unknown)?;
+        let faults: u64 = text.parse().map_err(|_| Unknown)?;
+        (text == faults.to_string())
+            .then_some(faults)
+            .ok_or(Unknown)
     }
 }
 

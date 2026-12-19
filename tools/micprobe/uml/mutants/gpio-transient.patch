@@ -1,0 +1,18 @@
+One GPIO health read fails during a steady run before the final clean status.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -162,4 +162,5 @@
+ 	u64 mute_irq_faults;
+ 	bool mute_gpio_fault;
++	atomic_t health_reads;
+ #endif
+ };
+@@ -829,4 +830,6 @@
+ 	struct amzncpld_data *data = dev_get_drvdata(dev);
+ 
++	if (atomic_inc_return(&data->health_reads) == 5)
++		return -EIO;
+ 	return sysfs_emit(buf, "%d\n", READ_ONCE(data->mute_gpio_fault));
+ }

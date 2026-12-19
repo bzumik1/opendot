@@ -436,6 +436,26 @@ fn steady_and_announced(bus: &Bus, report: &mut Report) {
     let p = bus.probe(6, 100, || {});
     let after = bus.stats();
     report.check(
+        &bus.name("micprobe-steady-exit"),
+        p.exit == 0,
+        format!(
+            "exit={} final_gpio={} final_irq={} {}",
+            p.exit,
+            p.count("gpio_fault"),
+            p.count("irq_faults"),
+            p.brief()
+        ),
+    );
+    report.check(
+        &bus.name("micprobe-steady-health"),
+        p.all("health") == ["clear"; 6] && p.count("health_failures") == 0,
+        format!(
+            "health={:?} failures={}",
+            p.all("health"),
+            p.count("health_failures")
+        ),
+    );
+    report.check(
         &bus.name("micprobe-steady"),
         p.exit == 0
             && p.last("compare") == "agree"
@@ -514,6 +534,9 @@ fn held_window(bus: &Bus, report: &mut Report) {
     report.check(
         &bus.name("micprobe-busy"),
         p.exit == 0
+            && p.has("health", "busy")
+            && p.last("health") == "clear"
+            && p.count("health_failures") == 0
             && p.count("busy") > 0
             && p.count("faults") == 0
             && p.last("compare") == "agree",
@@ -731,6 +754,8 @@ fn stuck_clear(bus: &Bus, report: &mut Report) {
                 && quiet.exit == 4
                 && quiet.last("compare") == "agree"
                 && quiet.count("gpio_fault") == i64::from(bus.model == "cpld45575")
+                && quiet.all("health") == ["fault"; 8]
+                && quiet.count("health_failures") == 8
                 && quiet.count("irq_faults") == faults
                 && next.count("irq_faults") == faults
                 && next.exit == 4;
@@ -1001,6 +1026,8 @@ fn guarded_open(bus: &Bus, report: &mut Report) {
                     && p.last("compare") == "agree"
                     && p.count("faults") == 0
                     && p.count("irq_faults") == irq
+                    && p.all("health") == ["fault"; 8]
+                    && p.count("health_failures") == 8
                     && p.count("gpio_fault") == 1,
                 format!(
                     "gpio_fault={} irq_faults={} {}",
