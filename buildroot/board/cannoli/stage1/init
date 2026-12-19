@@ -4,6 +4,9 @@ export PATH=/usr/sbin:/sbin:/bin
 
 DATA=/mnt/data
 NEWROOT=/newroot
+MANIFEST=/etc/opendot/system.manifest
+CHOSEN=/sys/firmware/devicetree/base/chosen
+BLOCK_BYTES=4096
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -30,16 +33,100 @@ take() {
 	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
 }
 
+read_manifest() {
+	format='' policy='' bytes='' sha256='' extra=''
+	[ -r "$MANIFEST" ] || fail "no system manifest in this kernel"
+	{
+		read -r format
+		read -r policy
+		read -r bytes
+		read -r sha256
+		read -r extra
+	} < "$MANIFEST"
+	[ "$format" = "format 1" ] && [ -z "$extra" ] || fail "the system manifest is not format 1"
+	case "$policy" in
+	"slot-policy uboot" | "slot-policy stock-loader") policy=${policy#slot-policy } ;;
+	*) fail "the system manifest has no valid slot policy" ;;
+	esac
+	case "$bytes" in "bytes "[1-9]*) bytes=${bytes#bytes } ;; *) bytes=x ;; esac
+	case "$bytes" in *[!0-9]* | ??????????*) fail "the system manifest has no valid length" ;; esac
+	[ $((bytes % BLOCK_BYTES)) -eq 0 ] || fail "the system manifest length is not a multiple of $BLOCK_BYTES"
+	case "$sha256" in "sha256 "*) sha256=${sha256#sha256 } ;; *) sha256=x ;; esac
+	case "$sha256" in *[!0-9a-f]*) fail "the system manifest has no valid SHA-256" ;; esac
+	[ "${#sha256}" -eq 64 ] || fail "the system manifest has no valid SHA-256"
+}
+
+property() {
+	tr '\000\001!+' '!+??' < "$CHOSEN/$1"
+	echo .
+}
+
+select_slot() {
+	suffix=
+	if [ -e "$CHOSEN/bootargs" ]; then
+		set -f
+		for arg in $(tr '\000' ' ' < "$CHOSEN/bootargs"); do
+			case "$arg" in
+			androidboot.slot_suffix=*)
+				[ -z "$suffix" ] || fail "/chosen/bootargs names more than one slot"
+				suffix=suffix${arg#*=}
+				;;
+			esac
+		done
+		set +f
+	fi
+	set -- "$CHOSEN"/opendot,*
+	if [ "$policy" = stock-loader ] && [ ! -e "$1" ]; then
+		case "$suffix" in
+		'' | suffix_a) ;;
+		*) fail "stock-loader build started from a slot other than a" ;;
+		esac
+		slot=a
+		slot_source="development build for the stock loader"
+		return
+	fi
+	[ -e "$CHOSEN/opendot,slot" ] || fail "no /chosen/opendot,slot"
+	case "$(property opendot,slot)" in
+	'a!.') slot=a ;;
+	'b!.') slot=b ;;
+	*) fail "/chosen/opendot,slot is neither a nor b" ;;
+	esac
+	[ -e "$CHOSEN/opendot,trial" ] || fail "/chosen has opendot,slot but no opendot,trial"
+	case "$(property opendot,trial)" in
+	'!!!!.') slot_source="committed or fallback boot" ;;
+	'!!!+.') slot_source="trial boot" ;;
+	*) fail "/chosen/opendot,trial is neither 0 nor 1" ;;
+	esac
+	[ -z "$suffix" ] || [ "$suffix" = "suffix_$slot" ] ||
+		fail "/chosen/opendot,slot and androidboot.slot_suffix disagree"
+}
+
+check_volume() {
+	[ "$(cat "$1/upd_marker")" = 0 ] || fail "$SYSTEM_VOLUME has an unfinished update"
+	[ "$(cat "$1/corrupted")" = 0 ] || fail "$SYSTEM_VOLUME is marked corrupted"
+	type=$(cat "$1/type")
+	data_bytes=$(cat "$1/data_bytes")
+	case "$data_bytes" in '' | *[!0-9]*) fail "$SYSTEM_VOLUME has no valid size" ;; esac
+	case "$type" in
+	static) [ "$data_bytes" -eq "$bytes" ] || fail "$SYSTEM_VOLUME holds $data_bytes bytes, expected $bytes" ;;
+	dynamic) [ "$data_bytes" -ge "$bytes" ] || fail "$SYSTEM_VOLUME has room for $data_bytes bytes, expected $bytes" ;;
+	*) fail "$SYSTEM_VOLUME is neither static nor dynamic" ;;
+	esac
+}
+
+verify_system() {
+	log "checking $bytes bytes of $SYSTEM_VOLUME"
+	digest=$(dd if="$1" bs="$BLOCK_BYTES" count=$((bytes / BLOCK_BYTES)) 2> /dev/kmsg | sha256sum)
+	[ "${digest%% *}" = "$sha256" ] || fail "$SYSTEM_VOLUME does not match the system manifest"
+	log "$SYSTEM_VOLUME matches the system manifest, SHA-256 $sha256"
+}
+
 /sbin/opendot-watchdogd || fail "watchdog supervisor did not start"
 
-slot=
-slot_file=/sys/firmware/devicetree/base/chosen/opendot,slot
-[ -r "$slot_file" ] && read -r slot < "$slot_file"
-case "$slot" in
-a | b) SYSTEM_VOLUME=system_$slot ;;
-*) SYSTEM_VOLUME=system_a ;;
-esac
-log "booting $SYSTEM_VOLUME"
+read_manifest
+select_slot
+SYSTEM_VOLUME=system_$slot
+log "booting $SYSTEM_VOLUME ($slot_source)"
 
 mtd=$(awk -F: '/"ubi0"/ { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd)
 [ -n "$mtd" ] || fail "no ubi0 MTD partition"
@@ -50,17 +137,21 @@ ubiattach -d 0 -m "$mtd" > /dev/kmsg 2>&1 || fail "ubiattach -m $mtd failed"
 
 vol=
 for v in /sys/class/ubi/ubi0/ubi0_*; do
-	[ "$(cat "$v/name" 2> /dev/null)" = "$SYSTEM_VOLUME" ] && vol=${v##*/} && break
+	[ "$(cat "$v/name" 2> /dev/null)" = "$SYSTEM_VOLUME" ] || continue
+	[ -z "$vol" ] || fail "more than one UBI volume is named $SYSTEM_VOLUME"
+	vol=${v##*/}
 done
 [ -n "$vol" ] || fail "UBI volume $SYSTEM_VOLUME not found"
+check_volume "/sys/class/ubi/ubi0/$vol"
 block=ubiblock${vol#ubi}
 ubiblock --create "/dev/$vol" > /dev/kmsg 2>&1 || fail "ubiblock --create /dev/$vol failed"
 tries=0
-while [ ! -b "/dev/$block" ] && [ "$tries" -lt 20 ]; do
+while [ ! -e "/dev/$block" ] && [ "$tries" -lt 20 ]; do
 	usleep 100000
 	tries=$((tries + 1))
 done
-[ -b "/dev/$block" ] || fail "/dev/$block did not appear"
+[ -e "/dev/$block" ] || fail "/dev/$block did not appear"
+verify_system "/dev/$block"
 
 mount -t squashfs -o ro "/dev/$block" /mnt/lower || fail "SquashFS on $SYSTEM_VOLUME did not mount"
 mount -t tmpfs -o mode=0755 tmpfs /mnt/overlay || fail "tmpfs for the overlay did not mount"

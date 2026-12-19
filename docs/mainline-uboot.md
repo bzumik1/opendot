@@ -1247,6 +1247,7 @@ off size field         value
 ```
 
 - **Valid record:** magic, version, length and CRC all match; `seq` is neither 0 nor `0xFFFFFFFF`; `active_slot` ≤ 1; the active slot's `BOOTABLE` bit is set; `max_fail` is 1..7. A `max_fail` of 0 or above 7 makes the record invalid, because `2 · max_fail` must fit the 4-bit `FAIL_COUNT` (0..15). Linux writes 3 unless configured otherwise.
+- **`build_id_a/b` are informational.** The record is protected by a CRC, not a signature, so nothing may trust them. Stage 1 checks `system_X` against the length and SHA-256 built into its own kernel ([Buildroot](buildroot.md), "System binding").
 - **U-Boot reads** both LEBs and uses the valid copy with the newest `seq`. If neither copy is valid, it boots slot A with reason `no-record`.
 - **Linux writes both copies on every update**, one after the other. The new record gets `seq = newest valid seq + 1`, and both copies get that same record:
   1. the older or invalid copy first (LEB 1 when both are valid with equal `seq`), with `UBI_IOCEBCH`, then read it back and compare;
@@ -1374,6 +1375,7 @@ E11 watchdog at its maximum; bootm 0x48200000
 
 **Linux side.** The kernel forces its own command line, so these are kernel config options:
 - `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`, `CONFIG_WATCHDOG_OPEN_TIMEOUT=120`, `CONFIG_WATCHDOG_NOWAYOUT=y`, `CONFIG_MAGIC_SYSRQ=y`.
+- **Not in place yet:** no config in the repository sets `WATCHDOG_OPEN_TIMEOUT`, and the built kernel has 0, so it feeds the watchdog without a limit until userspace opens it. A kernel that hangs after the probe but before `/init` starts the supervisor, while its timers still run, is then not reset. Setting 120 s also resets the RAM diagnostics, which never open the watchdog (section 3.9), so that needs its own change.
 
 **Design A prerequisites, in place before Phase 3.** echo64's `stage1-init.sh` starts BusyBox `watchdog -T 30 -t 10` unconditionally, that feeder survives `switch_root` ([Buildroot](buildroot.md)), and its rescue path is an endless shell. As they are, an agent crash or a stage-1 rescue shell would keep the watchdog fed forever and never roll back. OpenDot replaces both:
 - **Health-gated watchdog.** Stage 1 starts no other feeder, and `S01watchdog` goes.
@@ -1381,7 +1383,7 @@ E11 watchdog at its maximum; bootm 0x48200000
   - The health supervisor opens `/dev/watchdog` within that window: today stage 1's `opendot-watchdogd`, later the agent. Under `NOWAYOUT`, closing it, crashing or being stopped does not stop the watchdog.
   - It feeds the watchdog only while the board is alive (the predicates below). A lost association, a lost lease or a router outage alone does not stop the feeding, so an access-point outage never counts as a slot failure (issue #15).
   - In a trial, it also stops feeding when the reachability deadline below passes without a remote confirmation.
-- **Stage-1 failure resets at once.** The endless rescue shell goes. When a mount or `switch_root` fails, stage 1 logs to the console and to pstore, then runs `echo b > /proc/sysrq-trigger`. That is an emergency restart without reboot notifiers, so `OD_STATE` keeps `X2`, `S3` or `Y4` and the failure counts in E6. A plain `reboot -f` would run the notifier, write `C0` and turn the failure into a clean end: a committed slot with a broken `system_X` would then boot again forever. Development builds may keep the rescue shell for at most 120 s before the same reset.
+- **Stage-1 failure resets at once.** The endless rescue shell goes. When the slot handoff is invalid, `system_X` does not match the kernel's manifest, or a mount or `switch_root` fails, stage 1 logs to the console and to pstore, then runs `echo b > /proc/sysrq-trigger`. That is an emergency restart without reboot notifiers, so `OD_STATE` keeps `X2`, `S3` or `Y4` and the failure counts in E6. A plain `reboot -f` would run the notifier, write `C0` and turn the failure into a clean end: a committed slot with a broken `system_X` would then boot again forever. Development builds may keep the rescue shell for at most 120 s before the same reset.
 
 **Health predicates.** The supervisor evaluates them every 5 s, from `/proc`, `/sys` and the interface ioctls; none of them asks Home Assistant or the router:
 - **Alive (`L`)**, which feeds the watchdog: `wlan0` exists, a `wpa_supplicant` and a `udhcpc` process are running, and something listens on TCP port 22. Each of these is a process or device on the board, so an access point that is down, out of range or refusing the key leaves `L` true. `L` may be false for at most 180 s after boot (services starting) and later for at most 60 s in a row (a restart of one daemon); past that, the supervisor stops feeding and the 30 s watchdog resets the board as an abnormal end.
@@ -1413,11 +1415,12 @@ E11 watchdog at its maximum; bootm 0x48200000
 
 The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes `/chosen/bootargs` into the FDT, though, and `stage1-init.sh` reads `androidboot.slot_suffix` from `/sys/firmware/devicetree/base/chosen/bootargs` [S]. U-Boot therefore sets both of the following.
 
-- **In `bootargs`:** `androidboot.slot_suffix=_a` or `_b`, for stage 1 as it is today.
+- **In `bootargs`:** `androidboot.slot_suffix=_a` or `_b`. Stage 1 takes the slot from `opendot,slot` and resets if the two disagree.
 - **Boot state nodes:** `ft_board_setup()` first sets `reboot-mode-opendot` and `bootstate` under `/soc/watchdog@10007000` to `okay` when they exist (section 3.10).
 - **`/chosen` properties** (`ft_board_setup()`):
   - `opendot,slot = "a" | "b"`;
   - `opendot,boot-reason = "normal" | "trial" | "key" | "trial-failed" | "trial-load-failed" | "fallback" | "fallback-load-failed" | "manual" | "both-failing" | "no-record"`;
+  - stage 1 starts a system only when `opendot,slot` and `opendot,trial` are both present and valid; it has no default slot except in the development build for the stock loader ([Buildroot](buildroot.md), "System binding");
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`;
   - `opendot,el = <EL>` and `opendot,cntfrq = <Hz>`, the exception level U-Boot ran at and its `CNTFRQ_EL0` (section 3.11; also in `phase3-ram-linux`).
@@ -1429,7 +1432,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 |---|---|---|
 | Trial kernel panics | `panic=5` resets; `OD_STATE` is `Y3` | X boots, reason `trial-failed`; the panic log is in pstore |
 | Kernel hangs before its watchdog driver probes | U-Boot's hardware watchdog fires | same |
-| Userspace never opens the watchdog | the kernel stops feeding after the 120 s open timeout | same |
+| Userspace never opens the watchdog | the kernel stops feeding after the 120 s open timeout (not configured yet, section 5.5) | same |
 | Trial up and locally alive, but nobody can reach it or log in (wrong address, routing, rejected key, broken `dropbear` or shell) | no remote confirmation by 300 s; the supervisor stops feeding, the watchdog resets within 30 s, `OD_STATE` is `Y3` | X, reason `trial-failed`, `FAIL_COUNT` unchanged |
 | Trial confirmed, then never committed | feeding follows `L`; the next orderly reboot writes `C0` | X |
 | Access point or router down during a trial | no confirmation by 300 s | X; the update is retried later, the committed slot is untouched |
@@ -1439,6 +1442,8 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Wi-Fi firmware or driver hangs, the daemons stay up | `L` holds, `N` is lost; after 3600 s the supervisor reboots once, orderly (`C0`) | the same slot boots again, not counted; no second reboot until the network has come back once |
 | Committed slot reaches the network, then dies within 10 minutes, every boot | `N` never holds for 600 s, so `FAIL_COUNT` is not cleared | fallback after `max_fail` boots |
 | `wpa_supplicant`, `udhcpc` or `dropbear` dies and stays dead | `L` false for more than 60 s; no feeding | abnormal end: `X2` → fc + 1, `Y3` → X |
+| Missing, invalid or contradictory slot or trial flag in `/chosen` | stage 1 resets at once through sysrq `b` before it attaches UBI | as the two rows below |
+| `system_X` is not the SquashFS the kernel was built with, or cannot be read in full | stage 1 resets at once through sysrq `b` before it mounts it | as the two rows below |
 | Stage-1 mount or `switch_root` failure in a trial (empty or corrupt `system_Y`) | stage 1 resets at once through sysrq `b`; `OD_STATE` stays `Y3` | X, reason `trial-failed` |
 | Stage-1 mount or `switch_root` failure in a committed boot (corrupt `system_X`) | the same reset; `OD_STATE` stays `X2`, so fc goes up | Y after `max_fail` boots, if `FALLBACK_ALLOWED` and Y `BOOTABLE` |
 | Agent or its health supervisor crashes or hangs | under `NOWAYOUT` the watchdog keeps running unfed and resets the board | counted as abnormal: `X2` → fc + 1; in a trial `Y3` → X |

@@ -13,3 +13,28 @@ endef
 LINUX_POST_EXTRACT_HOOKS += OPENDOT_LINUX_ECHO64_PATCHES
 
 $(LINUX_TARGET_CONFIGURE): | opendot-stage1
+
+OPENDOT_SLOT_POLICY = $(if $(BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER),stock-loader,uboot)
+OPENDOT_STAGE1_SRC = $(BR2_EXTERNAL_OPENDOT_PATH)/board/cannoli/stage1
+
+.PHONY: opendot-bind-system opendot-bind-system-show-depends opendot-bind-system-show-info
+opendot-bind-system: rootfs-squashfs $(LINUX_DIR)/.stamp_images_installed
+	@$(call MESSAGE,"Binding the kernel to rootfs.squashfs")
+	$(EXTRA_ENV) sh $(OPENDOT_STAGE1_SRC)/bind-system.sh $(BINARIES_DIR)/rootfs.squashfs $(OPENDOT_SLOT_POLICY) \
+		$(OPENDOT_STAGE1_DIR)/root $(BINARIES_DIR)/opendot-stage1.list $(BINARIES_DIR)/system-cannoli-base.manifest
+	$(LINUX_MAKE_ENV) $(BR2_MAKE) $(LINUX_MAKE_FLAGS) -C $(LINUX_DIR) $(LINUX_TARGET_NAME)
+	$(call LINUX_INSTALL_IMAGE,$(BINARIES_DIR))
+
+opendot-bind-system-show-depends:
+	@echo rootfs-squashfs linux
+
+opendot-bind-system-show-info:
+	@:
+
+ifeq ($(BR2_PACKAGE_OPENDOT_STAGE1),y)
+TARGETS_ROOTFS += opendot-bind-system
+endif
+
+OPENDOT_BIND_SYSTEM_NAME = opendot-bind-system
+OPENDOT_BIND_SYSTEM_TYPE = rootfs
+OPENDOT_BIND_SYSTEM_DEPENDENCIES = rootfs-squashfs linux

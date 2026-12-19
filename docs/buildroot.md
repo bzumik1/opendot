@@ -7,14 +7,18 @@
 | `cannoli-612-Image` | arm64 Linux 6.12.120 `Image` with the stage-1 initramfs built in (zstd) | the kernel of the `boot_a` image |
 | `mt8519-amazon-cannoli-ro.dtb` | echo64's `mt8519-amazon-cannoli` DTB with every MTD partition `read-only` | the DTB of the `boot_a` image |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
+| `system-cannoli-base.manifest` | length and SHA-256 of that SquashFS and the slot policy, as built into that `Image` | nowhere; for the FIT signer and the checks of an update |
 
-`SHA256SUMS` lists all three. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
+`Image` and SquashFS of one build are a pair: stage 1 in the `Image` starts no other SquashFS (see "System binding"). Install `boot_X` and `system_X` together.
+
+`SHA256SUMS` lists all four. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
 
 Nothing here has run on an Echo yet.
 
 ### The first start on `echo1`
 
 `echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons starts TECHO5:
+- `echo1` needs an image built with `OPENDOT_STOCK_LOADER=1 tools/build-image.sh`; the default image resets in stage 1 under Amazon's loader, because nothing names its slot (see "System binding");
 - stage 1 logs to the kernel log and resets with sysrq `b` on any error (no rescue shell, nothing waits for USB);
 - a supervisor started by stage 1 treats the boot as a trial (the stock loader sets no `/chosen/opendot,trial`): unless Jakub's Mac confirms it over SSH within 300 s (`mkdir -p /run/opendot && : > /run/opendot/reachable`), it stops feeding the hardware watchdog, and the board resets into TECHO5 about 30 s later. It also stops feeding when `wlan0` is gone, `wpa_supplicant` or `udhcpc` has died or nothing listens on TCP port 22 for more than 60 s (180 s after boot); `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
 - a kernel panic resets after 5 s (`panic=5`).
@@ -35,9 +39,9 @@ The build runs in a container (`buildroot/Containerfile`: Ubuntu 24.04 pinned by
 tools/build-image.sh
 ```
 
-It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`.
+It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`. `OPENDOT_STOCK_LOADER=1` makes the development build for Amazon's loader (see "System binding").
 
-A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the three files and `SHA256SUMS` for 14 days.
+A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the four files and `SHA256SUMS` for 14 days.
 
 ### Per-device files
 
@@ -61,16 +65,63 @@ The build then lists them in `/etc/opendot-local` and warns; such an image must 
 
 `post-image.sh` compiles it with plain `dtc` and checks the `amazon,cannoli` compatible, `ubi0` at `<0x340000 0x1fac0000>`, that no partition is writable, and, inside `watchdog@10007000` only, the properties of `reboot-mode-opendot` and `bootstate` including `status = "disabled"` on both, and `mask = <0x0f>` on echo64's `reboot-mode`, so the two `syscon-reboot-mode` writers cannot overlap; it also checks `CONFIG_MAGIC_SYSRQ`, `CONFIG_SYSCON_REBOOT_MODE` and `CONFIG_OPENDOT_BOOTSTATE` in the kernel config.
 
-**Stage 1** (`buildroot/package/opendot-stage1`, sources in `buildroot/board/cannoli/stage1/`). The package builds `opendot-watchdogd` (static) and writes a `gen_init_cpio` list, `opendot-stage1.list`, that the kernel build turns into its built-in initramfs: `/init`, the supervisor, Buildroot's BusyBox with the applets `/init` uses, `ubiattach`, `ubiblock`, the musl loader, the MT7663 firmware and `regulatory.db` (the Wi-Fi and Bluetooth drivers are built in and load firmware before the root file system is mounted), and `/dev/console`. It checks the BusyBox applets and that every binary needs only musl. An order-only rule in `external.mk` builds it before the kernel is configured; after changing it alone, run `make opendot-stage1-rebuild linux-rebuild all`.
+**Stage 1** (`buildroot/package/opendot-stage1`, sources in `buildroot/board/cannoli/stage1/`). The package builds `opendot-watchdogd` (static) and writes a `gen_init_cpio` list, `opendot-stage1.list`, that the kernel build turns into its built-in initramfs: `/init`, the supervisor, Buildroot's BusyBox with the applets `/init` uses, `ubiattach`, `ubiblock`, the musl loader, the MT7663 firmware and `regulatory.db` (the Wi-Fi and Bluetooth drivers are built in and load firmware before the root file system is mounted), and `/dev/console`. It checks the BusyBox applets and that every binary needs only musl. An order-only rule in `external.mk` builds it before the kernel is configured; after changing it alone, run `make opendot-stage1-rebuild linux-rebuild all`. The `Image` is only complete after `all`, which binds it to the SquashFS; a kernel from `linux-rebuild` alone may hold no manifest or an old one.
 
 `/init` mounts `/proc`, `/sys` and `/dev`, starts `opendot-watchdogd`, then:
-1. finds the `ubi0` MTD partition and refuses to go on if the kernel reports it writable, attaches UBI with `ubiattach` and checks that UBI is in read-only mode;
-2. uses `system_b` when `/chosen/opendot,slot` (a string mainline U-Boot sets) is `b`, `system_a` when it is `a`, absent or anything else (so under the stock loader it is always `system_a`), makes it a block device with `ubiblock` and mounts the SquashFS read-only under a tmpfs overlay;
-3. mounts `ubi0:userdata` read-only and copies, with `umask 077`, TECHO5's `wpa_supplicant.conf` (`/data/techo5-linux/`, else Fire OS's `/data/misc/wifi/`) to `/etc/wpa_supplicant/` (0600), the keys from `/data/misc/echolocal/ssh/authorized_keys`, `/data/techo5-linux/authorized_keys` and `/data/techo5-linux/ssh/authorized_keys` merged with the image's own into `/root/.ssh/authorized_keys` (0600, folder 0700), TECHO5's Dropbear host key `/data/techo5-linux/dropbear/dropbear_ed25519_host_key` (0600) and TECHO5's kept Wi-Fi address `/data/techo5-linux/wlan-mac`; symbolic links are not followed; then unmounts `userdata`;
-4. resets if there is no Wi-Fi configuration or no `authorized_keys` at all, since the system could not be reached;
-5. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
+1. reads its system manifest and chooses the slot from `/chosen` (see "System binding");
+2. finds the `ubi0` MTD partition and refuses to go on if the kernel reports it writable, attaches UBI with `ubiattach` and checks that UBI is in read-only mode;
+3. finds the one volume named `system_<slot>`, checks its state and size, makes it a block device with `ubiblock`, checks its SHA-256 against the manifest, and only then mounts the SquashFS read-only under a tmpfs overlay;
+4. mounts `ubi0:userdata` read-only and copies, with `umask 077`, TECHO5's `wpa_supplicant.conf` (`/data/techo5-linux/`, else Fire OS's `/data/misc/wifi/`) to `/etc/wpa_supplicant/` (0600), the keys from `/data/misc/echolocal/ssh/authorized_keys`, `/data/techo5-linux/authorized_keys` and `/data/techo5-linux/ssh/authorized_keys` merged with the image's own into `/root/.ssh/authorized_keys` (0600, folder 0700), TECHO5's Dropbear host key `/data/techo5-linux/dropbear/dropbear_ed25519_host_key` (0600) and TECHO5's kept Wi-Fi address `/data/techo5-linux/wlan-mac`; symbolic links are not followed; then unmounts `userdata`;
+5. resets if there is no Wi-Fi configuration or no `authorized_keys` at all, since the system could not be reached;
+6. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
 
 Any failed step is logged to `/dev/kmsg` and followed by `echo b > /proc/sysrq-trigger` (mounting `/proc` first if it is missing), with `reboot -f` only if that returns. sysrq `b` is an emergency restart that runs no reboot notifiers, so `reboot-mode-opendot` does not write a clean `OD_STATE` and mainline U-Boot counts the failure; `reboot -f` would. The `reboot -f` is only a last resort for a failed write to `/proc/sysrq-trigger`, which `post-image.sh` makes unlikely by requiring `CONFIG_MAGIC_SYSRQ=y`. Nothing is written to `/data`. If `userdata` does not mount, the image's own settings (`local/`) are used.
+
+### System binding
+
+A signature on the FIT covers the kernel, its built-in initramfs and the DTB, not `system_X`. The initramfs therefore carries the expected length and SHA-256 of the SquashFS in `/etc/opendot/system.manifest`:
+
+```
+format 1
+slot-policy uboot
+bytes 6520832
+sha256 <64 hex digits>
+```
+
+Nothing that stage 1 reads from NAND or from `/chosen` can change these values. In particular it does not use `build_id_a/b` of the `cache` record, which is not signed. The binding is only as strong as the check of the FIT: until U-Boot verifies a signature (issue #21) it catches corruption and mismatched pairs, not an attacker who can also write `boot_X`.
+
+**Build.** The SquashFS does not contain the kernel, so the order is: kernel (its manifest says `unbound`, and stage 1 resets on it), root file system, manifest, kernel again. `opendot-bind-system` in `external.mk` is the last file-system target of `make all`. It runs `bind-system.sh`, which writes the manifest into the staged initramfs and touches the list when it changed, and repeats the kernel's `Image` step, which rebuilds only the initramfs and the link. `post-image.sh` then runs `check-binding.sh`: it cuts the initramfs out of the final `Image` at `__initramfs_start`, unpacks the manifest and compares it with one computed afresh from the final SquashFS, so a kernel bound to another build or to none fails the build. `system-manifest.sh` accepts only a SquashFS padded to 4096 bytes whose superblock length matches the file.
+
+**Slot.** With `slot-policy uboot`, the default, stage 1 resets unless all of this holds:
+- `/chosen/opendot,slot` is exactly `a` or `b` with its terminating NUL;
+- `/chosen/opendot,trial` is exactly one cell, 0 or 1. OpenDot's U-Boot always sets it with the slot; the RAM diagnostics command `oem board:ab-chosen` sets a slot without it, so that handoff never starts a NAND system (the diagnostic FIT replaces `/init` and never gets here);
+- `/chosen/bootargs`, when present, holds at most one `androidboot.slot_suffix`, and it names the same slot.
+
+There is no default slot. `slot-policy stock-loader` is the development build for `echo1` under Amazon's loader (`BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER`, or `OPENDOT_STOCK_LOADER=1` for `tools/build-image.sh`). It starts `system_a` only when `/chosen` has no `opendot,*` property at all and the suffix, if any, is `_a`; with any `opendot,*` property the rules above apply. The SHA-256 check is the same. Such a build must never be signed for a production slot; the `slot-policy` line of `system-cannoli-base.manifest` is there for the signer to refuse it.
+
+**Volume.** Checked before the first read, from `/sys/class/ubi/ubi0/ubi0_N/`:
+
+| State | Linux 6.12 behaviour [S] | Stage 1 |
+|---|---|---|
+| `upd_marker` 1 (interrupted `ubiupdatevol`) | reads fail with `EBADF` | resets |
+| static volume | `data_bytes` is the exact written length; the first open checks every LEB's CRC and sets `corrupted`, but still succeeds | length must be equal; `corrupted` must be 0; the SHA-256 decides |
+| dynamic volume | `data_bytes` is the whole capacity; no data CRC; unmapped LEBs read as `0xFF` | capacity must be at least the length; the SHA-256 decides |
+| two volumes with the name, or none | | resets |
+
+It then reads exactly `bytes` from `/dev/ubiblock0_N` in 4096-byte blocks. Padding inside the file is part of the hash. Whatever follows in a dynamic volume is neither hashed nor used: SquashFS does not read past its superblock length. An uncorrectable ECC error, a short device or a failed `dd` gives a shorter stream and so a wrong hash; the `dd` error goes to the kernel log. There is no retry within a boot.
+
+**When the check fails**, stage 1 resets through sysrq `b` like for any other error, before it mounts anything from NAND: a trial returns to the committed slot, and a committed slot counts towards `max_fail`. If both slots fail, U-Boot's both-failing rule applies (`docs/mainline-uboot.md` section 5.5). If a read hangs instead, the supervisor, started before the check, stops feeding at 180 s of uptime because Wi-Fi and SSH never came up, and the timer resets the board within about 30 s more.
+
+**Time.** The check runs after `opendot-watchdogd` has set its 30 s timeout and feeds it, so it does not use up U-Boot's 15 s, which end when `mtk_wdt` probes (0.62 s of kernel time on the test unit). It does delay Wi-Fi and SSH, and counts against the 180 s grace period and the 300 s trial deadline. Reading and hashing 6.5 MB on the MT8519 has not been measured; BusyBox 1.37.0 hashes in plain C there (its SHA-256 acceleration is x86 only).
+
+**What it does not cover.**
+- SquashFS reads from NAND again after the check. Data that changes later (a block that decays, or an attacker on the SPI bus) is not caught by the hash, only by ECC and the decompressor. `dm-verity` would check every read; it needs a hash tree, `CONFIG_DM_VERITY` and a root hash in the same manifest.
+- `userdata` is not signed. Wi-Fi settings, the Dropbear host key and `authorized_keys` come from it after the check, so whoever can write `userdata` can add an SSH key.
+- UBI's own headers and volume table are parsed by the kernel before any check.
+- An older `boot_X` and `system_X` pair, correctly signed, still starts; there is no rollback protection here.
+- Every boot reads the whole SquashFS once more. UBI is read-only, so a block with correctable bit flips is reported but never moved. The extra reads are small next to what read-disturb limits usually are, but the limit of this NAND and its bit-flip trend are not known.
+
+**Tests.** `tools/test-rootfs-binding.sh init` runs the real `/init` in a `bwrap` sandbox on files in place of the volumes, with stubs for `mount`, `ubiattach`, `ubiblock`, `switch_root`, `reboot` and the supervisor: both slots, a bad or missing slot or trial flag, a swapped, changed, short or erased system, read errors, volume states and manifests. Each refusal must end in sysrq `b` with nothing mounted from NAND, and each start must hash before the mount. `tools/test-rootfs-binding.sh build` tests the three build scripts. `REAL_SQFS` and `REAL_MANIFEST` put a built pair in place of the synthetic one. The `rootfs-binding` CI job runs both.
 
 **Read-only UBI.** With `ubi0` read-only in the DTB, the MTD partition has no `MTD_WRITEABLE` flag and UBI attaches in read-only mode, so neither OpenDot nor a bug in the new kernel's UBI, UBIFS or SPI-NAND code can change TECHO5's volumes: UBI does no wear-levelling, scrubbing or erasing and UBIFS does no journal replay to flash. `ubiblock` and a read-only SquashFS work on top of that, and UBIFS mounts read-only. The cost: UBI cannot move data off a block with correctable bit flips, and an unclean `userdata` is mounted from its in-memory replay only.
 
@@ -99,12 +150,12 @@ From the Prodesk build of this revision (no `local/`):
 
 | File | Bytes | Limit |
 |---|---|---|
-| `cannoli-612-Image` | 11 251 720 (built-in stage-1 initramfs: 2 437 120 as cpio, 1 397 084 as zstd) | together with the DTB and the `boot_a` packaging, 12 697 600 (what the loader reads) |
-| `mt8519-amazon-cannoli-ro.dtb` | 23 687 | |
-| `Image` + DTB | 11 275 407 | 1 422 193 bytes left for the packaging |
-| `system-cannoli-base.sqfs` | 6 512 640 | 25 165 824 (24 MiB, staged in TECHO5's `/tmp`) |
+| `cannoli-612-Image` | 11 317 256 (built-in stage-1 initramfs: 2 593 792 as cpio, 1 425 048 as zstd) | together with the DTB and the `boot_a` packaging, 12 697 600 (what the loader reads) |
+| `mt8519-amazon-cannoli-ro.dtb` | 24 009 | |
+| `Image` + DTB | 11 341 265 | 1 356 335 bytes left for the packaging |
+| `system-cannoli-base.sqfs` | 6 520 832 | 25 165 824 (24 MiB, staged in TECHO5's `/tmp`) |
 
-A clean build (`out/build` removed, downloads kept) took 9 minutes. Two rebuilds of stage 1 and the kernel in a row gave the same `cannoli-612-Image` byte for byte; the kernel takes its file times from `KBUILD_BUILD_TIMESTAMP`. The largest parts of the root file system are OpenSSL's `libcrypto` and `libssl` (about 6.7 MB unpacked, for WPA3 in `wpa_supplicant`), `wpa_supplicant`, `libasound` and BusyBox. `post-build.sh` removes the toolchain's `libstdc++` and `libgomp` when no installed binary needs them, and `alsamixer` is off so ncurses stays out.
+A clean build (`out/build` removed, downloads kept) took 9 minutes. Two rebuilds of stage 1 and the kernel in a row gave the same `cannoli-612-Image` byte for byte, and so does a repeated `make all`. A clean build and a later rebuild of stage 1 alone differ (11 317 256 and 11 251 720 bytes): the first takes BusyBox, the mtd tools and musl from `target/` before Buildroot strips it, the second after. Both carry the same system manifest. Sign the `Image` of a clean build; the kernel takes its file times from `KBUILD_BUILD_TIMESTAMP`. The largest parts of the root file system are OpenSSL's `libcrypto` and `libssl` (about 6.7 MB unpacked, for WPA3 in `wpa_supplicant`), `wpa_supplicant`, `libasound` and BusyBox. `post-build.sh` removes the toolchain's `libstdc++` and `libgomp` when no installed binary needs them, and `alsamixer` is off so ncurses stays out.
 
 ## Verified by echo64 and unverified here
 
@@ -122,6 +173,7 @@ Not verified for OpenDot:
 - TECHO5's `wpa_supplicant.conf` through `S41wifi`'s filter, and Fire OS's Android one as the fallback (an Android `network` block may carry keys this `wpa_supplicant` rejects).
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's, and Bootlin's GCC 14 for the kernel in place of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init after stage 1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
+- The SHA-256 check of `system_X` on the board: how long it takes, and the resets after a wrong hash, an ECC error and a read that hangs. Also the count of corrected bit flips over many boots.
 - Dropbear with TECHO5's host key and keys.
 - `reboot-mode-opendot` writes `0xC0` (`0xC1` for `reboot bootloader`) into `NONRST_REG2` [15:8] at every orderly reboot, also under the stock loader on `echo1`. That BL2 and Amazon's loader ignore those bits is assumed, not measured (`docs/mainline-uboot.md` section 5.4).
 - `opendot-bootstate` and the sysrq reset on the real board.

@@ -9,9 +9,9 @@ LIST=$4
 STRIP=$5
 ROOT=$SRC/root
 
-BIN_APPLETS="sh awk cat chmod dirname grep mkdir mount mv rm sleep sort umount usleep"
+BIN_APPLETS="sh awk cat chmod dd dirname grep mkdir mount mv rm sha256sum sleep sort tr umount usleep"
 SBIN_APPLETS="reboot switch_root"
-DIRS="/bin /sbin /usr /usr/sbin /lib /lib/firmware /lib/firmware/mediatek /dev /proc /sys /run /mnt /mnt/lower /mnt/overlay /mnt/data /newroot"
+DIRS="/bin /sbin /etc /etc/opendot /usr /usr/sbin /lib /lib/firmware /lib/firmware/mediatek /dev /proc /sys /run /mnt /mnt/lower /mnt/overlay /mnt/data /newroot"
 FIRMWARE="mediatek/mt7663pr2h.bin mediatek/mt7663_n9_v3.bin regulatory.db regulatory.db.p7s"
 
 fail() {
@@ -42,6 +42,7 @@ is_static "$SRC/opendot-watchdogd" || fail "opendot-watchdogd is not static"
 
 rm -rf "$ROOT"
 mkdir -p "$ROOT"
+echo unbound > "$SRC/system.manifest"
 {
 	for dir in $DIRS; do
 		echo "dir $dir 0755 0 0"
@@ -50,6 +51,7 @@ mkdir -p "$ROOT"
 	echo "nod /dev/console 0600 0 0 c 5 1"
 	echo "nod /dev/null 0666 0 0 c 1 3"
 	stage "$SRC/init" /init 0755
+	stage "$SRC/system.manifest" /etc/opendot/system.manifest 0644
 	stage "$SRC/opendot-watchdogd" /sbin/opendot-watchdogd 0755
 	stage "$TARGET/bin/busybox" /bin/busybox 0755
 	stage "$TARGET/lib/ld-musl-aarch64.so.1" /lib/ld-musl-aarch64.so.1 0755
