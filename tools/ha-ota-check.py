@@ -173,6 +173,16 @@ class Lab:
     def record_faults_left(self, name):
         return (self.root / name / "record-faults").read_text()
 
+    def supervisor_fault(self, name, text):
+        self.replace(name, "supervisor-fault", text)
+
+    def supervisor_fault_left(self, name):
+        return (self.root / name / "supervisor-fault").read_text()
+
+    def trials(self, name):
+        path = self.root / name / "trials"
+        return path.read_text().splitlines() if path.exists() else []
+
     def boots(self, name):
         return int((self.root / name / "boots").read_text() or 0)
 
@@ -640,7 +650,8 @@ async def unclear(home):
 
     target = home.other()
     before, committed = len(lab.attempts()), lab.committed()
-    lab.conditions("one", commit_limit="never")
+    trials = len(lab.trials("one"))
+    lab.conditions("one", speed="20")
     lab.record_faults("one", "commit 9 4 write-fails\n")
     waiting = await opened(target)
     await home.until(lambda: home.state().attributes["record_undecided"], "the entity shows an undecided record")
@@ -649,12 +660,56 @@ async def unclear(home):
     check(attributes["committed"] is False and attributes["in_progress"] and lab.committed() == committed,
           "one new copy is neither committed nor failed while the device runs")
     check(lab.record_faults_left("one") == "commit 8 4 write-fails\n", "and the commit is not written again")
-    lab.conditions("one", commit_limit="1")
+    lab.conditions("one", speed="300")
     await waiting
     home.runs(target)
     check(len(lab.attempts()) == before + 1 and home.state().attributes["record_undecided"] is False,
           "the repair at the next boot decides it")
-    lab.conditions("one", commit_limit="120")
+    check(lab.trials("one")[trials:] == [f"boot {lab.boots('one') - 1} uptime 925.00 fed 895.00 committed no"],
+          "which the supervisor forced by ending the trial at 900 s")
+    lab.record_faults("one", "")
+    lab.conditions("one", speed="100")
+
+    for agent, speed, want in (("no", "100", "Agent"), ("841", "30", "TooLittleTime")):
+        target, running = home.other(), home.state().attributes["installed_version"]
+        before, committed, trials = len(lab.attempts()), lab.committed(), len(lab.trials("one"))
+        lab.conditions("one", agent=agent, speed=speed)
+        waiting = await background(home.fails("trial_failed", "install", version=target))
+        await home.until(lambda: want in (home.state().attributes["note"] or ""), f"the commit is refused: {want}")
+        await waiting
+        await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
+        check(lab.trials("one")[trials:][0].endswith(" uptime 925.00 fed 895.00 committed no"),
+              "the supervisor fed a confirmed trial up to 895 s and not at 900 s")
+        check(len(lab.attempts()) == before + 1 and lab.committed() == committed, "and nothing was committed")
+        lab.conditions("one", agent="yes", speed="100")
+        await home.call("allow_retry", version=target)
+
+    for fault, count, restarts in (("lose-reply committed", 2, 0), ("lose-request committed", 1000000, 1)):
+        target = home.other()
+        before, committed, trials = len(lab.attempts()), lab.committed(), len(lab.trials("one"))
+        left = home.state().attributes["boot_reason"] == "trial"
+        boots = lab.boots("one") + left
+        lab.conditions("one", speed="20")
+        lab.supervisor_fault("one", f"{fault} {count}")
+        await home.call("install", version=target)
+        home.runs(target)
+        check(lab.boots("one") == boots + 1, f"{fault}: committed in the boot of the trial, after {int(left)} restarts out of an older one")
+        reason = home.state().attributes["boot_reason"]
+        lab.conditions("one", speed="300")
+        await home.until(lambda: len(lab.trials("one")) > trials, f"{fault}: the trial ends")
+        await home.until(lambda: lab.boots("one") == boots + 1 + restarts, f"{restarts} restarts follow")
+        if restarts:
+            await home.until(lambda: home.state().attributes["boot_reason"] != reason, "the next boot is seen")
+            check(lab.trials("one")[trials].endswith(" fed 895.00 committed yes"), "ended by the supervisor at 900 s")
+            check(lab.supervisor_fault_left("one") != f"{fault} {count}", "and no message was heard")
+        else:
+            check(lab.trials("one")[trials].endswith(" committed yes"), "the message was sent again in the same boot")
+            check(lab.supervisor_fault_left("one") == f"{fault} 0", "after every lost answer")
+        home.runs(target)
+        check(len(lab.attempts()) == before + 1 and lab.committed() == committed + 1,
+              f"{fault}: one attempt and one commit")
+        lab.supervisor_fault("one", f"{fault} 0")
+        lab.conditions("one", speed="100")
 
     target, running = home.other(), home.state().attributes["installed_version"]
     before = lab.attempts()
@@ -1004,6 +1059,8 @@ async def scenario(root, mode):
             lab.start(name)
         await home.start()
         check(__version__ == "2026.12.2", f"Home Assistant Core {__version__}")
+        promoted, = await websocket(home, {"type": "http/config/promote"})
+        check(promoted["success"], "the HTTP configuration is confirmed, so Home Assistant does not restart itself")
         result = await home.add_entry()
         check(result["errors"] == {"base": "cannot_connect"}, "the flow reports a missing controller")
         home.hass.config_entries.flow.async_abort(result["flow_id"])

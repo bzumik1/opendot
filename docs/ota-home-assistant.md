@@ -102,13 +102,13 @@ The list and the store appear together under the new name, by one rename, after 
 | Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The device trusts only its `approved` |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
 | `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
-| The supervisor's decisions and its report: `opendot-watchdogd.c` itself, read by `SupervisorReport` | What the supervisor sees: its clock, watchdog, interface, processes and `R` come from the file `conditions` |
+| The supervisor's decisions, its report and its live consent: `opendot-watchdogd.c` itself, read by `SupervisorReport` and asked through `SupervisorSocket` | What the supervisor sees: its clock, watchdog, interface, processes and `R` come from the file `conditions` |
 | | stage1, the kernel and the booted system. The images never run; `good`, `unhealthy` (the agent does not come up) or `crashing` is set per build in `behaviours` |
 | | The binding of a FIT to its system on the device. It comes from `approved`, where it was checked against the initramfs; the device does not unpack the FIT to read it. On an Echo stage1 checks it at boot, which does not run here |
 
 ### Health in the simulator
 
-No health value is fixed in the code. In a trial boot the device starts the supervisor in a directory of its own, hands it `/chosen` and `boot_id` of that boot, and gives `commit_trial` the report that the supervisor wrote. The file `conditions` in the device's directory sets the inputs and can be replaced (by rename) while the device runs:
+No health value is fixed in the code. In a trial boot the device starts the supervisor in a directory of its own, hands it `/chosen` and `boot_id` of that boot, gives `commit_trial` the report that the supervisor wrote, and asks it for consent as a real updater would. The file `conditions` in the device's directory sets the inputs and can be replaced (by rename) while the device runs:
 
 | Line | Values, default first | Where it goes |
 |---|---|---|
@@ -118,17 +118,19 @@ No health value is fixed in the code. In a trial boot the device starts the supe
 | `keepalive-errno` | `0`, an errno | the answer of the watchdog driver |
 | `supervisor` | `running`, `stalled` | a stalled one gets no more rounds, so its report ages |
 | `reachable` | `20`, seconds of uptime, `never` | when `R` (`/run/opendot/reachable`) is created; only while link, address and `sshd` are there |
-| `boot-completed`, `agent` | `yes`, `no` | the two plain values of `LocalHealth` |
-| `commit-limit` | `120`, seconds after `R`, `never` | the simulator's own end of a confirmed trial, see below |
+| `boot-completed` | `yes`, `no` | a plain value of `LocalHealth` |
+| `agent` | `yes`, `no`, or the second of uptime from which it is up | the other plain value; a number delays the commit to an exact time |
 | `speed` | `100`, 1 to 1000 | simulated seconds per real second |
 
-The simulated clock moves at most one supervisor round (5 s) at a time, so a busy host slows a trial down and does not skip a check. The trial ends when the supervisor calls `reboot` or when the last accepted keepalive is 30 s old.
+The simulated clock stops at every supervisor round (5 s), so a busy host slows a trial down and does not skip a check. The confirmation, the report, the live question and the commit use the same simulated time as the C code, so their limits (60 s, 8 s, 840 s) are measured on one clock. Two things are simplified: reading and writing the record takes no simulated time, and an answer arrives in the simulated second of its round. A trial ends only when the supervisor calls `reboot` or when the last accepted keepalive is 30 s old.
 
-**The gap after `R`.** The supervisor limits only the time until `R`. Once `R` is latched in time, it feeds for as long as the system is locally alive, so a trial that is confirmed over SSH but never committed would last without an end. With `commit-limit never` the simulator shows exactly that. `commit-limit` is a stand-in **of the simulator**, not a property of a device, and no test of it is evidence for the supervisor.
+**The limits are the supervisor's own.** The simulator adds none. `R` must be there before 300 s. `commit_trial` refuses from just after 840 s of uptime (`TooLittleTime`). A confirmed trial that is not committed is fed last at 895 s and reset by the hardware timeout at 925 s, whatever the reason the commit is missing.
 
-That limit and the freshness of the report are being changed separately, in the supervisor itself. Nothing of it is anticipated here. All that the simulator knows about the supervisor's files, rounds and events is in `ota-sim/src/supervision.rs`; with the new supervisor, `Supervision::ended` drops the stand-in, `commit-limit` disappears from `conditions.rs`, and `read` follows the new contract of `SupervisorReport`.
+**The socket.** The supervisor listens on an abstract datagram socket. On a device its name is fixed; in the simulator each boot of each simulated device gets a random one, so parallel runs on one host cannot reach each other or a real supervisor.
 
-Committed and fallback boots run without the supervisor in the simulator. Its behaviour there is covered by `bootctl/tests/supervisor.rs`.
+**After the commit** the device must tell the supervisor (`committed`), or it stops feeding at 900 s and the board resets into the slot that was just committed. The device does it in the order that [bootctl.md](bootctl.md) asks for: `repair`, then `settle_trial`, and only then anything else. It repeats this until the supervisor has answered. Once it has, the simulator stops the supervisor, so a settled boot runs without one, like every committed and fallback boot here. Its behaviour there is covered by `bootctl/tests`.
+
+Two more files in the device's directory belong to this. `supervisor-fault` holds `lose-request|lose-reply check|committed N` and loses the next `N` messages of that kind. `trials` is written by the simulator, one line per finished trial: `boot 2 uptime 925.00 fed 895.00 committed no`.
 
 ## When the result of a commit is unclear
 
@@ -137,7 +139,8 @@ A commit writes two copies of the record. The device can lose its power between 
 - **`Committed` needs two copies that were read, are valid and identical, and name the running slot.** The device says so in a signed statement with a fresh nonce. A missing answer, the newest copy alone or an earlier statement is never enough.
 - **`Failed` needs a decided record too.** While the copies differ or one cannot be read, the job stays open with `commit_undecided` in `note`, and `record_undecided` is true in the entity.
 - **Nothing is repeated blindly.** A device writes the commit at most once per boot, whatever confirmations arrive. The controller orders one trial per attempt and after an unclear answer only asks for a statement.
-- **The device repairs first.** `repair` runs in every boot before any statement, and after an uncertain error before any other operation. Its write is tried once per boot.
+- **The device repairs first.** `repair` runs in every boot before any statement, and after an uncertain error before any other operation. Its write is tried once per boot. In a trial boot `settle_trial` follows, so a commit that turns out to be complete also lifts the supervisor's 900 s limit.
+- **A lost `committed` is not a failed commit.** Both copies are on the flash before the message is sent. If it or its answer is lost, the device sends it again and writes nothing. If the supervisor never hears of it, it stops feeding at 900 s; the board resets, starts the committed slot and stays there: no second trial and no second commit. The status shows the build as committed all the time.
 - **One extra restart is possible.** When both copies name the new slot but the old one runs, because U-Boot could not read the newer copy, the controller orders an orderly reboot into the committed slot (`committed_slot_not_running` in `note`). This is not a trial, and it is done only for the boot reasons `normal`, `trial-failed` and `trial-load-failed`.
 - **An unclear record before a trial** (`begin_update` or `mark_installed`) ends in `transfer_unknown`. Nothing is sent again and no trial is ordered. The active pair is never written.
 
@@ -151,7 +154,7 @@ A commit writes two copies of the record. The device can lose its power between 
 
 A record that stays undecided needs a restart of the device. Nothing restarts it from afar for that reason alone: a job waits, and the operator may `abandon` it, which counts as a failed trial even if the repair later finds the new build committed. A new request ends with `device_undecided`.
 
-To reproduce the cases, `record-faults` in the device's directory holds lines `STAGE TIMES OPERATION FAULT`. The stages are `boot` (U-Boot's reading), `repair`, `commit`, `statement`, `begin` and `mark`; the operation counts the reads and writes of copies from the start of the stage; the faults are `cut-before`, `cut-torn`, `cut-after`, `write-fails`, `write-fails-landed`, `write-lands-corrupt`, `read-fails` and `read-corrupt`. After a cut the process ends, and starting it again is the power coming back. `TIMES` goes down only when the operation was reached, so the rest shows how often a commit was really tried.
+To reproduce the cases, `record-faults` in the device's directory holds lines `STAGE TIMES OPERATION FAULT`. The stages are `boot` (U-Boot's reading), `repair`, `commit`, `settle` (`settle_trial`, which only reads), `statement`, `begin` and `mark`; the operation counts the reads and writes of copies from the start of the stage; the faults are `cut-before`, `cut-torn`, `cut-after`, `write-fails`, `write-fails-landed`, `write-lands-corrupt`, `read-fails` and `read-corrupt`. After a cut the process ends, and starting it again is the power coming back. `TIMES` goes down only when the operation was reached, so the rest shows how often a commit was really tried.
 
 ## Approval is not evidence
 
@@ -265,13 +268,15 @@ Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab`
 
 ## Results
 
-One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script), both parts merged and the real supervisor in every trial:
+One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script), with the merged supervisor and its live consent in every trial:
 
-- 285 checks passed before the restart of Home Assistant and 19 after it, in 5 min 20 s. Among them are four trials refused for `R`, `sshd`, the agent and the boot (one each), and the unclear commits: power lost in the first copy, after it, and after both copies before the answer, the last also with the controller killed; a failed second write while the device runs on; and a copy that cannot be read. Each is one attempt with one commit, and after the cuts the old pair has the same hashes and modification times.
+- 317 checks passed before the restart of Home Assistant and 19 after it, in 6 min 56 s. Among them are four trials refused for `R`, `sshd`, the agent and the boot (one each), and the unclear commits: power lost in the first copy, after it, and after both copies before the answer, the last also with the controller killed; a failed second write while the device runs on; and a copy that cannot be read. Each is one attempt with one commit, and after the cuts the old pair has the same hashes and modification times.
+- The supervisor's limits: a confirmed trial without an agent, and one whose agent comes up at 841 s (`TooLittleTime`), are both fed last at 895 s, end at 925 s without a commit and fall back. A trial with an undecided record ends the same way, and the repair in the next boot decides it.
+- A lost `committed`: with two lost answers the device sends it again in the same boot and no restart follows. With every request lost, the supervisor stops feeding at 900 s and the board starts again in the committed slot. Both are one attempt and one commit.
 - The others cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
 - Also covered is a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
 - The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
-- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
+- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating.
 
 `test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, and 26 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, and another `fit_check_sign`.
 
@@ -285,16 +290,19 @@ The run `real` on the same day, with that package (two FITs of 11,361,354 B, sys
 - A lost request and a lost answer, one byte changed while writing either part, a trial without its confirmation, and two FITs swapped in the controller.
 - Peak resident memory at the end of the run: 1,668 kB for the controller and 1,512 kB for the device.
 
-The Rust tests of the simulator (`ota-sim/tests/control/`, 32 tests) go through the same controller and device processes without Home Assistant. `unclear.rs` cuts the power at nine points of the commit, with a restart of the controller each time, and adds failed, damaged and unreadable copies in the commit, the repair, U-Boot's reading, the statement and around the transfer. It also cuts the power at nine points each of `begin_update` and `mark_installed`, restarts controller and device, and checks that the copies agree, that neither slot changed, that nothing was sent or tried, and that a new request succeeds. `health.rs` changes each input of the supervisor. They also repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
+The Rust tests of the simulator (`ota-sim/tests/control/`, 39 tests, 4 minutes) go through the same controller and device processes without Home Assistant. `unclear.rs` cuts the power at nine points of the commit, with a restart of the controller each time, and adds failed, damaged and unreadable copies in the commit, the repair, U-Boot's reading, the statement and around the transfer. It also cuts the power at nine points each of `begin_update` and `mark_installed`, restarts controller and device, and checks that the copies agree, that neither slot changed, that nothing was sent or tried, and that a new request succeeds. `health.rs` changes each input of the supervisor and checks both sides of its limits: a consent at 840 s commits, at 841 s it is refused. `settle.rs` loses requests and answers of both messages, lets unclear commits be repaired and settled in the same boot, cuts the power before the supervisor was told, and checks that two devices use two sockets. They also repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
 
 The 50 rounds move small files between simulated slots, and `real` moves real ones between regular files. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
+
+Home Assistant takes back a new HTTP configuration and restarts after 5 minutes unless an administrator confirms it. The script confirms its own (`http/config/promote`), because a run now takes longer than that.
 
 Home Assistant's own `analytics` and `marketplace` log errors in this container because it has no network. Its warnings about blocking calls come from the test script.
 
 ## Remaining limitations
 
 - **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e`, which is merged here but not deployed on any device. Without it no real trial can be confirmed, by design.
-- **End of a confirmed trial.** After `R` the supervisor sets no limit for the commit; the simulator's `commit-limit` only stands in for it (see [The gap after `R`](#health-in-the-simulator)).
+- **End of a confirmed trial.** The limit of 840 s is in `bootctl`, the one of 900 s in the real supervisor source, here built for the host with a simulated clock and watchdog (see [Health in the simulator](#health-in-the-simulator)). That the MT8519 resets 30 s after the last keepalive, and how long the two copies take on NAND, was not measured here.
+- **Supervisor after the commit.** The simulator stops it once `committed` is answered. What it does later in that boot is tested only in `bootctl/tests`.
 - **Both readers miss the only new copy.** If the commit stopped after its first copy and then neither U-Boot nor Linux can read that copy, `repair` restores the old record. The trial counts as failed although it was confirmed. The old build runs, and the operator must allow a retry.
 - **Signature of the FIT.** The device trusts its list. Whoever can write `approved` on the device, or run the approval with another certificate, can approve anything. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
 - **One system for two builds.** The boot record names a build by its system only, so it cannot tell apart two builds that share a SquashFS; the FIT's hash in the signed statement and in the full readback does. The approval does not refuse such a pair of builds. The `real` run now uses two systems, so it no longer covers this case with real files.
