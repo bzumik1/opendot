@@ -3,6 +3,7 @@ use crate::frame::{FULL_SCALE, Layout};
 use crate::hardware::HardwareReading;
 use crate::mute::{Gate, Policy};
 use crate::timeline::{Anchor, TimedReading};
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
@@ -117,6 +118,10 @@ impl Pipeline {
 
     pub fn gate(&self) -> &Gate {
         &self.gate
+    }
+
+    pub fn limit_events(&mut self, limit: NonZeroUsize) {
+        self.gate.limit_events(limit);
     }
 
     pub fn microphone_delay_frames(&self) -> usize {

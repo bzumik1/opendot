@@ -3,7 +3,7 @@ mod input;
 pub mod simulation;
 mod tap;
 
-pub use input::{Captured, Input, MAX_LATENCY_MS, Reason, SimulatedSwitch, State};
+pub use input::{Captured, EVENTS_KEPT, Input, MAX_LATENCY_MS, Reason, SimulatedSwitch, State};
 pub use micprobe::{mute::Policy, mute_sensor::Polarity};
 pub use tap::{CAPACITY, Capture, Read, Session, Tap, pcm};
 

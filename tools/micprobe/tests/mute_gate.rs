@@ -5,6 +5,7 @@ use micprobe::frame::{Layout, Sku};
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
 use micprobe::mute_sensor::bit;
 use micprobe::synth::{Rng, Scene, render};
+use std::num::NonZeroUsize;
 
 fn policy() -> Policy {
     Policy::synthetic(96_000)
@@ -207,4 +208,86 @@ fn random_readings_never_release_audio_captured_while_not_safely_open() {
             "released {src} across a non-unmuted reading"
         );
     }
+}
+
+fn cycles(g: &mut Gate, count: usize) {
+    let block = 960;
+    let live: Vec<Vec<i32>> = (0..6)
+        .map(|c| (0..block).map(|i| ((i * 7 + c) % 251) as i32 + 1).collect())
+        .collect();
+    let silent = vec![vec![0; block]; 6];
+    for cycle in 0..count {
+        for _ in 0..30 {
+            let mut b = live.clone();
+            step(g, Some(MuteReading::Unmuted), &mut b);
+        }
+        if cycle % 3 == 0 {
+            for _ in 0..8 {
+                let mut b = silent.clone();
+                step(g, Some(MuteReading::Unmuted), &mut b);
+            }
+        }
+        for _ in 0..2 {
+            let mut b = live.clone();
+            step(g, Some(MuteReading::Muted), &mut b);
+        }
+    }
+}
+
+#[test]
+fn the_event_history_is_complete_unless_a_limit_is_set() {
+    let mut g = gate();
+    cycles(&mut g, 90);
+    assert_eq!(g.events_dropped(), 0);
+    let opened = g
+        .events()
+        .iter()
+        .filter(|e| matches!(e, Event::Opened { .. }))
+        .count();
+    assert!(opened >= 90, "{opened}");
+    assert!(
+        g.events()
+            .iter()
+            .any(|e| matches!(e, Event::SuspectCut { .. }))
+    );
+    assert!(g.events().len() > 200, "{}", g.events().len());
+}
+
+#[test]
+fn a_limit_keeps_the_newest_events_and_changes_no_decision() {
+    let limit = NonZeroUsize::new(16).unwrap();
+    let mut full = gate();
+    let mut bounded = gate();
+    bounded.limit_events(limit);
+    for round in 0..4 {
+        cycles(&mut full, 25);
+        cycles(&mut bounded, 25);
+        assert!(bounded.events().len() <= limit.get());
+        let all = full.events();
+        let kept = bounded.events();
+        assert_eq!(kept, &all[all.len() - kept.len()..], "{round}");
+        assert_eq!(
+            bounded.events_dropped(),
+            (all.len() - kept.len()) as u64,
+            "{round}"
+        );
+        assert_eq!(bounded.closures(), full.closures());
+        assert_eq!(bounded.open_frames(), full.open_frames());
+        assert_eq!(bounded.frames(), full.frames());
+        assert_eq!(bounded.is_open(), full.is_open());
+        assert_eq!(bounded.state(), full.state());
+    }
+    assert!(full.events().len() > 4 * limit.get());
+    assert!(bounded.events_dropped() > 0);
+    assert!(bounded.closures() > 4 * limit.get() as u64 / 2);
+}
+
+#[test]
+fn a_limit_set_late_drops_the_oldest_at_once() {
+    let mut g = gate();
+    cycles(&mut g, 10);
+    let all = g.events().to_vec();
+    g.limit_events(NonZeroUsize::new(5).unwrap());
+    assert_eq!(g.events(), &all[all.len() - 5..]);
+    assert_eq!(g.events_dropped(), (all.len() - 5) as u64);
 }

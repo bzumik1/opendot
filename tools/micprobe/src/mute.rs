@@ -3,7 +3,7 @@ use crate::hardware::HardwareReading;
 use crate::mute_sensor::Polarity;
 use crate::timeline::{Anchor, AudioClock, FrameSpan, TimedReading};
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
@@ -226,6 +226,8 @@ pub struct Gate {
     cut_reported: Option<Closed>,
     nonzero_reported: bool,
     events: Vec<Event>,
+    event_limit: Option<NonZeroUsize>,
+    events_dropped: u64,
     open_frames: u64,
     opened_at: u64,
     closures: u64,
@@ -259,6 +261,8 @@ impl Gate {
             cut_reported: None,
             nonzero_reported: false,
             events: Vec::new(),
+            event_limit: None,
+            events_dropped: 0,
             open_frames: 0,
             opened_at: 0,
             closures: 0,
@@ -427,6 +431,30 @@ impl Gate {
         &self.events
     }
 
+    pub fn events_dropped(&self) -> u64 {
+        self.events_dropped
+    }
+
+    pub fn limit_events(&mut self, limit: NonZeroUsize) {
+        self.event_limit = Some(limit);
+        self.trim_events(limit);
+    }
+
+    fn record(&mut self, event: Event) {
+        self.events.push(event);
+        if let Some(limit) = self.event_limit {
+            self.trim_events(limit);
+        }
+    }
+
+    fn trim_events(&mut self, limit: NonZeroUsize) {
+        let excess = self.events.len().saturating_sub(limit.get());
+        if excess > 0 {
+            self.events.drain(..excess);
+            self.events_dropped += excess as u64;
+        }
+    }
+
     pub fn open_frames(&self) -> u64 {
         self.open_frames
     }
@@ -470,7 +498,7 @@ impl Gate {
         if self.open {
             let retracted =
                 (self.frame - self.opened_at).min(self.policy.retention() as u64) as usize;
-            self.events.push(Event::Closed {
+            self.record(Event::Closed {
                 frame: self.frame,
                 reason,
                 retracted,
@@ -495,7 +523,7 @@ impl Gate {
         };
         if self.cut_reported != Some(kind) {
             self.cut_reported = Some(kind);
-            self.events.push(if kind == Closed::SuspectCut {
+            self.record(if kind == Closed::SuspectCut {
                 Event::SuspectCut { frame: self.frame }
             } else {
                 Event::PartialCut {
@@ -530,8 +558,7 @@ impl Gate {
         if held.muted {
             if self.live_run >= self.policy.nonzero_while_muted && !self.nonzero_reported {
                 self.nonzero_reported = true;
-                self.events
-                    .push(Event::NonZeroWhileMuted { frame: self.frame });
+                self.record(Event::NonZeroWhileMuted { frame: self.frame });
             }
             return Err(Closed::Muted);
         }
@@ -606,7 +633,7 @@ impl Gate {
                 self.close(reason);
             } else if !self.open && open {
                 self.opened_at = self.frame;
-                self.events.push(Event::Opened { frame: self.frame });
+                self.record(Event::Opened { frame: self.frame });
             }
             self.open = open;
             self.state = state;

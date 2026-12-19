@@ -11,8 +11,8 @@ use std::{
     },
 };
 use voice_input::{
-    CAPACITY, Capture, Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Read, Reason, Session,
-    State, Tap, pcm,
+    CAPACITY, Capture, Captured, Clock, EVENTS_KEPT, Input, MAX_LATENCY_MS, Polarity, Read, Reason,
+    Session, State, Tap, pcm,
     simulation::{
         LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, policy,
         sample,
@@ -76,6 +76,16 @@ impl Rig {
             Ordering::SeqCst,
         );
         self.input.block_with(&block, captured, released)
+    }
+
+    fn step_cut(&mut self) -> State {
+        let (mut block, captured) = self.microphones.block();
+        block.iter_mut().for_each(|channel| channel.fill(0));
+        self.now.fetch_max(
+            self.microphones.timebase().ns(self.microphones.frame()),
+            Ordering::SeqCst,
+        );
+        self.input.block(&block, captured)
     }
 
     fn until(&mut self, state: State) -> u64 {
@@ -947,4 +957,63 @@ fn speech_is_added_to_the_microphones_and_ends() {
             }
         }
     }
+}
+
+#[test]
+fn the_gate_history_of_a_long_lived_input_stays_bounded() {
+    let mut rig = Rig::open(81);
+    let mut recorded = 0;
+    let mut closures = rig.input.closures();
+    let mut newest = 0;
+    for cycle in 0..200 {
+        let mut session = rig.tap.start(ALL).unwrap();
+        let mut sent = Vec::new();
+        rig.stream(&mut session, 45_000, &mut sent);
+        assert!(!sent.is_empty(), "{cycle}");
+        drop(session);
+        rig.until(State::Open);
+        if cycle % 3 == 1 {
+            let mut state = rig.step_cut();
+            while state == State::Open {
+                state = rig.step_cut();
+            }
+            assert_eq!(
+                state,
+                State::Closed(Reason::Gate(Closed::SuspectCut)),
+                "{cycle}"
+            );
+            assert!(rig.tap.start(ALL).is_none());
+            rig.until(State::Open);
+        }
+        if cycle % 2 == 0 {
+            rig.microphones.press(0);
+            rig.until(State::Closed(Reason::Gate(Closed::Muted)));
+            assert!(rig.tap.start(ALL).is_none());
+            rig.microphones.release(0).unwrap();
+            rig.until(State::Open);
+        }
+        let events = rig.input.events();
+        assert!(events.len() <= EVENTS_KEPT, "{cycle}: {}", events.len());
+        recorded = events.len() as u64 + rig.input.events_dropped();
+        assert!(rig.input.closures() > closures, "{cycle}");
+        closures = rig.input.closures();
+        let last = events.last().unwrap();
+        let frame = match *last {
+            micprobe::mute::Event::Opened { frame }
+            | micprobe::mute::Event::Closed { frame, .. }
+            | micprobe::mute::Event::SuspectCut { frame }
+            | micprobe::mute::Event::PartialCut { frame, .. }
+            | micprobe::mute::Event::NonZeroWhileMuted { frame } => frame,
+        };
+        assert!(frame >= newest, "{cycle}");
+        newest = frame;
+    }
+    assert!(recorded > 2 * EVENTS_KEPT as u64, "{recorded}");
+    assert!(rig.input.events_dropped() > EVENTS_KEPT as u64);
+    assert_eq!(rig.input.events().len(), EVENTS_KEPT);
+    assert!(closures >= 200 + 66 + 100);
+    let mut session = rig.tap.start(ALL).unwrap();
+    let mut sent = Vec::new();
+    rig.stream(&mut session, 45_000, &mut sent);
+    assert!(!sent.is_empty());
 }

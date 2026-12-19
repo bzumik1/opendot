@@ -4,15 +4,16 @@ use crate::{
 };
 use micprobe::{
     frame::{Layout, Sku, UL9_CHANNELS, UL9_RATE},
-    mute::{Closed, Policy, Profile},
+    mute::{Closed, Event, Policy, Profile},
     mute_events::{EventDevice, MuteEvents},
     mute_sensor::{Opener, Polarity, Status},
     split::Pipeline,
     timeline::Anchor,
 };
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 pub const MAX_LATENCY_MS: u32 = 1000;
+pub const EVENTS_KEPT: usize = 256;
 
 pub(crate) mod sealed {
     pub trait Sealed {}
@@ -100,8 +101,10 @@ where
             return None;
         }
         let shared = Shared::new(&policy, Arc::clone(&clock));
+        let mut pipeline = Pipeline::new(&layout, policy, false)?;
+        pipeline.limit_events(NonZeroUsize::new(EVENTS_KEPT)?);
         let input = Input {
-            pipeline: Pipeline::new(&layout, policy, false)?,
+            pipeline,
             events: MuteEvents::new(opener, polarity),
             clock,
             shared: Arc::clone(&shared),
@@ -126,6 +129,18 @@ where
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    pub fn events(&self) -> &[Event] {
+        self.pipeline.gate().events()
+    }
+
+    pub fn events_dropped(&self) -> u64 {
+        self.pipeline.gate().events_dropped()
+    }
+
+    pub fn closures(&self) -> u64 {
+        self.pipeline.gate().closures()
     }
 
     pub fn xrun(&mut self) -> State {
