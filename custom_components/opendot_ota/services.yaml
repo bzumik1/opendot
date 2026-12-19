@@ -1,0 +1,21 @@
+rollback:
+  target:
+    entity:
+      integration: opendot_ota
+      domain: update
+allow_retry:
+  target:
+    entity:
+      integration: opendot_ota
+      domain: update
+  fields:
+    version:
+      required: true
+      example: "1.2.0"
+      selector:
+        text:
+abandon:
+  target:
+    entity:
+      integration: opendot_ota
+      domain: update

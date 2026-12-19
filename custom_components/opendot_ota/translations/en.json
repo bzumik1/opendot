@@ -1,0 +1,86 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "OpenDot OTA",
+        "description": "Connect to the OpenDot OTA controller that runs next to Home Assistant. Devices and builds come from the controller's registry."
+      }
+    },
+    "error": {
+      "cannot_connect": "The controller does not answer on opendot_ota/control.sock in the configuration directory."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "request": {
+        "name": "Last request",
+        "state": {
+          "ok": "No problem",
+          "request_not_sent": "Not sent",
+          "outcome_unknown": "Result unknown"
+        }
+      }
+    }
+  },
+  "issues": {
+    "request_not_sent": {
+      "title": "{device}: a request did not reach the OTA controller",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{device}: nothing was started",
+            "description": "The request `{request}` for {device} did not reach the OpenDot OTA controller, so nothing was started, and it is not repeated by itself.\n\nCheck that the controller runs. When {device} is available again, repeat the request if you still want it. Submit closes this message."
+          }
+        }
+      }
+    },
+    "outcome_unknown": {
+      "title": "{device}: the result of a request is not known",
+      "description": "The OpenDot OTA controller stopped answering after `{request}` for {device} was sent. The request may have been carried out.\n\nDo not repeat it. Check that the controller runs. When it answers again, Home Assistant looks up this request: the message disappears if the controller has it, or says that nothing was started."
+    }
+  },
+  "services": {
+    "rollback": {
+      "name": "Roll back",
+      "description": "Starts a trial of the build the device ran before the last successful update. It is kept only if the device confirms it like any other update."
+    },
+    "allow_retry": {
+      "name": "Allow retry",
+      "description": "Lifts the block of a build that failed a trial, on all devices. It starts nothing.",
+      "fields": {
+        "version": {
+          "name": "Version",
+          "description": "The registered version that failed."
+        }
+      }
+    },
+    "abandon": {
+      "name": "Abandon trial",
+      "description": "Gives up on an open trial of a device that stays silent. The trial counts as failed; nothing is committed."
+    }
+  },
+  "exceptions": {
+    "abandoned": { "message": "The trial of {version} was abandoned and counts as failed." },
+    "already_running": { "message": "The device already runs {version}." },
+    "attempt_open": { "message": "A trial of this device is still open." },
+    "build_failed": { "message": "{version} failed a trial and is blocked. Allow a retry first." },
+    "build_not_available": { "message": "The approved files of {version} are missing or damaged in the controller. Nothing was sent to the device." },
+    "busy": { "message": "Another update or rollback of this device is in progress." },
+    "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
+    "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
+    "device_silent": { "message": "The device does not answer. {version} was not tried." },
+    "exposed_to_assistant": { "message": "This entity is exposed to a voice assistant. Stop exposing it before you update the device." },
+    "job_failed": { "message": "The request for {version} failed: {code}." },
+    "not_failed": { "message": "{version} is not blocked." },
+    "not_in_trial": { "message": "The device has no open trial." },
+    "nothing_to_roll_back_to": { "message": "There is no earlier build to roll back to." },
+    "operator_only": { "message": "Only an administrator can do this, directly and not by voice, a script or an automation." },
+    "outcome_unknown": { "message": "The controller received the request or may have received it, but stopped answering. It is not known whether the update or change was carried out. Do not repeat it; its result is looked up when the controller answers again." },
+    "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
+    "still_open": { "message": "The request is still open. The controller continues with it." },
+    "transfer_unknown": { "message": "The transfer of {version} was interrupted or its result was lost. It was not repeated and {version} was not tried. The device keeps its running system. Start the update again if you still want it." },
+    "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },
+    "unknown_build": { "message": "{version} is not a build registered for this device." },
+    "unknown_device": { "message": "The controller does not know this device." }
+  }
+}

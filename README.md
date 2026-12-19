@@ -51,7 +51,7 @@ procfs, without emulating the Echo board or peripherals.
 1. Measure idle resources on a working [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot) alongside its voice service.
 2. Expose diagnostics to Home Assistant and test reconnection on a local network.
 3. Evaluate the ARM64 drivers from [echo64](https://github.com/b0bs0n/echo64) on a separate development unit.
-4. Prototype a Buildroot image and signed A/B updates inspired by [WallView](https://github.com/bzumik1/wallview). Verify rollback and recovery before daily use.
+4. Prototype a Buildroot image and signed A/B updates inspired by [WallView](https://github.com/bzumik1/wallview). Verify rollback and recovery before daily use. Starting an update or a rollback from Home Assistant works with simulated devices only ([docs/ota-home-assistant.md](docs/ota-home-assistant.md)).
 5. Port mainline U-Boot with read-only NAND and A/B rollback, first on a development unit with USB ([design](docs/mainline-uboot.md)).
 
 Keep device backups, logs, network configuration and keys outside this repository.

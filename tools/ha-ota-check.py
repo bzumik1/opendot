@@ -1,0 +1,949 @@
+import asyncio
+import contextlib
+import hashlib
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import aiohttp
+
+from homeassistant import bootstrap, runner
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.components import conversation
+from homeassistant.components.homeassistant.exposed_entities import (
+    async_expose_entity,
+    async_should_expose,
+)
+from homeassistant.const import __version__
+from homeassistant.core import Context
+from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.helpers import entity_registry as er, issue_registry as ir, label_registry as lr
+from homeassistant.helpers.chat_session import async_get_chat_session
+
+CONFIGURATION = """\
+homeassistant:
+  name: OTA test
+  time_zone: UTC
+  unit_system: metric
+  country: CZ
+  language: en
+http:
+  server_host: 127.0.0.1
+  server_port: 8123
+conversation:
+repairs:
+script:
+  update_by_voice:
+    alias: Kitchen refresh
+    sequence:
+      - action: update.install
+        target:
+          entity_id: update.one
+automation:
+  - alias: Update by event
+    triggers:
+      - trigger: event
+        event_type: ota_test
+    actions:
+      - action: update.install
+        target:
+          entity_id: update.one
+logger:
+  default: warning
+"""
+BUILDS = ["1.0:good", "1.1:good", "1.2:good", "sick:unhealthy", "crash:crashing"]
+ONE = "update.one"
+TWO = "update.two"
+REQUEST = "sensor.one_last_request"
+ROUNDS = 50
+TRIAL_LIMIT_MS = "4000"
+APPROVED = pathlib.Path("/approved")
+REFUSED = pathlib.Path("/refused")
+UNAPPROVED = {"foreign": "1.1", "unsigned": "1.1", "mispaired": "1.0"}
+VOLUMES = {"a": ("9-system_a", "7-boot_a"), "b": ("10-system_b", "8-boot_b")}
+POINTS = ["system 0", "system 3000000", "fit 0", "fit 5000000", "readback 0"]
+MAX_RESIDENT_KB = 8192
+
+checks = 0
+
+
+def check(condition, message):
+    global checks
+    if not condition:
+        raise SystemExit(f"FAIL: {message}")
+    checks += 1
+    print(f"ok: {message}", flush=True)
+
+
+def check_isolation():
+    routes = pathlib.Path("/proc/net/route").read_text().splitlines()[1:]
+    interfaces = [name for _, name in socket.if_nameindex()]
+    check(not routes and interfaces == ["lo"], "the container has no network besides loopback")
+
+
+class Lab:
+    def __init__(self, root):
+        self.root = pathlib.Path(root)
+        self.state = self.root / "state"
+        self.config = self.root / "config"
+        self.socket = self.config / "opendot_ota" / "control.sock"
+        self.processes = {}
+
+    def prepare(self, real=False):
+        self.state.mkdir()
+        self.socket.parent.mkdir(parents=True)
+        shutil.copytree("/integration", self.config / "custom_components")
+        (self.config / "configuration.yaml").write_text(CONFIGURATION)
+        key = subprocess.run(
+            ["/controller", "init", self.state], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        if real:
+            shutil.copytree(APPROVED / "builds", self.state / "builds")
+            create = ["create-approved", APPROVED / "approved", APPROVED / "builds",
+                      self.root, key, "1.1", "one", *BUILDS[:2]]
+        else:
+            create = ["create", self.root, key, "1.1", "one,two", *BUILDS]
+        registry = subprocess.run(
+            ["/simulator", *create], check=True, capture_output=True, text=True
+        ).stdout
+        if not real:
+            (self.root / "builds").rename(self.state / "builds")
+        if real:
+            registry = self.with_unapproved(registry)
+        (self.state / "registry").write_text(registry)
+
+    def with_unapproved(self, registry):
+        header, *lines, device = registry.splitlines()
+        systems = {line.split()[1]: line.split()[4:] for line in lines}
+        for version, system in UNAPPROVED.items():
+            fit = (REFUSED / f"{version}.itb").read_bytes()
+            digest = hashlib.sha256(fit).hexdigest()
+            (self.state / "builds" / f"{digest}.itb").write_bytes(fit)
+            lines.append(" ".join(["build", version, str(len(fit)), digest, *systems[system]]))
+            device += f",{version}"
+        return "\n".join([header, *lines, device, ""])
+
+    def start(self, name):
+        if name == "controller":
+            command = ["/controller", "serve", self.state, self.socket, "--simulation",
+                       "--idle-ms", "300", "--step-ms", "50", "--link-timeout-ms", "3000",
+                       "--prepare-limit-ms", "30000"]
+        else:
+            command = ["/simulator", "run", self.root, name, TRIAL_LIMIT_MS]
+        self.processes[name] = subprocess.Popen(command)
+
+    def kill(self, name):
+        process = self.processes.pop(name)
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+
+    def fault(self, name, text):
+        (self.root / name / "fault").write_text(text)
+
+    def heal(self, name):
+        (self.root / name / "fault").unlink(missing_ok=True)
+
+    async def stalled(self, name):
+        mark = self.root / name / "stalled"
+        async with asyncio.timeout(40):
+            while not mark.exists():
+                await asyncio.sleep(0.02)
+        mark.unlink()
+
+    def pair(self, slot):
+        digests = []
+        for volume in VOLUMES[slot]:
+            with (self.root / "one" / "volumes" / volume).open("rb") as file:
+                digests.append(hashlib.file_digest(file, "sha256").hexdigest())
+        return tuple(digests)
+
+    def written(self, slot):
+        stats = [(self.root / "one" / "volumes" / v).stat() for v in VOLUMES[slot]]
+        return [(s.st_size, s.st_mtime_ns) for s in stats]
+
+    def records(self):
+        files = sorted(f for f in (self.root / "one" / "cache").rglob("*") if f.is_file())
+        return [(f.name, f.stat().st_mtime_ns, f.read_bytes()) for f in files]
+
+    def resident_kb(self, name):
+        status = pathlib.Path(f"/proc/{self.processes[name].pid}/status").read_text()
+        return int(next(l for l in status.splitlines() if l.startswith("VmHWM")).split()[1])
+
+    def attempts(self):
+        lines = (self.state / "ledger").read_text().splitlines()
+        return [line for line in lines if line.startswith(("started", "committed", "failed", "retry"))]
+
+    def committed(self):
+        return sum(line.startswith("committed") for line in self.attempts())
+
+    def close(self):
+        for name in list(self.processes):
+            self.kill(name)
+
+
+class Proxy:
+    def __init__(self, lab):
+        self.front = lab.socket
+        self.back = lab.socket.with_name("real.sock")
+        self.drop = 0
+        self.mute = None
+        self.seen = []
+
+    async def __aenter__(self):
+        self.front.rename(self.back)
+        self.server = await asyncio.start_unix_server(self.serve, self.front)
+        return self
+
+    async def __aexit__(self, *_):
+        self.server.close()
+        self.front.unlink(missing_ok=True)
+        self.back.rename(self.front)
+
+    async def serve(self, reader, writer):
+        line = await reader.readline()
+        operation = line.split()[0].decode()
+        if self.mute == "before" or (self.mute and operation not in ("install", "rollback")):
+            writer.close()
+            return
+        there, back = await asyncio.open_unix_connection(self.back)
+        back.write(line)
+        answer = await there.readline()
+        back.close()
+        if operation in ("install", "rollback"):
+            self.seen.append((line, answer))
+            if self.drop or self.mute:
+                self.drop = max(0, self.drop - 1)
+                answer = b""
+        writer.write(answer)
+        writer.close()
+
+
+class Home:
+    def __init__(self, lab):
+        self.lab = lab
+
+    async def start(self):
+        self.hass = await bootstrap.async_setup_hass(
+            runner.RuntimeConfig(config_dir=str(self.lab.config), skip_pip=True)
+        )
+        check(self.hass is not None and not self.hass.config.recovery_mode, "Home Assistant is set up")
+        await self.hass.async_start()
+        await self.hass.async_block_till_done()
+        auth = self.hass.auth
+        users = {user.name: user for user in await auth.async_get_users()}
+        self.admin = users.get("Operator") or await auth.async_create_user(
+            "Operator", group_ids=[GROUP_ID_ADMIN]
+        )
+        self.guest = users.get("Guest") or await auth.async_create_user(
+            "Guest", group_ids=[GROUP_ID_USER]
+        )
+
+    async def stop(self):
+        await self.hass.async_stop(force=True)
+
+    async def add_entry(self):
+        flow = self.hass.config_entries.flow
+        form = await flow.async_init("opendot_ota", context={"source": "user"})
+        check(form["type"] == "form" and not form["data_schema"], "the config flow asks for no path")
+        return await flow.async_configure(form["flow_id"], {})
+
+    def state(self, entity=ONE):
+        return self.hass.states.get(entity)
+
+    async def call(self, service, entity=ONE, user="admin", **data):
+        domain = "update" if service == "install" else "opendot_ota"
+        user_id = getattr(self, user).id if user else None
+        await self.hass.services.async_call(
+            domain, service, {"entity_id": entity, **data}, blocking=True,
+            context=Context(user_id=user_id),
+        )
+
+    async def refused(self, key, service, entity=ONE, user="admin", **data):
+        before = self.lab.attempts()
+        try:
+            await self.call(service, entity, user, **data)
+        except Unauthorized:
+            got = "unauthorized"
+        except HomeAssistantError as err:
+            got = err.translation_key
+        else:
+            got = "accepted"
+        check(got == key, f"{service} {data or ''} by {user or 'nobody'} is refused: {key} (got {got})")
+        check(self.lab.attempts() == before, "and no attempt was added or changed")
+
+    async def fails(self, key, service, entity=ONE, **data):
+        try:
+            await self.call(service, entity, **data)
+        except HomeAssistantError as err:
+            check(err.translation_key == key, f"{service} {data} fails with {key} (got {err.translation_key})")
+            check("{" not in str(err) and len(str(err)) > 12, f"the operator reads: {err}")
+        else:
+            raise SystemExit(f"FAIL: {service} {data} did not fail with {key}")
+
+    async def until(self, condition, message, seconds=40):
+        try:
+            async with asyncio.timeout(seconds):
+                while not condition():
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            state = self.state()
+            raise SystemExit(f"FAIL: timeout: {message}: {state and state.as_dict()}") from None
+        check(True, message)
+
+    def issues(self):
+        registry = ir.async_get(self.hass)
+        return sorted(
+            (issue.translation_key, issue.translation_placeholders["request"])
+            for issue in registry.issues.values()
+            if issue.domain == "opendot_ota"
+        )
+
+    def reports(self, state, *issues):
+        shown = getattr(self.state(REQUEST), "state", None)
+        check(shown == state and self.issues() == sorted(issues),
+              f"the error state is {state} with the reports {list(issues)} (got {shown}, {self.issues()})")
+
+    def other(self):
+        return "1.1" if self.state().attributes["installed_version"] == "1.2" else "1.2"
+
+    def runs(self, version, entity=ONE):
+        state = self.state(entity)
+        a = state.attributes
+        right = a["installed_version"] == version and a["committed"] is True and not a["in_progress"]
+        check(right, f"{entity} runs committed {version} in slot {a['slot']}")
+
+
+@contextlib.asynccontextmanager
+async def signed_in(home):
+    auth = home.hass.auth
+    refresh = await auth.async_create_refresh_token(home.admin, "http://127.0.0.1:8123/")
+    access = auth.async_create_access_token(refresh)
+    headers = {"Authorization": f"Bearer {access}"}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        yield session, access
+    auth.async_remove_refresh_token(refresh)
+
+
+async def acknowledge(home, issue_id):
+    fix = "http://127.0.0.1:8123/api/repairs/issues/fix"
+    async with signed_in(home) as (session, _):
+        async with session.post(fix, json={"handler": "opendot_ota", "issue_id": issue_id}) as answer:
+            form = await answer.json()
+        async with session.post(f"{fix}/{form['flow_id']}", json={}) as answer:
+            done = await answer.json()
+    check(form["step_id"] == "confirm" and done["type"] == "create_entry", "the operator closes the report in Repairs")
+
+
+async def websocket(home, *messages):
+    answers = []
+    async with signed_in(home) as (session, access):
+        async with session.ws_connect("http://127.0.0.1:8123/api/websocket") as ws:
+            await ws.receive_json()
+            await ws.send_json({"type": "auth", "access_token": access})
+            check((await ws.receive_json())["type"] == "auth_ok", "an administrator signs in over the websocket")
+            for number, message in enumerate(messages, 1):
+                await ws.send_json({"id": number, **message})
+                answers.append(await ws.receive_json())
+    return answers
+
+
+async def background(coroutine):
+    task = asyncio.create_task(coroutine)
+    await asyncio.sleep(0)
+    return task
+
+
+async def selection(home):
+    lab = home.lab
+    for version in ["9.9", "../1.1", "/etc/passwd", "1.1;reboot", "1.1 1.2", "1.1\nstatus"]:
+        key = "job_failed" if any(c.isspace() for c in version) else "unknown_build"
+        await home.refused(key, "install", version=version)
+    await home.refused("already_running", "install", version="1.0")
+    await home.refused("nothing_to_roll_back_to", "rollback")
+    await home.refused("not_failed", "allow_retry", version="1.1")
+    await home.refused("not_in_trial", "abandon")
+    await home.refused("unauthorized", "install", user="guest")
+    await home.refused("unauthorized", "rollback", user="guest")
+    for service, data in (("install", {}), ("rollback", {}), ("abandon", {}), ("allow_retry", {"version": "1.1"})):
+        await home.refused("operator_only", service, user=None, **data)
+    services = home.hass.services.async_services()["opendot_ota"]
+    check(set(services) == {"rollback", "allow_retry", "abandon"}, "there is no service to commit or confirm")
+    check(not lab.attempts(), "no refusal reached the ledger")
+
+
+async def voice(home):
+    hass = home.hass
+    assistants = ("conversation", "cloud.alexa", "cloud.google_assistant")
+    check(not any(async_should_expose(hass, a, ONE) for a in assistants), "no assistant sees the entity by default")
+    async_expose_entity(hass, "conversation", "script.update_by_voice", True)
+    await hass.async_block_till_done()
+    calls = []
+    remove = hass.bus.async_listen("call_service", lambda e: calls.append(e.data["service"]))
+    for text in ("run Kitchen refresh", "update one", "install the update on one", "turn on one"):
+        await conversation.async_converse(
+            hass, text, None, Context(user_id=home.admin.id), language="en"
+        )
+        await hass.async_block_till_done()
+    remove()
+    check("install" in calls, "the voice command really started the exposed script")
+    check(not home.lab.attempts() and not home.state().attributes["in_progress"], "voice starts no update")
+    with async_get_chat_session(hass, context=Context(user_id=home.admin.id)):
+        for service, data in (("install", {}), ("rollback", {}), ("abandon", {}), ("allow_retry", {"version": "1.1"})):
+            await home.refused("operator_only", service, **data)
+    try:
+        await hass.services.async_call(
+            "script", "update_by_voice", {}, blocking=True, context=Context(user_id=home.admin.id)
+        )
+    except HomeAssistantError as err:
+        check(err.translation_key == "operator_only", "a script run by an administrator is refused")
+    else:
+        raise SystemExit("FAIL: a script started an update")
+    hass.bus.async_fire("ota_test", context=Context(user_id=home.admin.id))
+    await hass.async_block_till_done()
+    check(not home.lab.attempts(), "an automation starts no update")
+    async_expose_entity(hass, "conversation", ONE, True)
+    await home.refused("exposed_to_assistant", "install")
+    async_expose_entity(hass, "conversation", ONE, False)
+
+
+async def normal_use(home):
+    target = {"entity_id": ONE}
+    a, b = await websocket(
+        home,
+        {"type": "call_service", "domain": "update", "service": "install", "target": target},
+        {"type": "execute_script", "sequence": [{"action": "opendot_ota.rollback", "target": target}]},
+    )
+    check(a["success"], "the Install button's websocket call updates the device")
+    check(b["success"], f"the rollback from the developer tools works {b.get('error', '')}")
+    home.runs("1.0")
+    attributes = home.state().attributes
+    check(home.state().state == "on" and attributes["latest_version"] == "1.1", "the offer is still shown")
+    check(attributes["rollback_version"] == "1.1", "the entity names what a rollback would start")
+    check(attributes["evidence"] == "simulated", "the entity says that the device is simulated")
+
+
+async def concurrency(home):
+    home.lab.fault("one", "lose-request statement 100000")
+    first = await background(home.call("install", version="1.1"))
+    await home.until(lambda: home.state().attributes["in_progress"], "the entity shows the job")
+    check(home.state().attributes["job_phase"] == "preparing", "the phase is preparing")
+    await home.refused("update_in_progress", "install", version="1.1")
+    await home.refused("busy", "rollback")
+    await home.call("install", TWO, version="1.2")
+    home.runs("1.2", TWO)
+    home.lab.heal("one")
+    await first
+    home.runs("1.1")
+    before = len(home.lab.attempts())
+    together = await asyncio.gather(
+        *(home.call("install", version="1.2") for _ in range(4)), return_exceptions=True
+    )
+    keys = sorted(getattr(r, "translation_key", "done") for r in together)
+    check(keys.count("done") == 1 and len(home.lab.attempts()) == before + 1,
+          f"of four simultaneous installs one runs: {keys}")
+    home.runs("1.2")
+
+
+async def lost_answers(home):
+    async with Proxy(home.lab) as proxy:
+        before = len(home.lab.attempts())
+        proxy.drop = 2
+        await home.call("rollback")
+        requests = {line for line, _ in proxy.seen}
+        check(len(proxy.seen) == 3 and len(requests) == 1, "a lost answer repeats the same request")
+        check(len(home.lab.attempts()) == before + 1, "and the controller runs it once")
+        home.runs("1.1")
+        proxy.seen.clear()
+        proxy.drop = 5
+        before = len(home.lab.attempts())
+        await home.call("install", version="1.2")
+        check(len(proxy.seen) == 5 and len(home.lab.attempts()) == before + 1,
+              "an update whose every answer was lost is found again by its request and runs once")
+        home.runs("1.2")
+        home.reports("ok")
+    home.lab.fault("one", "lose-reply try 1")
+    await home.call("rollback")
+    home.runs("1.1")
+    home.lab.fault("one", "lose-reply confirm 1")
+    await home.call("rollback")
+    home.runs("1.2")
+    before = home.lab.attempts()
+    for kind in ("lose-request", "lose-reply"):
+        home.lab.fault("one", f"{kind} install 1")
+        await home.fails("transfer_unknown", "install", version="1.1")
+        home.runs("1.2")
+        home.reports("ok")
+    check(home.lab.attempts() == before, "an install without its answer is not tried")
+    await home.refused("nothing_to_roll_back_to", "rollback")
+    for version in ("1.1", "1.2"):
+        await home.call("install", version=version)
+        home.runs(version)
+
+
+async def failures(home):
+    lab = home.lab
+    for version in ("sick", "crash"):
+        committed = lab.committed()
+        await home.fails("trial_failed", "install", version=version)
+        await home.until(lambda: home.state().attributes["installed_version"] == "1.2",
+                         "the device is back in its committed build")
+        home.runs("1.2")
+        attributes = home.state().attributes
+        check(attributes["last_error"] == "trial_failed" and version in attributes["release_summary"],
+              f"the entity shows the failure: {attributes['release_summary']}")
+        check(lab.committed() == committed, "nothing was committed")
+        await home.refused("build_failed", "install", version=version)
+        await home.refused("build_failed", "install", TWO, version=version)
+    check(home.state().attributes["blocked_versions"] == ["sick", "crash"], "both builds are shown as blocked")
+    await home.refused("unauthorized", "allow_retry", user="guest", version="sick")
+    await home.call("allow_retry", version="sick")
+    check(home.state().attributes["blocked_versions"] == ["crash"], "a retry is allowed for one build")
+    await home.fails("trial_failed", "install", version="sick")
+
+    committed = lab.committed()
+    lab.fault("one", "lose-request confirm 100000")
+    await home.fails("trial_failed", "install", version="1.1")
+    check(lab.committed() == committed, "a healthy, reachable trial without the signed confirmation is not committed")
+    lab.heal("one")
+    await home.until(lambda: home.state().attributes["installed_version"] == "1.2", "it fell back")
+    home.runs("1.2")
+    await home.call("allow_retry", version="1.1")
+
+    lab.kill("one")
+    await home.fails("device_silent", "install", version="1.1")
+    check(home.state().attributes["reachable"] is False, "a silent device is shown as such")
+    lab.start("one")
+    await home.until(lambda: home.state().attributes["reachable"], "the device is back")
+
+    lab.fault("one", "lose-request confirm 100000")
+    waiting = await background(home.fails("abandoned", "install", version="1.1"))
+    await home.until(lambda: home.state().attributes["job_phase"] == "trial", "a trial is shown")
+    lab.kill("one")
+    await home.refused("busy", "rollback")
+    await home.call("abandon")
+    await waiting
+    lab.heal("one")
+    lab.start("one")
+    await home.until(lambda: home.state().attributes["reachable"], "the abandoned device is back")
+    home.runs("1.2")
+    await home.call("allow_retry", version="1.1")
+
+
+async def outages(home):
+    lab, hass = home.lab, home.hass
+    target = home.other()
+    current = home.state().attributes["installed_version"]
+    before = lab.attempts()
+    operator = Context(user_id=home.admin.id)
+    device = {"device_id": er.async_get(hass).async_get(ONE).device_id}
+    await hass.services.async_call("update", "install", device, blocking=True, context=operator)
+    check(lab.attempts() == before, "Home Assistant leaves an update entity out of a device target")
+    label = lr.async_get(hass).async_create("speakers").label_id
+    er.async_get(hass).async_update_entity(ONE, labels={label})
+    lab.kill("controller")
+    await home.until(lambda: home.state().state == "unavailable", "the controller is gone, the entity is unavailable")
+    answer, = await websocket(home, {
+        "type": "call_service", "domain": "update", "service": "install",
+        "target": {"entity_id": ONE}, "service_data": {"version": target},
+    })
+    check(answer["success"], "Home Assistant itself skips the unavailable entity and reports success")
+    skipped = ("request_not_sent", f"install {target}")
+    home.reports("request_not_sent", skipped)
+    listed, = await websocket(home, {"type": "repairs/list_issues"})
+    shown = [i for i in listed["result"]["issues"] if i["domain"] == "opendot_ota"]
+    check(len(shown) == 1 and shown[0]["is_fixable"], "Repairs lists the skipped install")
+    await acknowledge(home, shown[0]["issue_id"])
+    home.reports("ok")
+
+    await hass.services.async_call("update", "install", device, blocking=True, context=operator)
+    await hass.services.async_call(
+        "update", "install", {"entity_id": "all", "exclude": {"entity_id": [ONE, TWO]}},
+        blocking=True, context=operator,
+    )
+    home.reports("ok")
+    for data in ({"label_id": label}, {"entity_id": "all"}, {"entity_id": f"{ONE}, {TWO}"}):
+        await hass.services.async_call("update", "install", data, blocking=True, context=operator)
+        check(home.state(REQUEST).state == "request_not_sent", f"an install for {data} is reported")
+        for name in ("one", "two"):
+            ir.async_delete_issue(hass, "opendot_ota", f"request_not_sent_{name}")
+    home.reports("ok")
+
+    await home.refused("unauthorized", "install", user="guest")
+    for service, data in (("rollback", {}), ("abandon", {}), ("allow_retry", {"version": "1.1"})):
+        await home.refused("unauthorized", service, user="guest", **data)
+        await home.refused("operator_only", service, user=None, **data)
+    await home.call("install", user=None)
+    async_expose_entity(hass, "conversation", "script.update_by_voice", True)
+    await hass.async_block_till_done()
+    await conversation.async_converse(
+        hass, "run Kitchen refresh", None, Context(user_id=home.admin.id), language="en"
+    )
+    hass.bus.async_fire("ota_test", context=Context(user_id=home.admin.id))
+    await hass.async_block_till_done()
+    with async_get_chat_session(hass, context=Context(user_id=home.admin.id)):
+        await home.refused("operator_only", "rollback")
+    home.reports("ok")
+
+    for service, data in (("abandon", {}), ("allow_retry", {"version": "1.1"}), ("rollback", {})):
+        await home.fails("request_not_sent", service, **data)
+    home.reports("request_not_sent", ("request_not_sent", "rollback"))
+    check(home.state().state == "unavailable", "the update entity stays unavailable")
+
+    lab.start("controller")
+    await home.until(lambda: home.state().state != "unavailable", "the controller is back")
+    await asyncio.sleep(3)
+    home.runs(current)
+    check(lab.attempts() == before, "nothing that was skipped starts by itself")
+    home.reports("request_not_sent", ("request_not_sent", "rollback"))
+    await home.call("install", version=target)
+    check(len(lab.attempts()) == len(before) + 1, "the repeated install is one attempt")
+    home.runs(target)
+    home.reports("ok")
+
+    before = lab.attempts()
+    lab.kill("controller")
+    check(home.state().state != "unavailable", "Home Assistant has not noticed the next outage")
+    await home.fails("request_not_sent", "rollback")
+    check(lab.attempts() == before, "and nothing was started")
+    home.reports("request_not_sent", ("request_not_sent", f"rollback {current}"))
+    lab.start("controller")
+    await home.until(lambda: home.state().state != "unavailable", "the controller is back")
+
+    lab.kill("controller")
+    waiting = await background(home.call("rollback"))
+    await asyncio.sleep(1.5)
+    lab.start("controller")
+    await waiting
+    check(len(lab.attempts()) == len(before) + 1, "a short outage during the call costs no second attempt")
+    home.runs(current)
+    home.reports("ok")
+
+    async with Proxy(lab) as proxy:
+        before = lab.attempts()
+        proxy.mute = "after"
+        await home.fails("outcome_unknown", "rollback")
+        lost = ("outcome_unknown", f"rollback {target}")
+        home.reports("outcome_unknown", lost)
+        check(home.state().state == "unavailable", "the entity is unavailable after the lost answer")
+        await home.call("install", version=current)
+        home.reports("outcome_unknown", lost, ("request_not_sent", f"install {current}"))
+        proxy.mute = None
+        await home.until(lambda: home.state().state != "unavailable", "the controller answers again")
+        home.reports("request_not_sent", ("request_not_sent", f"install {current}"))
+        await home.until(lambda: not home.state().attributes["in_progress"], "the rollback ends")
+        home.runs(target)
+        check(len(lab.attempts()) == len(before) + 1, "the request with the lost answer ran once")
+
+        before = lab.attempts()
+        proxy.mute = "before"
+        await home.fails("outcome_unknown", "rollback")
+        home.reports("outcome_unknown", ("outcome_unknown", f"rollback {current}"),
+                     ("request_not_sent", f"install {current}"))
+        proxy.mute = None
+        never = ("request_not_sent", f"rollback {current}")
+        await home.until(lambda: home.issues() == [never], "a request that never arrived is reported as not sent")
+        home.reports("request_not_sent", never)
+        check(lab.attempts() == before, "and nothing was started")
+    await home.call("rollback")
+    check(len(lab.attempts()) == len(before) + 1, "the repeated rollback is one attempt")
+    home.runs(current)
+    home.reports("ok")
+
+
+async def restarts(home):
+    lab = home.lab
+    for fault in ("statement", "confirm"):
+        target = home.other()
+        before = len(lab.attempts())
+        lab.fault("one", f"lose-request {fault} 12")
+        running = await background(home.call("install", version=target))
+        await home.until(lambda: home.state().attributes["in_progress"], f"a job is open ({fault} is lost)")
+        lab.kill("controller")
+        await home.until(lambda: home.state().state == "unavailable", "without a controller the entity is unavailable")
+        lab.start("controller")
+        await running
+        home.runs(target)
+        check(len(lab.attempts()) == before + 1, "the killed controller finished the same single attempt")
+
+    target = home.other()
+    before = len(lab.attempts())
+    lab.fault("one", "lose-request statement 100000")
+    waiting = await background(home.fails("outcome_unknown", "install", version=target))
+    await home.until(lambda: home.state().attributes["in_progress"], "a job is open")
+    lab.kill("controller")
+    await waiting
+    home.reports("outcome_unknown", ("outcome_unknown", f"install {target}"))
+    return target, before
+
+
+async def after_restart(home, target, before):
+    lab = home.lab
+    lost = ("outcome_unknown", f"install {target}")
+    entry = home.hass.config_entries.async_entries("opendot_ota")[0]
+    check(entry.state.value == "setup_retry" and home.state().state == "unavailable",
+          "Home Assistant restarts without a controller: the entity is there and unavailable")
+    check(home.issues() == [lost], "the unknown result is still reported after the restart")
+    await home.refused("request_not_sent", "rollback")
+    await home.call("install", version="1.0")
+    check(home.issues() == [lost, ("request_not_sent", "install 1.0")],
+          "a skipped install is reported before the integration is loaded")
+    lab.start("controller")
+    await home.until(lambda: home.state().state != "unavailable", "the controller returns and the entry loads", 120)
+    attributes = home.state().attributes
+    check(attributes["in_progress"] and attributes["job_version"] == target, "it shows the job that is still open")
+    home.reports("request_not_sent", ("request_not_sent", "install 1.0"))
+    await home.refused("update_in_progress", "install", version=target)
+    lab.heal("one")
+    await home.until(lambda: home.state().attributes["installed_version"] == target
+                     and not home.state().attributes["in_progress"], "the job went on and is shown")
+    home.runs(target)
+    check(len(lab.attempts()) == before + 1, "and it was one attempt")
+    await home.call("rollback")
+    check(len(lab.attempts()) == before + 2, "a rollback after both restarts is one attempt")
+    home.reports("ok")
+
+
+async def rounds(home):
+    lab = home.lab
+    start = time.monotonic()
+    if home.state().attributes["installed_version"] != "1.0":
+        await home.call("install", version="1.0")
+    before, committed = len(lab.attempts()), lab.committed()
+    installs = rollbacks = 0
+    slots = []
+    slot = home.state().attributes["slot"]
+    current = "1.0"
+    for number in range(1, ROUNDS + 1):
+        target = "1.2" if current == "1.1" else "1.1"
+        steps = [("install", target, {"version": target})]
+        if number % 2 == 0:
+            steps.append(("rollback", current, {}))
+        for service, expected, data in steps:
+            await home.call(service, **data)
+            attributes = home.state().attributes
+            good = (
+                attributes["installed_version"] == expected
+                and attributes["committed"] is True
+                and attributes["slot"] != slot
+                and attributes["last_operation"] == service
+                and attributes["last_error"] is None
+            )
+            if not good:
+                raise SystemExit(f"FAIL: round {number} {service}: {dict(attributes)}")
+            slot, current = attributes["slot"], expected
+            slots.append(slot)
+            installs += service == "install"
+            rollbacks += service == "rollback"
+    trials = len(lab.attempts()) - before
+    check(installs == ROUNDS and rollbacks == ROUNDS // 2, f"{installs} updates and {rollbacks} rollbacks called in Home Assistant")
+    check(trials == installs + rollbacks and lab.committed() - committed == trials, f"{trials} trials, all committed")
+    check({slots.count("a"), slots.count("b")} <= {trials // 2, trials // 2 + 1}, "the slots alternated")
+    print(f"note: {time.monotonic() - start:.0f} s; simulated devices over files, not a hardware test of #21", flush=True)
+
+
+def approved_pairs():
+    lines = (APPROVED / "approved").read_text().splitlines()[1:]
+    builds = [line.split() for line in lines]
+    return {version: (system, fit) for _, version, _, fit, _, system in builds}
+
+
+async def real_files(home):
+    lab = home.lab
+    pairs = approved_pairs()
+    check(set(pairs) == {"1.0", "1.1"} and not set(pairs["1.0"]) & set(pairs["1.1"]),
+          "the two approved builds share neither the system nor the FIT")
+    check(lab.pair("a") == pairs["1.0"], "slot a starts with the approved files of 1.0")
+
+    async def step(service, expected, **data):
+        active = home.state().attributes["slot"]
+        target = "b" if active == "a" else "a"
+        kept, stamp = lab.pair(active), lab.written(active)
+        await home.call(service, **data)
+        home.runs(expected)
+        check(home.state().attributes["slot"] == target and lab.pair(target) == pairs[expected],
+              f"after the {service} slot {target} holds the approved system and FIT of {expected}")
+        check(lab.pair(active) == kept and lab.written(active) == stamp, f"slot {active} was not written")
+
+    async def unapproved(running):
+        records, attempts = lab.records(), lab.attempts()
+        check(bool(records), "the device has boot records")
+        both = [(lab.pair(s), lab.written(s)) for s in "ab"]
+        for version in UNAPPROVED:
+            await home.fails("job_failed", "install", version=version)
+            error = home.state().attributes["last_error"]
+            check(error == "device_refused:not-approved", f"the device does not know {version} as approved ({error})")
+            home.runs(running)
+        check(lab.records() == records and lab.attempts() == attempts
+              and [(lab.pair(s), lab.written(s)) for s in "ab"] == both,
+              "the refusals changed no boot record, no slot and started no trial")
+
+    await unapproved("1.0")
+    await step("install", "1.1", version="1.1")
+    await unapproved("1.1")
+    await step("rollback", "1.0")
+    await step("rollback", "1.1")
+    await step("install", "1.0", version="1.0")
+    for running, target in (("1.0", "1.1"), ("1.1", "1.0")):
+        active = home.state().attributes["slot"]
+        other = "b" if active == "a" else "a"
+        kept, stamp = lab.pair(active), lab.written(active)
+        before = lab.attempts()
+        for point in POINTS:
+            for victim in ("one", "controller"):
+                lab.fault("one", f"stall {point}")
+                waiting = await background(home.fails("transfer_unknown", "install", version=target))
+                await lab.stalled("one")
+                part, at = point.split()
+                sizes = [size for size, _ in lab.written(other)]
+                if part != "readback":
+                    check(sizes[part == "fit"] == int(at) and (part == "fit" or sizes[1] == 0),
+                          f"the transfer is stopped at {point}, volumes {sizes}")
+                lab.kill(victim)
+                lab.heal("one")
+                await asyncio.sleep(0.5)
+                lab.start(victim)
+                await waiting
+                await home.until(lambda: home.state().state != "unavailable"
+                                 and home.state().attributes["reachable"], f"{victim} is back")
+                home.runs(running)
+                late = lab.written(other)
+                await asyncio.sleep(1)
+                check(lab.written(other) == late, "nothing is sent again by itself")
+                check(lab.pair(active) == kept and lab.written(active) == stamp,
+                      f"{victim} killed at {point}: the active pair is unchanged")
+        check(lab.attempts() == before, "no interrupted transfer led to a trial")
+        await home.refused("nothing_to_roll_back_to", "rollback")
+        for kind in ("lose-request", "lose-reply"):
+            lab.fault("one", f"{kind} install 1")
+            await home.fails("transfer_unknown", "install", version=target)
+            late = lab.written(other)
+            await asyncio.sleep(2)
+            check(lab.written(other) == late and lab.attempts() == before,
+                  f"{kind}: one transfer at most and no trial")
+            home.runs(running)
+        for part in ("system 6000000", "fit 11000000"):
+            lab.fault("one", f"corrupt {part}")
+            await home.fails("job_failed", "install", version=target)
+            check(lab.attempts() == before, f"a byte changed while writing ({part}) is found by the readback")
+            lab.heal("one")
+        lab.fault("one", "lose-request confirm 100000")
+        await home.fails("trial_failed", "install", version=target)
+        lab.heal("one")
+        await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
+        home.runs(running)
+        check(lab.pair(active) == kept and lab.written(active) == stamp,
+              "a trial without its confirmation leaves the active pair unchanged")
+        await home.call("allow_retry", version=target)
+        await step("install", target, version=target)
+
+    store = lab.state / "builds"
+    a, b = (store / f"{pairs[v][1]}.itb" for v in ("1.0", "1.1"))
+    aside = store / "aside"
+    for source, destination in ((a, aside), (b, a), (aside, b)):
+        source.rename(destination)
+    both, before = [lab.written(s) for s in "ab"], lab.attempts()
+    await home.fails("build_not_available", "install", version="1.1")
+    check([lab.written(s) for s in "ab"] == both and lab.attempts() == before,
+          "two swapped FITs in the controller never reach the device")
+    for source, destination in ((b, aside), (a, b), (aside, a)):
+        source.rename(destination)
+    await step("rollback", "1.1")
+    await step("install", "1.0", version="1.0")
+    await step("rollback", "1.1")
+    for name in ("controller", "one"):
+        peak = lab.resident_kb(name)
+        check(peak < MAX_RESIDENT_KB, f"{name} never held a file in memory: peak {peak} kB")
+
+
+async def scenario(root, mode):
+    lab = Lab(root)
+    real = mode == "real"
+    lab.prepare(real)
+    try:
+        home = Home(lab)
+        for name in ("one",) if real else ("one", "two"):
+            lab.start(name)
+        await home.start()
+        check(__version__ == "2026.12.2", f"Home Assistant Core {__version__}")
+        result = await home.add_entry()
+        check(result["errors"] == {"base": "cannot_connect"}, "the flow reports a missing controller")
+        home.hass.config_entries.flow.async_abort(result["flow_id"])
+        lab.start("controller")
+        while not lab.socket.exists():
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(1)
+        result = await home.add_entry()
+        check(result["type"] == "create_entry" and not result["data"], "the entry stores nothing")
+        await home.hass.async_block_till_done()
+        home.runs("1.0")
+        if real:
+            await real_files(home)
+            await home.stop()
+            return
+        home.runs("1.0", TWO)
+        if mode in ("checks", "outages", "all"):
+            if mode != "outages":
+                await selection(home)
+                await voice(home)
+                await normal_use(home)
+                await concurrency(home)
+                await lost_answers(home)
+                await failures(home)
+            await outages(home)
+            target, before = await restarts(home)
+            await home.stop()
+            again = await asyncio.create_subprocess_exec(
+                sys.executable, __file__, "resume", root, target, str(before), mode
+            )
+            if await again.wait():
+                raise SystemExit("FAIL: after the restart of Home Assistant")
+            return
+        if mode in ("rounds", "all"):
+            await rounds(home)
+        await home.stop()
+    finally:
+        lab.close()
+
+
+async def resumed(root, target, before, mode):
+    lab = Lab(root)
+    home = Home(lab)
+    try:
+        await home.start()
+        await after_restart(home, target, int(before))
+        if mode == "all":
+            await rounds(home)
+        await home.stop()
+    finally:
+        lab.close()
+
+
+def run(coroutine):
+    loop = runner.create_event_loop()
+    try:
+        loop.run_until_complete(coroutine)
+    finally:
+        loop.close()
+    print(f"PASS: {checks} checks", flush=True)
+
+
+def main():
+    if sys.argv[1] == "resume":
+        run(resumed(*sys.argv[2:]))
+        return
+    mode = sys.argv[1]
+    if mode not in ("checks", "outages", "rounds", "all", "real"):
+        raise SystemExit("mode: checks, outages, rounds, all or real")
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+    check_isolation()
+    with tempfile.TemporaryDirectory() as root:
+        run(scenario(root, mode))
+
+
+main()

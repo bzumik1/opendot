@@ -337,6 +337,43 @@ fn a_confirmed_trial_is_committed_in_both_directions() {
 }
 
 #[test]
+fn an_observation_is_verified_like_a_trial_and_changes_nothing() {
+    let (_, mut unit, mut control, order) = trial("observe", Slot::A);
+    let device = unit.id();
+    let now = Instant::now();
+    let nonce = control.query(&device, now).unwrap();
+    let statement = unit.statement(nonce, now);
+    let mut forged = statement;
+    forged[100] ^= 1;
+    assert!(matches!(
+        control.observe(&device, &forged, now),
+        Err(ControlError::BadStatement)
+    ));
+    let seen = control.observe(&device, &statement, now).unwrap();
+    assert_eq!((seen.running, seen.committed), (unit.running(), false));
+    assert!(matches!(
+        control.observe(&device, &statement, now),
+        Err(ControlError::NoQuery)
+    ));
+    assert!(matches!(
+        control.receive(&device, &statement, now),
+        Err(ControlError::NoQuery)
+    ));
+    assert_eq!(last(&control), Outcome::Started);
+    assert!(matches!(
+        control.admissible(&device, &identity(build(8))),
+        Err(ControlError::AttemptOpen)
+    ));
+    assert!(control.admissible(&[9; 32], &order.build).is_ok());
+    control.abandon(&device).unwrap();
+    assert!(control.build_failed(&order.build));
+    assert!(matches!(
+        control.admissible(&[9; 32], &order.build),
+        Err(ControlError::BuildFailed)
+    ));
+}
+
+#[test]
 fn a_trial_without_a_confirmation_commits_nothing_and_falls_back() {
     for link in [
         Link::Down,
