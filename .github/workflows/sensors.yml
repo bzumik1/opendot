@@ -1,0 +1,35 @@
+name: sensors
+on:
+  push:
+    paths: &paths
+      - "peripherals/**"
+      - "agent/**"
+      - "tools/ha-api-check.py"
+      - "tools/ha-voice-check.py"
+      - "tools/ha-sensors-check.py"
+      - "tools/check_run.py"
+      - "tools/frame_pace.py"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/sensors.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: |
+          cargo build --locked -p opendot-agent
+          pip install aioesphomeapi==46.35.1
+      - name: CPU temperature and raw light channels against aioesphomeapi
+        run: python -I tools/ha-sensors-check.py target/debug/opendot-agent

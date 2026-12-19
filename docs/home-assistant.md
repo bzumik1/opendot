@@ -3,7 +3,7 @@
 `opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) as a device, the way an ESPHome node does, so Home Assistant's ESPHome integration can adopt an Echo without a custom integration. This is the first slice from the roadmap (#21, "Rust agent speaks the ESPHome native API to Home Assistant"): identity, one diagnostic sensor and reconnection. The voice satellite exists as an opt-in protocol slice with synthetic audio only ([voice-satellite.md](voice-satellite.md)). Media, LEDs and buttons come later.
 
 ```sh
-opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]
+opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic] [--sensors SYSFS]
 ```
 
 | Option | Default | Meaning |
@@ -14,6 +14,7 @@ opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC
 | `--name` | `opendot-` + last three MAC bytes | ESPHome node name: 1–31 lowercase letters, digits and inner hyphens |
 | `--encryption-key-file` | none | file with this device's Noise key; turns on encryption for every connection ([Encryption](#encryption)) |
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
+| `--sensors` | off | sysfs root to read the CPU temperature and the light channels from, `/sys` on an Echo ([Sensors](#sensors)) |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. Nothing starts `serve` in the image yet.
 
@@ -76,7 +77,7 @@ The key stays in the process's memory for its lifetime and is not wiped on exit.
 | `AuthenticationRequest` | ignored, as current ESPHome firmware does; `uses_password` is false |
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
-| `ListEntitiesRequest` | one sensor, then `ListEntitiesDoneResponse` |
+| `ListEntitiesRequest` | one sensor (four with `--sensors`), then `ListEntitiesDoneResponse` |
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
@@ -86,6 +87,25 @@ The key stays in the process's memory for its lifetime and is not wiped on exit.
 The sensor is **Uptime**: object id `uptime`, key `fnv1("uptime")` as ESPHome computes entity keys, unit `s`, device class `duration`, state class `total_increasing`, entity category diagnostic. Its value is the whole seconds of `/proc/uptime`; when that cannot be read the state is sent with `missing_state`, never as 0.
 
 Home Assistant keys a config entry on the MAC address, so the identity comes from the factory Wi-Fi address that `wlan0` carries (PR #20), and stays the same across restarts and updates. If the interface or its address is missing, `serve` exits instead of inventing one.
+
+### Sensors
+
+`--sensors /sys` adds three diagnostic sensors with state class `measurement`. The reading is `thermal::read` and `light::read` of [`opendot-peripherals`](peripherals.md), which find the devices by `type` and `name`, never by number, and write nothing.
+
+| Object id | Value |
+|---|---|
+| `cpu_temperature` | the `cpu-thermal` zone in °C, device class `temperature`. It is the hottest sensor of the SoC, **not the room** |
+| `light_channel_0_raw`, `light_channel_1_raw` | the raw counts of the TSL2540, without a unit or device class. **They are not lux**, and counts taken with another gain or integration time must not be compared |
+
+- Each device has its own thread that reads it every 10 s; connections only look at the last sample, once a second. A read that is slow or hangs (the first light read after power-up takes about 0.8 s) holds up neither the other device nor voice.
+- A state is sent after `SubscribeStatesRequest` and then only when it changes.
+- A value is sent with `missing_state` when the device is absent or there twice, when a read fails, when the value or the light settings are not what the driver can give, when the sample is older than 30 s counted from the start of its read, and before the first sample. One light channel at 65535, the register limit, is missing on its own. Home Assistant shows these as "unknown"; "unavailable" means the connection is gone.
+- Nothing is kept over a restart. A device that comes back, under any number, is found at the next sample.
+- A change between reading and failing, and the light settings whenever they change, go to the log once.
+
+**A light count of 0 is sent as 0.** Two passive snapshots of the bench Echo (6.12.120, 2026-12-19, 12.78 s apart) had both channels at 0 with `calibscale` 256 and 0.721 s, and the CPU zone at 33120 and 32984. That shows the files can be read, not that the sensor reacts to light: 0 can be darkness, the cover, or a sensor that measures nothing, and the agent cannot tell them apart.
+
+`tools/ha-sensors-check.py AGENT` runs this against aioesphomeapi on a synthetic sysfs with the bench values: the metadata, repeated reading, invalid and limit values, removal and return under other numbers, both reads hanging during a paced voice run, going stale, recovery, an agent restart under `ReconnectLogic` with a sensor missing, and a new session. Nothing of it has run on an Echo or with a Home Assistant Core.
 
 ## Reconnection
 
