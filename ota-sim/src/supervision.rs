@@ -1,0 +1,213 @@
+use std::fs;
+use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bootctl::supervisor::{SupervisorError, SupervisorReport};
+
+use crate::conditions::Conditions;
+
+const ROUND: u64 = 500;
+const HARDWARE_TIMEOUT: u64 = 3000;
+const REPORT_PATIENCE: Duration = Duration::from_secs(1);
+const CHOSEN: &str = "sys/firmware/devicetree/base/chosen";
+const BOOT_ID: &str = "proc/sys/kernel/random/boot_id";
+const STATE: &str = "proc/1/root/run/opendot";
+
+pub struct Handover<'a> {
+    pub chosen: &'a [(&'a str, Vec<u8>)],
+    pub boot_id: &'a str,
+}
+
+pub struct Supervision {
+    dir: PathBuf,
+    child: Child,
+    commands: Option<ChildStdin>,
+    rounds: BufReader<ChildStdout>,
+    arranged: Conditions,
+    clock: u64,
+    next: u64,
+    moved: Instant,
+    reachable_at: Option<u64>,
+}
+
+fn round(at: u64, c: &Conditions) -> String {
+    format!(
+        "{at} {} {} {} 0 0\n",
+        c.link,
+        u8::from(c.address),
+        c.keepalive_errno
+    )
+}
+
+fn moment(at: u64) -> String {
+    format!("{}.{:02}", at / 100, at % 100)
+}
+
+fn arrange(dir: &Path, c: &Conditions) -> io::Result<()> {
+    let process = |runs: bool, name: &str| format!("{}\n", if runs { name } else { "idle" });
+    let mut tcp = "  sl  local_address rem_address   st\n".to_owned();
+    if c.sshd {
+        tcp.push_str("   0: 00000000:0016 00000000:0000 0A\n");
+    }
+    let mut route = "Iface\tDestination\tGateway\tFlags\n".to_owned();
+    if c.address {
+        route.push_str("wlan0\t00000000\t00000001\t0003\n");
+    }
+    for (name, text) in [
+        ("proc/20/comm", process(c.wpa_supplicant, "wpa_supplicant")),
+        ("proc/21/comm", process(c.udhcpc, "udhcpc")),
+        ("proc/net/tcp", tcp),
+        ("proc/net/route", route),
+    ] {
+        fs::write(dir.join(name), text)?;
+    }
+    Ok(())
+}
+
+impl Supervision {
+    pub fn start(
+        program: &Path,
+        dir: &Path,
+        handover: &Handover,
+        conditions: &Conditions,
+    ) -> io::Result<Supervision> {
+        for sub in [
+            CHOSEN,
+            "proc/sys/kernel/random",
+            "proc/net",
+            "proc/1/root/run",
+            "proc/20",
+            "proc/21",
+        ] {
+            fs::create_dir_all(dir.join(sub))?;
+        }
+        for (name, value) in handover.chosen {
+            fs::write(dir.join(CHOSEN).join(name), value)?;
+        }
+        for name in ["events", "kmsg", "watchdog"] {
+            fs::write(dir.join(name), "")?;
+        }
+        fs::write(dir.join(BOOT_ID), format!("{}\n", handover.boot_id))?;
+        arrange(dir, conditions)?;
+        let clock = ROUND;
+        let mut child = Command::new(program)
+            .env("OD_BOARD", dir)
+            .env("OD_START", round(clock, conditions))
+            .env("OD_CLOSED", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let commands = child.stdin.take();
+        let rounds = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut started = Supervision {
+            dir: dir.to_owned(),
+            child,
+            commands,
+            rounds: BufReader::new(rounds),
+            arranged: *conditions,
+            clock,
+            next: clock,
+            moved: Instant::now(),
+            reachable_at: None,
+        };
+        if !started.child.wait()?.success() {
+            return Err(io::Error::other("the supervisor did not start"));
+        }
+        started.finish_round()?;
+        Ok(started)
+    }
+
+    fn finish_round(&mut self) -> io::Result<()> {
+        let mut line = String::new();
+        self.rounds.read_line(&mut line)?;
+        self.next = line
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other("the supervisor ended"))?;
+        self.set_uptime()?;
+        let checked = format!("\nchecked {}\n", moment(self.clock));
+        let end = Instant::now() + REPORT_PATIENCE;
+        while !fs::read_to_string(self.report()).is_ok_and(|r| r.contains(&checked))
+            && Instant::now() < end
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn set_uptime(&self) -> io::Result<()> {
+        fs::write(
+            self.dir.join("proc/uptime"),
+            format!("{} 1.00\n", moment(self.clock)),
+        )
+    }
+
+    fn report(&self) -> PathBuf {
+        self.dir.join(STATE).join("supervisor")
+    }
+
+    fn reach(&mut self, c: &Conditions) -> io::Result<()> {
+        let due = c
+            .reachable
+            .is_some_and(|at| self.clock >= u64::from(at) * 100);
+        let connected = c.link == 2 && c.address && c.sshd;
+        if self.reachable_at.is_none() && due && connected {
+            let state = self.dir.join(STATE);
+            fs::create_dir_all(&state)?;
+            fs::write(state.join("reachable"), "")?;
+            self.reachable_at = Some(self.clock);
+        }
+        Ok(())
+    }
+
+    pub fn advance(&mut self, c: &Conditions) -> io::Result<()> {
+        let passed = self.moved.elapsed().as_millis() * u128::from(c.speed) / 10;
+        self.moved = Instant::now();
+        self.clock += u64::try_from(passed).map_or(ROUND, |p| p.min(ROUND));
+        if self.arranged != *c {
+            arrange(&self.dir, c)?;
+            self.arranged = *c;
+        }
+        self.reach(c)?;
+        if c.supervisor_runs && self.clock >= self.next {
+            let line = round(self.clock, c);
+            if let Some(commands) = &mut self.commands {
+                commands.write_all(line.as_bytes())?;
+            }
+            self.finish_round()?;
+        }
+        self.set_uptime()
+    }
+
+    pub fn ended(&self, c: &Conditions) -> io::Result<bool> {
+        let events = fs::read_to_string(self.dir.join("events"))?;
+        let fed = events
+            .lines()
+            .filter_map(|l| l.strip_prefix("keepalive ")?.strip_suffix(" 0"))
+            .filter_map(|at| at.parse::<u64>().ok())
+            .next_back()
+            .unwrap_or(0);
+        let reset = self.clock.saturating_sub(fed) >= HARDWARE_TIMEOUT;
+        let rebooted = events.lines().any(|l| l.starts_with("reboot "));
+        let late = match (self.reachable_at, c.commit_limit) {
+            (Some(at), Some(limit)) => self.clock >= at + u64::from(limit) * 100,
+            _ => false,
+        };
+        Ok(reset || rebooted || late)
+    }
+
+    pub fn read(&self) -> Result<SupervisorReport, SupervisorError> {
+        SupervisorReport::read_from(&self.report(), &self.dir.join("proc/uptime"))
+    }
+}
+
+impl Drop for Supervision {
+    fn drop(&mut self) {
+        self.commands = None;
+        let _ended = io::copy(&mut self.rounds, &mut io::sink());
+        let _removed = fs::remove_dir_all(&self.dir);
+    }
+}

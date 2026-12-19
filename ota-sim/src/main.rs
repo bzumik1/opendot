@@ -1,19 +1,19 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use bootctl::confirm::VerifyingKey;
 use bootctl::identity::unhex;
 use otactl::approved::Approved;
-use otasim::device::{Behaviour, Device, Failure};
+use otasim::device::{Behaviour, Bench, Device, Failure};
 use otasim::{lab, server};
 
 const USAGE: &str = "usage: opendot-ota-sim create DIR CONTROLLER_KEY OFFER DEVICE,... VERSION:good|unhealthy|crashing ...
        opendot-ota-sim create-approved APPROVED BUILDS_DIR DIR CONTROLLER_KEY OFFER DEVICE,... VERSION:good|unhealthy|crashing ...
-       opendot-ota-sim run DIR DEVICE TRIAL_LIMIT_MS";
+       opendot-ota-sim run DIR DEVICE SUPERVISOR BOARDS_ROOT";
 
 fn create(
     dir: &str,
@@ -48,11 +48,14 @@ fn create(
     Ok(())
 }
 
-fn run(dir: &str, name: &str, limit: &str) -> Result<(), Failure> {
+fn run(dir: &str, name: &str, supervisor: &str, boards: &str) -> Result<(), Failure> {
     let dir = Path::new(dir);
     let home = dir.join(name);
-    let limit = Duration::from_millis(limit.parse()?);
-    server::run(Device::power_on(&home, limit)?, &home)
+    let bench = Bench {
+        supervisor: fs::canonicalize(supervisor)?,
+        boards: fs::canonicalize(boards)?,
+    };
+    server::run(Device::power_on(&home, bench)?, &home)
 }
 
 fn main() -> ExitCode {
@@ -72,7 +75,7 @@ fn main() -> ExitCode {
             devices,
             builds @ ..,
         ] => create(dir, key, offer, devices, builds, Some((approved, source))),
-        ["run", dir, name, limit] => run(dir, name, limit),
+        ["run", dir, name, supervisor, boards] => run(dir, name, supervisor, boards),
         _ => Err(USAGE.into()),
     };
     match result {

@@ -1,8 +1,9 @@
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bootctl::chosen::BootInfo;
 use bootctl::confirm::{Confirmer, SigningKey, VerifyingKey};
@@ -18,9 +19,39 @@ use otactl::approved::{Approved, Package};
 use otactl::measure::{CHUNK, fit_path, read_only, system_path};
 use sha2::{Digest, Sha256};
 
+use crate::conditions;
+use crate::faults::{self, Stage};
+use crate::supervision::{Handover, Supervision};
 use crate::volumes::{Part, Update, Volumes};
 
 pub type Failure = Box<dyn Error>;
+
+#[derive(Debug)]
+pub struct PowerLost;
+
+impl fmt::Display for PowerLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("power lost")
+    }
+}
+
+impl Error for PowerLost {}
+
+#[derive(Debug)]
+pub struct Uncertain(String);
+
+impl fmt::Display for Uncertain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Uncertain {}
+
+pub struct Bench {
+    pub supervisor: PathBuf,
+    pub boards: PathBuf,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behaviour {
@@ -106,12 +137,16 @@ pub struct Device {
     key: SigningKey,
     controller: VerifyingKey,
     confirmer: Confirmer,
-    trial_limit: Duration,
+    bench: Bench,
     reg: u32,
     boots: u32,
     boot: BootInfo,
     build: BuildIdentity,
-    booted: Instant,
+    settled: bool,
+    repair_failed: bool,
+    commit_tried: bool,
+    committed: bool,
+    supervision: Option<Supervision>,
 }
 
 fn approved(dir: &Path) -> Result<Approved, Failure> {
@@ -128,8 +163,19 @@ fn behaviour(dir: &Path, build: &BuildIdentity) -> Result<Behaviour, Failure> {
 }
 
 fn refused(e: &TxnError) -> String {
-    format!("{e:?}")
-        .chars()
+    plain(&format!("{e:?}"))
+}
+
+fn told(e: &TxnError) -> Failure {
+    if e.outcome_uncertain() {
+        Uncertain(refused(e)).into()
+    } else {
+        refused(e).into()
+    }
+}
+
+fn plain(text: &str) -> String {
+    text.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
 }
@@ -146,7 +192,11 @@ fn choose(
     reg: u32,
 ) -> Result<(BootInfo, u32), Failure> {
     let approved = approved(dir)?;
-    let snap = Snapshot::load(store);
+    store.reattach()?;
+    let snap = faults::under(dir, Stage::Boot, store, Snapshot::load)?;
+    if snap.power_lost() {
+        return Err(PowerLost.into());
+    }
     let newest = snap.newest();
     let decision = uboot::boot(
         &Inputs {
@@ -213,6 +263,7 @@ impl Device {
         }
         .encode()
         .map_err(|e| format!("{e:?}"))?;
+        conditions::create(dir)?;
         let mut store = FileStore::create(&dir.join("cache"))?;
         for lnum in 0..2 {
             store.change(lnum, &record).map_err(|e| format!("{e:?}"))?;
@@ -220,7 +271,7 @@ impl Device {
         Ok(SigningKey::from_bytes(&seed).verifying_key())
     }
 
-    pub fn power_on(dir: &Path, trial_limit: Duration) -> Result<Device, Failure> {
+    pub fn power_on(dir: &Path, bench: Bench) -> Result<Device, Failure> {
         let mut store = FileStore::open(&dir.join("cache"))?;
         let key = SigningKey::from_bytes(
             &unhex(&fs::read_to_string(dir.join("device.key"))?).ok_or("bad device key")?,
@@ -240,13 +291,18 @@ impl Device {
             confirmer: Confirmer::new(key.clone(), controller),
             key,
             controller,
-            trial_limit,
+            bench,
             reg,
             boots,
             boot,
             build,
-            booted: Instant::now(),
+            settled: false,
+            repair_failed: false,
+            commit_tried: false,
+            committed: false,
+            supervision: None,
         };
+        device.clear_boards()?;
         device.booted(boot, reg)?;
         Ok(device)
     }
@@ -258,14 +314,89 @@ impl Device {
         self.boots += 1;
         fs::write(self.dir.join("boots"), self.boots.to_string())?;
         self.confirmer = Confirmer::new(self.key.clone(), self.controller);
-        self.booted = Instant::now();
+        self.settled = false;
+        self.repair_failed = false;
+        self.commit_tried = false;
+        self.committed = false;
         if boot.trial && behaviour(&self.dir, &self.build)? == Behaviour::Crashing {
-            self.restart()?;
+            return self.restart();
+        }
+        self.settle()?;
+        if boot.trial && !self.committed {
+            self.supervise()?;
+        }
+        Ok(())
+    }
+
+    fn board_prefix(&self) -> String {
+        format!(
+            "board-{}-",
+            &hex(&self.key.verifying_key().to_bytes())[..16]
+        )
+    }
+
+    fn clear_boards(&self) -> Result<(), Failure> {
+        let prefix = self.board_prefix();
+        for entry in fs::read_dir(&self.bench.boards)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn supervise(&mut self) -> Result<(), Failure> {
+        let name = format!("{}{}", self.board_prefix(), self.boots);
+        self.supervision = Some(Supervision::start(
+            &self.bench.supervisor,
+            &self.bench.boards.join(name),
+            &Handover {
+                chosen: &self.chosen(),
+                boot_id: &uuid(&self.boot_id()),
+            },
+            &conditions::load(&self.dir)?,
+        )?);
+        Ok(())
+    }
+
+    fn on_record<T>(
+        &mut self,
+        stage: Stage,
+        work: impl FnOnce(&mut FileStore, &BootInfo) -> Result<T, TxnError>,
+    ) -> Result<Result<T, TxnError>, Failure> {
+        let boot = &self.boot;
+        let result = faults::under(&self.dir, stage, &mut self.store, |store| work(store, boot))?;
+        if !self.store.powered() {
+            return Err(PowerLost.into());
+        }
+        if result.as_ref().is_err_and(TxnError::outcome_uncertain) {
+            self.settled = false;
+        }
+        Ok(result)
+    }
+
+    fn settle(&mut self) -> Result<(), Failure> {
+        if self.settled || self.repair_failed {
+            return Ok(());
+        }
+        match self.on_record(Stage::Repair, |store, boot| txn::repair(store, boot))? {
+            Ok(_) => {
+                self.settled = true;
+                let snap = Snapshot::load(&mut self.store);
+                self.committed =
+                    snap.consistent() && snap.newest().is_some_and(|r| r.active == self.boot.slot);
+                if self.committed {
+                    self.supervision = None;
+                }
+            }
+            Err(e) => self.repair_failed = e.outcome_uncertain(),
         }
         Ok(())
     }
 
     fn restart(&mut self) -> Result<(), Failure> {
+        self.supervision = None;
         let (boot, reg) = choose(&self.dir, &self.volumes, &mut self.store, self.reg)?;
         self.booted(boot, reg)
     }
@@ -286,11 +417,9 @@ impl Device {
         id
     }
 
-    pub fn running(&self) -> Result<RunningSystem, Failure> {
-        let build = self.build;
-        let id = uuid(&self.boot_id());
+    fn chosen(&self) -> [(&'static str, Vec<u8>); 6] {
         let boot = &self.boot;
-        let chosen = [
+        [
             ("opendot,slot", format!("{}\0", boot.slot).into_bytes()),
             (
                 "opendot,boot-reason",
@@ -302,8 +431,15 @@ impl Device {
             ),
             ("opendot,fail-count", boot.fail_count.to_be_bytes().to_vec()),
             ("opendot,record-seq", boot.record_seq.to_be_bytes().to_vec()),
-            ("opendot,fit-sha256", build.fit_sha256.to_vec()),
-        ];
+            ("opendot,fit-sha256", self.build.fit_sha256.to_vec()),
+        ]
+    }
+
+    pub fn running(&self) -> Result<RunningSystem, Failure> {
+        let build = self.build;
+        let id = uuid(&self.boot_id());
+        let boot = &self.boot;
+        let chosen = self.chosen();
         let stage1 = format!(
             "format 1\nboot-id {id}\nslot {}\nslot-policy uboot\nbytes {}\nsha256 {}\n",
             boot.slot,
@@ -323,18 +459,23 @@ impl Device {
     }
 
     pub fn tick(&mut self) -> Result<(), Failure> {
-        let committed = Snapshot::load(&mut self.store)
-            .newest()
-            .is_some_and(|r| r.active == self.boot.slot);
-        if self.boot.trial && !committed && self.booted.elapsed() >= self.trial_limit {
+        let Some(supervision) = &mut self.supervision else {
+            return Ok(());
+        };
+        let conditions = conditions::load(&self.dir)?;
+        supervision.advance(&conditions)?;
+        if supervision.ended(&conditions)? {
             self.restart()?;
         }
         Ok(())
     }
 
     pub fn statement(&mut self, nonce: [u8; 32]) -> Result<Vec<u8>, Failure> {
+        self.settle()?;
         let running = self.running()?;
-        let snap = Snapshot::load(&mut self.store);
+        let snap = self
+            .on_record(Stage::Statement, |store, _| Ok(Snapshot::load(store)))?
+            .map_err(|e| refused(&e))?;
         Ok(self
             .confirmer
             .statement(&running, &snap, nonce, Instant::now())
@@ -343,23 +484,37 @@ impl Device {
     }
 
     pub fn confirm(&mut self, confirmation: &[u8]) -> Result<(), Failure> {
+        self.settle()?;
         let remote = self
             .confirmer
             .accept(confirmation, Instant::now())
             .map_err(|e| format!("{e:?}"))?;
+        if self.commit_tried {
+            return Err("commit-already-tried".into());
+        }
+        let conditions = conditions::load(&self.dir)?;
+        let good = behaviour(&self.dir, &self.build)? == Behaviour::Good;
         let proof = Proof {
             health: LocalHealth {
-                boot_id: self.boot_id(),
-                boot_completed: true,
-                network: true,
-                sshd: true,
-                agent: behaviour(&self.dir, &self.build)? == Behaviour::Good,
+                supervisor: self
+                    .supervision
+                    .as_ref()
+                    .ok_or("no-supervisor")?
+                    .read()
+                    .map_err(|e| plain(&format!("{e:?}")))?,
+                boot_completed: conditions.boot_completed,
+                agent: conditions.agent && good,
             },
             remote,
         };
         let running = self.running()?;
-        txn::commit_trial(&mut self.store, &running, &proof, Instant::now(), 0)
-            .map_err(|e| refused(&e))?;
+        let result = self.on_record(Stage::Commit, |store, _| {
+            txn::commit_trial(store, &running, &proof, Instant::now(), 0)
+        })?;
+        self.commit_tried = !matches!(result, Err(TxnError::Refused(_)));
+        result.map_err(|e| told(&e))?;
+        self.committed = true;
+        self.supervision = None;
         Ok(())
     }
 
@@ -382,8 +537,12 @@ impl Device {
         if !approved(&self.dir)?.holds(package) {
             return Err("not-approved".into());
         }
-        let lease =
-            txn::begin_update(&mut self.store, &self.boot, slot).map_err(|e| refused(&e))?;
+        self.settle()?;
+        let lease = self
+            .on_record(Stage::Begin, |store, boot| {
+                txn::begin_update(store, boot, slot)
+            })?
+            .map_err(|e| told(&e))?;
         transfer.ready()?;
         self.volumes.update(slot, Part::Fit)?.finish()?;
         let system = self.volumes.update(slot, Part::System)?;
@@ -422,8 +581,11 @@ impl Device {
             readback: readback.identity,
             fit_system: bound.identity.system,
         };
-        let record = txn::mark_installed(&mut self.store, &self.boot, lease, &evidence)
-            .map_err(|e| refused(&e))?;
+        let record = self
+            .on_record(Stage::Mark, |store, boot| {
+                txn::mark_installed(store, boot, lease, &evidence)
+            })?
+            .map_err(|e| told(&e))?;
         Ok(record.seq)
     }
 
@@ -434,6 +596,7 @@ impl Device {
         build: &BuildIdentity,
     ) -> Result<u32, Failure> {
         self.same_boot(from)?;
+        self.settle()?;
         let held = self.volumes.read_back(slot)?;
         if held.identity != *build || !approved(&self.dir)?.holds(&held) {
             return Err("the-slot-holds-another-build".into());
@@ -453,6 +616,7 @@ impl Device {
         build: &BuildIdentity,
     ) -> Result<(), Failure> {
         self.same_boot(from)?;
+        self.settle()?;
         let request = txn::authorize_trial(&mut self.store, &self.boot, slot, build)
             .map_err(|e| refused(&e))?;
         if request.seq() != seq {

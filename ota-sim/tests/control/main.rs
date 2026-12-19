@@ -1,3 +1,6 @@
+mod health;
+mod unclear;
+
 use std::env;
 use std::fs;
 use std::io::{BufReader, Write};
@@ -6,19 +9,19 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::BootReason;
 use bootctl::confirm::SigningKey;
-use bootctl::control::{Ledger, Outcome};
+use bootctl::control::{ControlError, Ledger, Outcome};
 use bootctl::file::FileStore;
 use bootctl::identity::hex;
 use bootctl::record::Record;
 use bootctl::slot::Slot;
-use bootctl::snapshot::Snapshot;
+use bootctl::snapshot::{Copy, Snapshot};
 use otactl::api;
 use otactl::approved::{Approved, Package};
 use otactl::journal::Journal;
@@ -28,7 +31,7 @@ use otactl::registry::Registry;
 use otactl::service::{Denied, DeviceStatus, Progress, Service, Settings};
 use otasim::device::Behaviour;
 use otasim::volumes::Part;
-use otasim::{lab, server};
+use otasim::{conditions, lab, server};
 
 const BUILDS: [(&str, Behaviour); 5] = [
     ("1.0", Behaviour::Good),
@@ -44,8 +47,23 @@ fn id() -> String {
     format!("{:032x}", NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
+fn supervisor() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ota-sim-supervisor");
+        let status = Command::new(root.join("tools/build-ota-sim-supervisor.sh"))
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        out
+    })
+}
+
 struct Bench {
     dir: PathBuf,
+    boards: PathBuf,
     devices: Vec<(String, Option<Child>)>,
     service: Option<Arc<Service>>,
     workers: Vec<JoinHandle<()>>,
@@ -55,6 +73,8 @@ impl Bench {
     fn new(names: &[&str]) -> Bench {
         let dir = env::temp_dir().join(format!("ota-{}-{}", std::process::id(), id()));
         fs::create_dir(&dir).unwrap();
+        let boards = Path::new("/dev/shm").join(dir.file_name().unwrap());
+        fs::create_dir(&boards).unwrap();
         Ledger::create(&dir.join("ledger")).unwrap();
         Journal::create(&dir.join("journal")).unwrap();
         let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
@@ -64,6 +84,7 @@ impl Bench {
         fs::write(dir.join("registry"), registry).unwrap();
         let mut bench = Bench {
             dir,
+            boards,
             devices: names.iter().map(|n| ((*n).to_owned(), None)).collect(),
             service: None,
             workers: Vec::new(),
@@ -85,9 +106,18 @@ impl Bench {
             link_timeout: Duration::from_secs(3),
             prepare_limit: Duration::from_secs(5),
         };
-        let registry = Registry::load(&self.dir.join("registry")).unwrap();
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let service = Arc::new(Service::open(&self.dir, registry, key, settings).unwrap());
+        let end = Instant::now() + Duration::from_secs(5);
+        let service = loop {
+            let registry = Registry::load(&self.dir.join("registry")).unwrap();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            match Service::open(&self.dir, registry, key, settings) {
+                Ok(service) => break Arc::new(service),
+                Err(e) if e.0.ends_with("Busy") && Instant::now() < end => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         self.workers = service.start();
         self.service = Some(service);
     }
@@ -101,12 +131,20 @@ impl Bench {
         }
     }
 
+    fn simulator(&self, name: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"));
+        command
+            .arg("run")
+            .arg(&self.dir)
+            .arg(name)
+            .arg(supervisor())
+            .arg(&self.boards)
+            .stdin(Stdio::null());
+        command
+    }
+
     fn power_on(&mut self, name: &str) {
-        let child = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"))
-            .args(["run", self.dir.to_str().unwrap(), name, "3000"])
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = self.simulator(name).spawn().unwrap();
         self.devices.iter_mut().find(|d| d.0 == name).unwrap().1 = Some(child);
     }
 
@@ -115,6 +153,36 @@ impl Bench {
         let mut child = slot.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    fn lost_power(&mut self, name: &str) {
+        let slot = &mut self.devices.iter_mut().find(|d| d.0 == name).unwrap().1;
+        let mut child = slot.take().unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "the device still runs");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn conditions(&self, name: &str, changes: &[(&str, &str)]) {
+        conditions::change(&self.dir.join(name), changes).unwrap();
+    }
+
+    fn record_faults(&self, name: &str, text: &str) {
+        let path = self.dir.join(name).join("record-faults");
+        let staged = path.with_extension("staged");
+        fs::write(&staged, text).unwrap();
+        fs::rename(&staged, &path).unwrap();
+    }
+
+    fn record_faults_left(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name).join("record-faults")).unwrap()
+    }
+
+    fn boots(&self, name: &str) -> u32 {
+        let text = fs::read_to_string(self.dir.join(name).join("boots")).unwrap();
+        text.parse().unwrap_or(0)
     }
 
     fn fault(&self, name: &str, text: &str) {
@@ -146,7 +214,7 @@ impl Bench {
         self.start();
     }
 
-    fn record(&self, name: &str) -> Record {
+    fn snapshot(&self, name: &str) -> Snapshot {
         let copy = self.dir.join(id());
         fs::create_dir(&copy).unwrap();
         for entry in fs::read_dir(self.dir.join(name).join("cache")).unwrap() {
@@ -154,7 +222,18 @@ impl Bench {
             fs::copy(&path, copy.join(path.file_name().unwrap())).unwrap();
         }
         let mut store = FileStore::open(&copy).unwrap();
-        *Snapshot::load(&mut store).newest().unwrap()
+        Snapshot::load(&mut store)
+    }
+
+    fn record(&self, name: &str) -> Record {
+        *self.snapshot(name).newest().unwrap()
+    }
+
+    fn named(&self, name: &str) -> [Option<Slot>; 2] {
+        self.snapshot(name).copies.map(|c| match c {
+            Copy::Valid { record, .. } => Some(record.active),
+            _ => None,
+        })
     }
 
     fn pair(&self, name: &str, slot: Slot) -> [Vec<u8>; 2] {
@@ -246,7 +325,15 @@ impl Bench {
         let copy = self.dir.join(id());
         Ledger::create(&copy).unwrap();
         fs::copy(self.dir.join("ledger"), &copy).unwrap();
-        let ledger = Ledger::open(&copy).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let ledger = loop {
+            match Ledger::open(&copy) {
+                Err(ControlError::Busy) if Instant::now() < end => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                ledger => break ledger.unwrap(),
+            }
+        };
         ledger.attempts().iter().map(|a| a.outcome).collect()
     }
 }
@@ -263,6 +350,7 @@ impl Drop for Bench {
             }
         }
         let _removed = fs::remove_dir_all(&self.dir);
+        let _removed = fs::remove_dir_all(&self.boards);
     }
 }
 
@@ -602,11 +690,7 @@ fn a_damaged_or_swapped_source_never_reaches_the_device() {
 #[test]
 fn one_transfer_and_one_process_at_a_time_hold_a_device() {
     let b = Bench::new(&["one"]);
-    let second = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"))
-        .args(["run", b.dir.to_str().unwrap(), "one", "3000"])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+    let second = b.simulator("one").stderr(Stdio::null()).status().unwrap();
     assert!(!second.success());
     b.fault("one", "stall system 3000");
     let r = id();

@@ -10,7 +10,7 @@ use bootctl::slot::Slot;
 use otactl::approved::Package;
 use otactl::link::{READY, next_line, read_line};
 
-use crate::device::{Device, Failure, Transfer};
+use crate::device::{Device, Failure, PowerLost, Transfer, Uncertain};
 use crate::volumes::Part;
 
 const MALFORMED: &str = "malformed";
@@ -177,7 +177,7 @@ fn answer(
     listener: &UnixListener,
     fault: &Path,
     mut stream: UnixStream,
-) -> io::Result<()> {
+) -> Result<(), Failure> {
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(PATIENCE))?;
     stream.set_read_timeout(Some(PATIENCE))?;
@@ -195,12 +195,14 @@ fn answer(
     stream.set_read_timeout(Some(SLICE))?;
     let text = match act(device, &line, &mut transfer) {
         Ok(t) => format!("ok {t}\n"),
+        Err(e) if e.is::<PowerLost>() => return Err(e),
+        Err(e) if e.is::<Uncertain>() => format!("uncertain {e}\n"),
         Err(e) => format!("refused {e}\n"),
     };
     if loss == Loss::Reply {
         return Ok(());
     }
-    stream.write_all(text.as_bytes())
+    Ok(stream.write_all(text.as_bytes())?)
 }
 
 pub fn socket(dir: &Path) -> PathBuf {
@@ -218,11 +220,11 @@ pub fn run(mut device: Device, dir: &Path) -> Result<(), Failure> {
     loop {
         device.tick()?;
         match listener.accept() {
-            Ok((stream, _)) => {
-                if let Err(e) = answer(&mut device, &listener, &fault, stream) {
-                    eprintln!("opendot-ota-sim: {e}");
-                }
-            }
+            Ok((stream, _)) => match answer(&mut device, &listener, &fault, stream) {
+                Err(e) if e.is::<PowerLost>() => return Err(e),
+                Err(e) => eprintln!("opendot-ota-sim: {e}"),
+                Ok(()) => {}
+            },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
             }
