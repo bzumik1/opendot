@@ -3,11 +3,28 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from .const import ANSWER_LIMIT, ANSWER_TIMEOUT, JOB_PAUSE, SEND_ATTEMPTS, SEND_PAUSE
+from .const import (
+    ANSWER_LIMIT,
+    ANSWER_TIMEOUT,
+    JOB_PAUSE,
+    SEND_ATTEMPTS,
+    SEND_PAUSE,
+    SILENCE_LIMIT,
+)
 
 
 class Unavailable(Exception):
     pass
+
+
+class NotSent(Unavailable):
+    pass
+
+
+class OutcomeUnknown(Exception):
+    def __init__(self, request: str) -> None:
+        super().__init__(request)
+        self.request = request
 
 
 class Refused(Exception):
@@ -21,7 +38,10 @@ class ControllerClient:
         self._socket = socket
 
     async def _exchange(self, line: str) -> bytes:
-        reader, writer = await asyncio.open_unix_connection(self._socket, limit=ANSWER_LIMIT)
+        try:
+            reader, writer = await asyncio.open_unix_connection(self._socket, limit=ANSWER_LIMIT)
+        except OSError as err:
+            raise NotSent(str(err)) from err
         try:
             writer.write(f"{line}\n".encode())
             await writer.drain()
@@ -42,10 +62,13 @@ class ControllerClient:
         try:
             parsed = json.loads(answer)
             accepted = parsed["ok"]
-            if not accepted:
-                raise Refused(str(parsed["error"]))
+            error = None if accepted else str(parsed["error"])
         except (ValueError, KeyError, TypeError) as err:
             raise Unavailable("unreadable answer") from err
+        if error == "stopped":
+            raise Unavailable("the controller is stopping")
+        if error is not None:
+            raise Refused(error)
         return parsed
 
     async def devices(self) -> dict[str, dict[str, Any]]:
@@ -54,23 +77,41 @@ class ControllerClient:
 
     async def send(self, operation: str, *fields: str) -> str:
         request = uuid4().hex
+        written = False
         for attempt in range(SEND_ATTEMPTS):
             if attempt:
                 await asyncio.sleep(SEND_PAUSE)
             try:
                 await self.ask(operation, request, *fields)
-            except Unavailable as err:
+            except NotSent as err:
                 lost = err
+            except Unavailable:
+                written = True
             else:
                 return request
-        raise lost
+        if not written:
+            raise lost
+        try:
+            if await self.knows(request):
+                return request
+        except Unavailable:
+            pass
+        raise OutcomeUnknown(request)
+
+    async def knows(self, request: str) -> bool:
+        return (await self.ask("result", request))["state"] != "unknown"
 
     async def finished(self, request: str) -> str | None:
+        clock = asyncio.get_running_loop().time
+        heard = clock()
         while True:
             try:
                 answer = await self.ask("result", request)
-            except Unavailable:
-                answer = {"state": "open"}
-            if answer["state"] != "open":
-                return answer["error"] if answer["state"] != "unknown" else "request_unknown"
+            except Unavailable as err:
+                if clock() - heard >= SILENCE_LIMIT:
+                    raise OutcomeUnknown(request) from err
+            else:
+                heard = clock()
+                if answer["state"] != "open":
+                    return answer["error"] if answer["state"] != "unknown" else "request_unknown"
             await asyncio.sleep(JOB_PAUSE)

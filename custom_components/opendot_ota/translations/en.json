@@ -10,6 +10,35 @@
       "cannot_connect": "The controller does not answer on opendot_ota/control.sock in the configuration directory."
     }
   },
+  "entity": {
+    "sensor": {
+      "request": {
+        "name": "Last request",
+        "state": {
+          "ok": "No problem",
+          "request_not_sent": "Not sent",
+          "outcome_unknown": "Result unknown"
+        }
+      }
+    }
+  },
+  "issues": {
+    "request_not_sent": {
+      "title": "{device}: a request did not reach the OTA controller",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{device}: nothing was started",
+            "description": "The request `{request}` for {device} did not reach the OpenDot OTA controller, so nothing was started, and it is not repeated by itself.\n\nCheck that the controller runs. When {device} is available again, repeat the request if you still want it. Submit closes this message."
+          }
+        }
+      }
+    },
+    "outcome_unknown": {
+      "title": "{device}: the result of a request is not known",
+      "description": "The OpenDot OTA controller stopped answering after `{request}` for {device} was sent. The request may have been carried out.\n\nDo not repeat it. Check that the controller runs. When it answers again, Home Assistant looks up this request: the message disappears if the controller has it, or says that nothing was started."
+    }
+  },
   "services": {
     "rollback": {
       "name": "Roll back",
@@ -45,7 +74,8 @@
     "not_in_trial": { "message": "The device has no open trial." },
     "nothing_to_roll_back_to": { "message": "There is no earlier build to roll back to." },
     "operator_only": { "message": "Only an administrator can do this, directly and not by voice, a script or an automation." },
-    "request_unanswered": { "message": "The controller did not answer. Check the state of the device before you repeat the request." },
+    "outcome_unknown": { "message": "The controller received the request or may have received it, but stopped answering. It is not known whether the update or change was carried out. Do not repeat it; its result is looked up when the controller answers again." },
+    "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
     "still_open": { "message": "The request is still open. The controller continues with it." },
     "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },
     "unknown_build": { "message": "{version} is not a build registered for this device." },

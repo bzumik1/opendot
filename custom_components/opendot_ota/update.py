@@ -7,22 +7,20 @@ from homeassistant.components.update import (
     UpdateEntity,
     UpdateEntityFeature,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.chat_session import current_session
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.script import script_stack_cv
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import Refused, Unavailable
+from . import reports
+from .client import OutcomeUnknown, Refused, Unavailable
 from .const import DOMAIN, JOB_LIMIT
-from .coordinator import OtaConfigEntry, OtaCoordinator
+from .coordinator import OtaConfigEntry, OtaCoordinator, device_info
+from .services import is_direct_operator
 
 PARALLEL_UPDATES = 0
 
 ASSISTANTS = ("conversation", "cloud.alexa", "cloud.google_assistant")
-DIRECT_ACTION = "websocket_api."
 REFUSALS = {
     "already_running",
     "attempt_open",
@@ -41,16 +39,11 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: OtaConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    known: set[str] = set()
-
-    @callback
-    def add_new() -> None:
-        new = set(coordinator.data) - known
-        known.update(new)
-        async_add_entities(OtaUpdateEntity(coordinator, device) for device in sorted(new))
-
-    add_new()
-    entry.async_on_unload(coordinator.async_add_listener(add_new))
+    coordinator.async_add_for_each_device(
+        lambda devices: async_add_entities(
+            OtaUpdateEntity(coordinator, device) for device in devices
+        )
+    )
 
 
 def _failure(code: str, version: str) -> HomeAssistantError:
@@ -77,9 +70,7 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         self._device = device
         self._attr_unique_id = device
         self._attr_title = "OpenDot"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device)}, manufacturer="OpenDot", name=device
-        )
+        self._attr_device_info = device_info(device)
 
     @property
     def _status(self) -> dict[str, Any]:
@@ -159,12 +150,7 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         }
 
     def _require_operator(self) -> None:
-        if (
-            self._context is None
-            or self._context.user_id is None
-            or current_session.get() is not None
-            or any(not run.startswith(DIRECT_ACTION) for run in script_stack_cv.get() or ())
-        ):
+        if not is_direct_operator(self._context):
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key="operator_only"
             )
@@ -175,15 +161,40 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
 
     async def _request(self, operation: str, *fields: str, version: str) -> str:
         try:
-            return await self.coordinator.client.send(operation, self._device, *fields)
+            request = await self.coordinator.client.send(operation, self._device, *fields)
         except Refused as err:
+            reports.async_answered(self.hass, self._device)
             raise _failure(err.code, version) from err
+        except OutcomeUnknown as err:
+            raise self._unknown(operation, version, err.request) from err
         except Unavailable as err:
+            reports.async_report_not_sent(
+                self.hass,
+                self.coordinator.config_entry.entry_id,
+                self._device,
+                operation,
+                version,
+            )
             raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key="request_unanswered"
+                translation_domain=DOMAIN, translation_key=reports.NOT_SENT
             ) from err
         finally:
             await self.coordinator.async_refresh()
+        reports.async_answered(self.hass, self._device)
+        return request
+
+    def _unknown(self, operation: str, version: str, request: str) -> HomeAssistantError:
+        reports.async_report_unknown(
+            self.hass,
+            self.coordinator.config_entry.entry_id,
+            self._device,
+            operation,
+            version,
+            request,
+        )
+        return HomeAssistantError(
+            translation_domain=DOMAIN, translation_key=reports.OUTCOME_UNKNOWN
+        )
 
     async def _run(self, operation: str, *fields: str, version: str) -> None:
         self._require_operator()
@@ -191,6 +202,8 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         try:
             async with asyncio.timeout(JOB_LIMIT):
                 error = await self.coordinator.client.finished(request)
+        except OutcomeUnknown as err:
+            raise self._unknown(operation, version, request) from err
         except TimeoutError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="still_open"
