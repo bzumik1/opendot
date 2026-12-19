@@ -18,7 +18,10 @@ use bootctl::store::{IoError, RecordStore};
 use bootctl::supervisor::{
     LIVE_TIMEOUT, Moment, SupervisorCheck, SupervisorError, SupervisorLink, SupervisorReport,
 };
-use bootctl::txn::{self, CommitReport, LocalHealth, OperatorApproval, Proof, Refusal, TxnError};
+use bootctl::txn::{
+    self, CommitLink, CommitReport, HealthCheck, LocalHealth, OperatorApproval, Proof, Refusal,
+    TxnError,
+};
 use common::board::{Board, Round, eventually};
 use common::{boot_id, build, identity, info, record, remote_at, running_as};
 
@@ -59,6 +62,9 @@ struct Scene {
     running: RunningSystem,
     started: Instant,
     suspended: Cell<Duration>,
+    local: Cell<Result<(), HealthCheck>>,
+    probe_ends: Cell<Option<u64>>,
+    probe_suspends: Cell<Duration>,
     log: RefCell<Vec<&'static str>>,
 }
 
@@ -94,6 +100,9 @@ impl Scene {
             running: running_as(&boot, &boot_id(1), &identity(build(2))),
             started: Instant::now(),
             suspended: Cell::new(Duration::ZERO),
+            local: Cell::new(Ok(())),
+            probe_ends: Cell::new(None),
+            probe_suspends: Cell::new(Duration::ZERO),
             log: RefCell::new(Vec::new()),
         }
     }
@@ -164,7 +173,7 @@ fn transact(
     store: &mut dyn RecordStore,
     running: &RunningSystem,
     proof: &Proof,
-    link: &mut dyn SupervisorLink,
+    link: &mut dyn CommitLink,
 ) -> Result<CommitReport, TxnError> {
     match kind {
         Kind::Commit => txn::commit_trial(store, running, proof, link, 0),
@@ -222,6 +231,21 @@ impl<F: FnMut()> SupervisorLink for SceneLink<'_, F> {
     }
 }
 
+impl<F: FnMut()> CommitLink for SceneLink<'_, F> {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck> {
+        let scene = self.scene;
+        assert_eq!(running, &scene.running);
+        scene.log.borrow_mut().push("local");
+        if let Some(end) = scene.probe_ends.get() {
+            scene.board.borrow().set_uptime(end);
+        }
+        scene
+            .suspended
+            .set(scene.suspended.get() + scene.probe_suspends.get());
+        scene.local.get()
+    }
+}
+
 fn refused(result: Result<CommitReport, TxnError>) -> Refusal {
     match result {
         Err(TxnError::Refused(r)) => r,
@@ -245,9 +269,13 @@ fn the_confirmation_comes_after_the_last_read_and_before_the_first_change() {
         scene
             .run(&proof, |_| {}, || scene.round(Round::at(10_500)))
             .unwrap();
-        assert_eq!(scene.log.borrow()[..4], ["read", "read", "ask", "change"]);
         let asks = if kind == Kind::Commit { 2 } else { 1 };
         let log = scene.log.borrow().clone();
+        let first = log.iter().position(|e| *e == "change").unwrap();
+        assert_eq!(
+            log[first - 4..=first],
+            ["read", "read", "ask", "local", "change"]
+        );
         assert_eq!(log.iter().filter(|e| **e == "ask").count(), asks);
         if kind == Kind::Commit {
             assert_eq!(log[log.len() - 3..], ["read", "read", "ask"]);
@@ -433,6 +461,116 @@ fn the_caller_cannot_pass_a_moment_before_its_own_report() {
 }
 
 #[test]
+fn local_health_lost_during_the_supervisor_wait_refuses_until_it_returns() {
+    for kind in Kind::ALL {
+        for check in [HealthCheck::BootCompleted, HealthCheck::Agent] {
+            let scene = Scene::healthy(kind, &format!("local-{check:?}"));
+            let proof = scene.proof();
+            assert!(proof.health.boot_completed && proof.health.agent);
+            let result = scene.run(
+                &proof,
+                |_| {},
+                || {
+                    scene.round(Round::at(10_500));
+                    scene.local.set(Err(check));
+                },
+            );
+            assert_eq!(refused(result), Refusal::Unhealthy(check), "{kind:?}");
+            assert!(scene.log.borrow().ends_with(&["ask", "local"]));
+
+            scene.local.set(Ok(()));
+            scene
+                .run(&proof, |_| {}, || scene.round(Round::at(11_000)))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_slow_local_probe_cannot_commit_a_trial_after_840_s() {
+    for (end, in_time) in [(84_000, true), (84_100, false)] {
+        let scene = Scene::healthy(Kind::Commit, &format!("probe-trial-{end}"));
+        scene.round(Round::at(83_500));
+        wait_for_report(&scene.board.borrow(), 83_500);
+        let proof = scene.proof();
+        scene.probe_ends.set(Some(end));
+        let result = scene.run(&proof, |_| {}, || scene.round(Round::at(84_000)));
+        if in_time {
+            result.unwrap();
+        } else {
+            assert_eq!(supervisor_check(result), SupervisorCheck::TooLittleTime);
+        }
+    }
+}
+
+#[test]
+fn a_live_report_older_than_15_s_after_the_local_probe_is_stale() {
+    for kind in Kind::ALL {
+        for (name, end, suspends, in_time) in [
+            ("15s", 12_000, 0, true),
+            ("16s", 12_100, 0, false),
+            ("16s-suspended", 12_100, 16, false),
+        ] {
+            let scene = Scene::healthy(kind, &format!("probe-stale-{name}"));
+            let proof = scene.proof();
+            scene.probe_ends.set(Some(end));
+            scene.probe_suspends.set(Duration::from_secs(suspends));
+            let result = scene.run(&proof, |_| {}, || scene.round(Round::at(10_500)));
+            if in_time {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    supervisor_check(result),
+                    SupervisorCheck::Stale,
+                    "{kind:?} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_signature_that_expires_during_the_local_probe_is_refused() {
+    for kind in Kind::ALL {
+        for (end, in_time) in [(15_999, true), (16_000, false)] {
+            let scene = Scene::healthy(kind, &format!("probe-signature-{end}"));
+            let proof = scene.proof();
+            scene.probe_ends.set(Some(end));
+            let result = scene.run(
+                &proof,
+                |n| {
+                    if n == 1 {
+                        for step in 1..=9 {
+                            scene.round(Round::at(10_000 + step * 500));
+                        }
+                    }
+                },
+                || scene.round(Round::at(15_000)),
+            );
+            if in_time {
+                result.unwrap();
+            } else {
+                assert_eq!(refused(result), Refusal::ConfirmationExpired, "{kind:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_goes_back_during_the_local_probe_is_refused() {
+    for kind in Kind::ALL {
+        let scene = Scene::healthy(kind, "probe-backwards");
+        let proof = scene.proof();
+        scene.probe_suspends.set(Duration::from_secs(1));
+        assert_eq!(
+            supervisor_check(scene.run(&proof, |_| {}, || scene.round(Round::at(10_500)))),
+            SupervisorCheck::ClockWentBack,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
 fn eight_seconds_are_in_time_and_more_are_not() {
     for (end, in_time) in [(10_800, true), (10_801, false)] {
         let scene = Scene::healthy(Kind::Commit, &format!("wait-{end}"));
@@ -514,6 +652,12 @@ impl SupervisorLink for Tampered<'_> {
         self.scene.round(Round::at(11_000));
         let reply = self.socket.answer(SHORT)?;
         Ok((self.tamper)(&reply, &self.earlier))
+    }
+}
+
+impl CommitLink for Tampered<'_> {
+    fn check_local(&mut self, _running: &RunningSystem) -> Result<(), HealthCheck> {
+        Ok(())
     }
 }
 
