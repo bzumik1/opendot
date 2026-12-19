@@ -17,6 +17,9 @@ total and available memory in KiB. Missing Linux procfs metrics appear as
 and an uptime sensor. It listens on loopback by default and in plaintext only
 there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
 listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
+`--voice synthetic` adds an opt-in Assist satellite that streams generated test
+audio and opens no microphone or speaker
+([docs/voice-satellite.md](docs/voice-satellite.md)).
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 

@@ -1,9 +1,9 @@
 # Home Assistant: the ESPHome native API
 
-`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) as a device, the way an ESPHome node does, so Home Assistant's ESPHome integration can adopt an Echo without a custom integration. This is the first slice from the roadmap (#21, "Rust agent speaks the ESPHome native API to Home Assistant"): identity, one diagnostic sensor and reconnection. Voice, media, LEDs and buttons come later.
+`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) as a device, the way an ESPHome node does, so Home Assistant's ESPHome integration can adopt an Echo without a custom integration. This is the first slice from the roadmap (#21, "Rust agent speaks the ESPHome native API to Home Assistant"): identity, one diagnostic sensor and reconnection. The voice satellite exists as an opt-in protocol slice with synthetic audio only ([voice-satellite.md](voice-satellite.md)). Media, LEDs and buttons come later.
 
 ```sh
-opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]
+opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]
 ```
 
 | Option | Default | Meaning |
@@ -13,6 +13,7 @@ opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC
 | `--mac` | none | MAC address to use instead of reading an interface (tests) |
 | `--name` | `opendot-` + last three MAC bytes | ESPHome node name: 1–31 lowercase letters, digits and inner hyphens |
 | `--encryption-key-file` | none | file with this device's Noise key; turns on encryption for every connection ([Encryption](#encryption)) |
+| `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. Nothing starts `serve` in the image yet.
 
@@ -79,6 +80,7 @@ The key stays in the process's memory for its lifetime and is not wiped on exit.
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
+| voice assistant messages | ignored, and no voice feature is advertised, unless `--voice` is given ([voice-satellite.md](voice-satellite.md)) |
 | anything else | ignored |
 
 The sensor is **Uptime**: object id `uptime`, key `fnv1("uptime")` as ESPHome computes entity keys, unit `s`, device class `duration`, state class `total_increasing`, entity category diagnostic. Its value is the whole seconds of `/proc/uptime`; when that cannot be read the state is sent with `missing_state`, never as 0.
