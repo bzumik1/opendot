@@ -13,6 +13,8 @@ mod panel;
 #[cfg(feature = "simulated-output")]
 mod pcm;
 mod proto;
+#[cfg(feature = "announce")]
+mod speech;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
@@ -99,11 +101,12 @@ fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
 
 #[cfg(feature = "announce")]
 fn announcer(
-    source: http_source::Origin,
+    sources: Vec<http_source::Origin>,
     capture: Option<&std::path::Path>,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
 ) -> Result<Arc<dyn output::Playback>, String> {
+    let count = sources.len();
     let sink = announce::SoftwareSink::default();
     let sink: announce::Device = match capture {
         Some(path) => Box::new(announce::Capture::create(sink, path)?),
@@ -111,19 +114,19 @@ fn announcer(
     };
     let input = voice.clone();
     let player = Arc::new(announce::Player::new(
-        source,
+        sources,
         http_source::Limits::default(),
         sink,
         output,
         Box::new(move || input.as_ref().is_some_and(|voice| voice.listening())),
     ));
     if let Some(voice) = voice {
-        let player = Arc::clone(&player);
-        if !voice.on_start(move || player.interrupt()) {
-            return Err("the voice satellite already stops another output".into());
+        let speaker = Arc::clone(&player);
+        if !voice.set_speaker(speaker) {
+            return Err("the voice satellite already has another output".into());
         }
     }
-    eprintln!("announce: playing from one approved loopback source, software output only");
+    eprintln!("announce: playing from {count} approved loopback source(s), software output only");
     Ok(player)
 }
 
@@ -144,7 +147,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     #[cfg(feature = "simulated-output")]
     let mut output = None;
     #[cfg(feature = "announce")]
-    let (mut announce_source, mut announce_capture) = (None, None);
+    let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -174,7 +177,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             #[cfg(feature = "simulated-output")]
             "--output" => return Err(format!("unknown output {value:?}: use simulated")),
             #[cfg(feature = "announce")]
-            "--announce-source" => announce_source = Some(http_source::Origin::parse(&value)?),
+            "--announce-source" => announce_sources.push(http_source::Origin::parse(&value)?),
             #[cfg(feature = "announce")]
             "--announce-capture" => announce_capture = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {flag}")),
@@ -211,8 +214,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         config.output = output.clone();
     }
     #[cfg(feature = "announce")]
-    if announce_source.is_some() || announce_capture.is_some() {
-        let source = announce_source.ok_or("--announce-capture needs --announce-source")?;
+    if !announce_sources.is_empty() || announce_capture.is_some() {
+        if announce_sources.is_empty() {
+            return Err("--announce-capture needs --announce-source".into());
+        }
         let output = output
             .clone()
             .ok_or("--announce-source needs --output simulated")?;
@@ -220,7 +225,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
         let capture = announce_capture.as_deref();
-        config.player = Some(announcer(source, capture, output, config.voice.clone())?);
+        config.player = Some(announcer(
+            announce_sources,
+            capture,
+            output,
+            config.voice.clone(),
+        )?);
     }
     let mode = if config.encryption.is_some() {
         "Noise encryption"

@@ -2,6 +2,7 @@ use crate::{
     http_source::{self, Body, Limits, Origin, Refusal},
     output::{Output, Playback},
     pcm::{Attenuated, Format, Sink},
+    speech::{Completion, Speaker},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -194,6 +195,7 @@ pub struct Report {
     pub first_block: Option<Duration>,
     pub format: Option<Format>,
     pub frames: u64,
+    pub seconds: f64,
     pub outcome: Outcome,
 }
 
@@ -253,8 +255,16 @@ impl Shared {
     }
 
     fn end(&self, why: Outcome) {
+        self.end_if(|_| true, why);
+    }
+
+    fn end_job(&self, id: u64, why: Outcome) {
+        self.end_if(|job| job.id == id, why);
+    }
+
+    fn end_if(&self, wanted: impl FnOnce(&Job) -> bool, why: Outcome) {
         let mut state = self.lock();
-        if let Some(job) = state.current.take() {
+        if let Some(job) = state.current.take_if(|job| wanted(job)) {
             job.end(why);
             self.output.set_playing(false);
         }
@@ -272,7 +282,7 @@ impl Drop for Worker {
 type Listening = Box<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Player {
-    origin: Origin,
+    sources: Vec<Origin>,
     limits: Limits,
     listening: Listening,
     shared: Arc<Shared>,
@@ -280,14 +290,14 @@ pub struct Player {
 
 impl Player {
     pub fn new(
-        origin: Origin,
+        sources: Vec<Origin>,
         limits: Limits,
         sink: Device,
         output: Arc<Output>,
         listening: Listening,
     ) -> Self {
         Self {
-            origin,
+            sources,
             limits,
             listening,
             shared: Arc::new(Shared {
@@ -299,8 +309,57 @@ impl Player {
         }
     }
 
-    pub fn interrupt(&self) {
-        self.shared.end(Outcome::Interrupted);
+    fn admit(&self, url: &str) -> Result<Target, String> {
+        let mut refusal = Refusal::NotApproved;
+        for origin in &self.sources {
+            match origin.admit(url) {
+                Ok(path) => {
+                    return Ok(Target {
+                        origin: origin.clone(),
+                        path: path.to_string(),
+                    });
+                }
+                Err(reason) => refusal = reason,
+            }
+        }
+        Err(refusal.describe())
+    }
+
+    fn worker(&self) -> Result<Worker, String> {
+        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
+            self.shared.workers.fetch_sub(1, Ordering::SeqCst);
+            return Err("busy with earlier announcements".into());
+        }
+        Ok(Worker(Arc::clone(&self.shared)))
+    }
+
+    fn spawn(&self, worker: Worker, task: Task, done: Option<Completion>) -> Result<(), String> {
+        let job = task.job.clone();
+        let spawned = thread::Builder::new()
+            .name("announce".into())
+            .spawn(move || {
+                let shared = &worker.0;
+                let report = task.run(shared);
+                log_end(&report);
+                let played = report.outcome == Outcome::Finished;
+                #[cfg(test)]
+                {
+                    let mut state = shared.lock();
+                    if state.reported < task.job.id {
+                        state.reported = task.job.id;
+                        state.last = Some(report);
+                    }
+                }
+                shared.finished(task.job.id);
+                if let Some(done) = done {
+                    done.finish(played);
+                }
+            });
+        if spawned.is_err() {
+            self.shared.end_job(job.id, Outcome::Stopped);
+            return Err("cannot start a thread".into());
+        }
+        Ok(())
     }
 
     fn replace(&self) -> Job {
@@ -320,45 +379,21 @@ impl Player {
 
 impl Playback for Player {
     fn announce(&self, url: &str, received: Instant) -> Result<(), String> {
-        let target = self.origin.admit(url).map_err(Refusal::describe)?;
-        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
-            self.shared.workers.fetch_sub(1, Ordering::SeqCst);
-            return Err("busy with earlier announcements".into());
-        }
-        let worker = Worker(Arc::clone(&self.shared));
+        let target = self.admit(url)?;
+        let worker = self.worker()?;
         let job = self.replace();
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
         }
         let task = Task {
-            origin: self.origin.clone(),
-            target: target.to_string(),
+            cue: true,
+            targets: vec![target],
             limits: self.limits,
             received,
             job,
         };
-        let spawned = thread::Builder::new()
-            .name("announce".into())
-            .spawn(move || {
-                let shared = &worker.0;
-                let report = task.run(shared);
-                log_end(&report);
-                #[cfg(test)]
-                {
-                    let mut state = shared.lock();
-                    if state.reported < task.job.id {
-                        state.reported = task.job.id;
-                        state.last = Some(report);
-                    }
-                }
-                shared.finished(task.job.id);
-            });
-        if spawned.is_err() {
-            self.stop();
-            return Err("cannot start a thread".into());
-        }
-        Ok(())
+        self.spawn(worker, task, None)
     }
 
     fn stop(&self) {
@@ -366,13 +401,49 @@ impl Playback for Player {
     }
 }
 
-struct Task {
+impl Speaker for Player {
+    fn speak(&self, urls: &[&str], received: Instant, done: Completion) -> Result<u64, String> {
+        let targets = urls
+            .iter()
+            .map(|url| self.admit(url))
+            .collect::<Result<Vec<_>, _>>()?;
+        let worker = self.worker()?;
+        let job = self.replace();
+        let id = job.id;
+        let task = Task {
+            cue: false,
+            targets,
+            limits: self.limits,
+            received,
+            job,
+        };
+        self.spawn(worker, task, Some(done))?;
+        Ok(id)
+    }
+
+    fn hush(&self, id: u64) {
+        self.shared.end_job(id, Outcome::Stopped);
+    }
+
+    fn interrupt(&self) {
+        self.shared.end(Outcome::Interrupted);
+    }
+}
+
+struct Target {
     origin: Origin,
-    target: String,
+    path: String,
+}
+
+struct Task {
+    cue: bool,
+    targets: Vec<Target>,
     limits: Limits,
     received: Instant,
     job: Job,
 }
+
+type Opened = (Decoder<Body>, Vec<u8>);
 
 impl Task {
     fn run(&self, shared: &Shared) -> Report {
@@ -382,6 +453,7 @@ impl Task {
             first_block: None,
             format: None,
             frames: 0,
+            seconds: 0.0,
             outcome: Outcome::Finished,
         };
         let mut sink = shared.sink.lock().unwrap_or_else(PoisonError::into_inner);
@@ -407,10 +479,34 @@ impl Task {
         sink: &mut (dyn Sink + Send),
         report: &mut Report,
     ) -> Result<(), String> {
-        let cancel = &*self.job.cancel;
-        if self.job.cancelled() {
-            return Ok(());
+        let mut targets = self.targets.iter();
+        if self.cue
+            && let Some(target) = targets.next()
+        {
+            if self.job.cancelled() {
+                return Ok(());
+            }
+            let opened = self.cued(shared, sink, report, target)?;
+            self.stream(shared, sink, report, opened)?;
         }
+        for target in targets {
+            if self.job.cancelled() {
+                return Ok(());
+            }
+            let opened = self.open(report, target)?;
+            self.stream(shared, sink, report, opened)?;
+        }
+        Ok(())
+    }
+
+    fn cued(
+        &self,
+        shared: &Shared,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        target: &Target,
+    ) -> Result<Opened, String> {
+        let cancel = &*self.job.cancel;
         sink.begin(CUE_FORMAT);
         report.cue = self.received.elapsed();
         shared.started(self.job.id);
@@ -419,17 +515,28 @@ impl Task {
                 .name("cue".into())
                 .spawn_scoped(scope, || sink.write(cue(), cancel))
                 .map_err(|_| "cannot start a thread")?;
-            let opened = self.open(report);
+            let opened = self.open(report, target);
             Ok::<_, String>((opened, cueing.join().unwrap_or(false)))
         })?;
-        let (mut decoder, first) = opened?;
+        let opened = opened?;
+        cued.then_some(opened).ok_or_else(output_failed)
+    }
+
+    fn stream(
+        &self,
+        shared: &Shared,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        (mut decoder, first): Opened,
+    ) -> Result<(), String> {
+        let cancel = &*self.job.cancel;
         let format = decoder.format();
-        if !cued {
-            return Err(output_failed());
-        }
         sink.begin(format);
+        shared.started(self.job.id);
         let mut write = |block: &[u8]| {
-            report.frames += (block.len() / format.frame_bytes()) as u64;
+            let frames = block.len() / format.frame_bytes();
+            report.frames += frames as u64;
+            report.seconds += frames as f64 / f64::from(format.rate);
             sink.write(block, cancel)
                 .then_some(())
                 .ok_or_else(output_failed)
@@ -444,9 +551,9 @@ impl Task {
         Ok(())
     }
 
-    fn open(&self, report: &mut Report) -> Result<(Decoder<Body>, Vec<u8>), String> {
+    fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.cancel);
-        let body = http_source::fetch(&self.origin, &self.target, self.limits, cancel)
+        let body = http_source::fetch(&target.origin, &target.path, self.limits, cancel)
             .map_err(Refusal::describe)?;
         report.response = Some(body.responded - self.received);
         let mut decoder = Decoder::open(body).map_err(failed)?;
@@ -457,7 +564,7 @@ impl Task {
             .ok_or("no audio in the stream")?
             .to_vec();
         report.first_block = Some(self.received.elapsed());
-        log_start(report);
+        log_start(report, self.cue);
         Ok((decoder, first))
     }
 }
@@ -480,16 +587,20 @@ fn millis(duration: Duration) -> String {
     format!("{:.1} ms", duration.as_secs_f64() * 1000.0)
 }
 
-fn log_start(report: &Report) {
+fn log_start(report: &Report, cued: bool) {
     let (Some(response), Some(first), Some(format)) =
         (report.response, report.first_block, report.format)
     else {
         return;
     };
+    let cue = if cued {
+        format!("cue {}, ", millis(report.cue))
+    } else {
+        String::new()
+    };
     eprintln!(
-        "announce: first block {} after the command (cue {}, source response {}, decode {}), {} Hz {} ch",
+        "announce: first block {} after the command ({cue}source response {}, decode {}), {} Hz {} ch",
         millis(first),
-        millis(report.cue),
         millis(response),
         millis(first.saturating_sub(response)),
         format.rate,
@@ -505,10 +616,10 @@ fn log_end(report: &Report) {
         Outcome::Interrupted => "interrupted by the voice input".to_string(),
         Outcome::Failed(reason) => format!("failed: {reason}"),
     };
-    let seconds = report
-        .format
-        .map_or(0.0, |f| report.frames as f64 / f64::from(f.rate));
-    eprintln!("announce: ended ({outcome}) after {seconds:.2} s of stream audio");
+    eprintln!(
+        "announce: ended ({outcome}) after {:.2} s of stream audio",
+        report.seconds
+    );
 }
 
 #[cfg(test)]
@@ -517,6 +628,7 @@ mod tests {
     use crate::{
         http_source::tests::{origin, quick, read_request, serve},
         output::Level,
+        speech::Ticket,
         wav::{
             BLOCK_BYTES,
             tests::{header, pcm},
@@ -587,7 +699,7 @@ mod tests {
         let listening = Arc::new(AtomicBool::new(false));
         let open = Arc::clone(&listening);
         let player = Player::new(
-            origin(addr),
+            vec![origin(addr)],
             quick(),
             Box::new(RecordingSink(Arc::clone(&record), sender)),
             Arc::clone(&output),
@@ -605,6 +717,14 @@ mod tests {
     impl Harness {
         fn samples(&self) -> Vec<i16> {
             samples(&self.record.lock().unwrap().stream)
+        }
+
+        fn wait_playing(&self) {
+            let started = Instant::now();
+            while !self.output.playing() {
+                assert!(started.elapsed() < Duration::from_secs(2), "not playing");
+                thread::sleep(Duration::from_millis(1));
+            }
         }
 
         fn wait_for(&self, count: usize) -> Vec<i16> {
@@ -891,31 +1011,27 @@ mod tests {
 
     #[test]
     fn worker_count_is_bounded() {
-        let (hold, release) = mpsc::channel::<()>();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            let mut held = Vec::new();
-            while let Ok((s, _)) = listener.accept() {
-                held.push(s);
-                if held.len() == 4 {
-                    break;
-                }
-            }
-            let _ = release.recv_timeout(Duration::from_secs(3));
-        });
-        let h = harness(addr);
-        let mut accepted = 0;
-        for _ in 0..10 {
-            if h.player.announce(&url(addr), Instant::now()).is_ok() {
-                accepted += 1;
-            }
-        }
-        assert!((1..=MAX_WORKERS).contains(&accepted), "{accepted}");
-        assert!(h.player.shared.workers.load(Ordering::SeqCst) <= MAX_WORKERS);
+        listener.set_nonblocking(true).unwrap();
+        let source = url(listener.local_addr().unwrap());
+        let h = harness(listener.local_addr().unwrap());
+        let busy = Err("busy with earlier announcements".into());
+        let held: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| h.player.worker().unwrap())
+            .collect();
+        let refused = ticket();
+        assert_eq!(h.player.announce(&source, Instant::now()), busy);
+        assert_eq!(
+            h.player
+                .speak(&[&source], Instant::now(), refused.completion()),
+            Err("busy with earlier announcements".into())
+        );
+        assert!(!played(&refused));
+        assert!(listener.accept().is_err());
+        drop(held);
+        h.player.announce(&source, Instant::now()).unwrap();
         h.player.stop();
-        settle(&h.player);
-        drop(hold);
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
     }
 
     #[test]
@@ -1091,5 +1207,99 @@ mod tests {
         assert!(capture.write(&pcm(480), &cancel) && capture.file.is_none());
         assert_eq!(std::fs::read(&path).unwrap(), pcm(480));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn ticket() -> Arc<Ticket> {
+        let (_, waker) = std::os::unix::net::UnixStream::pair().unwrap();
+        Ticket::new(Arc::new(waker))
+    }
+
+    fn played(ticket: &Ticket) -> bool {
+        let started = Instant::now();
+        loop {
+            if let Some(played) = ticket.played() {
+                return played;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3), "not settled");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wav(script_audio: Vec<u8>) -> crate::http_source::tests::Script {
+        serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&script_audio);
+        })
+    }
+
+    #[test]
+    fn speech_has_no_cue_and_settles_after_the_output_has_drained() {
+        let audio = pcm(9600);
+        let script = wav(audio.clone());
+        let path = std::env::temp_dir().join(format!("opendot-speech-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let player = Player::new(
+            vec![origin("127.0.0.1:1".parse().unwrap()), origin(script.addr)],
+            quick(),
+            Box::new(Capture::create(SoftwareSink::default(), &path).unwrap()),
+            Arc::clone(&output),
+            Box::new(|| true),
+        );
+        let ticket = ticket();
+        let started = Instant::now();
+        player
+            .speak(&[&url(script.addr)], started, ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(!output.playing());
+        assert_eq!(std::fs::read(&path).unwrap(), audio);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn speech_that_does_not_reach_its_end_settles_as_not_played() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        let ended = ticket();
+        let id = h
+            .player
+            .speak(&[&url(script.addr)], Instant::now(), ended.completion())
+            .unwrap();
+        h.wait_playing();
+        h.player.hush(id + 1);
+        assert!(h.output.playing());
+        assert_eq!(ended.played(), None);
+        h.player.hush(id);
+        assert!(!h.output.playing());
+        assert!(!played(&ended));
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        let (first, second, refused) = (ticket(), ticket(), ticket());
+        let source = url(script.addr);
+        h.player
+            .speak(&[&source], Instant::now(), first.completion())
+            .unwrap();
+        h.wait_playing();
+        let elsewhere = format!("http://{}/elsewhere/x.wav", script.addr);
+        assert_eq!(
+            h.player
+                .speak(&[&elsewhere], Instant::now(), refused.completion()),
+            Err("source not approved".into())
+        );
+        assert!(!played(&refused));
+        assert_eq!(first.played(), None);
+        h.player
+            .speak(&[&source], Instant::now(), second.completion())
+            .unwrap();
+        assert!(!played(&first));
+        assert!(!played(&second));
+        drop(hold);
     }
 }
