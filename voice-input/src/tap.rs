@@ -220,6 +220,10 @@ impl Tap {
         self.0.skip.delay_samples()
     }
 
+    pub fn skipped_samples_since(&self, since_start_ns: u64) -> usize {
+        self.0.skip.samples(since_start_ns)
+    }
+
     pub fn dropped(&self) -> u64 {
         self.0.lock().dropped
     }

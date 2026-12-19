@@ -202,7 +202,7 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     let clock_name = if profile.stepped { "stepped" } else { "real" };
     let voice = Arc::new(voice(tap.clone()));
     let listener =
-        detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.skipped_samples()));
+        detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.clone()));
     let listens = match &listener {
         Some(listener) => format!("on, {:?}", listener.phrase()),
         None => "off".into(),
@@ -399,11 +399,12 @@ impl Capture {
 
     fn deliver(&mut self, bytes: &[u8], captured: Captured) -> State {
         let (mut released, mut started) = (false, false);
-        let now_ns = (self.clock)();
+        let clock = &self.clock;
+        let end_ns = captured.mono_ns.saturating_sub(captured.uncertainty_ns);
         let state = self.input.period_with(bytes, captured, |samples| {
             released = true;
             if let Some(listener) = &mut self.listener {
-                started = listener.hear(samples, captured.mono_ns, now_ns);
+                started = listener.hear(samples, end_ns, || clock());
             }
         });
         if !released && let Some(listener) = &mut self.listener {
@@ -916,6 +917,39 @@ mod tests {
             steps(&mut capture, 200 * FRAMES_PER_MS);
             assert!(capture.listener.as_ref().unwrap().is_listening(), "{how}");
         }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn the_clock_is_read_only_after_the_listening_succeeds() {
+        let model = env::var_os("OPENDOT_WAKE_WORD_MODEL").expect("OPENDOT_WAKE_WORD_MODEL");
+        let Built {
+            voice, mut capture, ..
+        } = build(stepped(), &options(Some(PathBuf::from(model)))).unwrap();
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = Arc::clone(&capture.clock);
+        let probe = Arc::clone(&voice);
+        let log = Arc::clone(&reads);
+        capture.clock = Arc::new(move || {
+            let now = inner();
+            log.lock().unwrap().push((now, probe.listening().is_some()));
+            now
+        });
+        open(&mut capture);
+        steps(&mut capture, 200 * FRAMES_PER_MS);
+        assert!(voice.listening().is_none());
+        assert!(reads.lock().unwrap().is_empty());
+        let _link = subscribe(&voice);
+        assert!(voice.listening().is_some());
+        reads.lock().unwrap().clear();
+        steps(&mut capture, 200 * FRAMES_PER_MS);
+        assert_eq!(reads.lock().unwrap().len(), 1);
+        capture.listener.as_mut().unwrap().clear();
+        steps(&mut capture, 200 * FRAMES_PER_MS);
+        let reads = reads.lock().unwrap();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|(_, listening)| *listening));
+        assert!(reads.windows(2).all(|pair| pair[0].0 <= pair[1].0));
     }
 
     #[test]
