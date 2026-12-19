@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::SystemTime,
 };
 
@@ -101,5 +101,25 @@ fn refuses_incomplete_options() {
         &["inputs", "--seconds", "x"],
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn a_closed_pipe_is_an_error_not_a_crash() {
+    let sysfs = bench();
+    let root = sysfs.0.to_str().unwrap();
+    for (args, code) in [
+        (&["inventory", "--sysfs", root][..], 1),
+        (&["simulate", "--sysfs", root, "--ceiling", "9"], 1),
+        (&["simulate"], 2),
+    ] {
+        let closed = || Stdio::from(std::io::pipe().unwrap().1);
+        let status = Command::new(env!("CARGO_BIN_EXE_opendot-peripherals"))
+            .args(args)
+            .stdout(closed())
+            .stderr(closed())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
     }
 }

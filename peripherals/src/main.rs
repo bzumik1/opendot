@@ -11,7 +11,8 @@ use opendot_peripherals::{
 };
 use std::{
     env,
-    fmt::Write,
+    fmt::Write as _,
+    io::{self, Write as _},
     num::NonZeroU8,
     path::Path,
     process::ExitCode,
@@ -62,6 +63,14 @@ fn options(command: &str, args: &[String]) -> Option<Options> {
         }
     }
     Some(options)
+}
+
+fn say(line: &str) -> Result<()> {
+    writeln!(io::stdout(), "{line}").map_err(|e| Error::Io("stdout".into(), e))
+}
+
+fn complain(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 fn json(text: &str) -> String {
@@ -123,7 +132,7 @@ fn input_json(info: &InputInfo) -> String {
     )
 }
 
-fn inventory(sysfs: &str) -> ExitCode {
+fn inventory(sysfs: &str) -> Result<ExitCode> {
     let files = Tree::new(sysfs);
     let sections = [
         ("ring", ring::discover(&files).map(|r| ring_json(&r))),
@@ -145,12 +154,12 @@ fn inventory(sysfs: &str) -> ExitCode {
         let value = section.unwrap_or_else(|e| format!(r#"{{"error":{}}}"#, json(&e.to_string())));
         format!(r#""{name}":{value}"#)
     });
-    println!("{{{}}}", sections.join(","));
-    if complete {
+    say(&format!("{{{}}}", sections.join(",")))?;
+    Ok(if complete {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
+    })
 }
 
 fn inputs(seconds: u64) -> Result<()> {
@@ -160,7 +169,7 @@ fn inputs(seconds: u64) -> Result<()> {
     let mut inputs = input::Inputs::new(device, &info, Polarity::Unverified)?;
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds);
-    println!("0 ms: {path} open, switch {:?}", inputs.switch());
+    say(&format!("0 ms: {path} open, switch {:?}", inputs.switch()))?;
     while let Some(left) = end.checked_duration_since(Instant::now()) {
         let ready = inputs
             .device()
@@ -182,7 +191,7 @@ fn inputs(seconds: u64) -> Result<()> {
                 Event::MuteSwitch(set) => format!("switch {}", u8::from(set)),
                 Event::Lost => "events lost".into(),
             };
-            println!("{} ms: {text}", start.elapsed().as_millis());
+            say(&format!("{} ms: {text}", start.elapsed().as_millis()))?;
         }
     }
     Ok(())
@@ -193,9 +202,9 @@ fn simulate(sysfs: &str, ceiling: NonZeroU8, state: &State) -> Result<()> {
     let leds = SimulatedLeds::new(&ring);
     let mut indicator = Indicator::new(ring, leds, ceiling, Order::Unknown);
     let outcome = indicator.show(state)?;
-    println!("simulated, nothing written: {outcome:?}");
+    say(&format!("simulated, nothing written: {outcome:?}"))?;
     for (module, change) in indicator.leds_mut().take_writes() {
-        println!("{module}/{} <- {change}", change.attribute());
+        say(&format!("{module}/{} <- {change}", change.attribute()))?;
     }
     Ok(())
 }
@@ -209,8 +218,8 @@ fn main() -> ExitCode {
     let command = args.first().map_or("", String::as_str);
     let parsed = options(command, args.get(1..).unwrap_or_default());
     let done = match (command, parsed) {
-        ("inventory", Some(o)) => return inventory(&o.sysfs),
-        ("inputs", Some(o)) => inputs(o.seconds),
+        ("inventory", Some(o)) => inventory(&o.sysfs),
+        ("inputs", Some(o)) => inputs(o.seconds).map(|()| ExitCode::SUCCESS),
         (
             "simulate",
             Some(Options {
@@ -219,16 +228,16 @@ fn main() -> ExitCode {
                 state,
                 ..
             }),
-        ) => simulate(&sysfs, ceiling, &state),
+        ) => simulate(&sysfs, ceiling, &state).map(|()| ExitCode::SUCCESS),
         _ => {
-            eprintln!("{USAGE}");
+            complain(USAGE);
             return ExitCode::from(2);
         }
     };
     match done {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("opendot-peripherals: {e}");
+            complain(&format!("opendot-peripherals: {e}"));
             ExitCode::FAILURE
         }
     }
