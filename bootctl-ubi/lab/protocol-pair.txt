@@ -1,0 +1,167 @@
+Full run of the pair guest, 2026-12-19
+Commands: the five of docs/bootctl-ubi.md, "Writing the pair"
+Base commit 199fdb1 plus the commits up to the one that adds this file
+Transfer code: opendot-ota 0de2f36961cefa2e619ec31b0bea688c107f2b18, five files by blob ID, see extract-transfer.sh
+Pairs: opendot-handover 6ef409b9388881c6f9f66afea46abd4d9406fa00, all checks of prepare-pairs.sh passed
+Kernel tarball linux-6.12.120.tar.xz sha256 00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24
+synthnand.c sha256 463280a6f9a5b0afb7879e3ceef6fb9a29eb6c8fce356d37d97c84d1e58525e6
+kernel Image sha256 8655eee283f82825bad4488723aa6038b02e7a229447985ea1239606284fdc80
+/init sha256 0f82e43693f569b213332b64e9f1c38b037d0e8e9af8a7baa8c8ff03d0ddfb5f
+/oracle sha256 cd79841bb239eb7e0462e80e4e56e80a0be9f8f5b01310b7b1efefc2c22e1bd9
+QEMU 8.2.2, container without network, one core at nice 19, 17 min 53 s
+
+Approved list of the guest: version, FIT bytes and sha256, system bytes and sha256
+----------------------------------------------------------------------------------
+opendot-ota-approved 1
+build old 11361294 19aa57d6ec8b10f0c8f2712393b8114eee9b881ce09fffbb949f9355ee85eb24 6520832 6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e33e5dda75947290
+build new 11361294 e217ffe70441cf18b88c7054f64ed48c2222612ae893841461e3038b442a8395 6606848 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+Serial console of the guest
+---------------------------
+LAB groups all
+LAB kernel Linux version 6.12.120-ubilab (lab@lab) (aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP @0
+LAB watch start
+LAB watch ok installs=4 cache_changes=4 marker_changes=12 each seconds=4
+LAB compare start
+LAB NotReady: not-ready leaves Old/Old/not
+LAB Interrupted("system", 0): system-interrupted leaves Torn/Empty/not
+LAB Interrupted("system", 70000): system-interrupted leaves Torn/Empty/not
+LAB Interrupted("fit", 0): fit-interrupted leaves New/Torn/not
+LAB Interrupted("fit", 100): fit-interrupted leaves New/Torn/not
+LAB Damaged("system", 5): Refused-Image-RootfsHash-- leaves Other/New/not
+LAB Damaged("system", 262143): Refused-Image-RootfsHash-- leaves Other/New/not
+LAB Damaged("fit", 0): the-slot-holds-an-unapproved-FIT leaves New/Other/not
+LAB SourceFlip(9): system-is-not-the-approved-one leaves Other/Empty/not
+LAB SourceFlip(267143): fit-is-not-the-approved-one leaves New/Other/not
+LAB Short(1): fit-too-short leaves New/Torn/not
+LAB Short(5001): system-too-short leaves Torn/Empty/not
+LAB Long: too-long leaves New/New/not
+LAB Swapped: system-is-not-the-approved-one leaves Other/Empty/not
+LAB NotWritten: not-written leaves New/New/not
+LAB None: installed leaves New/New/bootable
+LAB install into the running slot: Refused-TargetIsRunning-
+LAB compare ok same_result_as_files=32 refused_before_any_change=3 seconds=69
+LAB bounds start
+LAB the files' way of measuring, with the manifest's length as the limit: longer than its limit
+LAB read to its end the boot volume has 13676544 bytes, the manifest 1
+LAB largest pair 131088384 + 12697600 B: 6 s
+LAB bounds ok pairs=44 other_pages=54117 seconds=25
+LAB errors start
+LAB 0x7f read error in volume 9: Bad message (os error 74)
+LAB 0x7f read error in volume 7: Bad message (os error 74)
+LAB lasting data error in volume 10: system-not-written
+LAB lasting data error in volume 10: system-not-written
+LAB lasting vid error in volume 10: system-not-written
+LAB lasting data error in volume 8: fit-not-written
+LAB lasting vid error in volume 8: fit-not-written
+LAB lasting data error in volume 2147479551: I/O error (os error 5)
+LAB lasting vid error in volume 2147479551: I/O error (os error 5)
+LAB 0x7f read error in volume 10: Bad message (os error 74)
+LAB 0x7f read error in volume 8: Bad message (os error 74)
+LAB errors ok absorbed_by_ubi=14 reported=14 read_errors=8 busy=4 too_long=2 seconds=19
+LAB kill start
+LAB kill ok {"New/New/not": 2, "New/Torn/not": 4, "Old/Old/not": 2, "Torn/Empty/not": 6} seconds=7
+LAB cuts start
+LAB cuts target a none: 142 operations
+LAB cuts target a part: 141 operations
+LAB cuts target a parity: 141 operations
+LAB cuts target a full: 141 operations
+LAB cuts target b none: 142 operations
+LAB cuts target b part: 141 operations
+LAB cuts target b parity: 141 operations
+LAB cuts target b full: 141 operations
+LAB cuts ok emulated_cuts=1130 {"New/Empty/not": 142, "New/New/bootable": 48, "New/New/not": 108, "New/Torn/not": 172, "Old/Empty/not": 143, "Old/Old/bootable": 14, "Old/Old/not": 102, "Old/Torn/not": 168, "Torn/Empty/not": 233, "one_copy_unreadable": 4, "repaired": 66} seconds=448
+LAB real start
+LAB real pair into a: 6606848 B then 6520832 B then 6606848 B, 9 s
+LAB real pair into b: 6606848 B then 6520832 B then 6606848 B, 9 s
+LAB real pair into a: 6520832 B then 6606848 B then 6520832 B, 10 s
+LAB real pair into b: 6520832 B then 6606848 B then 6520832 B, 9 s
+LAB real ok installs=12 trials_confirmed=4 seconds=50
+LAB points start
+LAB b data 1 part 1 11: Old/Old/bootable
+LAB b data 2 part 1 11: Old/Old/not
+LAB b data 3 part 1 11: New/New/not
+LAB b data 4 part 1 11: New/New/bootable
+LAB b vid 1 full 1 2147479551: Old/Old/not
+LAB b vid 2 full 1 2147479551: Old/Torn/not
+LAB b vid 5 full 1 2147479551: Old/Empty/not
+LAB b vid 6 full 1 2147479551: Torn/Empty/not
+LAB b vid 7 full 1 2147479551: Torn/Empty/not
+LAB b vid 8 full 1 2147479551: New/Empty/not
+LAB b vid 9 full 1 2147479551: New/Empty/not
+LAB b vid 10 full 1 2147479551: New/Torn/not
+LAB b vid 11 full 1 2147479551: New/Torn/not
+LAB b vid 12 full 1 2147479551: New/New/not
+LAB b data 1 part 1 10: Torn/Empty/not
+LAB b data 63 full 1 10: Torn/Empty/not
+LAB b data 64 none 1 10: Torn/Empty/not
+LAB b data 806 parity 1 10: Torn/Empty/not
+LAB b data 1613 part 1 10: Torn/Empty/not
+LAB b erase 2 part 1 10: Torn/Empty/not
+LAB b data 1 part 1 8: New/Torn/not
+LAB b data 63 full 1 8: New/Torn/not
+LAB b data 64 none 1 8: New/Torn/not
+LAB b data 1387 parity 1 8: New/Torn/not
+LAB b data 2774 part 1 8: New/Torn/not
+LAB b erase 2 part 1 8: Old/Torn/not
+LAB b cut before the record changes: New/New/not
+LAB b cut after the record changes: New/New/bootable
+LAB a data 1 part 1 11: Old/Old/bootable
+LAB a data 2 part 1 11: Old/Old/not
+LAB a data 3 part 1 11: New/New/not
+LAB a data 4 part 1 11: New/New/bootable
+LAB a vid 1 full 1 2147479551: Old/Old/not
+LAB a vid 2 full 1 2147479551: Old/Torn/not
+LAB a vid 5 full 1 2147479551: Old/Empty/not
+LAB a vid 6 full 1 2147479551: Torn/Empty/not
+LAB a vid 7 full 1 2147479551: Torn/Empty/not
+LAB a vid 8 full 1 2147479551: New/Empty/not
+LAB a vid 9 full 1 2147479551: New/Empty/not
+LAB a vid 10 full 1 2147479551: New/Torn/not
+LAB a vid 11 full 1 2147479551: New/Torn/not
+LAB a vid 12 full 1 2147479551: New/New/not
+LAB a data 1 part 1 9: Torn/Empty/not
+LAB a data 63 full 1 9: Torn/Empty/not
+LAB a data 64 none 1 9: Torn/Empty/not
+LAB a data 796 parity 1 9: Torn/Empty/not
+LAB a data 1592 part 1 9: Torn/Empty/not
+LAB a erase 2 part 1 9: Torn/Empty/not
+LAB a data 1 part 1 7: New/Torn/not
+LAB a data 63 full 1 7: New/Torn/not
+LAB a data 64 none 1 7: New/Torn/not
+LAB a data 1387 parity 1 7: New/Torn/not
+LAB a data 2774 part 1 7: New/Torn/not
+LAB a erase 2 part 1 7: Old/Torn/not
+LAB a cut before the record changes: New/New/not
+LAB a cut after the record changes: New/New/bootable
+LAB points ok emulated_cuts=56 {"New/Empty/not": 4, "New/New/bootable": 4, "New/New/not": 6, "New/Torn/not": 14, "Old/Empty/not": 2, "Old/Old/bootable": 2, "Old/Old/not": 4, "Old/Torn/not": 4, "Torn/Empty/not": 16, "repaired": 4} seconds=149
+LAB reset phase 0 operation 1
+LAB reset phase 0 operation 26
+LAB reset phase 0 operation 51
+LAB reset phase 0 operation 76
+LAB reset phase 0 operation 101
+LAB reset phase 0 operation 126
+LAB reset phase 1 operation 1
+LAB reset phase 1 operation 26
+LAB reset phase 1 operation 51
+LAB reset phase 1 operation 76
+LAB reset phase 1 operation 101
+LAB reset phase 1 operation 126
+LAB reset phase 2 operation 1
+LAB reset target b stage 0: Old/Old/not
+LAB reset target b stage 1: Torn/Empty/not
+LAB reset target b stage 2: New/Torn/not
+LAB reset target b stage 3: New/Torn/not
+LAB reset target b stage 4: New/New/not
+LAB reset target b stage 5: New/New/bootable
+LAB reset phase 3 operation 1
+LAB reset target a stage 0: Old/Old/not
+LAB reset target a stage 1: Torn/Empty/not
+LAB reset target a stage 2: New/Torn/not
+LAB reset target a stage 3: New/Torn/not
+LAB reset target a stage 4: New/New/not
+LAB reset target a stage 5: New/New/bootable
+LAB reset ok {"New/Empty/not": 37, "New/New/bootable": 16, "New/New/not": 28, "New/Torn/not": 47, "Old/Empty/not": 34, "Old/Old/bootable": 4, "Old/Old/not": 26, "Old/Torn/not": 44, "Torn/Empty/not": 60, "one_copy_unreadable": 4, "real_resets": 12, "repaired": 18, "small_resets": 284}
+LAB physical power cuts: 0
+LAB PASSED
+reboot: Power down

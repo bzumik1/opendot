@@ -1,0 +1,14 @@
+[package]
+name = "opendot-pair-otactl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "otactl"
+doctest = false
+
+[dependencies]
+bootctl = { package = "opendot-pair-compat", path = "../compat" }
+sha2 = { version = "0.11.3", default-features = false }

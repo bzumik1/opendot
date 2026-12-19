@@ -1,0 +1,84 @@
+Full run of bootctl-ubi/lab/run.sh, 2026-12-19
+Base commit 199fdb1 plus the commit that changes this file
+Kernel tarball linux-6.12.120.tar.xz sha256 00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24
+synthnand.c sha256 463280a6f9a5b0afb7879e3ceef6fb9a29eb6c8fce356d37d97c84d1e58525e6
+kernel Image sha256 8655eee283f82825bad4488723aa6038b02e7a229447985ea1239606284fdc80
+/init sha256 44c9dc7870e47c2d0a7745da05afb70539c26d94a577a763a85f76f1b293dd96
+/oracle sha256 cd79841bb239eb7e0462e80e4e56e80a0be9f8f5b01310b7b1efefc2c22e1bd9
+QEMU 8.2.2, container without network, one core at nice 19, 8 min 41 s
+bad_pebs depends on the timing of UBI's thread: three more runs of the group errors gave 6, 10 and 8
+
+Serial console of the guest
+---------------------------
+LAB groups all
+LAB kernel Linux version 6.12.120-ubilab (lab@lab) (aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP @0
+LAB data start
+LAB data ok reattached=1 other_data_pages=124803 seconds=0
+LAB identity start
+LAB refused another volume name: /sys/class/ubi/ubi0_11/name is "cachX", not "cache"
+LAB refused cache under another ID: /sys/class/ubi/ubi0_11/name is "system_b", not "cache"
+LAB refused 19 LEBs: /sys/class/ubi/ubi0_11/reserved_ebs is "19", not "20"
+LAB refused 21 LEBs: /sys/class/ubi/ubi0_11/reserved_ebs is "21", not "20"
+LAB refused a static volume: /sys/class/ubi/ubi0_11/type is "static", not "dynamic"
+LAB refused an interrupted volume update: /sys/class/ubi/ubi0_11/upd_marker is "1", not "0"
+LAB refused another alignment: /sys/class/ubi/ubi0_11/alignment is "4096", not "1"
+LAB refused an 18th volume: /sys/class/ubi/ubi0/volumes_count is "18", not "17"
+LAB refused a missing volume: /sys/class/ubi/ubi0/volumes_count is "16", not "17"
+LAB refused no cache: /sys/class/ubi/ubi0/volumes_count is "16", not "17"
+LAB refused another LEB size: /sys/class/ubi/ubi0/eraseblock_size is "253952", not "258048"
+LAB refused another partition name: /sys/class/mtd/mtd7/name is "ubi1", not "ubi0"
+LAB refused a smaller partition: /sys/class/mtd/mtd7/size is "531103744", not "531365888"
+LAB refused a read-only partition: UBI is in read-only mode
+LAB refused another UBI number: /sys/class/ubi/ubi0/mtd_num: No such file or directory (os error 2)
+LAB identity ok refused=16 other_data_pages=124803 seconds=3
+LAB nodes start
+LAB nodes ok refused=9 other_data_pages=124803 seconds=0
+LAB ioctl start
+LAB one LEB change: vid peb 1827, data peb 1827 4096 B, erase peb 1813, ec peb 1813
+LAB all-0xff data: old PEB 1827 erased before the new VID header was written
+LAB ioctl ok sequence=vid,data,erase,ec blank_write_not_atomic=true other_data_pages=124803 seconds=0
+LAB store start
+LAB store ok lebs=20 uncorrectable_copy_repaired=1 weak_copy_scrubbed=1 other_data_pages=124803 seconds=0
+LAB reference start
+LAB reference ok images=2 updated_from_them=2 other_data_pages=124803 seconds=0
+LAB concurrency start
+LAB concurrency ok races=30 committed=30 busy=30 refused=0 other_data_pages=124803 seconds=1
+LAB errors start
+LAB erase errors: bad PEBs 6
+LAB ec errors: bad PEBs 8
+LAB errors ok absorbed_by_ubi=20 reported=20 one_copy_unreadable=4 bad_pebs=8 other_data_pages=124803 seconds=9
+LAB cuts start
+LAB cuts ok emulated_cuts=900 booted_new=690 one_copy_unreadable=60 other_data_pages=124803 seconds=34
+LAB unreadable start
+LAB unreadable ok cuts_during_the_repair=60 still_unreadable=28 other_data_pages=124803 seconds=7
+LAB updates start
+LAB update from a seq 0x1: changes 6, reads 26
+LAB update from b seq 0xfffffffd: changes 6, reads 26
+LAB updates ok runs=592 emulated_cuts=412 read_faults=208 retried_by_ubi=52 reattached=1018 other_data_pages=124803 seconds=52
+LAB pairs start
+LAB pairs ok pairs=81 repaired=66 without_a_record=9 other_data_pages=124803 seconds=5
+LAB rollback start
+LAB rollback ok runs=6 other_data_pages=124803 seconds=0
+LAB kill start
+LAB kill ok process_kills=1485 outside_volume_calls=1277 between_ioctl_and_write=40 with_0_1_2_copies_written=[1032, 368, 85] other_data_pages=124803 seconds=184
+LAB parked start
+LAB parked ok process_kills=40 change_completed_by_the_kernel=40 other_data_pages=124803 seconds=3
+LAB reset 0/180
+LAB reset 12/180
+LAB reset 24/180
+LAB reset 36/180
+LAB reset 48/180
+LAB reset 60/180
+LAB reset 72/180
+LAB reset 84/180
+LAB reset 96/180
+LAB reset 108/180
+LAB reset 120/180
+LAB reset 132/180
+LAB reset 144/180
+LAB reset 156/180
+LAB reset 168/180
+LAB reset ok guest_resets=180 booted_new=138 one_copy_unreadable=12 second_copy_done_before_the_reset=0 pages=124803
+LAB physical power cuts: 0
+LAB PASSED
+reboot: Power down

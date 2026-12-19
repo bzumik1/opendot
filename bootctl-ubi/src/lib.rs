@@ -1,0 +1,191 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod sys;
+mod target;
+
+use core::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use bootctl::file::VOLUME_LEB_BYTES;
+use bootctl::record::{LEB_SIZE, PAD_BYTE};
+use bootctl::store::{COPIES, IoError, RecordStore};
+
+use target::{MTD_CLASS, Target, UBI_CLASS, VOLUME_NODE, identify};
+
+const LAB_MACHINE: &str = "/proc/device-tree/compatible";
+const LAB_MACHINE_NAME: &[u8] = b"linux,dummy-virt\0";
+const LAB_FLASH: &str = "/proc/synthnand";
+
+#[derive(Debug)]
+pub enum UbiError {
+    NotTheLab,
+    Unreadable {
+        path: PathBuf,
+        error: io::Error,
+    },
+    Foreign {
+        path: PathBuf,
+        found: String,
+        want: String,
+    },
+    Unclear(PathBuf),
+    ReadOnly,
+    WrongNode(PathBuf),
+    Changed,
+    Busy,
+    Io(io::Error),
+}
+
+impl fmt::Display for UbiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UbiError::NotTheLab => write!(f, "this is not the synthetic NAND guest"),
+            UbiError::Unreadable { path, error } => write!(f, "{}: {error}", path.display()),
+            UbiError::Foreign { path, found, want } => {
+                write!(f, "{} is {found:?}, not {want:?}", path.display())
+            }
+            UbiError::Unclear(path) => write!(f, "{} is not understood", path.display()),
+            UbiError::ReadOnly => write!(f, "UBI is in read-only mode"),
+            UbiError::WrongNode(path) => {
+                write!(f, "{} is not the cache volume", path.display())
+            }
+            UbiError::Changed => write!(f, "the volume changed while it was opened"),
+            UbiError::Busy => write!(f, "another writer holds the volume"),
+            UbiError::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for UbiError {}
+
+#[derive(Debug)]
+pub struct UbiStore {
+    volume: Option<File>,
+    target: Target,
+    failed: bool,
+}
+
+fn require_lab() -> Result<(), UbiError> {
+    let machine = fs::read(LAB_MACHINE).map_err(|_| UbiError::NotTheLab)?;
+    if machine != LAB_MACHINE_NAME || !Path::new(LAB_FLASH).exists() {
+        return Err(UbiError::NotTheLab);
+    }
+    Ok(())
+}
+
+fn current_target() -> Result<Target, UbiError> {
+    identify(Path::new(UBI_CLASS), Path::new(MTD_CLASS))
+}
+
+fn open_volume(target: &Target) -> Result<File, UbiError> {
+    let wrong = || UbiError::WrongNode(VOLUME_NODE.into());
+    let rdev = libc::makedev(target.major, target.minor);
+    let is_target = |meta: &fs::Metadata| meta.file_type().is_char_device() && meta.rdev() == rdev;
+    if !is_target(&fs::symlink_metadata(VOLUME_NODE).map_err(UbiError::Io)?) {
+        return Err(wrong());
+    }
+    let volume = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(VOLUME_NODE)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::EBUSY) => UbiError::Busy,
+            _ => UbiError::Io(e),
+        })?;
+    if !is_target(&volume.metadata().map_err(UbiError::Io)?) {
+        return Err(wrong());
+    }
+    Ok(volume)
+}
+
+impl UbiStore {
+    pub fn open() -> Result<UbiStore, UbiError> {
+        require_lab()?;
+        let target = current_target()?;
+        if target.read_only {
+            return Err(UbiError::ReadOnly);
+        }
+        let volume = open_volume(&target)?;
+        if current_target()? != target {
+            return Err(UbiError::Changed);
+        }
+        Ok(UbiStore {
+            volume: Some(volume),
+            target,
+            failed: false,
+        })
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.failed
+    }
+
+    fn fail(&mut self, error: IoError) -> IoError {
+        self.failed = true;
+        self.volume = None;
+        let same = |t: &Target| (t.major, t.minor) == (self.target.major, self.target.minor);
+        self.volume = current_target()
+            .ok()
+            .filter(same)
+            .and_then(|t| open_volume(&t).ok());
+        error
+    }
+
+    fn replace(&self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
+        match current_target() {
+            Ok(t) if t == self.target => {}
+            Ok(t) if t.read_only => return Err(IoError::ReadOnly),
+            _ => return Err(IoError::Write),
+        }
+        let mut volume = self.volume.as_ref().ok_or(IoError::Write)?;
+        let refused = |e: io::Error| match e.raw_os_error() {
+            Some(libc::EROFS) => IoError::ReadOnly,
+            _ => IoError::Write,
+        };
+        sys::start_leb_change(volume, lnum as i32, LEB_SIZE as i32).map_err(refused)?;
+        match volume.write(data) {
+            Ok(LEB_SIZE) => Ok(()),
+            Ok(_) => Err(IoError::Write),
+            Err(e) => Err(refused(e)),
+        }
+    }
+}
+
+impl RecordStore for UbiStore {
+    fn read(&mut self, lnum: usize) -> Result<Vec<u8>, IoError> {
+        if lnum >= COPIES {
+            return Err(IoError::Read);
+        }
+        let volume = self.volume.as_ref().ok_or(IoError::Read)?;
+        let mut data = vec![0; LEB_SIZE];
+        match volume.read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64) {
+            Ok(LEB_SIZE) => Ok(data),
+            _ => Err(IoError::Read),
+        }
+    }
+
+    fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
+        if lnum >= COPIES || data.len() != LEB_SIZE || data.iter().all(|b| *b == PAD_BYTE) {
+            return Err(IoError::Write);
+        }
+        if self.failed {
+            return Err(IoError::ReadOnly);
+        }
+        self.replace(lnum, data).map_err(|e| self.fail(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_opens_outside_the_lab() {
+        assert!(!Path::new(LAB_FLASH).exists());
+        assert!(matches!(UbiStore::open(), Err(UbiError::NotTheLab)));
+    }
+}

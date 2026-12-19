@@ -1,0 +1,14 @@
+[package]
+name = "opendot-pair-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "bootctl"
+doctest = false
+
+[dependencies]
+compat = { package = "opendot-pair-compat", path = "../compat" }
+opendot-bootctl-ubi = { path = "../.." }

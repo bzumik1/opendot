@@ -1,0 +1,705 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use bootctl::file::VOLUME_LEB_BYTES;
+use bootctl::identity::hex;
+use bootctl::slot::Slot;
+use otactl::approved::{MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
+use otactl::measure::digest;
+
+use crate::common::controller_key;
+use crate::lab::{
+    BUILDS, Held, LAYOUT, Outcome, Rig, marker, outage, real, records, running, small, trial,
+};
+use crate::nand;
+use crate::spec::{Shape, Spec};
+use crate::volumes::{Part, announce, open_volume, start_update};
+use crate::wire::{Fault, Stage, Wire};
+
+type Group = (&'static str, fn() -> String);
+
+pub const GROUPS: [Group; 8] = [
+    ("watch", watch),
+    ("compare", compare),
+    ("bounds", bounds),
+    ("errors", errors),
+    ("kill", kill),
+    ("cuts", cuts),
+    ("real", both_ways),
+    ("points", points),
+];
+
+pub const TORN: [&str; 4] = ["none", "part", "parity", "full"];
+pub const PAGE: u32 = 4096;
+pub const LEB: u32 = VOLUME_LEB_BYTES as u32;
+
+pub fn smalls() -> [Package; 3] {
+    [
+        small(1, 2 * PAGE, 700, Shape::Dense),
+        small(2, 2 * LEB + 3 * PAGE, LEB + 5, Shape::Sparse),
+        small(3, LEB + PAGE, 5000, Shape::Sparse),
+    ]
+}
+
+pub fn tally(counts: &mut BTreeMap<String, u32>, outcome: &Outcome) {
+    *counts.entry(outcome.name()).or_default() += 1;
+    if outcome.diverged {
+        *counts.entry("repaired".into()).or_default() += 1;
+    }
+    if outcome.copies_lost > 0 {
+        *counts.entry("one_copy_unreadable".into()).or_default() += 1;
+    }
+}
+
+fn unmarked_target(target: Slot) {
+    let all = records();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], all[1]);
+    assert!(!all[0].is_bootable(target));
+    assert!(all[0].is_bootable(target.other()));
+}
+
+fn watched(rig: &mut Rig, new: Package) {
+    let target = rig.target;
+    let ids = Part::ALL.map(|p| i64::from(p.id(target)));
+    let layout = i64::from(LAYOUT);
+    let mut dev = rig.power_on();
+    nand::settle();
+    nand::ctl("logreset");
+    let mut seen = [false; 4];
+    let mut probe = |stage: Stage| match stage {
+        Stage::Ready => {
+            unmarked_target(target);
+            assert!(Part::ALL.iter().all(|p| !marker(target, *p)));
+            let touched = nand::log()
+                .iter()
+                .any(|op| op.class != "read" && (ids.contains(&op.volume) || op.volume == layout));
+            assert!(!touched, "the target changed before both copies");
+            seen[0] = true;
+        }
+        Stage::At(name, _) => {
+            let (part, other) = match name {
+                "system" => (Part::System, Part::Fit),
+                _ => (Part::Fit, Part::System),
+            };
+            assert!(marker(target, part) && !marker(target, other));
+            for write in [false, true] {
+                let e = open_volume(target, part, write).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
+            }
+            unmarked_target(target);
+            seen[if part == Part::System { 1 } else { 2 }] = true;
+        }
+        Stage::Written => {
+            assert!(Part::ALL.iter().all(|p| !marker(target, *p)));
+            unmarked_target(target);
+            seen[3] = true;
+        }
+    };
+    rig.install_with(&mut dev, &new, Fault::None, &mut probe)
+        .unwrap();
+    assert_eq!(seen, [true; 4]);
+    nand::settle();
+    let log = nand::log();
+    let cache = i64::from(nand::CACHE);
+    let headers: Vec<(usize, i64)> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.class == "vid")
+        .map(|(i, op)| (i, op.volume))
+        .collect();
+    let of = |wanted: &dyn Fn(i64) -> bool| {
+        headers
+            .iter()
+            .filter(|(_, v)| wanted(*v))
+            .map(|(i, _)| *i)
+            .collect::<Vec<_>>()
+    };
+    let copies = of(&|v| v == cache);
+    let table = of(&|v| v == layout);
+    let data = of(&|v| ids.contains(&v));
+    assert_eq!((copies.len(), table.len()), (4, 12));
+    let first = data.iter().chain(&table).min().unwrap();
+    let last = data.iter().chain(&table).max().unwrap();
+    assert!(copies[1] < *first && *last < copies[2]);
+    let lebs: u32 = Part::ALL.map(|p| p.bytes(&new).div_ceil(LEB)).iter().sum();
+    assert_eq!(data.len(), lebs as usize);
+    drop(dev);
+    let done = rig.check(&new);
+    assert_eq!(done.name(), "New/New/bootable");
+    rig.old = new;
+}
+
+fn watch() -> String {
+    let [active, x, y] = smalls();
+    let mut runs = 0;
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, x, target);
+        for new in [y, x] {
+            watched(&mut rig, new);
+            runs += 1;
+        }
+        rig.finish();
+    }
+    format!("installs={runs} cache_changes=4 marker_changes=12 each")
+}
+
+type Answer = (Result<u32, String>, Vec<bootctl::record::Record>, bool);
+
+fn faults(p: &Package) -> Vec<Fault> {
+    let total = u64::from(p.identity.system.bytes) + u64::from(p.fit_bytes);
+    let system = u64::from(p.identity.system.bytes);
+    vec![
+        Fault::NotReady,
+        Fault::Interrupted("system", 0),
+        Fault::Interrupted("system", 70_000),
+        Fault::Interrupted("fit", 0),
+        Fault::Interrupted("fit", 100),
+        Fault::Damaged("system", 5),
+        Fault::Damaged("system", system - 1),
+        Fault::Damaged("fit", 0),
+        Fault::SourceFlip(9),
+        Fault::SourceFlip(total - 1),
+        Fault::Short(1),
+        Fault::Short(u64::from(p.fit_bytes) + 1),
+        Fault::Long,
+        Fault::Swapped,
+        Fault::NotWritten,
+        Fault::None,
+    ]
+}
+
+fn on_files(active: &Package, old: &Package, new: &Package, fault: Fault, n: usize) -> Answer {
+    let dir = format!("/model-{n}");
+    let dir = Path::new(&dir);
+    let mut approved = format!("{}\n", otactl::approved::HEADER);
+    let mut behaviours = String::new();
+    for (i, p) in [active, old, new].iter().enumerate() {
+        approved += &format!("build v{i} {p}\n");
+        behaviours += &format!("{} good\n", hex(&p.identity.fit_sha256));
+    }
+    let key = controller_key().verifying_key();
+    let builds = Path::new(BUILDS);
+    otasim::device::Device::create(dir, &key, &approved, &behaviours, builds, active).unwrap();
+    let mut dev = otasim::device::Device::power_on(dir, Duration::from_secs(3600)).unwrap();
+    let from = dev.boot_id();
+    let mut quiet = |_| {};
+    let mut wire = Wire::files(builds, *old, &mut quiet);
+    dev.install(&from, Slot::B, old, &mut wire).unwrap();
+    drop(wire);
+    let mut wire = match fault {
+        Fault::Swapped => Wire::swapped(builds, *new, &mut quiet),
+        _ => Wire::files(builds, *new, &mut quiet),
+    };
+    wire.fault = fault;
+    let result = dev
+        .install(&from, Slot::B, new, &mut wire)
+        .map_err(|e| e.to_string());
+    drop(wire);
+    drop(dev);
+    let mut store = <real_store::FileStore>::open(&dir.join("cache")).unwrap();
+    let all = [0, 1]
+        .iter()
+        .filter_map(|l| real_store::read(&mut store, *l))
+        .collect();
+    drop(store);
+    let mut dev = otasim::device::Device::power_on(dir, Duration::from_secs(3600)).unwrap();
+    assert_eq!(dev.running().unwrap().boot().slot, Slot::A);
+    let from = dev.boot_id();
+    let kept = dev.retained(&from, Slot::B, &new.identity).is_ok();
+    drop(dev);
+    fs::remove_dir_all(dir).unwrap();
+    (result, all, kept)
+}
+
+mod real_store {
+    pub use otasim::FileStore;
+    use otasim::RecordStore;
+
+    pub fn read(store: &mut FileStore, lnum: usize) -> Option<bootctl::record::Record> {
+        bootctl::record::parse(&store.read(lnum).unwrap()).ok()
+    }
+}
+
+fn compare() -> String {
+    let [active, x, y] = smalls();
+    let mut runs = 0;
+    for new in [y, small(4, 3 * LEB, 2 * LEB, Shape::Dense)] {
+        for fault in faults(&new) {
+            let files = on_files(&active, &x, &new, fault, runs);
+            let mut rig = Rig::new(active, x, Slot::B);
+            let mut dev = rig.power_on();
+            let result = rig.install_with(&mut dev, &new, fault, &mut |_| {});
+            drop(dev);
+            outage();
+            let outcome = rig.check(&new);
+            let all = records();
+            let mut dev = rig.power_on();
+            let from = dev.boot_id();
+            let kept = dev.retained(&from, Slot::B, &new.identity).is_ok();
+            drop(dev);
+            let flash: Answer = (result.clone(), all, kept);
+            assert_eq!(files, flash, "{fault:?}");
+            assert_eq!(result.is_ok(), fault == Fault::None);
+            if new == y {
+                println!(
+                    "LAB {fault:?}: {} leaves {}",
+                    result.as_ref().err().map_or("installed", |e| e),
+                    outcome.name()
+                );
+            }
+            rig.recover(&outcome, new);
+            rig.finish();
+            runs += 1;
+        }
+    }
+    let rig = Rig::new(active, x, Slot::B);
+    let before = records();
+    let mut dev = rig.power_on();
+    let from = dev.boot_id();
+    let mut probe = |_| panic!("a refused install asked for data");
+    announce(&y, true);
+    let mut wire = Wire::files(Path::new(BUILDS), y, &mut probe);
+    let error = dev.install(&from, Slot::B, &y, &mut wire).unwrap_err();
+    assert_eq!(error.to_string(), "not-approved");
+    drop(wire);
+    let mut wire = Wire::files(Path::new(BUILDS), x, &mut probe);
+    let error = dev.install(&[9; 16], Slot::B, &x, &mut wire).unwrap_err();
+    assert_eq!(error.to_string(), "another-boot");
+    let error = dev.install(&from, Slot::A, &x, &mut wire).unwrap_err();
+    println!("LAB install into the running slot: {error}");
+    drop(wire);
+    drop(dev);
+    assert_eq!(records(), before);
+    assert_eq!(rig.check(&y).name(), "Old/Old/bootable");
+    format!("same_result_as_files={runs} refused_before_any_change=3")
+}
+
+fn generated(rig: &mut Rig, spec: Spec) {
+    let new = spec.package();
+    let mut dev = rig.power_on();
+    let mut quiet = |_| {};
+    let wire = Wire::generated(spec, &new, &mut quiet);
+    rig.carry(&mut dev, rig.target, &new, wire).unwrap();
+    drop(dev);
+    outage();
+    assert_eq!(rig.check(&new).name(), "New/New/bootable", "{spec:?}");
+    rig.old = new;
+}
+
+fn bounds() -> String {
+    let [active, x, _] = smalls();
+    let mut rig = Rig::new(active, x, Slot::B);
+    let systems = [
+        PAGE,
+        LEB - PAGE,
+        LEB,
+        LEB + PAGE,
+        2 * LEB - PAGE,
+        2 * LEB,
+        2 * LEB + PAGE,
+    ];
+    let fits = [1, 4095, 4096, 4097, LEB - 1, LEB, LEB + 1];
+    let mut seed = 10;
+    let mut runs = 0;
+    for shape in [Shape::Dense, Shape::Sparse, Shape::BlankEnd] {
+        for i in 0..systems.len() {
+            for (system, fit) in [
+                (2 * LEB + 5 * PAGE, 2 * LEB + 9),
+                (systems[i], fits[systems.len() - 1 - i]),
+            ] {
+                seed += 1;
+                generated(
+                    &mut rig,
+                    Spec {
+                        seed,
+                        system,
+                        fit,
+                        shape,
+                    },
+                );
+                runs += 1;
+            }
+        }
+    }
+    rig.finish();
+    let mut file = open_volume(Slot::B, Part::System, false).unwrap();
+    let naive = digest(&mut file, rig.old.identity.system.bytes.into()).unwrap_err();
+    drop(file);
+    println!("LAB the files' way of measuring, with the manifest's length as the limit: {naive}");
+    let mut file = open_volume(Slot::B, Part::Fit, false).unwrap();
+    let (length, sha) = digest(&mut file, u64::MAX).unwrap();
+    assert_eq!(length, 53 * u64::from(LEB));
+    assert_ne!(sha, rig.old.identity.fit_sha256);
+    println!(
+        "LAB read to its end the boot volume has {length} bytes, the manifest {}",
+        rig.old.fit_bytes
+    );
+    drop(file);
+    let start = Instant::now();
+    let largest = Spec {
+        seed: 99,
+        system: MAX_SYSTEM_BYTES,
+        fit: MAX_FIT_BYTES,
+        shape: Shape::Sparse,
+    };
+    assert_eq!(MAX_SYSTEM_BYTES, 508 * LEB);
+    generated(&mut rig, largest);
+    let seconds = start.elapsed().as_secs();
+    println!("LAB largest pair {MAX_SYSTEM_BYTES} + {MAX_FIT_BYTES} B: {seconds} s");
+    generated(
+        &mut rig,
+        Spec {
+            seed: 100,
+            system: PAGE,
+            fit: 1,
+            shape: Shape::Dense,
+        },
+    );
+    let pages = rig.finish();
+    format!("pairs={} other_pages={pages}", runs + 2)
+}
+
+fn flash_peb(volume: u32, lnum: u32) -> usize {
+    let raw = nand::raw_mtd();
+    (0..nand::PEBS)
+        .filter_map(|p| nand::vid(&raw, p).map(|v| (p, v)))
+        .filter(|(_, v)| (v.volume, v.lnum) == (volume, lnum))
+        .max_by_key(|(_, v)| v.sqnum)
+        .unwrap()
+        .0
+}
+
+fn ubi_ro() -> bool {
+    fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap() == "1\n"
+}
+
+fn errors() -> String {
+    let [active, x, y] = smalls();
+    let mut absorbed = 0;
+    let mut reported = 0;
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, x, target);
+        let mut new = y;
+        let system = Part::System.id(target);
+        let fit = Part::Fit.id(target);
+        for (class, nth, volume) in [
+            ("data", 1, system),
+            ("data", 2, system),
+            ("vid", 1, system),
+            ("data", 2, fit),
+            ("vid", 1, fit),
+            ("data", 3, LAYOUT),
+            ("vid", 2, LAYOUT),
+        ] {
+            for lasting in [false, true] {
+                let mut dev = rig.power_on();
+                nand::settle();
+                let count = if lasting { 1000 } else { 1 };
+                nand::ctl(&format!("arm fail {class} {nth} part {count} {volume}"));
+                let result = rig.install(&mut dev, &new);
+                assert!(nand::status("fired") > 0);
+                drop(dev);
+                if lasting {
+                    let error = result.unwrap_err();
+                    assert!(ubi_ro());
+                    if target == Slot::B {
+                        println!("LAB lasting {class} error in volume {volume}: {error}");
+                    }
+                    reported += 1;
+                } else {
+                    result.unwrap();
+                    assert!(!ubi_ro());
+                    absorbed += 1;
+                }
+                outage();
+                let outcome = rig.check(&new);
+                assert_eq!(outcome.marked, !lasting);
+                let last = rig.old;
+                rig.recover(&outcome, new);
+                new = last;
+            }
+        }
+        for (bits, good) in [(0x7f, false), (20, true)] {
+            for (volume, lnum, page) in [(system, 0, 1), (fit, 0, 1)] {
+                let mut dev = rig.power_on();
+                let result = rig.install_with(&mut dev, &new, Fault::None, &mut |stage| {
+                    if stage == Stage::Written {
+                        let peb = flash_peb(volume, lnum);
+                        nand::ctl(&format!("mark {} {page} {bits}", peb + 13));
+                    }
+                });
+                if let Err(e) = &result {
+                    println!("LAB {bits:#x} read error in volume {volume}: {e}");
+                }
+                assert_eq!(result.is_ok(), good);
+                drop(dev);
+                if !good {
+                    assert!(records().iter().all(|r| !r.is_bootable(target)));
+                    let dev = rig.power_on();
+                    assert_eq!(running(&dev), target.other());
+                    drop(dev);
+                    nand::ctl(&format!("mark {} {page} 0", flash_peb(volume, lnum) + 13));
+                }
+                outage();
+                let outcome = rig.check(&new);
+                assert_eq!((outcome.system, outcome.fit), (Held::New, Held::New));
+                assert_eq!(outcome.marked, good);
+                let last = rig.old;
+                rig.recover(&outcome, new);
+                new = last;
+            }
+        }
+        for part in Part::ALL {
+            let mut dev = rig.power_on();
+            let mut holder = None;
+            let error = rig
+                .install_with(&mut dev, &new, Fault::None, &mut |stage| {
+                    if stage == Stage::Ready {
+                        holder = Some(open_volume(target, part, false).unwrap());
+                    }
+                })
+                .unwrap_err();
+            assert!(error.contains("os error 16"), "{error}");
+            drop(holder);
+            drop(dev);
+            outage();
+            let outcome = rig.check(&new);
+            assert!(!outcome.marked);
+            assert_eq!(outcome.system, Held::Old);
+            let last = rig.old;
+            rig.recover(&outcome, new);
+            new = last;
+        }
+        let file = open_volume(target, Part::System, true).unwrap();
+        let error = start_update(&file, i64::from(MAX_SYSTEM_BYTES) + 1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        drop(file);
+        assert_eq!(rig.check(&new).name(), "Old/Old/bootable");
+        rig.finish();
+    }
+    format!("absorbed_by_ubi={absorbed} reported={reported} read_errors=8 busy=4 too_long=2")
+}
+
+pub fn child(args: &[String]) -> ! {
+    let [dir, target, active, old, new, part, at] = args else {
+        panic!("{args:?}");
+    };
+    let package = |text: &str| Package::from_fields(&text.split(' ').collect::<Vec<_>>()).unwrap();
+    let rig = Rig::opened(
+        package(active),
+        package(old),
+        Slot::from_letter(target).unwrap(),
+        dir,
+    );
+    let at: u64 = at.parse().unwrap();
+    let mut dev = rig.power_on();
+    let result = rig.install_with(&mut dev, &package(new), Fault::None, &mut |stage| {
+        let hit = match stage {
+            Stage::Ready => part == "ready",
+            Stage::At(name, n) => name == part && n >= at,
+            Stage::Written => part == "written",
+        };
+        if hit {
+            unsafe { libc::raise(libc::SIGKILL) };
+        }
+    });
+    panic!("not killed: {result:?}");
+}
+
+fn kill() -> String {
+    let [active, x, y] = smalls();
+    let mut counts = BTreeMap::new();
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, x, target);
+        let mut new = y;
+        for (part, at) in [
+            ("ready", 0),
+            ("system", 0),
+            ("system", 1),
+            ("system", u64::from(LEB)),
+            ("fit", 0),
+            ("fit", 1),
+            ("written", 0),
+        ] {
+            let status = Command::new("/proc/self/exe")
+                .arg("install")
+                .arg(&rig.dir)
+                .arg(target.to_string())
+                .args([rig.active, rig.old, new].map(|p| p.to_string()))
+                .arg(part)
+                .arg(at.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{part} {at}");
+            nand::settle();
+            let outcome = rig.check(&new);
+            assert!(!outcome.marked);
+            tally(&mut counts, &outcome);
+            let last = rig.old;
+            rig.recover(&outcome, new);
+            new = last;
+        }
+        rig.finish();
+    }
+    format!("{counts:?}")
+}
+
+fn cut(rig: &mut Rig, new: Package, arm: &str) -> Option<Outcome> {
+    let mut dev = rig.power_on();
+    nand::settle();
+    nand::ctl("logreset");
+    nand::ctl(&format!("arm cut {arm}"));
+    let result = rig.install(&mut dev, &new);
+    nand::settle();
+    let fired = nand::status("fired") > 0;
+    assert_eq!(fired, nand::dead());
+    drop(dev);
+    outage();
+    let outcome = rig.check(&new);
+    if result.is_ok() {
+        assert_eq!(outcome.name(), "New/New/bootable", "{arm}");
+    }
+    rig.recover(&outcome, new);
+    fired.then_some(outcome)
+}
+
+fn cuts() -> String {
+    let [active, x, y] = smalls();
+    let mut counts = BTreeMap::new();
+    let mut total = 0;
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, x, target);
+        for torn in TORN {
+            let mut n = 1;
+            loop {
+                let new = if rig.old == x { y } else { x };
+                let Some(outcome) = cut(&mut rig, new, &format!("any {n} {torn} 1")) else {
+                    break;
+                };
+                tally(&mut counts, &outcome);
+                n += 1;
+            }
+            println!("LAB cuts target {target} {torn}: {} operations", n - 1);
+            total += n - 1;
+        }
+        rig.finish();
+    }
+    format!("emulated_cuts={total} {counts:?}")
+}
+
+fn both_ways() -> String {
+    let [old, new] = ["old", "new"].map(real);
+    let mut installs = 0;
+    for (active, other) in [(old, new), (new, old)] {
+        for target in Slot::ALL {
+            let mut rig = Rig::new(active, small(5, 30 * LEB, 2 * LEB, Shape::Dense), target);
+            let start = Instant::now();
+            for package in [other, active, other] {
+                watched(&mut rig, package);
+                outage();
+                assert_eq!(rig.check(&package).name(), "Old/Old/bootable");
+                rig.finish();
+                installs += 1;
+            }
+            println!(
+                "LAB real pair into {target}: {} B then {} B then {} B, {} s",
+                other.identity.system.bytes,
+                active.identity.system.bytes,
+                other.identity.system.bytes,
+                start.elapsed().as_secs()
+            );
+            let mut dev = rig.power_on();
+            let seq = records()[0].seq;
+            trial(&mut dev, target, seq, &other);
+            drop(dev);
+            outage();
+            let dev = Rig::power_on(&rig);
+            assert_eq!(running(&dev), target);
+            assert_eq!(*dev.running().unwrap().build(), other.identity);
+        }
+    }
+    format!("installs={installs} trials_confirmed=4")
+}
+
+fn points() -> String {
+    let [old, new] = ["old", "new"].map(real);
+    let mut counts = BTreeMap::new();
+    let mut total = 0;
+    for (active, other, target) in [(old, new, Slot::B), (new, old, Slot::A)] {
+        let filler = small(6, 27 * LEB, 3 * LEB + 1, Shape::Sparse);
+        let mut rig = Rig::new(active, filler, target);
+        let pages = |part: Part| part.bytes(&other).div_ceil(PAGE);
+        let mut arms = Vec::new();
+        for n in 1..=4 {
+            arms.push(format!("data {n} part 1 {}", nand::CACHE));
+        }
+        for n in [1, 2, 5, 6, 7, 8, 9, 10, 11, 12] {
+            arms.push(format!("vid {n} full 1 {LAYOUT}"));
+        }
+        for part in Part::ALL {
+            let id = part.id(target);
+            let last = pages(part);
+            for (n, torn) in [
+                (1, "part"),
+                (63, "full"),
+                (64, "none"),
+                (last / 2, "parity"),
+            ] {
+                arms.push(format!("data {n} {torn} 1 {id}"));
+            }
+            arms.push(format!("data {last} part 1 {id}"));
+            arms.push(format!("erase 2 part 1 {id}"));
+        }
+        for arm in arms {
+            let package = if rig.old == other { filler } else { other };
+            let package = if arm.starts_with("data") && arm.ends_with(&format!(" {}", nand::CACHE))
+                || arm.ends_with(&LAYOUT.to_string())
+                || package == other
+            {
+                package
+            } else {
+                let mut dev = rig.power_on();
+                rig.install(&mut dev, &filler).unwrap();
+                drop(dev);
+                rig.old = filler;
+                other
+            };
+            let outcome =
+                cut(&mut rig, package, &arm).unwrap_or_else(|| panic!("{arm} never happened"));
+            println!("LAB {target} {arm}: {}", outcome.name());
+            tally(&mut counts, &outcome);
+            total += 1;
+        }
+        for at_written in [true, false] {
+            let package = if rig.old == other { filler } else { other };
+            let mut dev = rig.power_on();
+            let result = rig.install_with(&mut dev, &package, Fault::None, &mut |stage| {
+                if at_written && stage == Stage::Written {
+                    nand::ctl("die");
+                }
+            });
+            assert_eq!(result.is_ok(), !at_written);
+            nand::ctl("die");
+            drop(dev);
+            outage();
+            let outcome = rig.check(&package);
+            let want = if at_written { "not" } else { "bootable" };
+            assert_eq!(outcome.name(), format!("New/New/{want}"));
+            let place = if at_written { "before" } else { "after" };
+            println!(
+                "LAB {target} cut {place} the record changes: {}",
+                outcome.name()
+            );
+            tally(&mut counts, &outcome);
+            rig.recover(&outcome, package);
+            total += 1;
+        }
+        rig.finish();
+    }
+    format!("emulated_cuts={total} {counts:?}")
+}

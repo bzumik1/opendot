@@ -1,0 +1,36 @@
+[workspace]
+members = ["compat", "model", "otactl", "store"]
+
+[package]
+name = "opendot-pair-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[lib]
+path = "src/lib.rs"
+test = false
+
+[[test]]
+name = "guest"
+harness = false
+
+[dev-dependencies]
+bootctl = { package = "opendot-pair-store", path = "store" }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+getrandom = { version = "0.4", default-features = false }
+libc = "0.2.191"
+opendot-bootctl-ubi = { path = ".." }
+otactl = { package = "opendot-pair-otactl", path = "otactl" }
+otasim = { package = "opendot-pair-model", path = "model" }
+sha2 = { version = "0.11.3", default-features = false }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
