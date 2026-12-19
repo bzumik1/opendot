@@ -1,0 +1,6 @@
+format 1
+boot-id 01020304-0506-4708-890a-0b0c0d0e0f10
+slot b
+slot-policy uboot
+bytes 73728
+sha256 caf305d963cfa3eaac56e572844cf7c6479378c55f88b13e06328d7c047c5c3e

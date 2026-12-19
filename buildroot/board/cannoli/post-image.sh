@@ -48,6 +48,7 @@ done
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"
 
 "$HOST_DIR/bin/dtc" -q -I dts -O dtb -i "$ECHO64/dts" -i "$BOARD_DIR" -o "$DTB_OUT" "$BOARD_DIR/mt8519-amazon-$BOARD-ro.dts"
+PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/check-chosen.sh" "$DTB_OUT"
 dts=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts "$DTB_OUT")
 printf '%s\n' "$dts" | grep -q 'compatible = "amazon,cannoli", "mediatek,mt8519";' || fail "$DTB_OUT is not amazon,cannoli"
 printf '%s\n' "$dts" | grep -q 'label = "ubi0";' || fail "$DTB_OUT has no ubi0 partition"

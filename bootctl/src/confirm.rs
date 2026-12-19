@@ -1,0 +1,248 @@
+use std::time::{Duration, Instant};
+
+use ed25519_dalek::Signer;
+pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+
+use crate::chosen::{BootInfo, BootReason};
+use crate::identity::{BuildIdentity, RunningSystem, SystemId};
+use crate::slot::Slot;
+use crate::snapshot::Snapshot;
+use crate::uboot::FAIL_COUNT_MAX;
+
+pub type Nonce = [u8; 32];
+pub type DeviceKey = [u8; 32];
+
+pub const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
+pub const SIGNATURE_BYTES: usize = 64;
+pub const STATEMENT_BYTES: usize = 192;
+pub const SIGNED_STATEMENT_BYTES: usize = STATEMENT_BYTES + SIGNATURE_BYTES;
+
+const STATEMENT_CONTEXT: &[u8] = b"opendot device statement 1\0";
+const CONFIRMATION_CONTEXT: &[u8] = b"opendot trial confirmation 1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmError {
+    NoRandomness,
+    NothingPending,
+    Expired,
+    BadSignature,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub device: DeviceKey,
+    pub controller_nonce: Nonce,
+    pub device_nonce: Nonce,
+    pub committed: bool,
+    pub running: RunningSystem,
+}
+
+pub(crate) fn fresh_nonce() -> Result<Nonce, ConfirmError> {
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|_| ConfirmError::NoRandomness)?;
+    Ok(nonce)
+}
+
+fn in_context(context: &[u8], statement: &[u8; STATEMENT_BYTES]) -> Vec<u8> {
+    [context, statement].concat()
+}
+
+fn verified(
+    key: &VerifyingKey,
+    context: &[u8],
+    statement: &[u8; STATEMENT_BYTES],
+    signature: &[u8],
+) -> bool {
+    Signature::from_slice(signature).is_ok_and(|s| {
+        key.verify_strict(&in_context(context, statement), &s)
+            .is_ok()
+    })
+}
+
+impl Statement {
+    pub fn encode(&self) -> [u8; STATEMENT_BYTES] {
+        let boot = self.running.boot();
+        let build = self.running.build();
+        let reason = BootReason::ALL
+            .iter()
+            .position(|r| *r == boot.reason)
+            .map_or(u8::MAX, |i| i as u8);
+        let fail_count = u8::try_from(boot.fail_count).unwrap_or(u8::MAX);
+        let mut out = [0; STATEMENT_BYTES];
+        let mut at = 0;
+        for part in [
+            &self.device[..],
+            &self.controller_nonce,
+            &self.device_nonce,
+            self.running.boot_id(),
+            &[
+                boot.slot.index(),
+                reason,
+                fail_count,
+                u8::from(self.committed),
+            ],
+            &boot.record_seq.to_le_bytes(),
+            &build.system.bytes.to_le_bytes(),
+            &build.fit_sha256,
+            &build.system.sha256,
+            &[0; 4],
+        ] {
+            out[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        debug_assert_eq!(at, STATEMENT_BYTES);
+        out
+    }
+
+    pub fn decode(raw: &[u8; STATEMENT_BYTES]) -> Option<Statement> {
+        let mut rest = &raw[..];
+        let mut take = |n: usize| {
+            let (head, tail) = rest.split_at(n);
+            rest = tail;
+            head
+        };
+        let device = take(32).try_into().ok()?;
+        let controller_nonce = take(32).try_into().ok()?;
+        let device_nonce = take(32).try_into().ok()?;
+        let boot_id = take(16).try_into().ok()?;
+        let flags: [u8; 4] = take(4).try_into().ok()?;
+        let record_seq = u32::from_le_bytes(take(4).try_into().ok()?);
+        let bytes = u32::from_le_bytes(take(4).try_into().ok()?);
+        let fit_sha256 = take(32).try_into().ok()?;
+        let sha256 = take(32).try_into().ok()?;
+        let reason = *BootReason::ALL.get(usize::from(flags[1]))?;
+        if flags[2] > FAIL_COUNT_MAX {
+            return None;
+        }
+        let statement = Statement {
+            device,
+            controller_nonce,
+            device_nonce,
+            committed: flags[3] == 1,
+            running: RunningSystem::claimed(
+                BootInfo {
+                    slot: Slot::ALL.into_iter().find(|s| s.index() == flags[0])?,
+                    reason,
+                    trial: reason.is_trial(),
+                    fail_count: u32::from(flags[2]),
+                    record_seq,
+                },
+                boot_id,
+                BuildIdentity {
+                    fit_sha256,
+                    system: SystemId { bytes, sha256 },
+                },
+            ),
+        };
+        (statement.encode() == *raw && statement.running.build().is_complete()).then_some(statement)
+    }
+
+    pub fn open(key: &VerifyingKey, signed: &[u8]) -> Option<Statement> {
+        let signed: &[u8; SIGNED_STATEMENT_BYTES] = signed.try_into().ok()?;
+        let (raw, signature) = signed.split_first_chunk::<STATEMENT_BYTES>()?;
+        if !verified(key, STATEMENT_CONTEXT, raw, signature) {
+            return None;
+        }
+        Statement::decode(raw).filter(|s| s.device == key.to_bytes())
+    }
+
+    pub fn confirm(&self, key: &SigningKey) -> [u8; SIGNATURE_BYTES] {
+        key.sign(&in_context(CONFIRMATION_CONTEXT, &self.encode()))
+            .to_bytes()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemoteConfirmation {
+    seen: RunningSystem,
+    valid_until: Instant,
+}
+
+impl RemoteConfirmation {
+    pub fn seen(&self) -> &RunningSystem {
+        &self.seen
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.valid_until
+    }
+}
+
+#[derive(Debug)]
+struct Pending {
+    statement: Statement,
+    valid_until: Instant,
+}
+
+#[derive(Debug)]
+pub struct Confirmer {
+    device: SigningKey,
+    controller: VerifyingKey,
+    pending: Option<Pending>,
+}
+
+impl Confirmer {
+    pub fn new(device: SigningKey, controller: VerifyingKey) -> Confirmer {
+        Confirmer {
+            device,
+            controller,
+            pending: None,
+        }
+    }
+
+    pub fn statement(
+        &mut self,
+        running: &RunningSystem,
+        record: &Snapshot,
+        controller_nonce: Nonce,
+        now: Instant,
+    ) -> Result<[u8; SIGNED_STATEMENT_BYTES], ConfirmError> {
+        self.pending = None;
+        let statement = Statement {
+            device: self.device.verifying_key().to_bytes(),
+            controller_nonce,
+            device_nonce: fresh_nonce()?,
+            committed: record.consistent()
+                && record
+                    .newest()
+                    .is_some_and(|r| r.active == running.boot().slot),
+            running: *running,
+        };
+        let raw = statement.encode();
+        let signature = self.device.sign(&in_context(STATEMENT_CONTEXT, &raw));
+        let mut out = [0; SIGNED_STATEMENT_BYTES];
+        out[..STATEMENT_BYTES].copy_from_slice(&raw);
+        out[STATEMENT_BYTES..].copy_from_slice(&signature.to_bytes());
+        self.pending = Some(Pending {
+            statement,
+            valid_until: now + CONFIRMATION_TTL,
+        });
+        Ok(out)
+    }
+
+    pub fn accept(
+        &mut self,
+        confirmation: &[u8],
+        now: Instant,
+    ) -> Result<RemoteConfirmation, ConfirmError> {
+        let pending = self.pending.as_ref().ok_or(ConfirmError::NothingPending)?;
+        if now >= pending.valid_until {
+            self.pending = None;
+            return Err(ConfirmError::Expired);
+        }
+        if !verified(
+            &self.controller,
+            CONFIRMATION_CONTEXT,
+            &pending.statement.encode(),
+            confirmation,
+        ) {
+            return Err(ConfirmError::BadSignature);
+        }
+        let confirmed = RemoteConfirmation {
+            seen: pending.statement.running,
+            valid_until: pending.valid_until,
+        };
+        self.pending = None;
+        Ok(confirmed)
+    }
+}

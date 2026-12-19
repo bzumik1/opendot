@@ -50,13 +50,30 @@ jobs:
       - run: |
           set -e
           stage1=buildroot/board/cannoli/stage1
-          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh; do
+          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh; do
             sh -n "$f"
             busybox ash -n "$f"
           done
-          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh
+          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh
           sudo sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
+  check-chosen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
+      - run: |
+          set -e
+          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh; do
+            sh -n "$f"
+          done
+          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh
+          sh tools/test-check-chosen.sh
   watchdog-handover:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

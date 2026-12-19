@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent"]
+members = ["agent", "bootctl"]
 resolver = "3"
 
 [profile.release]
@@ -8,3 +8,6 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 panic = "abort"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

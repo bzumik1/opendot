@@ -3,6 +3,8 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGE1=$ROOT/buildroot/board/cannoli/stage1
+FIXTURE=$ROOT/bootctl/tests/data/running-system
+BOOT_ID=$(sed -n 's/^boot-id //p' "$FIXTURE")
 INIT=${INIT:-$STAGE1/init}
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
 PARTS=${*:-init build}
@@ -58,6 +60,8 @@ base_tree() {
 		ln -s busybox "$BASE/bin/$a"
 	done
 	printf 'dev:    size   erasesize  name\nmtd7: 1f000000 00020000 "ubi0"\n' > "$BASE/proc/mtd"
+	mkdir -p "$BASE/proc/sys/kernel/random"
+	echo "$BOOT_ID" > "$BASE/proc/sys/kernel/random/boot_id"
 	echo 0x800 > "$BASE/sys/class/mtd/mtd7/flags"
 	: > "$BASE/proc/sysrq-trigger"
 	stub sleep <<'S'
@@ -108,6 +112,7 @@ echo "mount $*" >> /events
 case "$*" in
 *"-t overlay"*)
 	mkdir -p /newroot/sbin /newroot/etc/wpa_supplicant /newroot/etc/dropbear
+	[ ! -e /nand/at_overlay ] || . /nand/at_overlay
 	echo init > /newroot/sbin/init
 	chmod 0755 /newroot/sbin/init
 	;;
@@ -223,7 +228,7 @@ mount -t squashfs -o ro /dev/ubiblock0_$2 /mnt/lower"
 
 refuses() {
 	run
-	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && stopped "$2"
+	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && stopped "$2" && [ ! -e "$T/newroot/etc/opendot/running-system" ]
 	verdict $? "refuses $1"
 }
 
@@ -239,16 +244,78 @@ refuses_late() {
 	verdict $? "$1: found only by the check after the hash"
 }
 
+published() {
+	{
+		sed -n 1,2p "$FIXTURE"
+		echo "slot $1"
+		sed -n 2,4p "$MANIFEST"
+	} > "$WORK/identity"
+	cmp -s "$WORK/identity" "$T/newroot/etc/opendot/running-system" &&
+		[ "$(stat -c %a "$T/newroot/etc/opendot/running-system")" = 444 ]
+	verdict $? "publishes the identity of slot $1, $2"
+}
+
+unpublished() {
+	[ ! -e "$T/newroot/etc/opendot/running-system" ] && grep -q "cannot be confirmed" "$T/log"
+	verdict $? "publishes no identity: $1"
+}
+
 poke() {
 	printf X | dd of="$T/nand/data0_$1" bs=1 seek="$2" conv=notrunc 2> /dev/null
 }
 
+identity_tests() {
+	[ -d "$WORK/base" ] || base_tree
+	if [ ! -d "${IDENTITY_RUNS:-}" ]; then
+		echo "IDENTITY_RUNS is not a directory" >&2
+		exit 2
+	fi
+	for run in "$IDENTITY_RUNS"/*; do
+		name=${run##*/}
+		slot=$(tr -d '\000' < "$run/chosen/opendot,slot")
+		case "$slot" in
+		a) vol=4 ;;
+		b) vol=5 ;;
+		*)
+			result 1 "run $name has a slot"
+			continue
+			;;
+		esac
+		run_tree
+		boots "the /chosen of run $name" $vol
+		cat "$T/newroot/etc/opendot/running-system" > "$run/running-system"
+		run_tree
+		cat "$WORK/other.sqfs" > "$T/nand/data0_$vol"
+		refuses "another system under the /chosen of run $name" "does not match"
+	done
+}
+
+run_tree() {
+	case_tree "$slot" 0
+	rm "${CHOSEN:?}"/*
+	cp "$run/chosen/"* "$CHOSEN/"
+	cat "$run/boot-id" > "$T/proc/sys/kernel/random/boot_id"
+}
+
 init_tests() {
-	base_tree
+	[ -d "$WORK/base" ] || base_tree
 	case_tree a 0; boots "committed slot a" 4
 	case_tree a 1; boots "trial slot a" 4
 	case_tree b 0; boots "committed slot b" 5
 	case_tree b 1; boots "trial slot b" 5
+	case_tree a 1; boots "slot a, for its identity" 4; published a "trial"
+	case_tree b 1; boots "slot b, for its identity" 5; published b "trial"
+	case_tree b 0; boots "committed slot b, for its identity" 5; published b "committed"
+	case_tree b 1; echo 'mkdir -p /newroot/etc/opendot; echo forged > /newroot/etc/opendot/running-system' > "$T/nand/at_overlay"
+	boots "an image that ships an identity" 5; published b "over the one in the image"
+	case_tree b 1; echo 'mkdir -p /newroot/etc/opendot; ln -s /newroot/target /newroot/etc/opendot/running-system' > "$T/nand/at_overlay"
+	boots "an image that ships the identity as a link" 5; published b "over a link in the image"
+	written=0
+	[ ! -e "$T/newroot/target" ] || written=1
+	verdict "$written" "the target of that link is not written"
+	case_tree b 1; rm "$T/proc/sys/kernel/random/boot_id"; echo 'mkdir -p /newroot/etc/opendot; echo forged > /newroot/etc/opendot/running-system' > "$T/nand/at_overlay"
+	boots "no boot_id" 5; unpublished "no boot_id"
+	case_tree b 1; echo short > "$T/proc/sys/kernel/random/boot_id"; boots "a malformed boot_id" 5; unpublished "a malformed boot_id"
 	case_tree b 1; rm "${CHOSEN:?}/bootargs"; boots "slot b without bootargs" 5
 	case_tree b 1; cat "$WORK/other.sqfs" > "$T/nand/data0_4"; boots "slot b while system_a holds another system" 5
 
@@ -267,7 +334,7 @@ init_tests() {
 	case_tree b 1; chosen bootargs 'androidboot.slot_suffix=\000'; refuses "empty suffix" "disagree"
 	case_tree b 1; chosen bootargs 'androidboot.slot_suffix=_b androidboot.slot_suffix=_a\000'; refuses "two suffixes" "more than one slot"
 
-	stock_tree; boots "stock loader, development build" 4
+	stock_tree; boots "stock loader, development build" 4; published a "stock-loader policy"
 	stock_tree; chosen bootargs 'x=* androidboot.slot_suffix=_a\000'; boots "stock loader slot a, development build" 4
 	stock_tree; chosen bootargs 'androidboot.slot_suffix=_b\000'; refuses "stock loader slot b" "other than a"
 	stock_tree; cat "$WORK/other.sqfs" > "$T/nand/data0_4"; refuses "another system in a development build" "does not match"
@@ -454,8 +521,9 @@ for part in $PARTS; do
 	case "$part" in
 	init) init_tests ;;
 	build) build_tests ;;
+	identity) identity_tests ;;
 	*)
-		echo "usage: $0 [init] [build]" >&2
+		echo "usage: $0 [init] [build] [identity]" >&2
 		exit 2
 		;;
 	esac
