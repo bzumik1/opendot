@@ -64,7 +64,112 @@ use std::{
 };
 
 const MDNS_RETRY: Duration = Duration::from_secs(30);
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]\n                            [--mdns IFACE [--mdns-listen ADDR]] [--voice synthetic] [--sensors SYSFS]";
+const OPTIONS: &[(&str, &str)] = &[
+    (
+        "--listen ADDR",
+        "API address, default 127.0.0.1:6053; any other than loopback needs --encryption-key-file",
+    ),
+    (
+        "--name NAME",
+        "device name, default opendot- and the end of the MAC; 1-31 lowercase letters, digits or inner hyphens",
+    ),
+    (
+        "--interface IFACE",
+        "take the device MAC from this interface, default wlan0; not with --mac",
+    ),
+    ("--mac MAC", "use this device MAC; not with --interface"),
+    (
+        "--encryption-key-file PATH",
+        "encrypt the API with the key in this file, which only its owner may read",
+    ),
+    (
+        "--mdns IFACE",
+        "advertise the API on this interface; needs --encryption-key-file, and a --listen address other than loopback unless --mdns-listen is loopback",
+    ),
+    (
+        "--mdns-listen ADDR",
+        "mDNS address, default 0.0.0.0:5353; needs --mdns",
+    ),
+    (
+        "--sensors SYSFS",
+        "report the CPU temperature and light sensors found under this sysfs root, such as /sys",
+    ),
+    #[cfg(not(feature = "simulated-voice-input"))]
+    (
+        "--voice synthetic",
+        "simulated input: generated audio, no microphone; needs --encryption-key-file",
+    ),
+    #[cfg(feature = "simulated-voice-input")]
+    (
+        "--voice synthetic|simulated-ul9[:LATENCY_MS][:unverified][:stepped]",
+        "simulated input: generated audio or a simulated UL9 capture, no microphone; LATENCY_MS is 0-1000; needs --encryption-key-file",
+    ),
+    #[cfg(feature = "simulated-voice-input")]
+    (
+        "--wake-word MODEL",
+        "detect this wake word model in the simulated input; needs --voice simulated-ul9",
+    ),
+    #[cfg(feature = "simulated-voice-input")]
+    (
+        "--simulated-speech FILE",
+        "simulated input: 16 kHz mono S16LE recording for the stdin command say; needs --voice simulated-ul9; repeatable",
+    ),
+    #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
+    (
+        "--output simulated",
+        "simulated output: volume and mute only, no sound; needs --encryption-key-file",
+    ),
+    #[cfg(feature = "announce")]
+    (
+        "--output simulated|simulated-dl2",
+        "simulated output: no sound; simulated-dl2 adapts to 96 kHz S16LE dual mono; needs --encryption-key-file",
+    ),
+    #[cfg(all(feature = "announce", not(feature = "announce-https")))]
+    (
+        "--announce-source http://LOOPBACK-IP:PORT/PATH/",
+        "play announcements from this source to the simulated output; needs --output; repeatable",
+    ),
+    #[cfg(feature = "announce-https")]
+    (
+        "--announce-source http://LOOPBACK-IP:PORT/PATH/|https://HOST[:PORT]/PATH/",
+        "play announcements from this source to the simulated output; needs --output, and for https --announce-ca; repeatable",
+    ),
+    #[cfg(feature = "announce-https")]
+    (
+        "--announce-ca PATH",
+        "PEM certificates to trust for https sources; needs an https --announce-source; once only",
+    ),
+    #[cfg(feature = "announce-https")]
+    (
+        "--announce-address NAME=ADDRESS",
+        "IP address of an https --announce-source given by name, required for each such name; repeatable",
+    ),
+    #[cfg(feature = "announce")]
+    (
+        "--announce-capture FILE",
+        "write the simulated output as raw S16LE to this new file; needs --announce-source",
+    ),
+    #[cfg(feature = "simulated-peripherals")]
+    (
+        "--peripherals simulated-CHIP:CEILING[:set-is-muted|:set-is-unmuted]",
+        "simulated ring, buttons and mute switch, no hardware; CHIP is lp5036 or is31fl3246, CEILING is 1-255; needs --voice and --ring-history",
+    ),
+    #[cfg(feature = "simulated-peripherals")]
+    (
+        "--ring-history DIRECTORY",
+        "keep the health history of the simulated ring in this tmpfs directory; needs --peripherals",
+    ),
+];
+
+fn usage() -> String {
+    let mut text = String::from(
+        "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n\nOptions of serve in this build:",
+    );
+    for (option, meaning) in OPTIONS {
+        text.push_str(&format!("\n  {option}\n      {meaning}"));
+    }
+    text
+}
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -519,7 +624,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{}", usage());
             ExitCode::from(2)
         }
     }
@@ -571,6 +676,156 @@ mod tests {
     fn refusal(args: &[&str]) -> String {
         let args: Vec<_> = args.iter().map(OsString::from).collect();
         serve(&args).unwrap_err()
+    }
+
+    fn meaning(flag: &str) -> Option<(&'static str, &'static str)> {
+        OPTIONS
+            .iter()
+            .copied()
+            .find(|(option, _)| option.split(' ').next() == Some(flag))
+    }
+
+    #[test]
+    fn the_usage_lists_exactly_the_options_this_build_supports() {
+        let voice_input = cfg!(feature = "simulated-voice-input");
+        let output = cfg!(feature = "simulated-output");
+        let announce = cfg!(feature = "announce");
+        let https = cfg!(feature = "announce-https");
+        let peripherals = cfg!(feature = "simulated-peripherals");
+        let options = [
+            ("--listen", true),
+            ("--name", true),
+            ("--interface", true),
+            ("--mac", true),
+            ("--encryption-key-file", true),
+            ("--mdns", true),
+            ("--mdns-listen", true),
+            ("--sensors", true),
+            ("--voice", true),
+            ("--wake-word", voice_input),
+            ("--simulated-speech", voice_input),
+            ("--output", output),
+            ("--announce-source", announce),
+            ("--announce-ca", https),
+            ("--announce-address", https),
+            ("--announce-capture", announce),
+            ("--peripherals", peripherals),
+            ("--ring-history", peripherals),
+        ];
+        let supported: Vec<_> = options.iter().filter(|o| o.1).map(|o| o.0).collect();
+        let listed: Vec<_> = OPTIONS
+            .iter()
+            .map(|(option, _)| option.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(listed, supported);
+        for (flag, supported) in options {
+            let refused = refusal(&[flag, "x", "--end", "x"]);
+            let known = refused != format!("unknown option {flag}");
+            let unusable = !voice_input && ["--wake-word", "--simulated-speech"].contains(&flag);
+            assert_eq!(known, supported || unusable, "{flag}: {refused}");
+            if unusable {
+                assert_eq!(
+                    refusal(&["--voice", "synthetic", flag, "x"]),
+                    "--wake-word and --simulated-speech need --voice simulated-ul9"
+                );
+            }
+        }
+        let text = usage();
+        assert!(text.starts_with(
+            "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n"
+        ));
+        for (option, meaning) in OPTIONS {
+            assert!(text.contains(&format!("\n  {option}\n      {meaning}")));
+        }
+    }
+
+    #[test]
+    fn the_usage_gives_the_defaults_and_names_what_is_simulated() {
+        for (flag, default) in [
+            ("--listen", api::DEFAULT_LISTEN),
+            ("--interface", api::DEFAULT_INTERFACE),
+            ("--mdns-listen", mdns::DEFAULT_LISTEN),
+        ] {
+            let (_, text) = meaning(flag).unwrap();
+            assert!(text.contains(&format!("default {default};")), "{text}");
+        }
+        for (flag, kind) in [
+            ("--voice", "simulated input"),
+            ("--wake-word", "simulated input"),
+            ("--simulated-speech", "simulated input"),
+            ("--output", "simulated output"),
+            ("--announce-source", "simulated output"),
+            ("--announce-capture", "simulated output"),
+            ("--peripherals", "simulated ring"),
+            ("--ring-history", "simulated ring"),
+        ] {
+            if let Some((_, text)) = meaning(flag) {
+                assert!(text.contains(kind), "{flag}: {text}");
+            }
+        }
+        assert!(!meaning("--sensors").unwrap().1.contains("simulated"));
+    }
+
+    #[test]
+    fn the_usage_names_the_options_each_option_needs() {
+        for (flag, needed) in [
+            ("--listen", "needs --encryption-key-file"),
+            ("--interface", "not with --mac"),
+            ("--mac", "not with --interface"),
+            ("--mdns", "needs --encryption-key-file"),
+            ("--mdns-listen", "needs --mdns"),
+            ("--voice", "needs --encryption-key-file"),
+            ("--wake-word", "needs --voice simulated-ul9"),
+            ("--simulated-speech", "needs --voice simulated-ul9"),
+            ("--output", "needs --encryption-key-file"),
+            ("--announce-source", "needs --output"),
+            ("--announce-ca", "needs an https --announce-source"),
+            ("--announce-address", "https --announce-source"),
+            ("--announce-capture", "needs --announce-source"),
+            ("--peripherals", "needs --voice and --ring-history"),
+            ("--ring-history", "needs --peripherals"),
+        ] {
+            if let Some((_, text)) = meaning(flag) {
+                assert!(text.contains(needed), "{flag}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_usage_names_only_values_this_build_accepts() {
+        let voice = meaning("--voice").unwrap().0;
+        assert_eq!(
+            voice.contains("simulated-ul9"),
+            cfg!(feature = "simulated-voice-input")
+        );
+        #[cfg(feature = "simulated-voice-input")]
+        for name in ["simulated-ul9", "simulated-ul9:1000:unverified:stepped"] {
+            assert!(voice_input::profile(name).is_some(), "{name}");
+        }
+        #[cfg(feature = "simulated-output")]
+        {
+            let values = meaning("--output").unwrap().0.strip_prefix("--output ");
+            for name in values.unwrap().split('|') {
+                assert!(named_output(name).is_ok(), "{name}");
+            }
+            assert_eq!(
+                values.unwrap().contains("simulated-dl2"),
+                cfg!(feature = "announce")
+            );
+        }
+        #[cfg(feature = "announce")]
+        assert_eq!(
+            meaning("--announce-source").unwrap().0.contains("https://"),
+            cfg!(feature = "announce-https")
+        );
+        #[cfg(feature = "simulated-peripherals")]
+        for chip in ["lp5036", "is31fl3246"] {
+            assert!(meaning("--peripherals").unwrap().1.contains(chip));
+            for rest in ["1", "255:set-is-muted", "20:set-is-unmuted"] {
+                assert!(panel::profile(&format!("simulated-{chip}:{rest}")).is_some());
+            }
+            assert!(panel::profile(&format!("simulated-{chip}:0")).is_none());
+        }
     }
 
     #[test]
