@@ -3,8 +3,19 @@ use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_micprobe");
 
+fn micprobe() -> Command {
+    match std::env::var_os("MICPROBE_TEST_RUNNER") {
+        Some(runner) => {
+            let mut command = Command::new(runner);
+            command.arg(BIN);
+            command
+        }
+        None => Command::new(BIN),
+    }
+}
+
 fn synth(scenario: &str, seconds: &str) -> Vec<u8> {
-    let out = Command::new(BIN)
+    let out = micprobe()
         .args(["synth", "--scenario", scenario, "--seconds", seconds])
         .output()
         .unwrap();
@@ -13,7 +24,7 @@ fn synth(scenario: &str, seconds: &str) -> Vec<u8> {
 }
 
 fn analyze(input: &[u8], args: &[&str]) -> (bool, String, String) {
-    let mut child = Command::new(BIN)
+    let mut child = micprobe()
         .arg("analyze")
         .args(args)
         .stdin(Stdio::piped())
@@ -71,7 +82,7 @@ fn default_mute_reading_is_unknown_and_forwards_nothing() {
 fn dropout_and_trailing_bytes_are_reported_and_close_the_gate() {
     let mut bytes = synth("dropout", "1");
     bytes.extend_from_slice(&[0; 7]);
-    let mut child = Command::new(BIN)
+    let mut child = micprobe()
         .args(["analyze", "--sku", "ak5704", "--mute", "unmuted"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -113,7 +124,7 @@ fn bad_options_are_refused() {
 }
 
 fn mute(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(BIN).arg("mute").args(args).output().unwrap();
+    let out = micprobe().arg("mute").args(args).output().unwrap();
     (
         out.status.success(),
         String::from_utf8(out.stdout).unwrap(),

@@ -138,10 +138,10 @@ aarch64 release build under QEMU, aioesphomeapi 46.35.1, simulated time:
 | `cargo test` (52 tests) | default, x86-64 | none | no failure |
 | `noise_session_reconnect_and_concurrency` | x86-64 | none | 0 of 200 failed |
 | micprobe `cargo test` (160 tests) | x86-64 | none | no failure |
-| the same | aarch64, QEMU | none | 152 pass, 8 cannot start |
+| the same | aarch64, QEMU | none | no failure |
 | build only | armv7 release, default | none | builds |
 
-The 8 tests in `tools/micprobe/tests/cli.rs` start the aarch64 binary directly. Without `binfmt_misc`, which this container cannot register, that ends in `Exec format error`.
+For aarch64, `MICPROBE_TEST_RUNNER` names the runner for the 8 tests that start `micprobe` as a process ([mic.md](mic.md)); without it and without `binfmt_misc` those 8 fail with `Exec format error`.
 
 `cargo test -p voice-input --features simulation` covers the same without a network, with a clock the test controls: random presses at any point of a block, eight profiles each at its exact bound, controls from 251 to 600 ms, drift within and beyond the tolerance, 20 runs in a row that share no sample, doubts, overflow and stall. Eight deliberate faults in the adapter, such as a retention cut to 140 ms, a fixed offset or no rate check, each make it fail.
 
