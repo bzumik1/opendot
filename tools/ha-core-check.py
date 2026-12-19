@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 
+from aioesphomeapi import APIClient
 from homeassistant import bootstrap, runner
 from homeassistant.components import assist_pipeline
 from homeassistant.components.assist_pipeline.pipeline import (
@@ -163,6 +164,10 @@ def pipeline_runs(hass):
     return [run for runs in debug.values() for run in runs.values()]
 
 
+def new_runs(hass, known):
+    return [run for run in pipeline_runs(hass) if not any(run is old for old in known)]
+
+
 def event_names(run):
     return [str(event.type) for event in run.events]
 
@@ -232,7 +237,7 @@ async def check_entities(hass, entry):
 
 async def full_run(hass, agent, satellite, frames, label):
     calls = hass.data["opendot_test"]
-    count, runs, mark = len(calls), len(pipeline_runs(hass)), agent.mark()
+    count, runs, mark = len(calls), pipeline_runs(hass), agent.mark()
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle before the start")
     satellite.states = []
     check((await agent.command(f"start {frames}")).startswith("voice: mute off"), f"{label}: the run starts")
@@ -249,7 +254,7 @@ async def full_run(hass, agent, satellite, frames, label):
         (meta.format, meta.codec, meta.bit_rate, meta.sample_rate, meta.channel) == ("wav", "pcm", 16, 16000, 1),
         f"{label}: the STT is told 16 kHz, 16 bit, mono PCM",
     )
-    check(len(pipeline_runs(hass)) == runs + 1, f"{label}: Home Assistant ran one pipeline")
+    check(len(new_runs(hass, runs)) == 1, f"{label}: Home Assistant ran one pipeline")
     run = pipeline_runs(hass)[-1]
     names = event_names(run)
     check(
@@ -281,11 +286,11 @@ async def streaming(hass, agent, label):
 
 
 async def quiet(hass, agent, label):
-    calls, runs, mark = hass.data["opendot_test"], len(pipeline_runs(hass)), agent.mark()
+    calls, runs, mark = hass.data["opendot_test"], pipeline_runs(hass), agent.mark()
     count, size = len(calls), len(calls[-1].audio)
     await asyncio.sleep(QUIET_SECONDS)
     check(
-        (len(calls), len(calls[-1].audio), len(pipeline_runs(hass))) == (count, size, runs)
+        (len(calls), len(calls[-1].audio), len(new_runs(hass, runs))) == (count, size, 0)
         and not agent.since(mark, "requested"),
         f"{label}: no audio, STT call or pipeline run for {QUIET_SECONDS} s",
     )
@@ -320,6 +325,33 @@ async def mute_run(hass, agent, satellite, state):
     await quiet(hass, agent, label)
     check((await agent.command("mute off")).startswith("voice: mute off"), f"{label}: the owner unmutes")
     await quiet(hass, agent, f"after {label} and mute off")
+
+
+async def second_client(hass, agent, satellite, port, key):
+    label = "second client"
+    call = await streaming(hass, agent, label)
+    taken = []
+
+    async def take(*arguments):
+        taken.append(arguments)
+
+    mark = agent.mark()
+    client = APIClient("127.0.0.1", port, None, noise_psk=key)
+    await client.connect(login=True)
+    client.subscribe_voice_assistant(handle_start=take, handle_stop=take, handle_audio=take)
+    await agent.wait_for(mark, "subscription refused")
+    size = len(call.audio)
+    await until(lambda: len(call.audio) > size + 10 * FRAME_BYTES, f"{label}: Home Assistant still gets the audio")
+    await client.disconnect()
+    size = len(call.audio)
+    await until(lambda: len(call.audio) > size + 10 * FRAME_BYTES, f"{label}: also after the other client left")
+    check(not taken, f"{label}: the other client gets no request and no audio")
+    mark = agent.mark()
+    await agent.command("stop")
+    line = await agent.wait_for(mark, "aborting, stopped")
+    await until(lambda: call.outcome != "listening", f"{label}: the STT call ends after stop")
+    check_cut(call, line, label)
+    await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle")
 
 
 async def drop_by_home_assistant(hass, agent, satellite, entry):
@@ -387,6 +419,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await mute_run(hass, agent, satellite, "on")
         await mute_run(hass, agent, satellite, "unknown")
         await full_run(hass, agent, satellite, FRAMES, "run after mute")
+        await second_client(hass, agent, satellite, port, key)
+        await full_run(hass, agent, satellite, FRAMES, "run after the second client")
         await drop_by_home_assistant(hass, agent, satellite, entry)
         await full_run(hass, agent, satellite, FRAMES, "run after enabling")
         agent = await restart_agent(hass, agent, satellite, uptime, make_agent)

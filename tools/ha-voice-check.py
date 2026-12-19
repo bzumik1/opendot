@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from importlib.metadata import version
 
@@ -251,6 +252,61 @@ async def blocked_client(agent, assist):
     await full_run(agent, assist, 94)
 
 
+async def second_client(agent, assist, port, key):
+    assist.reset()
+    await agent.command("start 94")
+    await assist.received(5)
+    others = []
+    for _ in range(3):
+        client = await connect(port, key)
+        others.append(Assist(client))
+        await client.device_info()
+        await agent.wait_for("subscription refused")
+    await others.pop().client.disconnect()
+    await asyncio.wait_for(assist.ended.wait(), 15)
+    check(b"".join(assist.frames) == synthetic(94), "other clients that subscribe take nothing from a run")
+    assist.finish()
+    await agent.idle()
+    await full_run(agent, assist, 10)
+    for other in others:
+        await other.client.device_info()
+        check(not other.started.is_set() and not other.frames, "a refused client gets no request and no audio")
+        await other.client.disconnect()
+    await full_run(agent, assist, 10)
+
+
+async def dead_client(agent, port, key):
+    subscribed, hung, over = asyncio.Event(), asyncio.Event(), threading.Event()
+    notify = asyncio.get_running_loop().call_soon_threadsafe
+
+    async def hang():
+        dead = Assist(await connect(port, key))
+        await dead.client.device_info()
+        notify(subscribed.set)
+        await dead.received(5)
+        notify(hung.set)
+        over.wait()
+
+    thread = threading.Thread(target=lambda: asyncio.run(hang()), daemon=True)
+    thread.start()
+    await asyncio.wait_for(subscribed.wait(), 10)
+    await agent.command("start 900")
+    await asyncio.wait_for(hung.wait(), 10)
+    client = await connect(port, key)
+    new = Assist(client)
+    await client.device_info()
+    async with asyncio.timeout(15):
+        await agent.wait_for("the waiting client is subscribed")
+    check(" idle, " in await agent.command("status"), "a dead client loses the subscription and its run is over")
+    await asyncio.sleep(0.5)
+    await client.device_info()
+    check(not new.started.is_set() and not new.frames, "the run does not move to the waiting client")
+    await full_run(agent, new, 10)
+    over.set()
+    await asyncio.to_thread(thread.join)
+    return client, new
+
+
 async def late_answer(agent, port, key):
     client = api.make_client(port, key)
     gone = asyncio.Event()
@@ -381,6 +437,7 @@ async def suite(binary, port, directory):
         await events_cut_run(agent, assist, "VOICE_ASSISTANT_ERROR", [True])
 
         await blocked_client(agent, assist)
+        await second_client(agent, assist, port, key)
 
         for answer, stops in ((None, []), (4242, [True])):
             assist.reset()
@@ -399,6 +456,8 @@ async def suite(binary, port, directory):
         check("no Assist client" in await agent.command("start"), "unsubscribing is honoured")
         await client.disconnect()
         client, assist = await late_answer(agent, port, key)
+        await client.disconnect()
+        client, assist = await dead_client(agent, port, key)
         await reconnection(binary, port, key, key_file, agent, assist)
     finally:
         agent.stop()

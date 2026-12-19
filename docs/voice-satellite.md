@@ -80,7 +80,16 @@ The send buffer alone does not bound the first group. aioesphomeapi asks for a 2
 
 A disconnect, an unsubscribe, a timeout or a protocol error ends the run, and it does not resume: after a reconnect the client subscribes again and the next run needs a new `start`. The mute state survives a reconnect and not an agent restart.
 
-One client at a time gets the runs. A new subscription takes over from the old one, whose run is aborted. ESPHome instead refuses the second client; taking over keeps a half-open connection from blocking Home Assistant until the 90 s idle timeout. Only clients that hold the key get this far.
+### One client has the voice
+
+The first client that subscribes has the voice until it unsubscribes or its connection ends. Another client that subscribes is refused, as in ESPHome: it cannot take the voice from Home Assistant, not even for one run, and when it leaves, nothing changes for Home Assistant. The protocol has no refusal message, so only the agent's log shows it. The refused client stays connected and can use the sensor; it does not move up later and has to subscribe again once the voice is free.
+
+ESPHome refuses at once. The agent first pings the current client, because a half-open connection, for instance after Home Assistant's host lost power, would otherwise keep the voice until the 90 s idle timeout while the new connection of the same Home Assistant stays without it for good:
+
+- The current client answers: the new one is refused.
+- It does not answer within 10 s: its connection is closed and the new client is subscribed. If the current client leaves by itself while the new one waits for the result, the new one is subscribed too. If several wait, the last one counts.
+
+In no case does a run or its audio move to another client. The run of the closed connection is over, and the new client hears nothing before the next `start`. Every run has exactly one client from its request to its end, so a stop always goes to the client that got the audio.
 
 ## Privacy and memory
 
@@ -100,8 +109,8 @@ Everything ran on loopback inside a Docker container.
 
 | Layer | Covers |
 |---|---|
-| `cargo test`, module `voice` (18 tests, a `snow` client over Noise) | content and order of all frames; pacing; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; takeover; a client that stops reading; malformed messages; console; off by default |
-| `tools/ha-voice-check.py` (55 checks, real aioesphomeapi over Noise) | the same from Home Assistant's client library: the advertised features, PCM compared byte for byte with an independent generator in Python, graceful end and abort as `handle_stop` reports them, nothing for 0.5 s after stop or mute, `ReconnectLogic` across an agent restart, no key and no event text in the log |
+| `cargo test`, module `voice` (27 tests, a `snow` client over Noise) | content and order of all frames; pacing; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; a second subscriber, refused, also while several come during a run; a dead client that makes room, without its run; a client that stops reading; a client that takes audio without answering pings; late, missing, early and contradictory responses; the report of a finished answer; malformed messages; console; off by default |
+| `tools/ha-voice-check.py` (119 checks, real aioesphomeapi over Noise) | the same from Home Assistant's client library: the advertised features, PCM compared byte for byte with an independent generator in Python, graceful end and abort as `handle_stop` reports them, nothing for 0.5 s after stop or mute, `ReconnectLogic` across an agent restart, no key and no event text in the log |
 
 Results on 2026-12-19 (Debian 12 container, Rust 1.100.0, Python 3.11.2, QEMU 7.2.22, `noiseprotocol` 0.3.1):
 
@@ -136,7 +145,7 @@ Isolation: a temporary Docker network made with `--internal`, with no default ro
 
 Not covered: mDNS discovery, the web interface, playback (nothing fetches the TTS URL), a network with loss or delay.
 
-Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; the agent killed and restarted during a run. After each of these, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
+Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; a second client that subscribes during a run and leaves; the agent killed and restarted during a run. After a mute, a disabled entry and a restart, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
 
 ## Limits
 

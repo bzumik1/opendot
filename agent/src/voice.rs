@@ -164,6 +164,7 @@ pub struct Timing {
     pub lag: Duration,
     pub probe: Duration,
     pub answer: Duration,
+    pub claim: Duration,
     pub run: Duration,
 }
 
@@ -177,14 +178,20 @@ impl Default for Timing {
             lag: Duration::from_secs(1),
             probe: Duration::from_millis(500),
             answer: Duration::from_secs(1),
+            claim: Duration::from_secs(10),
             run: Duration::from_secs(32),
         }
     }
 }
 
-struct Owner {
+struct Client {
     id: u64,
     waker: Arc<UnixStream>,
+}
+
+struct Waiting {
+    client: Client,
+    since: Instant,
 }
 
 struct Probe {
@@ -196,8 +203,8 @@ struct Probe {
 struct Inner {
     next_id: u64,
     mute: Mute,
-    owner: Option<Owner>,
-    orphan: Option<u64>,
+    owner: Option<Client>,
+    waiting: Option<Waiting>,
     phase: Phase,
     source: Option<Box<dyn AudioSource>>,
     responding: bool,
@@ -303,7 +310,7 @@ impl Voice {
                 next_id: 0,
                 mute: Mute::Unknown,
                 owner: None,
-                orphan: None,
+                waiting: None,
                 phase: Phase::Idle,
                 source: None,
                 responding: false,
@@ -388,18 +395,21 @@ impl Voice {
 
     fn release(&self, id: u64, why: &str) -> bool {
         let mut inner = self.lock();
-        if inner.orphan == Some(id) {
-            inner.orphan = None;
+        if inner.waiting.as_ref().is_some_and(|w| w.client.id == id) {
+            inner.waiting = None;
         }
-        if inner.owned_by(id) {
-            inner.drop_run(why);
-            inner.responding = false;
-            inner.probe = None;
-            inner.owner = None;
-            eprintln!("voice: client gone, {why}");
-            return !mem::take(&mut inner.unanswered);
+        if !inner.owned_by(id) {
+            return true;
         }
-        true
+        inner.drop_run(why);
+        inner.responding = false;
+        inner.probe = None;
+        eprintln!("voice: client gone, {why}");
+        inner.owner = inner.waiting.take().map(|waiting| waiting.client);
+        if inner.owner.is_some() {
+            eprintln!("voice: the waiting client is subscribed");
+        }
+        !mem::take(&mut inner.unanswered)
     }
 
     fn claim(&self, id: u64, waker: &Arc<UnixStream>) {
@@ -407,19 +417,22 @@ impl Voice {
         if inner.owned_by(id) {
             return;
         }
-        if !matches!(inner.phase, Phase::Idle | Phase::Starting { .. }) {
-            inner.orphan = inner.owner.as_ref().map(|owner| owner.id);
-        }
-        inner.drop_run("another client took over");
-        inner.responding = false;
-        inner.unanswered = false;
-        inner.probe = None;
-        inner.wake();
-        inner.owner = Some(Owner {
+        let client = Client {
             id,
             waker: Arc::clone(waker),
-        });
-        eprintln!("voice: client subscribed");
+        };
+        if inner.owner.is_none() {
+            inner.owner = Some(client);
+            eprintln!("voice: client subscribed");
+            return;
+        }
+        let since = inner
+            .waiting
+            .as_ref()
+            .map_or_else(Instant::now, |w| w.since);
+        inner.waiting = Some(Waiting { client, since });
+        inner.wake();
+        eprintln!("voice: another client wants to subscribe, checking the current one");
     }
 
     fn respond(&self, id: u64, port: u64, error: bool) -> Reply {
@@ -459,11 +472,16 @@ impl Voice {
 
     fn pong(&self, id: u64) {
         let mut inner = self.lock();
-        if inner.owned_by(id)
-            && let Some(probe) = &mut inner.probe
+        if !inner.owned_by(id) {
+            return;
+        }
+        if let Some(probe) = &mut inner.probe
             && probe.sent
         {
             probe.answered = true;
+            if inner.waiting.take().is_some() {
+                eprintln!("voice: subscription refused, the current client answers");
+            }
         }
     }
 
@@ -502,13 +520,6 @@ impl Voice {
 
     pub fn step(&self, id: u64, outlet: &mut dyn Outlet) -> io::Result<Wait> {
         let mut inner = self.lock();
-        if inner.orphan == Some(id) {
-            if !outlet.writable()? {
-                return Ok(Wait::writable(Instant::now() + self.timing.drain));
-            }
-            inner.orphan = None;
-            outlet.send(RUN_REQUEST, &[])?;
-        }
         if !inner.owned_by(id) {
             return Ok(Wait::default());
         }
@@ -518,13 +529,26 @@ impl Voice {
     }
 
     fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
-        if !matches!(inner.phase, Phase::Streaming { .. }) {
+        let now = Instant::now();
+        let waiting = inner.waiting.as_ref().map(|w| w.since + self.timing.claim);
+        if waiting.is_some_and(|deadline| now >= deadline) {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "no answer while another voice client waits",
+            ));
+        }
+        let late = |probe: &Probe| !probe.answered && now >= probe.since + self.timing.answer;
+        if matches!(inner.phase, Phase::Streaming { .. }) && inner.probe.as_ref().is_some_and(late)
+        {
+            inner.abort("the client does not answer", self.timing.drain);
+        }
+        let streaming = matches!(inner.phase, Phase::Streaming { .. });
+        if !streaming && waiting.is_none() {
             return Ok(Wait::default());
         }
-        let now = Instant::now();
         let probe = match &mut inner.probe {
             Some(probe) if !probe.answered => probe,
-            Some(probe) if now < probe.since + self.timing.probe => {
+            Some(probe) if waiting.is_none() && now < probe.since + self.timing.probe => {
                 return Ok(Wait::until(probe.since + self.timing.probe));
             }
             _ => inner.probe.insert(Probe {
@@ -533,17 +557,13 @@ impl Voice {
                 answered: false,
             }),
         };
-        let deadline = probe.since + self.timing.answer;
-        if now >= deadline {
-            inner.abort("the client does not answer", self.timing.drain);
-            return Ok(Wait::default());
-        }
         if !probe.sent && outlet.writable()? {
             outlet.send(PING_REQUEST, &[])?;
             probe.sent = true;
         }
+        let answer = streaming.then_some(probe.since + self.timing.answer);
         Ok(Wait {
-            until: Some(deadline),
+            until: answer.into_iter().chain(waiting).min(),
             writable: !probe.sent,
         })
     }
@@ -821,6 +841,7 @@ mod tests {
             lag: Duration::from_secs(5),
             probe: Duration::from_millis(20),
             answer: Duration::from_secs(5),
+            claim: Duration::from_secs(5),
             run: Duration::from_secs(30),
         }
     }
@@ -1307,23 +1328,70 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_subscriber_takes_over() {
-        let (voice, addr, mut old) = ready(timing());
+    fn a_second_subscriber_neither_gets_nor_takes_the_voice() {
+        let (voice, addr, mut first) = ready(timing());
+        for act in [Voice::stop, |voice: &Voice| voice.set_mute(Mute::On)] {
+            let mut others: Vec<_> = (0..3).map(|_| connect(addr)).collect();
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut first);
+            for other in &mut others {
+                subscribe(other, 4);
+                let seen = voice.status().sent;
+                while voice.status().sent < seen + 10 {
+                    assert!(audio(&first.expect(AUDIO)).is_some());
+                }
+            }
+            act(&voice);
+            let mut aborts = 0;
+            while aborts == 0 {
+                let (kind, payload) = first.receive().unwrap();
+                aborts += u32::from(kind == RUN_REQUEST && payload.is_empty());
+            }
+            expect_silence(&mut first);
+            event(&mut first, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            voice.set_mute(Mute::Off);
+            others.iter_mut().for_each(expect_silence);
+            drop(others.pop());
+            full_run(&voice, &mut first, 5);
+            others.iter_mut().for_each(expect_silence);
+        }
+    }
+
+    #[test]
+    fn a_refused_subscriber_is_not_promoted_later() {
+        let (voice, addr, mut first) = ready(timing());
+        let mut second = connect(addr);
+        subscribe(&mut second, 4);
+        sync(&mut first);
+        sync(&mut first);
         voice.start(MAX_FRAMES).unwrap();
-        accept(&mut old);
-        old.expect(AUDIO);
+        accept(&mut first);
+        first.expect(AUDIO);
+        drop(first);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.start(1), Err(Refused::NoClient));
+        expect_silence(&mut second);
+        subscribe(&mut second, 4);
+        expect_silence(&mut second);
+        full_run(&voice, &mut second, 2);
+    }
+
+    #[test]
+    fn a_dead_client_makes_room_without_its_run() {
+        let mut short = timing();
+        short.claim = Duration::from_millis(300);
+        let (voice, addr, mut dead) = ready(short);
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut dead);
+        dead.answers_pings = false;
         let mut new = connect(addr);
         subscribe(&mut new, 4);
-        while old.receive().unwrap().0 != RUN_REQUEST {}
-        expect_silence(&mut old);
+        assert_eq!(voice.status().phase, "streaming");
+        while dead.receive().is_some() {}
+        wait_phase(&voice, "idle");
+        assert!(voice.status().subscribed);
         expect_silence(&mut new);
-        old.send(SUBSCRIBE_REQUEST as u16, &[]);
-        event(&mut old, EVENT_RUN_END);
-        sync(&mut old);
-        full_run(&voice, &mut new, 5);
-        expect_silence(&mut old);
-        drop(old);
-        thread::sleep(Duration::from_millis(50));
         full_run(&voice, &mut new, 5);
     }
 
