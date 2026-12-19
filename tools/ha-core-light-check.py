@@ -1,8 +1,11 @@
 import argparse
+import array
 import asyncio
 import importlib.util
 import pathlib
 import struct
+import subprocess
+import sys
 
 import numpy as np
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
@@ -17,6 +20,8 @@ core, check, say = wired.core, wired.check, wired.say
 LAMP = "light.test_lamp"
 LAMPS = ("test_lamp", "other_lamp", "private_lamp")
 PAUSE = 12000
+REMOTE = "turn on other lamp"
+REPLY = "Turned on the light"
 
 
 def configuration():
@@ -53,13 +58,24 @@ def score(audio, template):
 
 def recognize(audio):
     scores = sorted(((score(audio, clip), text) for text, clip in commands.items()), reverse=True)
-    (best, text), (other, _) = scores
+    (best, text), (other, _) = scores[:2]
     say(f"best candidate {text} score={best:.3f} other={other:.3f} samples={len(audio) // 2}")
     return text if best >= 0.8 and best - other > 0.15 else None
 
 
+def no_reply(place, label):
+    check(not place.heard() and place.player.capture.size == place.size, f"{label}: no playback")
+    check(len(answers.reports) == place.count, f"{label}: no finished message")
+
+
 async def scenario(hass, binary, key_file, key, wrong_key):
     port = core.free_port()
+    observer = core.Satellite
+    if args.answers:
+        answers.watch_reports()
+        hass.data["opendot_test_replies"] = replies
+        core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
+        core.Satellite = answers.Satellite
     agent = core.Agent(binary, port, str(key_file))
     try:
         hass.data["opendot_test_recognize"] = recognize
@@ -82,7 +98,14 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await hass.async_block_till_done()
         check(all(hass.states.is_state(f"light.{name}", STATE_OFF) for name in LAMPS), "all lamps start off")
         await core.quiet_start(hass, agent)
-        lamp, remote, private = (core.Satellite(hass, f"light.{name}") for name in LAMPS)
+        if args.answers:
+            items = entity_registry.async_entries_for_config_entry(entities, entry.entry_id)
+            [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
+            player = satellite.player = answers.announcer.Announcer(hass, entity_id, capture)
+            await player.level(100)
+            place = answers.Place(hass, agent, satellite, player)
+            place.begin()
+        lamp, remote, private = (observer(hass, f"light.{name}") for name in LAMPS)
         calls = hass.data["opendot_test"]
         await wired.until_open(agent)
         await asyncio.sleep(2)
@@ -93,11 +116,17 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         check(not agent.since(mark, "wake: heard") and not calls and not core.pipeline_runs(hass),
               "the command without a wake phrase starts nothing")
         check(not lamp.states, "the lamp stays off without a wake phrase")
+        if args.answers:
+            no_reply(place, "no wake phrase")
         for number, text in enumerate((None, *commands), 2):
             await wired.until_open(agent)
             await asyncio.sleep(2)
             mark, runs = agent.mark(), core.pipeline_runs(hass)
             previous = len(calls)
+            if args.answers:
+                place.begin()
+            if text == REMOTE:
+                check(not remote.states, "local commands leave the other room unchanged")
             await agent.command(f"say {number}")
             [first] = await wired.logged(agent, mark, r"input: speaking from frame (\d+)")
             await agent.wait_for(mark, 'wake: heard "Okay Nabu"')
@@ -121,6 +150,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             if text is None:
                 check("error" in data and "intent-start" not in data, "unrecognized audio stops before intent")
                 check(not lamp.states, "unrecognized audio leaves the lamp off")
+                if args.answers:
+                    no_reply(place, "unrecognized command")
                 continue
             check([name for name in core.event_names(fresh[0]) if name not in core.OPTIONAL_STAGES] == core.STAGES,
                   "complete pipeline from speech to response")
@@ -128,9 +159,24 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             answer = data["intent-end"]["intent_output"]["response"]
             say("intent", answer["response_type"])
             check(answer["response_type"] == "action_done", "Home Assistant accepts the intent")
-            state = text.split()[-1]
-            await core.until(lambda: hass.states.is_state(LAMP, state), f"test lamp turns {state}")
-        check(not remote.states, "the lamp in the other room never changes")
+            distant = text == REMOTE
+            state = "on" if distant else text.split()[-1]
+            target = "light.other_lamp" if distant else LAMP
+            await core.until(lambda: hass.states.is_state(target, state), f"{target} turns {state}")
+            if args.answers:
+                phrase = REPLY if distant else f"Turned {state} the lights"
+                say("response", answer["speech"]["plain"]["speech"])
+                check(answer["speech"]["plain"]["speech"] == data["tts-start"]["tts_input"] == phrase,
+                      f"{text}: Assist supplies the correct text")
+                await place.reported(True, text)
+                check(satellite.states == answers.WHOLE, f"{text}: one complete satellite cycle")
+                check(len(place.heard()) == 1, f"{text}: one reply")
+                await place.exact(array.array("h", replies[phrase] if distant else chime), text)
+        if args.answers:
+            check(answers.reports == [True, True, True], "only successful commands report playback")
+            check(remote.states == [STATE_ON], "the remote lamp turns on once")
+        else:
+            check(not remote.states, "the lamp in the other room never changes")
         check(not private.states, "the unexposed lamp never changes")
         check(lamp.states == [STATE_ON, STATE_OFF], "exactly one on and one off transition")
     finally:
@@ -145,11 +191,29 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("recordings", type=pathlib.Path)
     parser.add_argument("--source", choices=wired.CLOCKS, default="simulated-ul9")
+    parser.add_argument("--answers", action="store_true")
     args = parser.parse_args()
     word = (args.recordings / "word.pcm").read_bytes()
     commands = {f"lights {name}": (args.recordings / f"{name}.pcm").read_bytes() for name in ("on", "off")}
     core.Agent.source = args.source
     core.Agent.options = ["--wake-word", args.model]
+    if args.answers:
+        sys.modules["ha_core_check"] = core
+        answers = wired.load("ha-core-answer-check")
+        from homeassistant.components.assist_pipeline.const import ACKNOWLEDGE_PATH
+
+        commands[REMOTE] = (args.recordings / "remote.pcm").read_bytes()
+        replies = {REPLY: (args.recordings / "spoken.pcm").read_bytes()}
+        chime = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(ACKNOWLEDGE_PATH), "-ar", "48000", "-ac", "1", "-f", "s16le", "-"
+        ], timeout=10)
+        if any(len(clip) % 2 or not any(clip) for clip in (chime, replies[REPLY])) or chime == replies[REPLY]:
+            parser.error("expected a distinct non-silent S16_LE reply")
+        capture = answers.audio.Capture("/tmp/light-output")
+        core.Agent.options += [
+            "--output", "simulated", "--announce-capture", str(capture.path),
+            "--announce-source", answers.SPEECH, "--announce-source", answers.MEDIA,
+        ]
     on = commands["lights on"]
     unknown = np.frombuffer(on, dtype="<i2")[::-1].tobytes()
     clips = [on, *(word + bytes(2 * PAUSE) + audio for audio in (unknown, *commands.values()))]

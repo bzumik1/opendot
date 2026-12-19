@@ -236,7 +236,7 @@ Result on 2026-12-19, x86-64 debug build: PASS, 169 checks, one run with the age
 
 `tools/ha-core-light-check.py` runs the static x86-64 agent with generated UL9 audio and the pinned [Okay Nabu model](wake-word.md#engine-and-models). The Linux container runs with no network adapter except loopback. Home Assistant Core uses the ESPHome integration over Noise and its built-in conversation agent. The satellite and two template lights are in the same area. Only one of those lights is exposed to Assist. Another exposed light is in a separate area. Each light has its own input boolean for state. Only the exposed light in the satellite's room should turn on and then off.
 
-The test STT takes up to two seconds of incoming PCM and compares it with the two command recordings by normalized cross-correlation. It returns the best phrase only for a score of at least 0.8 and a lead above 0.15. The matcher gets audio alone. It uses the same clips that drive the microphone simulation, so it tests transport and command selection for two known recordings. It cannot transcribe arbitrary speech. The TTS remains a silent fixture.
+The test STT takes up to two seconds of incoming PCM and compares it with the two command recordings by normalized cross-correlation. It returns the best phrase only for a score of at least 0.8 and a lead above 0.15. The matcher gets audio alone. It uses the same clips that drive the microphone simulation, so it tests transport and command selection for two known recordings. It cannot transcribe arbitrary speech. The input-only modes use a silent TTS fixture. Home Assistant can still substitute a built-in acknowledgement for the spoken reply.
 
 The test sends “lights on” alone first. It must start no pipeline. A wake phrase followed by a reversed command must stop before intent handling. Then “Okay Nabu” followed by “lights on” and “lights off” in separate runs must produce the expected transcripts, completed actions and exactly two state changes. The test compares each STT sample with a separate reconstruction of the simulated microphone and checks the wake phrase ended before the transmitted audio began. This run is separate from the [ARM64 virtual sound card test](voice-input.md#wake-phrase-and-command-on-the-guest-clock).
 
@@ -255,6 +255,29 @@ for mode in wake-light:stepped wake-light; do
     tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
 done
 ```
+
+### What the satellite plays after controlling a light
+
+Build the same static x86-64 agent with both `simulated-voice-input` and `announce`. Keep the three clips above and add two more. The test STT now matches three commands. The test TTS accepts only “Turned on the light” and returns the prepared speech as a WAV file.
+
+```sh
+flite -voice slt -t "turn on other lamp" -o local/light-clips/remote.wav
+flite -voice slt -t "Turned on the light" -o local/light-clips/spoken.wav
+for name in remote spoken; do
+    rate=16000
+    if [ "$name" = spoken ]; then rate=48000; fi
+    sox -R "local/light-clips/$name.wav" -r "$rate" -c 1 -b 16 -t raw "local/light-clips/$name.pcm" gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+done
+for mode in wake-light-answer:stepped wake-light-answer; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
+done
+```
+
+For both local actions, the pipeline supplies response text but substitutes its own acknowledgement sound. The test decodes the pinned Core image's `acknowledge.mp3` separately with FFmpeg. The final command explicitly names the exposed lamp in the other room. Only that lamp should turn on, and this time Assist should send speech.
+
+The check compares each 48 kHz mono sample at the simulated output at full volume. Each action must produce one playback and one successful completion report, with the last sample delivered by the time the satellite returns to idle. The command without a wake phrase and the reversed command must produce neither playback nor a report. This checks software output only. It cannot measure speaker volume, acoustic feedback or microphone isolation.
+
+On 2026-12-19 with Core 2026.12.2, both clock modes passed 130 checks each. Each local acknowledgement contained 76,487 samples and the remote reply contained 38,316. Replacing the spoken samples with equal-length silence in the test TTS failed the sample comparison for the remote lamp.
 
 ### A stalled connection with Home Assistant
 

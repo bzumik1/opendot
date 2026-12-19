@@ -39,6 +39,11 @@ class TestTextToSpeech(TextToSpeechEntity):
     _attr_supported_languages = ["en"]
 
     async def async_get_tts_audio(self, message, language, options):
+        replies = self.hass.data.get("opendot_test_replies")
+        if replies is not None:
+            if message not in replies:
+                raise HomeAssistantError("unexpected light response")
+            return "wav", recording(48000, replies[message])
         answer = self.hass.data.get("opendot_test_answer")
         if answer and not message.startswith("tone "):
             message, delay = answer
