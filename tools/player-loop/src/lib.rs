@@ -507,7 +507,7 @@ struct Observed {
     stopped: Option<u64>,
     timed_out: bool,
     cancelled: bool,
-    quiet: bool,
+    closed: bool,
     released: bool,
     begins: u64,
     frames_in: u64,
@@ -558,7 +558,7 @@ impl Observed {
         let input = (self.bytes / 2) as u64;
         expect(!self.cancelled, "cancelled by a signal");
         expect(!self.timed_out, "the run timed out");
-        expect(self.quiet, "the player did not become quiet");
+        expect(self.closed, "the player did not close cleanly");
         expect(self.released, "the PCM was not released");
         expect(self.report.halt.is_none(), "the halt failed");
         expect(self.errno.is_none(), "an ALSA call failed");
@@ -759,7 +759,7 @@ pub fn session<P: Pcm + Send + 'static>(
         }
     }
     player.close();
-    let quiet = until(QUIET_LIMIT, || player.quiet());
+    let closed = player.wait_closed(Instant::now() + QUIET_LIMIT);
     drop(player);
     let released = until(RELEASE_LIMIT, || released.load(Ordering::SeqCst));
     if mode == Mode::PairDelay {
@@ -775,7 +775,7 @@ pub fn session<P: Pcm + Send + 'static>(
         stopped,
         timed_out,
         cancelled,
-        quiet,
+        closed,
         released,
         begins: stats.begins.load(Ordering::SeqCst),
         frames_in: stats.frames.load(Ordering::SeqCst),

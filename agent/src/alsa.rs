@@ -1321,7 +1321,8 @@ mod tests {
         (Box::new(capture), report)
     }
 
-    const STACKS: [fn(&Arc<Mutex<Fake>>) -> Stack; 2] = [stack, captured];
+    type StackBuilder = fn(&Arc<Mutex<Fake>>) -> Stack;
+    const STACKS: [StackBuilder; 2] = [stack, captured];
 
     fn feed(player: &mut dyn Sink, cancel: &AtomicBool) {
         player.begin(MONO);
