@@ -34,7 +34,14 @@ impl FrontEnd {
     }
 
     pub fn discard(&mut self) {
-        self.mic_dec.iter_mut().for_each(Decimator::reset);
+        self.mic_dec.iter_mut().for_each(Decimator::clear_history);
+    }
+
+    pub fn restart(&mut self) {
+        self.mic_dec
+            .iter_mut()
+            .chain(&mut self.ref_dec)
+            .for_each(Decimator::restart);
     }
 
     pub fn empty(&self) -> Output {
@@ -115,13 +122,13 @@ impl Pipeline {
 
     pub fn xrun(&mut self) {
         self.gate.xrun();
-        self.front.discard();
+        self.front.restart();
         self.closures = self.gate.closures();
     }
 
     pub fn fault(&mut self) {
         self.gate.fault();
-        self.front.discard();
+        self.front.restart();
         self.closures = self.gate.closures();
     }
 

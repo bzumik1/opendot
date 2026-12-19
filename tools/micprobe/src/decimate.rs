@@ -74,9 +74,17 @@ impl Decimator {
         Some(Decimator::new(taps, (input_rate / voice) as usize))
     }
 
-    pub fn reset(&mut self) {
-        self.history.iter_mut().for_each(|v| *v = 0.0);
+    pub fn clear_history(&mut self) {
+        self.history.fill(0.0);
+    }
+
+    pub fn restart(&mut self) {
+        self.clear_history();
         self.count = 0;
+    }
+
+    pub fn phase(&self) -> usize {
+        (self.count % self.factor as u64) as usize
     }
 
     pub fn factor(&self) -> usize {
