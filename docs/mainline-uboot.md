@@ -1439,7 +1439,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`;
   - `opendot,el = <EL>` and `opendot,cntfrq = <Hz>`, the exception level U-Boot ran at and its `CNTFRQ_EL0` (section 3.11; also in `phase3-ram-linux`).
-  - **Required, not implemented:** `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs. Linux cannot commit a trial without it ([`bootctl`](bootctl.md), "Identity of the running system"). The contract:
+  - **Required, implemented in commit `63a902e` (branch `claude/fit-boot-selection`), not merged here and not deployed:** `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs. That commit reports sandbox tests only; its time on the Cortex-A53 and the feeding of the MT8519 watchdog meanwhile are not shown. Linux cannot commit a trial without it ([`bootctl`](bootctl.md), "Identity of the running system"). The contract:
     - 32 raw bytes over the first `fdt_totalsize(fit)` bytes of the copy in RAM that was checked and is booted, taken after E9 accepted it and before `bootm` changes anything; never a second read of `boot_X`;
     - the FIT keeps all its data inside `fdt_totalsize`; U-Boot refuses one with external data, because the hash would not cover it;
     - the hash is of the whole FIT, so the configuration that boots must be the one that was verified;

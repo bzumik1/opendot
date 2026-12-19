@@ -8,7 +8,7 @@ Home Assistant starts an update or a rollback and shows its state. A separate co
 
 | Part | What it does |
 |---|---|
-| `custom_components/opendot_ota/` | Home Assistant integration: one update entity per registered device, three services. It holds no update state of its own |
+| `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
 | `ota-sim/` (`opendot-ota-sim`) | Test devices: `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
 | `tools/ha-ota-check.sh`, `.py` | The test with real Home Assistant Core |
@@ -56,6 +56,21 @@ An install, rollback, retry or abandon is refused unless all of this holds:
 
 The price is that an automation cannot update a device, even one written by an administrator. A call to the HTTP or WebSocket API with an administrator's long-lived token looks the same as a click and is accepted, so a voice bridge outside Home Assistant that holds such a token is not stopped.
 
+## When the controller does not answer
+
+The update entity is then `unavailable`, as Home Assistant expects of an entity that cannot be reached. A request ends in one of two errors, which are never mixed up:
+
+| Error | Meaning | What the operator does |
+|---|---|---|
+| `request_not_sent` | The request never left Home Assistant, or the controller answers again and does not know it. Nothing was started | Repeats it when the device is available, if it is still wanted. Nothing is repeated by itself |
+| `outcome_unknown` | The request was sent, or accepted, and the controller then stopped answering (30 s after acceptance). It may have been carried out | Does not repeat it. When the controller answers, the integration asks for the result of the same request id |
+
+Both are raised to the caller, shown as a warning in Repairs, and shown by the sensor `Last request` (`ok`, `request_not_sent`, `outcome_unknown`), which stays available while the controller is down. The reports survive a restart of Home Assistant. Those of `request_not_sent` are closed in Repairs or by the next request for the device that the controller answers; there is one per device, for the latest request. Those of `outcome_unknown` disappear when the controller knows the request; when it still does not 10 s after the report, it becomes `request_not_sent`. Looking up a result only reads, so it cannot start a second trial.
+
+**`update.install` on an unavailable entity still reports success.** Home Assistant Core drops unavailable entities from a service call before any code of the integration runs (`homeassistant/helpers/service.py`), writes a line in its log and returns success. The integration does not patch this. It listens for the call and reports the skipped install in Repairs and in the sensor. The services of the integration itself do raise `request_not_sent`, because it resolves their targets first.
+
+The report is made only for a direct call of an administrator. An install from an automation, a script or an assistant is refused anyway ("No voice"), so when Home Assistant skips it, only its log says so.
+
 ## States and errors
 
 The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `rollback_version`, `blocked_versions`, `last_operation`, `last_version`, `last_error`, `reachable`, `reverted`, the slot, the boot reason and whether the running system is committed.
@@ -68,7 +83,8 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Device silent before the trial | `device_silent` after the preparation limit; the build is not blocked |
 | Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
 | Answer lost between any two parts | The same request is asked again; one trial only |
-| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job |
+| Controller does not answer | `request_not_sent` or `outcome_unknown`, see above |
+| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job. A waiting call goes on if the controller is back within 30 s |
 | Home Assistant restarted | The job goes on in the controller and is shown again. The waiting call is lost, its result is in `last_error` |
 | Request longer than 15 minutes | The call ends with `still_open`, the job goes on |
 | Committed build falls back later | `reverted`, and the build is blocked |
@@ -95,7 +111,7 @@ bin=$PWD/target/x86_64-unknown-linux-gnu/release
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim all
 ```
 
-The last argument is `checks` (states and errors), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
+The last argument is `checks` (states and errors), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
 
 By hand, with the binaries above on the `PATH` (a new empty `lab`; `HA` is the configuration directory of a test Home Assistant with the integration copied to `HA/custom_components/`):
 
@@ -114,8 +130,10 @@ Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab`
 
 One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script):
 
-- 135 checks passed before the restart of Home Assistant and 11 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
-- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
+- 211 checks passed before the restart of Home Assistant and 19 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
+- They also cover a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
+- The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
+- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 38 s.
 
 These rounds move small files between simulated slots. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
 
@@ -123,10 +141,13 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 
 ## Remaining limitations
 
-- **No real device.** The transport, the image writer, `/dev/ubi*` and `opendot,fit-sha256` from U-Boot are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). Without the last one no real trial can be confirmed, by design. The simulator "installs" a build by writing its identity, so no image is transferred.
+- **No real device.** The transport, the image writer and `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design. The simulator "installs" a build by writing its identity, so no image is transferred.
 - **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing, no signed release manifest and no replacement of a key.
 - **Recovery.** `confirm_recovery` and `adopt_running` are not reachable from Home Assistant. A device that runs its fallback refuses updates with `device_not_committed`.
 - **Place.** The controller must run on the same machine as Home Assistant, as the same user and with a shared configuration directory. It is not packaged as an add-on or a service, and where it finally runs is not decided.
-- **Unavailable entity.** Home Assistant skips a service call to an unavailable entity without an error, so a call while the controller is down does nothing and says nothing.
+- **Unavailable entity.** `update.install` while the controller is down reports success to its caller, and only Repairs, the sensor and Home Assistant's log say that nothing was sent (see "When the controller does not answer"). A client that looks only at the answer of the call is misled.
+- **Controller down when Home Assistant starts.** The integration is not loaded until the controller answers, so the sensor is unavailable too. Repairs and the errors of the services work.
+- **Home Assistant killed while it sends.** A request cut off in those seconds leaves no report. The controller still has it if it arrived, and the entity shows the job.
+- **Targets.** Home Assistant leaves update entities out of a device or area target, available or not, so such an install does nothing and is not reported. An entity, a label or `all` works.
 - **Language.** The texts are only in English.
 - **CI** runs the Rust tests but not the Home Assistant test, which needs the image.

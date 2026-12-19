@@ -62,7 +62,7 @@ Three sources, each naming something the others cannot:
 | Source | Item | Why it can be believed |
 |---|---|---|
 | U-Boot, `/chosen` | slot, boot reason, trial, fail count, record `seq` | U-Boot decided them; the DTB is only a carrier |
-| U-Boot, `/chosen/opendot,fit-sha256` | SHA-256 of the FIT, so of kernel, initramfs and DTB together | U-Boot hashes what it boots. **Does not exist yet**, see below |
+| U-Boot, `/chosen/opendot,fit-sha256` | SHA-256 of the FIT, so of kernel, initramfs and DTB together | U-Boot hashes what it boots. **Implemented in `63a902e`, not deployed**, see below |
 | stage 1, `/etc/opendot/running-system` | length and SHA-256 of the SquashFS | stage 1 hashed the volume against the manifest inside its own kernel before the mount ([Buildroot](buildroot.md), "System binding") |
 | kernel | `boot_id` | random for each boot |
 
@@ -72,7 +72,7 @@ Three sources, each naming something the others cannot:
 
 **No circular dependency.** SquashFS, then its manifest in the initramfs, then the `Image`, then the FIT, then the FIT's hash. No step needs a later one: the FIT hash is in none of the files, it is measured at boot and listed beside the FIT in the update. That is also why stage 1 cannot supply it: a kernel cannot contain the hash of the FIT that contains it.
 
-**What U-Boot must hand over.** `opendot,fit-sha256` is specified in `docs/mainline-uboot.md` section 5.6; no U-Boot code sets it. Until then `RunningSystem::read` ends in `NoFitIdentity` on every device, and `commit_trial`, `adopt_running` and `recreate` cannot be called. That is intended: nothing commits without proof. `repair`, `begin_update`, `mark_installed` and `authorize_trial` need only `BootInfo`.
+**What U-Boot must hand over.** `opendot,fit-sha256` is specified in `docs/mainline-uboot.md` section 5.6. Commit `63a902e` (branch `claude/fit-boot-selection`) already implements it in `opendot_boot`, but it is not merged here and runs on no device. Until it is deployed, `RunningSystem::read` ends in `NoFitIdentity` on every device, and `commit_trial`, `adopt_running` and `recreate` cannot be called. That is intended: nothing commits without proof. `repair`, `begin_update`, `mark_installed` and `authorize_trial` need only `BootInfo`.
 
 **What it does not prove.** Root on the running system can write the stage 1 file and lie to the updater. The identity is measured by verified code (U-Boot, stage 1) but reported by the system under trial, and the device key lies in storage that the same system can read; there is no hardware root of trust and no attestation. So it catches a mix-up, a wrong pair, a stale or foreign answer, not a malicious image: keeping those out is the job of the FIT signature (PR #24), without which whoever writes `boot_X` also chooses the manifest.
 
@@ -234,7 +234,7 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 ## Open dependencies
 
 - **Real backend:** a `RecordStore` on `/dev/ubi0_N` for `cache` (`UBI_IOCEBCH` with `{lnum, 4096, dtype}`, one 4096-byte `write()`, readback by `read()`; never `bytes` 0, which is not atomic in UBI; a read-only UBI after a write error reported as `IoError::ReadOnly`), its own review, and `cache` attached read-write, which today's read-only UBI (`docs/buildroot.md`) does not allow. The claim of `cache` (Q3) is still open.
-- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
+- **FIT identity from U-Boot:** deploying `opendot,fit-sha256` (section 5.6), which commit `63a902e` (branch `claude/fit-boot-selection`) implements and which runs on no device yet, with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
 - **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
 - **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
 - **Transport and callers:** `ota/` runs `Controller` for simulated devices and takes requests from Home Assistant, with `allow_retry` and `abandon` for the operator ([ota-home-assistant.md](ota-home-assistant.md)). Nothing carries the three messages to a real device yet, no process runs `Confirmer` on one, and where the controller finally runs is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `confirm_recovery` still needs an operator's interface. The remote side also sets `R` (section 5.5) separately.
