@@ -23,7 +23,7 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=-crt
 cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path tools/player-loop/Cargo.toml
 ```
 
-The executable is under `$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/`. It requires the same loader and shared libraries as the raw lab. Only the lab tools include `loopback-pcm.rs`. Its `Device` can move between threads because one owner holds the PCM and status pointers, no pointer escapes, and the player serializes all sink calls with a mutex. The lab waits for both worker quiescence and destruction of the sink. It checks close errors after release.
+The executable is under `$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/`. It requires the same loader and shared libraries as the raw lab. Only the lab tools include `loopback-pcm.rs`. Its `Device` can move between threads because one owner holds the PCM and status pointers, no pointer escapes, and the player serializes all sink calls with a mutex. The lab waits for playback workers to join and for destruction of the sink. It checks close errors after release.
 
 Feed 0.5 to 3 seconds of mono 48 kHz S16_LE on stdin. The lab serves the input as WAV on a temporary IPv4 loopback port. Volume is 100 percent, unmuted. For capture, start `arecord` on `hw:0,1` with fatal errors, raw interleaved stereo S16_LE at 96 kHz, period 960 and buffer 7680. Allow 200 ms before playback and leave time for silence afterwards. The lab uses `hw:0,0`. Success means the expected outcome for that mode, including expected refusals. Plain media results are inferred from the sink counters and checked against the worker log. The pair also has a speech completion ticket.
 
@@ -54,4 +54,18 @@ The separate lab passed 17 host integration tests with fake PCM. With Rust 1.100
 
 Home Assistant Core 2026.12.2 passed 261 answer checks, 237 announcement checks, 173 simulated DL2 checks and 29 control checks. HTTPS passed 159 checks with the ARM64 agent and again with the static agent extracted from the optional image. These runs used software output. The HTTPS system image was 7127040 bytes. The binding rejected mismatched systems. All 15 FIT configurations verified with a disposable signing key. Rebuilding the default profile restored the original kernel and system byte for byte.
 
-Real microphone isolation, acoustic tail, driver timing and physical stop behaviour remain open. A failed halt is latched in the sink, but worker quiescence alone cannot prove silence after that failure. Keep physical duplex disabled until the voice gate can distinguish this condition and the hardware has been measured.
+## Output failure and shutdown
+
+Revision `5ae3b9e` separates playback activity, worker quiescence and output health. A driver that cannot confirm a halt prevents further playback and capture for the lifetime of the process. The agent logs the failure once. A signal still requests cancellation immediately. A clean exit now requires both a healthy output and joined playback workers.
+
+For a negative control a temporary lab build performed the real loopback drop, then returned EIO and attempted a second play in the same process. This tests the reported failure, not a physically stuck PCM. On `bf4c816` the replacement made a second HTTP request in all three trials. With the fix all three had one request, a refusal before the second fetch, a failed shutdown result and a closed playback PCM. No fault injection option ships. With a normal drop, all 20 captures contained an exact prefix of the interrupted stream followed by silence and all 384000 bytes of the second clip. The unmodified lab passed all six modes in the guest.
+
+A separate process test sent SIGINT and SIGTERM during software playback, with and without a cue and with and without synthetic voice input. The earlier agent exited successfully without logging completion in all eight cases. The new agent logged one stopped worker before exit in all eight cases (7 to 8 ms), and in 16 further cases with a silent server or a stalled body (7 to 32 ms). All exited with status zero. These timings are observations on the test host.
+
+The host agent passed 423 all-feature tests including the opt-in cases. The separate lab passed 17 host tests. Under ARM64 user emulation 295 selected agent tests passed. The full workspace run with umask 022 passed 728 tests. The four ignored cases passed separately, three in the 423-test invocation and the wake word reference comparison with the local models. An earlier run under umask 077 reproduced the [known supervisor report mode difference](ubi-current-results.md). The report had mode 0400 and the test expects 0444.
+
+The two incremental ARM64 image builds produced 6647808 bytes of SquashFS by default and 7131136 bytes with HTTPS. Each accepted its own system and rejected the other system and the stock loader policy. All 15 FIT configurations per build verified with disposable test keys. Both extracted agents exited cleanly on SIGINT and SIGTERM while idle. The HTTPS build also passed all 24 active signal cases under ARM64 user emulation (7 to 32 ms) and 159 HTTPS checks with Home Assistant Core 2026.12.2.
+
+The separate Home Assistant shutdown suite passed 329 checks with the static x86 agent. During simulated disconnects the log contained four ConnectionNotEstablishedAPIError traces, also present on the previous build. The fixture reconnected and completed the final run.
+
+A failed halt is simulated here. Nothing in this test measures acoustic silence, amplifier behaviour, real microphone isolation or board timing. The shipped agent still uses software output.
