@@ -176,6 +176,8 @@ for tool in aarch64-linux-gcc aarch64-linux-ar; do
 done
 printf 'BR2_TARGET_GENERIC_HOSTNAME="testhost"\n' > "$WORK/br2-config"
 
+LICENSE_NAMES="Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL-3.0-or-later ISC LLVM-exception MIT NCSA OFL-1.1 Unicode-3.0"
+
 mkdir -p "$WORK/opendot/tools" "$WORK/opendot/agent/licenses"
 cat > "$WORK/opendot/tools/agent-notices.py" <<'STUB'
 import os
@@ -202,8 +204,10 @@ sed -i "s#@WORK@#$WORK#g" "$WORK/opendot/tools/agent-notices.py"
 echo "musl stub copyright" > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
 mkdir -p "$WORK/sysroot/share/doc/rust/licenses"
 echo "rust stub copyright" > "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html"
-echo "licence a" > "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt"
-echo "licence b" > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+for name in $LICENSE_NAMES; do
+	echo "licence $name" > "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+done
+echo "licence extra" > "$WORK/sysroot/share/doc/rust/licenses/EXTRA-LICENSE.txt"
 echo "not a licence" > "$WORK/sysroot/share/doc/rust/licenses/README.md"
 
 KEEP_TARGET=
@@ -334,9 +338,13 @@ check '[ "$(cat "$WORK/rustc.args")" = "$(printf "%s\n%s" --print sysroot)" ] &&
 check '! grep -q "^CFLAGS=\|^CC=\|^CARGO_BUILD_TARGET=" "$WORK/rustc.env" && grep -q "^HOME=$WORK/home$" "$WORK/rustc.env"' "notices: rustc runs under env -i with the cargo environment"
 check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "notices: crates.txt is installed from the generator output"
 check 'cmp -s "$WORK/opendot/agent/licenses/musl-COPYRIGHT" "$WORK/target/$NOTICE_DIR/musl-COPYRIGHT" && cmp -s "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/target/$NOTICE_DIR/COPYRIGHT-library.html"' "notices: musl and Rust library copyright files are installed"
-check 'cmp -s "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt" && cmp -s "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/B-LICENSE.txt" && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/README.md" ]' "notices: only the licenses/*.txt files are installed"
-check '[ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 5 ]' "notices: exactly five files are installed"
-modes=$(for f in crates.txt musl-COPYRIGHT COPYRIGHT-library.html licenses/A-LICENSE.txt licenses/B-LICENSE.txt; do stat -c %a "$WORK/target/$NOTICE_DIR/$f"; done | sort -u)
+all_installed=1
+for name in $LICENSE_NAMES EXTRA-LICENSE; do
+	cmp -s "$WORK/sysroot/share/doc/rust/licenses/$name.txt" "$WORK/target/$NOTICE_DIR/licenses/$name.txt" || all_installed=0
+done
+check '[ "$all_installed" = 1 ] && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/README.md" ]' "notices: all twelve required licence texts and the extra *.txt are installed, README.md is not"
+check '[ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 16 ]' "notices: exactly sixteen files are installed"
+modes=$(for f in crates.txt musl-COPYRIGHT COPYRIGHT-library.html licenses/Apache-2.0.txt licenses/Unicode-3.0.txt licenses/EXTRA-LICENSE.txt; do stat -c %a "$WORK/target/$NOTICE_DIR/$f"; done | sort -u)
 check '[ "$modes" = 644 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR")" = 755 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR/licenses")" = 755 ]' "notices: files are 0644 and directories 0755"
 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
@@ -348,7 +356,7 @@ mkdir -p "$WORK/target/$NOTICE_DIR/licenses" "$WORK/target/$NOTICE_DIR/keepdir"
 echo old > "$WORK/target/$NOTICE_DIR/crates.txt"
 echo old > "$WORK/target/$NOTICE_DIR/STALE-TOP"
 echo old > "$WORK/target/$NOTICE_DIR/licenses/STALE-LICENSE.txt"
-echo old > "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt"
+echo old > "$WORK/target/$NOTICE_DIR/licenses/Apache-2.0.txt"
 ln -s /nonexistent "$WORK/target/$NOTICE_DIR/stale-link"
 echo keep > "$WORK/target/$NOTICE_DIR/keepdir/file"
 echo keep > "$WORK/target/usr/share/licenses/other-package"
@@ -357,7 +365,7 @@ post_default
 status=$?
 KEEP_TARGET=
 check 'status_zero && [ ! -e "$WORK/target/$NOTICE_DIR/STALE-TOP" ] && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/STALE-LICENSE.txt" ] && [ ! -L "$WORK/target/$NOTICE_DIR/stale-link" ]' "notices: stale files and links are replaced away"
-check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt" && cmp -s "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt"' "notices: existing files are overwritten with the new content"
+check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt" && cmp -s "$WORK/sysroot/share/doc/rust/licenses/Apache-2.0.txt" "$WORK/target/$NOTICE_DIR/licenses/Apache-2.0.txt"' "notices: existing files are overwritten with the new content"
 check '[ -f "$WORK/target/$NOTICE_DIR/keepdir/file" ] && [ -f "$WORK/target/usr/share/licenses/other-package" ]' "notices: nothing outside the regular files of the two directories is removed"
 
 prepare_target
@@ -415,14 +423,90 @@ done
 mv "$WORK/sysroot/share/doc/rust/licenses" "$WORK/licenses.keep"
 post_default
 status=$?
-check 'status_nonzero && grep -q "licenses/\*.txt is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing licenses directory fails the build"
+check 'status_nonzero && grep -q "licenses is not a plain directory" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing licenses directory fails the build"
 mv "$WORK/licenses.keep" "$WORK/sysroot/share/doc/rust/licenses"
 
-: > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+for name in $LICENSE_NAMES; do
+	mv "$WORK/sysroot/share/doc/rust/licenses/$name.txt" "$WORK/missing.keep"
+	post_default
+	status=$?
+	expect_missing="licenses/$name.txt is missing or empty"
+	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $name.txt fails the build while the other texts remain"
+	mv "$WORK/missing.keep" "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+done
+
+for name in MIT EXTRA-LICENSE; do
+	: > "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+	post_default
+	status=$?
+	expect_missing="licenses/$name.txt is missing or empty"
+	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty $name.txt fails the build"
+	echo "licence $name" > "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+done
+
+ln -s /nonexistent "$WORK/sysroot/share/doc/rust/licenses/DANGLING.txt"
 post_default
 status=$?
-check 'status_nonzero && grep -q "B-LICENSE.txt is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty licence file fails the build"
-echo "licence b" > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+check 'status_nonzero && grep -q "DANGLING.txt is a symlink" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a dangling extra *.txt symlink fails the build"
+rm "$WORK/sysroot/share/doc/rust/licenses/DANGLING.txt"
+
+for name in Apache-2.0 EXTRA-LICENSE; do
+	mv "$WORK/sysroot/share/doc/rust/licenses/$name.txt" "$WORK/license.keep"
+	ln -s "$WORK/license.keep" "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+	post_default
+	status=$?
+	expect_missing="licenses/$name.txt is a symlink"
+	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $name.txt fails the build"
+	rm "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+	mv "$WORK/license.keep" "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
+done
+
+for input in "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/opendot/agent/licenses/musl-COPYRIGHT"; do
+	mv "$input" "$WORK/input.keep"
+	ln -s "$WORK/input.keep" "$input"
+	post_default
+	status=$?
+	expect_missing="$(basename "$input") is a symlink"
+	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $(basename "$input") fails the build"
+	rm "$input"
+	mv "$WORK/input.keep" "$input"
+done
+
+mv "$WORK/sysroot/share/doc/rust/licenses" "$WORK/licenses.keep"
+ln -s "$WORK/licenses.keep" "$WORK/sysroot/share/doc/rust/licenses"
+post_default
+status=$?
+check 'status_nonzero && grep -q "licenses is not a plain directory" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked licenses directory fails the build"
+rm "$WORK/sysroot/share/doc/rust/licenses"
+mv "$WORK/licenses.keep" "$WORK/sysroot/share/doc/rust/licenses"
+
+for victim in usr/share usr/share/licenses; do
+	prepare_target
+	mkdir -p "$WORK/target/usr/share/licenses" "$WORK/outside"
+	echo keep > "$WORK/outside/file"
+	rm -rf "$WORK/target/$victim"
+	ln -s "$WORK/outside" "$WORK/target/$victim"
+	KEEP_TARGET=1
+	post_default
+	status=$?
+	KEEP_TARGET=
+	expect_missing="$WORK/target/$victim is not a plain directory"
+	check 'status_nonzero && grep -qF "$expect_missing" "$WORK/post.out" && [ "$(ls "$WORK/outside")" = file ] && [ ! -e "$WORK/outside/opendot-agent" ]' "notices: a symlinked $victim stops the build before anything is installed behind it"
+	rm -rf "$WORK/outside"
+done
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR/licenses" "$WORK/outside"
+echo old > "$WORK/target/$NOTICE_DIR/STALE-TOP"
+echo keep > "$WORK/outside/file"
+rm -rf "$WORK/target/$NOTICE_DIR/licenses"
+ln -s "$WORK/outside" "$WORK/target/$NOTICE_DIR/licenses"
+KEEP_TARGET=1
+post_default
+status=$?
+KEEP_TARGET=
+check 'status_nonzero && grep -q "opendot-agent/licenses is not a plain directory" "$WORK/post.out" && [ "$(ls "$WORK/outside")" = file ] && [ -f "$WORK/target/$NOTICE_DIR/STALE-TOP" ] && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked destination licenses directory stops the build before any stale cleanup"
+rm -rf "$WORK/outside"
 
 : > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
 post_default

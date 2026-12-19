@@ -51,10 +51,28 @@ install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/us
 
 python3 -I "$OPENDOT/tools/agent-notices.py" "$AGENT_HTTPS" "$CARGO_LOG" "$CRATES_TXT"
 RUST_DOC=$SYSROOT/share/doc/rust
-for f in "$CRATES_TXT" "$RUST_DOC/COPYRIGHT-library.html" "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$RUST_DOC"/licenses/*.txt; do
-	[ -f "$f" ] && [ -s "$f" ] || { echo "post-build: $f is missing or empty; the agent notices need it" >&2; exit 1; }
+RUST_LICENSES=$RUST_DOC/licenses
+notice_input() {
+	if [ -L "$1" ]; then
+		echo "post-build: $1 is a symlink; the agent notices need a regular file" >&2
+		exit 1
+	fi
+	[ -f "$1" ] && [ -s "$1" ] || { echo "post-build: $1 is missing or empty; the agent notices need it" >&2; exit 1; }
+}
+if [ -L "$RUST_LICENSES" ] || [ ! -d "$RUST_LICENSES" ]; then
+	echo "post-build: $RUST_LICENSES is not a plain directory; the agent notices need it" >&2
+	exit 1
+fi
+for f in "$CRATES_TXT" "$RUST_DOC/COPYRIGHT-library.html" "$OPENDOT/agent/licenses/musl-COPYRIGHT"; do
+	notice_input "$f"
 done
-for d in "$NOTICES" "$NOTICES/licenses"; do
+for name in Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL-3.0-or-later ISC LLVM-exception MIT NCSA OFL-1.1 Unicode-3.0; do
+	notice_input "$RUST_LICENSES/$name.txt"
+done
+for f in "$RUST_LICENSES"/*.txt; do
+	notice_input "$f"
+done
+for d in "$TARGET/usr/share" "$TARGET/usr/share/licenses" "$NOTICES" "$NOTICES/licenses"; do
 	[ ! -L "$d" ] && { [ ! -e "$d" ] || [ -d "$d" ]; } || { echo "post-build: $d is not a plain directory" >&2; exit 1; }
 done
 install -d -m 0755 "$NOTICES" "$NOTICES/licenses"
@@ -63,7 +81,7 @@ find "$NOTICES/licenses" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec 
 install -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
 install -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"
-for f in "$RUST_DOC"/licenses/*.txt; do
+for f in "$RUST_LICENSES"/*.txt; do
 	install -m 0644 "$f" "$NOTICES/licenses/$(basename "$f")"
 done
 
