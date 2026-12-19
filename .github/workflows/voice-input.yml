@@ -61,7 +61,9 @@ jobs:
           cargo build --locked -p opendot-agent --all-features
           pip install aioesphomeapi==46.35.1
       - name: Output and end of the checks
-        run: python -I tools/check_run_test.py
+        run: |
+          python -I tools/check_run_test.py
+          python -I tools/abort_line_test.py
       - name: Whole chain, simulated time
         run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
       - name: Whole chain, real time
