@@ -34,7 +34,11 @@ const LEGACY_TTL: u32 = 10;
 const MAX_QUESTIONS: usize = 32;
 const MAX_POINTERS: usize = 16;
 const MAX_NAME: usize = 255;
-const ANNOUNCEMENTS: u8 = 2;
+const ANNOUNCEMENT_GAPS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(180),
+    Duration::from_secs(600),
+];
 const TICK: Duration = Duration::from_secs(1);
 const RATE_LIMIT: Duration = Duration::from_secs(1);
 const SHARED_DELAY_MS: u64 = 20;
@@ -481,6 +485,7 @@ pub struct Responder {
     group: SocketAddr,
     port: u16,
     multicast: bool,
+    gaps: [Duration; 3],
 }
 
 impl Responder {
@@ -501,6 +506,7 @@ impl Responder {
             group: SocketAddr::from((GROUP, PORT)),
             port: PORT,
             multicast: !listen.ip().is_loopback(),
+            gaps: ANNOUNCEMENT_GAPS,
         })
     }
 
@@ -565,9 +571,9 @@ impl Responder {
 
     pub fn run(mut self) -> ! {
         let mut current: Option<Network> = None;
-        let mut pending = 0u8;
         let mut next_check = Instant::now();
-        let mut next_announcement = Instant::now();
+        let mut next_announcement: Option<Instant> = None;
+        let mut gaps = self.gaps.into_iter();
         let mut limiter = Limiter::default();
         let mut delayed: Option<Delayed> = None;
         let mut warned = false;
@@ -588,12 +594,12 @@ impl Responder {
                                 n.address
                             );
                             self.join(n, true);
-                            pending = ANNOUNCEMENTS;
-                            next_announcement = now;
+                            gaps = self.gaps.into_iter();
+                            next_announcement = Some(now);
                         }
                         None => {
                             eprintln!("mDNS: no usable IPv4 address, silent until there is one");
-                            pending = 0;
+                            next_announcement = None;
                         }
                     }
                     current = network;
@@ -602,13 +608,11 @@ impl Responder {
                 }
             }
             if let Some(network) = current
-                && pending > 0
-                && now >= next_announcement
+                && next_announcement.is_some_and(|due| now >= due)
             {
                 let records = announcement(&self.advert, network.address);
                 self.multicast(&records, &[], &mut limiter, &mut warned);
-                pending -= 1;
-                next_announcement = now + TICK;
+                next_announcement = gaps.next().map(|gap| now + gap);
             }
             if delayed.as_ref().is_some_and(|d| now >= d.due) {
                 let Delayed {
@@ -881,6 +885,37 @@ mod tests {
             Ok((len, _)) => Some(parse_response(&buffer[..len])),
             Err(_) => None,
         }
+    }
+
+    #[test]
+    fn late_announcements_outlive_the_cached_address() {
+        let [first, second, third] = ANNOUNCEMENT_GAPS;
+        assert!(second > Duration::from_secs(u64::from(HOST_TTL) + 30));
+        assert!(second >= first * 2 && third >= second * 2);
+
+        let mut responder = Responder::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            advert(),
+            Box::new(|| {
+                Some(Network {
+                    address: Ipv4Addr::LOCALHOST,
+                    netmask: Ipv4Addr::new(255, 0, 0, 0),
+                })
+            }),
+        )
+        .unwrap();
+        responder.gaps = [Duration::from_millis(50); 3];
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        responder.group = listener.local_addr().unwrap();
+        thread::spawn(move || responder.run());
+        for _ in 0..4 {
+            let announced = receive(&listener).unwrap();
+            assert_eq!(announced.records[4].4, [127, 0, 0, 1]);
+        }
+        assert!(receive(&listener).is_none());
     }
 
     #[test]
