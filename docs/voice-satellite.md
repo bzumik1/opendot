@@ -126,6 +126,8 @@ The release binaries are 520 604 bytes (armv7) and 509 992 bytes (aarch64). No c
 
 `noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
+`tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
+
 ### Real Home Assistant Core
 
 ```sh

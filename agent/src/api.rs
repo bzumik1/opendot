@@ -191,9 +191,10 @@ impl Server {
             let spawned = thread::Builder::new()
                 .name(format!("api {peer}"))
                 .spawn(move || {
-                    let _slot = slot;
                     eprintln!("{peer}: connected");
-                    match Connection::new(stream, &config, accepted).run() {
+                    let result = Connection::new(stream, &config, accepted).run();
+                    drop(slot);
+                    match result {
                         Ok(reason) => eprintln!("{peer}: closed ({reason})"),
                         Err(e) => eprintln!("{peer}: closed ({e})"),
                     }
