@@ -91,3 +91,41 @@ On the diagnostic ARM64 kernel all 20 captures per mode passed, with one connect
 | `halt-fault` | 9600–11078 | 3456–3840 | 6144 |
 
 The host passed 23 lab tests, three capture checks and 425 all-feature agent tests. A scratch build that made an extra loopback connection just before server shutdown failed with two requests. Two new agent tests also passed under ARM64 user emulation. They hold the real player's discard while a manual voice start waits. A simulated sink failure leaves the input unopened, sends no run request or audio and blocks wake and manual restart. With a healthy sink both starts work. This uses synthetic input and a test protocol client. The guest capture and the voice tests are separate experiments.
+
+## Encrypted media command through ALSA
+
+At `9e67ce7`, the agent and the test both use `player_with_sink` to construct the player, apply DL2 conversion and attach the voice speaker when supplied. The normal executable still uses the software sink. Only an agent test build with both `announce` and the explicit Rust configuration `opendot_aloop` links the loopback test. It adds no device selector to the CLI.
+
+The test runs a single real API connection over TCP loopback using the existing Noise test client and server. It checks the initial idle state, Output problem off and volume 50 percent. The client sets 100 percent, requests a WAV over an approved loopback HTTP origin and observes playing followed by idle. This is ordinary media without a cue. The server thread exits after the peer disconnects. The test checks a healthy player shutdown and releases the PCM before checking the ALSA close result.
+
+The ordinary host test uses a gate at drain to keep playing observable. It checks a 1 kHz signal against both direct DL2 conversion and the expected sine. The guest uses a 550 Hz sine of amplitude 6000, rounded to the nearest integer, for 48000 mono S16_LE samples. A separate `arecord` process captures three seconds from the opposite loopback endpoint. The test aligns on the first nonzero stereo frame, requires silence around the clip, and checks all 384000 bytes against the SHA-256 of the previously generated software reference. It checks the accepted frame counter and rejects any reported playback, halt or close error.
+
+### Reproduce the encrypted test
+
+Use the isolated guest described above with the diagnostic loopback kernel, trusted stock ALSA configuration, `/usr/bin/arecord` and `/usr/bin/sha256sum`. The kernel command line must contain exactly one `opendot.player_loop=1`. Build from the repository root with the Buildroot host path and target sysroot in `HOST` and `SYSROOT`.
+
+```sh
+cargo test --locked -p opendot-agent --features announce an_encrypted_play_command
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$HOST/bin/aarch64-linux-gcc"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="--cfg opendot_aloop -Ctarget-feature=-crt-static -Clink-arg=--sysroot=$SYSROOT"
+cargo test --locked --target aarch64-unknown-linux-musl --release --no-run -p opendot-agent --features announce
+```
+
+Copy the reported test executable to the disposable guest as `/test-agent`. Inside the guest only, run the exact test and check that one test ran.
+
+```sh
+/test-agent --exact encrypted_loop::encrypted_media_reaches_loopback --ignored --nocapture --test-threads=1
+```
+
+### Checks and limits
+
+The final ARM64 run passed 20 consecutive captures with 96000 stereo frames each. Both substreams were closed after each run. A separate guest without the command-line marker refused before PCM access. All 124 default, 324 announcement and 436 all-feature agent checks passed on the host, including three opt-in tests run separately. The player lab passed 26 tests. The ordinary static ARM64 announcement executable had no dynamic dependencies or loopback test markers.
+
+Home Assistant Core separately passed 173 simulated DL2 checks and 29 control checks. The simulated DL2 run used a software sink. The ARM64 guest used the Rust protocol client. These results leave the physical MAX98396, board mixer routing, microphone, volume limits and actual Home Assistant to Echo playback unverified.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Diagnostic lab kernel | `c387ac529ff20a9f57f6db7d6a0414869b452e56c2bf952a462755e5fbf97cbd` |
+| ARM64 agent test executable | `aac582974e6b68eb49c7eab7e068aef9072fb9e4d46c3f09a785e2d856997475` |
+| Mono input | `7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb` |
+| Stereo output | `a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01` |
