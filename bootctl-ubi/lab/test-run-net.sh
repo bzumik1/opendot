@@ -13,7 +13,7 @@ export PATH="$dir:$PATH"
 cat >"$dir/docker" <<'STUB'
 #!/bin/sh
 case "$LAB_LOG" in
-health.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1"*) ;; *) exit 2 ;; esac ;;
+health*.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1"*) ;; *) exit 2 ;; esac ;;
 *) case "$*" in *opendot.health*) exit 2 ;; esac ;;
 esac
 printf '%b' "$TRANSCRIPT"
@@ -37,8 +37,19 @@ run() {
 }
 pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
-run pass health 0 "LAB health ok trials=6\n$pass" health
-run fail mixed 0 "LAB health ok trials=6\n$ok$pass" health,rounds
+writers=
+for slot in a b; do
+    for scenario in split unsettled; do
+        line="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
+        writers="$writers$line\n"
+    done
+done
+summary="LAB health ok trials=10\n$pass"
+run pass health 0 "$writers$summary" health
+run fail healthold 0 "LAB health ok trials=6\n$pass" health
+run fail healthmissing 0 "$summary" health
+run fail healthduplicate 0 "$writers$writers$summary" health
+run fail mixed 0 "LAB health ok trials=10\n$ok$pass" health,rounds
 run fail wrongroot 0 "$pass" health
 run pass single 0 "$ok$pass" rounds
 grep -qx 'LAB rounds ok installs=50' "$dir/single.log"

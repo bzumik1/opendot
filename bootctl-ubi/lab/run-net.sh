@@ -44,6 +44,15 @@ grep -qx 'LAB PASSED' "$log"
 if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
 	exit 1
 fi
+if [ "${1-}" = health ]; then
+    grep -qx 'LAB health ok trials=10' "$log"
+    for slot in a b; do
+        for scenario in split unsettled; do
+            result="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
+            [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated $scenario for $slot" >&2; exit 1; }
+        done
+    done
+fi
 if [ "$#" -eq 1 ]; then
 	awk -v groups="$1" '
 		BEGIN { n = split(groups, requested, ",") }

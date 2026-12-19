@@ -39,10 +39,12 @@ fn the_watchdog_follows_the_record_in_both_trial_directions() {
             build(1),
         );
         let before = initial(&running);
-        verify(&[before.clone(), before], &running, false);
+        verify(&[before.clone(), before.clone()], &running, false);
         let mut builds = [build(2); 2];
         builds[usize::from(slot.index())] = build(1);
         let after = record(3, slot, builds).encode().unwrap();
+        verify(&[before.clone(), after.clone()], &running, true);
+        verify(&[after.clone(), before], &running, true);
         verify(&[after.clone(), after], &running, true);
     }
 }

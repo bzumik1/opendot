@@ -42,13 +42,18 @@ printf 'format 1\nboot-id %s\nslot a\nslot-policy uboot\nbytes 4096\nsha256 1%06
 trials=0
 check() {
     echo "LAB case $1"
-    OPENDOT_EXPECT="$2" /test-device --ignored --exact health::local_agent_health --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
+    case "$2" in
+        split|unsettled) test_name=interrupted_trial ;;
+        *) test_name=health::local_agent_health ;;
+    esac
+    OPENDOT_EXPECT="$2" /test-device --ignored --exact "$test_name" --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
     grep -E 'LAB (health|trial)' /tmp/test
     grep -q '1 passed' /tmp/test
     if [ "$ubi" = 1 ]; then
         case "$2" in
             expired) changes=0 ;;
-            trial|lost) changes=2 ;;
+            unsettled) changes=1 ;;
+            trial|lost|split) changes=2 ;;
             *) return 0 ;;
         esac
         grep -E "LAB nand changes=$changes other_data_pages=[1-9][0-9]* detached=yes$" /tmp/test
@@ -92,6 +97,10 @@ agent=$(cat /run/opendot-agent.child)
 for slot in a b; do
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
+    if [ "$ubi" = 1 ]; then
+        check "writer-$slot-split" split
+        check "writer-$slot-unsettled" unsettled
+    fi
     for scenario in expired trial lost; do
         rm -f /run/pause-agent /run/paused /run/resume-agent /run/resumed
         (
@@ -122,7 +131,7 @@ check shutdown boot
 "$s" stop
 wait "$pid"
 if [ "$ubi" = 1 ]; then
-    [ "$trials" -eq 6 ]
+    [ "$trials" -eq 10 ]
     echo "LAB health ok trials=$trials"
     echo 'LAB PASSED'
 else

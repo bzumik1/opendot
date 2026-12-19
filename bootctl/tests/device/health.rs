@@ -60,7 +60,7 @@ fn signal_guest(request: &str, reply: &str) {
     }
 }
 
-struct Watched {
+pub(crate) struct Watched {
     device: DeviceLink,
     board: Board,
     checks: usize,
@@ -69,7 +69,7 @@ struct Watched {
 }
 
 impl Watched {
-    fn start(running: &RunningSystem, mut device: DeviceLink) -> Self {
+    pub(crate) fn start(running: &RunningSystem, mut device: DeviceLink) -> Self {
         let first = device.now().unwrap().uptime.as_millis() as u64 / 10;
         let board = Board::boot(
             Path::new("/tmp/board"),
@@ -105,13 +105,13 @@ impl Watched {
         watched
     }
 
-    fn round_now(&mut self) -> Result<(), SupervisorCheck> {
+    pub(crate) fn round_now(&mut self) -> Result<(), SupervisorCheck> {
         let at = self.device.now()?.uptime.as_millis() as u64 / 10;
         self.board.round(Round::at(at));
         Ok(())
     }
 
-    fn check_deadline(&mut self, committed: bool) {
+    pub(crate) fn check_deadline(&mut self, committed: bool, local_checks: usize) {
         let from = self.board.uptime().as_secs() + 1;
         assert!(from < 895);
         for at in (from.div_ceil(5) * 5..=930).step_by(5) {
@@ -123,7 +123,7 @@ impl Watched {
         let events = self.board.events();
         assert!(!events.iter().any(|e| e.starts_with("reboot ")));
         assert_eq!(self.settlements, usize::from(committed));
-        assert_eq!(self.checks, 1 + self.settlements);
+        assert_eq!(self.checks, local_checks);
     }
     fn check_report(&self, at: u64, committed: bool) {
         let read =
@@ -207,7 +207,7 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
     let unchanged = checkpoint(&mut store, 0);
     assert_eq!(unchanged, [initial.clone(), initial]);
     if scenario == "expired" {
-        link.check_deadline(false);
+        link.check_deadline(false, 1);
         selection::verify(&unchanged, &running, false);
         finish(store);
         signal_guest("resume-agent", "resumed");
@@ -235,7 +235,7 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
     } else {
         done.settled.unwrap();
     }
-    link.check_deadline(true);
+    link.check_deadline(true, 2);
     assert_eq!(done.record.active, slot);
     assert_eq!(
         done.record.build_id[usize::from(slot.index())],

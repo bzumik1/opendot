@@ -12,6 +12,8 @@ mod selection;
 #[allow(dead_code)]
 #[path = "guest/volume.rs"]
 mod volume;
+#[path = "guest/writer.rs"]
+mod writer;
 
 use std::fs;
 use std::path::Path;
@@ -105,4 +107,104 @@ pub(crate) fn finish(mut store: Volume) {
     nand::detach();
     assert!(!Path::new("/sys/class/ubi/ubi0").exists());
     println!("LAB nand changes={changes} other_data_pages={pages} detached=yes");
+}
+
+fn interrupt(link: &mut health::Watched) {
+    use bootctl_ubi::{UbiError, UbiStore};
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    let marker = Path::new("/tmp/board/between-copies");
+    assert!(!marker.exists());
+    let mut child = std::process::Command::new("/proc/self/exe")
+        .args([
+            "--ignored",
+            "--exact",
+            "writer::interrupted_writer",
+            "--nocapture",
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !marker.is_file() {
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "writer exited before the second change"
+        );
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("writer did not reach the second change");
+        }
+        link.round_now().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let busy = matches!(UbiStore::open(), Err(UbiError::Busy));
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(busy, "another writer could open the volume");
+    link.round_now().unwrap();
+    assert!(
+        bootctl::SupervisorReport::read()
+            .unwrap()
+            .committed()
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated ARM64 guest with synthetic NAND and agent"]
+fn interrupted_trial() {
+    use bootctl::txn::{Refusal, TxnError, repair, settle_trial};
+    use bootctl::{DeviceLink, RepairReport, RunningSystem};
+
+    require_synthetic_guest();
+    let scenario = std::env::var("OPENDOT_EXPECT").unwrap();
+    assert!(matches!(scenario.as_str(), "split" | "unsettled"));
+    let running = RunningSystem::read().unwrap();
+    let slot = running.boot().slot;
+    let initial = selection::initial(&running);
+    let mut expected = bootctl::record::parse(&initial).unwrap();
+    expected.seq = 3;
+    expected.active = slot;
+    let new = expected.encode().unwrap();
+    let mut store = prepare(&initial);
+    store.close();
+    let mut link = health::Watched::start(&running, DeviceLink::default());
+    interrupt(&mut link);
+    nand::wait_for("the first copy's old block", || nand::status("log") >= 4);
+    assert_flash_changes(1);
+    store.reopen();
+    store.changes += 1;
+    let divergent = checkpoint(&mut store, 1);
+    assert_eq!(divergent, [initial, new.clone()]);
+    selection::verify(&divergent, &running, true);
+    assert_eq!(
+        settle_trial(&mut store, &running, &mut link),
+        Err(TxnError::Refused(Refusal::RecordsDiverge))
+    );
+    assert_flash_changes(1);
+    assert_eq!(raw_copies(), divergent);
+    if scenario == "split" {
+        assert_eq!(
+            repair(&mut store, running.boot()).unwrap(),
+            RepairReport::Repaired { lnum: 0, seq: 3 }
+        );
+        let repaired = checkpoint(&mut store, 2);
+        assert_eq!(repaired, [new.clone(), new]);
+        let report = settle_trial(&mut store, &running, &mut link).unwrap();
+        report.settled.unwrap();
+        assert_eq!(report.record, expected);
+        link.check_deadline(true, 0);
+        selection::verify(&repaired, &running, true);
+    } else {
+        link.check_deadline(false, 0);
+        assert_eq!(checkpoint(&mut store, 1), divergent);
+        selection::verify(&divergent, &running, true);
+    }
+    finish(store);
+    println!(
+        "LAB trial scenario={scenario} writer=killed copies=2,3 early_settlement=refused watchdog_slot={slot}"
+    );
 }
