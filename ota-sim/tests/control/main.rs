@@ -1210,10 +1210,7 @@ fn a_damaged_stored_list_is_not_used() {
     let mut list = b.held("one");
     list[40] ^= 1;
     fs::write(b.dir.join("one/approved"), list).unwrap();
-    let started = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"))
-        .args(["run", b.dir.to_str().unwrap(), "one", "3000"])
-        .output()
-        .unwrap();
+    let started = b.simulator("one").output().unwrap();
     assert!(!started.status.success());
     let why = String::from_utf8(started.stderr).unwrap();
     assert!(
