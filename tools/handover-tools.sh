@@ -1,0 +1,27 @@
+TOOLS_COMMIT=6ef409b9388881c6f9f66afea46abd4d9406fa00
+FIT_IMAGE=sha256:03a8af9bcbe26a4166b0777768bc81da1ab9b64d069d4abee28f33c1788837e2
+UBOOT_SUMS="3387ed8d3411b5a37c16f56e100ce75c80ba2022f6df8b1279828bd6d2b34dd6  fit_check_sign
+764af1c6f34bc55b90b71a10ba9fe5da1840225bf729d90c75a2e38416af9785  fdt_add_pubkey
+6be2b4e5dfda5a8b943ace45ac36153a6b8f1c7dd3d00ee0862ad7afad07529a  mkimage"
+
+fail() {
+	echo "${0##*/}: $*" >&2
+	exit 1
+}
+
+handover_tools() {
+	mkdir -p "$3/uboot"
+	git -C "$1" archive --format=tar "$TOOLS_COMMIT" \
+		tools/check-cannoli-fit.sh tools/check-system-binding.py tools/fit-key.sh \
+		tools/sign-fit.sh tools/sign-with-key.py >"$3/tools.tar" ||
+		fail "$1 does not hold the commit $TOOLS_COMMIT"
+	tar -x -C "$3" -f "$3/tools.tar"
+	rm "$3/tools.tar"
+	for tool in fit_check_sign fdt_add_pubkey mkimage; do
+		cp "$2/$tool" "$3/uboot/$tool" || fail "$2/$tool is missing"
+	done
+	(cd "$3/uboot" && echo "$UBOOT_SUMS" | sha256sum -c --quiet -) ||
+		fail "the U-Boot tools are not the known ones"
+	[ "$(docker image inspect --format '{{.Id}}' "$FIT_IMAGE" 2>/dev/null)" = "$FIT_IMAGE" ] ||
+		fail "the image with the FIT tools is not here under its verified ID"
+}
