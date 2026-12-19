@@ -17,10 +17,10 @@ Nothing here has run on an Echo yet.
 
 ### The first start on `echo1`
 
-`echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons starts TECHO5:
+`echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons is expected to start TECHO5 (not yet tested on `echo1`):
 - `echo1` needs an image built with `OPENDOT_STOCK_LOADER=1 tools/build-image.sh`; the default image resets in stage 1 under Amazon's loader, because nothing names its slot (see "System binding");
 - stage 1 logs to the kernel log and resets with sysrq `b` on any error (no rescue shell, nothing waits for USB);
-- a supervisor started by stage 1 treats the boot as a trial (the stock loader sets no `/chosen/opendot,trial`): unless Jakub's Mac confirms it over SSH within 300 s (`mkdir -p /run/opendot && : > /run/opendot/reachable`), it stops feeding the hardware watchdog, and the board resets into TECHO5 about 30 s later. It also stops feeding when `wlan0` is gone, `wpa_supplicant` or `udhcpc` has died or nothing listens on TCP port 22 for more than 60 s (180 s after boot); `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
+- a supervisor started by stage 1 treats the boot as a trial (the stock loader sets no `/chosen/opendot,trial`): unless Jakub's Mac confirms it over SSH within 300 s (`mkdir -p /run/opendot && : > /run/opendot/reachable`), it stops feeding the hardware watchdog, and the board resets about 30 s later, as expected into TECHO5. It also stops feeding when `wlan0` is gone, `wpa_supplicant` or `udhcpc` has died or nothing listens on TCP port 22 for more than 60 s (180 s after boot); `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
 - a kernel panic resets after 5 s (`panic=5`).
 
 Once confirmed, an access-point or router outage does not reset OpenDot: the watchdog is fed on the board's own daemons, not on the network (issue #15). Only when the network was up in this boot and has then been gone for an hour does the supervisor reboot once, orderly, which on `echo1` returns to TECHO5. An outage before the confirmation ends the trial. The rules are in `docs/mainline-uboot.md` section 5.5.
@@ -75,7 +75,7 @@ The build then lists them in `/etc/opendot-local` and warns; such an image must 
 5. resets if there is no Wi-Fi configuration or no `authorized_keys` at all, since the system could not be reached;
 6. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
 
-Any failed step is logged to `/dev/kmsg` and followed by `echo b > /proc/sysrq-trigger` (mounting `/proc` first if it is missing), with `reboot -f` only if that returns. sysrq `b` is an emergency restart that runs no reboot notifiers, so `reboot-mode-opendot` does not write a clean `OD_STATE` and mainline U-Boot counts the failure; `reboot -f` would. The `reboot -f` is only a last resort for a failed write to `/proc/sysrq-trigger`, which `post-image.sh` makes unlikely by requiring `CONFIG_MAGIC_SYSRQ=y`. Nothing is written to `/data`. If `userdata` does not mount, the image's own settings (`local/`) are used.
+Any failed step is logged to `/dev/kmsg` and followed by `echo b > /proc/sysrq-trigger` (mounting `/proc` first if it is missing). sysrq `b` is an emergency restart that runs no reboot notifiers, so under mainline U-Boot `reboot-mode-opendot` does not write a clean `OD_STATE` and the failure counts. If the write fails and stage 1 is still running, `/init` exits: the kernel panics (`Attempted to kill init!`) and, with `panic=5`, does the same kind of emergency restart after 5 s. The panic stops every process, the supervisor included, so nothing feeds the watchdog any more, and a running watchdog resets the board within about 32 s even if the restart does nothing. If the write succeeds but the restart does not, it never returns: arm64 `machine_restart()` stops the other CPUs and spins with interrupts off, so again nothing feeds the watchdog [S]. Stage 1 never calls `reboot -f`: that runs the notifiers and would turn the failure into a clean end (`C0`). `post-image.sh` requires `CONFIG_MAGIC_SYSRQ=y` and `panic=5`. Nothing is written to `/data`. If `userdata` does not mount, the image's own settings (`local/`) are used.
 
 ### System binding
 
@@ -97,20 +97,30 @@ Nothing that stage 1 reads from NAND or from `/chosen` can change these values. 
 - `/chosen/opendot,trial` is exactly one cell, 0 or 1. OpenDot's U-Boot always sets it with the slot; the RAM diagnostics command `oem board:ab-chosen` sets a slot without it, so that handoff never starts a NAND system (the diagnostic FIT replaces `/init` and never gets here);
 - `/chosen/bootargs`, when present, holds at most one `androidboot.slot_suffix`, and it names the same slot.
 
-There is no default slot. `slot-policy stock-loader` is the development build for `echo1` under Amazon's loader (`BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER`, or `OPENDOT_STOCK_LOADER=1` for `tools/build-image.sh`). It starts `system_a` only when `/chosen` has no `opendot,*` property at all and the suffix, if any, is `_a`; with any `opendot,*` property the rules above apply. The SHA-256 check is the same. Such a build must never be signed for a production slot; the `slot-policy` line of `system-cannoli-base.manifest` is there for the signer to refuse it.
+There is no default slot. `slot-policy stock-loader` is the development build for `echo1` under Amazon's loader (`BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER`, or `OPENDOT_STOCK_LOADER=1` for `tools/build-image.sh`). It starts `system_a` only when `/chosen` has no `opendot,*` property at all and the suffix, if any, is `_a`; with any `opendot,*` property the rules above apply. The SHA-256 check is the same. Such a build must never be signed for a production slot; the `slot-policy` line of the manifest is there for the signer to refuse it.
 
-**Volume.** Checked before the first read, from `/sys/class/ubi/ubi0/ubi0_N/`:
+**Telling the two builds apart.** Both write the same file names, and the SquashFS of both can be byte-identical (it was for the two builds of 2026-12-19), so neither a file name nor `system-cannoli-base.sqfs` says which build it is. Only these do:
+
+| | Production | Stock loader |
+|---|---|---|
+| `/etc/opendot/system.manifest` inside the `Image` (decides at boot) | `slot-policy uboot` | `slot-policy stock-loader` |
+| `system-cannoli-base.manifest` (a copy, not signed) | the same line | the same line |
+| stage 1 under Amazon's loader | resets, `no /chosen/opendot,slot` | starts `system_a`, logs `development build for the stock loader` |
+
+A signer must look inside the `Image`, not at the copy: `check-binding.sh IMAGE SYSTEM_MAP INITRAMFS SQFS uboot` fails on a stock-loader build. Nothing signs yet, so no such step exists. Both builds have the same watchdog limits and the same reset path.
+
+**Volume.** Checked from `/sys/class/ubi/ubi0/ubi0_N/` before the first read, and once more after the hash and before the mount, because the first open or a failed read of a static volume can set `corrupted` after the first check:
 
 | State | Linux 6.12 behaviour [S] | Stage 1 |
 |---|---|---|
 | `upd_marker` 1 (interrupted `ubiupdatevol`) | reads fail with `EBADF` | resets |
-| static volume | `data_bytes` is the exact written length; the first open checks every LEB's CRC and sets `corrupted`, but still succeeds | length must be equal; `corrupted` must be 0; the SHA-256 decides |
+| static volume | `data_bytes` is the exact written length; the first open checks every LEB's CRC and sets `corrupted`, but still succeeds | length must be equal; `corrupted` must be 0 both times; the SHA-256 decides |
 | dynamic volume | `data_bytes` is the whole capacity; no data CRC; unmapped LEBs read as `0xFF` | capacity must be at least the length; the SHA-256 decides |
 | two volumes with the name, or none | | resets |
 
 It then reads exactly `bytes` from `/dev/ubiblock0_N` in 4096-byte blocks. Padding inside the file is part of the hash. Whatever follows in a dynamic volume is neither hashed nor used: SquashFS does not read past its superblock length. An uncorrectable ECC error, a short device or a failed `dd` gives a shorter stream and so a wrong hash; the `dd` error goes to the kernel log. There is no retry within a boot.
 
-**When the check fails**, stage 1 resets through sysrq `b` like for any other error, before it mounts anything from NAND: a trial returns to the committed slot, and a committed slot counts towards `max_fail`. If both slots fail, U-Boot's both-failing rule applies (`docs/mainline-uboot.md` section 5.5). If a read hangs instead, the supervisor, started before the check, stops feeding at 180 s of uptime because Wi-Fi and SSH never came up, and the timer resets the board within about 30 s more.
+**When the check fails**, stage 1 resets through sysrq `b` like for any other error, before it mounts anything from NAND. Under mainline U-Boot a trial returns to the committed slot, and a committed slot counts towards `max_fail`. If both slots fail, U-Boot's both-failing rule applies (`docs/mainline-uboot.md` section 5.5). If a read hangs instead, the supervisor, started before the check, stops feeding at 180 s of uptime because Wi-Fi and SSH never came up, and the timer resets the board within about 30 s more. Under Amazon's loader none of this bookkeeping exists: the two boot-state nodes stay `disabled`, so Linux writes no `OD_STATE`, neither `C0` nor a failure, and nothing counts towards `max_fail`. Which slot starts after the reset is that loader's decision; that it is TECHO5 on `echo1` is expected, not yet tested (see "Verified by echo64 and unverified here").
 
 **Time.** The check runs after `opendot-watchdogd` has set its 30 s timeout and feeds it, so it does not use up U-Boot's 15 s, which end when `mtk_wdt` probes (0.62 s of kernel time on the test unit). It does delay Wi-Fi and SSH, and counts against the 180 s grace period and the 300 s trial deadline. Reading and hashing 6.5 MB on the MT8519 has not been measured; BusyBox 1.37.0 hashes in plain C there (its SHA-256 acceleration is x86 only).
 
@@ -121,7 +131,7 @@ It then reads exactly `bytes` from `/dev/ubiblock0_N` in 4096-byte blocks. Paddi
 - An older `boot_X` and `system_X` pair, correctly signed, still starts; there is no rollback protection here.
 - Every boot reads the whole SquashFS once more. UBI is read-only, so a block with correctable bit flips is reported but never moved. The extra reads are small next to what read-disturb limits usually are, but the limit of this NAND and its bit-flip trend are not known.
 
-**Tests.** `tools/test-rootfs-binding.sh init` runs the real `/init` in a `bwrap` sandbox on files in place of the volumes, with stubs for `mount`, `ubiattach`, `ubiblock`, `switch_root`, `reboot` and the supervisor: both slots, a bad or missing slot or trial flag, a swapped, changed, short or erased system, read errors, volume states and manifests. Each refusal must end in sysrq `b` with nothing mounted from NAND, and each start must hash before the mount. `tools/test-rootfs-binding.sh build` tests the three build scripts. `REAL_SQFS` and `REAL_MANIFEST` put a built pair in place of the synthetic one. The `rootfs-binding` CI job runs both.
+**Tests.** `tools/test-rootfs-binding.sh init` runs the real `/init` in a `bwrap` sandbox on files in place of the volumes, with stubs for `mount`, `ubiattach`, `ubiblock`, `switch_root`, `reboot` and the supervisor: both slots, a bad or missing slot or trial flag, a swapped, changed, short or erased system, read errors, volume states (also ones that change during the hash) and manifests. `/init` runs as PID 1 of its own PID namespace and sysrq `b` is a plain file, so every refusal also tests a reset that fails: `/init` must end with nothing mounted from NAND and no `reboot`, and a feeder it started must be gone. The namespace stands in for the kernel panic; the panic and the resets themselves need the board. Each start must hash before the mount. `tools/test-rootfs-binding.sh build` tests the three build scripts. `REAL_SQFS` and `REAL_MANIFEST` put a built pair in place of the synthetic one. The `rootfs-binding` CI job runs both.
 
 **Read-only UBI.** With `ubi0` read-only in the DTB, the MTD partition has no `MTD_WRITEABLE` flag and UBI attaches in read-only mode, so neither OpenDot nor a bug in the new kernel's UBI, UBIFS or SPI-NAND code can change TECHO5's volumes: UBI does no wear-levelling, scrubbing or erasing and UBIFS does no journal replay to flash. `ubiblock` and a read-only SquashFS work on top of that, and UBIFS mounts read-only. The cost: UBI cannot move data off a block with correctable bit flips, and an unclean `userdata` is mounted from its in-memory replay only.
 
@@ -175,7 +185,7 @@ Not verified for OpenDot:
 - BusyBox init after stage 1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
 - The SHA-256 check of `system_X` on the board: how long it takes, and the resets after a wrong hash, an ECC error and a read that hangs. Also the count of corrected bit flips over many boots.
 - Dropbear with TECHO5's host key and keys.
-- `reboot-mode-opendot` writes `0xC0` (`0xC1` for `reboot bootloader`) into `NONRST_REG2` [15:8] at every orderly reboot, also under the stock loader on `echo1`. That BL2 and Amazon's loader ignore those bits is assumed, not measured (`docs/mainline-uboot.md` section 5.4).
+- Under the stock loader on `echo1`, `reboot-mode-opendot` is `disabled` and writes nothing, so `0xC0` says nothing there. How Amazon's loader treats a panic, a sysrq or a watchdog reset of slot A has not been measured. Under mainline U-Boot it writes `0xC0` (`0xC1` for `reboot bootloader`) into `NONRST_REG2` [15:8] at every orderly reboot (`docs/mainline-uboot.md` section 5.4).
 - `opendot-bootstate` and the sysrq reset on the real board.
 
 ## Open questions

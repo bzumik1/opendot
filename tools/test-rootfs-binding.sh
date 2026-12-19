@@ -68,7 +68,6 @@ S
 	stub reboot <<'S'
 #!/bin/sh
 echo reboot >> /events
-kill -9 "$PPID"
 S
 	stub ubiattach <<'S'
 #!/bin/sh
@@ -88,6 +87,7 @@ S
 	stub dd <<'S'
 #!/bin/sh
 echo "read $1" >> /events
+[ ! -e /nand/at_open ] || . /nand/at_open
 if [ -e /nand/late_error ]; then
 	head -c 8192 "${1#if=}"
 	echo "dd: error reading '${1#if=}': I/O error" >&2
@@ -100,6 +100,7 @@ S
 [ -e /nand/no_sha256sum ] && exit 127
 /bin/busybox sha256sum "$@"
 echo hashed >> /events
+[ ! -e /nand/after_hash ] || . /nand/after_hash
 S
 	stub mount <<'S'
 #!/bin/sh
@@ -126,7 +127,16 @@ S
 #!/bin/sh
 echo "switch_root $*" >> /events
 S
-	printf '#!/bin/sh\necho watchdog >> /events\n' > "$BASE/sbin/opendot-watchdogd"
+	cat > "$BASE/sbin/opendot-watchdogd" <<'S'
+#!/bin/sh
+echo watchdog >> /events
+[ ! -e /nand/no_watchdog ] || exit 1
+[ -e /nand/feeder ] || exit 0
+while :; do
+	echo fed >> /feeds
+	/bin/busybox sleep 0.1
+done &
+S
 	chmod 0755 "$BASE/sbin/opendot-watchdogd"
 	cat "$INIT" > "$BASE/init"
 	chmod 0755 "$BASE/init"
@@ -188,7 +198,8 @@ stock_tree() {
 run() {
 	: > "$T/events"
 	exec 3<> "$T/dev/kmsg"
-	timeout 60 bwrap --unshare-all --die-with-parent --bind "$T" / --proc /realproc --clearenv /init < /dev/null > "$T/out" 2>&1 3<&-
+	timeout 60 bwrap --unshare-all --as-pid-1 --die-with-parent --bind "$T" / --proc /realproc --clearenv /init < /dev/null > "$T/out" 2>&1 3<&-
+	code=$?
 	echo END >&3
 	timeout 10 sed '/^END$/q' <&3 > "$T/log"
 	exec 3<&-
@@ -212,10 +223,20 @@ mount -t squashfs -o ro /dev/ubiblock0_$2 /mnt/lower"
 
 refuses() {
 	run
-	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && [ "$(tail -n 1 "$T/events")" = reboot ] &&
-		! grep -qE 'squashfs|overlay|ubifs|switch_root' "$T/events" && grep -q watchdog "$T/events" &&
-		grep -qF "$2" "$T/log"
+	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && stopped "$2"
 	verdict $? "refuses $1"
+}
+
+stopped() {
+	[ "$code" = 1 ] && ! grep -qE 'squashfs|overlay|ubifs|switch_root|reboot' "$T/events" &&
+		grep -q watchdog "$T/events" && grep -qF "$1" "$T/log" && grep -q "ending init to panic the kernel" "$T/log"
+}
+
+refuses_late() {
+	refuses "$1" "$2"
+	grep -q '^hashed$' "$T/events" && grep -q "matches the system manifest" "$T/log" &&
+		grep -q "before the first read" "$T/log" && grep -q "after the hash" "$T/log"
+	verdict $? "$1: found only by the check after the hash"
 }
 
 poke() {
@@ -283,6 +304,27 @@ init_tests() {
 	case_tree b 1; : > "$VOL/data_bytes"; refuses "unknown volume size" "no valid size"
 	case_tree b 1; echo other > "$VOL/name"; refuses "missing system_b" "not found"
 	case_tree b 1; volume 9 system_b "$WORK/a.sqfs"; refuses "two volumes named system_b" "more than one UBI volume"
+
+	late=/sys/class/ubi/ubi0/ubi0_5
+	case_tree b 1; echo static > "$VOL/type"; echo "$size" > "$VOL/data_bytes"; echo "echo 1 > $late/corrupted" > "$T/nand/at_open"
+	refuses_late "a static volume that its first open marks corrupted" "marked corrupted"
+	case_tree b 1; echo "echo 1 > $late/corrupted" > "$T/nand/after_hash"
+	refuses_late "a volume marked corrupted at the end of the hash" "marked corrupted"
+	case_tree b 1; echo "echo 1 > $late/upd_marker" > "$T/nand/at_open"
+	refuses_late "an update marker that appears during the hash" "unfinished update"
+	case_tree b 1; echo ": > $late/corrupted" > "$T/nand/after_hash"
+	refuses_late "a corrupted flag that cannot be read after the hash" "marked corrupted"
+	case_tree b 1; echo "rm -r $late" > "$T/nand/after_hash"
+	refuses_late "a volume that is gone after the hash" "unfinished update"
+
+	case_tree b 1; : > "$T/nand/no_watchdog"; refuses "a supervisor that does not start" "supervisor did not start"
+	case_tree b 1; rm "$T/proc/sysrq-trigger"; mkdir "$T/proc/sysrq-trigger"; echo 1 > "$VOL/corrupted"; : > "$T/nand/feeder"; run
+	stopped "marked corrupted"
+	verdict $? "a sysrq b that cannot be written ends init, with no orderly reboot and no system"
+	cp "$T/feeds" "$T/feeds.end"
+	sleep 1
+	test -s "$T/feeds.end" && cmp -s "$T/feeds" "$T/feeds.end"
+	verdict $? "nothing feeds the watchdog after init has ended"
 
 	case_tree b 1; : > "$T/nand/attach_fails"; refuses "failed attach" "ubiattach"
 	case_tree b 1; echo 0 > "$T/nand/ubi0/ro_mode"; refuses "read-write UBI" "read-write"

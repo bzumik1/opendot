@@ -21,10 +21,8 @@ fail() {
 	sleep 2
 	[ -e /proc/sysrq-trigger ] || mount -t proc proc /proc 2> /dev/null
 	echo b > /proc/sysrq-trigger 2> /dev/null
-	reboot -f
-	while :; do
-		sleep 60
-	done
+	log "sysrq b did not reset the board, ending init to panic the kernel"
+	exit 1
 }
 
 take() {
@@ -102,6 +100,7 @@ select_slot() {
 }
 
 check_volume() {
+	log "checking the state of $SYSTEM_VOLUME $2"
 	[ "$(cat "$1/upd_marker")" = 0 ] || fail "$SYSTEM_VOLUME has an unfinished update"
 	[ "$(cat "$1/corrupted")" = 0 ] || fail "$SYSTEM_VOLUME is marked corrupted"
 	type=$(cat "$1/type")
@@ -142,7 +141,7 @@ for v in /sys/class/ubi/ubi0/ubi0_*; do
 	vol=${v##*/}
 done
 [ -n "$vol" ] || fail "UBI volume $SYSTEM_VOLUME not found"
-check_volume "/sys/class/ubi/ubi0/$vol"
+check_volume "/sys/class/ubi/ubi0/$vol" "before the first read"
 block=ubiblock${vol#ubi}
 ubiblock --create "/dev/$vol" > /dev/kmsg 2>&1 || fail "ubiblock --create /dev/$vol failed"
 tries=0
@@ -152,6 +151,7 @@ while [ ! -e "/dev/$block" ] && [ "$tries" -lt 20 ]; do
 done
 [ -e "/dev/$block" ] || fail "/dev/$block did not appear"
 verify_system "/dev/$block"
+check_volume "/sys/class/ubi/ubi0/$vol" "after the hash"
 
 mount -t squashfs -o ro "/dev/$block" /mnt/lower || fail "SquashFS on $SYSTEM_VOLUME did not mount"
 mount -t tmpfs -o mode=0755 tmpfs /mnt/overlay || fail "tmpfs for the overlay did not mount"

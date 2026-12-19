@@ -31,6 +31,7 @@ for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPU
 done
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
 case " $cmdline " in *" rdinit=/init "*) ;; *) fail "the forced kernel command line lacks rdinit=/init" ;; esac
+case " $cmdline " in *" panic=5 "*) ;; *) fail "the forced kernel command line lacks panic=5" ;; esac
 case " $cmdline " in *" ubi."* | *" root="*) fail "the forced kernel command line attaches UBI or names a root" ;; esac
 
 list=$(cpio -it --quiet < "$LINUX_DIR/usr/initramfs_data.cpio")
