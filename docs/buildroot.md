@@ -1,6 +1,6 @@
 # Buildroot base image
 
-`buildroot/` is a [BR2_EXTERNAL](https://buildroot.org/downloads/manual/manual.html#outside-br-custom) tree with one defconfig, `opendot_cannoli_defconfig`, for the Echo Dot 5th gen (`cannoli`, MediaTek MT8519, 4× Cortex-A55, 512 MiB). It builds the parts of a slot A system for a first attended start on `echo1`, which has no USB:
+`buildroot/` is a [BR2_EXTERNAL](https://buildroot.org/downloads/manual/manual.html#outside-br-custom) tree with one defconfig, `opendot_cannoli_defconfig`, for the Echo Dot 5th gen (`cannoli`, MediaTek MT8519, 4× Cortex-A55, 512 MiB). This page describes the base image and an unverified stock-loader proposal. See [recovery limits](recovery-limits.md) before interpreting the historical bench results.
 
 | File | What it is | Goes to |
 |---|---|---|
@@ -9,25 +9,25 @@
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
 | `system-cannoli-base.manifest` | length and SHA-256 of that SquashFS and the slot policy, as built into that `Image` | nowhere; for the FIT signer and the checks of an update |
 
-`Image` and SquashFS of one build are a pair: stage 1 in the `Image` starts no other SquashFS (see "System binding"). Install `boot_X` and `system_X` together.
+`Image` and SquashFS of one build are a pair: stage 1 in the `Image` starts no other SquashFS (see "System binding"). Mixing components from different builds can cause a reset.
 
-`SHA256SUMS` lists all four. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
+`SHA256SUMS` lists all four. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads. `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
 
-Nothing here has run on an Echo yet.
+Earlier development images ran on the USB bench unit ([boot history](mainline-uboot.md), sections 3.12–3.16). The [integrated build](cannoli-integration-20261219.md) was tested offline.
 
-### The first start on `echo1`
+### Proposed stock-loader trial on the no-USB unit
 
-`echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons is expected to start TECHO5 (not yet tested on `echo1`):
-- `echo1` needs an image built with `OPENDOT_STOCK_LOADER=1 tools/build-image.sh`; the default image resets in stage 1 under Amazon's loader, because nothing names its slot (see "System binding");
+The proposal keeps TECHO5 in B as the default. A one-time boot of A and a return to B after a reset remain unverified on `echo1`. No installation is supported.
+- Only the development `stock-loader` policy permits the missing slot information under the vendor loader. The default `uboot` policy resets in stage 1.
 - stage 1 logs to the kernel log and resets with sysrq `b` on any error (no rescue shell, nothing waits for USB);
-- a supervisor started by stage 1 treats the boot as a trial (the stock loader sets no `/chosen/opendot,trial`): unless Jakub's Mac confirms it over SSH within 300 s (`mkdir -p /run/opendot && : > /run/opendot/reachable`), it stops feeding the hardware watchdog, and the board resets about 30 s later, as expected into TECHO5. It also stops feeding when `wlan0` is gone, `wpa_supplicant` or `udhcpc` has died or nothing listens on TCP port 22 for more than 60 s (180 s after boot); `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
+- A missing trial property makes the supervisor require remote confirmation before 300 seconds of uptime. Without it, the supervisor stops feeding the watchdog. The expected hardware timeout is another 30 seconds. Local liveness also requires the wireless interface, supplicant, DHCP client and SSH listener after the startup grace period.
 - a kernel panic resets after 5 s (`panic=5`).
 
-Once confirmed, an access-point or router outage does not reset OpenDot: the watchdog is fed on the board's own daemons, not on the network (issue #15). Only when the network was up in this boot and has then been gone for an hour does the supervisor reboot once, orderly, which on `echo1` returns to TECHO5. An outage before the confirmation ends the trial. The rules are in `docs/mainline-uboot.md` section 5.5.
+After confirmation the watchdog follows local liveness. An hour of network loss after previous connectivity in that boot can trigger one orderly restart. The vendor loader decides which slot starts next. See [Wi-Fi recovery](wifi-recovery.md).
 
-The remaining way back is Jakub cutting the power, for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
+A hang before watchdog coverage begins could strand a unit without remote access. No autonomous recovery has been demonstrated for that case.
 
-Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. OpenDot does not write NAND at all: the DTB marks every partition read-only, so UBI attaches read-only (see below). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
+The base image has no A/B updater. The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
 
 The RAM-only FIT of earlier revisions is gone: it needs echo64's flasher over USB, which `echo1` does not have.
 
@@ -110,7 +110,7 @@ There is no default slot. `slot-policy stock-loader` is the development build fo
 | `system-cannoli-base.manifest` (a copy, not signed) | the same line | the same line |
 | stage 1 under Amazon's loader | resets, `no /chosen/opendot,slot` | starts `system_a`, logs `development build for the stock loader` |
 
-A signer must look inside the `Image`, not at the copy: `check-binding.sh IMAGE SYSTEM_MAP INITRAMFS SQFS uboot` fails on a stock-loader build. Nothing signs yet, so no such step exists. Both builds have the same watchdog limits and the same reset path.
+The [offline signer](fit-signatures.md#31-the-production-profile-cannoli-612) checks the embedded policy and matching system before and after signing with `--profile cannoli-612`. It rejects `stock-loader`. The unprofiled test path omits this check. There is no production deployment.
 
 **Volume.** Checked from `/sys/class/ubi/ubi0/ubi0_N/` before the first read, and once more after the hash and before the mount, because the first open or a failed read of a static volume can set `corrupted` after the first check:
 
@@ -179,7 +179,7 @@ There is no NTP, Bluetooth stack, audio daemon or update tool yet.
 
 ## Sizes
 
-From the Prodesk build of this revision (no `local/`):
+Historical measurements recorded at `b446564` without local settings. For the later build at `04a71a7`, see [integration checks](cannoli-integration-20261219.md).
 
 | File | Bytes | Limit |
 |---|---|---|
@@ -194,10 +194,10 @@ A clean build (`out/build` removed, downloads kept) took 9 minutes. Two rebuilds
 
 echo64 reports these on its own units: the kernel, patches and DTB boot `cannoli` from `boot_a`/`boot_b`, the stage-1 initramfs mounts `system_<slot>`, Wi-Fi, Bluetooth, audio, LEDs, thermal and the USB console work, and A/B updates through `ubiblock` and sub-page writes keep the NAND healthy. It does not say which `cannoli` board revisions it was tried on; `cannoli-board-probe` chooses between the LED, amplifier and microphone parts at boot.
 
-`echo1`'s board has a MAX98396 amplifier, a TLV320ADC5140 microphone ADC and an LP5036 LED driver. echo64's DTS describes all three (`max98396@38` on `i2c3`, `tlv320adc5140@4c` on `i2c4`, `lp5036@31` on `i2c0`), `cannoli-board-probe` chooses each of them when it finds it, the `mendocino` machine driver selects `SND_SOC_MAX98396` and `SND_SOC_TLV320ADCX140` (with echo64's patches `0017` and `0018` for the ADC5140), and the config enables `LEDS_LP50XX`. echo64 lists them as supported alternatives, but the TLV320ADC5140 and LP5036 are untested on `cannoli` as far as this project knows.
+The proposed hardware profile for `echo1` includes a MAX98396 amplifier, a TLV320ADC5140 microphone ADC and an LP5036 LED driver. echo64's DTS describes all three (`max98396@38` on `i2c3`, `tlv320adc5140@4c` on `i2c4`, `lp5036@31` on `i2c0`), `cannoli-board-probe` chooses each of them when it finds it, the `mendocino` machine driver selects `SND_SOC_MAX98396` and `SND_SOC_TLV320ADCX140` (with echo64's patches `0017` and `0018` for the ADC5140), and the config enables `LEDS_LP50XX`. echo64 lists them as supported alternatives, but the TLV320ADC5140 and LP5036 are untested on `cannoli` as far as this project knows.
 
-Not verified for OpenDot:
-- Nothing of this image has run on any Echo, `echo1` included. `echo1`'s board revision and parts (`cannoli-board-probe` result) are not recorded yet.
+Open questions for the proposed stock-loader trial on the no-USB unit:
+- No OpenDot boot on this unit has been established. The exact combination of board components still needs confirmation.
 - Whether the vendor loader starts this kernel at all, and with which DTB; that belongs to the `boot_a` packaging.
 - Whether the loader's DTB carries an `/idme` node, and whether `/proc/idme` exists under this kernel. Without either, `wlan0` uses TECHO5's kept `wlan-mac` when `userdata` has one, else the driver's address, and DHCP may hand out a different address than under TECHO5.
 - A read-only UBI attach on the real NAND, `ubiblock` on a read-only UBI, and a read-only UBIFS mount of TECHO5's `userdata` while it may be unclean from a power cut.

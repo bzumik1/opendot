@@ -8,7 +8,13 @@ agent and recoverable system updates.
 
 ## Current status
 
-The first component is a read-only diagnostic CLI. It prints a single JSON
+**No supported installation is available.** Start with [project status and recovery limits](docs/recovery-limits.md).
+Earlier development builds booted both OS slots on the USB test unit.
+The signed chain and a return to TECHO5 on the no-USB unit remain unproven.
+
+## Agent and image service
+
+`opendot-agent status` is read-only. It prints a single JSON
 object with the agent version, OS, target architecture, uptime in seconds and
 total and available memory in KiB. Missing Linux procfs metrics appear as
 `null`. It opens no network sockets and needs no credentials or root access.
@@ -31,10 +37,15 @@ a wake word in them ([docs/wake-word.md](docs/wake-word.md)). Another adds
 simulated buttons, mute switch, LED ring and output volume
 ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third plays Home
 Assistant's announcements to a software output that makes no sound
-([docs/announcements.md](docs/announcements.md)). The service never turns any of
-them on.
+([docs/announcements.md](docs/announcements.md)). The image service enables none of
+these options or the optional sensor export. Its keyed listener uses Noise
+on all IPv4 interfaces on port 6053. Tests with containerized Home Assistant
+Core and the [virtual player](docs/player-loop.md) do not establish live
+microphone or speaker operation on an Echo.
 
-A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
+The [Buildroot image](docs/buildroot.md) uses read-only flash partitions.
+See the [integration record](docs/cannoli-integration-20261219.md) for the
+offline build and [optional HTTPS profile](docs/agent-image-https.md).
 
 `opendot-peripherals` reads the LED ring, buttons, light sensor and CPU
 temperature and simulates the ring states. It writes nothing to the hardware
@@ -42,16 +53,18 @@ temperature and simulates the ring states. It writes nothing to the hardware
 
 ## Development
 
-Use a current stable Rust toolchain with rustup.
+Use a current stable Rust toolchain with rustup. For the optional loopback
+server, set `TEST_MAC` to a unique, locally administered test MAC address.
+Stop the foreground server with Ctrl-C.
 
 ```sh
 cargo test --locked
-cargo run --locked -- status
-cargo run --locked -- serve --mac 02:00:00:00:00:01
+cargo run --locked -p opendot-agent -- status
+cargo run --locked -p opendot-agent -- serve --mac "$TEST_MAC"
 ```
 
 Build static Linux executables for the current 32-bit TECHO5 environment
-and the planned 64-bit port.
+and the 64-bit development image.
 
 ```sh
 rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl
@@ -63,12 +76,16 @@ Each binary is written to `target/<target>/release/opendot-agent`.
 CI runs both executables under QEMU. This exercises the CLI with Linux
 procfs, without emulating the Echo board or peripherals.
 
-## Roadmap
+## Development evidence and open work
 
-1. Measure idle resources on a working [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot) alongside its voice service.
-2. Expose diagnostics to Home Assistant and test reconnection on a local network.
-3. Evaluate the ARM64 drivers from [echo64](https://github.com/b0bs0n/echo64) on a separate development unit.
-4. Prototype a Buildroot image and signed A/B updates inspired by [WallView](https://github.com/bzumik1/wallview). Verify rollback and recovery before daily use. Starting an update or a rollback from Home Assistant works with simulated devices only ([docs/ota-home-assistant.md](docs/ota-home-assistant.md)).
-5. Port mainline U-Boot with read-only NAND and A/B rollback, first on a development unit with USB ([design](docs/mainline-uboot.md)).
+- [Wi-Fi recovery](docs/wifi-recovery.md) and [bench boot history](docs/mainline-uboot.md)
+- [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
+- [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
+- [Production checklist](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
+
+OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)
+for hardware and voice work, [echo64](https://github.com/b0bs0n/echo64)
+for Linux support and [WallView](https://github.com/bzumik1/wallview)
+for system and update design.
 
 Keep device backups, logs, network configuration and keys outside this repository.

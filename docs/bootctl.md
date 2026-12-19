@@ -2,7 +2,7 @@
 
 `bootctl/` is a Rust library (`opendot-bootctl`) that decides and serializes every change Linux makes to the Design A slot record in `cache` (`docs/mainline-uboot.md` sections 5.3 to 5.7). It is the step "Linux cannot commit a record" of section 3.16.
 
-**Scope of this stage.** Decision logic, the record codec, and two stores for the host: one in memory, one in regular files. There is no backend for UBI, MTD or block devices, no `UBI_IOCEBCH`, no updater, nothing that writes an image, and the agent does not link it. Nothing here has run on an Echo. Every result below is a host simulation, not a power-cut test (see [Simulation is not a power-cut test](#simulation-is-not-a-power-cut-test)).
+**Scope of this crate.** The library provides decision logic, a record codec and host stores in memory or regular files. The separate [UBI backend](../bootctl-ubi/) runs in a [synthetic NAND lab](ubi-current-results.md). The image service does not link a slot writer. Results on this page are host simulations. See [Simulation is not a power-cut test](#simulation-is-not-a-power-cut-test).
 
 ## Modules
 
