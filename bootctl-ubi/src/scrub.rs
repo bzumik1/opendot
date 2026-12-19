@@ -1,5 +1,9 @@
+mod saved;
+
 use std::io::{self, Read};
 use std::time::Duration;
+
+pub use saved::poll_saved;
 
 pub const BOOT_BYTES: u64 = 53 * bootctl::file::VOLUME_LEB_BYTES as u64;
 pub const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
