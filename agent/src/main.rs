@@ -1,6 +1,10 @@
+#[cfg(not(test))]
+#[macro_use]
+mod log;
 mod api;
 mod noise;
 mod proto;
+mod stop;
 mod voice;
 
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
@@ -47,6 +51,7 @@ fn read_uptime() -> Option<u64> {
 }
 
 fn serve(args: &[OsString]) -> Result<(), String> {
+    let signals = stop::Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
     let mut interface = None;
@@ -96,6 +101,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         "plaintext"
     };
     let server = api::Server::bind(listen, config)?;
+    signals
+        .watch(voice.clone())
+        .map_err(|e| format!("cannot wait for signals: {e}"))?;
     eprintln!(
         "serving the ESPHome native API as {} on {} with {mode}",
         identity.name,

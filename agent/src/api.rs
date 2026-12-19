@@ -186,6 +186,14 @@ impl Server {
                     continue;
                 }
             };
+            if self
+                .config
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.closing().is_some())
+            {
+                continue;
+            }
             let accepted = Instant::now();
             let Some(slot) = ClientSlot::acquire(&self.clients) else {
                 eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
@@ -243,6 +251,7 @@ enum Flow {
 #[derive(Default)]
 struct Outbox {
     started: Vec<u8>,
+    started_stop: bool,
     waiting: VecDeque<(u32, Vec<u8>)>,
     blocked: Option<Instant>,
 }
@@ -250,6 +259,11 @@ struct Outbox {
 impl Outbox {
     fn is_empty(&self) -> bool {
         self.started.is_empty() && self.waiting.is_empty()
+    }
+
+    fn holds_stop(&self) -> bool {
+        (self.started_stop && !self.started.is_empty())
+            || self.waiting.iter().any(|(k, p)| voice::is_stop(*k, p))
     }
 
     fn is_full(&self) -> bool {
@@ -294,6 +308,18 @@ impl<'a> Connection<'a> {
     }
 
     fn run(mut self) -> io::Result<&'static str> {
+        let result = self.serve();
+        if let Some(link) = &self.voice {
+            link.voice.leave(
+                link.id,
+                self.outbox.holds_stop(),
+                unacknowledged(&self.stream),
+            );
+        }
+        result
+    }
+
+    fn serve(&mut self) -> io::Result<&'static str> {
         self.stream.set_nodelay(true)?;
         self.stream
             .set_write_timeout(Some(self.config.write_timeout))?;
@@ -345,8 +371,17 @@ impl<'a> Connection<'a> {
             }
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
             if let Some((voice, id)) = voice {
-                let mut step = voice.step(id, &mut self)?;
+                let mut step = voice.step(id, self)?;
                 self.flush()?;
+                if let Some(deadline) = voice.closing() {
+                    if voice.is_done(id) && self.outbox.is_empty() {
+                        return Ok("the agent stops");
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok("the agent stops without waiting longer");
+                    }
+                    step = step.or(Wait::until(deadline));
+                }
                 if let Some(blocked) = self.outbox.blocked {
                     let deadline = blocked + self.config.write_timeout;
                     if Instant::now() >= deadline {
@@ -510,6 +545,7 @@ impl<'a> Connection<'a> {
                     self.outbox.blocked = None;
                     return Ok(());
                 };
+                self.outbox.started_stop = voice::is_stop(kind, &payload);
                 self.outbox.started = self.seal(kind, &payload)?;
             }
             match send_now(&self.stream, &self.outbox.started) {
@@ -569,7 +605,7 @@ fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 
-fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+pub fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     let wait = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
     if ready >= 0 {
@@ -581,6 +617,12 @@ fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     }
     fds.iter_mut().for_each(|fd| fd.revents = 0);
     Ok(())
+}
+
+fn unacknowledged(stream: &TcpStream) -> bool {
+    let mut bytes: libc::c_int = 0;
+    let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    result != 0 || bytes != 0
 }
 
 fn limit_send_buffer(stream: &TcpStream) -> io::Result<()> {

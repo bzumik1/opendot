@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, ErrorKind, Read, Write},
     mem,
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -41,6 +41,7 @@ pub const SEND_BUFFER: i32 = 16 * 1024;
 pub const MAX_FRAMES: u32 = 937;
 const DEFAULT_FRAMES: u32 = 94;
 const MAX_LINE: u64 = 64;
+const CLOSE_MARGIN: Duration = Duration::from_millis(250);
 
 pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status";
 
@@ -91,6 +92,7 @@ pub enum Refused {
     NoClient,
     Busy,
     Length,
+    Stopping,
 }
 
 impl fmt::Display for Refused {
@@ -101,6 +103,7 @@ impl fmt::Display for Refused {
             Self::NoClient => f.write_str("no Assist client is subscribed"),
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
+            Self::Stopping => f.write_str("the agent stops"),
         }
     }
 }
@@ -167,6 +170,7 @@ pub struct Timing {
     pub claim: Duration,
     pub silence: Duration,
     pub run: Duration,
+    pub close: Duration,
 }
 
 impl Default for Timing {
@@ -182,6 +186,7 @@ impl Default for Timing {
             claim: Duration::from_secs(10),
             silence: Duration::from_secs(90),
             run: Duration::from_secs(32),
+            close: Duration::from_millis(2500),
         }
     }
 }
@@ -242,6 +247,16 @@ impl Inner {
         self.settle(phase, why);
     }
 
+    fn close(&mut self) {
+        self.waiting = None;
+        if matches!(
+            self.phase,
+            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
+        ) {
+            self.abort("the agent stops");
+        }
+    }
+
     fn drop_run(&mut self, why: &str) {
         if self.phase != Phase::Idle {
             self.settle(Phase::Idle, why);
@@ -268,7 +283,7 @@ pub struct Wait {
 }
 
 impl Wait {
-    fn until(deadline: Instant) -> Self {
+    pub fn until(deadline: Instant) -> Self {
         Self {
             until: Some(deadline),
             writable: false,
@@ -296,6 +311,8 @@ pub struct Voice {
     timing: Timing,
     make_source: fn(u32) -> Box<dyn AudioSource>,
     inner: Mutex<Inner>,
+    closing: OnceLock<Instant>,
+    released: Condvar,
 }
 
 impl Voice {
@@ -321,11 +338,65 @@ impl Voice {
                 run: 0,
                 sent: 0,
             }),
+            closing: OnceLock::new(),
+            released: Condvar::new(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn close(&self) {
+        self.closing
+            .get_or_init(|| Instant::now() + self.timing.close);
+        let mut inner = self.lock();
+        inner.close();
+        inner.wake();
+    }
+
+    pub fn closing(&self) -> Option<Instant> {
+        self.closing.get().copied()
+    }
+
+    pub fn wait_closed(&self) -> bool {
+        let Some(deadline) = self.closing() else {
+            return false;
+        };
+        let limit = (deadline + CLOSE_MARGIN).saturating_duration_since(Instant::now());
+        let (inner, _) = self
+            .released
+            .wait_timeout_while(self.lock(), limit, |inner| inner.owner.is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+        inner.owner.is_none()
+    }
+
+    pub fn is_done(&self, id: u64) -> bool {
+        let inner = self.lock();
+        !inner.owned_by(id) || (inner.phase == Phase::Idle && !inner.responding)
+    }
+
+    pub fn leave(&self, id: u64, held: bool, unacknowledged: bool) {
+        let inner = self.lock();
+        if self.closing().is_none() || !inner.owned_by(id) {
+            return;
+        }
+        let verdict = match inner.phase {
+            Phase::Idle | Phase::Starting { .. } => return,
+            Phase::AwaitingEnd { .. } => "is complete and stays with the client, its end is open",
+            Phase::Requested { .. } | Phase::Streaming { .. } | Phase::Aborting => {
+                "is cut, the stop could not be sent"
+            }
+            Phase::Draining { .. } if held => "is cut, the stop could not be sent",
+            Phase::Draining { heard: true, .. } if !inner.unanswered => {
+                "is cut, the client took the stop, its end is open"
+            }
+            Phase::Draining { .. } if unacknowledged => {
+                "is cut, the stop was sent and not acknowledged"
+            }
+            Phase::Draining { .. } => "is cut, the stop reached the client's host, no answer",
+        };
+        eprintln!("voice: run {} {verdict}", inner.run);
     }
 
     pub fn status(&self) -> Status {
@@ -341,6 +412,9 @@ impl Voice {
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
         let mut inner = self.lock();
+        if self.closing().is_some() {
+            return Err(Refused::Stopping);
+        }
         match inner.mute {
             Mute::Unknown => return Err(Refused::MuteUnknown),
             Mute::On => return Err(Refused::Muted),
@@ -367,15 +441,23 @@ impl Voice {
 
     pub fn stop(&self) {
         let mut inner = self.lock();
-        inner.abort("stopped");
+        self.cut(&mut inner, "stopped");
         inner.wake();
+    }
+
+    fn cut(&self, inner: &mut Inner, why: &str) {
+        if self.closing().is_some() {
+            inner.close();
+        } else {
+            inner.abort(why);
+        }
     }
 
     pub fn set_mute(&self, mute: Mute) {
         let mut inner = self.lock();
         inner.mute = mute;
         if mute != Mute::Off {
-            inner.abort("muted");
+            self.cut(&mut inner, "muted");
             inner.wake();
         }
     }
@@ -406,7 +488,11 @@ impl Voice {
         inner.responding = false;
         inner.probe = None;
         eprintln!("voice: client gone, {why}");
-        inner.owner = inner.waiting.take().map(|waiting| waiting.client);
+        let waiting = inner.waiting.take();
+        inner.owner = waiting
+            .filter(|_| self.closing().is_none())
+            .map(|waiting| waiting.client);
+        self.released.notify_all();
         if inner.owner.is_some() {
             eprintln!("voice: the waiting client is subscribed");
         }
@@ -415,7 +501,7 @@ impl Voice {
 
     fn claim(&self, id: u64, waker: &Arc<UnixStream>) {
         let mut inner = self.lock();
-        if inner.owned_by(id) {
+        if inner.owned_by(id) || self.closing().is_some() {
             return;
         }
         let client = Client {
@@ -533,6 +619,9 @@ impl Voice {
         let mut inner = self.lock();
         if !inner.owned_by(id) {
             return Ok(Wait::default());
+        }
+        if self.closing().is_some() {
+            inner.close();
         }
         let alive = self.probe(&mut inner, outlet)?;
         let wait = self.advance(&mut inner, outlet)?;
@@ -771,6 +860,10 @@ fn malformed(error: FrameError) -> io::Error {
     )
 }
 
+pub fn is_stop(kind: u32, payload: &[u8]) -> bool {
+    kind == RUN_REQUEST && payload.is_empty()
+}
+
 fn run_request() -> Vec<u8> {
     let audio_settings = Message::default().float(3, 1.0).into_bytes();
     Message::default()
@@ -804,6 +897,9 @@ fn event_name(kind: u64) -> &'static str {
 }
 
 fn command(voice: &Voice, line: &str) -> Result<(), String> {
+    if voice.closing().is_some() {
+        return Err(Refused::Stopping.to_string());
+    }
     let words: Vec<_> = line.split_whitespace().collect();
     match words[..] {
         [] => return Ok(()),
@@ -851,7 +947,12 @@ mod tests {
             KEY, NoiseClient, identity, noise_config, start, start_counted, wait_for_free_slots,
         },
     };
-    use std::{collections::HashSet, net::SocketAddr, sync::atomic::AtomicUsize, thread};
+    use std::{
+        collections::HashSet,
+        net::{SocketAddr, TcpStream},
+        sync::atomic::AtomicUsize,
+        thread,
+    };
 
     const HELLO: u16 = 1;
     const DISCONNECT: u16 = 5;
@@ -871,6 +972,7 @@ mod tests {
             claim: Duration::from_secs(5),
             silence: Duration::from_secs(5),
             run: Duration::from_secs(30),
+            close: Duration::from_secs(5),
         }
     }
 
@@ -1729,5 +1831,272 @@ mod tests {
         run(&format!("{}mute off\nstart\n", "x".repeat(64)));
         assert_eq!(voice.status().run, 1);
         assert_eq!(voice.status().mute, Mute::Unknown);
+    }
+
+    fn expect_close(client: &mut NoiseClient) {
+        if let Some((kind, _)) = client.receive() {
+            panic!("message {kind} after the last one");
+        }
+    }
+
+    fn check_closed(voice: &Voice, asked: Instant, limit: Duration) {
+        assert!(voice.wait_closed());
+        assert!(asked.elapsed() < limit, "{:?}", asked.elapsed());
+        let status = voice.status();
+        assert!(!status.subscribed);
+        assert_eq!(status.phase, "idle");
+        assert!(voice.lock().source.is_none());
+    }
+
+    const PROMPT: Duration = Duration::from_secs(1);
+
+    struct Recorder(Vec<u32>);
+
+    impl Outlet for Recorder {
+        fn writable(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn send(&mut self, kind: u32, _: &[u8]) -> io::Result<()> {
+            self.0.push(kind);
+            Ok(())
+        }
+
+        fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+            self.send(kind, payload)
+        }
+    }
+
+    #[test]
+    fn closing_before_the_request_sends_nothing() {
+        let voice = Voice::with_timing(timing());
+        let link = voice.attach().unwrap();
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+        voice.set_mute(Mute::Off);
+        voice.start(5).unwrap();
+        voice.close();
+        let mut sent = Recorder(Vec::new());
+        voice.step(link.id, &mut sent).unwrap();
+        assert_eq!(sent.0, []);
+        assert!(voice.is_done(link.id));
+        drop(link);
+        check_closed(&voice, Instant::now(), PROMPT);
+    }
+
+    #[test]
+    fn closing_while_idle_is_quick_and_final() {
+        let (voice, addr, mut client) = ready(timing());
+        let mut other = connect(addr);
+        let asked = Instant::now();
+        voice.close();
+        assert_eq!(voice.start(1), Err(Refused::Stopping));
+        assert!(command(&voice, "start 1").is_err());
+        assert!(command(&voice, "mute off").is_err());
+        expect_close(&mut client);
+        check_closed(&voice, asked, PROMPT);
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        other.send(SUBSCRIBE_REQUEST as u16, &request);
+        expect_close(&mut other);
+        assert!(!voice.status().subscribed);
+        let mut refused = TcpStream::connect(addr).unwrap();
+        refused
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn closing_cuts_a_run_before_its_first_frame() {
+        for answered in [true, false] {
+            let (voice, _, mut client) = ready(timing());
+            voice.start(10).unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request());
+            let asked = Instant::now();
+            voice.close();
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            if answered {
+                client.send(RUN_RESPONSE as u16, &[]);
+                assert!(client.expect(RUN_REQUEST).is_empty());
+                event(&mut client, EVENT_RUN_END);
+            } else {
+                let error = Message::default().bool(2, true).into_bytes();
+                client.send(RUN_RESPONSE as u16, &error);
+            }
+            expect_close(&mut client);
+            check_closed(&voice, asked, PROMPT);
+            assert_eq!(voice.status().sent, 0);
+        }
+    }
+
+    #[test]
+    fn closing_cuts_a_run_in_the_middle_once() {
+        type Act = fn(&Voice);
+        let nothing: Act = |_| {};
+        let cases: [(Act, Act); 5] = [
+            (nothing, nothing),
+            (nothing, Voice::close),
+            (nothing, |voice| console(voice, &mut io::empty())),
+            (Voice::stop, nothing),
+            (|voice| voice.set_mute(Mute::On), nothing),
+        ];
+        for (before, after) in cases {
+            let (voice, _, mut client) = ready(timing());
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            let wanted = expected(MAX_FRAMES);
+            for frame in &wanted[..5] {
+                assert_eq!(audio(&client.expect(AUDIO)).as_ref(), Some(frame));
+            }
+            before(&voice);
+            let asked = Instant::now();
+            voice.close();
+            assert!(voice.lock().source.is_none());
+            let deadline = voice.closing();
+            after(&voice);
+            assert_eq!(voice.closing(), deadline);
+            let sent = voice.status().sent as usize;
+            for frame in &wanted[5..sent] {
+                assert_eq!(audio(&client.expect(AUDIO)).as_ref(), Some(frame));
+            }
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            event(&mut client, EVENT_RUN_END);
+            expect_close(&mut client);
+            check_closed(&voice, asked, PROMPT);
+            assert_eq!(voice.status().sent as usize, sent);
+        }
+    }
+
+    #[test]
+    fn closing_leaves_a_complete_command_alone() {
+        type Act = fn(&Voice);
+        let acts: [Act; 4] = [
+            |_| {},
+            Voice::close,
+            Voice::stop,
+            |voice| console(voice, &mut io::empty()),
+        ];
+        for act in acts {
+            for heard_enough in [false, true] {
+                let (voice, _, mut client) = ready(timing());
+                voice
+                    .start(if heard_enough { MAX_FRAMES } else { 2 })
+                    .unwrap();
+                accept(&mut client);
+                client.expect(AUDIO);
+                if heard_enough {
+                    event(&mut client, EVENT_STT_VAD_END);
+                }
+                wait_phase(&voice, "awaiting the end");
+                let asked = Instant::now();
+                voice.close();
+                act(&voice);
+                assert_eq!(voice.status().phase, "awaiting the end");
+                event(&mut client, EVENT_TTS_START);
+                event(&mut client, EVENT_RUN_END);
+                let mut kinds = Vec::new();
+                while let Some((kind, _)) = client.receive() {
+                    kinds.push(kind);
+                }
+                assert!(!kinds.contains(&RUN_REQUEST));
+                assert_eq!(kinds.last(), Some(&RESPONSE_FINISHED));
+                check_closed(&voice, asked, PROMPT);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_does_not_wait_long_for_the_end() {
+        for complete in [false, true] {
+            let mut quick = timing();
+            quick.close = Duration::from_millis(300);
+            let (voice, _, mut client) = ready(quick);
+            voice.start(if complete { 1 } else { MAX_FRAMES }).unwrap();
+            accept(&mut client);
+            client.expect(AUDIO);
+            if complete {
+                assert_eq!(client.expect(AUDIO), [0x10, 1]);
+                wait_phase(&voice, "awaiting the end");
+            }
+            let asked = Instant::now();
+            voice.close();
+            thread::sleep(Duration::from_millis(100));
+            voice.close();
+            check_closed(&voice, asked, PROMPT);
+            assert!(asked.elapsed() >= Duration::from_millis(300));
+            let mut stops = 0;
+            while let Some((kind, payload)) = client.receive() {
+                stops += u32::from(is_stop(kind, &payload));
+            }
+            assert_eq!(stops, u32::from(!complete));
+        }
+    }
+
+    #[test]
+    fn closing_on_a_stalled_client_is_bounded_and_keeps_the_frames_whole() {
+        for recovers in [false, true] {
+            let mut quick = timing();
+            quick.frame = Duration::from_micros(100);
+            quick.close = Duration::from_millis(if recovers { 5000 } else { 500 });
+            let (voice, addr, _) = stalling(Duration::from_secs(60), quick);
+            let mut client = stall(&voice, addr);
+            wait_full(&voice);
+            let asked = Instant::now();
+            voice.close();
+            wait_phase(&voice, "draining");
+            assert!(asked.elapsed() < PROMPT);
+            let sent = voice.status().sent;
+            assert!(sent < MAX_FRAMES);
+            if !recovers {
+                check_closed(&voice, asked, Duration::from_millis(1000));
+            }
+            let mut received = Vec::new();
+            let stopped = loop {
+                match client.receive() {
+                    Some((AUDIO, payload)) => received.push(audio(&payload).unwrap()),
+                    Some((RUN_REQUEST, payload)) => break payload.is_empty(),
+                    Some(other) => panic!("{other:?}"),
+                    None => break false,
+                }
+            };
+            assert!(expected(sent).starts_with(&received));
+            if recovers {
+                assert!(stopped);
+                assert_eq!(received.len(), sent as usize);
+                event(&mut client, EVENT_RUN_END);
+                expect_close(&mut client);
+                check_closed(&voice, asked, timing().close);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_after_a_lost_connection_is_quick() {
+        let (voice, _, mut client) = ready(timing());
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        drop(client);
+        let asked = Instant::now();
+        voice.close();
+        check_closed(&voice, asked, PROMPT);
+    }
+
+    #[test]
+    fn closing_does_not_promote_the_waiting_client() {
+        let (voice, addr, mut client) = ready(timing());
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        let mut other = connect(addr);
+        subscribe(&mut other, 4);
+        assert!(voice.lock().waiting.is_some());
+        let asked = Instant::now();
+        voice.close();
+        assert!(voice.lock().waiting.is_none());
+        drop(client);
+        check_closed(&voice, asked, PROMPT);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!voice.status().subscribed);
     }
 }
