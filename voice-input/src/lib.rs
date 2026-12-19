@@ -1,5 +1,6 @@
 mod input;
 mod period;
+pub mod pointer;
 #[cfg(feature = "simulation")]
 pub mod simulation;
 mod tap;
