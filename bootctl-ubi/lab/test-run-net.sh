@@ -38,17 +38,20 @@ run() {
 pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
 writers=
+reads=
 for slot in a b; do
     for scenario in split unsettled; do
         line="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
         writers="$writers$line\n"
+        reads="${reads}LAB recovery read_errors=4 extra_writes=0 copies=2,3\n"
     done
 done
 summary="LAB health ok trials=10\n$pass"
-run pass health 0 "$writers$summary" health
+run pass health 0 "$writers$reads$summary" health
+run fail healthnoreads 0 "$writers$summary" health
 run fail healthold 0 "LAB health ok trials=6\n$pass" health
-run fail healthmissing 0 "$summary" health
-run fail healthduplicate 0 "$writers$writers$summary" health
+run fail healthmissing 0 "$reads$summary" health
+run fail healthduplicate 0 "$writers$writers$reads$summary" health
 run fail mixed 0 "LAB health ok trials=10\n$ok$pass" health,rounds
 run fail wrongroot 0 "$pass" health
 run pass single 0 "$ok$pass" rounds

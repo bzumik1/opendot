@@ -46,6 +46,7 @@ if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
 fi
 if [ "${1-}" = health ]; then
     grep -qx 'LAB health ok trials=10' "$log"
+    [ "$(grep -c 'LAB recovery read_errors=4 extra_writes=0 copies=2,3$' "$log")" -eq 4 ] || { echo "incomplete trial read fault checks" >&2; exit 1; }
     for slot in a b; do
         for scenario in split unsettled; do
             result="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"

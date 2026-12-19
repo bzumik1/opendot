@@ -4,7 +4,8 @@ use crate::chosen::{BootInfo, BootReason};
 use crate::confirm::RemoteConfirmation;
 use crate::identity::{BootId, BuildIdentity, RunningSystem, SystemId};
 use crate::record::{
-    BuildId, FLAG_FALLBACK_ALLOWED, MAX_FAIL_DEFAULT, Record, RecordError, SEQ_FIRST,
+    BuildId, FLAG_FALLBACK_ALLOWED, MAX_FAIL_DEFAULT, RECORD_LEN, Record, RecordError, SEQ_FIRST,
+    SEQ_LAST,
 };
 use crate::seq;
 use crate::slot::Slot;
@@ -487,7 +488,89 @@ fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal
 }
 
 pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairReport, TxnError> {
-    let snap = loaded(store)?;
+    let snap = if boot.reason == BootReason::Trial {
+        trial_snapshot(store, boot, None)?
+    } else {
+        loaded(store)?
+    };
+    repair_snapshot(store, boot, snap)
+}
+
+pub fn repair_trial(
+    store: &mut dyn RecordStore,
+    running: &RunningSystem,
+) -> Result<RepairReport, TxnError> {
+    let boot = running.boot();
+    let snap = trial_snapshot(store, boot, Some(running.build().system.build_id()))?;
+    repair_snapshot(store, boot, snap)
+}
+
+fn trial_snapshot(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    build: Option<BuildId>,
+) -> Result<Snapshot, TxnError> {
+    if !boot.trial
+        || boot.reason != BootReason::Trial
+        || !(SEQ_FIRST..=SEQ_LAST).contains(&boot.record_seq)
+    {
+        return Err(Refusal::NotAnUpdateTrial.into());
+    }
+    let snap = readable(store)?;
+    let rec = snap.newest().ok_or(Refusal::NoValidRecord)?;
+    rec.validate().map_err(Refusal::Record)?;
+    let committed = rec.active == boot.slot;
+    let expected = if committed {
+        seq::next(boot.record_seq)
+    } else {
+        boot.record_seq
+    };
+    if rec.seq != expected {
+        return Err(Refusal::RecordChangedSinceBoot {
+            at_boot: boot.record_seq,
+            now: rec.seq,
+        }
+        .into());
+    }
+    if !rec.is_bootable(boot.slot) {
+        return Err(Refusal::TargetNotBootable.into());
+    }
+    if let Some(build) = build {
+        require_build(rec, boot.slot, build)?;
+    }
+    if let Some(stale) = snap.stale() {
+        if let Copy::Valid { record: other, raw } = &snap.copies[stale] {
+            if other.seq == rec.seq {
+                let chosen = snap.newest_raw().ok_or(Refusal::NoValidRecord)?;
+                if raw[..RECORD_LEN] != chosen[..RECORD_LEN] {
+                    return Err(Refusal::RecordsDiverge.into());
+                }
+            } else if !seq::is_newer(rec.seq, other.seq) {
+                return Err(Refusal::RecordsDiverge.into());
+            } else if committed {
+                let predecessor = Record {
+                    seq: boot.record_seq,
+                    active: boot.slot.other(),
+                    commit_time: other.commit_time,
+                    ..*rec
+                };
+                if *other != predecessor {
+                    return Err(Refusal::RecordsDiverge.into());
+                }
+            }
+        }
+        if readable(store)? != snap {
+            return Err(Refusal::RecordsDiverge.into());
+        }
+    }
+    Ok(snap)
+}
+
+fn repair_snapshot(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    snap: Snapshot,
+) -> Result<RepairReport, TxnError> {
     let chosen = snap.chosen().ok_or(Refusal::NoValidRecord)?;
     let Copy::Valid { record, raw } = &snap.copies[chosen] else {
         return Err(Refusal::NoValidRecord.into());

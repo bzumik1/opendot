@@ -225,7 +225,7 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
         assert_eq!(link.settlements, 0);
         let saved = checkpoint(&mut store, 2);
         assert_eq!(
-            bootctl::txn::repair(&mut store, running.boot()).unwrap(),
+            bootctl::txn::repair_trial(&mut store, &running).unwrap(),
             RepairReport::Consistent { seq: 3 }
         );
         let recovered = bootctl::txn::settle_trial(&mut store, &running, &mut link).unwrap();

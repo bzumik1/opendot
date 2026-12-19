@@ -156,7 +156,7 @@ fn interrupt(link: &mut health::Watched) {
 #[test]
 #[ignore = "requires an isolated ARM64 guest with synthetic NAND and agent"]
 fn interrupted_trial() {
-    use bootctl::txn::{Refusal, TxnError, repair, settle_trial};
+    use bootctl::txn::{Refusal, TxnError, repair_trial, settle_trial};
     use bootctl::{DeviceLink, RepairReport, RunningSystem};
 
     require_synthetic_guest();
@@ -186,9 +186,27 @@ fn interrupted_trial() {
     );
     assert_flash_changes(1);
     assert_eq!(raw_copies(), divergent);
+    for (offset, mode) in [(1, "fail"), (0, "ecc"), (3, "ecc"), (2, "fail")] {
+        let fired = store.read_faults_fired;
+        store.read_fault = Some(volume::ReadFault {
+            at: store.ops + offset,
+            mode,
+            count: 1000,
+        });
+        assert_eq!(
+            repair_trial(&mut store, &running),
+            Err(TxnError::Refused(Refusal::Unreadable))
+        );
+        assert!(store.read_faults_fired > fired);
+        assert_eq!(store.changes, 1);
+        assert_flash_changes(1);
+        assert_eq!(raw_copies(), divergent);
+    }
+    assert_eq!(checkpoint(&mut store, 1), divergent);
+    println!("LAB recovery read_errors=4 extra_writes=0 copies=2,3");
     if scenario == "split" {
         assert_eq!(
-            repair(&mut store, running.boot()).unwrap(),
+            repair_trial(&mut store, &running).unwrap(),
             RepairReport::Repaired { lnum: 0, seq: 3 }
         );
         let repaired = checkpoint(&mut store, 2);

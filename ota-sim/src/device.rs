@@ -476,7 +476,13 @@ impl Device {
         if self.settled || self.repair_failed {
             return Ok(());
         }
-        match self.on_record(Stage::Repair, |store, boot| txn::repair(store, boot))? {
+        let running = (self.boot.reason == bootctl::BootReason::Trial)
+            .then(|| self.running())
+            .transpose()?;
+        match self.on_record(Stage::Repair, |store, boot| match &running {
+            Some(system) => txn::repair_trial(store, system),
+            None => txn::repair(store, boot),
+        })? {
             Ok(_) => {
                 self.settled = true;
                 let snap = Snapshot::load(&mut self.store);
