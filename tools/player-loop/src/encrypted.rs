@@ -38,9 +38,7 @@ fn digest(data: &[u8]) -> String {
 #[test]
 #[ignore = "only in an isolated ARM64 snd-aloop guest"]
 fn encrypted_media_reaches_loopback() {
-    guard::require_marker().unwrap();
-    guard::require_virtual(Path::new("/")).unwrap();
-    loopback::guard().unwrap();
+    require_guest();
     let pcm: Vec<u8> = (0..48000)
         .flat_map(|i| {
             let phase = std::f64::consts::TAU * 550.0 * f64::from(i) / 48000.0;
@@ -51,6 +49,28 @@ fn encrypted_media_reaches_loopback() {
         digest(&pcm),
         "7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb"
     );
+    let (clip, offset, trailing) = capture(&pcm, |_, _| {});
+    assert_eq!(
+        digest(&clip),
+        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
+    );
+    println!(
+        "encrypted media verified frames=96000 offset={} trailing={}",
+        offset, trailing
+    );
+}
+
+fn require_guest() {
+    guard::require_marker().unwrap();
+    guard::require_virtual(Path::new("/")).unwrap();
+    loopback::guard().unwrap();
+}
+
+fn capture(
+    pcm: &[u8],
+    playing: impl FnOnce(&mut crate::api::tests::NoiseClient, &AtomicU64),
+) -> (Vec<u8>, usize, usize) {
+    require_guest();
     let frames = Arc::new(AtomicU64::default());
     let errno = Arc::new(Mutex::new(None));
     let report = Arc::new(Mutex::new(Report::default()));
@@ -95,7 +115,9 @@ fn encrypted_media_reaches_loopback() {
         thread::sleep(Duration::from_millis(5));
     }
     thread::sleep(Duration::from_millis(80));
-    crate::output::tests::encrypted_playback(Box::new(sink), &pcm, || {});
+    crate::output::tests::encrypted_playback(Box::new(sink), pcm, |client| {
+        playing(client, &frames)
+    });
     assert_eq!(Arc::strong_count(&errno), 1);
     assert_eq!(
         std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
@@ -120,13 +142,82 @@ fn encrypted_media_reaches_loopback() {
     assert!(offset >= 3840 && offset + 384000 + 3840 <= data.len());
     let (clip, tail) = data[offset..].split_at(384000);
     assert!(tail.iter().all(|v| *v == 0));
-    assert_eq!(
-        digest(clip),
-        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
-    );
+    (clip.to_vec(), offset / 4, tail.len() / 4)
+}
+
+fn position() -> (usize, usize) {
+    let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap();
+    assert!(status.contains("RUNNING"), "{status}");
+    let field = |key| {
+        status
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim() == key).then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap()
+    };
+    (field("hw_ptr"), field("appl_ptr"))
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn encrypted_live_levels() {
+    let pcm = 12000i16.to_le_bytes().repeat(48000);
+    let mut before = (0, 0);
+    let mut after = (0, 0);
+    let (clip, _, _) = capture(&pcm, |client, frames| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for (at, percent, muted) in [(19200, 25, false), (43200, 25, true), (67200, 100, false)] {
+            while frames.load(Ordering::SeqCst) < at {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            if muted {
+                before = position();
+            }
+            crate::output::tests::set_live(client, percent, muted);
+            if muted {
+                after = position();
+            }
+        }
+    });
+    let samples: Vec<_> = clip
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[a, b, c, d]| {
+            assert_eq!([a, b], [c, d]);
+            i16::from_le_bytes([a, b])
+        })
+        .collect();
+    for (range, expected) in [
+        (64..19200, 12000),
+        (30000..43200, 3000),
+        (54000..67200, 0),
+        (78000..95936, 12000),
+    ] {
+        for i in range {
+            assert_eq!(samples[i], expected, "frame {i}");
+        }
+    }
+    let silence = samples.iter().position(|v| *v == 0).unwrap();
+    let resume = silence + samples[silence..].iter().position(|v| *v != 0).unwrap();
+    assert!((before.1..=54000).contains(&silence));
+    assert!((67200..78000).contains(&resume));
+    assert!(silence <= after.1 + loopback::PERIOD as usize);
+    assert!(samples[30000..silence].iter().all(|v| *v == 3000));
+    for ramp in [&samples[19200..30000], &samples[resume..78000]] {
+        let middle = ramp.iter().filter(|v| (4000..11000).contains(*v)).count();
+        assert!((1050..1550).contains(&middle), "ramp middle {middle}");
+    }
+    assert!(before.0 <= after.0 && before.1 <= after.1);
     println!(
-        "encrypted media verified frames=96000 offset={} trailing={}",
-        offset / 4,
-        tail.len() / 4
+        "live levels verified frames=96000 hw={} app={} ack_hw={} ack_app={} silence={silence} resume={resume} lag={}",
+        before.0,
+        before.1,
+        after.0,
+        after.1,
+        silence - before.0
     );
 }

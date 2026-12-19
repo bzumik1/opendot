@@ -1105,11 +1105,33 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(all(feature = "announce", opendot_aloop))]
+    pub(crate) fn set_live(client: &mut NoiseClient, percent: u8, muted: bool) {
+        let request = Message::default()
+            .fixed32(1, key())
+            .bool(2, true)
+            .uint(3, if muted { COMMAND_MUTE } else { COMMAND_UNMUTE })
+            .bool(4, true)
+            .float(5, f32::from(percent) / 100.0)
+            .into_bytes();
+        client.send(COMMAND_REQUEST as u16, &request);
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            super::state(
+                key(),
+                Report {
+                    level: level(percent, muted),
+                    playing: true,
+                }
+            )
+        );
+    }
+
     #[cfg(feature = "announce")]
     pub(crate) fn encrypted_playback(
         sink: crate::announce::Device,
         pcm: &[u8],
-        on_playing: impl FnOnce(),
+        on_playing: impl FnOnce(&mut NoiseClient),
     ) {
         use crate::{
             api::tests::start_once,
@@ -1155,7 +1177,7 @@ pub(crate) mod tests {
             reported = client.expect(STATE_RESPONSE);
         }
         assert_eq!(reported, playing);
-        on_playing();
+        on_playing(&mut client);
         while reported == playing {
             reported = client.expect(STATE_RESPONSE);
         }
@@ -1225,7 +1247,7 @@ pub(crate) mod tests {
         let played = Arc::new(Mutex::new(Played::default()));
         let (release, gate) = std::sync::mpsc::channel();
         let sink = FakeSink(Arc::clone(&played), Some(gate));
-        encrypted_playback(Box::new(sink), &source, || release.send(()).unwrap());
+        encrypted_playback(Box::new(sink), &source, |_| release.send(()).unwrap());
 
         let expected = Arc::new(Mutex::new(Played::default()));
         let sink = FakeSink(Arc::clone(&expected), None);

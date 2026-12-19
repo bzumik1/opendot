@@ -129,3 +129,29 @@ Home Assistant Core separately passed 173 simulated DL2 checks and 29 control ch
 | ARM64 agent test executable | `aac582974e6b68eb49c7eab7e068aef9072fb9e4d46c3f09a785e2d856997475` |
 | Mono input | `7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb` |
 | Stereo output | `a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01` |
+
+## Live volume and mute
+
+Use only the isolated guest above. This test feeds a constant sample value of 12000 into the virtual cable. **Never send this signal to a speaker.** Run each capture separately inside the guest.
+
+```sh
+/test-agent --exact encrypted_loop::encrypted_live_levels --ignored --nocapture --test-threads=1
+```
+
+The encrypted client starts at full volume and waits for at least 19200, 43200 and 67200 accepted stereo frames before requesting 25 %, mute and then 100 % unmuted. Each reply must still report playback and the requested level. The recording must have identical channels, exact steady levels of 12000, 3000, 0 and 12000, and intermediate samples on both ramps. A muted interval must begin within one period beyond the application pointer observed after the reply. The test also checks the player, PCM error counters, length and surrounding silence as in the tone test.
+
+Immediately before sending mute, the test reads the playback substream status in procfs. The hardware pointer counts consumed frames and the application pointer counts frames supplied to ALSA. Both are sampled again after the reply. The first zero in the aligned recording marks the start of silence. Subtract the initial hardware pointer from that frame number and divide by 96 for milliseconds. This estimate includes client and server scheduling and the virtual driver's 4 ms clock granularity. The reply acknowledges a control state while samples can still be queued.
+
+For the comparison, rebuild the same test from separate temporary source copies with only `BUFFER` in `tools/loopback-pcm.rs` changed to 3840 or 1920 frames. This also changes the playback start and stop thresholds. Keep the 960-frame period and the recorder's 7680-frame buffer in all three runs.
+
+| Playback buffer | Completed captures | Before command to silence, range | Median | After reply to silence |
+| --- | ---: | ---: | ---: | ---: |
+| 7680 frames (80 ms) | 10/10 | 72.77–80.98 ms | 76.88 ms | 72.77–76.98 ms |
+| 3840 frames (40 ms) | 10/10 | 36.77–40.77 ms | 36.88 ms | 32.77–37.44 ms |
+| 1920 frames (20 ms) | 0/1 | unavailable | unavailable | unavailable |
+
+The 20 ms run failed after 0.12 s of audio, before the first level change. Five further runs with a temporary print of the fault and halt fields in `Reported::record` each recorded a playback XRUN after 0.04–0.12 s with no halt error. The subsequent frame wait timed out. Both substreams closed after each attempt. These five trials count as failures even though the diagnostic runner continued to the next trial.
+
+The 80 ms build also passed five byte-exact tone captures. Without the guest marker, the live test refused before opening the PCM. Host checks passed with the default features (124), announcements (324), all features (433 plus three opt-in tests) and the separate player lab (26).
+
+The lab default remains 80 ms. The shorter successful run warrants testing under load. This sample gives no guarantee of underrun tolerance, acoustic latency or mute safety on the physical board.
