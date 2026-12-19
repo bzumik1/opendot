@@ -1,17 +1,17 @@
 # DL2 ALSA loop lab
 
-`tools/dl2-loop.rs` plays raw speech through the real output chain into an ALSA Loopback card inside QEMU. It is a lab binary: no agent build links it, normal builds gain no dependency and no `libasound` link, and the agent reaches ALSA only through the `Sink` trait in `agent/src/pcm.rs`.
+`tools/dl2-loop.rs` plays raw speech through the real output chain into an ALSA Loopback card inside QEMU. It uses the `Sink` trait in `agent/src/pcm.rs`. The normal agent still uses a software output. Only this separate executable links `libasound`.
 
 ## Chain
 
-`Attenuated` (100 percent, unmuted) → `Dl2` (96 kHz, two channels, S16LE, 960-frame blocks) → `AlsaSink` → `hw:0,0`. One second of 48 kHz mono, 96000 bytes, becomes 96000 frames, 384000 bytes of dual mono. There is no cue and no mixer.
+`Attenuated` (100 percent, unmuted) → `Dl2` (96 kHz, two channels, S16LE, blocks of up to 960 frames) → `AlsaSink` → `hw:0,0`. One second of 48 kHz mono, 96000 bytes, becomes 96000 frames, 384000 bytes of dual mono. There is no cue and no mixer.
 
 ## Input
 
 - Standard input only: raw 48000 Hz mono S16LE, non-empty, an even number of bytes.
 - No arguments. Any argument prints the usage and exits 2.
 - Nothing goes to standard output. Exit 0 prints `ok bytes_in=… frames_out=…` on standard error. Exit 1 prints one `refused:` or failure line.
-- Any `ALSA_*` environment variable refuses the run, so a configuration file cannot redirect the device.
+- The tool refuses any `ALSA_*` environment variable. Use only a controlled guest with the stock ALSA configuration, no user configuration and no physical sound devices. Environment checks alone cannot establish what a local ALSA configuration does.
 - SIGINT and SIGTERM drop the queued audio and exit 1.
 
 ## Build
@@ -47,10 +47,51 @@ Only `hw:0,0`, playback, nonblocking. Read-write interleaved, S16LE, 2 channels,
 ## Sink behaviour
 
 - Partial writes and a trailing partial frame are carried. `EAGAIN` and `EINTR` are retried inside bounded waits of 20 ms. A write with no progress for 2 s fails with `Stalled`.
-- The drain starts once, then the sink polls the PCM state. Only `Setup` is completion; `Prepared` re-issues the drain. The wait is bounded by the queued time plus one second.
+- The sink polls the PCM state after requesting a drain. Only `Setup` is completion. `Prepared` re-issues the drain. The wait is bounded by the queued time plus one second.
 - A failed delay query, an underrun (`EPIPE`, `Xrun`) or an unexpected state fails the stream and drops the queued audio. There is no xrun recovery.
 - A cancel flag or `discard` drops the queued audio. The sink then accepts a new stream.
 
 ## Tests
 
 `alsa.rs` carries a fake PCM with virtual time. The tests cover partial writes, short and empty streams, the stall bounds, cancel and reuse after it, drain failures and the full `Dl2` chain. They run on the host with `cargo test --features announce`.
+
+## Verification at `63c3abf`
+
+### Home Assistant
+
+Run `tools/ha-core-check.sh AGENT MODE` with the static x86_64 agent built with `announce,simulated-voice-input`. Home Assistant Core 2026.12.2 ran on a Docker internal network. No external media or physical devices were used.
+
+| Mode | Checks | Result |
+| --- | ---: | --- |
+| media | 141 | Three-second stereo MP3 at 44.1 kHz, separate 440 Hz and 1000 Hz tones, 100% and 35% volume, muted playback, proxy bypass refused without a fetch, successful playback afterwards |
+| announcements | 233 | Plain media without a cue, announcements with a cue, changes while playing, stop, interruption by Assist, reconnect and restart |
+| answers | 261 | Existing Assist responses |
+| simulated-dl2 | 173 | DL2 format, timing, level and stop |
+| simulated-dl2:control | 29 | Original format rejected as expected |
+
+All passed without a traceback or a blocking call warning. The standalone ESPHome client check passed 243 checks including the default build. The release executables used in earlier runs matched the integrated builds byte for byte. The default executable also matched its pre-media baseline. The host agent passed 346 tests with all features and ignored tests included. Formatting and all-feature Clippy with warnings denied passed. ARM64 user-mode QEMU passed 81 selected tests covering ALSA, identity, DL2, PCM and plain media.
+
+The first DL2 regression run reported 551.56 Hz when muting a 550 Hz tone. The pitch check counted a negative sample followed by silence as another rising crossing. Appending zeros reproduced the difference on a fixed signal. The corrected measurement excludes trailing silence, keeps the 0.1% tolerance and tests multiple cut phases and a genuinely wrong pitch. The two Python suites passed 43 and 3 tests.
+
+### ARM64 ALSA
+
+The [earlier replay](dl2-loopback.md) passed already converted samples to aplay. This run fed the mono source into the Rust lab inside Linux 6.12.120 on a QEMU Cortex-A55. The guest had one ALSA Loopback card, no NIC and verbose ALSA procfs enabled. The PCM status showed interleaved S16_LE, two channels, 96000 Hz, 960-frame period and 7680-frame buffer during playback and a closed playback device afterwards.
+
+Start `arecord` on loopback `hw:0,1` with those parameters, raw format and fatal errors. Allow 200 ms of startup time, then feed the lab on `hw:0,0`. Record one extra second. Search the recording for the entire reference at 384-frame offsets to allow for initial silence. Require a second comparison against a copy with one frame changed to fail at the same offset.
+
+| Source at full volume | Mono input bytes | Exact match against the software output |
+| --- | ---: | ---: |
+| Synthetic Assist response, 550 Hz | 96000 | 384000 bytes |
+| Synthetic MP3, both source channels | 288000 | 1152000 bytes |
+
+Home Assistant used its ESPHome FFmpeg proxy. The reference was the agent's captured 96 kHz output. For the MP3 lab input, the same container separately decoded the same MP3 with FFmpeg to 48 kHz mono S16_LE. Both comparisons passed and both mutations failed with the documented build and a separate optimized build. These stages ran separately. This does not measure live network scheduling or prove a complete physical playback path.
+
+### Faults and boundaries
+
+- Stopping the writer for 300 ms during playback took the kernel from RUNNING to XRUN. After resuming, the lab reported Xrun and exited 1. A fresh process played the entire clip.
+- TERM while running produced Cancelled, exit 1 and a closed PCM. The next process succeeded.
+- Hiding sysfs or the ALSA procfs tree in the guest independently caused refusal. Restoring both allowed playback.
+- Inputs of 2, 96, 960, 1920 and 3840 bytes completed with the expected frame counts. Empty, one-byte and 95999-byte inputs failed. The final length check cannot retract audio already played before EOF.
+- An early fake PCM could spin indefinitely on repeated interrupted waits or zero writes with immediate readiness. The sink now backs off when no progress is made. The tests for both cases finished on the host and ARM64.
+
+The simulated output and this lab cannot demonstrate safe amplifier settings, audible quality, hardware mute or isolation of live microphones. Before physical duplex use, verify that cancelling playback has actually silenced the output before microphone samples can reach Assist. Plain media is replaced by a spoken answer and does not resume.
