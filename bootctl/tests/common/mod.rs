@@ -2,6 +2,7 @@
 
 pub mod board;
 pub mod oracle;
+pub mod steps;
 pub mod updater;
 
 use std::path::Path;

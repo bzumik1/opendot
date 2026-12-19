@@ -32,7 +32,7 @@ fn build_oracle() -> PathBuf {
 
 fn oracle_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(build_oracle)
+    BIN.get_or_init(|| std::env::var_os("OPENDOT_ORACLE").map_or_else(build_oracle, PathBuf::from))
 }
 
 pub fn run_oracle(input: &str) -> Vec<String> {
