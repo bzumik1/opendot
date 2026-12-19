@@ -71,11 +71,29 @@ The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has
 | action | first | then | cap |
 |---|---|---|---|
 | restart `wpa_supplicant` | 600 s | every 900 s | 3 per episode, 6 per boot |
-| `ip link set wlan0 down`, 2 s, `up`, `wpa_cli reassociate` | 300 s | every 300 s | 12 per episode |
+| `ip link set wlan0 down`, 2 s, `up` (up to 3 attempts, see "Link cycles"), `wpa_cli reassociate` | 300 s | every 300 s | 12 per episode |
 | `wpa_cli reassociate` | 120 s | every 300 s | none (no-op cost) |
 | `wpa_cli scan` (reply logged: `OK` or `FAIL-BUSY`) | 60 s | every 60 s | none (no-op cost) |
 
 An episode ends when `wlan0` is associated again. Because the cheap actions repeat, a radio that comes back during a long outage is retried within 300 s at the latest, even after the restart budget is spent: in the offline test of the bench case, an access point returning 900 s into a stuck scan is associated again 300 s later. PR #22's reboot after 3600 s stays the last resort.
+
+**Link cycles.** A failed `up` after the supervisor's own `down` leaves `wpa_state=INTERFACE_DISABLED`. That is class `stopped`, which the supervisor never touches, so before this rule one transient error kept the unit offline until PR #22's reboot after 3600 s. The supervisor therefore owns the `down` it made until the link is up again, and class `stopped` keeps its meaning for everyone else's.
+
+- *Before.* A cycle starts only if `flags` in sysfs shows the interface up. `S41wifi` must not be connecting, and no earlier cycle may be unfinished. The supervisor, the `ifindex` and the uptime are recorded in `/run/wifi/link-restore` before the `down`.
+- *Every call is judged by its effect.* A `down` that times out or is killed counts as ours if the interface is down afterwards. A `down` that the kernel refuses (any other exit code) is not ours, whatever the interface looks like. An `up` that reports an error but worked is a success. An `up` that succeeded while the interface is down again means someone else took it down: it stays down.
+- *Attempts.* `up` is tried 3 times in the cycle with 1 s between the attempts, then once at each later check until 120 s after the `down`. Then the record is dropped, the end is logged, and the watchdog's 3600 s remain. A check that retries the `up` does nothing else.
+- *Calls stuck in the kernel.* After the 10 s limit the killed `ip` gets 2 s to exit. If a `down` is still running and the interface is still up, it may take effect later: it is watched for up to 600 s, no new cycle starts, and a late `down` is undone under the same rules. If an `up` is still running, the attempts stop until the next check.
+- *Left alone.* The record is dropped without an `up` if the `ifindex` changed, `S41wifi` is connecting (it raises the link itself), or `wpa_supplicant` is gone (`S41wifi stop`, or the watchdog's case).
+- *Hold and disabled networks.* A hold set during a cycle does not stop the supervisor from undoing its own `down`, but it suppresses the reassociation. The same applies if every network was disabled meanwhile.
+- *Signals.* `TERM`, `INT` and `HUP` during a cycle are answered after the restore; the instance then exits with 143. After a `SIGKILL` the next instance continues from the record. A record whose owner still runs is left to that owner, so `S42wifirecover restart` does not make two instances work on the link.
+
+A cycle takes at most about 70 s when every call hangs. The watchdog's checks (`wlan0` exists, the daemons run, port 22 listens) do not depend on the link being up.
+
+What remains open:
+- A `down` by someone else while the interface is already down by ours leaves no trace in the kernel, so it is undone with ours. To keep the interface down, stop `S42wifirecover` first, wait until `/run/wifi/link-restore` is gone, then take it down.
+- The same holds for a `down` by someone else while a stuck `down` of ours is being watched, and for one that comes between the record and our own `down` if the supervisor is killed there.
+- The check and the `ip` call are two steps, and `ip` addresses the interface by name; a change within these milliseconds is not seen.
+- If a stuck `down` takes effect after the supervisor was stopped, or after 600 s, nothing raises the link but the watchdog's reboot.
 
 **Restarts.** A restart is skipped, and logged with its reason, when:
 - `wpa_supplicant` is not installed;
@@ -98,6 +116,7 @@ The last check means a change made at run time (`set_network`, `disable_network`
 **Logs.** Class changes (with `wpa_state` and the scan count) and actions go to the kernel log (`wifi-recover: …`) and `/run/wifi/recover.log`, with the uptime. They carry no SSID, BSSID, MAC or IP address. `opendot-wifi-recover diag` prints a redacted, read-only snapshot. It covers:
 - the watchdog marker, the class state and the daemons;
 - `operstate`, `carrier` and `carrier_changes`;
+- an unfinished link cycle;
 - `wpa_state`, the network ids and flags, and whether memory matches the file;
 - the scan count, and whether a configured network is visible;
 - IPv4, route and gateway as yes or no;
@@ -114,7 +133,8 @@ OpenDot takes the classes, the `ap-missing` rule, the time limits with abandoned
 ## Verification
 
 Offline, in CI and locally, `tools/test-wifi-recover.sh` runs under `dash`, BusyBox `ash` and `bash`, with `shellcheck`. Its stubs:
-- `ip link set wlan0 down` removes the default route as the kernel does;
+- `ip link set wlan0 down` removes the default route as the kernel does, clears the up flag in a fake sysfs and sets `INTERFACE_DISABLED`; `up` reverts the last two;
+- each `ip link` call can fail, hang, be killed, or take effect late, with or without its effect;
 - `udhcpc` restores it only on an ACK;
 - `wpa_cli` and `ip` can hang for real.
 
@@ -135,6 +155,11 @@ The cases:
 - `S41wifi` still connecting, the hold, a missing daemon, a `wpa_supplicant` that does not answer;
 - really hanging `wpa_cli` and `ip`, in real time;
 - the per-boot cap;
+- an `up` that fails once, twice, five times and always, hangs, or stays stuck in the kernel (simulated with a stopped parent process);
+- a `down` that is refused, killed, times out with and without its effect, or lands late;
+- an interface that was down before the cycle, is taken down after our `up`, raised by someone else, or replaced;
+- `TERM` and `SIGKILL` inside the 2 s window, a second instance, stale and broken records;
+- `S41wifi` starting, `wpa_supplicant` stopping, a hold and disabled networks inside the window;
 - a redacted `diag`.
 
 Every case also checks:
