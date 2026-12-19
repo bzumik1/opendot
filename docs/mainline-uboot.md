@@ -289,7 +289,7 @@ Steps:
 3. `export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`, with fixed `KBUILD_BUILD_USER`/`KBUILD_BUILD_HOST` and an empty `.scmversion`.
 4. `make opendot_cannoli_defconfig`. If `UBOOT_FRAGMENT` is set, append it, run `olddefconfig`, and fail when any fragment line is missing from `.config`.
 5. `make CROSS_COMPILE=aarch64-linux-gnu-`. Copy `u-boot.bin`, `u-boot`, `u-boot.dtb` and `u-boot.config` to `OUT_DIR`, then write `SHA256SUMS`.
-6. With `OPENDOT_FIT_PUBKEY=<name>.crt`, also the production `u-boot-signed.bin`: the main build's code with the public key in its control DTB, `required = "conf"` ([FIT signatures](fit-signatures.md)).
+6. `tools/check-uboot-fit-signature.sh` requires `FIT`, `FIT_SIGNATURE`, `RSA`, `RSA_VERIFY` and `SHA256` in the main build's `.config`, and the signature check linked into its code. With `OPENDOT_FIT_PUBKEY=<name>.crt` and the expected `OPENDOT_FIT_PUBKEY_SHA256`, the script also writes `OUT_DIR/production/u-boot-signed.bin`: the main build's code with the public key in its control DTB, `required = "conf"` ([FIT signatures](fit-signatures.md)).
 
 ### 3.4 Offline gates (Phase 0, container only, never flashed)
 

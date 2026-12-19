@@ -198,6 +198,49 @@ build_refused "an upper-case fingerprint" "not lowercase hex" OPENDOT_FIT_PUBKEY
 	OPENDOT_FIT_PUBKEY_SHA256="$(echo "$fp" | tr 'a-f' 'A-F')"
 build_refused "a short fingerprint" "not 64 hex digits" OPENDOT_FIT_PUBKEY="$crt" OPENDOT_FIT_PUBKEY_SHA256=abc
 
+echo "# the build gate on FIT_SIGNATURE, RSA and RSA_VERIFY"
+
+check=$repo/tools/check-uboot-fit-signature.sh
+main_config=$out/work/main-a/.config
+main_bin=$out/work/main-a/u-boot-nodtb.bin
+nodtb=$(wc -c <"$main_bin")
+if "$check" "$main_config" "$main_bin" >"$t/gate.log" 2>&1 &&
+	head -c "$nodtb" "$out/production/u-boot-signed.bin" | cmp -s - "$main_bin"; then
+	ok "the gate accepts this build's .config and u-boot-nodtb.bin, which is the code of u-boot-signed.bin"
+else
+	not_ok "the gate accepts this build's .config and u-boot-nodtb.bin, which is the code of u-boot-signed.bin" "$(cat "$t/gate.log")"
+fi
+gate_refuses() {
+	what=$1
+	expect=$2
+	config=$3
+	bin=$4
+	if "$check" "$config" "$bin" >"$t/gate.log" 2>&1; then
+		not_ok "the gate refuses $what"
+	elif grep -qF "$expect" "$t/gate.log"; then
+		ok "the gate refuses $what"
+	else
+		not_ok "the gate refuses $what with '$expect'" "$(cat "$t/gate.log")"
+	fi
+}
+for opt in FIT_SIGNATURE RSA RSA_VERIFY; do
+	sed "s/^CONFIG_$opt=y\$/# CONFIG_$opt is not set/" "$main_config" >"$t/no-$opt.config"
+	! grep -qx "CONFIG_$opt=y" "$t/no-$opt.config" || fail "could not drop CONFIG_$opt"
+	gate_refuses "a .config without $opt" "CONFIG_$opt is not y" "$t/no-$opt.config" "$main_bin"
+	grep -vx "CONFIG_$opt=y" "$main_config" >"$t/missing-$opt.config"
+	gate_refuses "a .config with no $opt line" "CONFIG_$opt is not y" "$t/missing-$opt.config" "$main_bin"
+done
+for s in 'Failed to verify required signature' rsa4096; do
+	python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+needle = sys.argv[3].encode()
+assert needle in data
+open(sys.argv[2], "wb").write(data.replace(needle, b"X" * len(needle)))
+' "$main_bin" "$t/stripped.bin" "$s"
+	gate_refuses "a u-boot-nodtb.bin without '$s'" "'$s' is not linked" "$main_config" "$t/stripped.bin"
+done
+
 echo "# host: fit_check_sign of U-Boot 2026.10 against the control DTBs of this build"
 
 host_check() {

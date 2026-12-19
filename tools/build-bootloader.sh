@@ -723,6 +723,7 @@ done
 step "gates main-a I2C4, autoboot, telemetry and Linux DT"
 gate_main "$work/main-a"
 gate_telemetry "$work/main-a"
+"$repo/tools/check-uboot-fit-signature.sh" "$work/main-a/.config" "$work/main-a/u-boot-nodtb.bin"
 
 step "gates ram-bringup telemetry"
 gate_telemetry "$work/ram-bringup"
