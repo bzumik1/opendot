@@ -1473,6 +1473,31 @@ mod tests {
     }
 
     #[test]
+    fn the_run_is_released_before_the_socket_closes() {
+        let (voice, addr, mut client) = ready(timing());
+        let mut tries = 0;
+        let inner = loop {
+            thread::sleep(Duration::from_millis(50));
+            let inner = voice.lock();
+            client.send(DISCONNECT, &[]);
+            if !client.is_quiet(Duration::from_secs(1)) {
+                break inner;
+            }
+            drop(inner);
+            while client.receive().is_some() {}
+            tries += 1;
+            assert!(tries < 10);
+            client = connect(addr);
+            subscribe(&mut client, 4);
+        };
+        client.expect(6);
+        assert!(client.is_quiet(Duration::from_millis(300)));
+        drop(inner);
+        assert!(client.receive().is_none());
+        assert!(!voice.status().subscribed);
+    }
+
+    #[test]
     fn malformed_messages_close_the_connection() {
         let (voice, _, mut client) = ready(timing());
         voice.start(MAX_FRAMES).unwrap();

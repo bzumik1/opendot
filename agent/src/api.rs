@@ -237,8 +237,8 @@ enum Flow {
 }
 
 struct Connection<'a> {
-    stream: TcpStream,
     voice: Option<voice::Link<'a>>,
+    stream: TcpStream,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -253,8 +253,8 @@ struct Connection<'a> {
 impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
-            stream,
             voice: None,
+            stream,
             config,
             noise: config
                 .encryption
@@ -844,6 +844,15 @@ pub(crate) mod tests {
                 )
             };
             assert_eq!(result, 0);
+        }
+
+        pub(crate) fn is_quiet(&self, time: Duration) -> bool {
+            self.stream.set_read_timeout(Some(time)).unwrap();
+            let result = self.stream.peek(&mut [0]);
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
         }
 
         fn frame(&mut self) -> Option<Vec<u8>> {
