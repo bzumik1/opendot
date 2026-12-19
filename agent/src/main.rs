@@ -427,13 +427,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         "plaintext"
     };
     let server = api::Server::bind(listen, config)?;
+    #[cfg(feature = "announce")]
+    let closing = announcing.map(|player| player as Arc<dyn stop::Closing>);
+    #[cfg(not(feature = "announce"))]
+    let closing: Option<Arc<dyn stop::Closing>> = None;
     signals
-        .watch(stopping, move || {
-            #[cfg(feature = "announce")]
-            if let Some(player) = announcing {
-                player.close();
-            }
-        })
+        .watch(stopping, closing)
         .map_err(|e| format!("cannot wait for signals: {e}"))?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
     if let (Some(interface), Some(addr)) = (mdns_interface, mdns_listen) {

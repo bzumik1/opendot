@@ -15,11 +15,12 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const MAX_WORKERS: usize = 2;
+const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
@@ -236,11 +237,27 @@ struct Shared {
     sink: Mutex<Attenuated<Device>>,
     state: Mutex<State>,
     workers: AtomicUsize,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn reap(handles: &mut Vec<JoinHandle<()>>) {
+    let mut index = 0;
+    while index < handles.len() {
+        if handles[index].is_finished() {
+            let _ = handles.swap_remove(index).join();
+        } else {
+            index += 1;
+        }
+    }
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn handles(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn started(&self, id: u64) {
@@ -312,6 +329,7 @@ impl Player {
                 output,
                 state: Mutex::new(State::default()),
                 workers: AtomicUsize::new(0),
+                handles: Mutex::default(),
             }),
         }
     }
@@ -342,6 +360,7 @@ impl Player {
 
     fn spawn(&self, worker: Worker, task: Task, done: Option<Completion>) -> Result<(), String> {
         let job = task.job.clone();
+        let mut handles = self.shared.handles();
         let spawned = thread::Builder::new()
             .name("announce".into())
             .spawn(move || {
@@ -362,11 +381,34 @@ impl Player {
                     done.finish(played);
                 }
             });
-        if spawned.is_err() {
+        let Ok(handle) = spawned else {
+            drop(handles);
             self.shared.end_job(job.id, Outcome::Stopped);
             return Err("cannot start a thread".into());
-        }
+        };
+        reap(&mut handles);
+        handles.push(handle);
         Ok(())
+    }
+
+    pub fn wait_closed(&self, deadline: Instant) -> bool {
+        if !self.shared.lock().closed {
+            return false;
+        }
+        loop {
+            {
+                let mut handles = self.shared.handles();
+                reap(&mut handles);
+                if handles.is_empty() && self.shared.workers.load(Ordering::SeqCst) == 0 {
+                    return true;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(REAP_STEP));
+        }
     }
 
     pub fn close(&self) {
@@ -425,6 +467,16 @@ impl Playback for Player {
 
     fn stop(&self) {
         self.shared.end(Outcome::Stopped);
+    }
+}
+
+impl crate::stop::Closing for Player {
+    fn close(&self) {
+        Player::close(self);
+    }
+
+    fn wait_closed(&self, deadline: Instant) -> bool {
+        Player::wait_closed(self, deadline)
     }
 }
 
@@ -1413,6 +1465,81 @@ mod tests {
         assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), 0);
         assert!(h.player.shared.sink.try_lock().is_ok());
         drop(hold);
+    }
+
+    fn dead_origin() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[test]
+    fn an_open_player_is_never_reported_closed() {
+        let h = harness(dead_origin());
+        assert!(
+            !h.player
+                .wait_closed(Instant::now() + Duration::from_secs(1))
+        );
+        h.player.close();
+        assert!(h.player.wait_closed(Instant::now()));
+    }
+
+    #[test]
+    fn closing_waits_for_the_finished_workers_to_be_joined() {
+        let script = wav(pcm(960));
+        let h = harness(script.addr);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        h.player.close();
+        assert!(
+            h.player
+                .wait_closed(Instant::now() + Duration::from_secs(3))
+        );
+        assert!(h.player.shared.handles().is_empty());
+        assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), 0);
+        assert!(h.player.quiet() && !h.output.playing());
+        assert!(h.player.announce(&url(script.addr), Order::now()).is_err());
+        assert!(h.player.shared.handles().is_empty());
+    }
+
+    #[test]
+    fn closing_with_a_running_task_gives_up_at_the_deadline_and_then_joins_it() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let (h, gate) = gated(script.addr);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.close();
+        gate.wait_entered(1);
+        let started = Instant::now();
+        assert!(!h.player.wait_closed(started + Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(h.player.shared.handles().len(), 1);
+        assert!(!h.player.quiet());
+        assert!(h.player.shared.sink.try_lock().is_err());
+        gate.release();
+        assert!(
+            h.player
+                .wait_closed(Instant::now() + Duration::from_secs(3))
+        );
+        assert!(h.player.shared.handles().is_empty());
+        assert!(h.player.shared.sink.try_lock().is_ok());
+        assert_eq!(h.record.lock().unwrap().discards, 1);
+        drop(hold);
+    }
+
+    #[test]
+    fn the_handles_of_finished_workers_do_not_pile_up() {
+        let addr = dead_origin();
+        let h = harness(addr);
+        for _ in 0..20 {
+            h.player.announce(&url(addr), Order::now()).unwrap();
+            wait_quiet(&h.player);
+            assert!(h.player.shared.handles().len() <= MAX_WORKERS);
+        }
+        h.player.close();
+        assert!(
+            h.player
+                .wait_closed(Instant::now() + Duration::from_secs(3))
+        );
+        assert!(h.player.shared.handles().is_empty());
     }
 
     #[test]
