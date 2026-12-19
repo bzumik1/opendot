@@ -194,6 +194,7 @@ fn same<T: PartialEq + std::fmt::Display>(what: &str, got: T, want: T) -> Result
 
 impl Device {
     pub fn open(frames: Arc<AtomicU64>, errno: Arc<Mutex<Option<i32>>>) -> Result<Self, String> {
+        guard()?;
         let name = CString::new(NAME).map_err(|error| error.to_string())?;
         let mut handle = ptr::null_mut();
         check("snd_pcm_open", unsafe {
@@ -343,9 +344,13 @@ impl Device {
         Ok(())
     }
 
+    fn record(&self, code: i32) {
+        *self.errno.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
+    }
+
     fn note(&self, code: i32) -> i32 {
         if code != EINTR && code != 11 {
-            *self.errno.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
+            self.record(code);
         }
         code
     }
@@ -362,7 +367,10 @@ unsafe impl Send for Device {}
 
 impl Drop for Device {
     fn drop(&mut self) {
-        unsafe { snd_pcm_close(self.handle) };
+        let code = unsafe { snd_pcm_close(self.handle) };
+        if code < 0 {
+            self.record(-code);
+        }
     }
 }
 

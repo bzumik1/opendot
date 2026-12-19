@@ -4,9 +4,11 @@
 compile_error!("build with the default feature set");
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::unix::net::UnixStream,
+    path::Path,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -48,11 +50,19 @@ use http_source::{Limits, Origin};
 use loopback::{BUFFER, CANCEL, Device};
 use output::{Level, Order, Output, Playback};
 use pcm::{Format, Sink};
-use speech::Speaker;
+use speech::{Speaker, Ticket};
 
 const MARKER: &str = "opendot.player_loop=1";
 const MARKER_KEY: &str = "opendot.player_loop";
 const CMDLINE_LIMIT: u64 = 4_096;
+const COMPATIBLE: &str = "proc/device-tree/compatible";
+const NET: &str = "sys/class/net";
+const MACHINE: &[u8] = b"linux,dummy-virt";
+const LOOPBACK_NET: &str = "lo";
+const FILE_LIMIT: u64 = 4_096;
+const NET_LIMIT: usize = 64;
+const CUE_FRAMES: u64 = 7_680;
+const RESPONSE_DELAY: Duration = Duration::from_millis(400);
 pub const INPUT: Format = Format {
     rate: 48_000,
     channels: 1,
@@ -79,6 +89,8 @@ pub enum Mode {
     Stop,
     Malformed,
     Truncated,
+    CueDelay,
+    PairDelay,
 }
 
 impl Mode {
@@ -88,6 +100,8 @@ impl Mode {
             "stop" => Some(Self::Stop),
             "malformed" => Some(Self::Malformed),
             "truncated" => Some(Self::Truncated),
+            "cue-delay" => Some(Self::CueDelay),
+            "pair-delay" => Some(Self::PairDelay),
             _ => None,
         }
     }
@@ -98,6 +112,30 @@ impl Mode {
             Self::Stop => "stop",
             Self::Malformed => "malformed",
             Self::Truncated => "truncated",
+            Self::CueDelay => "cue-delay",
+            Self::PairDelay => "pair-delay",
+        }
+    }
+
+    fn requests(self) -> u32 {
+        match self {
+            Self::PairDelay => 2,
+            _ => 1,
+        }
+    }
+
+    fn delay(self, request: u32) -> Duration {
+        match (self, request) {
+            (Self::CueDelay, 0) | (Self::PairDelay, 1) => RESPONSE_DELAY,
+            _ => Duration::ZERO,
+        }
+    }
+
+    fn budget(self, audio: Duration) -> Duration {
+        match self {
+            Self::PairDelay => 2 * audio + RESPONSE_DELAY,
+            Self::CueDelay => audio + RESPONSE_DELAY + Duration::from_millis(160),
+            _ => audio,
         }
     }
 }
@@ -110,6 +148,34 @@ struct Stats {
     drains: AtomicU64,
     drain_failures: AtomicU64,
     discards: AtomicU64,
+    segments: Mutex<Vec<u64>>,
+}
+
+impl Stats {
+    fn open_segment(&self) {
+        self.segments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(0);
+    }
+
+    fn grow_segment(&self, frames: u64) {
+        if let Some(last) = self
+            .segments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_mut()
+        {
+            *last += frames;
+        }
+    }
+
+    fn segments(&self) -> Vec<u64> {
+        self.segments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 struct Release(Arc<AtomicBool>);
@@ -131,6 +197,7 @@ impl<S: Sink> Sink for Probe<S> {
     fn begin(&mut self, format: Format) {
         self.stats.begins.fetch_add(1, Ordering::SeqCst);
         self.frame = format.frame_bytes();
+        self.stats.open_segment();
         self.sink.begin(format);
     }
 
@@ -139,6 +206,7 @@ impl<S: Sink> Sink for Probe<S> {
         if played {
             let frames = (pcm.len() / self.frame.max(1)) as u64;
             self.stats.frames.fetch_add(frames, Ordering::SeqCst);
+            self.stats.grow_segment(frames);
         } else {
             self.stats.write_failures.fetch_add(1, Ordering::SeqCst);
         }
@@ -183,6 +251,48 @@ fn require_marker() -> Result<(), String> {
         .map_err(|error| format!("cannot read /proc/cmdline: {error}"))?;
     if text.len() as u64 > CMDLINE_LIMIT || !marked(&text) {
         return Err(format!("the kernel command line lacks {MARKER}"));
+    }
+    Ok(())
+}
+
+fn read_small(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(FILE_LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(format!("{} is too long", path.display()));
+    }
+    Ok(bytes)
+}
+
+pub fn virtual_machine(compatible: &[u8]) -> bool {
+    compatible
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == MACHINE)
+}
+
+pub fn only_loopback_net(names: &[std::ffi::OsString]) -> bool {
+    matches!(names, [name] if name == LOOPBACK_NET)
+}
+
+pub fn require_virtual(root: &Path) -> Result<(), String> {
+    let compatible = read_small(&root.join(COMPATIBLE))?;
+    if !virtual_machine(&compatible) {
+        return Err("the machine is not compatible with linux,dummy-virt".into());
+    }
+    let net = root.join(NET);
+    let mut names = Vec::new();
+    for entry in
+        fs::read_dir(&net).map_err(|error| format!("cannot list {}: {error}", net.display()))?
+    {
+        names.push(entry.map_err(|error| error.to_string())?.file_name());
+        if names.len() > NET_LIMIT {
+            return Err("there are too many network interfaces".into());
+        }
+    }
+    if !only_loopback_net(&names) {
+        return Err(format!("the network is not only {LOOPBACK_NET}"));
     }
     Ok(())
 }
@@ -264,42 +374,79 @@ fn response(mode: Mode, pcm: &[u8]) -> (Vec<u8>, usize) {
     (out, sent)
 }
 
-fn answer(listener: TcpListener, reply: &[u8], body: usize, done: &AtomicBool) -> Served {
-    let end = Instant::now() + ACCEPT_LIMIT;
-    let mut served = Served::default();
+struct Reply {
+    bytes: Vec<u8>,
+    body: usize,
+    delay: Duration,
+}
+
+fn pause(span: Duration, done: &AtomicBool) {
+    let end = Instant::now() + span;
+    while Instant::now() < end && !done.load(Ordering::SeqCst) {
+        thread::sleep(TICK);
+    }
+}
+
+fn exchange(
+    listener: &TcpListener,
+    reply: &Reply,
+    limit: Duration,
+    done: &AtomicBool,
+    served: &mut Served,
+) -> bool {
+    let end = Instant::now() + limit;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(_) if Instant::now() < end && !done.load(Ordering::SeqCst) => {
                 thread::sleep(TICK);
             }
-            Err(_) => return served,
+            Err(_) => return false,
         }
     };
-    served.requests = 1;
+    served.requests += 1;
     let ready = stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(SERVER_IO)))
         .and_then(|()| stream.set_write_timeout(Some(SERVER_IO)));
     if ready.is_err() {
-        return served;
+        return false;
     }
     let mut head = Vec::new();
     let mut byte = [0u8];
     while !head.ends_with(b"\r\n\r\n") && head.len() < 4_096 {
         if !matches!(stream.read(&mut byte), Ok(1)) {
-            return served;
+            return false;
         }
         head.push(byte[0]);
     }
     if !head.starts_with(REQUEST_LINE.as_bytes()) || !head.ends_with(b"\r\n\r\n") {
-        return served;
+        return false;
     }
-    served.complete = stream
-        .write_all(reply)
+    pause(reply.delay, done);
+    let sent = stream
+        .write_all(&reply.bytes)
         .and_then(|()| stream.flush())
         .is_ok();
-    served.sent = if served.complete { body as u64 } else { 0 };
+    if sent {
+        served.sent += reply.body as u64;
+    }
+    sent
+}
+
+fn answer(listener: TcpListener, replies: &[Reply], later: Duration, done: &AtomicBool) -> Served {
+    let mut served = Served::default();
+    for (index, reply) in replies.iter().enumerate() {
+        let limit = if index == 0 {
+            ACCEPT_LIMIT
+        } else {
+            ACCEPT_LIMIT + later
+        };
+        if !exchange(&listener, reply, limit, done, &mut served) {
+            return served;
+        }
+    }
+    served.complete = true;
     served
 }
 
@@ -317,12 +464,24 @@ fn serve(
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
-    let (reply, body) = response(mode, pcm);
+    let (bytes, body) = response(mode, pcm);
+    let replies: Vec<Reply> = (0..mode.requests())
+        .map(|request| Reply {
+            bytes: bytes.clone(),
+            body,
+            delay: mode.delay(request),
+        })
+        .collect();
+    let later = audio_time(pcm.len());
     let handle = thread::Builder::new()
         .name("lab-server".into())
-        .spawn(move || answer(listener, &reply, body, &done))
+        .spawn(move || answer(listener, &replies, later, &done))
         .map_err(|error| format!("cannot start the lab server: {error}"))?;
     Ok((addr, handle))
+}
+
+fn audio_time(bytes: usize) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / 96_000.0)
 }
 
 fn until(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
@@ -356,12 +515,15 @@ struct Observed {
     report: Report,
     errno: Option<i32>,
     served: Served,
+    segments: Vec<u64>,
+    ticket: Option<bool>,
+    woken: bool,
 }
 
 impl Observed {
     fn counts(&self) -> String {
         format!(
-            "mode={} bytes_in={} frames_in={} frames_out={} begins={} drains={} drain_failures={} discards={} write_failures={} stopped_at={:?} served_bytes={} fault={:?} halt={:?} errno={:?}",
+            "mode={} bytes_in={} frames_in={} frames_out={} begins={} drains={} drain_failures={} discards={} write_failures={} stopped_at={:?} served_bytes={} fault={:?} halt={:?} errno={:?} requests={} segments={:?} ticket={:?}",
             self.mode.name(),
             self.bytes,
             self.frames_in,
@@ -376,6 +538,9 @@ impl Observed {
             self.report.fault,
             self.report.halt,
             self.errno,
+            self.served.requests,
+            self.segments,
+            self.ticket,
         )
     }
 
@@ -393,7 +558,10 @@ impl Observed {
         expect(self.released, "the PCM was not released");
         expect(self.report.halt.is_none(), "the halt failed");
         expect(self.errno.is_none(), "an ALSA call failed");
-        expect(self.served.requests == 1, "no single request was served");
+        expect(
+            self.served.requests == self.mode.requests(),
+            "the wrong number of requests was served",
+        );
         match self.mode {
             Mode::Play => {
                 expect(self.report.fault.is_none(), "the sink reported a fault");
@@ -452,6 +620,40 @@ impl Observed {
                 );
                 expect(self.served.complete, "the response was not cut as planned");
             }
+            Mode::CueDelay | Mode::PairDelay => {
+                let pair = self.mode == Mode::PairDelay;
+                let streams = if pair {
+                    vec![input, input]
+                } else {
+                    vec![CUE_FRAMES, input]
+                };
+                let total: u64 = streams.iter().sum();
+                expect(self.report.fault.is_none(), "the sink reported a fault");
+                expect(self.begins == 2, "the streams did not begin exactly twice");
+                expect(
+                    self.drains == 2 && self.drain_failures == 0,
+                    "no clean drain after each stream",
+                );
+                expect(
+                    self.segments == streams,
+                    "the streams have the wrong frames",
+                );
+                expect(self.frames_in == total, "the played frame count is wrong");
+                expect(self.write_failures == 0, "a write failed");
+                expect(self.discards == 0, "the audio was discarded");
+                expect(
+                    self.frames_out == 2 * total,
+                    "the output frame count is wrong",
+                );
+                expect(self.served.complete, "the responses were not fully sent");
+                if pair {
+                    expect(
+                        self.ticket == Some(true),
+                        "the ticket did not report success",
+                    );
+                    expect(self.woken, "the ticket did not wake its peer once");
+                }
+            }
         }
         faults
     }
@@ -478,6 +680,9 @@ pub fn session<P: Pcm + Send + 'static>(
     open: impl FnOnce(Arc<AtomicU64>, Arc<Mutex<Option<i32>>>) -> Result<P, String>,
 ) -> Result<String, String> {
     let output = level()?;
+    let (mut wake, waker) = UnixStream::pair().map_err(|error| error.to_string())?;
+    wake.set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
     let frames = Arc::new(AtomicU64::new(0));
     let errno = Arc::new(Mutex::new(None));
     let report = Arc::new(Mutex::new(Report::default()));
@@ -518,11 +723,18 @@ pub fn session<P: Pcm + Send + 'static>(
         Arc::clone(&output),
         Box::new(|| false),
     );
-    let started = player.play(&format!("http://{addr}{SOURCE_PATH}{FILE}"), Order::now());
+    let url = format!("http://{addr}{SOURCE_PATH}{FILE}");
+    let ticket = Ticket::new(Arc::new(waker));
+    let started = match mode {
+        Mode::CueDelay => player.announce(&url, Order::now()),
+        Mode::PairDelay => player
+            .speak(&[&url, &url], Order::now(), ticket.completion())
+            .map(|_| ()),
+        _ => player.play(&url, Order::now()),
+    };
     let (mut stopped, mut timed_out, mut cancelled) = (None, false, false);
     if started.is_ok() {
-        let audio = Duration::from_secs_f64(input.len() as f64 / 96_000.0);
-        let end = Instant::now() + audio + RUN_SLACK;
+        let end = Instant::now() + mode.budget(audio_time(input.len())) + RUN_SLACK;
         while !player.quiet() {
             if CANCEL.load(Ordering::SeqCst) {
                 cancelled = true;
@@ -546,6 +758,10 @@ pub fn session<P: Pcm + Send + 'static>(
     let quiet = until(QUIET_LIMIT, || player.quiet());
     drop(player);
     let released = until(RELEASE_LIMIT, || released.load(Ordering::SeqCst));
+    if mode == Mode::PairDelay {
+        until(RELEASE_LIMIT, || ticket.played().is_some());
+    }
+    let woken = wake.read(&mut [0u8; 8]).is_ok_and(|count| count == 1);
     done.store(true, Ordering::SeqCst);
     let served = server.join().unwrap_or_default();
     started.map_err(|error| format!("the player refused the source: {error}"))?;
@@ -567,6 +783,9 @@ pub fn session<P: Pcm + Send + 'static>(
         report: *report.lock().unwrap_or_else(PoisonError::into_inner),
         errno: *errno.lock().unwrap_or_else(PoisonError::into_inner),
         served,
+        segments: stats.segments(),
+        ticket: ticket.played(),
+        woken,
     };
     let faults = observed.faults();
     if faults.is_empty() {
@@ -578,6 +797,7 @@ pub fn session<P: Pcm + Send + 'static>(
 
 pub fn run(mode: Mode) -> Result<String, String> {
     require_marker()?;
+    require_virtual(Path::new("/"))?;
     loopback::guard()?;
     loopback::install_handlers()?;
     let input = read_input()?;

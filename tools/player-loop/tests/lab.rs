@@ -3,10 +3,14 @@ use player_loop::{
     alsa::{Pcm, State},
     check_input,
     http_source::Origin,
-    marked, session, wav,
+    loopback::Device,
+    marked, only_loopback_net, require_virtual, session, virtual_machine, wav,
     wav::Decoder,
 };
 use std::{
+    ffi::OsString,
+    fs,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -122,7 +126,7 @@ fn a_truncated_response_plays_only_what_arrived() {
 
 #[test]
 fn a_device_error_is_never_a_success() {
-    for mode in [Mode::Play, Mode::Truncated] {
+    for mode in [Mode::Play, Mode::Truncated, Mode::CueDelay, Mode::PairDelay] {
         let error = run_fake(mode, 1, Some(20_000)).unwrap_err();
         assert!(error.contains("errno=Some(5)"), "{error}");
     }
@@ -182,4 +186,111 @@ fn the_lab_source_is_an_approved_loopback_origin() {
             .admit(&format!("http://127.0.0.1:4000{SOURCE_PATH}{FILE}"))
             .is_ok()
     );
+}
+
+#[test]
+#[ignore = "needs the drains between streams"]
+fn the_cue_is_drained_before_a_delayed_source() {
+    let counts = run_fake(Mode::CueDelay, 1, None).unwrap();
+    assert!(counts.contains("frames_in=55680 frames_out=111360 begins=2 drains=2"));
+    assert!(counts.contains("segments=[7680, 48000]"));
+    assert!(counts.contains("requests=1"));
+}
+
+#[test]
+#[ignore = "needs the drains between streams"]
+fn each_speech_target_is_drained_before_the_next_source() {
+    let counts = run_fake(Mode::PairDelay, 1, None).unwrap();
+    assert!(counts.contains("frames_in=96000 frames_out=192000 begins=2 drains=2"));
+    assert!(counts.contains("segments=[48000, 48000]"));
+    assert!(counts.contains("requests=2"));
+    assert!(counts.contains("ticket=Some(true)"));
+}
+
+#[test]
+fn the_new_modes_have_fixed_names() {
+    for mode in [Mode::CueDelay, Mode::PairDelay] {
+        assert_eq!(Mode::parse(mode.name()), Some(mode));
+    }
+    assert_eq!(Mode::CueDelay.name(), "cue-delay");
+    assert_eq!(Mode::PairDelay.name(), "pair-delay");
+    for name in ["cue_delay", "pair", "cue-delay ", ""] {
+        assert_eq!(Mode::parse(name), None, "{name}");
+    }
+}
+
+#[test]
+fn only_a_dummy_virt_machine_is_accepted() {
+    assert!(virtual_machine(b"linux,dummy-virt\0"));
+    assert!(virtual_machine(b"vendor,board\0linux,dummy-virt\0"));
+    for bytes in [
+        &b""[..],
+        b"mediatek,mt8519\0",
+        b"linux,dummy-virt2\0",
+        b"xlinux,dummy-virt\0",
+        b"linux,dummy",
+    ] {
+        assert!(!virtual_machine(bytes), "{bytes:?}");
+    }
+}
+
+#[test]
+fn only_the_loopback_interface_is_accepted() {
+    let names = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(only_loopback_net(&names(&["lo"])));
+    for list in [&[][..], &["eth0"], &["lo", "eth0"], &["lo", "lo"], &["lo0"]] {
+        assert!(!only_loopback_net(&names(list)), "{list:?}");
+    }
+}
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(name: &str, compatible: Option<&[u8]>, nets: &[&str]) -> Self {
+        let root = std::env::temp_dir().join(format!("player-loop-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/device-tree")).unwrap();
+        if let Some(bytes) = compatible {
+            fs::write(root.join("proc/device-tree/compatible"), bytes).unwrap();
+        }
+        fs::create_dir_all(root.join("sys/class/net")).unwrap();
+        for net in nets {
+            fs::create_dir(root.join("sys/class/net").join(net)).unwrap();
+        }
+        Self(root)
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_machine_check_reads_the_device_tree_and_the_interfaces() {
+    let good = Root::new("good", Some(b"linux,dummy-virt\0"), &["lo"]);
+    assert!(require_virtual(&good.0).is_ok());
+    for (name, compatible, nets) in [
+        ("real", Some(&b"mediatek,mt8519\0"[..]), &["lo"][..]),
+        ("nic", Some(&b"linux,dummy-virt\0"[..]), &["lo", "wlan0"]),
+        ("bare", Some(&b"linux,dummy-virt\0"[..]), &[]),
+        ("nolo", Some(&b"linux,dummy-virt\0"[..]), &["eth0"]),
+        ("none", None, &["lo"]),
+    ] {
+        let root = Root::new(name, compatible, nets);
+        assert!(require_virtual(&root.0).is_err(), "{name}");
+    }
+    let long = Root::new("long", Some(&[b'a'; 5_000]), &["lo"]);
+    assert!(require_virtual(&long.0).is_err());
+}
+
+#[test]
+fn opening_the_device_checks_the_loopback_identity_first() {
+    let errno = Arc::new(Mutex::new(None));
+    let error = Device::open(Arc::new(AtomicU64::new(0)), Arc::clone(&errno))
+        .err()
+        .unwrap();
+    assert!(!error.starts_with("snd_pcm_open"), "{error}");
+    assert_eq!(*errno.lock().unwrap(), None);
 }
