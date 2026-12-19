@@ -1,3 +1,4 @@
+import asyncio
 import time
 from dataclasses import dataclass, field
 
@@ -41,6 +42,7 @@ class TestSpeechToText(SpeechToTextEntity):
             async for chunk in stream:
                 call.audio += chunk
                 call.arrivals.append((time.monotonic(), len(call.audio)))
+            await asyncio.sleep(self.hass.data.get("opendot_test_delay", 0))
         except BaseException as error:
             call.outcome = type(error).__name__
             raise

@@ -3,7 +3,7 @@ use crate::{
     ring::{MODULES, Rgb},
 };
 
-pub const LISTENING: Rgb = Rgb::new(0, 0, 255);
+pub const READY: Rgb = Rgb::new(0, 0, 255);
 pub const WAITING: Rgb = Rgb::new(0, 255, 255);
 pub const WAITING_DIM: Rgb = Rgb::new(0, 128, 128);
 pub const VOLUME: Rgb = Rgb::new(255, 255, 255);
@@ -22,15 +22,26 @@ pub enum Mute {
 pub enum Voice {
     #[default]
     Idle,
-    Listening,
+    Ready,
     Waiting,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    NotYet,
+    Running,
+    Over,
+}
+
 impl Voice {
-    pub fn from_phase(phase: &str) -> Option<Voice> {
+    pub fn from_phase(phase: &str, capture: Capture) -> Option<Voice> {
         match phase {
             "idle" | "aborting" | "draining" => Some(Voice::Idle),
-            "starting" | "requested" | "streaming" => Some(Voice::Listening),
+            "starting" | "requested" | "streaming" => Some(match capture {
+                Capture::NotYet => Voice::Idle,
+                Capture::Running => Voice::Ready,
+                Capture::Over => Voice::Waiting,
+            }),
             "awaiting the end" => Some(Voice::Waiting),
             _ => None,
         }
@@ -107,7 +118,7 @@ pub fn frame(state: &State, order: &Order) -> Option<Frame> {
         return None;
     }
     match (state.voice, state.volume) {
-        (Voice::Listening, _) => Some([LISTENING; MODULES]),
+        (Voice::Ready, _) => Some([READY; MODULES]),
         (_, Some(v)) => Some(volume(v, order)),
         (Voice::Waiting, None) if state.dim => Some([WAITING_DIM; MODULES]),
         (Voice::Waiting, None) => Some([WAITING; MODULES]),

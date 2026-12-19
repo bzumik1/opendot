@@ -21,8 +21,10 @@ listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
 audio and opens no microphone or speaker
 ([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
 by default feeds it from the microphone pipeline with simulated frames
-([docs/voice-input.md](docs/voice-input.md)), and another adds simulated buttons,
-mute switch, LED ring and output volume ([docs/voice-peripherals.md](docs/voice-peripherals.md)).
+([docs/voice-input.md](docs/voice-input.md)) and can start a run when it hears
+a wake word in them ([docs/wake-word.md](docs/wake-word.md)). Another adds
+simulated buttons, mute switch, LED ring and output volume
+([docs/voice-peripherals.md](docs/voice-peripherals.md)).
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 

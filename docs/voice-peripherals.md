@@ -49,10 +49,16 @@ With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output sta
 ### What wins on the ring
 
 1. Mute `on` or `unknown`, or a phase the panel does not know: the ring is released at once. OpenDot draws no mute light, so the hardware's own indication, whatever it is, has the LEDs.
-2. A run that is starting, requested or streaming.
+2. **Ready to speak** (blue): a run whose audio is being captured now.
 3. The output volume, for 2 s after any change of it or of the output mute, whoever made it. A muted output shows as 0 %.
-4. Waiting for the end of the answer.
-5. Otherwise the ring is released.
+4. Waiting (cyan), from the moment all audio of the run is captured until the end of the answer.
+5. Otherwise the ring is released, also while a run has started but captures nothing yet.
+
+**Ready means captured, not requested.** The state comes from the audio source, not from the run's phase, see [voice-input.md](voice-input.md). It does not wait for the client, because what is said until the client answers is kept for it.
+
+**No audio from before the light.** The panel writes the blue once the input has taken its first block after the start. When the blue is written and read back, the capture starts again from that moment: what was queued is dropped and the reserve for the clock error is counted anew. So the first sample that can leave was captured after the decision to start, after the blue, and after the reserve that follows the later of the two. The first colour of a run is always blue.
+
+If the ring cannot show it, because a write fails or somebody else uses a module, that is a fault, see below: the run is aborted and its audio dropped. The same holds for an error while the ring is being released right before a new run. A run whose audio has all been sent is not aborted by the ring; one that is captured but not yet sent is.
 
 Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. A ring whose modules somebody else uses is refused and left alone.
 
@@ -68,7 +74,7 @@ This is the decision of the project's UX specialist of 2026-12-19, implemented *
 | after the start of the agent | mute and ring are both unverified. The ring counts as verified after 5 s of good checks |
 | the ring is not verified | no run starts, whoever asks: `refused, the signalling is not verified`. The wake is off |
 | a run starts | the blue has to be written within 500 ms. Audio from before that is discarded and no frame leaves earlier |
-| while listening | the ring is written again and read back every 200 ms, also when nothing changes; without a check in the last 250 ms no further frame leaves, without one for 500 ms the run is aborted |
+| until all audio of the run has left | the ring is written again and read back every 200 ms, also when nothing changes; without a check in the last 250 ms no further frame leaves, without one for 500 ms the run is aborted |
 | a fault while listening | the run is aborted at once, waiting audio is dropped, no frame follows, a late answer is dropped, and no run starts by itself |
 | a fault after the end of listening | the answer may finish; the next start is blocked |
 | after a fault | 5 s of good checks without a gap, then a *new* request may start a run |
@@ -77,7 +83,7 @@ This is the decision of the project's UX specialist of 2026-12-19, implemented *
 - The test of an unverified ring writes the dark state of every module again and reads it back, every 200 ms. It lights nothing.
 - A fault is not a mute: the microphone's mute state, the output and the media player stay as they are. A release because of a mute is no fault, unless it fails.
 - Time spent muted counts neither as good checks nor as quiet. A ring that was verified before a mute stays verified after it.
-- **The wake is off during a fault** because there is no safe error tone yet. There is also no wake engine: `panel wake` simulates a detected word, and the panel decides whether it may start a run.
+- **The wake is off during a fault** because there is no safe error tone yet. The detector of [wake-word.md](wake-word.md) gets no audio while the ring is not verified or the mute is not `off`, so a word spoken then starts nothing later either. `panel wake` simulates a detected word and follows the same rule.
 - **A cancelled request may have had an effect.** Whenever a run with sent audio is cut short, by a fault, a mute, the stop button or a disconnection, the log says `Home Assistant may have acted on part of the request; check the result`, and the notice below says it until the next run starts.
 - **No remote bypass.** Home Assistant sees the state and has no command that changes it.
 
@@ -94,6 +100,7 @@ While waiting for the answer the ring is turquoise and changes its brightness on
 Limits:
 
 - Up to 250 ms of audio can leave after the ring broke and before the check finds it. Sent frames cannot be recalled.
+- A frame whose transmission has begun is finished: the rest of at most one frame can leave after the limit.
 - An idle ring is not tested once it is verified. A fault is then found at the next write, before the first frame. `ring_problem` is the result of the last check.
 - The history of faults is in memory. A restart of the agent ends the 10 min hold, but mute and ring are verified again.
 - A module whose writes keep failing cannot be darkened; it stays as it is.
@@ -172,6 +179,19 @@ With the rules for a faulty ring, on 2026-12-19, without network, one shared CPU
 
 **Five of the Home Assistant runs failed** while other work on the host raised its load average, seen at 45 and 70. Three were runs without the panel: in two the connection was too slow, in one the simulated capture ran 15 s late. With the panel one run was aborted because the ring was not confirmed within 500 ms, and once Home Assistant did not show the verified ring within 15 s. No limit was changed, and every one of these checks passed when repeated. So a starved CPU ends a run as if the ring had failed, which is the safe side but has to be measured on the Echo.
 
+After the merge with the wake word, on 2026-12-19, x86-64 debug, without network, one shared CPU core, nice 19, aioesphomeapi 46.35.1, synthetic input only:
+
+| Check | Result |
+|---|---|
+| `cargo test`: `voice-input`, `opendot-peripherals`, `wake-word`, `opendot-agent` default, with each feature and with all | PASS |
+| the ignored test of the detector in the agent, with the model and synthesised speech | PASS |
+| `ha-peripherals-check.py`, both chips, both sources | PASS, 882 checks; the run before failed because the check did not wait for the first of two clients |
+| `ha-voice-check.py`, default build | PASS |
+| `ha-wake-latency-check.py --repeat 0`, both chips | PASS, 258 and 136 checks |
+| `ha-wake-word-check.py` | PASS, 74 checks |
+
+Home Assistant Core, QEMU and the Arm builds were not run again after this merge.
+
 The times of 5 s, 10 min and 250 ms are tested in the unit tests on a virtual clock; `ha-peripherals-check.py` waits for the 5 s in real time and only sees that the third fault holds the ring longer.
 
 Seven deliberate faults were each caught: frames sent before the blue, no check while nothing changes, a fault that ends a pending answer, 1 s instead of 5 s, a wake that stays on, no hold after three faults, and a ring tested while muted. No test caught the last one at first; the unit test now looks at the writes.
@@ -229,4 +249,4 @@ Simulated peripherals must never be combined with a real microphone: a simulated
 
 ## Origin of the parts
 
-Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`. The Python checks' common end and micprobe's test runner come from a later merge of the voice input branch, `1c536a8d26391723bf9f3e55cf0fa54dc5838dd3`.
+Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`. The Python checks' common end and micprobe's test runner come from a later merge of the voice input branch, `1c536a8d26391723bf9f3e55cf0fa54dc5838dd3`. The same day the wake word (`c75f434`), the voice input fixes (`39cbec6`, `b9ca8da`, `1c536a8`) and the voice satellite (`c5a7b0c`) were joined in another branch, which came here with `c02d615`.

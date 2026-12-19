@@ -6,16 +6,34 @@ image=${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60
 source=${2:-synthetic}
 case $source in
 synthetic) check=ha-core-check.py ;;
+stall) check=ha-core-stall-check.py ;;
+wake | wake:stepped) check=ha-core-wake-check.py ;;
 simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
 simulated-lp5036 | simulated-is31fl3246) check=ha-core-output-check.py ;;
 *) check= ;;
 esac
-if [ $# -lt 1 ] || [ $# -gt 2 ] || [ ! -f "$1" ] || [ -z "$check" ]; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246]" >&2
+case $source in
+wake*) most=4 ;;
+*) most=2 ;;
+esac
+if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
+	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|stall|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246]" >&2
+	echo "       $0 STATIC_X86_64_AGENT wake|wake:stepped MODEL RECORDINGS" >&2
 	exit 2
 fi
-[ "$source" = synthetic ] && set -- "$1" || set -- "$1" --source "$source"
 agent=$(realpath "$1")
+model=/dev/null
+recordings=/dev/null
+case $source in
+simulated-*) set -- "$1" --source "$source" ;;
+wake*)
+	model=$(realpath "$3")
+	recordings=$(realpath "$4")
+	set -- "$1" /model /recordings --source "simulated-ul9${source#wake}"
+	;;
+*) set -- "$1" ;;
+esac
 tools=$(dirname "$(realpath "$0")")
 shift
 
@@ -30,6 +48,8 @@ nice -n 10 docker run --rm --init --pull missing \
 	--tmpfs /tmp:mode=1777,size=256m \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \
+	--mount "type=bind,src=$model,dst=/model,readonly" \
+	--mount "type=bind,src=$recordings,dst=/recordings,readonly" \
 	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
 	--workdir /tmp --entrypoint python3 \
 	"$image" "/tools/$check" /agent "$@"

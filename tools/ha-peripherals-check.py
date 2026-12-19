@@ -24,21 +24,22 @@ spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__f
 voice = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(voice)
 api = voice.api
-check = api.check
-say = voice.say
+check_run = voice.check_run
+check = check_run.check
+say = check_run.say
 
 LOG = api.AGENT_LOG
 CEILING = 20
 STEP_OF_50 = 11
 STEP_OF_55 = 12
 CHIPS = {"lp5036": [CEILING, 0, CEILING], "is31fl3246": [0, CEILING, CEILING]}
-LISTENING = [0, 0, CEILING]
+READY = [0, 0, CEILING]
 SOURCES = {"synthetic": "synthetic", "ul9": "simulated-ul9:stepped"}
 POLARITY = "set-is-muted"
 STATUS = re.compile(
     r"panel: (lit|released), volume (\d+) %, mute (on|off), switch (\S+), voice mute (\S+) (.+), control (\S+), ring problem (yes|no|unknown), wake (on|off), peak (\d+)$"
 )
-LIT = re.compile(r"panel: ring (listening|volume|waiting) ")
+LIT = re.compile(r"panel: ring (ready|volume|waiting) ")
 OBJECT_ID = "announcer"
 STABLE = 5
 DIAGNOSTICS = {"ring_problem": BinarySensorInfo, "voice_control": TextSensorInfo, "voice_notice": TextSensorInfo}
@@ -69,7 +70,7 @@ class Agent(voice.Agent):
         self.since = len(LOG)
         self.source = source
         extra = ["--peripherals", "simulated-" + ":".join(options), *(["--output", "simulated"] if output else [])]
-        super().__init__(binary, port, key_file, SOURCES[source], extra)
+        super().__init__(binary, port, key_file, SOURCES[source], *extra)
 
     async def logged(self, text, since):
         async with asyncio.timeout(15):
@@ -126,8 +127,8 @@ async def begin(agent, assist, frames=5):
     await agent.until(lambda status: status.phase == "idle" and status.control == "ready")
     await agent.start_by_button()
     await assist.received(frames)
-    await agent.logged(shows("listening", LISTENING), since)
-    check(LOG[since:].count("panel: action starts a run\n") == 1, "the action button starts a run and the ring shows that it listens")
+    await agent.logged(shows("ready", READY), since)
+    check(LOG[since:].count("panel: action starts a run\n") == 1, "the action button starts a run and the ring shows that it is ready to speak")
 
 
 async def silent(agent, assist, message):
@@ -572,6 +573,7 @@ async def output(agent, assist, port, key):
             first.order(order)
         first.order("UNMUTE", volume=0.4)
         second.order("UNMUTE")
+        await first.client.device_info()
         await second.client.device_info()
         status = await agreed(agent, both, 40, False, "clients mute and unmute the output")
         status = await agent.panel("output-mute on", "output-mute off", *(["tap action"] if mute == "on" else []))
@@ -841,4 +843,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    voice.check_run.run(main)
+    check_run.run(main)

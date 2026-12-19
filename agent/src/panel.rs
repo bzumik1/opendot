@@ -119,7 +119,12 @@ fn parse(words: &[&str]) -> Option<Command> {
 }
 
 fn state(status: &voice::Status, volume: Option<Volume>) -> State {
-    let voice = scene::Voice::from_phase(status.phase);
+    let capture = match status.capture {
+        voice::Capture::Waiting => scene::Capture::NotYet,
+        voice::Capture::Running => scene::Capture::Running,
+        voice::Capture::Over | voice::Capture::Lost => scene::Capture::Over,
+    };
+    let voice = scene::Voice::from_phase(status.phase, capture);
     let mute = match status.mute {
         _ if voice.is_none() => Mute::Unknown,
         voice::Mute::Unknown => Mute::Unknown,
@@ -164,7 +169,7 @@ fn mute_name(mute: Mute) -> &'static str {
 
 fn scene_name(state: &State) -> &'static str {
     match (state.voice, state.volume) {
-        (scene::Voice::Listening, _) => "listening",
+        (scene::Voice::Ready, _) => "ready",
         (_, Some(_)) => "volume",
         (scene::Voice::Waiting, None) => "waiting",
         (scene::Voice::Idle, None) => "idle",
@@ -420,12 +425,13 @@ impl Panel {
         if !self.health.verified() && !self.verify(now) {
             return;
         }
-        let listening = state.voice == scene::Voice::Listening;
+        let capturing = matches!(status.phase, "starting" | "requested" | "streaming")
+            && state.voice != scene::Voice::Idle;
         let changed = self.shown != Some(state);
         let result = if changed {
             self.shown = Some(state);
             self.indicator.show(&state)
-        } else if listening && (self.due(now) || self.confirmed != status.run) {
+        } else if capturing && (self.due(now) || self.confirmed != status.run) {
             self.indicator.refresh().map(|()| Outcome::Shown)
         } else {
             return;
@@ -443,7 +449,7 @@ impl Panel {
                         self.modules()
                     );
                 }
-                if listening {
+                if capturing {
                     self.check = Some(now + CHECK);
                     self.confirmed = status.run;
                     self.voice.confirm(status.run, now);
@@ -665,6 +671,10 @@ mod tests {
     use std::{
         cell::Cell,
         io::{self, Read},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     const BOTH: [&str; 2] = [
@@ -736,6 +746,10 @@ mod tests {
         }
 
         fn send(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn send_first(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
             Ok(())
         }
     }
@@ -887,6 +901,280 @@ mod tests {
         }
     }
 
+    struct Scripted {
+        capture: Arc<Mutex<voice::Capture>>,
+        restarts: Arc<AtomicUsize>,
+    }
+
+    impl voice::AudioSource for Scripted {
+        fn read(&mut self, _: &mut [u8; voice::FRAME_BYTES]) -> voice::Supply {
+            voice::Supply::Pending
+        }
+
+        fn capture(&self) -> voice::Capture {
+            *self.capture.lock().unwrap()
+        }
+
+        fn discard(&mut self) {
+            self.restarts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Microphone {
+        capture: Arc<Mutex<voice::Capture>>,
+        restarts: Arc<AtomicUsize>,
+    }
+
+    impl Microphone {
+        fn is(&self, panel: &mut Panel, capture: voice::Capture) {
+            *self.capture.lock().unwrap() = capture;
+            panel.voice.captured();
+            panel.step(clock());
+        }
+
+        fn restarts(&self) -> usize {
+            self.restarts.load(Ordering::Relaxed)
+        }
+    }
+
+    fn waiting_for_audio(name: &str, run: impl Fn(&mut Panel, &Link, &Microphone)) {
+        let microphone = Microphone {
+            capture: Arc::new(Mutex::new(voice::Capture::Waiting)),
+            restarts: Arc::default(),
+        };
+        let capture = Arc::clone(&microphone.capture);
+        let restarts = Arc::clone(&microphone.restarts);
+        let voice = Arc::new(Voice::with_source(
+            patient(),
+            Box::new(move |_| {
+                Some(Box::new(Scripted {
+                    capture: Arc::clone(&capture),
+                    restarts: Arc::clone(&restarts),
+                }))
+            }),
+        ));
+        let mut panel = Panel::new(
+            profile(name).unwrap(),
+            Arc::clone(&voice),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        voice.set_mute(voice::Mute::Off);
+        panel.step(clock());
+        verified(&mut panel);
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        act(&mut panel, "tap action");
+        voice.step(link.id, &mut Open).unwrap();
+        panel.step(clock());
+        assert_eq!(voice.status().phase, "requested");
+        assert!(dark(&panel));
+        assert_eq!(microphone.restarts(), 0);
+        run(&mut panel, &link, &microphone);
+    }
+
+    #[test]
+    fn ready_to_speak_is_shown_only_while_audio_is_captured() {
+        for (name, waiting) in BOTH.into_iter().zip([[20, 0, 20], [0, 20, 20]]) {
+            waiting_for_audio(name, |panel, link, microphone| {
+                link.receive(RUN_RESPONSE, &[]).unwrap();
+                panel.step(clock());
+                assert_eq!(panel.voice.status().phase, "streaming");
+                assert!(dark(panel));
+                for (now, color) in [
+                    (voice::Capture::Running, [0, 0, 20]),
+                    (voice::Capture::Over, waiting),
+                ] {
+                    microphone.is(panel, now);
+                    assert_eq!(colors(panel), vec![(255, color); 12]);
+                    assert_eq!(microphone.restarts(), 1);
+                }
+                microphone.is(panel, voice::Capture::Lost);
+                assert_eq!(panel.voice.status().phase, "aborting");
+                assert!(dark(panel));
+            });
+        }
+    }
+
+    #[cfg(feature = "simulated-voice-input")]
+    struct Recorder(Vec<i16>);
+
+    #[cfg(feature = "simulated-voice-input")]
+    impl Outlet for Recorder {
+        fn writable(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+            if kind == voice::AUDIO && payload.len() > voice::FRAME_BYTES {
+                let frame = &payload[payload.len() - voice::FRAME_BYTES..];
+                let samples = frame.as_chunks::<2>().0;
+                self.0
+                    .extend(samples.iter().map(|s| i16::from_le_bytes(*s)));
+            }
+            Ok(())
+        }
+
+        fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+            self.send(kind, payload)
+        }
+    }
+
+    #[cfg(feature = "simulated-voice-input")]
+    #[test]
+    fn nothing_said_before_the_decision_or_the_blue_is_ever_sent() {
+        use crate::voice_input::TapSource;
+        use std::sync::atomic::AtomicU64;
+        use voice_input::{
+            Clock, Input,
+            simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, policy},
+        };
+
+        const FRAMES: u32 = 10;
+        const LOUD: i16 = 20_000;
+        const QUIET: u16 = 8192;
+
+        for (name, before_blue, loud_after) in BOTH
+            .into_iter()
+            .flat_map(|name| [(name, 1, false), (name, 30, false), (name, 30, true)])
+        {
+            let now = Arc::new(AtomicU64::new(START_NS));
+            let read = Arc::clone(&now);
+            let clock: Clock = Arc::new(move || read.load(Ordering::SeqCst));
+            let mut microphones = Microphones::new(Arc::clone(&clock), 11);
+            let (mut input, tap) = Input::ul9(
+                microphones.switch(),
+                POLARITY,
+                0,
+                policy(SYNTHETIC_LATENCY_MS),
+                clock,
+            )
+            .unwrap();
+            let mut capture = |microphones: &mut Microphones| {
+                let (block, captured) = microphones.block();
+                now.store(captured.mono_ns, Ordering::SeqCst);
+                input.block(&block, captured)
+            };
+            while capture(&mut microphones) != voice_input::State::Open {}
+            microphones.say(vec![LOUD; 100_000].into());
+            for _ in 0..100 {
+                capture(&mut microphones);
+            }
+            let voice = Arc::new(Voice::with_source(
+                patient(),
+                Box::new(move |frames| {
+                    let samples = frames as usize * voice::FRAME_SAMPLES;
+                    Some(Box::new(TapSource(tap.start(samples)?)))
+                }),
+            ));
+            let mut panel = Panel::new(
+                profile(name).unwrap(),
+                Arc::clone(&voice),
+                Arc::default(),
+                Arc::default(),
+            )
+            .unwrap();
+            voice.set_mute(voice::Mute::Off);
+            panel.step(self::clock());
+            verified(&mut panel);
+            let link = voice.attach().unwrap();
+            subscribe(&link);
+            let mut sent = Recorder(Vec::new());
+            voice.start(FRAMES).unwrap();
+            panel.step(self::clock());
+            voice.step(link.id, &mut sent).unwrap();
+            link.receive(RUN_RESPONSE, &[]).unwrap();
+            assert!(dark(&panel));
+            for _ in 0..before_blue {
+                capture(&mut microphones);
+                voice.captured();
+                voice.step(link.id, &mut sent).unwrap();
+            }
+            assert!(sent.0.is_empty() && dark(&panel));
+            panel.step(self::clock());
+            assert_eq!(colors(&panel), vec![(255, [0, 0, 20]); 12]);
+            if !loud_after {
+                microphones.say(vec![0; 1].into());
+            }
+            while voice.status().capture == voice::Capture::Running {
+                capture(&mut microphones);
+                voice.captured();
+            }
+            for _ in 0..60 {
+                capture(&mut microphones);
+            }
+            while voice.status().phase == "streaming" {
+                voice.step(link.id, &mut sent).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(sent.0.len(), FRAMES as usize * voice::FRAME_SAMPLES);
+            let loudest = sent.0.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            assert_eq!(
+                loudest > QUIET,
+                loud_after,
+                "{name} {before_blue} {loudest}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_colour_of_a_run_is_blue_also_when_all_its_audio_is_captured() {
+        for (name, waiting) in BOTH.into_iter().zip([[20, 0, 20], [0, 20, 20]]) {
+            waiting_for_audio(name, |panel, _, microphone| {
+                microphone.is(panel, voice::Capture::Over);
+                assert_eq!(colors(panel), vec![(255, [0, 0, 20]); 12]);
+                assert_eq!(microphone.restarts(), 1);
+                microphone.is(panel, voice::Capture::Over);
+                assert_eq!(colors(panel), vec![(255, waiting); 12]);
+            });
+        }
+    }
+
+    #[test]
+    fn the_ring_is_checked_until_the_last_audio_has_left() {
+        for name in BOTH {
+            waiting_for_audio(name, |panel, link, microphone| {
+                link.receive(RUN_RESPONSE, &[]).unwrap();
+                microphone.is(panel, voice::Capture::Running);
+                microphone.is(panel, voice::Capture::Over);
+                pass(panel, Duration::from_secs(2));
+                assert_eq!(panel.voice.status().phase, "streaming");
+                act(panel, "fail 5 1000");
+                pass(panel, Duration::from_millis(250));
+                let status = panel.voice.status();
+                assert_eq!((status.phase, status.sent), ("aborting", 0));
+                assert!(!status.wake());
+            });
+        }
+    }
+
+    #[test]
+    fn a_ring_that_cannot_show_ready_ends_the_run() {
+        for name in BOTH {
+            for command in ["fail 5 1", "take 5"] {
+                waiting_for_audio(name, |panel, link, microphone| {
+                    let run = panel.voice.status().run;
+                    act(panel, command);
+                    microphone.is(panel, voice::Capture::Running);
+                    let status = panel.voice.status();
+                    assert_eq!((status.phase, status.sent), ("aborting", 0), "{command}");
+                    assert_eq!(status.capture, voice::Capture::Waiting);
+                    assert_eq!(microphone.restarts(), 0);
+                    assert!(!status.wake());
+                    link.receive(RUN_RESPONSE, &[]).unwrap();
+                    panel.voice.step(link.id, &mut Open).unwrap();
+                    assert!(colors(panel).iter().all(|m| m.1 != [0, 0, 20]));
+                    event(link, RUN_END);
+                    act(panel, "give 5");
+                    verified(panel);
+                    let status = panel.voice.status();
+                    assert_eq!((status.run, status.phase, status.sent), (run, "idle", 0));
+                });
+            }
+        }
+    }
+
     #[test]
     fn the_switch_aborts_the_run_and_releases_the_ring() {
         on_both(|panel, _| {
@@ -948,6 +1236,7 @@ mod tests {
             event(link, RUN_END);
             assert_eq!(panel.voice.status().phase, "idle");
             panel.voice.start(MAX_FRAMES).unwrap();
+            assert_eq!(panel.voice.status().phase, "starting");
             panel.step(clock());
             assert!(!panel.health.verified());
             assert_eq!(panel.voice.status().phase, "idle");
@@ -1445,17 +1734,17 @@ mod tests {
         let ring = simulate::ring(Chip::Lp5036);
         let leds = SimulatedLeds::new(&ring);
         let mut indicator = Indicator::new(ring, leds, NonZeroU8::new(20).unwrap(), Order::Unknown);
-        let listening = State {
+        let ready = State {
             mute: Mute::Off,
-            voice: scene::Voice::Listening,
+            voice: scene::Voice::Ready,
             volume: None,
             dim: false,
         };
-        indicator.show(&listening).unwrap();
+        indicator.show(&ready).unwrap();
         indicator.leds_mut().take_writes();
         let muted = State {
             mute: Mute::Unknown,
-            ..listening
+            ..ready
         };
         indicator.show(&muted).unwrap();
         let writes = indicator.leds_mut().take_writes();

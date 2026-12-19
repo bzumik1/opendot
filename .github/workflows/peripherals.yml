@@ -9,6 +9,8 @@ on:
       - "tools/ha-*.py"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/wake-word-*"
+      - "wake-word/**"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/peripherals.yml"
