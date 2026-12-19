@@ -39,3 +39,20 @@ Wait for the ready indication before speaking a command. An immediate command ca
 A start accepted during playback can end idle if the input is closed when the worker finishes. A blocked HTTP connect can delay a start by up to three seconds. A panel confirmation during the wait may cost another 200 ms until the next check. A worker still busy at the ten-second deadline prevents that start.
 
 The simulation uses 350 ms retention, 5 ms clock error and 500 ppm rate tolerance. Real capture uncertainty, playback halt, DMA and amplifier delay, room decay and microphone leakage remain unmeasured. No physical input or output was enabled by these changes.
+
+## Music and Okay Nabu in one HA session
+
+At 2be3d5e the two `wake-media` modes used HA Core 2026.12.2, the Okay Nabu model, simulated UL9 and the simulated DL2 output. A synthetic MP3 played through the ESPHome proxy. The wake word produced a run before playback and again after playback stopped. For the one attempt during music per mode, the logs showed no wake decision, input start, request, STT call or pipeline run, including three seconds after stopping.
+
+| Clock | Checks passed | Missed words retried | First matched STT sample after manual start |
+| --- | ---: | ---: | ---: |
+| Real time | 107 | 1 | 37.3 ms |
+| Stepped | 103 | 0 | 25.6 ms |
+
+These negative observations cannot distinguish suppression from a detector miss. In both runs the agent logged a wait for output release and the end of playback before requesting the manual run. A second playback request during speech input was refused. The last column compares synthetic frame positions with the logged start command. It does not measure acoustic delay. The initial runs logged blocking writes of speech fixtures on the HA event loop. Both reruns with 2ce4baf passed without a blocking-call warning or traceback.
+
+## Failed output stop
+
+The lab at ac5f9eb retains the first halt error and refuses further use of that sink. Fake PCM tests inject the failure, including during cancellation and discard. In the ARM64 Linux guest, the actual loopback driver halted successfully in both exercises. TERM during playback yielded cancellation, and pausing the process for 300 ms caused an underrun. Each process exited 1, the PCM closed, and a fresh process played all 96000 frames. Neither case injected a real driver halt failure.
+
+The ARM64 user-mode suite passed 74 selected ALSA, identity and DL2 tests. The release agent with simulated peripherals, voice input and announcements matched the executable before the lab changes byte for byte. The host passed all 379 agent tests with all features and ignored tests included. Formatting and all-feature Clippy with tests and warnings denied passed.
