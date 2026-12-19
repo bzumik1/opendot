@@ -161,6 +161,11 @@ impl Shared {
         self.lock().rearm.take()
     }
 
+    pub(crate) fn finish_release(&self) -> bool {
+        let mut ring = self.lock();
+        ring.rearm != Some(Rearm::Stalled) && !ring.stalled((self.clock)(), self.stall_ns)
+    }
+
     pub(crate) fn push(&self, samples: &[f32], captured_ns: u64, reading_ns: u64) -> Pushed {
         let mut ring = self.lock();
         let now_ns = (self.clock)();

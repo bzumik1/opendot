@@ -402,16 +402,17 @@ impl Capture {
     }
 
     fn deliver(&mut self, bytes: &[u8], captured: Captured) -> State {
-        let (mut released, mut started) = (false, false);
+        let mut started = false;
         let clock = &self.clock;
         let end_ns = captured.mono_ns.saturating_sub(captured.uncertainty_ns);
         let state = self.input.period_with(bytes, captured, |samples| {
-            released = true;
             if let Some(listener) = &mut self.listener {
                 started = listener.hear(samples, end_ns, || clock());
             }
         });
-        if !released && let Some(listener) = &mut self.listener {
+        if state != State::Open
+            && let Some(listener) = &mut self.listener
+        {
             listener.clear();
         }
         if started {
@@ -1318,6 +1319,30 @@ mod tests {
             expect_silence(&mut client);
             assert_eq!(voice.status().mute, Mute::Off, "{how}");
         }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_stalled_wake_listener_closes_the_input_before_delivery_returns() {
+        let model = env::var_os("OPENDOT_WAKE_WORD_MODEL").expect("OPENDOT_WAKE_WORD_MODEL");
+        let Built {
+            voice, mut capture, ..
+        } = build(stepped(), &options(Some(PathBuf::from(model)))).unwrap();
+        open(&mut capture);
+        let _link = subscribe(&voice);
+        let time = capture.stepped.clone().unwrap();
+        let original = capture.clock.clone();
+        capture.clock = Arc::new(move || time.fetch_add(100_000_000, Ordering::SeqCst));
+        assert_eq!(step(&mut capture), State::Closed(Reason::Clock));
+        assert!(!capture.listener.as_ref().unwrap().is_listening());
+        assert_eq!(voice.status().mute, Mute::Unknown);
+        assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+        assert!(capture.tap.start(1).is_none());
+        capture.clock = original;
+        capture.microphones.lose_frames(100 * FRAMES_PER_MS);
+        assert!(open(&mut capture) >= HOLD);
+        assert_eq!(step(&mut capture), State::Open);
+        assert!(capture.listener.as_ref().unwrap().is_listening());
     }
 
     #[test]

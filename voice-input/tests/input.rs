@@ -1420,3 +1420,53 @@ fn a_scheduled_switch_edge_follows_poll_time_even_with_audio_queued() {
     assert_eq!(session.read(&mut [0; 1]), Read::Lost);
     assert!(rig.tap.start(1).is_none());
 }
+
+#[test]
+fn the_listener_cannot_extend_the_switch_reading() {
+    for delay in [100 * MS - 1, 100 * MS, 150 * MS] {
+        let mut rig = Rig::open(97);
+        let clock = rig.now.clone();
+        let state = rig.step_with(|_| {
+            clock.fetch_add(delay, Ordering::SeqCst);
+        });
+        if delay < 100 * MS {
+            assert_eq!(state, State::Open);
+            assert!(rig.tap.start(ALL).is_some());
+        } else {
+            assert_eq!(state, State::Closed(Reason::Clock));
+            assert_eq!(rig.input.state(), state);
+            assert!(rig.tap.start(ALL).is_none());
+            let closed = rig.microphones.frame();
+            assert!(rig.until(State::Open) - closed >= HOLD);
+        }
+    }
+}
+
+#[test]
+fn an_expired_callback_discards_the_queue_before_returning() {
+    let mut rig = Rig::open(98);
+    let mut session = rig.tap.start(ALL).unwrap();
+    rig.run(60_000);
+    let clock = rig.now.clone();
+    let state = rig.step_with(|_| {
+        clock.fetch_add(100 * MS, Ordering::SeqCst);
+    });
+    assert!(rig.tap.dropped() > 0);
+    assert_eq!(state, State::Closed(Reason::Clock));
+    assert_eq!(session.capture(), Capture::Lost);
+    assert_eq!(session.read(&mut [0; 1]), Read::Lost);
+}
+
+#[test]
+fn a_stall_seen_during_the_callback_is_not_forgotten() {
+    let mut rig = Rig::open(99);
+    let clock = rig.now.clone();
+    let tap = rig.tap.clone();
+    let state = rig.step_with(|_| {
+        let saved = clock.fetch_add(100 * MS, Ordering::SeqCst);
+        assert!(tap.start(ALL).is_none());
+        clock.store(saved, Ordering::SeqCst);
+    });
+    assert_eq!(state, State::Closed(Reason::Clock));
+    assert!(rig.tap.start(ALL).is_none());
+}

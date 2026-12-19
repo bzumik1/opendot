@@ -201,8 +201,11 @@ where
                 match self.shared.push(samples, end_ns, reading.taken_ns) {
                     Pushed::Open => {
                         self.rearming = false;
-                        self.state = State::Open;
                         released(samples);
+                        if !self.shared.finish_release() {
+                            return self.doubt(Reason::Clock);
+                        }
+                        self.state = State::Open;
                         self.state
                     }
                     Pushed::Rearm => {

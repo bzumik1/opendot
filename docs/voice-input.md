@@ -72,7 +72,9 @@ The input measures age from the start of the switch query. Time spent collecting
 
 Before releasing audio, the input checks the current unmuted reading and, if already open, the previous reading. If either has expired, it clears the queue and withholds the period from the wake word listener even if there is no active session. Recovery requires a fresh hold. Starting, restarting or reading a session cannot extend the lifetime of the last reading. The injected monotonic clock runs under the queue lock for these checks and must return promptly without calling back into the input, tap or session.
 
-The simulation tests delay a switch query by 100 or 150 ms with and without a session. They check the listener, queue, lost session and hold. A separate 50 ms delay tests admission one nanosecond before expiry and at expiry. These checks cover software delays after polling begins. They cannot detect an unreported physical press or bound the time before an event reaches the kernel.
+The input checks the reading again under the queue lock when the listener returns. At expiry it reports a clock fault, discards pending audio and invalidates the session before returning to the caller. A stall already observed by another tap operation during that callback still counts if the clock moves back. The callback may have processed samples while the reading was fresh. The check cannot retract those samples or interrupt a running callback. Session reads and starts enforce the deadline independently.
+
+Tests advance the clock inside the callback to one nanosecond before the 100 ms limit, exactly to the limit and past it. They also cover an active queue and a refused start followed by clock reversal. The simulation tests delay a switch query by 100 or 150 ms with and without a session. They check the listener, queue, lost session and hold. A separate 50 ms delay tests admission one nanosecond before expiry and at expiry. These checks cover software delays after polling begins. They cannot detect an unreported physical press or bound the time before an event reaches the kernel.
 
 ### Drift
 
