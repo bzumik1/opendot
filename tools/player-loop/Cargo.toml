@@ -1,0 +1,32 @@
+[package]
+name = "player-loop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "player-loop"
+path = "src/main.rs"
+test = false
+
+[features]
+default = ["announce"]
+announce = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("announce-https", "simulated-peripherals"))'] }
+
+[dependencies]
+libc = { version = "0.2.191", default-features = false }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
