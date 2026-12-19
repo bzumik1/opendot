@@ -95,6 +95,8 @@ umask 022
 [ -s "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" ] || fail "no Wi-Fi configuration"
 [ -s "$NEWROOT/root/.ssh/authorized_keys" ] || fail "no SSH authorized_keys"
 
+rm -f "$NEWROOT/run/opendot/reachable"
+
 mount --move /proc "$NEWROOT/proc"
 mount --move /sys "$NEWROOT/sys"
 mount --move /dev "$NEWROOT/dev"

@@ -82,6 +82,10 @@ echo "post-image: $IMAGE_OUT $image_bytes bytes"
 echo "post-image: $DTB_OUT $dtb_bytes bytes"
 echo "post-image: Image + DTB $total bytes, $((MAX_BOOT_A_BYTES - total)) bytes left for the boot_a packaging (limit $MAX_BOOT_A_BYTES)"
 
+confirmers=$(grep -rlF 'opendot/reachable' "$TARGET_DIR" 2> /dev/null || true)
+[ ! -e "$TARGET_DIR/run/opendot/reachable" ] || fail "the rootfs ships run/opendot/reachable"
+[ -z "$confirmers" ] || fail "the rootfs names opendot/reachable, which only a remote login may create: $confirmers"
+
 cp "$BINARIES_DIR/rootfs.squashfs" "$SQFS_OUT"
 [ "$(head -c 4 "$SQFS_OUT")" = hsqs ] || fail "$SQFS_OUT is not SquashFS"
 sqfs_bytes=$(stat -c %s "$SQFS_OUT")
