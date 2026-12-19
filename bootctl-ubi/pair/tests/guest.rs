@@ -113,7 +113,7 @@ fn run() {
     let only = wanted();
     let skip = |name: &str| match &only {
         Some(list) => !list.iter().any(|w| w == name),
-        None => name == groups::ONLY_BY_NAME,
+        None => groups::ONLY_BY_NAME.contains(&name),
     };
     if !resets::resuming() {
         println!(

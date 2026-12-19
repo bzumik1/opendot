@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Seek;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bootctl::file::VOLUME_LEB_BYTES;
 use bootctl::identity::hex;
@@ -12,17 +13,19 @@ use otactl::approved::{MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
 use otactl::measure::digest;
 
 use crate::lab::{
-    BUILDS, Flash, Held, LAYOUT, Outcome, Rig, marker, outage, real, records, running, small, trial,
+    BUILDS, Flash, Held, LAYOUT, Outcome, Rig, cache_copies, marker, outage, real, records,
+    running, small, trial,
 };
 use crate::nand;
 use crate::spec::{Shape, Spec};
 use crate::trust::{bench, keys, signed};
-use crate::volumes::{Part, announce, open_volume, start_update};
+use crate::volumes::{Part, announce, measure, open_volume, start_update};
 use crate::wire::{Fault, Stage, Wire};
+use bootctl_ubi::scrub::{WEEK, Weekly, read_pair};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 9] = [
+pub const GROUPS: [Group; 10] = [
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
@@ -32,10 +35,12 @@ pub const GROUPS: [Group; 9] = [
     ("real", both_ways),
     ("points", points),
     ("rounds", rounds),
+    ("scrub", scrub),
 ];
 
-pub const ONLY_BY_NAME: &str = "rounds";
+pub const ONLY_BY_NAME: [&str; 2] = ["rounds", "scrub"];
 const INSTALLS: u32 = 50;
+const FLIPS: u32 = 20;
 
 pub const TORN: [&str; 4] = ["none", "part", "parity", "full"];
 pub const PAGE: u32 = 4096;
@@ -776,6 +781,230 @@ fn rounds() -> String {
     format!(
         "installs={INSTALLS} rollbacks={rollbacks} trials_confirmed={} identical_rewrites={identical} bad_blocks={bad}",
         INSTALLS + rollbacks
+    )
+}
+
+type Blocks = BTreeMap<(u32, u32), Vec<(usize, u64)>>;
+
+fn fit_ids() -> [u32; 2] {
+    Slot::ALL.map(|slot| Part::Fit.id(slot))
+}
+
+fn fit_blocks(flash: &Flash) -> Blocks {
+    let mut blocks = Blocks::new();
+    for (peb, (volume, lnum, sqnum)) in &flash.map {
+        if fit_ids().contains(volume) {
+            let found = blocks.entry((*volume, *lnum)).or_default();
+            found.push((*peb, *sqnum));
+        }
+    }
+    blocks
+}
+
+fn outside_the_fits(flash: &Flash) -> BTreeMap<usize, (u32, u32, u64)> {
+    let mut map = flash.map.clone();
+    map.retain(|_, (volume, _, _)| !fit_ids().contains(volume));
+    map
+}
+
+fn relocated(before: &Blocks, now: &Blocks) -> bool {
+    before.len() == now.len()
+        && before.iter().all(|(leb, old)| {
+            now.get(leb)
+                .is_some_and(|new| new.len() == 1 && new[0].0 != old[0].0)
+        })
+}
+
+fn writes(class: &str) -> usize {
+    nand::log().iter().filter(|op| op.class == class).count()
+}
+
+fn untouched(flash: &Flash, what: &str) {
+    nand::settle();
+    assert!(nand::log().iter().all(|op| op.class == "read"), "{what}");
+    let now = Flash::scan();
+    assert!(now.map == flash.map && now.rows == flash.rows, "{what}");
+}
+
+fn read_fits(bytes: [u64; 2]) -> std::io::Result<()> {
+    let mut files = Slot::ALL.map(|slot| open_volume(slot, Part::Fit, false).unwrap());
+    let [a, b] = &mut files;
+    read_pair(a, b, bytes)?;
+    let ends = files.each_mut().map(|file| file.stream_position().unwrap());
+    assert_eq!(ends, bytes, "the read did not end with the payloads");
+    Ok(())
+}
+
+fn flip_every_fit_block(blocks: &Blocks, bytes: [u64; 2]) {
+    let limit = |name: &str| -> u32 {
+        let path = format!("/sys/class/mtd/mtd{}/{name}", nand::mtd("ubi0"));
+        fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    };
+    assert!((limit("bitflip_threshold")..=limit("ecc_strength")).contains(&FLIPS));
+    let mut wanted = 0;
+    for (volume, bytes) in fit_ids().into_iter().zip(bytes) {
+        let bytes = u32::try_from(bytes).unwrap();
+        let lebs = bytes.div_ceil(LEB);
+        for lnum in 0..lebs {
+            let pages = (bytes - lnum * LEB).min(LEB).div_ceil(PAGE);
+            let page = match lnum % 3 {
+                _ if lnum + 1 == lebs => pages - 1,
+                0 => 0,
+                1 => pages / 2,
+                _ => pages - 1,
+            };
+            let found = &blocks[&(volume, lnum)];
+            assert_eq!(found.len(), 1);
+            nand::ctl(&format!("mark {} {} {FLIPS}", found[0].0 + 13, page + 1));
+        }
+        wanted += lebs as usize;
+    }
+    assert_eq!(blocks.len(), wanted);
+}
+
+fn payloads(packages: &[Package; 2]) {
+    for (slot, package) in Slot::ALL.into_iter().zip(packages) {
+        let identity = package.identity;
+        for (part, sha) in [
+            (Part::System, identity.system.sha256),
+            (Part::Fit, identity.fit_sha256),
+        ] {
+            let bytes = part.bytes(package);
+            assert_eq!(measure(slot, part, &[bytes]).unwrap(), [(bytes, sha)]);
+        }
+    }
+}
+
+fn scrub_both_fits(rig: &mut Rig) -> usize {
+    let packages = match rig.target {
+        Slot::A => [rig.old, rig.active],
+        Slot::B => [rig.active, rig.old],
+    };
+    let bytes = packages.map(|p| u64::from(p.fit_bytes));
+    let bad = bad_blocks();
+    rig.freeze();
+    let before = Flash::scan();
+    let blocks = fit_blocks(&before);
+    let copies = cache_copies();
+    assert!(copies[0].is_some() && copies[0] == copies[1]);
+    read_fits(bytes).unwrap();
+    untouched(&before, "reading clean blocks changed the flash");
+    let mut weekly = Weekly::resume(Duration::ZERO);
+    let active = rig.target.other();
+    let last = bytes[usize::from(active.index())] as u32 - 1;
+    let peb = blocks[&(Part::Fit.id(active), last / LEB)][0].0 + 13;
+    let page = (last % LEB) / PAGE + 1;
+    let mark = |bits: u32| nand::ctl(&format!("mark {peb} {page} {bits}"));
+    mark(17);
+    read_fits(bytes).unwrap();
+    untouched(&before, "a read below the threshold moved a block");
+    mark(127);
+    assert!(
+        !weekly
+            .poll(WEEK - Duration::from_secs(1), || panic!())
+            .unwrap()
+    );
+    let failure = weekly.poll(WEEK, || read_fits(bytes)).unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(libc::EBADMSG));
+    assert_eq!(weekly.last_success(), Some(Duration::ZERO));
+    untouched(&before, "an uncorrectable read changed the flash");
+    mark(0);
+    assert!(
+        !weekly
+            .poll(WEEK + Duration::from_secs(3599), || panic!())
+            .unwrap()
+    );
+    flip_every_fit_block(&blocks, bytes);
+    untouched(&before, "blocks moved before they were read");
+    let start = Instant::now();
+    let retry = WEEK + Duration::from_secs(3600);
+    assert!(weekly.poll(retry, || read_fits(bytes)).unwrap());
+    assert_eq!(weekly.last_success(), Some(retry));
+    nand::wait_for("UBI to move every FIT block", || {
+        relocated(&blocks, &fit_blocks(&Flash::scan()))
+    });
+    nand::settle();
+    let millis = start.elapsed().as_millis();
+    let after = Flash::scan();
+    let moved = fit_blocks(&after);
+    assert!(relocated(&blocks, &moved));
+    let last = before.map.values().map(|v| v.2).max().unwrap();
+    let raw = nand::raw_mtd();
+    for (leb, found) in &moved {
+        let (peb, sqnum) = found[0];
+        assert!(sqnum > last, "{leb:?} has an old sequence number");
+        let vid = nand::vid(&raw, peb).unwrap();
+        assert_eq!(vid.copy_flag, 1, "{leb:?} was not copied by UBI");
+    }
+    for op in nand::log() {
+        let ours = u32::try_from(op.volume).is_ok_and(|v| fit_ids().contains(&v));
+        assert!(
+            ours || op.class == "ec" || op.class == "read",
+            "{op:?} is outside the FITs"
+        );
+    }
+    assert_eq!(
+        (writes("vid"), writes("erase")),
+        (blocks.len(), blocks.len())
+    );
+    assert!(
+        outside_the_fits(&after) == outside_the_fits(&before),
+        "another volume moved"
+    );
+    assert!(after.rows == before.rows, "the volume table changed");
+    assert!(cache_copies() == copies, "a record copy changed");
+    payloads(&packages);
+    assert!(!ubi_ro());
+    outage();
+    let attached = Flash::scan();
+    assert!(
+        attached.map == after.map && attached.rows == after.rows,
+        "reattaching changed the flash"
+    );
+    assert!(cache_copies() == copies, "a record copy changed");
+    assert!(!ubi_ro());
+    assert_eq!(bad_blocks(), bad, "a block went bad");
+    payloads(&packages);
+    rig.freeze();
+    let outcome = rig.check(&rig.old);
+    assert_eq!(outcome.name(), "Old/Old/bootable");
+    assert!(!outcome.diverged);
+    rig.finish();
+    let mut resumed = Weekly::resume(weekly.last_success().unwrap());
+    assert!(
+        !resumed
+            .poll(retry + WEEK - Duration::from_secs(1), || panic!())
+            .unwrap()
+    );
+    assert!(resumed.poll(retry + WEEK, || read_fits(bytes)).unwrap());
+    untouched(&after, "the scrubbed blocks moved again");
+    let dev = rig.power_on();
+    assert_eq!(running(&dev), rig.target.other());
+    assert_eq!(*dev.running().unwrap().build(), rig.active.identity);
+    drop(dev);
+    untouched(&after, "the next boot changed the flash");
+    assert!(cache_copies() == copies, "a record copy changed");
+    println!(
+        "LAB scrub: slot {} runs, {} FIT blocks moved in {millis} ms",
+        rig.target.other(),
+        blocks.len()
+    );
+    blocks.len()
+}
+
+fn scrub() -> String {
+    let [old, new] = ["old", "new"].map(real);
+    assert_ne!(old.identity.system.sha256, new.identity.system.sha256);
+    assert_ne!(old.identity.fit_sha256, new.identity.fit_sha256);
+    let filler = small(7, LEB + PAGE, 5000, Shape::Sparse);
+    let mut rig = Rig::new(old, filler, Slot::B);
+    rewrite(&mut rig, new);
+    let mut moved = scrub_both_fits(&mut rig);
+    switch(&mut rig);
+    assert!(rig.active == new && rig.old == old);
+    moved += scrub_both_fits(&mut rig);
+    format!(
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2"
     )
 }
 
