@@ -50,11 +50,7 @@ impl Weekly {
         self.last_success
     }
 
-    pub fn poll(
-        &mut self,
-        now: Duration,
-        scan: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<bool> {
+    fn due(&self, now: Duration) -> io::Result<bool> {
         if let Some(previous) = self.last_attempt.or(self.last_success) {
             let elapsed = now.checked_sub(previous).ok_or_else(|| {
                 io::Error::new(
@@ -70,6 +66,17 @@ impl Weekly {
             if elapsed < interval {
                 return Ok(false);
             }
+        }
+        Ok(true)
+    }
+
+    pub fn poll(
+        &mut self,
+        now: Duration,
+        scan: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !self.due(now)? {
+            return Ok(false);
         }
         self.last_attempt = Some(now);
         scan()?;
