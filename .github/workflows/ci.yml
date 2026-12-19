@@ -36,6 +36,7 @@ jobs:
           shellcheck -S warning $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh
           SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh
           SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-recover.sh
+          SHELL_UNDER_TEST=bash sh tools/test-wifi-recover.sh
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10

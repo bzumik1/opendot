@@ -83,7 +83,7 @@ An episode ends when `wlan0` is associated again. Because the cheap actions repe
 - `wpa_supplicant` is not running;
 - the networks in memory differ from `/run/wifi/wpa_supplicant.conf` in number, quoted SSIDs or `[DISABLED]` flags.
 
-The last check means a change made at run time (`set_network`, `disable_network`, a simulation like c1) is never undone by a restart. Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 18 s. That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
+The last check means a change made at run time (`set_network`, `disable_network`, a simulation like c1) is never undone by a restart. Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 20 s (the bounded polls add up to a second per attempt). That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
 
 **Remaining risk of a restart.** If all three starts fail, `wpa_supplicant` is missing; PR #22's watchdog stops feeding 60 s later and the hardware watchdog resets the unit. The supervisor logs this to the kernel log (and so to pstore), spends the boot's restart budget so it never tries again in that boot, and does not try to start `wpa_supplicant` itself any further, because that would weaken the watchdog's check. Such a reset counts as a failed boot for Design A (`FAIL_COUNT` + 1, cleared after 600 s with the network up in a later boot). It needs a stuck Wi-Fi episode of at least 600 s and a `wpa_supplicant` that then cannot start, a state in which the unit is unreachable anyway. If it repeats on every boot, Design A falls back to the other slot, which is the intended outcome for a slot whose `wpa_supplicant` cannot start.
 
@@ -91,7 +91,7 @@ The last check means a change made at run time (`set_network`, `disable_network`
 
 **What it never does:** reboot, reload or unbind the driver, write `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, use `set_network`, `add_network`, `remove_network`, `enable_network`, `disable_network`, `reconfigure` or `save_config`, start a second `udhcpc`, restart a daemon that died on its own, or touch `/run/opendot/reachable`.
 
-**Watchdog and trials.** Unchanged. The watchdog's checks stay true during every action except a `wpa_supplicant` restart (at most about 18 s, above). A trial boot still needs the remote confirmation; recovery can only make that confirmation possible, never create it.
+**Watchdog and trials.** Unchanged. The watchdog's checks stay true during every action except a `wpa_supplicant` restart (at most about 20 s, above). A trial boot still needs the remote confirmation; recovery can only make that confirmation possible, never create it.
 
 **Hold.** `touch /run/wifi/recover-hold` turns every action into a logged `hold: would …`. The hold does not spend the restart budget. It is on tmpfs, so a reboot clears it.
 
