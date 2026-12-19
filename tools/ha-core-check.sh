@@ -52,10 +52,13 @@ esac
 tools=$(dirname "$(realpath "$0")")
 shift
 
-network=opendot-ha-check-$$
-
-docker network create --internal "$network" >/dev/null
-trap 'docker network rm "$network" >/dev/null' EXIT
+if [ "$check" = ha-core-input-check.py ]; then
+	network=none
+else
+	network=opendot-ha-check-$$
+	docker network create --internal "$network" >/dev/null
+	trap 'docker network rm "$network" >/dev/null' EXIT
+fi
 trap 'exit 130' INT TERM
 
 nice -n 10 docker run --rm --init --pull "${HA_PULL:-missing}" ${HA_CPUS:+--cpus "$HA_CPUS"} \

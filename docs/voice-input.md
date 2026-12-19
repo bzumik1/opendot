@@ -248,18 +248,22 @@ For aarch64, `MICPROBE_TEST_RUNNER` names the runner for the tests that start `m
 |---|---|---|---|
 | `synthetic` | default | 169 | PASS |
 | `synthetic` | `simulated-voice-input` | 169 | PASS |
-| `simulated-ul9:stepped` | `simulated-voice-input` | 305 | PASS, 2 runs |
-| `simulated-ul9` (real time) | `simulated-voice-input` | 305 | PASS |
+| `simulated-ul9:stepped` | `simulated-voice-input` | 453 | PASS |
+| `simulated-ul9` (real time) | `simulated-voice-input` | 453 | PASS |
 
 At the STT, stepped clock:
 
 | Switch reports after | Samples | Captured after the press | Newest sample relative to the press |
 |---|---|---|---|
-| 100 ms | 7680 | 0 | 253.3 ms before |
-| 250 ms | 9600 | 0 | 126.2 ms before |
-| 600 ms, control | 15360 | 3735 | 233.4 ms **after** |
+| 100 ms | 7040 | 0 | 280.9 ms before |
+| 250 ms | 9600 | 0 | 127.4 ms before |
+| 600 ms, control | 15360 | 3644 | 227.7 ms **after** |
 
-After each mute: no transcript, the pipeline stops before `stt-end`, a `start` is refused because the input is muted, and after the release there is no audio, STT call or pipeline run for 2 s. A new `start` gives a complete run whose oldest sample was captured after that start. The same holds after an xrun, a gap, and the entry disabled and enabled during a run. The pace of the frames is judged by the unchanged `frame_pace.py`.
+The two UL9 runs used a static x86-64 release agent built from `3edd5ad` with `simulated-voice-input`. The container had only loopback. Home Assistant selected `lo` through its temporary `core.network` settings and connected directly to the agent over Noise. This check does not exercise discovery.
+
+Each mute aborts the run before a transcript, refuses a start while muted and leaves the satellite idle after release. The test also interrupts streaming with an xrun, a gap, lost switch events, a simulated switch disconnect and a 30 ms mute pulse. For each of these five cases the test records the capture position before injecting the fault. The newest source frame contributing to the audio at the test STT must precede that position, or the simulated press for the pulse. The input must wait at least 250 ms before reopening. For a disconnected switch the test measures from the verification step on reconnection. For a pulse it measures from release.
+
+Recovery must start no new request, pipeline or STT call. After two seconds of silence an explicit start must deliver a complete new run with no samples from before that start. Disabling and enabling the integration during a run also requires a fresh start. The pace check uses `frame_pace.py`. The 600 ms control deliberately exceeds the assumed switch latency and must expose post-press samples.
 
 The same source together with the sensors, with reads that hang, age and return during runs and mute, is in [home-assistant.md](home-assistant.md#voice-and-the-sensors-together-in-home-assistant-core).
 
@@ -267,8 +271,9 @@ The same source together with the sensors, with reads that hang, age and return 
 cargo test -p voice-input --features simulation
 cargo build -p opendot-agent --features simulated-voice-input
 python -I tools/ha-voice-input-check.py target/debug/opendot-agent
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
-tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent simulated-ul9:stepped
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent simulated-ul9:stepped
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent simulated-ul9
 ```
 
 ## Six-channel capture and encrypted voice in ARM64 QEMU

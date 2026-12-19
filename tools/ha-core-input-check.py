@@ -140,14 +140,33 @@ async def doubt(hass, agent, satellite, content, command, reasons):
     label = f"simulated {command}"
     call, started, number = await begin(hass, agent, label)
     mark = agent.mark()
+    calls = len(hass.data["opendot_test"])
+    runs = core.pipeline_runs(hass)
+    await agent.command("status")
     await agent.command(command)
+    [boundary] = await logged(agent, mark, r"input: \d+ blocks of .* at frame (\d+)")
     closed, reason = await logged(agent, mark, r"input: closed at frame (\d+), (\S+),")
     check(reason in reasons, f"{label}: the gate closes, {reason}")
+    check(started <= boundary <= closed, f"{label}: the capture position precedes the cut")
+    resume = closed
+    if command == "unplug":
+        [resume] = await logged(agent, mark, r"input: closed at frame (\d+), verifying,")
+        check(resume > closed, f"{label}: the switch is verified again after reconnecting")
+    if command.startswith("pulse "):
+        [boundary] = await logged(agent, mark, r"pressed at frame (\d+)")
+        [resume] = await logged(agent, mark, r"released at frame (\d+)")
+        check(resume - boundary == int(command.split()[1]) * chain.RATE // 1000, f"{label}: both switch edges are scheduled")
+        content.microphones.presses.append((boundary, resume))
     await cut(hass, agent, satellite, call, mark, number, label)
-    await content.locate(bytes(call.audio), started, label)
+    _, newest = await content.locate(bytes(call.audio), started, label)
+    check(newest[-1] < boundary, f"{label}: the STT has no audio from the fault onwards")
     [opened] = await logged(agent, mark, r"input: open at frame (\d+)")
-    check(opened - closed >= chain.HOLD, f"{label}: open again {chain.milliseconds(opened - closed):.0f} ms later")
+    check(opened - resume >= chain.HOLD, f"{label}: open again {chain.milliseconds(opened - resume):.0f} ms later")
     await core.quiet(hass, agent, f"after {label}")
+    check(
+        len(hass.data["opendot_test"]) == calls and not core.new_runs(hass, runs) and not agent.since(mark, "requested"),
+        f"{label}: recovery starts no run before the next explicit start",
+    )
     content.not_before = opened
     await run(hass, agent, satellite, content, f"new start after {label}")
 
@@ -196,6 +215,9 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             await press(hass, agent, satellite, content, latency)
         await doubt(hass, agent, satellite, content, "xrun", ["xrun"])
         await doubt(hass, agent, satellite, content, "gap", ["unsynced"])
+        await doubt(hass, agent, satellite, content, "events", ["events-lost"])
+        await doubt(hass, agent, satellite, content, "unplug", ["query-failed:Uncategorized", "open-failed:NotFound"])
+        await doubt(hass, agent, satellite, content, "pulse 30", ["muted", "changed"])
         await reconnect(hass, agent, satellite, content, entry)
         await press(hass, agent, satellite, content, 600)
     finally:

@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -474,6 +475,15 @@ def prepare():
     config = directory / "config"
     shutil.copytree(pathlib.Path(__file__).with_name("ha-core-check") / "custom_components", config / "custom_components")
     (config / "configuration.yaml").write_text(CONFIGURATION)
+    if {name for _, name in socket.if_nameindex()} == {"lo"}:
+        storage = config / ".storage"
+        storage.mkdir()
+        (storage / "core.network").write_text(json.dumps({
+            "version": 1,
+            "minor_version": 1,
+            "key": "core.network",
+            "data": {"configured_adapters": ["lo"]},
+        }))
     key, wrong_key = (base64.b64encode(os.urandom(32)).decode() for _ in range(2))
     key_file = directory / "key"
     key_file.touch(0o600)
