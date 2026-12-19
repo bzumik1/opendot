@@ -5,7 +5,7 @@ Home Assistant speaks through the agent's one media player, `Announcer`: `tts.sp
 It is off by default, and nothing in the image, init or CI turns it on:
 - it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
 - an `https` source on another machine needs one more Cargo feature, `announce-https`, and its own options ([below](#home-assistant-on-another-machine)); CI compiles it but never runs it with a source;
-- a feature build plays only with all three of `--output simulated`, `--encryption-key-file` and `--announce-source`.
+- a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format)), `--encryption-key-file` and `--announce-source`.
 
 ```sh
 cargo build --locked -p opendot-agent --features announce
@@ -162,6 +162,31 @@ When Home Assistant cannot read the media, its proxy still answers 200 with an e
 - **What this does not limit:** the policy covers what the agent fetches. Home Assistant fetches the media a user or automation names before its proxy passes it on, so who may call `play_media` or `announce`, and with what, is Home Assistant's decision.
 
 For each announcement the agent logs the times since the command was decoded: `cue` (first block of the cue at the output), `source response` (HTTP response header; for speech this is mostly its generation), `decode` (from there to the first decoded block) and `first block` (their sum).
+
+## The DL2 format
+
+`--output simulated-dl2` is the same software output with one more stage in front of it: the decoded, volume-scaled samples of the cue and of the speech become 96000 Hz, 16-bit little-endian, two identical channels (dual mono) before they reach the capture and the paced sink. TECHO5 plays S16 at DL2 on the Cannoli and lets the hardware (big-endian) widen it ([docs/upstream.md](upstream.md)); this stage only produces a stream of that shape. It is off unless named, and `--output simulated` is unchanged.
+
+```sh
+opendot-agent serve --encryption-key-file PATH --output simulated-dl2 --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/ --announce-source http://127.0.0.1:8123/api/tts_proxy/ [--announce-capture FILE]
+```
+
+The order is decoder → volume and mute → DL2 stage → capture → paced sink, so `--announce-capture` then holds 96000 Hz interleaved dual-mono samples and the sink paces them at that rate. The option is only accepted by a build with `announce`, and plays only with the key and an announce source like `simulated`.
+
+- **Rates and channels.** Mono and stereo at any rate the stream format allows (8000 to 192000 Hz; the WAV decoder itself takes 8000 to 96000 Hz). Stereo becomes `(L+R)/2`, written to both channels. 96000 Hz mono is only duplicated.
+- **Resampling.** A polyphase windowed-sinc filter (Kaiser window, 24 lobes on each side, cutoff at 0.9 of the lower Nyquist frequency of source and target), with the exact rational ratio and the filter weights normalised per output sample. A constant level therefore keeps its value exactly, there is no gain, and a source above 96000 Hz is low-passed before it is decimated, so it does not alias. The output does not depend on how the input was cut into writes, down to one byte.
+- **Length.** `ceil(input frames × 96000 / rate)` frames for each stream: the filter's tail is flushed at the end of a stream and also when the next one begins, so the cue is followed by the speech without a gap or a join of two streams.
+- **Overflow.** Samples are rounded and saturated to the 16-bit range.
+- **Mute and volume** are the ones applied before the stage; the stage reads the mute flag for every write and drops the filter's memory while muted, so nothing is heard late after an unmute and the stage adds no gain.
+- **Cancel, discard, replace, a new format.** A cancel ends the stream at the next piece of at most 240 input frames and nothing of it is written afterwards; a discard or a drain of a cancelled stream drops the tail instead of playing it, and a format change or a new announcement never plays the old stream's memory. A write or drain failure of the sink, and a stop, reach the caller as they do without the stage; a format the output does not support plays nothing and reports the failure.
+- **Memory.** One 3840-byte output block (10 ms of 96000 Hz dual mono) and a few thousand input samples, whatever the length of a write.
+
+Limits:
+- It is software only: nothing opens ALSA or the hardware path, and the result says nothing about what the speaker would play or about the level it would reach. No full-volume hardware setting is assumed; the volume of the entity is applied before the stage like for `simulated`.
+- The filter band-limits what it resamples, so a sharp edge overshoots by about 13 % (a step of 12000 reaches about 13500) and rings for a few milliseconds before and after; the overshoot is saturated to the 16-bit range. The steady state is exact. A tone of up to 0.9 of the lower Nyquist frequency passes at its own level; the part above it is not reproduced. The test signals are synthetic.
+- The filter looks ahead by 27 input frames (54 for a source above 96000 Hz), 3.4 ms at 8000 Hz, so those frames of a stream are written only when more input arrives or at its end; the signal itself is not shifted and the length is as above.
+- The capture holds 384000 bytes a second (96000 frames of two 16-bit samples), so its 64 MiB are full after about 175 s of audio instead of about 11 minutes for 48000 Hz mono; playback goes on after it.
+- Stereo is mixed to mono; no channel is kept.
 
 ## Limits
 

@@ -17,7 +17,7 @@ pub struct Format {
 }
 
 impl Format {
-    fn supported(self) -> bool {
+    pub fn supported(self) -> bool {
         RATES.contains(&self.rate) && matches!(self.channels, 1 | 2)
     }
 

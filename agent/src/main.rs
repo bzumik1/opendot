@@ -8,6 +8,8 @@ mod api;
 mod console;
 #[cfg(feature = "simulated-peripherals")]
 mod diagnostics;
+#[cfg(feature = "announce")]
+mod dl2;
 #[cfg(feature = "simulated-peripherals")]
 mod history;
 #[cfg(feature = "announce")]
@@ -137,6 +139,7 @@ fn announcer(
     capture: Option<&std::path::Path>,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
+    dl2: bool,
 ) -> Result<Arc<announce::Player>, String> {
     let secure = sources.iter().filter(|source| source.secured()).count();
     let plain = sources.len() - secure;
@@ -144,6 +147,11 @@ fn announcer(
     let sink: announce::Device = match capture {
         Some(path) => Box::new(announce::Capture::create(sink, path)?),
         None => Box::new(sink),
+    };
+    let sink: announce::Device = if dl2 {
+        Box::new(dl2::Dl2::new(sink, Arc::clone(&output)))
+    } else {
+        sink
     };
     let input = voice.clone();
     let player = Arc::new(announce::Player::new(
@@ -164,8 +172,13 @@ fn announcer(
     } else {
         format!(" and {secure} approved HTTPS")
     };
+    let format = if dl2 {
+        ", adapted to 96 kHz S16LE dual mono for DL2"
+    } else {
+        ""
+    };
     eprintln!(
-        "announce: playing from {plain} approved loopback{extra} source(s), software output only"
+        "announce: playing from {plain} approved loopback{extra} source(s), software output only{format}"
     );
     Ok(player)
 }
@@ -226,6 +239,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     #[cfg(feature = "simulated-output")]
     let mut output = None;
     #[cfg(feature = "announce")]
+    let mut dl2 = false;
+    #[cfg(feature = "announce")]
     let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
     #[cfg(feature = "announce-https")]
     let mut secure = Secure::default();
@@ -262,8 +277,19 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--output" if value == "simulated" => {
                 output = Some(Arc::new(output::Output::default()));
             }
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "announce")]
+            "--output" if value == "simulated-dl2" => {
+                output = Some(Arc::new(output::Output::default()));
+                dl2 = true;
+            }
+            #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
             "--output" => return Err(format!("unknown output {value:?}: use simulated")),
+            #[cfg(feature = "announce")]
+            "--output" => {
+                return Err(format!(
+                    "unknown output {value:?}: use simulated or simulated-dl2"
+                ));
+            }
             #[cfg(feature = "announce-https")]
             "--announce-source" if value.starts_with("https://") => {
                 secure.sites.push(https_source::Site::parse(&value)?);
@@ -375,7 +401,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
         let capture = announce_capture.as_deref();
-        let player = announcer(announce_sources, capture, output, config.voice.clone())?;
+        let player = announcer(announce_sources, capture, output, config.voice.clone(), dl2)?;
         announcing = Some(Arc::clone(&player));
         config.player = Some(player);
     }
@@ -645,6 +671,29 @@ mod tests {
             refusal(&[&device[..], &["--announce-capture", "/nowhere/x"]].concat()),
             "--announce-capture needs --announce-source"
         );
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_dl2_output_is_a_simulated_output_with_its_own_name() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let args = ["--output", "simulated-dl2", "--announce-source"];
+        let source = "http://127.0.0.1:8000/announce/";
+        assert_eq!(
+            refusal(&[&device[..], &args, &[source]].concat()),
+            api::OUTPUT_NEEDS_KEY
+        );
+        let refused = refusal(&["--output", "simulated-dl3"]);
+        assert_eq!(
+            refused,
+            "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
+        );
+    }
+
+    #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
+    #[test]
+    fn a_build_without_announcements_has_no_dl2_output() {
+        assert!(refusal(&["--output", "simulated-dl2"]).starts_with("unknown output"));
     }
 
     #[cfg(feature = "simulated-output")]

@@ -1,0 +1,757 @@
+use crate::{
+    output::Output,
+    pcm::{Format, Sink},
+};
+use std::{
+    f64::consts::PI,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+pub const FORMAT: Format = Format {
+    rate: 96_000,
+    channels: 2,
+};
+const LOBES: f64 = 24.0;
+const PASS: f64 = 0.9;
+const BETA: f64 = 8.0;
+const STEPS: usize = 256;
+const SLICE_FRAMES: usize = 240;
+const BLOCK_BYTES: usize = 3_840;
+const COMPACT: u64 = 4_096;
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn bessel(x: f64) -> f64 {
+    let quarter = x * x / 4.0;
+    let (mut term, mut sum) = (1.0, 1.0);
+    for k in 1..64 {
+        term *= quarter / f64::from(k * k);
+        sum += term;
+        if term < sum * 1e-17 {
+            break;
+        }
+    }
+    sum
+}
+
+fn kernel(rate: u32) -> (Vec<f64>, u64) {
+    if rate == FORMAT.rate {
+        let mut table = vec![0.0; STEPS + 2];
+        table[0] = 1.0;
+        return (table, 1);
+    }
+    let cut = PASS * (f64::from(FORMAT.rate) / f64::from(rate)).min(1.0);
+    let radius = (LOBES / cut).ceil() as usize;
+    let table = (0..=radius * STEPS + 1)
+        .map(|index| {
+            let reach = index as f64 / STEPS as f64;
+            let edge = reach / radius as f64;
+            if edge >= 1.0 {
+                return 0.0;
+            }
+            let sinc = if reach == 0.0 {
+                1.0
+            } else {
+                (PI * cut * reach).sin() / (PI * cut * reach)
+            };
+            cut * sinc * bessel(BETA * (1.0 - edge * edge).sqrt()) / bessel(BETA)
+        })
+        .collect();
+    (table, radius as u64)
+}
+
+struct Resampler {
+    up: u64,
+    down: u64,
+    radius: u64,
+    table: Vec<f64>,
+    window: Vec<f64>,
+    base: u64,
+    total: u64,
+    next: u64,
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        let common = gcd(FORMAT.rate.into(), rate.into());
+        let (table, radius) = kernel(rate);
+        Self {
+            up: u64::from(FORMAT.rate) / common,
+            down: u64::from(rate) / common,
+            radius,
+            table,
+            window: Vec::new(),
+            base: 0,
+            total: 0,
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, sample: f64) {
+        self.window.push(sample);
+        self.total += 1;
+    }
+
+    fn silence(&mut self) {
+        self.window.fill(0.0);
+    }
+
+    fn clear(&mut self) {
+        self.window = Vec::new();
+    }
+
+    fn compact(&mut self) {
+        let keep = (self.next * self.down / self.up + 1).saturating_sub(self.radius);
+        if keep > self.base + COMPACT {
+            self.window.drain(..(keep - self.base) as usize);
+            self.base = keep;
+        }
+    }
+
+    fn pull(&mut self, flush: bool) -> Option<i16> {
+        let position = self.next * self.down;
+        let (whole, part) = (position / self.up, position % self.up);
+        let ready = if flush {
+            position < self.total * self.up
+        } else {
+            self.total > whole + self.radius
+        };
+        if !ready {
+            return None;
+        }
+        let fraction = part as f64 / self.up as f64;
+        let (whole, radius) = (whole as i64, self.radius as i64);
+        let (mut weights, mut signal) = (0.0, 0.0);
+        for index in whole + 1 - radius..=whole + radius {
+            let reach = ((index - whole) as f64 - fraction).abs() * STEPS as f64;
+            let step = reach as usize;
+            if step + 1 >= self.table.len() {
+                continue;
+            }
+            let blend = reach - step as f64;
+            let weight = self.table[step] * (1.0 - blend) + self.table[step + 1] * blend;
+            weights += weight;
+            if index >= 0 && (index as u64) < self.total {
+                signal += weight * self.window[(index as u64 - self.base) as usize];
+            }
+        }
+        self.next += 1;
+        Some((signal / weights).round().clamp(-32768.0, 32767.0) as i16)
+    }
+}
+
+struct Stream {
+    frame: usize,
+    filter: Resampler,
+    rest: Vec<u8>,
+    block: Vec<u8>,
+    dead: bool,
+}
+
+impl Stream {
+    fn new(format: Format) -> Self {
+        Self {
+            frame: format.frame_bytes(),
+            filter: Resampler::new(format.rate),
+            rest: Vec::new(),
+            block: Vec::new(),
+            dead: false,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.dead = true;
+        self.filter.clear();
+        self.rest.clear();
+        self.block.clear();
+    }
+}
+
+fn mono(frame: &[u8]) -> f64 {
+    let sample = |at: usize| f64::from(i16::from_le_bytes([frame[at], frame[at + 1]]));
+    if frame.len() == 2 {
+        sample(0)
+    } else {
+        (sample(0) + sample(2)) / 2.0
+    }
+}
+
+fn release<S: Sink>(sink: &mut S, stream: &mut Stream, cancel: &AtomicBool) -> bool {
+    if stream.block.is_empty() {
+        return true;
+    }
+    let written = !cancel.load(Ordering::SeqCst) && sink.write(&stream.block, cancel);
+    stream.block.clear();
+    written
+}
+
+fn emit<S: Sink>(sink: &mut S, stream: &mut Stream, flush: bool, cancel: &AtomicBool) -> bool {
+    while let Some(sample) = stream.filter.pull(flush) {
+        let bytes = sample.to_le_bytes();
+        stream.block.extend_from_slice(&bytes);
+        stream.block.extend_from_slice(&bytes);
+        if stream.block.len() >= BLOCK_BYTES && !release(sink, stream, cancel) {
+            return false;
+        }
+    }
+    stream.filter.compact();
+    release(sink, stream, cancel)
+}
+
+pub struct Dl2<S> {
+    sink: S,
+    output: Arc<Output>,
+    stream: Option<Stream>,
+}
+
+impl<S: Sink> Dl2<S> {
+    pub fn new(sink: S, output: Arc<Output>) -> Self {
+        Self {
+            sink,
+            output,
+            stream: None,
+        }
+    }
+}
+
+impl<S: Sink> Sink for Dl2<S> {
+    fn begin(&mut self, format: Format) {
+        if let Some(mut old) = self.stream.take()
+            && !old.dead
+        {
+            let _ = emit(&mut self.sink, &mut old, true, &AtomicBool::new(false));
+        }
+        self.stream = format.supported().then(|| Stream::new(format));
+        if self.stream.is_some() {
+            self.sink.begin(FORMAT);
+        }
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        let Some(stream) = &mut self.stream else {
+            return false;
+        };
+        if stream.dead {
+            return false;
+        }
+        let muted = self.output.level().muted;
+        if muted {
+            stream.filter.silence();
+        }
+        for slice in pcm.chunks(SLICE_FRAMES * stream.frame) {
+            if cancel.load(Ordering::SeqCst) {
+                stream.stop();
+                return false;
+            }
+            for &byte in slice {
+                stream.rest.push(byte);
+                if stream.rest.len() == stream.frame {
+                    let sample = if muted { 0.0 } else { mono(&stream.rest) };
+                    stream.rest.clear();
+                    stream.filter.push(sample);
+                }
+            }
+            if !emit(&mut self.sink, stream, false, cancel) {
+                stream.stop();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        let Some(mut stream) = self.stream.take() else {
+            return false;
+        };
+        if stream.dead
+            || cancel.load(Ordering::SeqCst)
+            || !emit(&mut self.sink, &mut stream, true, cancel)
+        {
+            return false;
+        }
+        self.sink.drain(cancel)
+    }
+
+    fn discard(&mut self) {
+        self.stream = None;
+        self.sink.discard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pcm::Attenuated;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorder {
+        segments: Vec<Vec<i16>>,
+        formats: Vec<Format>,
+        writes: usize,
+        fail_after: Option<usize>,
+        largest: usize,
+        drains: usize,
+        discards: usize,
+        drains_ok: bool,
+    }
+
+    impl Sink for Recorder {
+        fn begin(&mut self, format: Format) {
+            self.formats.push(format);
+            self.segments.push(Vec::new());
+        }
+
+        fn write(&mut self, pcm: &[u8], _: &AtomicBool) -> bool {
+            self.writes += 1;
+            if self.fail_after.is_some_and(|limit| self.writes > limit) {
+                return false;
+            }
+            self.largest = self.largest.max(pcm.len());
+            let samples = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair));
+            self.segments.last_mut().unwrap().extend(samples);
+            true
+        }
+
+        fn drain(&mut self, _: &AtomicBool) -> bool {
+            self.drains += 1;
+            self.drains_ok
+        }
+
+        fn discard(&mut self) {
+            self.discards += 1;
+        }
+    }
+
+    impl Sink for Arc<Mutex<Recorder>> {
+        fn begin(&mut self, format: Format) {
+            self.lock().unwrap().begin(format);
+        }
+
+        fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+            self.lock().unwrap().write(pcm, cancel)
+        }
+
+        fn drain(&mut self, cancel: &AtomicBool) -> bool {
+            self.lock().unwrap().drain(cancel)
+        }
+
+        fn discard(&mut self) {
+            self.lock().unwrap().discard();
+        }
+    }
+
+    fn format(rate: u32, channels: u16) -> Format {
+        Format { rate, channels }
+    }
+
+    fn adapter() -> (Dl2<Recorder>, Arc<Output>) {
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let recorder = Recorder {
+            drains_ok: true,
+            ..Recorder::default()
+        };
+        (Dl2::new(recorder, Arc::clone(&output)), output)
+    }
+
+    fn bytes(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    fn play(rate: u32, channels: u16, samples: &[i16], pieces: &[usize]) -> Vec<i16> {
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(rate, channels));
+        let pcm = bytes(samples);
+        let mut rest = &pcm[..];
+        for size in pieces.iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (piece, after) = rest.split_at((*size).min(rest.len()));
+            assert!(dl2.write(piece, &cancel));
+            rest = after;
+        }
+        assert!(dl2.drain(&cancel));
+        assert_eq!(dl2.sink.formats, [FORMAT]);
+        dl2.sink.segments.remove(0)
+    }
+
+    fn whole(rate: u32, channels: u16, samples: &[i16]) -> Vec<i16> {
+        play(rate, channels, samples, &[usize::MAX])
+    }
+
+    fn left(out: &[i16]) -> Vec<i16> {
+        for frame in out.as_chunks::<2>().0 {
+            assert_eq!(frame[0], frame[1]);
+        }
+        out.iter().step_by(2).copied().collect()
+    }
+
+    fn tone(rate: u32, hertz: f64, amplitude: f64, frames: usize) -> Vec<i16> {
+        (0..frames)
+            .map(|n| {
+                (amplitude * (2.0 * PI * hertz * n as f64 / f64::from(rate)).sin()).round() as i16
+            })
+            .collect()
+    }
+
+    fn amplitude(samples: &[i16], hertz: f64) -> f64 {
+        let (mut sin, mut cos) = (0.0, 0.0);
+        for (n, sample) in samples.iter().enumerate() {
+            let phase = 2.0 * PI * hertz * n as f64 / 96_000.0;
+            sin += f64::from(*sample) * phase.sin();
+            cos += f64::from(*sample) * phase.cos();
+        }
+        2.0 * sin.hypot(cos) / samples.len() as f64
+    }
+
+    fn noise(count: usize) -> Vec<i16> {
+        let mut state = 12_345u32;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16) as i16) / 2 * 2
+            })
+            .collect()
+    }
+
+    fn frames_out(frames: usize, rate: u32) -> usize {
+        (frames * 96_000).div_ceil(rate as usize)
+    }
+
+    const RATES: [u32; 12] = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000, 88_200,
+        96_000,
+    ];
+
+    #[test]
+    fn dc_keeps_its_level_at_every_rate_and_the_duration_is_exact() {
+        for rate in RATES {
+            let frames = rate as usize / 2;
+            let out = left(&whole(rate, 1, &vec![12_000; frames]));
+            assert_eq!(out.len(), frames_out(frames, rate), "{rate}");
+            for sample in &out[1_500..out.len() - 1_500] {
+                assert!((sample - 12_000).abs() <= 1, "{rate}: {sample}");
+            }
+            let (high, low) = (out.iter().max().unwrap(), out.iter().min().unwrap());
+            assert!(*high <= 13_800 && *low >= -1_800, "{rate}: {high} {low}");
+        }
+    }
+
+    #[test]
+    fn full_scale_never_wraps_or_exceeds_the_input() {
+        for rate in [8_000, 44_100, 96_000, 192_000] {
+            let mut square = Vec::new();
+            for run in 0..8 {
+                let value = if run % 2 == 0 { i16::MAX } else { i16::MIN };
+                square.extend(std::iter::repeat_n(value, rate as usize / 20));
+            }
+            let out = left(&whole(rate, 1, &square));
+            assert_eq!(out.len(), frames_out(square.len(), rate));
+            let run = out.len() / 8;
+            for (index, chunk) in out.chunks(run).take(8).enumerate() {
+                let middle = &chunk[run / 4..run * 3 / 4];
+                if index % 2 == 0 {
+                    assert!(middle.iter().all(|s| *s > 30_000), "{rate}");
+                } else {
+                    assert!(middle.iter().all(|s| *s < -30_000), "{rate}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_impulse_lands_on_its_own_time_without_gain() {
+        for (rate, at, expected) in [
+            (48_000, 100, 200),
+            (16_000, 100, 600),
+            (44_100, 441, 960),
+            (8_000, 50, 600),
+            (96_000, 77, 77),
+        ] {
+            let mut input = vec![0i16; at * 2 + 100];
+            input[at] = 20_000;
+            let out = left(&whole(rate, 1, &input));
+            let (peak, value) = out
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| s.unsigned_abs())
+                .unwrap();
+            assert_eq!(peak, expected, "{rate}");
+            assert!((17_000..=20_000).contains(value), "{rate}: {value}");
+            assert!(out.iter().all(|s| s.abs() <= 20_000), "{rate}");
+        }
+    }
+
+    #[test]
+    fn stereo_is_averaged_into_dual_mono() {
+        let signal = noise(1_200);
+        let both: Vec<i16> = signal.iter().flat_map(|s| [*s, *s]).collect();
+        let opposite: Vec<i16> = signal.iter().flat_map(|s| [*s, -*s]).collect();
+        let one_side: Vec<i16> = signal.iter().flat_map(|s| [*s, 0]).collect();
+        let halves: Vec<i16> = signal.iter().map(|s| s / 2).collect();
+        let reference = left(&whole(16_000, 1, &signal));
+        assert_eq!(left(&whole(16_000, 2, &both)), reference);
+        assert!(left(&whole(16_000, 2, &opposite)).iter().all(|s| *s == 0));
+        assert_eq!(
+            left(&whole(16_000, 2, &one_side)),
+            left(&whole(16_000, 1, &halves))
+        );
+        let extreme = [i16::MIN, i16::MIN].repeat(100);
+        assert!(whole(48_000, 2, &extreme).iter().all(|s| *s < 1_000));
+    }
+
+    #[test]
+    fn the_duration_is_exact_for_any_rate_and_length() {
+        for rate in [
+            8_000, 8_001, 11_025, 12_345, 22_050, 44_100, 96_000, 191_999, 192_000,
+        ] {
+            for frames in [0, 1, 2, 3, 100, 1_001] {
+                let out = whole(rate, 1, &vec![1_000; frames]);
+                assert_eq!(out.len(), 2 * frames_out(frames, rate), "{rate} {frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_output_does_not_depend_on_how_the_input_was_cut() {
+        let signal = noise(6_000);
+        let patterns: [&[usize]; 6] = [
+            &[1],
+            &[3, 7, 2, 5],
+            &[0, 1, 0, 2],
+            &[479, 481],
+            &[4_001],
+            &[2, 4_000],
+        ];
+        for (rate, channels) in [
+            (8_000, 1),
+            (22_050, 2),
+            (44_100, 1),
+            (96_000, 2),
+            (192_000, 1),
+        ] {
+            let single = whole(rate, channels, &signal);
+            for pieces in patterns {
+                assert_eq!(
+                    play(rate, channels, &signal, pieces),
+                    single,
+                    "{rate} {pieces:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_length_writes_and_odd_boundaries_are_harmless() {
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        assert!(!dl2.write(&[1, 2], &cancel));
+        dl2.begin(format(16_000, 2));
+        let pcm = bytes(&noise(400));
+        let mut offset = 0;
+        for size in [0, 1, 0, 3, 0, 2, 5] {
+            assert!(dl2.write(&pcm[offset..offset + size], &cancel));
+            offset += size;
+        }
+        assert!(dl2.write(&pcm[offset..], &cancel) && dl2.drain(&cancel));
+        let split = dl2.sink.segments.remove(0);
+        assert_eq!(split, whole(16_000, 2, &noise(400)));
+    }
+
+    #[test]
+    fn a_big_write_is_released_in_bounded_blocks_with_bounded_memory() {
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(8_000, 1));
+        assert!(dl2.write(&bytes(&noise(160_000)), &cancel));
+        assert!(dl2.sink.largest <= BLOCK_BYTES);
+        let stream = dl2.stream.as_ref().unwrap();
+        assert!(stream.filter.window.len() < 2 * COMPACT as usize + SLICE_FRAMES);
+        assert_eq!(dl2.sink.segments[0].len() / 2 + 27 * 12, 160_000 * 12);
+        assert!(dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[0].len(), 2 * 160_000 * 12);
+    }
+
+    #[test]
+    fn tones_pass_and_neither_images_nor_aliases_appear() {
+        let out = left(&whole(16_000, 1, &tone(16_000, 3_000.0, 20_000.0, 4_000)));
+        let middle = &out[4_800..14_400];
+        assert!((amplitude(middle, 3_000.0) - 20_000.0).abs() < 200.0);
+        for image in [13_000.0, 19_000.0, 29_000.0] {
+            assert!(amplitude(middle, image) < 20.0, "{image}");
+        }
+
+        let wide = tone(192_000, 10_000.0, 20_000.0, 38_400);
+        let out = left(&whole(192_000, 1, &wide));
+        assert!((amplitude(&out[4_800..14_400], 10_000.0) - 20_000.0).abs() < 200.0);
+
+        let high = tone(192_000, 60_000.0, 20_000.0, 38_400);
+        let out = left(&whole(192_000, 1, &high));
+        let middle = &out[4_800..14_400];
+        assert!(amplitude(middle, 36_000.0) < 20.0);
+        assert!(middle.iter().all(|s| s.abs() < 40));
+    }
+
+    #[test]
+    fn volume_and_mute_are_kept() {
+        let output = Arc::new(Output::default());
+        output.set_percent(50, "test");
+        let recorder = Arc::new(Mutex::new(Recorder {
+            drains_ok: true,
+            ..Recorder::default()
+        }));
+        let mut chain = Attenuated::new(
+            Dl2::new(Arc::clone(&recorder), Arc::clone(&output)),
+            Arc::clone(&output),
+        );
+        let cancel = AtomicBool::new(false);
+        chain.begin(format(48_000, 1));
+        assert!(chain.write(&bytes(&vec![20_000; 9_600]), &cancel));
+        let before = recorder.lock().unwrap().segments[0].len();
+        output.set_muted(true, "test");
+        assert!(chain.write(&bytes(&vec![20_000; 9_600]), &cancel));
+        assert!(chain.drain(&cancel));
+        let record = recorder.lock().unwrap();
+        let out = left(&record.segments[0]);
+        assert_eq!(out.len(), 38_400);
+        assert!(
+            out[1_500..before / 2 - 100]
+                .iter()
+                .all(|s| (s - 10_000).abs() <= 1)
+        );
+        assert!(out.iter().all(|s| (-1_500..=11_500).contains(s)));
+        assert!(record.segments[0][before..].iter().all(|s| *s == 0));
+        drop(record);
+
+        chain.begin(format(22_050, 2));
+        assert!(chain.write(&bytes(&noise(4_000)), &cancel) && chain.drain(&cancel));
+        let record = recorder.lock().unwrap();
+        assert!(!record.segments[1].is_empty());
+        assert!(record.segments[1].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn a_new_stream_never_hears_the_old_one() {
+        let cancel = AtomicBool::new(false);
+        let loud = bytes(&vec![12_000; 480]);
+        let quiet = bytes(&vec![0; 480]);
+
+        let (mut dl2, _) = adapter();
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        dl2.discard();
+        assert_eq!(dl2.sink.discards, 1);
+        assert!(!dl2.write(&loud, &cancel) && !dl2.drain(&cancel));
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&quiet, &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[1].len(), 960 * 2);
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+
+        let (mut dl2, _) = adapter();
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel) && dl2.drain(&cancel));
+        assert!(!dl2.write(&loud, &cancel) && !dl2.drain(&cancel));
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&quiet, &cancel) && dl2.drain(&cancel));
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+
+        let (mut dl2, _) = adapter();
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        dl2.begin(format(16_000, 1));
+        assert!(dl2.write(&bytes(&vec![0; 160]), &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[0].len(), 2 * 960);
+        assert_eq!(dl2.sink.segments[0], whole(48_000, 1, &[12_000; 480]));
+        assert_eq!(dl2.sink.segments[1].len(), 2 * 960);
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn cancel_ends_the_stream_without_more_audio() {
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        let loud = bytes(&vec![12_000; 480]);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let (writes, delivered) = (dl2.sink.writes, dl2.sink.segments[0].len());
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!dl2.write(&loud, &cancel));
+        assert!(!dl2.write(&loud, &AtomicBool::new(false)));
+        assert!(!dl2.drain(&cancel));
+        assert_eq!(
+            (dl2.sink.writes, dl2.sink.segments[0].len()),
+            (writes, delivered)
+        );
+        assert_eq!(dl2.sink.drains, 0);
+
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!dl2.write(&loud, &cancel));
+        cancel.store(false, Ordering::SeqCst);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&bytes(&vec![0; 480]), &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[1].len(), 960 * 2);
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn write_and_drain_failures_reach_the_caller() {
+        let cancel = AtomicBool::new(false);
+        let loud = bytes(&vec![12_000; 480]);
+
+        let (mut dl2, _) = adapter();
+        dl2.sink.fail_after = Some(0);
+        dl2.begin(format(48_000, 1));
+        assert!(!dl2.write(&loud, &cancel));
+        assert_eq!(dl2.sink.writes, 1);
+        assert!(!dl2.write(&loud, &cancel) && !dl2.drain(&cancel));
+        assert_eq!((dl2.sink.writes, dl2.sink.drains), (1, 0));
+        dl2.sink.fail_after = None;
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel) && dl2.drain(&cancel));
+
+        let (mut dl2, _) = adapter();
+        dl2.sink.fail_after = Some(1);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&bytes(&vec![12_000; 240]), &cancel));
+        assert!(!dl2.drain(&cancel));
+        assert_eq!(dl2.sink.drains, 0);
+
+        let (mut dl2, _) = adapter();
+        dl2.sink.drains_ok = false;
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel) && !dl2.drain(&cancel));
+        assert_eq!(dl2.sink.drains, 1);
+    }
+
+    #[test]
+    fn unsupported_formats_play_nothing() {
+        let cancel = AtomicBool::new(false);
+        for unsupported in [
+            format(7_999, 1),
+            format(192_001, 1),
+            format(48_000, 3),
+            format(48_000, 0),
+        ] {
+            let (mut dl2, _) = adapter();
+            dl2.begin(unsupported);
+            assert!(!dl2.write(&[0; 8], &cancel) && !dl2.drain(&cancel));
+            assert!(dl2.sink.formats.is_empty());
+        }
+    }
+}

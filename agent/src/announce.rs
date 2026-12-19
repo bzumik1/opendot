@@ -1341,6 +1341,50 @@ mod tests {
     }
 
     #[test]
+    fn dl2_gets_the_cue_and_the_speech_as_96_khz_dual_mono() {
+        let audio = constant(8_000, 1_600);
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(16_000, 1, None));
+            let _ = s.write_all(&audio);
+        });
+        let path = std::env::temp_dir().join(format!("opendot-dl2-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let capture = Capture::create(SoftwareSink::default(), &path).unwrap();
+        let player = Player::new(
+            vec![origin(script.addr)],
+            quick(),
+            Box::new(crate::dl2::Dl2::new(capture, Arc::clone(&output))),
+            Arc::clone(&output),
+            Box::new(|| false),
+        );
+        player.announce(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        let played = samples(&std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let (cue_frames, speech_frames) = (cue().len() / 2 * 2, 1_600 * 6);
+        assert_eq!(played.len(), 2 * (cue_frames + speech_frames));
+        assert!(
+            played
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1])
+        );
+        let (tones, speech) = played.split_at(2 * cue_frames);
+        let peak = f64::from(tones.iter().map(|s| s.abs()).max().unwrap());
+        let loud = CUE_AMPLITUDE * f64::from(i16::MAX);
+        assert!(peak > loud * 0.9 && peak <= loud * 1.05, "{peak}");
+        assert!(
+            speech[2_000..speech.len() - 2_000]
+                .iter()
+                .all(|s| (s - 8_000).abs() <= 1)
+        );
+    }
+
+    #[test]
     fn speech_plays_its_sources_in_order() {
         let (before, after) = (wav(pcm(960)), wav(pcm(4800)));
         let path = std::env::temp_dir().join(format!("opendot-order-{}", std::process::id()));
