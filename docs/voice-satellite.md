@@ -107,8 +107,30 @@ The release binaries are 520 604 bytes (armv7) and 509 992 bytes (aarch64). No c
 
 `noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
+### Real Home Assistant Core
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-unknown-linux-gnu
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
+```
+
+The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image.
+
+Isolation: a temporary Docker network made with `--internal`, with no default route and no working DNS server (both checked at the start); a read-only root file system; no capabilities; the configuration and two random keys in a `tmpfs` that disappears with the container. Nothing is published on the host. Home Assistant has no human user. `--network none` is not possible: `zeroconf` needs an interface with multicast.
+
+| Real | Replaced |
+|---|---|
+| Home Assistant Core: its start-up, config entries, entity registry, state machine, `assist_pipeline`, `conversation`, `assist_satellite` | the speech engines: component `opendot_test` has an STT that records the audio and always answers "what time is it", and a TTS that returns 0.1 s of silence |
+| the `esphome` integration with its config flow, and aioesphomeapi 46.30.0 over Noise on loopback | the microphone: the agent's `synthetic` source |
+| the agent's binary, as a separate process | the person: the test calls the config flow in-process instead of the web interface, and types the agent's console commands |
+
+Not covered: mDNS discovery, the web interface, playback (nothing fetches the TTS URL), a network with loss or delay.
+
+Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; the agent killed and restarted during a run. After each of these, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
+
 ## Limits
 
-- Not tested with a real Home Assistant, a real speech pipeline or an Echo. The synthetic audio is quiet noise, not speech, so a real pipeline would recognise nothing.
+- Not tested with Jakub's Home Assistant, a real speech engine, playback or an Echo. The synthetic audio is quiet noise, not speech, so a real engine would recognise nothing.
+- **A sentence cut by a lost connection may still be acted on.** Home Assistant 2026.12.2 ends the audio stream normally when the device disconnects, so the speech engine takes the cut sentence as a whole one. With the entry disabled in the middle of a run, the conversation agent even processed the transcript. The agent cannot prevent this: the connection that would carry the abort is gone. `stop` and `mute` on a working connection do abort the pipeline before a transcript.
 - QEMU user mode runs the ARM code on the host's kernel; timing on the Echo's CPU is not measured.
 - The limits above are per run. Nothing limits how often a local user may call `start`.
