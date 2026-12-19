@@ -279,6 +279,21 @@ class Bench:
         check(match[1] == outcome, f"{label}: {match[1]}, {match[2]} s of stream audio")
         return float(match[2])
 
+    async def interrupted(self, mark, label, seconds=10):
+        await self.ended(mark, "interrupted by the voice input", label, seconds)
+        await self.agent.line(r"voice: run \d+ requested", mark, seconds)
+        lines = self.agent.lines
+        order = [
+            index
+            for index in range(mark, len(lines))
+            if lines[index].startswith("announce: ended") or re.search(r"voice: run \d+ (requested|ready to speak)", lines[index])
+        ]
+        check(
+            lines[order[0]].startswith("announce: ended (interrupted by the voice input)")
+            and not any(lines[index].startswith("announce: ended") for index in order[1:]),
+            f"{label}: the announcement ends before the run is ready or requested",
+        )
+
     def streams(self, mark):
         return audio.segments(self.agent.lines[mark:])
 
@@ -579,7 +594,7 @@ async def voice_conflict(bench, port, key):
     check(not client.starts and not agent.count("announce: ended", mark), "the subscription and the unmute start nothing and stop nothing")
     seen = len(client.states)
     agent.process.send("start 900")
-    await bench.ended(mark, "interrupted by the voice input", "a voice run starts")
+    await bench.interrupted(mark, "a voice run starts")
     await client.state(seen, state=IDLE)
     size = bench.capture.size
     await until(lambda: len(client.frames) > 10, "the voice client gets frames")
@@ -606,10 +621,11 @@ async def voice_conflict(bench, port, key):
     await bench.ended(asked, "finished", "an announcement after the run")
     check(bench.played(asked)[1] == SHORT, "it is played whole")
     mark, _ = await bench.streaming("plain media before the voice", announcement=None)
-    seen = len(client.states)
+    seen, frames = len(client.states), len(client.frames)
     agent.process.send("start 900")
-    await bench.ended(mark, "interrupted by the voice input", "a voice run starts during plain media")
+    await bench.interrupted(mark, "a voice run starts during plain media")
     await client.state(seen, state=IDLE)
+    await until(lambda: client.starts == 2 and len(client.frames) > frames + 10, "the second run starts and its frames reach the client")
     agent.process.send("stop")
     await agent.line("voice: run .* stopped", mark)
     client.api.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, None)

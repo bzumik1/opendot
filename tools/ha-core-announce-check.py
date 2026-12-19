@@ -98,6 +98,15 @@ async def ended(agent, mark, outcome, label, seconds=20):
     check(line.startswith(f"announce: ended ({outcome})"), f"{label}: {line.removeprefix('announce: ')}")
 
 
+async def interrupted(agent, mark, label, seconds=20):
+    await ended(agent, mark, "interrupted by the voice input", label, seconds)
+    await agent.wait_for(mark, "requested", seconds)
+    lines = agent.lines[mark:]
+    end = next(index for index, line in enumerate(lines) if line.startswith("announce: ended"))
+    follow = [index for index, line in enumerate(lines) if re.search(r"voice: run \d+ (requested|ready to speak)", line)]
+    check(follow and end < min(follow), f"{label}: the announcement ends before the run is ready or requested")
+
+
 async def whole(agent, player, start, percent, muted, label, frequency=440, cue=True):
     mark = agent.mark()
     player.states = []
@@ -184,7 +193,7 @@ async def conflict(hass, agent, satellite, player):
     await player.speak("tone 440 30")
     await stream_start(agent, mark, "speech before the run")
     call = await core.streaming(hass, agent, "run during the speech")
-    await ended(agent, mark, "interrupted by the voice input", "run during the speech")
+    await interrupted(agent, mark, "run during the speech")
     await until(lambda: player.state == "idle", "run during the speech: the player is idle")
     mark, size = agent.mark(), player.capture.size
     await player.speak("tone 440 1")
@@ -200,7 +209,7 @@ async def conflict(hass, agent, satellite, player):
     await player.play(speech("tone 440 30"), announce=False)
     await stream_start(agent, mark, "plain media before the run", cue=False)
     await core.streaming(hass, agent, "run during plain media")
-    await ended(agent, mark, "interrupted by the voice input", "run during plain media")
+    await interrupted(agent, mark, "run during plain media")
     await until(lambda: player.state == "idle", "run during plain media: the player is idle")
     mark, size = agent.mark(), player.capture.size
     await player.play(speech("tone 440 1"), announce=False)
