@@ -1465,6 +1465,62 @@ pub(crate) mod tests {
         wait_for_free_slots(&slots);
     }
 
+    #[cfg(all(feature = "announce-https", opendot_maintenance))]
+    #[test]
+    #[ignore = "requires the simulated OPENDOT_LAB_BOOT, OPENDOT_LAB_UPTIME and OPENDOT_LAB_EPOCH"]
+    fn maintenance_guest_clock() {
+        use session_time::Missing;
+        use std::{io::Write, sync::atomic::AtomicBool};
+        let input = |name| std::env::var(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let id = input("OPENDOT_LAB_BOOT");
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let boot: [u8; 16] =
+            std::array::from_fn(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap());
+        let uptime = Duration::from_secs(input("OPENDOT_LAB_UPTIME").parse().unwrap());
+        let epoch = match input("OPENDOT_LAB_EPOCH").as_str() {
+            "disconnect" => None,
+            seconds => Some(seconds.parse::<u32>().unwrap()),
+        };
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, slots) = start_counted(config);
+        assert!(addr.is_ipv4() && addr.ip().is_loopback());
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        let clock = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pending = thread::spawn(move || {
+            clock.maintenance_sample(boot, || uptime, &AtomicBool::new(false))
+        });
+        client.expect(session_time::REQUEST);
+        let result = if let Some(epoch) = epoch {
+            client.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(epoch),
+            );
+            let result = pending.join().unwrap();
+            drop(client);
+            result
+        } else {
+            drop(client);
+            pending.join().unwrap()
+        };
+        wait_for_free_slots(&slots);
+        let outcome = match (epoch, result) {
+            (Some(_), Ok(sample)) => {
+                let boot: String = sample.boot_id.iter().map(|b| format!("{b:02x}")).collect();
+                let uptime = sample.uptime.as_secs();
+                format!("{boot} {uptime} {}", sample.epoch_seconds)
+            }
+            (Some(_), Err(Missing::Invalid)) => "invalid".into(),
+            (None, Err(Missing::Unanswered)) => "disconnected".into(),
+            (_, result) => panic!("unexpected outcome: {:?}", result.err()),
+        };
+        let mut out = io::stdout().lock();
+        write!(out, "\nLAB sample {outcome}\n").unwrap();
+        out.flush().unwrap();
+    }
+
     #[cfg(feature = "announce-https")]
     #[test]
     fn maintenance_needs_an_encrypted_subscription() {
