@@ -32,7 +32,14 @@ REFUSALS = {
     "unknown_build",
     "unknown_device",
 }
-FAILURES = {"abandoned", "device_not_committed", "device_silent", "trial_failed"}
+FAILURES = {
+    "abandoned",
+    "build_not_available",
+    "device_not_committed",
+    "device_silent",
+    "transfer_unknown",
+    "trial_failed",
+}
 
 
 async def async_setup_entry(

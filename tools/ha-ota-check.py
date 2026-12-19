@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import os
 import pathlib
 import shutil
@@ -62,6 +63,10 @@ TWO = "update.two"
 REQUEST = "sensor.one_last_request"
 ROUNDS = 50
 TRIAL_LIMIT_MS = "4000"
+APPROVED = pathlib.Path("/approved")
+VOLUMES = {"a": ("9-system_a", "7-boot_a"), "b": ("10-system_b", "8-boot_b")}
+POINTS = ["system 0", "system 3000000", "fit 0", "fit 5000000", "readback 0"]
+MAX_RESIDENT_KB = 8192
 
 checks = 0
 
@@ -88,7 +93,7 @@ class Lab:
         self.socket = self.config / "opendot_ota" / "control.sock"
         self.processes = {}
 
-    def prepare(self):
+    def prepare(self, real=False):
         self.state.mkdir()
         self.socket.parent.mkdir(parents=True)
         shutil.copytree("/integration", self.config / "custom_components")
@@ -96,10 +101,17 @@ class Lab:
         key = subprocess.run(
             ["/controller", "init", self.state], check=True, capture_output=True, text=True
         ).stdout.strip()
+        if real:
+            shutil.copytree(APPROVED / "builds", self.state / "builds")
+            create = ["create-approved", APPROVED / "approved", APPROVED / "builds",
+                      self.root, key, "1.1", "one", *BUILDS[:2]]
+        else:
+            create = ["create", self.root, key, "1.1", "one,two", *BUILDS]
         registry = subprocess.run(
-            ["/simulator", "create", self.root, key, "1.1", "one,two", *BUILDS],
-            check=True, capture_output=True, text=True,
+            ["/simulator", *create], check=True, capture_output=True, text=True
         ).stdout
+        if not real:
+            (self.root / "builds").rename(self.state / "builds")
         (self.state / "registry").write_text(registry)
 
     def start(self, name):
@@ -121,6 +133,28 @@ class Lab:
 
     def heal(self, name):
         (self.root / name / "fault").unlink(missing_ok=True)
+
+    async def stalled(self, name):
+        mark = self.root / name / "stalled"
+        async with asyncio.timeout(40):
+            while not mark.exists():
+                await asyncio.sleep(0.02)
+        mark.unlink()
+
+    def pair(self, slot):
+        digests = []
+        for volume in VOLUMES[slot]:
+            with (self.root / "one" / "volumes" / volume).open("rb") as file:
+                digests.append(hashlib.file_digest(file, "sha256").hexdigest())
+        return tuple(digests)
+
+    def written(self, slot):
+        stats = [(self.root / "one" / "volumes" / v).stat() for v in VOLUMES[slot]]
+        return [(s.st_size, s.st_mtime_ns) for s in stats]
+
+    def resident_kb(self, name):
+        status = pathlib.Path(f"/proc/{self.processes[name].pid}/status").read_text()
+        return int(next(l for l in status.splitlines() if l.startswith("VmHWM")).split()[1])
 
     def attempts(self):
         lines = (self.state / "ledger").read_text().splitlines()
@@ -376,7 +410,7 @@ async def normal_use(home):
 
 
 async def concurrency(home):
-    home.lab.fault("one", "lose-request install 40")
+    home.lab.fault("one", "lose-request statement 100000")
     first = await background(home.call("install", version="1.1"))
     await home.until(lambda: home.state().attributes["in_progress"], "the entity shows the job")
     check(home.state().attributes["job_phase"] == "preparing", "the phase is preparing")
@@ -420,6 +454,17 @@ async def lost_answers(home):
     home.lab.fault("one", "lose-reply confirm 1")
     await home.call("rollback")
     home.runs("1.2")
+    before = home.lab.attempts()
+    for kind in ("lose-request", "lose-reply"):
+        home.lab.fault("one", f"{kind} install 1")
+        await home.fails("transfer_unknown", "install", version="1.1")
+        home.runs("1.2")
+        home.reports("ok")
+    check(home.lab.attempts() == before, "an install without its answer is not tried")
+    await home.refused("nothing_to_roll_back_to", "rollback")
+    for version in ("1.1", "1.2"):
+        await home.call("install", version=version)
+        home.runs(version)
 
 
 async def failures(home):
@@ -594,7 +639,7 @@ async def outages(home):
 
 async def restarts(home):
     lab = home.lab
-    for fault in ("install", "confirm"):
+    for fault in ("statement", "confirm"):
         target = home.other()
         before = len(lab.attempts())
         lab.fault("one", f"lose-request {fault} 12")
@@ -609,7 +654,7 @@ async def restarts(home):
 
     target = home.other()
     before = len(lab.attempts())
-    lab.fault("one", "lose-request install 100000")
+    lab.fault("one", "lose-request statement 100000")
     waiting = await background(home.fails("outcome_unknown", "install", version=target))
     await home.until(lambda: home.state().attributes["in_progress"], "a job is open")
     lab.kill("controller")
@@ -683,12 +728,110 @@ async def rounds(home):
     print(f"note: {time.monotonic() - start:.0f} s; simulated devices over files, not a hardware test of #21", flush=True)
 
 
+def approved_pairs():
+    lines = (APPROVED / "approved").read_text().splitlines()[1:]
+    builds = [line.split() for line in lines]
+    return {version: (system, fit) for _, version, _, fit, _, system in builds}
+
+
+async def real_files(home):
+    lab = home.lab
+    pairs = approved_pairs()
+    check(lab.pair("a") == pairs["1.0"], "slot a starts with the approved files of 1.0")
+
+    async def step(service, expected, **data):
+        active = home.state().attributes["slot"]
+        target = "b" if active == "a" else "a"
+        kept, stamp = lab.pair(active), lab.written(active)
+        await home.call(service, **data)
+        home.runs(expected)
+        check(home.state().attributes["slot"] == target and lab.pair(target) == pairs[expected],
+              f"after the {service} slot {target} holds the approved system and FIT of {expected}")
+        check(lab.pair(active) == kept and lab.written(active) == stamp, f"slot {active} was not written")
+
+    await step("install", "1.1", version="1.1")
+    await step("rollback", "1.0")
+    await step("rollback", "1.1")
+    await step("install", "1.0", version="1.0")
+    for running, target in (("1.0", "1.1"), ("1.1", "1.0")):
+        active = home.state().attributes["slot"]
+        other = "b" if active == "a" else "a"
+        kept, stamp = lab.pair(active), lab.written(active)
+        before = lab.attempts()
+        for point in POINTS:
+            for victim in ("one", "controller"):
+                lab.fault("one", f"stall {point}")
+                waiting = await background(home.fails("transfer_unknown", "install", version=target))
+                await lab.stalled("one")
+                part, at = point.split()
+                sizes = [size for size, _ in lab.written(other)]
+                if part != "readback":
+                    check(sizes[part == "fit"] == int(at) and (part == "fit" or sizes[1] == 0),
+                          f"the transfer is stopped at {point}, volumes {sizes}")
+                lab.kill(victim)
+                lab.heal("one")
+                await asyncio.sleep(0.5)
+                lab.start(victim)
+                await waiting
+                await home.until(lambda: home.state().state != "unavailable"
+                                 and home.state().attributes["reachable"], f"{victim} is back")
+                home.runs(running)
+                late = lab.written(other)
+                await asyncio.sleep(1)
+                check(lab.written(other) == late, "nothing is sent again by itself")
+                check(lab.pair(active) == kept and lab.written(active) == stamp,
+                      f"{victim} killed at {point}: the active pair is unchanged")
+        check(lab.attempts() == before, "no interrupted transfer led to a trial")
+        await home.refused("nothing_to_roll_back_to", "rollback")
+        for kind in ("lose-request", "lose-reply"):
+            lab.fault("one", f"{kind} install 1")
+            await home.fails("transfer_unknown", "install", version=target)
+            late = lab.written(other)
+            await asyncio.sleep(2)
+            check(lab.written(other) == late and lab.attempts() == before,
+                  f"{kind}: one transfer at most and no trial")
+            home.runs(running)
+        for part in ("system 6000000", "fit 11000000"):
+            lab.fault("one", f"corrupt {part}")
+            await home.fails("job_failed", "install", version=target)
+            check(lab.attempts() == before, f"a byte changed while writing ({part}) is found by the readback")
+            lab.heal("one")
+        lab.fault("one", "lose-request confirm 100000")
+        await home.fails("trial_failed", "install", version=target)
+        lab.heal("one")
+        await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
+        home.runs(running)
+        check(lab.pair(active) == kept and lab.written(active) == stamp,
+              "a trial without its confirmation leaves the active pair unchanged")
+        await home.call("allow_retry", version=target)
+        await step("install", target, version=target)
+
+    store = lab.state / "builds"
+    a, b = (store / f"{pairs[v][1]}.itb" for v in ("1.0", "1.1"))
+    aside = store / "aside"
+    for source, destination in ((a, aside), (b, a), (aside, b)):
+        source.rename(destination)
+    both, before = [lab.written(s) for s in "ab"], lab.attempts()
+    await home.fails("build_not_available", "install", version="1.1")
+    check([lab.written(s) for s in "ab"] == both and lab.attempts() == before,
+          "two swapped FITs in the controller never reach the device")
+    for source, destination in ((b, aside), (a, b), (aside, a)):
+        source.rename(destination)
+    await step("rollback", "1.1")
+    await step("install", "1.0", version="1.0")
+    await step("rollback", "1.1")
+    for name in ("controller", "one"):
+        peak = lab.resident_kb(name)
+        check(peak < MAX_RESIDENT_KB, f"{name} never held a file in memory: peak {peak} kB")
+
+
 async def scenario(root, mode):
     lab = Lab(root)
-    lab.prepare()
+    real = mode == "real"
+    lab.prepare(real)
     try:
         home = Home(lab)
-        for name in ("one", "two"):
+        for name in ("one",) if real else ("one", "two"):
             lab.start(name)
         await home.start()
         check(__version__ == "2026.12.2", f"Home Assistant Core {__version__}")
@@ -703,6 +846,10 @@ async def scenario(root, mode):
         check(result["type"] == "create_entry" and not result["data"], "the entry stores nothing")
         await home.hass.async_block_till_done()
         home.runs("1.0")
+        if real:
+            await real_files(home)
+            await home.stop()
+            return
         home.runs("1.0", TWO)
         if mode in ("checks", "outages", "all"):
             if mode != "outages":
@@ -755,8 +902,8 @@ def main():
         run(resumed(*sys.argv[2:]))
         return
     mode = sys.argv[1]
-    if mode not in ("checks", "outages", "rounds", "all"):
-        raise SystemExit("mode: checks, outages, rounds or all")
+    if mode not in ("checks", "outages", "rounds", "all", "real"):
+        raise SystemExit("mode: checks, outages, rounds, all or real")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     with tempfile.TemporaryDirectory() as root:

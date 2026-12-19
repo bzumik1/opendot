@@ -3,12 +3,20 @@ set -eu
 
 image=sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
 
-if [ $# -lt 2 ] || [ $# -gt 3 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
+mode=${3:-all}
+if [ $# -lt 2 ] || [ $# -gt 4 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
 	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR [checks|outages|rounds|all]" >&2
+	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR real APPROVED_DIR" >&2
 	exit 2
 fi
 controller=$(realpath "$1")
 simulator=$(realpath "$2")
+if [ "$mode" = real ]; then
+	approved=$(realpath "${4:?the directory made by approve-handover.sh}")
+	set -- --mount "type=bind,src=$approved,dst=/approved,readonly"
+else
+	set --
+fi
 repo=$(dirname "$(dirname "$(realpath "$0")")")
 
 if [ "$(docker image inspect --format '{{.Id}}' "$image")" != "$image" ]; then
@@ -23,6 +31,7 @@ exec nice -n 19 docker run --rm --init --pull=never \
 	--mount "type=bind,src=$simulator,dst=/simulator,readonly" \
 	--mount "type=bind,src=$repo/tools,dst=/tools,readonly" \
 	--mount "type=bind,src=$repo/custom_components,dst=/integration,readonly" \
+	"$@" \
 	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
 	--workdir /tmp --entrypoint nice \
-	"$image" -n 19 python3 /tools/ha-ota-check.py "${3:-all}"
+	"$image" -n 19 python3 /tools/ha-ota-check.py "$mode"
