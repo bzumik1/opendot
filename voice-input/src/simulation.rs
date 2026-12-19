@@ -154,6 +154,15 @@ impl Switch {
         self.kernel.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn schedule_edge(&self, at_ns: u64, value: bool) {
+        let mut kernel = self.lock();
+        let after = kernel
+            .edges
+            .back()
+            .map_or(0, |edge| edge.0.saturating_add(1));
+        kernel.edges.push_back((at_ns.max(after), value));
+    }
+
     pub fn lose_events(&self) {
         let now_ns = (self.clock)();
         self.lock().report(now_ns, 0, SYN_DROPPED, 0);
@@ -317,9 +326,7 @@ impl Microphones {
 
     fn edge(&mut self, frame: u64, value: bool) {
         let at_ns = self.timebase.ns(frame);
-        let mut kernel = self.switch.lock();
-        let after = kernel.edges.back().map_or(0, |edge| edge.0 + 1);
-        kernel.edges.push_back((at_ns.max(after), value));
+        self.switch.schedule_edge(at_ns, value);
     }
 
     pub fn lose_frames(&mut self, frames: u64) {

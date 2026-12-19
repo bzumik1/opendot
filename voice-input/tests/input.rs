@@ -1393,3 +1393,30 @@ fn a_rejected_period_releases_nothing_and_drops_the_queue() {
     let at = rig.microphones.frame();
     assert!(rig.until(State::Open) - at >= HOLD);
 }
+
+#[test]
+fn a_scheduled_switch_edge_follows_poll_time_even_with_audio_queued() {
+    let mut rig = Rig::open(37);
+    let mut session = rig.tap.start(16_000).unwrap();
+    let at = rig.now.load(Ordering::SeqCst) + 250 * MS;
+    rig.microphones.switch().schedule_edge(at, true);
+    for _ in 0..11 {
+        let (block, end) = rig.microphones.block_of(1920);
+        rig.now.store(end.mono_ns, Ordering::SeqCst);
+        assert_eq!(rig.input.block(&block, end), State::Open);
+    }
+    let (block, end) = rig.microphones.block_of(960);
+    assert!(end.mono_ns < at);
+    rig.now.store(at - 1, Ordering::SeqCst);
+    assert_eq!(rig.input.block(&block, end), State::Open);
+    let (block, end) = rig.microphones.block_of(960);
+    assert!(end.mono_ns < at);
+    rig.now.store(at, Ordering::SeqCst);
+    assert_eq!(
+        rig.input
+            .block_with(&block, end, |_| panic!("released at mute")),
+        State::Closed(Reason::Gate(Closed::Muted))
+    );
+    assert_eq!(session.read(&mut [0; 1]), Read::Lost);
+    assert!(rig.tap.start(1).is_none());
+}

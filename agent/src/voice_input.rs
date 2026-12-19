@@ -695,10 +695,39 @@ mod tests {
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_timed_gate() {
+        timed_interruption(TimedStop::EventsLost);
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_timed_mute() {
+        timed_interruption(TimedStop::DelayedMute);
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TimedStop {
+        EventsLost,
+        DelayedMute,
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    fn timed_interruption(stop: TimedStop) {
         use crate::encrypted_loop::{monotonic, timed_stream};
         const PERIOD: usize = 1920;
         const BYTES: usize = PERIOD * voice_input::FRAME_BYTES;
+        const PRESS: usize = 39;
+        const LATENCY_NS: u64 = 250_000_000;
         const COUNT: usize = 52;
+        let (reason, mute, refusal) = match stop {
+            TimedStop::EventsLost => (
+                Reason::Switch(micprobe::mute_sensor::Status::EventsLost),
+                Mute::Unknown,
+                Refused::MuteUnknown,
+            ),
+            TimedStop::DelayedMute => (Reason::Gate(Closed::Muted), Mute::On, Refused::Muted),
+        };
         let clock = monotonic();
         let microphones = Microphones::new(clock.clone(), SEED);
         let (input, tap) = Input::ul9(
@@ -731,6 +760,8 @@ mod tests {
         let mut raw = Vec::with_capacity(COUNT * BYTES);
         let mut buffer = vec![0; BYTES];
         let mut ends = Vec::with_capacity(COUNT);
+        let mut press: Option<u64> = None;
+        let mut safe_periods = 0;
         let (peer, before, after) = timed_stream(&source, |read| {
             for _ in 0..1100 {
                 let end = read(&mut buffer);
@@ -745,30 +776,72 @@ mod tests {
             let after = (capture.clock)();
             accept(&mut client);
             let peer = aborted_client(client);
-            for n in 1..=COUNT {
+            let mut closed = false;
+            let mut latest = Vec::with_capacity(COUNT);
+            for n in 1..=COUNT + 4 {
                 if n == 32 {
                     thread::sleep(Duration::from_millis(50));
                 }
+                if stop == TimedStop::EventsLost && n == COUNT + 1 {
+                    capture.act(Action::Events);
+                }
+                if n == PRESS + 12
+                    && let Some(at) = press
+                {
+                    let until = at + LATENCY_NS + 5_000_000;
+                    thread::sleep(Duration::from_nanos(
+                        until.saturating_sub((capture.clock)()),
+                    ));
+                }
                 let end = read(&mut buffer);
-                ends.push(end.mono_ns - end.uncertainty_ns);
-                raw.extend_from_slice(&buffer);
                 capture.microphones.lose_frames(PERIOD as u64);
-                assert_eq!(capture.deliver(&buffer, end), State::Open);
+                let poll = (capture.clock)();
+                let state = capture.deliver(&buffer, end);
+                if state != State::Open {
+                    let expected = if closed && stop == TimedStop::EventsLost {
+                        Reason::Gate(Closed::Settling)
+                    } else {
+                        reason
+                    };
+                    assert_eq!(state, State::Closed(expected));
+                    assert_eq!(voice.status().mute, mute);
+                    if !closed {
+                        match stop {
+                            TimedStop::EventsLost => assert_eq!(n, COUNT + 1),
+                            TimedStop::DelayedMute => {
+                                assert!((capture.clock)() >= press.unwrap() + LATENCY_NS)
+                            }
+                        }
+                        closed = true;
+                    }
+                    continue;
+                }
+                assert!(!closed);
+                if let Some(at) = press {
+                    assert!(poll < at + LATENCY_NS);
+                }
+                ends.push(end.mono_ns - end.uncertainty_ns);
+                latest.push(end.mono_ns + end.uncertainty_ns);
+                raw.extend_from_slice(&buffer);
                 if n <= 17 {
                     assert_eq!(voice.status().sent, 0);
                 }
+                if n == PRESS && stop == TimedStop::DelayedMute {
+                    let at = (capture.clock)();
+                    capture
+                        .microphones
+                        .switch()
+                        .schedule_edge(at + LATENCY_NS, true);
+                    press = Some(at);
+                    safe_periods = latest.iter().take_while(|&&t| t <= at).count();
+                }
+                if n == PRESS || n == COUNT {
+                    assert_eq!(voice.status().phase, "streaming");
+                    assert!(voice.status().sent >= 10);
+                    assert_eq!(capture.tap.dropped(), 0);
+                }
             }
-            assert_eq!(voice.status().phase, "streaming");
-            assert!(voice.status().sent >= 10);
-            assert_eq!(capture.tap.dropped(), 0);
-            capture.act(Action::Events);
-            let end = read(&mut buffer);
-            capture.microphones.lose_frames(PERIOD as u64);
-            assert_eq!(
-                capture.deliver(&buffer, end),
-                State::Closed(Reason::Switch(micprobe::mute_sensor::Status::EventsLost))
-            );
-            assert_eq!(voice.status().mute, Mute::Unknown);
+            assert!(closed);
             (peer, before, after)
         });
         let (mut client, frames) = peer.join().unwrap();
@@ -807,7 +880,25 @@ mod tests {
             bounds.contains(&offset),
             "offset={offset}, bounds={bounds:?}"
         );
-        let expected = ul9::frames(&reference[offset..]);
+        let safe = if press.is_some() {
+            let safe = ul9::decimated(&raw[..safe_periods * BYTES], 0);
+            let queued_end = offset + received * FRAME_SAMPLES + dropped;
+            assert!(
+                queued_end <= safe.len(),
+                "queue ends at {queued_end}, safe through {} samples",
+                safe.len()
+            );
+            assert!(ends.len() > PRESS);
+            println!(
+                "UL9 mute safe_periods={safe_periods} open_periods={} queued_end={queued_end} safe_samples={}",
+                ends.len(),
+                safe.len()
+            );
+            safe
+        } else {
+            reference
+        };
+        let expected = ul9::frames(&safe[offset..]);
         assert!(
             expected.starts_with(&frames),
             "wrong audio at offset {offset}"
@@ -815,9 +906,11 @@ mod tests {
         expect_silence(&mut client);
         end_run(&mut client);
         wait_phase(&voice, "idle");
-        assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+        assert_eq!(voice.start(1), Err(refusal));
         assert!(capture.tap.start(1).is_none());
-        println!("UL9 timed Noise verified received={received} offset={offset} dropped={dropped}");
+        println!(
+            "UL9 timed Noise verified stop={stop:?} received={received} offset={offset} dropped={dropped}"
+        );
     }
 
     #[cfg(all(opendot_aloop, feature = "announce"))]
