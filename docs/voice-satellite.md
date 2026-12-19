@@ -96,7 +96,7 @@ Results on 2026-12-19 (Debian 12 container, Rust 1.100.0, Python 3.11.2, QEMU 7.
 
 The release binaries are 520 604 bytes (armv7) and 509 992 bytes (aarch64). No crate was added.
 
-`noise_session_reconnect_and_concurrency`, which is older than this feature, is flaky: 7 failures in 60 runs of the commit before it. It opens four connections right after dropping another one, whose slot may not be free yet. It is not changed here.
+`noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
 ## Limits
 
