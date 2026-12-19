@@ -37,6 +37,7 @@ FAILURES = {
     "build_not_available",
     "device_not_committed",
     "device_silent",
+    "device_undecided",
     "transfer_unknown",
     "trial_failed",
 }
@@ -143,6 +144,7 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             "slot": running.get("slot"),
             "boot_reason": running.get("reason"),
             "committed": running.get("committed"),
+            "record_undecided": running.get("undecided"),
             "job": job and job["op"],
             "job_version": job and job["version"],
             "job_phase": job and ("trial" if job["trial"] else "preparing"),

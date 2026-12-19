@@ -62,7 +62,6 @@ ONE = "update.one"
 TWO = "update.two"
 REQUEST = "sensor.one_last_request"
 ROUNDS = 50
-TRIAL_LIMIT_MS = "4000"
 APPROVED = pathlib.Path("/approved")
 REFUSED = pathlib.Path("/refused")
 UNAPPROVED = {"foreign": "1.1", "unsigned": "1.1", "mispaired": "1.0"}
@@ -91,12 +90,14 @@ class Lab:
     def __init__(self, root):
         self.root = pathlib.Path(root)
         self.state = self.root / "state"
+        self.boards = self.root / "boards"
         self.config = self.root / "config"
         self.socket = self.config / "opendot_ota" / "control.sock"
         self.processes = {}
 
     def prepare(self, real=False):
         self.state.mkdir()
+        self.boards.mkdir()
         self.socket.parent.mkdir(parents=True)
         shutil.copytree("/integration", self.config / "custom_components")
         (self.config / "configuration.yaml").write_text(CONFIGURATION)
@@ -135,7 +136,7 @@ class Lab:
                        "--idle-ms", "300", "--step-ms", "50", "--link-timeout-ms", "3000",
                        "--prepare-limit-ms", "30000"]
         else:
-            command = ["/simulator", "run", self.root, name, TRIAL_LIMIT_MS]
+            command = ["/simulator", "run", self.root, name, "/supervisor", self.boards]
         self.processes[name] = subprocess.Popen(command)
 
     def kill(self, name):
@@ -145,6 +146,35 @@ class Lab:
 
     def fault(self, name, text):
         (self.root / name / "fault").write_text(text)
+
+    async def lost_power(self, name):
+        process = self.processes.pop(name)
+        async with asyncio.timeout(40):
+            while process.poll() is None:
+                await asyncio.sleep(0.02)
+
+    def replace(self, name, file, text):
+        path = self.root / name / file
+        staged = path.with_suffix(".staged")
+        staged.write_text(text)
+        staged.rename(path)
+
+    def record_faults(self, name, text):
+        self.replace(name, "record-faults", text)
+
+    def conditions(self, name, **changes):
+        changes = {key.replace("_", "-"): value for key, value in changes.items()}
+        lines = (self.root / name / "conditions").read_text().splitlines()
+        pairs = dict(line.split(" ") for line in lines)
+        if changes.keys() - pairs.keys():
+            raise SystemExit(f"FAIL: unknown conditions {changes}")
+        self.replace(name, "conditions", "".join(f"{k} {v}\n" for k, v in (pairs | changes).items()))
+
+    def record_faults_left(self, name):
+        return (self.root / name / "record-faults").read_text()
+
+    def boots(self, name):
+        return int((self.root / name / "boots").read_text() or 0)
 
     def heal(self, name):
         (self.root / name / "fault").unlink(missing_ok=True)
@@ -535,6 +565,109 @@ async def failures(home):
     await home.call("allow_retry", version="1.1")
 
 
+async def unclear(home):
+    lab = home.lab
+
+    async def opened(target):
+        waiting = await background(home.call("install", version=target))
+        await home.until(lambda: home.state().attributes["job_phase"] == "trial", "a trial is open")
+        return waiting
+
+    async def returned():
+        await home.until(lambda: home.state().state != "unavailable"
+                         and home.state().attributes["reachable"], "the device and the controller are back")
+
+    for change, back in (
+        ({"reachable": "never"}, {"reachable": "20"}),
+        ({"sshd": "no"}, {"sshd": "yes"}),
+        ({"agent": "no"}, {"agent": "yes"}),
+        ({"boot_completed": "no"}, {"boot_completed": "yes"}),
+    ):
+        target, running = home.other(), home.state().attributes["installed_version"]
+        before, committed = len(lab.attempts()), lab.committed()
+        lab.conditions("one", **change)
+        await home.fails("trial_failed", "install", version=target)
+        await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
+        home.runs(running)
+        check(len(lab.attempts()) == before + 1 and lab.committed() == committed,
+              f"a trial with {change} in the device is not committed")
+        lab.conditions("one", **back)
+        await home.call("allow_retry", version=target)
+
+    target, running = home.other(), home.state().attributes["installed_version"]
+    active = home.state().attributes["slot"]
+    kept, stamp = lab.pair(active), lab.written(active)
+    committed = lab.committed()
+    lab.record_faults("one", "commit 9 2 cut-torn\n")
+    waiting = await background(home.fails("trial_failed", "install", version=target))
+    await lab.lost_power("one")
+    check(lab.committed() == committed, "power lost in the first copy: nothing is called committed")
+    lab.start("one")
+    await waiting
+    await returned()
+    home.runs(running)
+    check(lab.record_faults_left("one") == "commit 8 2 cut-torn\n", "the commit was written once")
+    check(lab.pair(active) == kept and lab.written(active) == stamp, "the old pair is unchanged")
+    lab.record_faults("one", "")
+    await home.call("allow_retry", version=target)
+
+    for op, when, restart in ((4, "after the first copy", False), (6, "after both copies, before the answer", False),
+                              (6, "after both copies, with the controller killed", True)):
+        target = home.other()
+        before, committed = len(lab.attempts()), lab.committed()
+        active = home.state().attributes["slot"]
+        kept, stamp = lab.pair(active), lab.written(active)
+        lab.record_faults("one", f"commit 9 {op} cut-before\n")
+        waiting = await background(home.call("install", version=target))
+        await lab.lost_power("one")
+        await home.until(lambda: not home.state().attributes["reachable"], "the device is silent")
+        check(lab.committed() == committed and home.state().attributes["job_phase"] == "trial",
+              f"power lost {when}: the job stays open and nothing is called committed")
+        if restart:
+            lab.kill("controller")
+            lab.start("controller")
+        boots = lab.boots("one")
+        lab.start("one")
+        await waiting
+        await returned()
+        home.runs(target)
+        check(len(lab.attempts()) == before + 1 and lab.committed() == committed + 1,
+              "both copies read after the restart decide it, in one attempt")
+        check(lab.record_faults_left("one") == f"commit 8 {op} cut-before\n" and lab.boots("one") == boots + 1,
+              "without a second commit and without a second trial")
+        check(lab.pair(active) == kept and lab.written(active) == stamp, "the old pair is unchanged")
+        lab.record_faults("one", "")
+
+    target = home.other()
+    before, committed = len(lab.attempts()), lab.committed()
+    lab.conditions("one", commit_limit="never")
+    lab.record_faults("one", "commit 9 4 write-fails\n")
+    waiting = await opened(target)
+    await home.until(lambda: home.state().attributes["record_undecided"], "the entity shows an undecided record")
+    await asyncio.sleep(2)
+    attributes = home.state().attributes
+    check(attributes["committed"] is False and attributes["in_progress"] and lab.committed() == committed,
+          "one new copy is neither committed nor failed while the device runs")
+    check(lab.record_faults_left("one") == "commit 8 4 write-fails\n", "and the commit is not written again")
+    lab.conditions("one", commit_limit="1")
+    await waiting
+    home.runs(target)
+    check(len(lab.attempts()) == before + 1 and home.state().attributes["record_undecided"] is False,
+          "the repair at the next boot decides it")
+    lab.conditions("one", commit_limit="120")
+
+    target, running = home.other(), home.state().attributes["installed_version"]
+    before = lab.attempts()
+    lab.record_faults("one", "statement 100000 1 read-fails\n")
+    await home.until(lambda: home.state().attributes["record_undecided"], "one copy cannot be read")
+    check(home.state().attributes["committed"] is False, "and nothing is called committed")
+    await home.fails("device_undecided", "install", version=target)
+    check(lab.attempts() == before, "an undecided record starts no transfer and no trial")
+    lab.record_faults("one", "")
+    await home.until(lambda: home.state().attributes["committed"], "both copies can be read again")
+    home.runs(running)
+
+
 async def outages(home):
     lab, hass = home.lab, home.hass
     target = home.other()
@@ -887,6 +1020,8 @@ async def scenario(root, mode):
             await home.stop()
             return
         home.runs("1.0", TWO)
+        if mode == "unclear":
+            await unclear(home)
         if mode in ("checks", "outages", "all"):
             if mode != "outages":
                 await selection(home)
@@ -895,6 +1030,7 @@ async def scenario(root, mode):
                 await concurrency(home)
                 await lost_answers(home)
                 await failures(home)
+                await unclear(home)
             await outages(home)
             target, before = await restarts(home)
             await home.stop()
@@ -938,8 +1074,8 @@ def main():
         run(resumed(*sys.argv[2:]))
         return
     mode = sys.argv[1]
-    if mode not in ("checks", "outages", "rounds", "all", "real"):
-        raise SystemExit("mode: checks, outages, rounds, all or real")
+    if mode not in ("checks", "unclear", "outages", "rounds", "all", "real"):
+        raise SystemExit("mode: checks, unclear, outages, rounds, all or real")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     with tempfile.TemporaryDirectory() as root:

@@ -69,6 +69,7 @@
     "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
     "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
     "device_silent": { "message": "The device does not answer. {version} was not tried." },
+    "device_undecided": { "message": "The boot record of the device has no two identical verified copies, so it is not known which build is committed. Nothing was sent and {version} was not tried. Restart the device, which repairs the record, and try again." },
     "exposed_to_assistant": { "message": "This entity is exposed to a voice assistant. Stop exposing it before you update the device." },
     "job_failed": { "message": "The request for {version} failed: {code}." },
     "not_failed": { "message": "{version} is not blocked." },
