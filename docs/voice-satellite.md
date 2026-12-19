@@ -6,7 +6,7 @@
 opendot-agent serve --encryption-key-file PATH --voice synthetic
 ```
 
-`synthetic` is the only accepted value in the default build; the feature `simulated-voice-input` adds a simulated microphone pipeline ([voice-input.md](voice-input.md)). Without `--encryption-key-file` the agent refuses to start, also on loopback, so audio never travels in plaintext. Without `--voice` the agent behaves as before: no voice feature in `DeviceInfoResponse`, voice messages ignored, and the same read loop as without this change.
+`synthetic` is the only accepted value in the default build; the feature `simulated-voice-input` adds a simulated microphone pipeline ([voice-input.md](voice-input.md)), and `simulated-peripherals` simulated buttons, mute switch and LED ring ([voice-peripherals.md](voice-peripherals.md)). Without `--encryption-key-file` the agent refuses to start, also on loopback, so audio never travels in plaintext. Without `--voice` the agent behaves as before: no voice feature in `DeviceInfoResponse`, voice messages ignored, and the same read loop as without this change.
 
 ## Manual trigger
 

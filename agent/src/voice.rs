@@ -1688,20 +1688,46 @@ mod tests {
 
         full_run(&voice, &mut client, 3);
         assert_eq!(changes(), 5);
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn the_observer_is_told_about_every_closing_and_abort() {
+        struct Open;
+        impl Outlet for Open {
+            fn writable(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+
+            fn send(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let voice = Arc::new(Voice::synthetic());
+        voice.set_mute(Mute::Off);
+        let link = voice.attach().unwrap();
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+        let changes = counted(&voice);
+        let told = |phase| {
+            assert_eq!((voice.status().phase, changes()), (phase, 1));
+        };
 
         voice.start(900).unwrap();
-        accept(&mut client);
-        client.expect(AUDIO);
-        assert_eq!(voice.status().phase, "streaming");
-        assert_eq!(changes(), 3);
+        told("starting");
+        voice.step(link.id, &mut Open).unwrap();
+        told("requested");
+        link.receive(RUN_RESPONSE, &[]).unwrap();
+        told("streaming");
         voice.set_mute(Mute::On);
-        assert_eq!(changes(), 1);
+        told("aborting");
         voice.set_mute(Mute::Unknown);
-        assert_eq!(changes(), 1);
-
-        drop(client);
-        wait_phase(&voice, "idle");
-        assert_eq!(changes(), 1);
+        told("aborting");
+        voice.step(link.id, &mut Open).unwrap();
+        told("draining");
+        drop(link);
+        told("idle");
     }
 
     #[cfg(feature = "simulated-peripherals")]

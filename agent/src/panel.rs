@@ -707,6 +707,24 @@ mod tests {
     }
 
     #[test]
+    fn a_short_mute_releases_the_ring_also_when_the_next_run_is_already_there() {
+        on_both(|panel, link| {
+            act(panel, "fail 5 1");
+            panel.voice.set_mute(voice::Mute::Unknown);
+            panel.voice.set_mute(voice::Mute::Off);
+            panel.voice.step(link.id, &mut Open).unwrap();
+            event(link, RUN_END);
+            assert_eq!(panel.voice.status().phase, "idle");
+            panel.voice.start(MAX_FRAMES).unwrap();
+            panel.step(Instant::now());
+            assert_eq!(panel.voice.status().phase, "starting");
+            panel.release(Instant::now());
+            assert!(panel.retry.is_none(), "the failing write was not used up");
+            assert!(dark(panel));
+        });
+    }
+
+    #[test]
     fn lost_events_release_the_ring_until_the_next_report() {
         on_both(|panel, _| {
             act(panel, "drop");
@@ -733,6 +751,20 @@ mod tests {
             let status = panel.voice.status();
             assert_eq!((status.run, status.phase), (run, "idle"));
             assert_eq!(status.mute, voice::Mute::Off);
+        });
+    }
+
+    #[test]
+    fn a_short_mute_whose_events_were_dropped_still_ends_the_run() {
+        on_both(|panel, _| {
+            panel.input.switch(true);
+            panel.input.switch(false);
+            panel.input.lose_events();
+            panel.input.report();
+            panel.step(Instant::now());
+            let status = panel.voice.status();
+            assert_eq!((status.mute, status.phase), (voice::Mute::Off, "aborting"));
+            assert!(dark(panel));
         });
     }
 

@@ -358,8 +358,14 @@ async def unverified(binary, port, key, key_file, chip):
         agent.stop()
 
 
+def no_live_input(binary, key_file, build):
+    for source in ("live", "ul9", "mic", "hw:0,0", "simulated-ul9:live", "/dev/snd/pcmC0D0c"):
+        voice.refused_start(binary, ["--encryption-key-file", key_file, "--voice", source], "unknown voice source", f"{build}: no live input, {source} is refused")
+
+
 def refusals(binary, key_file):
     encrypted = ["--encryption-key-file", key_file]
+    no_live_input(binary, key_file, "simulation build")
     for profile in ("lp5036:20", "simulated-lp5036", "simulated-lp5036:0", "simulated-other:20", "/sys", "/dev/input/event0"):
         voice.refused_start(binary, [*encrypted, "--voice", "synthetic", "--peripherals", profile], "unknown peripherals", f"{profile}: refused")
     voice.refused_start(binary, [*encrypted, "--peripherals", "simulated-lp5036:20"], "needs a simulated --voice", "refused without a simulated voice")
@@ -383,6 +389,7 @@ async def main():
         refusals(binary, key_file)
         if args.default_build:
             default = [args.runner, args.default_build] if args.runner else [args.default_build]
+            no_live_input(default, key_file, "default build")
             options = ["--voice", "synthetic", "--encryption-key-file", key_file, "--peripherals", "simulated-lp5036:20"]
             voice.refused_start(default, options, "unknown option --peripherals", "the default build has no simulated peripherals")
         for chip in [args.chip] if args.chip else CHIPS:

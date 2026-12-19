@@ -21,7 +21,7 @@ Two sources are easy to confuse:
 | What a pass shows | the voice protocol | the voice protocol **and** the gate in front of it |
 | Described in | [voice-satellite.md](voice-satellite.md) | here |
 
-The default build refuses `--voice simulated-ul9`. No build has an option that reaches a real device. `Input` accepts only a switch that implements `SimulatedSwitch`; that trait is sealed inside the crate and only the simulation implements it, so code that passes micprobe's real evdev opener does not compile. `Input` also refuses every live profile, whatever evidence it names.
+The default build refuses `--voice simulated-ul9`. No build has an option that reaches a real device. `Input` accepts only a switch that implements `SimulatedSwitch`; that trait is sealed inside the crate and only the simulation implements it, so code that passes micprobe's real evdev opener does not compile. `Input` also refuses micprobe's live and simulated profiles, whatever evidence they name.
 
 | Value (feature build only) | Meaning |
 |---|---|

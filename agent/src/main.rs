@@ -221,6 +221,24 @@ mod tests {
         serve(&args).unwrap_err()
     }
 
+    #[test]
+    fn no_build_opens_a_live_input() {
+        for name in [
+            "live",
+            "ul9",
+            "mic",
+            "hw:0,0",
+            "simulated",
+            "simulated-ul9:live",
+            "live-ul9",
+            "/dev/snd/pcmC0D0c",
+            "/dev/input/event0",
+        ] {
+            let refused = refusal(&["--voice", name]);
+            assert!(refused.starts_with("unknown voice source"), "{refused}");
+        }
+    }
+
     #[cfg(not(feature = "simulated-peripherals"))]
     #[test]
     fn the_default_build_has_no_peripherals() {

@@ -1,6 +1,6 @@
 # LED ring, buttons, light sensor and temperature
 
-The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command, without dependencies. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. It has not run on an Echo.
+The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command, without dependencies. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. It has not run on an Echo. How the agent uses it, with simulated devices only, is in [voice-peripherals.md](voice-peripherals.md).
 
 ```sh
 opendot-peripherals inventory
@@ -40,7 +40,7 @@ Nothing is found by its number, which depends on the probe order.
 - `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
 - `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
 - `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The only `Leds` in the crate is `simulate::SimulatedLeds`.
-- `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase` on the branch `t3-hp/voice-satellite`). An unknown name gives `None`.
+- `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase`, [voice-satellite.md](voice-satellite.md)). An unknown name gives `None`.
 - `Volume::after` gives the new volume for a button event, in steps of 5 %. Nothing sets a real volume.
 
 ### What the ring shows
@@ -66,7 +66,7 @@ The first matching row wins.
 
 - Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. Short presses in between are lost and not made up.
 - The mute button does not change the mute state; only the switch does.
-- The polarity of the switch is not measured (`docs/mic.md` of the microphone work), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
+- The polarity of the switch is not measured ([mic.md](mic.md)), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
 
 ### Light
 
