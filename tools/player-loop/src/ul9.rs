@@ -160,6 +160,37 @@ pub(crate) enum Interruption {
     Missed,
 }
 
+fn play(write: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()>) {
+    let mut child = Command::new("/usr/bin/aplay")
+        .args([
+            "-q",
+            "--fatal-errors",
+            "-D",
+            "hw:0,0,0",
+            "-t",
+            "raw",
+            "-f",
+            "S32_LE",
+            "-r",
+            "96000",
+            "-c",
+            "6",
+            "--period-size=1920",
+            "--buffer-size=7680",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let written = input
+        .write_all(&[0x5a; BYTES])
+        .and_then(|_| write(&mut input))
+        .and_then(|_| input.write_all(&[0; BYTES]));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    written.unwrap();
+}
+
 pub(crate) fn stream(
     source: &[u8],
     interruption: Option<Interruption>,
@@ -173,36 +204,7 @@ pub(crate) fn stream(
     let mut sent = 0;
     let mut reader = Reader::open();
     let result = thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let mut child = Command::new("/usr/bin/aplay")
-                .args([
-                    "-q",
-                    "--fatal-errors",
-                    "-D",
-                    "hw:0,0,0",
-                    "-t",
-                    "raw",
-                    "-f",
-                    "S32_LE",
-                    "-r",
-                    "96000",
-                    "-c",
-                    "6",
-                    "--period-size=1920",
-                    "--buffer-size=7680",
-                ])
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut input = child.stdin.take().unwrap();
-            let written = input
-                .write_all(&[0x5a; BYTES])
-                .and_then(|_| input.write_all(source))
-                .and_then(|_| input.write_all(&[0; BYTES]));
-            drop(input);
-            assert!(child.wait().unwrap().success());
-            written.unwrap();
-        });
+        let writer = scope.spawn(|| play(|input| input.write_all(source)));
         for _ in 0..80 {
             reader
                 .period(&mut buffer)
@@ -330,4 +332,95 @@ fn missed_period() {
     }
     assert_eq!(reader.monitor.count, 1);
     reader.close();
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn timed_gate() {
+    use std::sync::Arc;
+    use voice_input::{
+        Clock, Input, Read, Reason, State,
+        simulation::{Microphones, POLARITY, policy},
+    };
+    let clock: Clock = Arc::new(|| {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) },
+            0
+        );
+        status::nanos(now).unwrap()
+    });
+    let switch = Microphones::new(clock.clone(), 1).switch();
+    let (mut input, tap) = Input::ul9(switch.clone(), POLARITY, 0, policy(250), clock).unwrap();
+    let mut buffer = vec![0; BYTES];
+    let mut source = vec![0; BYTES];
+    for frame in source.as_chunks_mut::<FRAME>().0 {
+        for (i, slot) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&(0x20000000_i32 >> i).to_le_bytes());
+        }
+    }
+    let mut reader = Reader::open();
+    thread::scope(|scope| {
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let writer = scope.spawn(move || {
+            play(|pipe| {
+                while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    pipe.write_all(&source)?;
+                }
+                Ok(())
+            })
+        });
+        for _ in 0..1100 {
+            let end = reader.period(&mut buffer).unwrap();
+            if input.period(&buffer, end) == State::Open {
+                break;
+            }
+            assert!(tap.start(16000).is_none());
+        }
+        assert_eq!(input.state(), State::Open);
+        let warmup = reader.monitor.count;
+        let mut session = tap.start(16000).unwrap();
+        let mut out = [0i16; 512];
+
+        for n in 1..=42 {
+            if n == 12 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let end = reader.period(&mut buffer).unwrap();
+            assert_eq!(input.period(&buffer, end), State::Open, "period {n}");
+            if n <= 17 {
+                assert_eq!(session.read(&mut out[..1]), Read::Pending);
+            }
+        }
+        assert!(reader.monitor.peak >= 2 * PERIOD as u64);
+        assert_eq!(session.read(&mut out), Read::Samples);
+        assert!(
+            out.iter().all(|&s| s == 8192),
+            "channel zero never reached the tap"
+        );
+        switch.lose_events();
+        let dropped = tap.dropped();
+        let end = reader.period(&mut buffer).unwrap();
+        let state = input.period_with(&buffer, end, |_| panic!("released after event loss"));
+        assert!(
+            matches!(
+                state,
+                State::Closed(Reason::Switch(micprobe::mute_sensor::Status::EventsLost))
+            ),
+            "{state:?}"
+        );
+        assert_eq!(session.read(&mut out), Read::Lost);
+        assert!(tap.start(16000).is_none());
+        assert!(tap.dropped() > dropped);
+        drop(stop);
+        reader.close();
+        writer.join().unwrap();
+        println!(
+            "UL9 timed gate warmup_periods={warmup} verified=512 dropped={} state={state:?}",
+            tap.dropped() - dropped
+        );
+    });
 }

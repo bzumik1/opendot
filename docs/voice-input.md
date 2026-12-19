@@ -278,16 +278,17 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent sim
 
 ## Six-channel capture and encrypted voice in ARM64 QEMU
 
-The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The mute switch, timestamps and passage of capture time use the stepped simulation. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
+The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The switch is simulated throughout. The encrypted tests use stepped capture time. The separate `timed_gate` test uses the guest monotonic clock and the raw ALSA period timestamps. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
 
 The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, waits up to 500 ms per period and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
 
-Before each read the lab checks the ALSA running state and reads the monotonic trigger and status times. It compares elapsed time with the sum of frames already read and frames available, divided by 96000. This counts queued frames even when the reader falls behind. Status age, absolute timing error and the change in timing error each have a 5 ms limit. The reader clears the destination on failure and refuses subsequent reads. This check measures PCM continuity. It cannot establish when an ADC sampled the audio. The gate still receives simulated capture timestamps.
+Before each read the lab checks the ALSA running state and reads the monotonic trigger and status times. It compares elapsed time with the sum of frames already read and frames available, divided by 96000. This counts queued frames even when the reader falls behind. Status age, absolute timing error and the change in timing error each have a 5 ms limit. The reader clears the destination on failure and refuses subsequent reads. This check measures PCM continuity. It cannot establish when an ADC sampled the audio. The encrypted tests still supply simulated timestamps to the gate.
 
 The lab reader returns the time at the end of the raw period only after an exact read. At 96 kHz, subtract `(avail - period) × 31250 / 3` ns from the ALSA status time to account for newer frames still queued. Reject a result at or before the trigger. Round down to whole nanoseconds. The uncertainty is the smallest whole-nanosecond radius covering both the unrounded estimate and the trigger plus the nominal duration of all frames read so far. This measures agreement between two estimates under the same rate assumption. It gives no bound on hardware latency. The marker can split a raw period, so these times do not directly date the reassembled payload blocks.
 
 | Test | Evidence |
 | --- | --- |
+| `timed_gate` | The unaligned raw periods go straight to the input with their ALSA end times and uncertainties. A 50 ms reader delay must preserve the session. A simulated switch event loss must close it. |
 | `delayed_capture` | After a 50 ms delay the reader catches up with at least two periods queued. Six reads succeed. Relative to the first read, each end time agrees with the expected multiple of 20 ms within the sum of the two uncertainties. |
 | `missed_period` | A separate read consumes one period outside the tracker. The next two calls return ESTALE and clear the buffer. |
 | `encrypted_ul9_missed_period` | After the payload, a separate read consumes one period while the voice session is streaming. The next check detects the jump. The test passes the fault to the input, verifies the client received only a matching prefix without an end marker and checks that unknown mute blocks a restart. |
@@ -311,6 +312,12 @@ After release the gate took 25440 source frames (265 ms) to reopen. The client r
 
 A separate negative control assumed zero switch latency while retaining the same 250 ms delay in the simulated event. The agent reported 23 frames sent and the test rejected the queue because it extended beyond the pre-press reference. These results depend on the assumed latency and simulated capture times. They cannot establish a safe bound for the physical switch.
 
+### Raw capture timing at the input gate
+
+`timed_gate` feeds the virtual card continuously with a different nonzero level on each of the six channels. A run of zeros on every microphone would trigger the existing cut detector. The reader allows up to 1100 periods (22 seconds) to qualify the sample rate and open the gate. Every attempt to start while closed must fail. This allowance covers the time needed to distinguish clock drift from the initial timestamp uncertainty at the existing 500 ppm limit.
+
+With the 250 ms switch latency profile, even a one-sample read must remain pending for the first 17 periods (340 ms). After the reader catches up, all 512 samples of the first frame must equal 8192, the expected channel-zero level. A simulated `SYN_DROPPED` must then prevent the next callback, discard queued samples, invalidate the session and refuse an immediate restart. The test stops at the local tap. It does not measure a physical switch or date the audio sent over Noise.
+
 ### Replay in the disposable guest
 
 Follow the [player lab](player-loop.md) for the isolated ARM64 guest and the Buildroot host and sysroot. Include the stock ALSA configuration, libasound, aplay and BusyBox. Use the diagnostic kernel with no passthrough devices, `-nic none`, only loopback up and exactly one of each kernel argument `opendot.player_loop=1` and `opendot.ul9_loop=1`. Build from the repository root.
@@ -326,7 +333,7 @@ Copy the reported test executable to the disposable guest as `/test-agent`. Insi
 
 ```sh
 set -eu
-for t in encrypted_loop::ul9::delayed_capture encrypted_loop::ul9::missed_period \
+for t in encrypted_loop::ul9::timed_gate encrypted_loop::ul9::delayed_capture encrypted_loop::ul9::missed_period \
     encrypted_loop::ul9::capture_overrun encrypted_loop::ul9::six_channel_order \
     voice_input::tests::encrypted_ul9_overrun voice_input::tests::encrypted_ul9_missed_period \
     voice_input::tests::encrypted_ul9_periods voice_input::tests::encrypted_ul9_delayed_mute
@@ -343,7 +350,7 @@ The test helper is excluded from normal binaries. It provides no evidence about 
 
 ## Limits
 
-- The switch, its latency and the capture timestamps are simulated. The real latency has to be measured before any hardware source is considered.
+- The switch and its latency are simulated. Only the raw timed gate check uses ALSA timestamps at the input. The real latency has to be measured before any hardware source is considered.
 - A pulse shorter than the driver's debounce produces no event and cannot be noticed.
 - The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed; the start of a run leaves these 5 ms out.
 - QEMU user mode shows that the AArch64 code gives the same samples, not how fast the Echo's CPU is.

@@ -51,7 +51,7 @@ pub(super) fn configure(pcm: *mut c_void) {
     }
 }
 
-fn nanos(value: timespec) -> Result<u64, i32> {
+pub(super) fn nanos(value: timespec) -> Result<u64, i32> {
     if !(0..1_000_000_000).contains(&value.tv_nsec) {
         return Err(-libc::EINVAL);
     }
