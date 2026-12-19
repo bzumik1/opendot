@@ -175,7 +175,7 @@ ram_tree() {
 	T=$WORK/t
 	rm -rf "${WORK:?}/t"
 	cp -a "$BASE" "$T"
-	cat "$1" > "$T/init"
+	sed 's|^\([[:space:]]*\)sleep |\1/usr/sbin/sleep |' "$1" > "$T/init"
 	chmod 0755 "$T/init"
 	: > "$T/events"
 }
