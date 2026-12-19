@@ -255,6 +255,21 @@ class Lab:
         while not self.socket.exists():
             time.sleep(0.05)
 
+    def damage_committed_fit(self):
+        if "one" in self.processes:
+            raise RuntimeError("stop the simulator before changing its FIT")
+        path = self.root / "one" / "volumes" / VOLUMES["b"][1]
+        with path.open("r+b") as fit:
+            first, = fit.read(1)
+            fit.seek(0)
+            fit.write(bytes([first ^ 1]))
+
+    def storage(self, name):
+        root = self.root / name
+        paths = [root / "cache" / f"leb-{n:02}" for n in range(20)]
+        paths.extend(root / "volumes" / name for pair in VOLUMES.values() for name in pair)
+        return [(p.name, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest()) for p in paths]
+
     def pair(self, slot):
         digests = []
         for volume in VOLUMES[slot]:
@@ -403,6 +418,9 @@ class Home:
         except HomeAssistantError as err:
             check(err.translation_key == key, f"{service} {data} fails with {key} (got {err.translation_key})")
             check("{" not in str(err) and len(str(err)) > 12, f"the operator reads: {err}")
+            if key == "device_undecided":
+                check("recovery options before restarting" in str(err),
+                      "the error does not promise automatic repair on reboot")
         else:
             raise SystemExit(f"FAIL: {service} {data} did not fail with {key}")
 
@@ -604,6 +622,89 @@ async def lost_answers(home):
     for version in ("1.1", "1.2"):
         await home.call("install", version=version)
         home.runs(version)
+
+
+async def late_fallback(home):
+    lab = home.lab
+    await home.call("install", version="1.1")
+    home.runs("1.1")
+    check(home.state().attributes["slot"] == "b" and await lab.committed() == 1,
+          "the first device committed the offered version in B")
+    kept = await lab.pair("a")
+    await lab.fault("two", "lose-request statement 100000")
+    before = await lab.storage("two")
+    waiting = await background(home.fails("build_failed", "install", TWO, version="1.1"))
+    await home.until(lambda: home.state(TWO).attributes["job_phase"] == "preparing",
+                     "the same version is queued on the second device")
+    await lab.kill("one")
+    await lab.damage_committed_fit()
+    damaged = await lab.storage("one")
+    await lab.start("one")
+    await home.until(lambda: home.state().attributes.get("boot_reason") == "fallback",
+                     "the first device falls back after the commit")
+    first = home.state().attributes
+    check(first["slot"] == "a" and first["installed_version"] == "1.0"
+          and first["reverted"] and not first["committed"] and not first["record_undecided"],
+          "the fallback runs A while the agreed record still names B")
+    check(all(home.state(entity).attributes["blocked_versions"] == ["1.1"] for entity in (ONE, TWO)),
+          "both entities show the block on the first observation")
+    await lab.heal("two")
+    await waiting
+    home.runs("1.0", TWO)
+    check(await lab.storage("two") == before and not await lab.trials("two"),
+          "the queued request wrote neither volume nor record and started no trial")
+    check(await lab.pair("a") == kept and await lab.storage("one") == damaged,
+          "the fallback did not repair, adopt or rewrite either slot")
+    check(len(await lab.attempts()) == 1 and (await lab.attempts())[0].startswith("failed "),
+          "the existing attempt is recorded as failed")
+    for entity in (ONE, TWO):
+        await home.refused("build_failed", "install", entity, version="1.1")
+        await home.refused("build_failed", "install", entity)
+    await home.refused("unauthorized", "allow_retry", user="guest", version="1.1")
+    await lab.kill("controller")
+    await home.until(lambda: home.state().state == "unavailable", "the controller stops")
+    await lab.start("controller")
+    await home.until(lambda: home.state().state != "unavailable" and home.state().attributes.get("reverted")
+                     and all(home.state(entity).attributes.get("reachable") for entity in (ONE, TWO)),
+                     "the controller reloads the failure after restart", 90)
+    for entity in (ONE, TWO):
+        attrs = home.state(entity).attributes
+        summary = attrs["release_summary"]
+        check(attrs["blocked_versions"] == ["1.1"] and "1.1 is blocked" in summary
+              and "failed a trial" not in summary, f"{entity} describes the block accurately")
+        check(attrs["recovery_required"] is (entity == ONE),
+              f"{entity} distinguishes a local fallback from a shared block")
+    check("after its commit" in home.state().attributes["release_summary"],
+          "the affected entity distinguishes a late fallback from a trial failure")
+    await home.call("allow_retry", version="1.1")
+    check(all(not home.state(entity).attributes["blocked_versions"] for entity in (ONE, TWO)),
+          "operator permission lifts the block on both devices")
+    check(await lab.storage("one") == damaged and await lab.storage("two") == before
+          and len(await lab.attempts()) == 1 and (await lab.attempts())[0].startswith("retry-allowed "),
+          "permission changes the ledger only")
+    await home.fails("device_not_committed", "install", version="1.1")
+    check(home.state().attributes["recovery_required"]
+          and "manual recovery" in home.state().attributes["release_summary"]
+          and await lab.storage("one") == damaged,
+          "the fallback still requires manual recovery after permission and a new request")
+    await home.call("install", TWO, version="1.1")
+    home.runs("1.1", TWO)
+    check(len(await lab.attempts()) == 2 and await lab.committed() == 1
+          and await lab.storage("one") == damaged, "only the healthy device committed the retry")
+    home.reports("ok")
+    healthy = await lab.storage("two")
+    boots = await lab.boots("two")
+    await lab.record_faults("two", "statement 100000 1 read-fails\n")
+    await home.until(lambda: home.state(TWO).attributes["record_undecided"],
+                     "one record copy on the healthy device becomes unreadable")
+    check(home.state(TWO).attributes["recovery_required"] is False,
+          "an undecided record alone does not imply a fallback")
+    await home.fails("device_undecided", "install", TWO, version="1.2")
+    await lab.record_faults("two", "")
+    await home.until(lambda: home.state(TWO).attributes["committed"],
+                     "a fresh observation confirms both copies when the read error clears")
+    check(await lab.storage("two") == healthy and await lab.boots("two") == boots
+          and len(await lab.attempts()) == 2, "the transient read error caused no writes, boots or trials")
 
 
 async def failures(home):
@@ -1343,6 +1444,8 @@ async def scenario(root, mode):
             await home.stop()
             return
         home.runs("1.0", TWO)
+        if mode == "fallback":
+            await late_fallback(home)
         if mode == "unclear":
             await unclear(home)
         if mode in ("checks", "outages", "all"):
@@ -1409,10 +1512,12 @@ def main():
         run(resumed(*sys.argv[2:]), "note: after the restart")
         return
     mode = sys.argv[1]
-    if mode not in ("checks", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
-        raise SystemExit("mode: checks, unclear, outages, rounds, all, real or real-rounds")
+    if mode not in ("checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
+        raise SystemExit("mode: checks, fallback, unclear, outages, rounds, all, real or real-rounds")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
+    if mode == "all":
+        subprocess.run([sys.executable, __file__, "fallback"], check=True)
     run(in_own_directory(mode), "PASS")
 
 

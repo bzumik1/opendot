@@ -46,7 +46,7 @@
     },
     "allow_retry": {
       "name": "Allow retry",
-      "description": "Lifts the block of a build that failed a trial, on all devices. It starts nothing.",
+      "description": "Unblocks this build on all devices. This does not start an update or recover a device.",
       "fields": {
         "version": {
           "name": "Version",
@@ -64,13 +64,13 @@
     "already_running": { "message": "The device already runs {version}." },
     "approval_not_available": { "message": "The signed list of approved builds in the controller cannot be read. Nothing was sent to the device." },
     "attempt_open": { "message": "A trial of this device is still open." },
-    "build_failed": { "message": "{version} failed a trial and is blocked. Allow a retry first." },
+    "build_failed": { "message": "{version} is blocked on all devices. Allow a retry first." },
     "build_not_available": { "message": "The approved files of {version} are missing or damaged in the controller. Nothing was sent to the device." },
     "busy": { "message": "Another update or rollback of this device is in progress." },
     "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
     "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
     "device_silent": { "message": "The device does not answer. {version} was not tried." },
-    "device_undecided": { "message": "The boot record of the device has no two identical verified copies, so it is not known which build is committed. Nothing was sent and {version} was not tried. Restart the device, which repairs the record, and try again." },
+    "device_undecided": { "message": "The device could not verify both copies of its boot record. The update to {version} did not start. Check the record and available recovery options before restarting the device." },
     "exposed_to_assistant": { "message": "This entity is exposed to a voice assistant. Stop exposing it before you update the device." },
     "job_failed": { "message": "The request for {version} failed: {code}." },
     "not_failed": { "message": "{version} is not blocked." },

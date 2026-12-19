@@ -211,7 +211,7 @@ A commit writes two copies of the record. The device can lose its power between 
 - A new request starts from the beginning: it names the present boot (`same_boot`), needs a statement that is not `record_undecided`, and transfers the whole build again.
 - If the repair fails too, the request ends with `device_undecided` and nothing is sent. The next boot tries the repair once more.
 
-A record that stays undecided needs a restart of the device. Nothing restarts it from afar for that reason alone: a job waits, and the operator may `abandon` it, which counts as a failed trial even if the repair later finds the new build committed. A new request ends with `device_undecided`.
+A temporary read error can clear at the next observation. If the record stays undecided, review the copies and the available [recovery path](recovery-limits.md) before considering a restart. A restart cannot guarantee repair. The controller does not restart the device for this reason alone. A job waits, and the operator may `abandon` it, which counts as a failed trial even if the repair later finds the new build committed. A new request ends with `device_undecided`.
 
 To reproduce the cases, `record-faults` in the device's directory holds lines `STAGE TIMES OPERATION FAULT`. The stages are `boot` (U-Boot's reading), `repair`, `commit`, `settle` (`settle_trial`, which only reads), `statement`, `begin` and `mark`; the operation counts the reads and writes of copies from the start of the stage; the faults are `cut-before`, `cut-torn`, `cut-after`, `write-fails`, `write-fails-landed`, `write-lands-corrupt`, `read-fails` and `read-corrupt`. After a cut the process ends, and starting it again is the power coming back. `TIMES` goes down only when the operation was reached, so the rest shows how often a commit was really tried.
 
@@ -255,6 +255,8 @@ The report is made only for a direct call of an administrator. An install from a
 ## States and errors
 
 Idle polling and update preparation use one signed statement to check the running slot and record a late fallback under the controller lock. A storage error stops the service before it publishes that observation. The final observation while finishing a job stays passive so a restart between the commit and the journal update can still finish that job. The next monitoring pass checks for a late failure. `reverted` describes the last successful update when it is still the latest update request. A later unsuccessful request has its own error and the failed version remains in `blocked_versions` until the operator allows a retry.
+
+The `recovery_required` attribute describes the device itself. It is true when the device reports an uncommitted `fallback`, `both-failing` or `no-record` boot. It is unknown when the controller has no observation or cannot reach the device. A normal trial or a read error alone does not set it. Check `record_undecided` separately. The warning remains visible after an operator allows a retry, even if a later request replaces the last error. `blocked_versions` applies across devices. Clearing a block neither repairs a boot record nor starts an update.
 
 The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `rollback_version`, `blocked_versions`, `last_operation`, `last_version`, `last_error`, `reachable`, `reverted`, the slot, the boot reason, whether the running system is committed, `record_undecided` and `note`.
 
@@ -324,7 +326,7 @@ tools/approve-package.sh PACKAGE_DIR KEY_NAME.crt MODULUS_SHA256 APPROVER_KEY.pe
 
 `make-ota-test-package.sh` creates its keys in a tmpfs of a container without a network. They disappear with it and are never printed; the output keeps only the certificate and its fingerprint, in `trust/` beside `package/`. The script fails if it finds a private key in the output. `refused/` holds three FITs that must never be approved: signed with a foreign key of the same name, unsigned, and validly signed but meant for the other system.
 
-The fourth argument is otherwise `checks` (states and errors), `unclear` (only health and unclear commits), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
+The fourth argument is otherwise `fallback` (late failure on one of two simulated devices), `checks` (states and errors), `unclear` (only health and unclear commits), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. The `all` mode runs `fallback` in a separate process with its own temporary state before the remaining checks. Keys and state are created for each run in the container's tmpfs and disappear with it.
 
 By hand, with the binaries above on the `PATH` (a new empty `lab`; `HA` is the configuration directory of a test Home Assistant with the integration copied to `HA/custom_components/`):
 
@@ -342,6 +344,8 @@ opendot-ota-controller serve state "$HA/opendot_ota/control.sock" --simulation
 Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab` short: the absolute path of a device's socket must stay under 108 bytes, or the device is reported as silent.
 
 ## Results
+
+The `fallback` scenario installs 1.1 on the first simulator, queues it on the second and changes one byte of the first simulator’s committed FIT while it is stopped. On restart the simulator selects 1.0. Home Assistant must show a shared block and a local recovery warning. Both implicit and explicit requests for 1.1 must fail. The block must survive a controller restart. Only an administrator can lift it. A fresh request then succeeds on the second device while the first still needs recovery. The test compares hashes and modification times of the four volume files and all 20 record blocks to detect unintended writes. Finally, a temporary read fault on the second device must clear without another boot or trial. These checks use small synthetic files and the simulator’s boot selection model.
 
 One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script), with the merged supervisor and its live consent in every trial:
 

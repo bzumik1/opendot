@@ -112,6 +112,15 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         return self.available and self._status["job"] is not None
 
     @property
+    def _recovery_required(self) -> bool | None:
+        running = self._status["running"]
+        if running is None or not self._status["reachable"]:
+            return None
+        return not running["committed"] and running["reason"] in {
+            "fallback", "both-failing", "no-record"
+        }
+
+    @property
     @override
     def release_summary(self) -> str | None:
         if not self.available:
@@ -120,12 +129,14 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         parts = []
         if status["evidence"] == "simulated":
             parts.append("Simulated device.")
+        if self._recovery_required:
+            parts.append("This device needs manual recovery before another update.")
         if status["reverted"]:
             parts.append("The last installed build fell back after its commit.")
         elif (last := status["last"]) and last["error"]:
             parts.append(f"Last {last['op']} of {last['version']} failed: {last['error']}.")
         if status["offer"] in status["blocked"]:
-            parts.append(f"{status['offer']} failed a trial and is blocked.")
+            parts.append(f"{status['offer']} is blocked on all devices.")
         if not status["reachable"]:
             parts.append("The device does not answer.")
         return " ".join(parts)[:255] or None
@@ -156,6 +167,7 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             "last_version": last.get("version"),
             "last_error": last.get("error"),
             "reverted": status["reverted"],
+            "recovery_required": self._recovery_required,
             "note": status["note"],
         }
 
