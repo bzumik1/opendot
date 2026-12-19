@@ -2,6 +2,8 @@ mod api;
 mod noise;
 mod proto;
 mod voice;
+#[cfg(feature = "simulated-voice-input")]
+mod voice_input;
 
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -46,6 +48,32 @@ fn read_uptime() -> Option<u64> {
     uptime_secs(&fs::read_to_string("/proc/uptime").ok()?)
 }
 
+type Console = Box<dyn FnOnce() + Send>;
+
+fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
+    let voice = Arc::new(voice::Voice::synthetic());
+    let console = Arc::clone(&voice);
+    let run = move || {
+        eprintln!(
+            "voice: synthetic source, no microphone; commands on stdin: {}",
+            voice::COMMANDS
+        );
+        voice::console(&console, &mut std::io::stdin().lock());
+    };
+    (voice, Box::new(run))
+}
+
+fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
+    if name == "synthetic" {
+        return Ok(synthetic_voice());
+    }
+    #[cfg(feature = "simulated-voice-input")]
+    if let Some(profile) = voice_input::profile(name) {
+        return voice_input::simulated(profile);
+    }
+    Err(format!("unknown voice source {name:?}: use synthetic"))
+}
+
 fn serve(args: &[OsString]) -> Result<(), String> {
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
@@ -67,10 +95,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
-            "--voice" if value == "synthetic" => {
-                voice = Some(Arc::new(voice::Voice::synthetic()));
-            }
-            "--voice" => return Err(format!("unknown voice source {value:?}: use synthetic")),
+            "--voice" => voice = Some(voice_source(&value)?),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -89,7 +114,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(path) = key_file {
         config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
     }
-    config.voice = voice.clone();
+    let (voice, console) = voice.unzip();
+    config.voice = voice;
     let mode = if config.encryption.is_some() {
         "Noise encryption"
     } else {
@@ -101,14 +127,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         identity.name,
         server.local_addr().map_err(|e| e.to_string())?
     );
-    if let Some(voice) = voice {
-        eprintln!(
-            "voice: synthetic source, no microphone; commands on stdin: {}",
-            voice::COMMANDS
-        );
+    if let Some(console) = console {
         std::thread::Builder::new()
             .name("voice".into())
-            .spawn(move || voice::console(&voice, &mut std::io::stdin().lock()))
+            .spawn(console)
             .map_err(|e| format!("cannot start the voice console: {e}"))?;
     }
     server.run()

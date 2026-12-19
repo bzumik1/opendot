@@ -40,9 +40,23 @@ const MAX_LINE: u64 = 64;
 
 pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status";
 
-pub trait AudioSource: Send {
-    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> bool;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supply {
+    Frame,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Pending,
+    End,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Lost,
 }
+
+const PENDING_RETRY: Duration = Duration::from_millis(4);
+
+pub trait AudioSource: Send {
+    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply;
+}
+
+type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
 
 pub struct Synthetic {
     state: u32,
@@ -56,9 +70,9 @@ impl Synthetic {
 }
 
 impl AudioSource for Synthetic {
-    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> bool {
+    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
         let Some(left) = self.frames.checked_sub(1) else {
-            return false;
+            return Supply::End;
         };
         self.frames = left;
         for sample in frame.as_chunks_mut::<2>().0 {
@@ -69,7 +83,7 @@ impl AudioSource for Synthetic {
             let value = (self.state.cast_signed() >> 19) as i16;
             *sample = value.to_le_bytes();
         }
-        true
+        Supply::Frame
     }
 }
 
@@ -87,6 +101,7 @@ pub enum Refused {
     NoClient,
     Busy,
     Length,
+    InputClosed,
 }
 
 impl fmt::Display for Refused {
@@ -97,6 +112,7 @@ impl fmt::Display for Refused {
             Self::NoClient => f.write_str("no Assist client is subscribed"),
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
+            Self::InputClosed => f.write_str("the input is not open"),
         }
     }
 }
@@ -261,7 +277,7 @@ type Reply = Option<(u32, Vec<u8>)>;
 
 pub struct Voice {
     timing: Timing,
-    make_source: fn(u32) -> Box<dyn AudioSource>,
+    make_source: MakeSource,
     inner: Mutex<Inner>,
 }
 
@@ -271,9 +287,16 @@ impl Voice {
     }
 
     fn with_timing(timing: Timing) -> Self {
+        Self::with_source(
+            timing,
+            Box::new(|frames| Some(Box::new(Synthetic::new(frames)))),
+        )
+    }
+
+    pub fn with_source(timing: Timing, make_source: MakeSource) -> Self {
         Self {
             timing,
-            make_source: |frames| Box::new(Synthetic::new(frames)),
+            make_source,
             inner: Mutex::new(Inner {
                 next_id: 0,
                 mute: Mute::Unknown,
@@ -318,9 +341,10 @@ impl Voice {
         if inner.phase != Phase::Idle {
             return Err(Refused::Busy);
         }
+        let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
         inner.run = inner.run.wrapping_add(1);
         inner.sent = 0;
-        inner.source = Some((self.make_source)(frames));
+        inner.source = Some(source);
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
@@ -488,15 +512,23 @@ impl Voice {
                         return Ok(Wait::writable(due + self.timing.lag));
                     }
                     let mut frame = [0u8; FRAME_BYTES];
-                    let more = inner
+                    let read = inner
                         .source
                         .as_mut()
-                        .is_some_and(|source| source.read(&mut frame));
-                    if more {
-                        let message = Message::default().bytes(1, &frame).into_bytes();
-                        outlet.send(AUDIO, &message)?;
-                        inner.sent += 1;
-                        return Ok(Wait::until(started + self.timing.frame * inner.sent));
+                        .map_or(Supply::End, |source| source.read(&mut frame));
+                    match read {
+                        Supply::Frame => {
+                            let message = Message::default().bytes(1, &frame).into_bytes();
+                            outlet.send(AUDIO, &message)?;
+                            inner.sent += 1;
+                            return Ok(Wait::until(started + self.timing.frame * inner.sent));
+                        }
+                        Supply::Pending => return Ok(Wait::until(now + PENDING_RETRY)),
+                        Supply::Lost => {
+                            inner.abort("the input closed", self.timing.drain);
+                            continue;
+                        }
+                        Supply::End => {}
                     }
                     outlet.send(AUDIO, &Message::default().bool(2, true).into_bytes())?;
                     let deadline = now + self.timing.end;
@@ -756,7 +788,7 @@ mod tests {
         let mut source = Synthetic::new(frames);
         let mut frame = [0u8; FRAME_BYTES];
         let mut all = Vec::new();
-        while source.read(&mut frame) {
+        while source.read(&mut frame) == Supply::Frame {
             all.push(frame.to_vec());
         }
         all
@@ -1117,5 +1149,56 @@ mod tests {
         run(&format!("{}mute off\nstart\n", "x".repeat(64)));
         assert_eq!(voice.status().run, 1);
         assert_eq!(voice.status().mute, Mute::Unknown);
+    }
+
+    struct Scripted(Vec<Supply>);
+
+    impl AudioSource for Scripted {
+        fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+            frame.fill(7);
+            self.0.pop().unwrap_or(Supply::End)
+        }
+    }
+
+    #[test]
+    fn a_source_may_wait_close_or_refuse() {
+        let scripts = Mutex::new(vec![
+            vec![Supply::Lost, Supply::Frame, Supply::Pending, Supply::Frame],
+            vec![Supply::Frame, Supply::Pending, Supply::Pending],
+        ]);
+        let voice = Arc::new(Voice::with_source(
+            timing(),
+            Box::new(move |_| {
+                let script = scripts.lock().unwrap().pop()?;
+                Some(Box::new(Scripted(script)))
+            }),
+        ));
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let mut client = connect(start(config));
+        subscribe(&mut client, 4);
+        voice.set_mute(Mute::Off);
+
+        voice.start(1).unwrap();
+        accept(&mut client);
+        assert_eq!(audio(&client.expect(AUDIO)), Some(vec![7; FRAME_BYTES]));
+        assert_eq!(client.expect(AUDIO), [0x10, 1]);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+
+        voice.start(1).unwrap();
+        accept(&mut client);
+        for _ in 0..2 {
+            assert_eq!(audio(&client.expect(AUDIO)), Some(vec![7; FRAME_BYTES]));
+        }
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        expect_silence(&mut client);
+        assert_eq!(voice.status().sent, 2);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+
+        assert_eq!(voice.start(1), Err(Refused::InputClosed));
+        assert_eq!(voice.status().run, 2);
+        assert_eq!(voice.status().phase, "idle");
     }
 }
