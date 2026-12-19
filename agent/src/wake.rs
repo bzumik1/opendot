@@ -1,6 +1,6 @@
 use crate::voice::Voice;
 use std::sync::Arc;
-use voice_input::pcm;
+use voice_input::{Tap, pcm};
 use wake_word::Detector;
 
 const CHUNK: usize = 160;
@@ -8,7 +8,7 @@ const CHUNK: usize = 160;
 pub struct Listener {
     voice: Arc<Voice>,
     detector: Detector,
-    delay: usize,
+    tap: Tap,
     heard: Option<Heard>,
 }
 
@@ -18,12 +18,35 @@ struct Heard {
     skip: Option<usize>,
 }
 
+impl Heard {
+    fn begin(epoch: u64, now: impl FnOnce() -> u64) -> Self {
+        Self {
+            epoch,
+            since_ns: now(),
+            skip: None,
+        }
+    }
+
+    fn drop_leading(&mut self, tap: &Tap, samples: usize, end_ns: u64) -> usize {
+        let Some(skip) = &mut self.skip else {
+            if end_ns > self.since_ns {
+                let since = tap.skipped_samples_since(end_ns - self.since_ns);
+                self.skip = Some(tap.skipped_samples().max(since));
+            }
+            return samples;
+        };
+        let skipped = (*skip).min(samples);
+        *skip -= skipped;
+        skipped
+    }
+}
+
 impl Listener {
-    pub fn new(voice: Arc<Voice>, detector: Detector, delay: usize) -> Self {
+    pub fn new(voice: Arc<Voice>, detector: Detector, tap: Tap) -> Self {
         Self {
             voice,
             detector,
-            delay,
+            tap,
             heard: None,
         }
     }
@@ -43,7 +66,7 @@ impl Listener {
         }
     }
 
-    pub fn hear(&mut self, samples: &[f32], captured_ns: u64, now_ns: u64) -> bool {
+    pub fn hear(&mut self, samples: &[f32], end_ns: u64, now: impl FnOnce() -> u64) -> bool {
         let Some(epoch) = self.voice.listening() else {
             self.clear();
             return false;
@@ -51,19 +74,8 @@ impl Listener {
         if self.heard.as_ref().is_some_and(|h| h.epoch != epoch) {
             self.clear();
         }
-        let heard = self.heard.get_or_insert(Heard {
-            epoch,
-            since_ns: now_ns,
-            skip: None,
-        });
-        let Some(skip) = &mut heard.skip else {
-            if captured_ns > heard.since_ns {
-                heard.skip = Some(self.delay);
-            }
-            return false;
-        };
-        let skipped = (*skip).min(samples.len());
-        *skip -= skipped;
+        let heard = self.heard.get_or_insert_with(|| Heard::begin(epoch, now));
+        let skipped = heard.drop_leading(&self.tap, samples.len(), end_ns);
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
         for part in samples[skipped..].chunks(CHUNK) {
@@ -102,10 +114,76 @@ mod tests {
         proto::Message,
         voice::{Link, Mute, SUBSCRIBE_REQUEST},
     };
+    use micprobe::{
+        decimate::VOICE_TAPS,
+        frame::{UL9_RATE, VOICE_RATE},
+    };
     use std::{env, fs, mem::take};
+    use voice_input::{
+        Input,
+        simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, policy},
+    };
 
     const LEAD: usize = 32_000;
-    const DELAY: usize = 5642;
+    const FACTOR: usize = (UL9_RATE / VOICE_RATE) as usize;
+    const BASE_NS: u64 = 1_000_000_000_000;
+
+    fn tap() -> Tap {
+        let microphones = Microphones::new(Arc::new(|| START_NS), 1);
+        let (_, tap) = Input::ul9(
+            microphones.switch(),
+            POLARITY,
+            0,
+            policy(SYNTHETIC_LATENCY_MS),
+            Arc::new(|| START_NS),
+        )
+        .unwrap();
+        tap
+    }
+
+    fn ns(frames: i64, rate: f64) -> u64 {
+        BASE_NS
+            .checked_add_signed((frames as f64 / rate * 1e9) as i64)
+            .unwrap()
+    }
+
+    struct Crossing {
+        elapsed_ns: u64,
+        first_frame: i64,
+        dropped_after: usize,
+    }
+
+    fn cross(tap: &Tap, samples: usize, offset: i64, error: i64, ppm: i32) -> Crossing {
+        let rate = f64::from(UL9_RATE) * (1.0 + f64::from(ppm) / 1e6);
+        let held = (policy(SYNTHETIC_LATENCY_MS).retention() + VOICE_TAPS - 1) as i64;
+        let block = (samples * FACTOR) as i64;
+        let mut heard = Heard::begin(1, || BASE_NS);
+        let mut end = offset - 3 * block;
+        let mut crossed = None;
+        let mut dropped_after = 0;
+        for _ in 0..1_000_000 {
+            end += block;
+            let dropped = heard.drop_leading(tap, samples, ns(end + error, rate));
+            if heard.skip.is_none() {
+                assert_eq!(dropped, samples);
+                continue;
+            }
+            let Some(elapsed_ns) = crossed else {
+                crossed = Some(ns(end + error, rate) - BASE_NS);
+                assert_eq!(dropped, samples);
+                continue;
+            };
+            dropped_after += dropped;
+            if dropped < samples {
+                return Crossing {
+                    elapsed_ns,
+                    first_frame: end - held - ((samples - 1 - dropped) * FACTOR) as i64,
+                    dropped_after,
+                };
+            }
+        }
+        panic!("nothing was ever passed on");
+    }
 
     fn file(variable: &str) -> Vec<u8> {
         fs::read(env::var_os(variable).expect(variable)).unwrap()
@@ -128,10 +206,104 @@ mod tests {
             let mut starts = 0;
             for block in samples.chunks(CHUNK) {
                 self.now_ns += 10_000_000;
-                starts += u32::from(self.listener.hear(block, self.now_ns, self.now_ns));
+                let now_ns = self.now_ns;
+                starts += u32::from(self.listener.hear(block, now_ns, || now_ns));
             }
             starts
         }
+    }
+
+    #[test]
+    fn the_start_is_never_before_the_listening_and_never_under_the_delay() {
+        let tap = tap();
+        let error = policy(SYNTHETIC_LATENCY_MS).max_sync_error as i64;
+        let delay = tap.skipped_samples();
+        for ppm in [-500, 0, 500] {
+            for samples in [1, 2, 7, 16, 160, 480, 1600] {
+                let block = (samples * FACTOR) as i64;
+                let offsets = [
+                    -error,
+                    -1,
+                    0,
+                    1,
+                    error / 2,
+                    error,
+                    error + 1,
+                    block / 2,
+                    block,
+                    2 * block + 1,
+                    40_000,
+                    96_000,
+                    1_000_000,
+                ];
+                for offset in offsets {
+                    for fault in [-error, 0, error] {
+                        let crossing = cross(&tap, samples, offset, fault, ppm);
+                        let what = format!("{ppm} {samples} {offset} {fault}");
+                        assert!(crossing.first_frame >= 0, "{what}");
+                        assert_eq!(
+                            crossing.dropped_after,
+                            delay.max(tap.skipped_samples_since(crossing.elapsed_ns)),
+                            "{what}"
+                        );
+                        assert!(crossing.dropped_after >= delay, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_crossing_keeps_the_whole_delay() {
+        let tap = tap();
+        let delay = tap.skipped_samples();
+        assert!(tap.skipped_samples_since(10_000_000) < delay);
+        assert_eq!(tap.skipped_samples_since(u64::MAX), 0);
+        for elapsed_ns in [
+            6_000_000,
+            10_000_000,
+            350_000_000,
+            1_000_000_000,
+            60_000_000_000,
+            u64::MAX / 2,
+        ] {
+            for first in [1, 160, 100_000] {
+                let mut heard = Heard::begin(1, || BASE_NS);
+                assert_eq!(heard.drop_leading(&tap, first, BASE_NS + elapsed_ns), first);
+                let mut dropped = 0;
+                while dropped < delay {
+                    let step = (delay - dropped).min(37);
+                    assert_eq!(heard.drop_leading(&tap, 37, BASE_NS + elapsed_ns), step);
+                    dropped += step;
+                }
+                assert_eq!(heard.drop_leading(&tap, 37, BASE_NS + elapsed_ns), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_crossing_adds_the_clock_error() {
+        let tap = tap();
+        let delay = tap.skipped_samples();
+        let mut heard = Heard::begin(1, || BASE_NS);
+        assert_eq!(heard.drop_leading(&tap, 4, BASE_NS), 4);
+        assert_eq!(heard.skip, None);
+        assert_eq!(heard.drop_leading(&tap, 4, BASE_NS - 1), 4);
+        assert_eq!(heard.skip, None);
+        assert_eq!(heard.drop_leading(&tap, 4, BASE_NS + 1), 4);
+        let skip = heard.skip.unwrap();
+        assert!(skip > delay, "{skip} {delay}");
+        assert_eq!(skip, tap.skipped_samples_since(1));
+    }
+
+    #[test]
+    fn the_clock_is_read_once_when_a_history_begins() {
+        let reads = std::cell::Cell::new(0);
+        let heard = Heard::begin(7, || {
+            reads.set(reads.get() + 1);
+            BASE_NS
+        });
+        assert_eq!((reads.get(), heard.epoch, heard.since_ns), (1, 7, BASE_NS));
     }
 
     #[test]
@@ -179,7 +351,7 @@ mod tests {
             let mut rig = Rig {
                 voice: &voice,
                 link: Some(link),
-                listener: Listener::new(Arc::clone(&voice), detector, DELAY),
+                listener: Listener::new(Arc::clone(&voice), detector, tap()),
                 now_ns: 0,
             };
             assert_eq!(rig.hear(&silence), 0);
