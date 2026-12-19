@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import io
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ MARKER = 0xEE
 FILLER = 2000
 AGENT = "import os, sys, time\n"
 READY = "open(sys.argv[1], 'w').close()\n"
+SECRET = "http://media.invalid/answer.wav?token=not-for-any-log"
 STAY = "time.sleep(60)\n"
 
 
@@ -139,6 +141,33 @@ async def lost_task():
     await asyncio.sleep(0.01)
 
 
+async def secret_in_a_log():
+    (await agent(f"os.write(2, b'fetching {SECRET} now\\n')\n" + READY + STAY)).stop()
+
+
+async def secret_in_a_thread():
+    def fail(line):
+        raise ValueError(f"cannot open '{SECRET}'")
+
+    (await agent("os.write(2, b'line\\n')\n" + READY + STAY, fail)).stop()
+
+
+async def secret_in_a_task():
+    async def fail():
+        raise ValueError(f"cannot open {SECRET}")
+
+    asyncio.create_task(fail())
+    await asyncio.sleep(0.01)
+
+
+async def secret_in_a_check():
+    check_run.check(False, f"nothing at {SECRET}")
+
+
+async def secret_in_an_error():
+    raise ValueError(f"cannot open {SECRET}")
+
+
 async def failed_check():
     await agent(READY + STAY)
     check_run.check(False, "the first reason")
@@ -160,6 +189,11 @@ SCENARIOS = {
     bad_log: "FAIL: 1 late faults, the first: the agent's log holds bytes that are not text",
     bad_listener: "FAIL: 1 late faults, the first: a thread failed with ZeroDivisionError",
     lost_task: "FAIL: 1 late faults, the first: asyncio: Task exception was never retrieved",
+    secret_in_a_log: None,
+    secret_in_a_thread: "FAIL: 1 late faults, the first: a thread failed with ValueError",
+    secret_in_a_task: "FAIL: 1 late faults, the first: asyncio: Task exception was never retrieved",
+    secret_in_a_check: "FAIL: nothing at <URL>",
+    secret_in_an_error: "ValueError: cannot open <URL>",
     failed_check: "FAIL: the first reason",
     failed_check_after_a_crash: "FAIL: the first reason",
 }
@@ -170,6 +204,8 @@ def ending(scenario, reason):
     result = subprocess.run([sys.executable, "-I", __file__, name], capture_output=True, timeout=60)
     out, err = result.stdout.decode(), result.stderr.decode()
     check_run.check(all(line.isprintable() for line in out.splitlines()), f"{name}: the output is text")
+    if name.startswith("secret"):
+        check_run.check("<URL>" in out + err and not re.search("token|invalid", out + err), f"{name}: no URL in any output")
     if reason is None:
         check_run.check(result.returncode == 0 and out.endswith("\nPASS\n") and not err, f"{name}: PASS is the last line")
     else:

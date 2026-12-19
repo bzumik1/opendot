@@ -2,19 +2,26 @@ import asyncio
 import contextlib
 import gc
 import logging
+import re
 import signal
 import subprocess
 import sys
 import threading
+import traceback
 
 OUTPUT = threading.Lock()
 EOF_SECONDS = 10
+URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
 faults = []
 running = []
 
 
+def without_urls(text):
+    return URL.sub("<URL>", text)
+
+
 def say(*parts, sep=" "):
-    line = sep.join(map(str, parts)) + "\n"
+    line = without_urls(sep.join(map(str, parts))) + "\n"
     with OUTPUT:
         sys.stdout.write(line)
         sys.stdout.flush()
@@ -82,17 +89,39 @@ class Process:
             running.remove(self)
 
 
+class Plain(logging.Formatter):
+    def format(self, record):
+        return without_urls(super().format(record))
+
+
 class LoopErrors(logging.Handler):
     def emit(self, record):
         fault(f"asyncio: {record.getMessage().splitlines()[0]}")
 
 
+def failed(kind, error, trace):
+    sys.stderr.write(without_urls("".join(traceback.format_exception(kind, error, trace))))
+    sys.stderr.flush()
+
+
 def thread_failed(arguments):
-    threading.__excepthook__(arguments)
+    failed(*arguments[:3])
     fault(f"a thread failed with {arguments.exc_type.__name__}")
 
 
 threading.excepthook = thread_failed
+sys.excepthook = failed
+
+
+@contextlib.contextmanager
+def plain_exit():
+    try:
+        yield
+    except SystemExit as error:
+        if isinstance(error.code, str):
+            error.code = without_urls(error.code)
+            error.args = (error.code,)
+        raise
 
 
 def stop_all():
@@ -114,7 +143,10 @@ def run(main):
         finally:
             stop_all()
 
-    logging.basicConfig(format="%(message)s")
+    console = logging.StreamHandler()
+    console.setFormatter(Plain("%(message)s"))
+    logging.basicConfig(handlers=[console])
     logging.getLogger("asyncio").addHandler(LoopErrors(logging.ERROR))
-    asyncio.run(guarded())
+    with plain_exit():
+        asyncio.run(guarded())
     finish("PASS")

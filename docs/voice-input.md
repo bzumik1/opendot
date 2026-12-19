@@ -108,14 +108,15 @@ Both use the same gate and the same limits. A failed real-time part is never ret
 
 Some logs of passing checks held binary bytes, also after the final `PASS`, with exit status 0. They came from the Python process of the check, not from the agent. Two threads of the check called `print` at once: the main thread and the one that copies the agent's stderr. In CPython 3.11.2 `TextIOWrapper` releases the interpreter lock while it writes out its pending text. Text another thread adds in that moment is dropped but still counted, so the same number of bytes comes out as whatever the freed memory holds: pieces of the check's own heap, while real lines are missing. That heap also holds the throwaway key and the synthetic audio of the run, so such a log is not safe to publish. The damage shows once output goes to a file or pipe, more often if the reader is slow. Python 3.12.3 and 3.14.10 gave no foreign bytes in the same experiment, only lines broken in two.
 
-`tools/check_run.py` now carries the output and the end of all five checks:
+`tools/check_run.py` now carries the output and the end of all Python checks:
 
 - each line is one write and one flush under one lock;
 - an agent is stopped in one place: kill, wait, read its log to the end. Before, its last lines could miss the check that no key is in the log;
 - `PASS` is the last thing printed, after the event loop and its threads are gone. An agent that panicked or ended by itself, an agent log that is not text, a failed thread and an asyncio task whose exception nobody read now fail the run. The damaged bytes are counted, not printed;
 - a failed check with a running agent stops it and ends, instead of waiting for it forever.
+- a URL in any line, traceback or reason of a failure is replaced by `<URL>`, because the URLs of spoken answers carry tokens; failure messages do not quote the agent's log.
 
-`python -I tools/check_run_test.py` covers this without an agent: whole lines from two threads into a slow pipe, the full log of a killed agent, and the exit status, reason and last line of nine endings. It fails in 5 of 5 runs with `print`, and likewise without each of: the wait for the log, the asyncio handler, the thread handler, the exit status check, the final check for faults and the stop of agents left running. Without the lock alone it passes: the flush per line is enough in 3.11.2, the lock only spares relying on that.
+`python -I tools/check_run_test.py` covers this without an agent: whole lines from two threads into a slow pipe, the full log of a killed agent, and the exit status, reason and last line of fourteen endings. It fails in 5 of 5 runs with `print`, and likewise without each of: the wait for the log, the asyncio handler, the thread handler, the exit status check, the final check for faults and the stop of agents left running. Without the lock alone it passes: the flush per line is enough in 3.11.2, the lock only spares relying on that.
 
 The repeated runs found two races of their own, both hidden on an idle machine:
 
@@ -171,7 +172,7 @@ aarch64 release build under QEMU, aioesphomeapi 46.35.1, simulated time:
 | the same | aarch64, QEMU | none | no failure |
 | build only | armv7 release, default | none | builds |
 
-For aarch64, `MICPROBE_TEST_RUNNER` names the runner for the 8 tests that start `micprobe` as a process ([mic.md](mic.md)); without it and without `binfmt_misc` those 8 fail with `Exec format error`.
+For aarch64, `MICPROBE_TEST_RUNNER` names the runner for the tests that start `micprobe` as a process ([mic.md](mic.md)); without it and without `binfmt_misc` all of them fail with `Exec format error`.
 
 `cargo test -p voice-input --features simulation` covers the same without a network, with a clock the test controls: random presses at any point of a block, eight profiles each at its exact bound, controls from 251 to 600 ms, drift within and beyond the tolerance, 20 runs in a row that share no sample, doubts, overflow and stall. Eight deliberate faults in the adapter, such as a retention cut to 140 ms, a fixed offset or no rate check, each make it fail.
 

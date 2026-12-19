@@ -6,7 +6,7 @@
 opendot-agent serve --encryption-key-file PATH --voice synthetic
 ```
 
-`synthetic` is the only accepted value in the default build; the feature `simulated-voice-input` adds a simulated microphone pipeline ([voice-input.md](voice-input.md)), and `simulated-peripherals` simulated buttons, mute switch and LED ring ([voice-peripherals.md](voice-peripherals.md)). Without `--encryption-key-file` the agent refuses to start, also on loopback, so audio never travels in plaintext. Without `--voice` the agent behaves as before: no voice feature in `DeviceInfoResponse`, voice messages ignored, and the same read loop as without this change.
+`synthetic` is the only accepted value in the default build; the feature `simulated-voice-input` adds a simulated microphone pipeline ([voice-input.md](voice-input.md)), and `simulated-peripherals` simulated buttons, mute switch, LED ring and output volume ([voice-peripherals.md](voice-peripherals.md)). Without `--encryption-key-file` the agent refuses to start, also on loopback, so audio never travels in plaintext. Without `--voice` the agent behaves as before: no voice feature in `DeviceInfoResponse`, voice messages ignored, and the same read loop as without this change.
 
 ## Manual trigger
 
@@ -99,7 +99,7 @@ In no case does a run or its audio move to another client. The run of the closed
 ## Later work
 
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.
-- **`media_player`** (#26): Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`, which is ignored today. Playback goes over HTTP, not this connection. Echo cancellation or muting the microphone during playback is undecided.
+- **`media_player`** (#26): the entity exists for volume and mute only, in the feature `simulated-output` ([voice-peripherals.md](voice-peripherals.md)); playback has to extend it. Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`, which is ignored today. Playback goes over HTTP, not this connection. Echo cancellation or muting the microphone during playback is undecided.
 - **mDNS**: nothing in the voice protocol depends on it, and no advertisement is added here. Voice support is announced only in `DeviceInfoResponse`, so a later `_esphomelib._tcp` record needs no voice field.
 - Wake word, timers, announcements and continued conversation.
 
