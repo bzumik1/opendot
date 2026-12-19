@@ -31,6 +31,7 @@ Feed 0.5 to 3 seconds of mono 48 kHz S16_LE on stdin. The lab serves the input a
 |---|---|
 | `play` | Synthetic Assist tone and decoded stereo MP3 matched the earlier software captures byte for byte, 384000 and 1152000 bytes. One-frame mutations failed comparison. |
 | `stop` | In 20 captures an exact prefix of the music was followed by silence. Each capture contained 3456 frames. The PCM had accepted 9600 to 9984 frames before the stop. |
+| `halt-fault` | A simulated halt error after a real drop blocked further playback. See [the repeatable check](#repeating-the-failed-halt-test). |
 | `malformed` | Invalid WAV failed before the first PCM frame. |
 | `truncated` | The player reported an early end after the first half of a one-second clip. It drained the 48000 output frames it had decoded. |
 | `cue-delay` | The source waited 400 ms. The full cue and one second of speech were captured in order. |
@@ -69,3 +70,24 @@ The two incremental ARM64 image builds produced 6647808 bytes of SquashFS by def
 The separate Home Assistant shutdown suite passed 329 checks with the static x86 agent. During simulated disconnects the log contained four ConnectionNotEstablishedAPIError traces, also present on the previous build. The fixture reconnected and completed the final run.
 
 A failed halt is simulated here. Nothing in this test measures acoustic silence, amplifier behaviour, real microphone isolation or board timing. The shipped agent still uses software output.
+
+## Repeating the failed halt test
+
+Revision `4d8260d` makes the earlier temporary test available in the separate lab. The image agent has no fault injection mode. Run `player-loop halt-fault` under the same guest restrictions as `stop`. The PCM wrapper first requires a successful real drop. It then reports EIO once. A real error during the drop fails the test. The mode requires one stream, a permanent unhealthy state when workers become quiet, refusal of a second play before another connection, a negative shutdown result within two seconds and release of the PCM. Its zero exit status means that the expected failure was observed.
+
+For either mode, record exactly one second using the capture settings above. Use a three-second mono input with a distinctive opening and a matching full-length software DL2 reference at unity gain. Wait for the recorder and check that the playback substream is closed. Pass the successful lab report's `frames_out` as the third argument.
+
+```sh
+check-stop capture.raw reference.raw "$frames_out"
+```
+
+This separate executable reads files only. Both inputs use stereo S16_LE at 96 kHz. It aligns the first nonzero frames, compares both channels through the last nonzero captured frame and requires enough recording for every accepted frame plus another 80 ms. The matching prefix must span at least one 250 Hz tick. The first missing nonzero reference frame must be inside the accepted range. If the stop falls in a run of zeros, `prefix_max` gives the latest possible cut. Counts are stereo frames.
+
+On the diagnostic ARM64 kernel all 20 captures per mode passed, with one connection and a closed playback substream each time. Each injected failure logged the permanent output failure once.
+
+| Mode | Accepted frames | Maximum matching prefix across trials (range) | Minimum accepted frames omitted |
+|---|---:|---:|---:|
+| `stop` | 9600–11136 | 3456–5376 | 5760 |
+| `halt-fault` | 9600–11078 | 3456–3840 | 6144 |
+
+The host passed 23 lab tests, three capture checks and 425 all-feature agent tests. A scratch build that made an extra loopback connection just before server shutdown failed with two requests. Two new agent tests also passed under ARM64 user emulation. They hold the real player's discard while a manual voice start waits. A simulated sink failure leaves the input unopened, sends no run request or audio and blocks wake and manual restart. With a healthy sink both starts work. This uses synthetic input and a test protocol client. The guest capture and the voice tests are separate experiments.
