@@ -4,10 +4,12 @@ pub mod board;
 pub mod oracle;
 pub mod updater;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::confirm::{Confirmer, STATEMENT_BYTES, SigningKey};
+use bootctl::file::{FileError, FileStore};
 use bootctl::identity::{BootId, BuildIdentity, RunningSystem, Sha256, SystemId};
 use bootctl::mem::MemStore;
 use bootctl::record::{self, BuildId, FLAG_FALLBACK_ALLOWED, Record};
@@ -21,6 +23,18 @@ use bootctl::txn::{
 };
 use bootctl::uboot::{self, Action, Decision, Inputs, Key, RawRecord};
 use ed25519_dalek::Signer;
+
+pub fn open_again(dir: &Path) -> FileStore {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match FileStore::open(dir) {
+            Err(FileError::Busy) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            store => return store.unwrap(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {

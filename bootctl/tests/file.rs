@@ -16,7 +16,9 @@ use bootctl::txn::{self, Phase, RepairReport, TxnError};
 use bootctl::uboot::Key;
 use common::oracle::{CBoot, c_boot};
 use common::updater::{Interrupted, Outcome, assert_final, drive, idx, plan};
-use common::{Content, Device, SimStore, boot_id, build, evidence, info, proof, record};
+use common::{
+    Content, Device, SimStore, boot_id, build, evidence, info, open_again, proof, record,
+};
 
 struct Volume {
     dir: PathBuf,
@@ -51,7 +53,7 @@ impl Volume {
         }
         Volume {
             others: other_lebs(&dir),
-            store: Some(FileStore::open(&dir).unwrap()),
+            store: Some(open_again(&dir)),
             dir,
         }
     }
@@ -62,7 +64,7 @@ impl Volume {
 
     fn reopen(&mut self) {
         self.store = None;
-        self.store = Some(FileStore::open(&self.dir).unwrap());
+        self.store = Some(open_again(&self.dir));
     }
 
     fn set(&mut self, copies: [&[u8]; 2]) {
@@ -166,7 +168,7 @@ fn only_regular_files_outside_device_trees_open() {
     let dir = vol.dir.clone();
     assert!(matches!(FileStore::open(&dir), Err(FileError::Busy)));
     drop(vol);
-    drop(FileStore::open(&dir).unwrap());
+    drop(open_again(&dir));
     assert!(matches!(FileStore::create(&dir), Err(FileError::Io(_))));
 
     for tree in ["/dev", "/sys", "/proc"] {
