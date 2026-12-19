@@ -4031,6 +4031,152 @@ pub(crate) mod tests {
             assert_eq!(fake.calls(), ["interrupt"]);
         }
 
+        const OTHER_URL: &str = "http://127.0.0.1:8123/api/tts_proxy/other.wav";
+
+        fn plays_and_reports_once(voice: &Voice, fake: &Fake, client: &mut NoiseClient) {
+            fake.calls();
+            answered(voice, client);
+            assert_eq!(fake.calls(), ["interrupt", URL]);
+            expect_silence(client);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            expect_silence(client);
+            assert!(fake.calls().is_empty());
+        }
+
+        fn cancelled(voice: &Voice, client: &mut NoiseClient, speaking: bool) {
+            voice.start(MAX_FRAMES).unwrap();
+            accept(client);
+            client.expect(AUDIO);
+            if speaking {
+                event(client, EVENT_TTS_START);
+                wait_phase(voice, "awaiting the end");
+            }
+            voice.stop();
+            while let (kind, payload) = client.receive().unwrap()
+                && kind != RUN_REQUEST
+            {
+                assert_eq!(kind, AUDIO);
+                assert!(audio(&payload).is_some());
+            }
+            event(client, EVENT_RUN_END);
+            if speaking {
+                assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            }
+            wait_phase(voice, "idle");
+        }
+
+        #[test]
+        fn a_late_answer_of_a_cancelled_run_neither_cuts_nor_answers_the_next_one() {
+            const FRAMES: u32 = 100;
+            let (voice, fake, _, mut client) = speaking();
+            for speaking in [false, true] {
+                cancelled(&voice, &mut client, speaking);
+                fake.calls();
+                voice.start(FRAMES).unwrap();
+                accept(&mut client);
+                let mut received = vec![audio(&client.expect(AUDIO)).unwrap()];
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                while let Some(frame) = audio(&client.expect(AUDIO)) {
+                    received.push(frame);
+                }
+                assert_eq!(received, expected(FRAMES));
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                sync(&mut client);
+                assert_eq!(voice.status().phase, "awaiting the end");
+                assert_eq!(fake.calls(), ["interrupt"]);
+                event(&mut client, EVENT_TTS_START);
+                tts_end(&mut client, "url", URL.as_bytes());
+                event(&mut client, EVENT_RUN_END);
+                wait_phase(&voice, "idle");
+                assert_eq!(fake.calls(), [URL]);
+                expect_silence(&mut client);
+                fake.finish(true);
+                assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                expect_silence(&mut client);
+            }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn an_answer_without_a_start_is_neither_played_nor_reported() {
+            let (voice, fake, _, mut client) = speaking();
+            for heard in [false, true] {
+                fake.calls();
+                voice.start(if heard { MAX_FRAMES } else { 1 }).unwrap();
+                accept(&mut client);
+                client.expect(AUDIO);
+                if heard {
+                    event(&mut client, EVENT_STT_END);
+                    wait_phase(&voice, "awaiting the end");
+                    client.send(PING, &[]);
+                    while let (kind, _) = client.receive().unwrap()
+                        && kind != PONG
+                    {
+                        assert_eq!(kind, AUDIO);
+                    }
+                } else {
+                    assert_eq!(client.expect(AUDIO), [0x10, 1]);
+                }
+                tts_end(&mut client, "url", URL.as_bytes());
+                sync(&mut client);
+                assert_eq!(voice.status().phase, "awaiting the end");
+                assert_eq!(fake.calls(), ["interrupt"]);
+                event(&mut client, EVENT_RUN_END);
+                wait_phase(&voice, "idle");
+                expect_silence(&mut client);
+            }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn a_repeated_answer_does_not_replace_the_first_one() {
+            let (voice, fake, _, mut client) = speaking();
+            for finished in [false, true] {
+                asked(&voice, &mut client);
+                tts_end(&mut client, "url", URL.as_bytes());
+                sync(&mut client);
+                assert_eq!(fake.calls(), ["interrupt", URL]);
+                if finished {
+                    fake.finish(true);
+                }
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                event(&mut client, EVENT_TTS_START);
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                expect_silence(&mut client);
+                assert!(fake.calls().is_empty());
+                event(&mut client, EVENT_RUN_END);
+                if !finished {
+                    wait_phase(&voice, "idle");
+                    expect_silence(&mut client);
+                    fake.finish(true);
+                }
+                assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                expect_silence(&mut client);
+                assert!(fake.calls().is_empty());
+            }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn a_repeated_answer_does_not_make_up_for_a_missing_address() {
+            let (voice, fake, _, mut client) = speaking();
+            for (name, value) in [("text", URL.as_bytes()), ("url", b""), ("url", b"\xff")] {
+                fake.calls();
+                asked(&voice, &mut client);
+                tts_end(&mut client, name, value);
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                event(&mut client, EVENT_TTS_START);
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                sync(&mut client);
+                assert_eq!(fake.calls(), ["interrupt"]);
+                event(&mut client, EVENT_RUN_END);
+                assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                expect_silence(&mut client);
+            }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
         #[test]
         fn an_error_ends_the_answer() {
             let (voice, fake, _, mut client) = speaking();
