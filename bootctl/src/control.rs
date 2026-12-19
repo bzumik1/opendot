@@ -368,11 +368,39 @@ impl Controller {
         now: Instant,
     ) -> Result<Seen, ControlError> {
         let statement = self.answer(device, signed, now)?;
-        Ok(Seen {
+        Ok(Self::seen(&statement))
+    }
+
+    fn seen(statement: &Statement) -> Seen {
+        Seen {
             running: statement.running,
             committed: statement.standing == Standing::Committed,
             undecided: statement.standing == Standing::Undecided,
-        })
+        }
+    }
+
+    pub fn monitor(
+        &mut self,
+        device: &DeviceKey,
+        signed: &[u8],
+        now: Instant,
+    ) -> Result<(Seen, Option<Item>), ControlError> {
+        let statement = self.answer(device, signed, now)?;
+        let mismatch = self.review_latest(&statement)?;
+        Ok((Self::seen(&statement), mismatch))
+    }
+
+    fn review_latest(&mut self, statement: &Statement) -> Result<Option<Item>, ControlError> {
+        if let Some(index) = self.ledger.last(&statement.device)
+            && self.ledger.attempts[index].outcome == Outcome::Committed
+            && let Err(error) = self.review_commit(index, statement)
+        {
+            return match error {
+                ControlError::Mismatch(item) => Ok(Some(item)),
+                other => Err(other),
+            };
+        }
+        Ok(None)
     }
 
     pub fn receive(
@@ -386,30 +414,37 @@ impl Controller {
         let Attempt { order, outcome } = self.ledger.attempts[index];
         match outcome {
             Outcome::Started => self.judge(index, &order, &statement),
-            Outcome::Committed => {
-                let boot = statement.running.boot();
-                if boot.slot != order.slot {
-                    return match boot.reason {
-                        BootReason::Fallback | BootReason::BothFailing => {
-                            self.ledger.set(index, Outcome::Failed)?;
-                            Ok(Reply::Failed)
-                        }
-                        _ => Err(ControlError::Mismatch(Item::Slot)),
-                    };
-                }
-                if *statement.running.build() != order.build {
-                    return Err(ControlError::Mismatch(Item::Build));
-                }
-                if statement.standing != Standing::Committed {
-                    return Ok(Reply::Undecided);
-                }
-                if boot.reason == BootReason::BothFailing {
-                    return Err(ControlError::Mismatch(Item::BootReason));
-                }
-                Ok(Reply::Committed)
-            }
+            Outcome::Committed => self.review_commit(index, &statement),
             Outcome::Failed | Outcome::RetryAllowed => Ok(Reply::Failed),
         }
+    }
+
+    fn review_commit(
+        &mut self,
+        index: usize,
+        statement: &Statement,
+    ) -> Result<Reply, ControlError> {
+        let order = self.ledger.attempts[index].order;
+        let boot = statement.running.boot();
+        if boot.slot != order.slot {
+            return match boot.reason {
+                BootReason::Fallback | BootReason::BothFailing => {
+                    self.ledger.set(index, Outcome::Failed)?;
+                    Ok(Reply::Failed)
+                }
+                _ => Err(ControlError::Mismatch(Item::Slot)),
+            };
+        }
+        if *statement.running.build() != order.build {
+            return Err(ControlError::Mismatch(Item::Build));
+        }
+        if statement.standing != Standing::Committed {
+            return Ok(Reply::Undecided);
+        }
+        if boot.reason == BootReason::BothFailing {
+            return Err(ControlError::Mismatch(Item::BootReason));
+        }
+        Ok(Reply::Committed)
     }
 
     fn check_record(
@@ -532,6 +567,7 @@ impl Controller {
         let statement = self.answer(device, signed, now)?;
         let running = &statement.running;
         let boot = running.boot();
+        self.review_latest(&statement)?;
         let recovery = matches!(
             boot.reason,
             BootReason::Fallback | BootReason::BothFailing | BootReason::NoRecord

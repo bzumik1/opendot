@@ -1218,3 +1218,100 @@ fn a_damaged_stored_list_is_not_used() {
         "{why}"
     );
 }
+
+#[test]
+fn a_queued_install_is_blocked_before_transfer_if_another_device_fails() {
+    let mut b = Bench::new(&["one", "two"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    b.power_off("one");
+    fs::write(
+        b.dir.join("one/volumes").join(Part::Fit.volume(Slot::B)),
+        b"damaged",
+    )
+    .unwrap();
+    b.power_off("two");
+    b.wait("two", "off", |s| !s.reachable);
+    let before = b.record("two");
+    let pair = b.pair("two", Slot::B);
+    let request = id();
+    b.service().install(&request, "two", "1.1").unwrap();
+    b.power_on("one");
+    b.wait("one", "failure recorded", |s| s.reverted);
+    assert_eq!(b.status("two").blocked, ["1.1"]);
+    b.power_on("two");
+    assert_eq!(b.finish(&request), some("build_failed"));
+    assert_eq!(b.record("two"), before);
+    assert_eq!(b.pair("two", Slot::B), pair);
+    assert_eq!(b.outcomes(), [Outcome::Failed]);
+}
+
+#[test]
+fn a_failed_ledger_write_stops_monitoring_before_publishing_the_fallback() {
+    let mut b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    b.power_off("one");
+    fs::write(
+        b.dir.join("one/volumes").join(Part::Fit.volume(Slot::B)),
+        b"damaged",
+    )
+    .unwrap();
+    fs::create_dir(b.dir.join("ledger.new")).unwrap();
+    b.power_on("one");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !b.workers.iter().all(JoinHandle::is_finished) {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(b.service().wait_for_stop().is_some());
+    assert_eq!(b.outcomes(), [Outcome::Committed]);
+    assert_eq!(b.status("one").running.as_deref(), Some("1.1"));
+    b.stop();
+    fs::remove_dir(b.dir.join("ledger.new")).unwrap();
+    b.start();
+    let first = b.wait("one", "first observation after restart", |s| {
+        s.seen.is_some()
+    });
+    assert_eq!(
+        first.seen.unwrap().running.boot().reason,
+        BootReason::Fallback
+    );
+    assert!(first.reverted);
+    assert_eq!(first.blocked, ["1.1"]);
+    assert_eq!(b.outcomes(), [Outcome::Failed]);
+    b.stop();
+    b.start();
+    assert_eq!(b.status("one").blocked, ["1.1"]);
+    b.service().allow_retry(&id(), "one", "1.1").unwrap();
+    b.stop();
+    b.start();
+    b.wait("one", "same fallback after approval", |s| s.seen.is_some());
+    assert_eq!(b.outcomes(), [Outcome::RetryAllowed]);
+    assert!(b.status("one").blocked.is_empty());
+}
+
+#[test]
+fn preparation_records_a_fallback_before_finishing_the_new_request() {
+    let mut b = Bench::new(&["one", "two"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    b.power_off("one");
+    b.wait("one", "off", |s| !s.reachable);
+    fs::write(
+        b.dir.join("one/volumes").join(Part::Fit.volume(Slot::B)),
+        b"damaged",
+    )
+    .unwrap();
+    let request = id();
+    b.service().install(&request, "one", "1.2").unwrap();
+    b.power_on("one");
+    let first = b.wait("one", "fallback", |s| {
+        s.seen
+            .is_some_and(|seen| seen.running.boot().reason == BootReason::Fallback)
+    });
+    assert_eq!(first.blocked, ["1.1"]);
+    assert_eq!(b.finish(&request), some("device_not_committed"));
+    assert_eq!(
+        b.service().install(&id(), "two", "1.1"),
+        Err(Denied::BuildFailed)
+    );
+    assert_eq!(b.outcomes(), [Outcome::Failed]);
+}

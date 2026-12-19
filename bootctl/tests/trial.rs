@@ -288,7 +288,15 @@ fn controller(dir: &Path) -> Controller {
 
 fn reopened(dir: &Path, old: Controller) -> Controller {
     drop(old);
-    Controller::new(controller_key(), Ledger::open(&dir.join("ledger")).unwrap())
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Ledger::open(&dir.join("ledger")) {
+            Err(ControlError::Busy) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            result => return Controller::new(controller_key(), result.unwrap()),
+        }
+    }
 }
 
 fn trial(name: &str, active: Slot) -> (PathBuf, Unit, Controller, Order) {
@@ -1785,4 +1793,209 @@ fn recreation_marker_requires_a_canonical_no_record_statement() {
         control.confirm_recovery(&order.device, &expected, &sign(&old), now),
         Err(ControlError::Mismatch(Item::Record))
     ));
+}
+
+fn fallen_back(name: &str, active: Slot, crashes: usize) -> (PathBuf, Unit, Controller, Order) {
+    let (dir, mut unit, mut control, order) = trial(name, active);
+    let now = Instant::now();
+    let remote = unit.confirmed(&mut control, now);
+    unit.commit(remote, now).unwrap();
+    assert!(matches!(
+        unit.exchange(&mut control, Link::Up, now),
+        Exchange::Answered(Reply::Committed)
+    ));
+    for _ in 0..crashes {
+        unit.dev.crash();
+        unit.started();
+    }
+    assert_eq!(unit.running().boot().slot, active);
+    (dir, unit, control, order)
+}
+
+fn approve_fallback(
+    unit: &mut Unit,
+    control: &mut Controller,
+    now: Instant,
+) -> Result<RemoteConfirmation, ControlError> {
+    let running = unit.running();
+    let expected = Recovery {
+        boot_id: *running.boot_id(),
+        slot: running.boot().slot,
+        build: *running.build(),
+    };
+    let nonce = control.query(&unit.id(), now)?;
+    let msg = unit.statement(nonce, now);
+    let signature = control.confirm_recovery(&unit.id(), &expected, &msg, now)?;
+    Ok(unit.confirmer.accept(&signature, now).unwrap())
+}
+
+#[test]
+fn direct_adoption_persists_the_failed_build_before_the_device_writes() {
+    for active in Slot::ALL {
+        for crashes in [3, 7] {
+            let (dir, mut unit, mut control, order) =
+                fallen_back(&format!("direct-{active}-{crashes}"), active, crashes);
+            let now = Instant::now();
+            let running = unit.running();
+            let before = unit.files();
+            let _lost = approve_fallback(&mut unit, &mut control, now).unwrap();
+            let mut control = reopened(&dir, control);
+            assert_eq!(last(&control), Outcome::Failed);
+            assert_eq!(unit.files(), before);
+            assert!(matches!(
+                control.admissible(&[8; 32], &order.build),
+                Err(ControlError::BuildFailed)
+            ));
+            let remote = approve_fallback(&mut unit, &mut control, now).unwrap();
+            let proof = Proof {
+                health: health(&running, now),
+                remote,
+            };
+            let approval = OperatorApproval {
+                boot_id: *running.boot_id(),
+            };
+            txn::adopt_running(
+                &mut unit.dev.store,
+                &running,
+                &approval,
+                &proof,
+                &mut HealthyLink::new(&running, now),
+                0,
+            )
+            .unwrap();
+            unit.dev.reboot_orderly();
+            unit.started();
+            assert_eq!(unit.running().boot().reason, BootReason::Normal);
+            assert!(matches!(
+                unit.exchange(&mut control, Link::Up, now),
+                Exchange::Answered(Reply::Failed)
+            ));
+            control.allow_retry(&order.build).unwrap();
+            control.admissible(&order.device, &order.build).unwrap();
+        }
+    }
+}
+
+#[test]
+fn direct_adoption_requires_a_durable_failure() {
+    let (dir, mut unit, mut control, _) = fallen_back("direct-io", Slot::A, 3);
+    let now = Instant::now();
+    fs::create_dir(dir.join("ledger.new")).unwrap();
+    assert!(matches!(
+        approve_fallback(&mut unit, &mut control, now),
+        Err(ControlError::Io(_))
+    ));
+    assert_eq!(last(&control), Outcome::Committed);
+    fs::remove_dir(dir.join("ledger.new")).unwrap();
+    assert!(matches!(
+        approve_fallback(&mut unit, &mut control, now),
+        Err(ControlError::Unusable)
+    ));
+    let mut control = reopened(&dir, control);
+    approve_fallback(&mut unit, &mut control, now).unwrap();
+    assert_eq!(last(&control), Outcome::Failed);
+}
+
+#[test]
+fn monitoring_consumes_one_verified_fallback_and_preserves_operator_retry() {
+    let (dir, mut unit, mut control, order) = fallen_back("monitor", Slot::B, 7);
+    let now = Instant::now();
+    let nonce = control.query(&order.device, now).unwrap();
+    let msg = unit.statement(nonce, now);
+    control.observe(&order.device, &msg, now).unwrap();
+    assert_eq!(last(&control), Outcome::Committed);
+    assert!(matches!(
+        control.monitor(&order.device, &msg, now),
+        Err(ControlError::NoQuery)
+    ));
+    let nonce = control.query(&order.device, now).unwrap();
+    let msg = unit.statement(nonce, now);
+    let mut bad = msg;
+    bad[100] ^= 1;
+    assert!(matches!(
+        control.monitor(&order.device, &bad, now),
+        Err(ControlError::BadStatement)
+    ));
+    assert_eq!(last(&control), Outcome::Committed);
+    let (seen, mismatch) = control.monitor(&order.device, &msg, now).unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(seen.running, unit.running());
+    assert_eq!(seen.running.boot().reason, BootReason::BothFailing);
+    assert!(matches!(
+        control.monitor(&order.device, &msg, now),
+        Err(ControlError::NoQuery)
+    ));
+    let mut control = reopened(&dir, control);
+    assert_eq!(last(&control), Outcome::Failed);
+    control.allow_retry(&order.build).unwrap();
+    let nonce = control.query(&order.device, now).unwrap();
+    control
+        .monitor(&order.device, &unit.statement(nonce, now), now)
+        .unwrap();
+    approve_fallback(&mut unit, &mut control, now).unwrap();
+    assert_eq!(last(&control), Outcome::RetryAllowed);
+}
+
+#[test]
+fn a_wrong_operator_choice_does_not_discard_verified_fallback_evidence() {
+    let (_, mut unit, mut control, order) = fallen_back("wrong-recovery", Slot::A, 3);
+    let now = Instant::now();
+    let wrong = Recovery {
+        boot_id: boot_id(99),
+        slot: Slot::A,
+        build: *unit.running().build(),
+    };
+    let nonce = control.query(&order.device, now).unwrap();
+    let msg = unit.statement(nonce, now);
+    assert!(matches!(
+        control.confirm_recovery(&order.device, &wrong, &msg, now),
+        Err(ControlError::Mismatch(Item::BootId))
+    ));
+    assert_eq!(last(&control), Outcome::Failed);
+}
+
+#[test]
+fn monitoring_preserves_open_attempts_and_reports_unrelated_boot_mismatches() {
+    let (_, mut unit, mut control, order) = trial("monitor-mismatch", Slot::A);
+    let now = Instant::now();
+    let nonce = control.query(&order.device, now).unwrap();
+    let (_, mismatch) = control
+        .monitor(&order.device, &unit.statement(nonce, now), now)
+        .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(last(&control), Outcome::Started);
+    let remote = unit.confirmed(&mut control, now);
+    unit.commit(remote, now).unwrap();
+    assert!(matches!(
+        unit.exchange(&mut control, Link::Up, now),
+        Exchange::Answered(Reply::Committed)
+    ));
+    let snapshot = Snapshot::load(&mut unit.dev.store);
+    for (slot, reason, build, item) in [
+        (Slot::A, BootReason::Normal, identity(build(1)), Item::Slot),
+        (
+            Slot::A,
+            BootReason::FallbackLoadFailed,
+            identity(build(1)),
+            Item::Slot,
+        ),
+        (
+            Slot::B,
+            BootReason::BothFailing,
+            order.build,
+            Item::BootReason,
+        ),
+        (Slot::B, BootReason::Normal, identity(build(8)), Item::Build),
+    ] {
+        let running = running_as(&info(slot, reason, order.seq + 1), &boot_id(99), &build);
+        let nonce = control.query(&order.device, now).unwrap();
+        let msg = unit
+            .confirmer
+            .statement(&running, &snapshot, nonce, now)
+            .unwrap();
+        let (seen, mismatch) = control.monitor(&order.device, &msg, now).unwrap();
+        assert_eq!(seen.running, running);
+        assert_eq!(mismatch, Some(item));
+        assert_eq!(last(&control), Outcome::Committed);
+    }
 }

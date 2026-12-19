@@ -240,7 +240,9 @@ The ledger is a text file, replaced as a whole (new file, `fsync`, rename, `fsyn
 
 `confirm_recovery` signs for `adopt_running` and `recreate`: only for the reasons `fallback`, `both-failing` and `no-record`, with `boot_id`, slot and build given by the operator. It never signs for a trial. Adoption requires a matching boot sequence and a bootable running slot with the correct nonzero build ID while the other slot is active. The device compares the signed header with the current one under exclusive access. Repair divergent copies first, then obtain a fresh confirmation.
 
-Recovery leaves the order ledger unchanged. Report a fallback to `receive` before adoption so it can record the failure. Review any open order separately before recreation. Explicitly abandoning an order marks its build failed and a subsequent retry needs approval. Reboot in an orderly way after either recovery before starting another update.
+`monitor` returns the observation and any mismatch with the latest committed order from a single verified statement. For a committed build, a signed `fallback` or `both-failing` boot on the other slot records `Failed` before returning the observation. This is the same rule as `receive`, including when the copies disagree. Other boot mismatches remain diagnostic. Monitoring never closes an open trial or cancels an explicit retry.
+
+`confirm_recovery` applies that same rule before checking the operator’s selection. A mistaken selection gets no signature, but the verified failure remains recorded. A ledger write error prevents approval. Reopen the ledger and request fresh evidence before trying again. A lost approval can be requested again without removing the block on the failed build. A `no-record` boot alone gives no evidence that a specific build failed. Review any open order separately before recreation. Explicitly abandoning an order marks its build failed and a subsequent retry needs approval. Reboot in an orderly way after either recovery before starting another update.
 
 ## The file backend
 

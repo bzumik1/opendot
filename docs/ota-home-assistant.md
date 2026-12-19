@@ -58,6 +58,8 @@ The socket has mode 0600. A request is one line and the answer one line of JSON:
 
 Any failure answers `refused WHY` and leaves the target not bootable. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
 
+**A failure on another device.** A request may be queued while the same build is still working elsewhere. The controller checks the block list after observing the device and again under the journal lock before starting an install or requesting the retained pair. A blocked request ends with `build_failed` and keeps the previous slot available. If another device fails after the transfer has started, the transfer can still finish. The controller checks eligibility again at step 8 before ordering a trial. An already ordered trial runs under its existing supervision.
+
 **No repetition.** Once step 2 is written, the job never sends again. If the answer is lost, or the controller or the device dies, the job ends with `transfer_unknown`, also after a restart of the controller. No trial is ordered, even if the device did finish the install. The operator starts a new install, which begins from the start. Only messages without data (`statement`, `try`, `confirm`, `reboot`, `retained`) are still repeated; each is bound to a boot, a record or a nonce.
 
 **Files for volumes.** Each device directory has `volumes/` with four regular files named after the volumes measured in #22:
@@ -251,6 +253,8 @@ Both are raised to the caller, shown as a warning in Repairs, and shown by the s
 The report is made only for a direct call of an administrator. An install from an automation, a script or an assistant is refused anyway ("No voice"), so when Home Assistant skips it, only its log says so.
 
 ## States and errors
+
+Idle polling and update preparation use one signed statement to check the running slot and record a late fallback under the controller lock. A storage error stops the service before it publishes that observation. The final observation while finishing a job stays passive so a restart between the commit and the journal update can still finish that job. The next monitoring pass checks for a late failure. `reverted` describes the last successful update when it is still the latest update request. A later unsuccessful request has its own error and the failed version remains in `blocked_versions` until the operator allows a retry.
 
 The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `rollback_version`, `blocked_versions`, `last_operation`, `last_version`, `last_error`, `reachable`, `reverted`, the slot, the boot reason, whether the running system is committed, `record_undecided` and `note`.
 

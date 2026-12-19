@@ -131,6 +131,11 @@ pub struct Service {
     wake: Condvar,
 }
 
+enum Departure {
+    Blocked,
+    Ready(Option<String>),
+}
+
 enum Step {
     Again,
     Finish(Option<String>),
@@ -501,7 +506,7 @@ impl Service {
             let result = match &job {
                 None => {
                     current = None;
-                    self.idle(device, &link)
+                    self.observe(device, &link, true).map(drop)
                 }
                 Some(job) => {
                     if current.as_ref().is_none_or(|(r, _)| *r != job.request) {
@@ -555,7 +560,7 @@ impl Service {
         Ok(answer)
     }
 
-    fn observe(&self, device: &Device, link: &Link) -> Result<Option<Seen>, Fatal> {
+    fn observe(&self, device: &Device, link: &Link, monitor: bool) -> Result<Option<Seen>, Fatal> {
         let signed = match self.statement(device, link)? {
             Ok(s) => s,
             Err(e) => {
@@ -564,13 +569,24 @@ impl Service {
             }
         };
         let mut inner = self.lock();
-        let seen = inner.control.observe(&device.key, &signed, Instant::now());
+        let seen = if monitor {
+            inner.control.monitor(&device.key, &signed, Instant::now())
+        } else {
+            inner
+                .control
+                .observe(&device.key, &signed, Instant::now())
+                .map(|seen| (seen, None))
+        };
         let live = inner.live.entry(device.id.clone()).or_default();
         match seen {
-            Ok(seen) => {
+            Ok((seen, mismatch)) => {
                 live.seen = Some(seen);
-                live.note = None;
+                live.note = mismatch.map(|item| format!("statement_refused:Mismatch({item:?})"));
                 Ok(Some(seen))
+            }
+            Err(e) if storage(&e) => {
+                self.fail(&mut inner, e.to_string());
+                Err(e.into())
             }
             Err(e) => {
                 live.note = Some(format!("statement_refused:{e:?}"));
@@ -601,17 +617,6 @@ impl Service {
         }
     }
 
-    fn idle(&self, device: &Device, link: &Link) -> Result<(), Fatal> {
-        let seen = self.observe(device, link)?;
-        let committed = attempts(&self.lock().control, device)
-            .last()
-            .is_some_and(|a| a.outcome == Outcome::Committed);
-        if seen.is_some() && committed {
-            self.receive(device, link)?;
-        }
-        Ok(())
-    }
-
     fn advance(
         &self,
         device: &Device,
@@ -639,7 +644,7 @@ impl Service {
         let Step::Finish(error) = step else {
             return Ok(());
         };
-        self.observe(device, link)?;
+        self.observe(device, link, false)?;
         let done = Done {
             device: device.id.clone(),
             request: job.request.clone(),
@@ -684,13 +689,16 @@ impl Service {
         let Some(build) = self.registry.build(device, &job.version) else {
             return failed("unknown_build".to_owned());
         };
-        let Some(seen) = self.observe(device, link)? else {
+        let Some(seen) = self.observe(device, link, true)? else {
             return if late {
                 failed("device_silent".to_owned())
             } else {
                 Ok(Step::Again)
             };
         };
+        if self.lock().control.build_failed(&build.package.identity) {
+            return failed(Denied::BuildFailed.code().to_owned());
+        }
         let running = &seen.running;
         if seen.undecided {
             self.note(device, Some("record_undecided".to_owned()));
@@ -712,7 +720,11 @@ impl Service {
         let answer = if boot.reason == BootReason::Trial {
             link.reboot(from_boot).map(|()| None)
         } else if job.op == Op::Rollback {
-            self.depart(device, job, running.build())?;
+            if let Departure::Blocked =
+                self.depart(device, job, running.build(), &build.package.identity)?
+            {
+                return failed(Denied::BuildFailed.code().to_owned());
+            }
             link.retained(from_boot, slot, &build.package.identity)
                 .map(Some)
         } else {
@@ -730,7 +742,11 @@ impl Service {
                 }
                 Err(LinkError::Silent | LinkError::Uncertain(_)) => return Ok(Step::Again),
             }
-            let kept = self.depart(device, job, running.build())?;
+            let Departure::Ready(kept) =
+                self.depart(device, job, running.build(), &build.package.identity)?
+            else {
+                return failed(Denied::BuildFailed.code().to_owned());
+            };
             match link.install(from_boot, slot, &build.package, &mut sources) {
                 Ok(seq) => Ok(Some(seq)),
                 Err(InstallError::Unknown) => return failed("transfer_unknown".to_owned()),
@@ -780,10 +796,18 @@ impl Service {
         device: &Device,
         job: &Job,
         running: &BuildIdentity,
-    ) -> Result<Option<String>, Fatal> {
+        target: &BuildIdentity,
+    ) -> Result<Departure, Fatal> {
+        let mut inner = self.lock();
+        if let Some(why) = &inner.fatal {
+            return Err(Fatal(why.clone()));
+        }
+        if inner.control.build_failed(target) {
+            return Ok(Departure::Blocked);
+        }
         let from = self.registry.version_of(device, running).map(str::to_owned);
         let mut kept = None;
-        self.lock().journal.update(|e| {
+        inner.journal.update(|e| {
             let sends = job.op == Op::Install;
             if sends {
                 kept = e.previous.remove(&device.id);
@@ -793,7 +817,7 @@ impl Service {
                 j.sent = sends;
             }
         })?;
-        Ok(kept)
+        Ok(Departure::Ready(kept))
     }
 
     fn demand(&self, device: &Device, link: &Link, order: &Order) {
@@ -803,7 +827,7 @@ impl Service {
     }
 
     fn start_committed(&self, device: &Device, link: &Link) -> Result<(), Fatal> {
-        let Some(seen) = self.observe(device, link)? else {
+        let Some(seen) = self.observe(device, link, false)? else {
             return Ok(());
         };
         let boot = seen.running.boot();
@@ -839,7 +863,7 @@ impl Service {
                 Ok(Step::Again)
             }
             Some(Reply::Undecided) => {
-                self.observe(device, link)?;
+                self.observe(device, link, false)?;
                 self.note(device, Some("commit_undecided".to_owned()));
                 Ok(Step::Again)
             }
