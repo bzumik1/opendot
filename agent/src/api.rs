@@ -445,6 +445,7 @@ impl<'a> Connection<'a> {
                 None => Wait::default(),
             };
             self.flush()?;
+            step.writable |= self.report_problem()?;
             step.writable |= self.report_output()?;
             step.writable |= self.report_diagnostics()?;
             self.flush()?;
@@ -546,6 +547,30 @@ impl<'a> Connection<'a> {
             self.send(session_time::REQUEST, &[])?;
         }
         Ok(())
+    }
+
+    #[cfg(not(feature = "simulated-output"))]
+    fn report_problem(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "simulated-output")]
+    fn report_problem(&mut self) -> io::Result<bool> {
+        if self.config.player.is_none() {
+            return Ok(false);
+        }
+        let Some(failed) = self.output.as_ref().and_then(output::Link::pending_problem) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = output::problem_state(fnv1_hash(output::PROBLEM_OBJECT_ID), failed);
+        self.send(output::PROBLEM_STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.output {
+            link.problem_reported(failed);
+        }
+        Ok(false)
     }
 
     #[cfg(not(feature = "simulated-output"))]
@@ -684,6 +709,10 @@ impl<'a> Connection<'a> {
                     let plays = self.config.player.is_some();
                     let entity = output::entity(fnv1_hash(output::OBJECT_ID), plays);
                     self.send(output::LIST_ENTITIES_RESPONSE, &entity)?;
+                    if plays {
+                        let key = fnv1_hash(output::PROBLEM_OBJECT_ID);
+                        self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
+                    }
                 }
                 #[cfg(feature = "simulated-peripherals")]
                 if self.diagnostics.is_some() {
@@ -1631,5 +1660,101 @@ pub(crate) mod tests {
         );
         wait_for_free_slots(&clients);
         assert!(started.elapsed() >= Duration::from_millis(500));
+    }
+
+    #[cfg(feature = "simulated-output")]
+    struct Idle;
+
+    #[cfg(feature = "simulated-output")]
+    impl output::Playback for Idle {
+        fn announce(&self, _: &str, _: output::Order) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn play(&self, _: &str, _: output::Order) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stop(&self) {}
+    }
+
+    #[cfg(feature = "simulated-output")]
+    #[test]
+    fn a_problem_waits_for_a_client_that_takes_no_data_and_arrives_once() {
+        const FILLER: u32 = 100;
+        const END: u32 = 101;
+        const SIZE: usize = 1500;
+        let output = Arc::new(Output::default());
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::new(Idle));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Client::connect(listener.local_addr().unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        limit_send_buffer(&stream).unwrap();
+        let mut connection = Connection::new(stream, &config, Instant::now());
+        connection.voice = Some(config.voice.as_deref().unwrap().attach().unwrap());
+        let mut link = output.attach().unwrap();
+        link.subscribe();
+        connection.output = Some(link);
+        assert!(!connection.report_problem().unwrap());
+        assert!(!connection.report_output().unwrap());
+        while connection.outbox.is_empty() {
+            connection.send(FILLER, &[0; SIZE]).unwrap();
+        }
+        let queued = connection.outbox.waiting.len();
+        output.fail();
+        output.set_percent(20, "test");
+        for _ in 0..3 {
+            assert!(connection.report_problem().unwrap());
+            assert!(connection.report_output().unwrap());
+        }
+        assert_eq!(connection.outbox.waiting.len(), queued);
+        let reader = thread::spawn(move || {
+            let mut received = Vec::new();
+            loop {
+                let frame = client.receive().unwrap();
+                match frame.kind {
+                    END => return received,
+                    FILLER => {}
+                    kind => received.push((kind, frame.payload)),
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            connection.flush().unwrap();
+            let problem = connection.report_problem().unwrap();
+            if !connection.report_output().unwrap() && !problem {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            connection
+                .poll(Duration::from_secs(1), Wait::writable(deadline))
+                .unwrap();
+        }
+        assert!(!connection.report_problem().unwrap());
+        connection.send(END, &[]).unwrap();
+        while !connection.outbox.is_empty() {
+            assert!(Instant::now() < deadline);
+            connection
+                .poll(Duration::from_secs(1), Wait::writable(deadline))
+                .unwrap();
+            connection.flush().unwrap();
+        }
+        let key = fnv1_hash(output::PROBLEM_OBJECT_ID);
+        let state = |failed| {
+            let state = output::problem_state(key, failed);
+            (output::PROBLEM_STATE_RESPONSE, state)
+        };
+        let received = reader.join().unwrap();
+        let problems: Vec<_> = received
+            .iter()
+            .filter(|(kind, _)| *kind == output::PROBLEM_STATE_RESPONSE)
+            .cloned()
+            .collect();
+        assert_eq!(problems, [state(false), state(true)]);
+        assert_eq!(received.len(), 4);
     }
 }

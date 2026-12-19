@@ -262,6 +262,7 @@ impl Shared {
     fn fail_output(&self) {
         if !self.unhealthy.swap(true, Ordering::SeqCst) {
             eprintln!("announce: output failed permanently, playback and voice input disabled");
+            self.output.fail();
         }
     }
 
@@ -827,8 +828,12 @@ fn log_end(report: &Report) {
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        api::{
+            fnv1_hash,
+            tests::{KEY, NoiseClient, noise_config, start},
+        },
         http_source::tests::{origin, quick, read_request, serve},
-        output::Level,
+        output::{self, Level},
         speech::Ticket,
         wav::{
             BLOCK_BYTES,
@@ -2694,5 +2699,127 @@ pub(crate) mod tests {
         assert!(!played(&ticket));
         assert_eq!(settle(&player).outcome, Outcome::Failed(output_failed()));
         refuses_everything(&player, source.addr);
+    }
+
+    fn serve_api(player: Player) -> (Arc<Player>, SocketAddr) {
+        let player = Arc::new(player);
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&player.shared.output));
+        config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
+        (player, start(config))
+    }
+
+    fn subscribe_to_problem(addr: SocketAddr, failed: bool) -> NoiseClient {
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        client.send(1, &[]);
+        client.expect(2);
+        client.send(20, &[]);
+        client.expect(25);
+        assert_eq!(
+            client.expect(output::PROBLEM_STATE_RESPONSE),
+            problem(failed)
+        );
+        client.expect(output::STATE_RESPONSE);
+        client
+    }
+
+    fn problem(failed: bool) -> Vec<u8> {
+        output::problem_state(fnv1_hash(output::PROBLEM_OBJECT_ID), failed)
+    }
+
+    fn next_problem(client: &mut NoiseClient) -> Vec<u8> {
+        loop {
+            match client.receive().expect("connection closed") {
+                (output::PROBLEM_STATE_RESPONSE, payload) => return payload,
+                (kind, _) => assert_eq!(kind, output::STATE_RESPONSE),
+            }
+        }
+    }
+
+    fn no_problem_before_the_pong(client: &mut NoiseClient) {
+        client.send(7, &[]);
+        loop {
+            match client.receive().expect("connection closed").0 {
+                8 => return,
+                kind => assert_eq!(kind, output::STATE_RESPONSE),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_halt_turns_the_output_problem_on_for_good_while_the_player_is_idle() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        let (first, hold) = held(constant(10_000, 48_000));
+        let (player, addr) = serve_api(logged_player(
+            &[first.addr],
+            Brittle::new(&log, Fault::Discard, &gate),
+        ));
+        let mut clients = [(); 2].map(|()| subscribe_to_problem(addr, false));
+        player.play(&url(first.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        player.stop();
+        gate.wait_entered(1);
+        for client in &mut clients {
+            no_problem_before_the_pong(client);
+        }
+        gate.release();
+        for client in &mut clients {
+            assert_eq!(next_problem(client), problem(true));
+        }
+        wait_quiet(&player);
+        assert!(!player.healthy() && !player.playing());
+        refuses_everything(&player, first.addr);
+        player.stop();
+        for client in &mut clients {
+            no_problem_before_the_pong(client);
+        }
+        drop(clients);
+        no_problem_before_the_pong(&mut subscribe_to_problem(addr, true));
+        drop(hold);
+    }
+
+    #[test]
+    fn a_failed_write_turns_the_output_problem_on() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let source = wav(pcm(4800));
+        let (player, addr) = serve_api(logged_player(
+            &[source.addr],
+            Brittle::new(&log, Fault::Write, &gate),
+        ));
+        let mut client = subscribe_to_problem(addr, false);
+        player.play(&url(source.addr), Order::now()).unwrap();
+        assert_eq!(next_problem(&mut client), problem(true));
+        assert!(!player.healthy());
+    }
+
+    #[test]
+    fn a_stop_a_finish_and_a_missing_source_leave_the_output_problem_off() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let (stopped, hold) = held(constant(10_000, 48_000));
+        let finished = wav(pcm(960));
+        let missing = dead_origin();
+        let (player, addr) = serve_api(logged_player(
+            &[stopped.addr, finished.addr, missing],
+            Brittle::new(&log, Fault::Never, &gate),
+        ));
+        let mut client = subscribe_to_problem(addr, false);
+        player.play(&url(stopped.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        player.stop();
+        wait_quiet(&player);
+        for source in [finished.addr, missing] {
+            player.play(&url(source), Order::now()).unwrap();
+            wait_quiet(&player);
+        }
+        assert!(player.healthy());
+        no_problem_before_the_pong(&mut client);
+        subscribe_to_problem(addr, false);
+        drop(hold);
     }
 }
