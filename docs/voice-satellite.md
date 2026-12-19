@@ -151,7 +151,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-u
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
 ```
 
-The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image.
+The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `announcements` runs `tools/ha-core-announce-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
 
 Isolation: a temporary Docker network made with `--internal`, with no default route and no working DNS server (both checked at the start); a read-only root file system; no capabilities; the configuration and two random keys in a `tmpfs` that disappears with the container. Nothing is published on the host. Home Assistant has no human user. `--network none` is not possible: `zeroconf` needs an interface with multicast.
 

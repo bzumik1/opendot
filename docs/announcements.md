@@ -1,61 +1,73 @@
 # Announcements from Home Assistant (software output)
 
-First pass of the announcement path from Home Assistant to the agent (#21): an ESPHome media player that accepts `media_player.play_media` with `announce: true`, fetches a streamed WAV over HTTP, decodes it block by block and hands the PCM to a **software output**. Nothing reaches a speaker, ALSA or any audio device: the software output keeps the stream's clock and discards the samples. It exists so that the API, the stream handling, the limits and the timing can be tested before audio output (S45audio, `docs/audio.md` on the audio-output branch) is joined to it.
+Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` with `announce: true` sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The output keeps the stream's clock and discards the samples. No build opens ALSA, a speaker, a microphone or any other device, and no result below says anything about the Echo's sound.
 
-It is off twice over:
-- it is compiled only with the Cargo feature `announce`, which is not a default feature; the default build has no media player, no `--announce-source` option and no new code (the release binary at f127b31 and with this change are the same size, 386,688 bytes on macOS arm64);
-- even in a feature build it runs only with `serve --announce-source http://LOOPBACK-IP:PORT/PATH/`, the one approved test source.
-
-The image, `S41`, mDNS, init and CI are unchanged. The design follows WallView's media player ([docs/media-player.md](https://github.com/bzumik1/wallview/blob/main/docs/media-player.md)); no code is taken from it.
+It is off by default, and nothing in the image, init or CI turns it on:
+- it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
+- a feature build plays only with all three of `--output simulated`, `--encryption-key-file` and `--announce-source`.
 
 ```sh
-cargo build -p opendot-agent --features announce
-opendot-agent serve --mac 02:00:00:00:00:01 --announce-source http://127.0.0.1:8000/announce/
+cargo build --locked -p opendot-agent --features announce
+opendot-agent serve --encryption-key-file PATH --output simulated --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/
 ```
 
-## What the API requires
+| Option | Meaning |
+|---|---|
+| `--announce-source http://LOOPBACK-IP:PORT/PATH/` | the one approved origin and path prefix |
+| `--announce-capture FILE` | for tests: writes the scaled samples that reach the output as raw 16-bit little-endian PCM. The file must not exist, has mode 0600 and ends at 64 MiB; playback goes on without it. It holds whatever was spoken: use it with synthetic speech only. |
 
-From aioesphomeapi 46.35.1 (`api.proto`, `model.py`, `client.py`) and WallView's notes on Home Assistant 2026.11:
+The fetching, decoding and announcement control came from the branch `ha-announcements` (#21); volume, mute, the key and the simulated output from the voice satellite. The design follows WallView's media player ([docs/media-player.md](https://github.com/bzumik1/wallview/blob/main/docs/media-player.md)); no code is taken from it.
+
+## The entity
+
+There is one media player, as before: object id `announcer`, name `Announcer`, the same key. An output without a player offers volume and mute; a player adds three features, so Home Assistant keeps the same entity and its settings.
 
 | Message | ID | Use |
 |---|---|---|
-| `ListEntitiesMediaPlayerResponse` | 63 | object id `announcer`, key FNV-1 of the object id, name `Announcer`, `feature_flags`, `supported_formats` |
-| `MediaPlayerStateResponse` | 64 | key, `state`, `volume` |
-| `MediaPlayerCommandRequest` | 65 | key, `has_command`/`command`, `has_media_url`/`media_url`, `has_announcement`/`announcement` |
+| `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose |
+| `MediaPlayerStateResponse` | 64 | `IDLE` or `PLAYING`, volume, mute |
+| `MediaPlayerCommandRequest` | 65 | volume, mute, stop, or one media URL with `announcement` |
 
-- With API 1.11 or later aioesphomeapi takes `feature_flags` as is (older versions derive them from `supports_pause`); the agent answers 1.12, so it sets `PLAY_MEDIA | STOP | MEDIA_ANNOUNCE` (`0x101200`). Without `PLAY_MEDIA` Home Assistant does not offer `play_media`, without `MEDIA_ANNOUNCE` it does not pass `announce`.
-- `supported_formats` lists `wav`, 48 kHz, mono, 2 bytes per sample, once for purpose default and once for announcement. Home Assistant (2024.10 or later) then sends not the source URL but a URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/…`) that transcodes to that format as a **chunked WAV with unknown sizes** (`0xFFFFFFFF` in the RIFF and data sizes, as ffmpeg writes to a pipe). The decoder accepts any 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
-- An announcement is reported as `PLAYING`, not `ANNOUNCING`: WallView saw Home Assistant 2026.11.3's ESPHome integration raise a `KeyError` on `ANNOUNCING`. Not checked against a live Home Assistant here.
-- `play_media` without `announce` is refused with a log line (only announcements are handled in this pass), as are pause, volume and mute; `STOP` stops the announcement.
+- An announcement is reported as `PLAYING`, not `ANNOUNCING`: the ESPHome integration of Home Assistant 2026.12.2 has no mapping for `ANNOUNCING`, so reading the entity's state would raise a `KeyError` (read in its source, not provoked).
+- Refused with a fixed reason: media without `announce` (music), an announcement mixed with a volume or a command, pause and other commands. After a refusal the agent sends the state again, so Home Assistant does not keep an assumed one.
+- Any authenticated API client may announce, stop and set the volume. This does not touch the voice satellite, which still has exactly one subscribed client.
 
 ## The path
 
-`MediaPlayerCommandRequest` (API thread) → the player checks the URL against the approved source → a worker thread plays the local cue to the software output and reports `PLAYING` → HTTP GET → WAV header → 4 KiB PCM blocks to the software output → the output drains at the stream's clock → `IDLE`.
+Command (API thread) → the URL is checked against the approved source → a worker thread writes a local cue and reports `PLAYING` → HTTP GET → WAV header → 4 KiB blocks → volume and mute → software output → the output plays out → `IDLE`.
 
-- **Local cue.** Every accepted announcement starts with a short cue generated in memory (880 Hz for 70 ms, then 1320 Hz for 90 ms, 48 kHz mono, −12 dBFS peak, 5 ms raised-cosine fades), before any network access, so an announcement has an audible start even when the source is slow or fails. It goes to the same software output.
-- **Software output.** It is paced: a write returns when the output's clock is within 200 ms of the end of what was written, as a device buffer would, and the end of a stream waits until the last sample's time. So `PLAYING` lasts as long as the audio would, the HTTP stream is read at the audio rate (TCP backpressure holds the rest at the source), and stop and stall behave as they will with a real device.
-- **States.** The API connection checks the player's state every 20 ms while it is subscribed and sends the latest state when it has changed; two changes within 20 ms reach Home Assistant as one (a source that fails within a few milliseconds shows only `IDLE`).
-- **One announcement at a time.** A new announcement cancels the running one (`replaced`), `STOP` cancels it (`stopped`) and the state is `IDLE` at once; at most two worker threads exist (one ending, one starting), further commands are dropped with `busy`.
+- **Local cue.** Every accepted announcement starts with a cue generated in memory (880 Hz for 70 ms, 1320 Hz for 90 ms, −12 dBFS), before the source answers, so even a slow or failing source has an audible start. Volume and mute apply to it as well.
+- **Volume and mute** are applied to the decoded samples immediately before the output, in pieces of 5 ms that each read the current level. 100 % passes them unchanged, any other level is the linear fraction truncated to 16 bits, and 0 % and mute are zeros. While something plays, a change of volume ramps over 20 ms; mute is immediate and unmute ramps. A muted announcement still runs for its whole length.
+- **Software output.** A write returns when the output's clock is within 50 ms of the end of what was written, and the end waits for the last sample. So `PLAYING` lasts as long as the audio, the stream is read at the audio rate and TCP holds the rest at the source.
+- **One at a time.** A new announcement ends the running one (`replaced`) and stop ends it (`stopped`); what was queued is discarded.
+- **Reconnection.** The announcement and the level belong to the agent, not to a connection. If Home Assistant disconnects, the announcement plays on as long as its HTTP source does; a new connection gets the current state, volume and mute first. A restarted agent is idle and resumes nothing.
 
-## Prepared recording and generated speech
+### Together with Assist
 
-The agent cannot tell a prepared file from text-to-speech, but its timing separates them. For every announcement it logs, measured from the moment the command was decoded:
+The voice input has priority, so that the agent never plays into a listening microphone:
+- a run that starts, from the console or a button, ends the announcement first (`interrupted by the voice input`);
+- while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`);
+- once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
 
-```
-announce: first block 406.2 ms after the command (cue 0.0 ms, source response 402.6 ms, decode 3.7 ms), 16000 Hz 1 ch
-```
+Announcements never start a run, and the answer of a run is not played by itself: the satellite does not advertise `SPEAKER` or `ANNOUNCE` ([voice-satellite.md](voice-satellite.md)).
 
-- `cue`: when the first block of the local cue reached the output;
-- `source response`: when the HTTP response header arrived; for TTS this is Home Assistant generating the speech (and the ffmpeg proxy starting), for a prepared recording only the connection and the file opening;
-- `decode`: from the response header to the first decoded PCM block, the agent's own share;
-- `first block`: from the command to the first decoded block of the stream.
+## Formats and Home Assistant's own conversions
+
+Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
+
+Home Assistant converts speech to **MP3 by default** before the proxy turns it into WAV, so the samples are then not those of the TTS engine: one second of 48 kHz sound arrives as 49,536 samples. `options: {preferred_format: wav}` in `tts.speak` avoids it, and one second arrives as exactly 48,000 samples.
+
+When Home Assistant cannot read the media, its proxy still answers 200 with an empty body; the agent reports `WAV header truncated`.
 
 ## Source policy and logs
 
-- `--announce-source` must be `http://`, an IPv4 or IPv6 **loopback literal**, an explicit port and a path ending in `/`, with no user, query or fragment; anything else stops the agent at start (exit 1) without echoing the value.
-- A command's URL must have the same scheme, host spelling and port and a path under that prefix; a query is allowed (Home Assistant's URLs carry a signature there). Refused: other hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
-- No redirects: a 3xx response ends the announcement (`redirect refused`) and its `Location` is not fetched. Only status 200 plays.
-- The agent never logs a URL, path, query, token or audio, only fixed reasons (`HTTP status 404`, `stream stalled`, `not a WAV stream`, …) and the timings above.
+- `--announce-source` must be `http://`, an IPv4 or IPv6 **loopback literal**, an explicit port and a path ending in `/`, with no user, query or fragment; anything else stops the agent at start without echoing the value.
+- A command's URL must have the same scheme, host spelling and port and a path under that prefix; a query is allowed. Refused: other hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
+- A 3xx response ends the announcement and its `Location` is not fetched. Only status 200 plays.
+- The agent never logs a URL, path, query, token or sample, only fixed reasons and timings.
+- **What this does not limit:** the policy covers what the agent fetches. Home Assistant fetches the media a user or automation names before its proxy passes it on, so who may call `play_media`, and with what, is Home Assistant's decision.
+
+For each announcement the agent logs the times since the command was decoded: `cue` (first block of the cue at the output), `source response` (HTTP response header; for speech this is mostly its generation), `decode` (from there to the first decoded block) and `first block` (their sum).
 
 ## Limits
 
@@ -66,46 +78,71 @@ announce: first block 406.2 ms after the command (cue 0.0 ms, source response 40
 | stall | 5 s without a byte once the body has started |
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
-| memory per announcement | one 4 KiB PCM block, one 1 KiB read buffer, the cue (15 KiB, shared) |
+| memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
+| concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
 | cancellation | checked every 50 ms while reading and every 10 ms while the output waits |
 
 `Content-Length` and `Transfer-Encoding: chunked` together, two different lengths, another transfer coding or a chunk not followed by CRLF end the announcement with an error; a body shorter than its length or a chunked body without its last chunk ends as `stream ended early` after the audio received; a body without length or chunking is read to the close.
 
 ## Tests
 
-`cargo test --features announce` (42 tests, 21 new for this; `cargo test` without the feature runs the 21 old ones unchanged):
-- WAV: byte-by-byte input, unknown and known sizes, trailing partial frame, `LIST` chunks, extensible PCM, refused formats (MP3, AVI, float, 24-bit, 3 channels, 4 kHz and 192 kHz, data before fmt), every truncation of the header, the header limit, 64 MiB through one 4 KiB block;
-- HTTP: the source policy, chunked bodies split at awkward places, length, read-to-close, short bodies, redirect, 404, malformed heads, the header limit, the response and stall limits, connection refused, cancel during a stalled read;
-- player: the first block reaches the output while the source still holds the rest, response time kept apart from decoding, stop and replace within 200 ms, four failures each followed by a good announcement, a body that ends early, a stall, refused URLs open no connection, the worker bound, the software output's pacing and cancel;
-- media player: commands decoded from bytes that aioesphomeapi's own protobuf encodes, the entity and state encoding.
+All audio is synthetic, and both scripts compare every captured sample with the expected tone at the expected level.
 
-`tools/announce-check.py BINARY [--default-binary BINARY] [--runs N]` runs the agent against aioesphomeapi and a local HTTP test source on loopback serving synthetic tones only:
-- the default build refuses `--announce-source` and lists no media player; bad sources stop a feature build at start;
-- the entity, its features and formats; the state starts `IDLE`;
-- prepared recording (`Content-Length`, 2 s at 48 kHz): the source holds the body after 8 KiB until the agent has logged its first block; the API answers `DeviceInfoRequest` within 100 ms while it plays; it finishes with exactly 2.00 s of stream audio;
-- generated speech (400 ms before the response, then chunked, unknown sizes, 16 kHz, 1 s delivered at real time): response time ≥ 400 ms, finishes with 1.00 s;
-- an endless chunked stream for 6 s: RSS steady (1744 → 1408 KiB), the source's lead over the output bounded by socket buffers, the output's audio matches wall time; `STOP` gives `IDLE` within 2 ms and the source sees the connection close;
-- a new announcement replaces a running one, which ends as `replaced`; the new one plays to its end;
-- 404, redirect (not followed), MP3, 24-bit WAV and a stall (5.17 s) each end `IDLE`, each followed by an announcement that plays;
-- six unapproved URLs (other port, other prefix, `localhost`, `https`, `..`, user info with the token): no request reaches the source and no state changes; `play_media` without `announce` is refused;
-- neither the token, nor `http://`, `/announce/` or `localhost` appear in the agent's log.
+`cargo test -p opendot-agent --features announce` covers the WAV and HTTP parsers and their limits, the source policy, the scaled samples, changes of level, stop and replacement, failures, the voice input's priority, the media player messages encoded by aioesphomeapi, and the refused options.
 
-Results on 2026-12-19, macOS arm64 host, release build, aioesphomeapi 46.35.1, 10 runs each, median [range], milliseconds:
+### The API client
+
+```sh
+cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
+cargo build --locked -p opendot-agent --features announce
+python -I tools/announce-check.py target/debug/opendot-agent --default-build ./default-agent
+```
+
+It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks Noise to the agent. It checks:
+- the refused options of both builds, the entity, its features and the first state;
+- exact samples at 100, 50, 7 and 0 % and muted, of a prepared recording and of a generated, chunked stream;
+- changes of volume and mute in a running stream: exact before, exact again at most 20 ms later;
+- an endless stream: real time, steady memory, stop; replacement by a new announcement;
+- a cut body, a stall, a reset, 404, a redirect, no WAV and 24-bit WAV, each followed by an announcement that plays;
+- unapproved URLs and music: no request reaches the source;
+- the voice input: interruption, refusal, the STT stream unchanged and a single voice client;
+- a reconnection in the middle without a lost sample, and no URL, path, token or key in the log.
+
+### Home Assistant itself
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features announce --target x86_64-unknown-linux-gnu
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent announcements
+```
+
+This is the isolated Home Assistant of [voice-satellite.md](voice-satellite.md#real-home-assistant-core): the official 2026.12.2 image in an `--internal` Docker network with no route out, no capabilities and no published port. With `HA_IMAGE=IMAGE_ID HA_PULL=never` it uses only an image that is already there. The test TTS engine returns a 48 kHz tone for the message `tone FREQUENCY SECONDS`. The agent is approved for Home Assistant's ffmpeg proxy on loopback and nothing else.
+
+The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source, the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech, `media_stop`, music and unreadable media, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
+
+## Results
+
+2026-12-19, x86_64 Linux container, one shared core at the lowest priority:
+
+| Check | Result |
+|---|---|
+| `announce-check.py`, debug build, with `--default-build` | PASS, 161 checks |
+| `announce-check.py --runs 10`, release build, without it | PASS, 239 checks |
+| `ha-core-check.sh … announcements` | PASS, 158 checks, twice |
+| `ha-core-check.sh … synthetic`, the same agent | PASS, 169 checks |
+
+In the release run volume changes were exact again after 20.0 ms and mute at once, both starting with the next captured samples; the output kept real time (1.000), resident memory stayed at 2.8 MiB, and stop was reported after 3 ms. Times in milliseconds, median [range] of 10:
 
 | Source | cue | source response | decode | first block | `PLAYING` at the client |
 |---|---|---|---|---|---|
-| prepared recording | 0.1 [0.0–0.3] | 0.7 [0.5–1.5] | 0.0 [0.0–0.1] | 0.7 [0.5–1.5] | 22.0 [21.1–23.8] |
-| generated speech (400 ms) | 0.0 [0.0–0.1] | 402.6 [400.7–404.4] | 3.7 [3.6–4.2] | 406.2 [404.7–408.0] | 22.2 [20.7–23.7] |
+| prepared recording | 0.1 [0.1–0.1] | 0.6 [0.4–3.8] | 0.0 [0.0–3.8] | 0.6 [0.5–4.2] | 2.8 [2.6–6.0] |
+| generated speech (400 ms) | 0.1 [0.1–0.1] | 401.3 [400.6–401.7] | 0.0 [0.0–0.1] | 401.3 [400.6–401.7] | 2.6 [2.6–3.7] |
 
-`PLAYING` at the client is the time from `media_player_command` to the state message in aioesphomeapi; about 20 ms of it is the state check interval. The 3.7 ms decode for generated speech is the test source sending the WAV header and the first audio as separate chunks. A debug build gives 3.6 ms and 408 ms first block. These are host numbers: the Echo's CPU and Wi-Fi are not measured.
+With Home Assistant the first decoded block came 35–52 ms after the command (debug build); nearly all of it is ffmpeg starting in its proxy. These are host numbers: the Echo's CPU and Wi-Fi are not measured.
 
-The script ran with 84 checks (`--runs 10`) and passed; `tools/ha-api-check.py` passes unchanged (88 checks) against both the default build and a feature build without `--announce-source`.
+## Not done
 
-## Not done, and what the next step needs
-
-- An audio device: the software output is the seam (`announce::Sink`) for an ALSA output once S45audio and the speaker path (audio-output branch) are ready; volume, mute and a real buffer-fill measurement come with it.
-- A live Home Assistant: its proxy URLs point at Home Assistant's own address, which the loopback-only policy refuses. Playing from Home Assistant needs an approved Home Assistant origin (and `https` with certificate checks if its URL is `https`), and encryption, since the API then listens on the LAN.
-- Whether `tts.speak` and `assist_satellite.announce` pass `announce: true` to this entity, and the `ANNOUNCING` `KeyError`, are not verified against Home Assistant here.
-- Music (non-announcement `play_media`), pause and resume, and announcements over music.
-- CI does not build the feature yet; `cargo test --features announce` and `tools/announce-check.py` are run by hand.
-- The Noise transport is not exercised by `announce-check.py`; the media player messages travel over the same `send` path as the other messages.
+- A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
+- A Home Assistant on another machine: the loopback-only policy refuses its address. Playing from it needs an approved LAN origin, and certificate checks if it uses `https`.
+- `assist_satellite.announce`, continued conversation and playing the answer of an Assist run.
+- Music, pause and resume, and announcements over music.
+- CI does not run the two scripts.

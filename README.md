@@ -22,7 +22,9 @@ audio and opens no microphone or speaker
 ([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
 by default feeds it from the microphone pipeline with simulated frames
 ([docs/voice-input.md](docs/voice-input.md)), and another adds simulated buttons,
-mute switch and LED ring ([docs/voice-peripherals.md](docs/voice-peripherals.md)).
+mute switch and LED ring ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third
+plays Home Assistant's announcements to a software output that makes no sound
+([docs/announcements.md](docs/announcements.md)).
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 
