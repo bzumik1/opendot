@@ -257,6 +257,16 @@ verdict() {
 	[ "$1" = 0 ] || cat "$T/log" "$T/events" "$T/out"
 }
 
+expect_test() {
+	msg=$1
+	shift
+	if test "$@"; then
+		verdict 0 "$msg"
+	else
+		verdict 1 "$msg"
+	fi
+}
+
 boots() {
 	run
 	want="read if=/dev/ubiblock0_$2
@@ -447,13 +457,15 @@ ca_case() {
 	cat "$T/nand/api.fixture" > "$D/api.key"
 	ca_fixture "$3"
 	cat "$T/nand/ca.fixture" > "$D/ha-ca.pem"
+	chmod 0755 "$D"
+	chmod 0644 "$D/ha-ca.pem"
 	eval "$4"
 	[ "$1" = a ] && vol=4 || vol=5
 	boots "$2" "$vol"
 }
 
 ca_quiet() {
-	left=$(ls -A "$T/newroot/etc/opendot" | grep -c '^ha-ca\.pem\.')
+	left=$(find "$T/newroot/etc/opendot" -maxdepth 1 -name 'ha-ca.pem.*' | grep -c .)
 	[ "$left" = 0 ] && ! grep -qF "$CA_MARK" "$T/log" "$T/events" "$T/out"
 	verdict $? "no CA temporary file is left and no CA contents reach the log, the events or the output, $1"
 }
@@ -537,8 +549,7 @@ ca_tests() {
 	ca_ignored "131072 bytes"
 	ca_case b "a CA bundle without an API key" 1500 'rm $D/api.key'
 	ca_imported "no API key"
-	[ ! -e "$T/newroot/etc/opendot/api.key" ]
-	verdict $? "no API key appears from a CA bundle alone"
+	expect_test "no API key appears from a CA bundle alone" ! -e "$T/newroot/etc/opendot/api.key"
 	ca_case b "no CA bundle" 1500 'rm $D/ha-ca.pem'
 	ca_ignored "no file"
 	ca_case b "an empty CA bundle" 1500 ': > $D/ha-ca.pem'
@@ -565,52 +576,42 @@ ca_tests() {
 	ca_case b "a CA copy that fails after a few bytes" 1500 ': > $T/nand/ca_copy_fails'
 	grep -q '^copy ' "$T/events" && grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
 	verdict $? "the failed CA copy was attempted and is logged as not copied"
-	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ]
-	verdict $? "no CA bundle is left after the failed copy"
+	expect_test "no CA bundle is left after the failed copy" ! -e "$T/newroot/etc/opendot/ha-ca.pem"
 	ca_quiet "the copy fails halfway"
 	ca_api_intact "the copy fails halfway"
 
 	ca_case b "a CA bundle that replaces one the image ships" 1500 'echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
 	ca_imported "over a file in the image"
 	ca_case b "an image CA bundle and no CA bundle in userdata" 1500 'rm $D/ha-ca.pem; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
-	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
-	verdict $? "the CA bundle of the image is kept when userdata has none"
+	expect_test "the CA bundle of the image is kept when userdata has none" "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old
 	ca_case b "an image that ships a CA bundle as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
 	ca_imported "over a link in the image"
-	[ ! -e "$T/newroot/target" ]
-	verdict $? "the target of the link in the image is not written"
+	expect_test "the target of the link in the image is not written" ! -e "$T/newroot/target"
 	ca_case b "an image that ships the CA temporary name as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
 	ca_imported "over a temporary link in the image"
-	[ ! -e "$T/newroot/target" ]
-	verdict $? "the target of the temporary link in the image is not written"
+	expect_test "the target of the temporary link in the image is not written" ! -e "$T/newroot/target"
 	ca_case b "an image that ships a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem; echo keep > /newroot/etc/opendot/ha-ca.pem/inner" > $T/nand/at_overlay'
 	ca_rejected "over a folder in the image"
 	ca_dir_kept "$T/newroot/etc/opendot/ha-ca.pem" "the folder where the CA bundle goes"
 	ca_case b "an image that ships a link to a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot /newroot/realdir; echo keep > /newroot/realdir/inner; ln -s /newroot/realdir /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
 	ca_rejected "over a link to a folder in the image"
 	ca_dir_kept "$T/newroot/realdir" "the folder the CA link points to"
-	[ -L "$T/newroot/etc/opendot/ha-ca.pem" ]
-	verdict $? "the link to a folder is not replaced"
+	expect_test "the link to a folder is not replaced" -L "$T/newroot/etc/opendot/ha-ca.pem"
 	ca_case b "an image that ships a link to a file where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
 	ca_imported "over a link to a file in the image"
-	[ "$(cat "$T/newroot/target")" = keep ]
-	verdict $? "the file the CA link points to is not written"
+	expect_test "the file the CA link points to is not written" "$(cat "$T/newroot/target")" = keep
 	ca_case b "an image that ships a dangling link where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
 	ca_imported "over a dangling link in the image"
-	[ ! -e "$T/newroot/nowhere" ] && [ ! -L "$T/newroot/nowhere" ]
-	verdict $? "the target of the dangling link is not created"
+	expect_test "the target of the dangling link is not created" -z "$(find "$T/newroot/nowhere" -maxdepth 0 2>/dev/null)"
 	ca_case b "an image that ships the CA temporary name as a link to a file" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
 	ca_imported "over a temporary link to a file in the image"
-	[ "$(cat "$T/newroot/target")" = keep ]
-	verdict $? "the file the temporary link points to is not written"
+	expect_test "the file the temporary link points to is not written" "$(cat "$T/newroot/target")" = keep
 	ca_case b "an image that ships the CA temporary name as a dangling link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
 	ca_imported "over a temporary dangling link in the image"
-	[ ! -e "$T/newroot/nowhere" ] && [ ! -L "$T/newroot/nowhere" ]
-	verdict $? "the target of the temporary dangling link is not created"
+	expect_test "the target of the temporary dangling link is not created" -z "$(find "$T/newroot/nowhere" -maxdepth 0 2>/dev/null)"
 	ca_case b "an image that ships the CA probe name as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.probe" > $T/nand/at_overlay'
 	ca_imported "over a probe link in the image"
-	[ "$(cat "$T/newroot/target")" = keep ]
-	verdict $? "the file the probe link points to is not written"
+	expect_test "the file the probe link points to is not written" "$(cat "$T/newroot/target")" = keep
 	for name in new probe; do
 		ca_case b "an image that ships a folder named like the CA $name file" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem.'$name'; echo keep > /newroot/etc/opendot/ha-ca.pem.'$name'/inner" > $T/nand/at_overlay'
 		ca_rejected "a folder where the $name file goes"
@@ -636,11 +637,9 @@ ca_tests() {
 		ca_imported "folder mode $mode"
 	done
 	ca_case b "a writable CA bundle and one the image ships" 1500 'chmod 664 $D/ha-ca.pem; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
-	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
-	verdict $? "the CA bundle of the image is kept when the one in userdata is writable"
+	expect_test "the CA bundle of the image is kept when the one in userdata is writable" "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old
 	ca_case b "a writable CA folder and a CA bundle the image ships" 1500 'chmod 777 $D; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
-	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
-	verdict $? "the CA bundle of the image is kept when the folder in userdata is writable"
+	expect_test "the CA bundle of the image is kept when the folder in userdata is writable" "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old
 
 	ca_case b "a permission check that fails" 1500 ': > $T/nand/find_fails'
 	ca_rejected "find fails"
@@ -652,8 +651,7 @@ ca_tests() {
 	ca_case b "a rename that fails" 1500 ': > $T/nand/ca_rename_fails'
 	grep -q '^rename ' "$T/events" && grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
 	verdict $? "the failed CA rename was attempted and is logged as not copied"
-	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ]
-	verdict $? "no CA bundle is left after the failed rename"
+	expect_test "no CA bundle is left after the failed rename" ! -e "$T/newroot/etc/opendot/ha-ca.pem"
 	ca_quiet "the rename fails"
 	ca_api_intact "the rename fails"
 	ca_case b "a failed rename over a bundle the image ships" 1500 ': > $T/nand/ca_rename_fails; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
@@ -759,10 +757,9 @@ init_tests() {
 	done
 	stuck sys 1; : > "$T/nand/no_proc"; refuses_move sys 2 "and /proc does not mount again"
 	case_tree b 1; boots "slot b, moving /proc, /sys and /dev" 5
-	[ "$(grep '^mount --move ' "$T/events")" = "mount --move /proc /newroot/proc
+	expect_test "moves /proc, /sys and /dev in this order" "$(grep '^mount --move ' "$T/events")" = "mount --move /proc /newroot/proc
 mount --move /sys /newroot/sys
-mount --move /dev /newroot/dev" ]
-	verdict $? "moves /proc, /sys and /dev in this order"
+mount --move /dev /newroot/dev"
 	real_move
 	case_tree b 1; : > "$T/nand/no_watchdog"; refuses "a supervisor that does not start" "supervisor did not start"
 	case_tree b 1; rm "$T/proc/sysrq-trigger"; mkdir "$T/proc/sysrq-trigger"; echo 1 > "$VOL/corrupted"; : > "$T/nand/feeder"; run
