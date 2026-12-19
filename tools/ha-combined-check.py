@@ -272,12 +272,29 @@ async def stop_in_answer(session):
     label = "SIGTERM during a spoken answer"
     say(f"-- {label}")
     await panels.begin(agent, assist)
+    initial = len(media.requests)
+    assist.event("VOICE_ASSISTANT_TTS_END", {"url": media.url("short")})
+    await assist.client.device_info()
+    await assist.received(len(assist.frames) + 5)
+    check(len(media.requests) == initial and not agent.capture.size, f"{label}: an answer without TTS start leaves the microphone streaming")
     assist.event("VOICE_ASSISTANT_STT_VAD_END")
+    assist.event("VOICE_ASSISTANT_TTS_END", {"url": media.url("short")})
     await panels.silent(agent, assist, "end of speech")
+    check(len(media.requests) == initial and not agent.capture.size, f"{label}: an answer without TTS start after VAD fetches nothing")
     since = len(LOG)
+    assist.event("VOICE_ASSISTANT_TTS_START")
     assist.event("VOICE_ASSISTANT_TTS_END", {"url": media.url("endless")})
     await session.until(lambda: session.playing and agent.capture.size > audio.RATE, f"{label}: the answer reaches the software output")
     check(any("answer playing" in line for line in LOG[since:]) and not assist.finished, f"{label}: the answer plays and is not reported yet")
+    for event in ("VOICE_ASSISTANT_TTS_END", "VOICE_ASSISTANT_TTS_START", "VOICE_ASSISTANT_TTS_END"):
+        assist.event(event, {"url": media.url("short")} if event.endswith("_END") else None)
+    await assist.client.device_info()
+    position = agent.capture.size
+    await session.until(lambda: agent.capture.size > position + audio.RATE // 2, f"{label}: the original answer continues")
+    check(
+        media.requests[initial:] == ["endless"] and session.playing and not assist.finished,
+        f"{label}: repeated speech events cannot replace or restart the answer",
+    )
     mark, requests, count = len(LOG), len(media.requests), len(assist.frames)
     ending = asyncio.create_task(session.end(signal.SIGTERM))
     await session.until(lambda: any("announce: ended (stopped)" in line for line in LOG[mark:]), f"{label}: the answer is stopped, not finished")

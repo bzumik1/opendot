@@ -346,6 +346,13 @@ struct Ring {
     checked: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tts {
+    Waiting,
+    Started,
+    Ended,
+}
+
 struct Inner {
     next_id: u64,
     epoch: u64,
@@ -363,6 +370,7 @@ struct Inner {
     source: Option<Box<dyn AudioSource>>,
     capture: Capture,
     responding: bool,
+    tts: Tts,
     #[cfg(feature = "announce")]
     speech: Option<Speech>,
     unanswered: bool,
@@ -687,6 +695,7 @@ impl Voice {
                 source: None,
                 capture: Capture::Waiting,
                 responding: false,
+                tts: Tts::Waiting,
                 #[cfg(feature = "announce")]
                 speech: None,
                 unanswered: false,
@@ -1355,7 +1364,7 @@ impl Voice {
         }
     }
 
-    fn event(&self, id: u64, kind: u64) {
+    fn event(&self, id: u64, kind: u64) -> bool {
         let mut inner = self.lock();
         if !inner.owned_by(id)
             || matches!(
@@ -1363,7 +1372,13 @@ impl Voice {
                 Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. }
             )
         {
-            return;
+            return false;
+        }
+        match kind {
+            EVENT_TTS_START if inner.tts == Tts::Waiting => inner.tts = Tts::Started,
+            EVENT_TTS_END if inner.tts == Tts::Started => inner.tts = Tts::Ended,
+            EVENT_TTS_START | EVENT_TTS_END => return false,
+            _ => {}
         }
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
         if kind == EVENT_RUN_START {
@@ -1394,8 +1409,7 @@ impl Voice {
             }
             (EVENT_ERROR, _) => inner.abort("the client reported an error"),
             (
-                EVENT_STT_VAD_END | EVENT_STT_END | EVENT_INTENT_START | EVENT_TTS_START
-                | EVENT_TTS_END,
+                EVENT_STT_VAD_END | EVENT_STT_END | EVENT_INTENT_START | EVENT_TTS_START,
                 Phase::Requested { .. } | Phase::Streaming { .. },
             ) => {
                 let deadline = Instant::now() + self.timing.end;
@@ -1407,6 +1421,7 @@ impl Voice {
         if kind == EVENT_ERROR {
             self.hush(&inner);
         }
+        true
     }
 
     pub fn step(&self, id: u64, outlet: &mut dyn Outlet) -> io::Result<Wait> {
@@ -1521,6 +1536,7 @@ impl Voice {
                     inner.unanswered = true;
                     inner.ended = false;
                     inner.started = false;
+                    inner.tts = Tts::Waiting;
                     inner.phase = Phase::Requested {
                         deadline: now + self.timing.response,
                     };
@@ -1701,7 +1717,9 @@ impl Link<'_> {
             }
             EVENT_RESPONSE => {
                 let [event] = numbers(payload, [1])?;
-                self.voice.event(self.id, event);
+                if !self.voice.event(self.id, event) {
+                    return Ok(None);
+                }
                 #[cfg(feature = "announce")]
                 if event == EVENT_TTS_END {
                     self.voice.answer(self.id, payload, self.order())?;

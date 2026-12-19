@@ -110,7 +110,7 @@ With an output and a source the agent also plays what the voice satellite is giv
 - **Message 120 is the end of the sound.** It is sent once, when the output has played the last sample, with `success` true. After a failure, a refusal, a stop, a new run or a replacement `success` is false, and the output is silent by then. It also waits for the end of the run; only the report of an announcement does not, because Home Assistant has already cancelled that run.
 - **A new run** ends the sound, and its request is sent only after the output is silent and message 120 is out. So the microphone and the output are never open together.
 - **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, also while its source has not answered yet. `mute on` is about the microphone and lets an answer finish; the mute of the output lets it run in silence.
-- **An answer that comes after its run was aborted** is ignored.
+- **An answer that comes after its run was aborted** is ignored while the run drains. The player accepts at most one answer per request, from the first `TTS_END` after `TTS_START`. See [speech event ordering and limits](voice-satellite.md#the-end-of-a-spoken-answer).
 - **An announcement ends an open run.** If it replaces a playing sound, there is one message 120 for both: Home Assistant takes the next one that arrives as the end of the announcement, whichever sound it was for.
 - **Refused**: a conversation after the announcement (`START_CONVERSATION` is not advertised) and an announcement without audio. An announcement from a client that is not the voice client is answered as not played.
 - The log says `answer playing`, `answer reported as played` or `not played`, and the same for an announcement.
@@ -344,6 +344,8 @@ The script calls Home Assistant's own actions and compares its entity and the ca
 | `announce-https-check.py`, static debug build | PASS, 32 checks, 40 times in a row, also with four busy processes on its core |
 | `announce-check.py --runs 1` with the `announce-https` build | PASS |
 | spoken answers, HTTPS, sensors, service and the orderly stop joined, debug build with every feature, aioesphomeapi 46.34.0 | PASS: 221 unit tests, `ha-combined-check.py` 197 checks, `announce-check.py` 161, `announce-https-check.py` 32 |
+
+The speech event ordering change was checked separately with a static x86-64 release agent with all features. Home Assistant Core 2026.12.2 passed all 261 checks in `ha-core-answer-check.py` with a test speech engine, software output and only loopback. The combined check with aioesphomeapi 46.30.0 passed 208 checks across synthetic and simulated UL9 input. It sends an unmatched end both during capture and after voice activity detection ends. Neither fetches audio. Repeated speech events during playback leave the original stream running with just one request to the media server. Shutdown reports the interruption once.
 
 The Home Assistant rows in this table predate the integration with sensors and the service. See [output health](#output-health) for the later checks with the integrated agent. The aarch64 run is from before the spoken answers were joined too. The clock at 1970 was a preloaded library that moves `clock_gettime`, `gettimeofday` and `time` for the test process, not a changed system clock.
 
