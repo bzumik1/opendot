@@ -24,6 +24,13 @@ jobs:
           cargo test --locked --lib --test scrub
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
+      - name: Compile the paired UBI guest and check its network fixtures
+        working-directory: bootctl-ubi/pair
+        run: |
+          sh ../lab/extract-transfer.sh ../.. --head
+          cargo fmt --all --check
+          cargo clippy --locked --test guest -- -D warnings
+          cargo test --locked --test netcheck
       - name: Agent service and key tool
         run: |
           sh tools/test-agent-service.sh

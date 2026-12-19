@@ -21,7 +21,7 @@ use crate::spec::{Shape, Spec};
 use crate::trust::{bench, keys, signed};
 use crate::volumes::{Part, announce, measure, open_volume, start_update};
 use crate::wire::{Fault, Stage, Wire};
-use bootctl_ubi::maintenance::{Fit, poll};
+use bootctl_ubi::maintenance::{Fit, TimeSample, poll};
 use bootctl_ubi::scrub::{WEEK, read_pair};
 use bootctl_ubi::{UbiError, UbiStore};
 
@@ -888,6 +888,14 @@ fn fit_plan(packages: [Package; 2]) -> [Fit; 2] {
     })
 }
 
+fn sample(current: &bootctl::RunningSystem) -> TimeSample {
+    TimeSample {
+        boot_id: *current.boot_id(),
+        epoch_seconds: 1_797_638_400,
+        uptime: Duration::ZERO,
+    }
+}
+
 fn interruption_time() -> Duration {
     WEEK * 3 + Duration::from_secs(3600)
 }
@@ -904,6 +912,7 @@ pub fn interrupt_scrub() -> ! {
     );
     let result = poll(
         &schedule_dir(slot),
+        Some(sample(&current)),
         interruption_time(),
         &current,
         fits,
@@ -930,9 +939,28 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     let device = rig.power_on();
     let current = device.running().unwrap();
     let no_read = || -> std::io::Result<[fs::File; 2]> { panic!("unexpected FIT open") };
-    let blocked = poll(&dir, Duration::ZERO, &current, fits, no_read).unwrap_err();
+    let clock = sample(&current);
+    let sampled = Some(clock);
+    let blocked = poll(&dir, sampled, Duration::ZERO, &current, fits, no_read).unwrap_err();
     assert_eq!(blocked.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let mut stale_clock = clock;
+    stale_clock.boot_id[0] ^= 1;
+    for (time, kind) in [
+        (None, std::io::ErrorKind::NotConnected),
+        (Some(stale_clock), std::io::ErrorKind::InvalidInput),
+        (
+            Some(TimeSample {
+                epoch_seconds: 0,
+                ..clock
+            }),
+            std::io::ErrorKind::InvalidInput,
+        ),
+    ] {
+        let err = poll(&dir, time, Duration::ZERO, &current, fits, no_read).unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
     drop(device);
     let mut trial = *current.boot();
     trial.trial = true;
@@ -943,27 +971,35 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     wrong[usize::from(rig.target.index())].build.system.sha256[0] ^= 1;
     for (boot, offered) in [(trial, fits), (stale, fits), (*current.boot(), wrong)] {
         let invalid = crate::common::running_as(&boot, current.boot_id(), current.build());
-        let err = poll(&dir, Duration::ZERO, &invalid, offered, no_read).unwrap_err();
+        let err = poll(&dir, sampled, Duration::ZERO, &invalid, offered, no_read).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
-    let scheduled = |at, due| {
+    let open_checked = || -> std::io::Result<[fs::File; 2]> {
+        assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
+        let busy =
+            bootctl_ubi::scrub::poll_saved(&dir, Duration::ZERO, || panic!("overlapping poll"))
+                .unwrap_err();
+        assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+        let fit = |slot| {
+            let id = Part::Fit.id(slot);
+            for name in ["upd_marker", "corrupted"] {
+                assert_eq!(crate::volumes::attribute(id, name)?, "0");
+            }
+            open_volume(slot, Part::Fit, false)
+        };
+        Ok([fit(Slot::A)?, fit(Slot::B)?])
+    };
+    let check = |system: &bootctl::RunningSystem, time: TimeSample, uptime, due| {
         let mut opened = false;
-        let result = poll(&dir, at, &current, fits, || {
-            assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
+        let result = poll(&dir, Some(time), uptime, system, fits, || {
             opened = true;
-            let fit = |slot| {
-                let id = Part::Fit.id(slot);
-                for name in ["upd_marker", "corrupted"] {
-                    assert_eq!(crate::volumes::attribute(id, name)?, "0");
-                }
-                open_volume(slot, Part::Fit, false)
-            };
-            Ok([fit(Slot::A)?, fit(Slot::B)?])
+            open_checked()
         });
         assert_eq!(opened, due, "{result:?}");
         result
     };
+    let scheduled = |at, due| check(&current, clock, at, due);
     rig.freeze();
     let before = Flash::scan();
     let blocks = fit_blocks(&before);
@@ -1052,20 +1088,34 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert!(!scheduled(interrupted + Duration::from_secs(3599), false).unwrap());
     let recovered = interrupted + Duration::from_secs(3600);
     assert!(scheduled(recovered, true).unwrap());
+    let state = || fs::read(dir.join("weekly")).unwrap();
+    let saved = state();
+    let next_boot =
+        crate::common::running_as(current.boot(), &stale_clock.boot_id, current.build());
+    let reboot_sample = |seconds| TimeSample {
+        epoch_seconds: clock.epoch_seconds + seconds,
+        ..sample(&next_boot)
+    };
+    let reboot_poll = |seconds, due| check(&next_boot, reboot_sample(seconds), Duration::ZERO, due);
+    let seconds = u32::try_from(recovered.as_secs()).unwrap();
+    assert_eq!(
+        reboot_poll(seconds - 1, false).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let due = seconds + u32::try_from(WEEK.as_secs()).unwrap();
+    assert!(!reboot_poll(due - 1, false).unwrap());
+    assert_eq!(state(), saved);
+    assert!(reboot_poll(due, true).unwrap());
+    assert_ne!(state(), saved);
+    assert!(!reboot_poll(due, false).unwrap());
     let mut mismatch = fits;
     mismatch[usize::from(rig.target.index())].build.fit_sha256[31] ^= 1;
-    let mismatch_at = recovered + WEEK;
-    let error = poll(&dir, mismatch_at, &current, mismatch, || {
-        Ok([
-            open_volume(Slot::A, Part::Fit, false)?,
-            open_volume(Slot::B, Part::Fit, false)?,
-        ])
-    })
-    .unwrap_err();
+    let fresh = reboot_sample(due);
+    let error = poll(&dir, Some(fresh), WEEK, &next_boot, mismatch, open_checked).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "boot payload mismatch");
-    assert!(!scheduled(mismatch_at + Duration::from_secs(3599), false).unwrap());
-    assert!(scheduled(mismatch_at + Duration::from_secs(3600), true).unwrap());
+    assert!(!check(&next_boot, fresh, WEEK + Duration::from_secs(3599), false).unwrap());
+    assert!(check(&next_boot, fresh, WEEK + Duration::from_secs(3600), true).unwrap());
     untouched(&after, "the scrubbed blocks moved again");
     let dev = rig.power_on();
     assert_eq!(running(&dev), rig.target.other());
@@ -1093,7 +1143,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=4"
     )
 }
 

@@ -33,7 +33,7 @@ When a pass is due, both record copies must be valid and byte-identical. Both sl
 
 The caller provides a private, stable directory and time on a common scale across restarts. Each checkpoint is 44 bytes with a version, timestamps and CRC-32. The scheduler writes a temporary file, syncs it, replaces the previous file and syncs the directory. It saves the attempt before opening FITs. An interrupted or failed pass leaves an hour before retry. A successful pass leaves seven days. A failed final directory sync can return an error after the new file is visible. Invalid state or time earlier than the last saved event stops the scan. A missing file starts a new schedule.
 
-The schedule does not authenticate approvals. The caller must enforce trust and exclude directory replacement. The checksum detects accidental damage. Production still needs reliable time, a persistent state location, service coordination, reporting and approval of writable storage. The guest uses tmpfs. The tests demonstrate recovery from process death within one boot, without establishing persistence across power loss.
+The schedule does not authenticate approvals. The caller must enforce trust and supply the intended directory on every poll. The checksum detects accidental damage. Production still needs reliable time, a persistent state location, service coordination, reporting and approval of writable storage. The guest uses tmpfs. The tests demonstrate recovery from process death within one boot, without establishing persistence across power loss.
 
 ### Additional checks
 
@@ -45,6 +45,23 @@ Three ARM64 guest runs used the original kernel and payloads and guest init SHA-
 - The library and schedule suites passed 19 tests on x86-64 and 19 under ARM64 user emulation. The latter uses `OPENDOT_SCRUB_TEST_RUNNER=qemu-aarch64` to launch the child on hosts without transparent binary format support. The pair guest also passed twelve host network fixture tests. Clippy passed with warnings denied for the library, schedule tests and ARM64 pair guest.
 
 The replay below uses the version in the checkout. The original guest init hash at the end of this page belongs to `fcbce3c`.
+
+## Boot time and checkpoint ownership
+
+The current `maintenance::poll` takes a time sample and current uptime. The caller supplies the running system's boot ID, UTC seconds from a trusted source and the uptime when that sample arrived. The current and sample uptimes must use the same boot clock. The scheduler adds elapsed uptime to the UTC sample. It never sets the system clock. It rejects missing time, a different boot ID, pre-December 2026 time, uptime before the sample and overflow of the unsigned 32-bit epoch. The lower bound follows the [agent time policy](announcements.md). These checks precede any UBI reservation. After that, a saved checkpoint still rejects a clock that moved backwards.
+
+The guest **simulates** this input. The boot ID identifies the sample's lifetime. It cannot authenticate the time source or detect a plausible but incorrect forward jump. There is no connection from Home Assistant to this scheduler. A production caller must obtain a fresh trusted sample for the current boot and report unavailable time. Bare uptime and the board's unsynchronised wall clock are unsuitable.
+
+The directory lock introduced at `303c2bf` covers loading the schedule, scanning and saving. A second cooperating poll returns `WouldBlock` even if it would otherwise skip the scan. All file operations use the locked directory descriptor. Renaming that directory cannot redirect a pending save to its replacement. A later poll opens its path anew, so the owner must still protect the parent directory. The kernel releases the lock on process exit. Older binaries ignore advisory locks.
+
+### Verification with the boot clock
+
+- The library and schedule passed 25 tests on the host and 25 under ARM64 user emulation. The tests include directory replacement, lock contention across processes, clock bounds and recovery after process death.
+- In the ARM64 NAND guest, both slot selections rejected missing time, an epoch of zero and a sample from another boot while the updater held the reservation. The guest also checked that a simultaneous schedule poll and a second UBI writer were refused during a scan.
+- With a simulated new boot ID and uptime reset to zero, a sample one second behind the saved success failed. A poll one second before the weekly deadline skipped the read. The exact deadline ran it once. A duplicate poll skipped it. Both slots then exercised the digest failure and hourly retry with the new time sample.
+- The guest init SHA-256 was `a6e60883352b780f4cf34837800cbf637f3315138e208e82a642dd2fa11e1dbe`. The two groups `watch,scrub` and the separate `scrub` run each verified 176 relocations. The kernel stayed up during the simulated boot changes.
+
+CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction still uses the original revision for replay. CI does not run the NAND guest.
 
 ## Replay
 

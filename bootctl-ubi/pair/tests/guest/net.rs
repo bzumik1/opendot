@@ -13,21 +13,33 @@ pub fn require_only_loopback(sys: &Path) -> Result<(), String> {
     }
     names.sort();
     if names != ["lo"] {
-        return Err(format!("network interfaces {names:?}, not exactly [\"lo\"]"));
+        return Err(format!(
+            "network interfaces {names:?}, not exactly [\"lo\"]"
+        ));
     }
     let lo = class.join("lo");
-    let kind = fs::read_to_string(lo.join("type")).map_err(|e| format!("{}/type: {e}", lo.display()))?;
+    let kind =
+        fs::read_to_string(lo.join("type")).map_err(|e| format!("{}/type: {e}", lo.display()))?;
     if kind.trim_end_matches('\n') != ARPHRD_LOOPBACK {
-        return Err(format!("{}/type is {kind:?}, not {ARPHRD_LOOPBACK:?}", lo.display()));
+        return Err(format!(
+            "{}/type is {kind:?}, not {ARPHRD_LOOPBACK:?}",
+            lo.display()
+        ));
     }
     if lo.join("device").symlink_metadata().is_ok() {
         return Err(format!("{} has a bus device", lo.display()));
     }
     let virtual_lo = sys.join("devices/virtual/net/lo");
     let real = fs::canonicalize(&lo).map_err(|e| format!("{}: {e}", lo.display()))?;
-    let want = fs::canonicalize(&virtual_lo).map_err(|e| format!("{}: {e}", virtual_lo.display()))?;
+    let want =
+        fs::canonicalize(&virtual_lo).map_err(|e| format!("{}: {e}", virtual_lo.display()))?;
     if real != want {
-        return Err(format!("{} is {}, not {}", lo.display(), real.display(), want.display()));
+        return Err(format!(
+            "{} is {}, not {}",
+            lo.display(),
+            real.display(),
+            want.display()
+        ));
     }
     Ok(())
 }

@@ -2,6 +2,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
 
+use bootctl::identity::BootId;
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
 use bootctl::{BootInfo, BootReason, BuildIdentity, RunningSystem};
@@ -9,6 +10,30 @@ use sha2::{Digest, Sha256};
 
 use crate::scrub::{BOOT_BYTES, poll_prepared, read_pair};
 use crate::{UbiError, UbiStore, current_target};
+
+const EARLIEST: u32 = 1_796_083_200;
+
+#[derive(Clone, Copy)]
+pub struct TimeSample {
+    pub boot_id: BootId,
+    pub epoch_seconds: u32,
+    pub uptime: Duration,
+}
+
+fn time(sample: Option<TimeSample>, boot_id: &BootId, uptime: Duration) -> io::Result<Duration> {
+    let sample = sample.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotConnected, "maintenance time unavailable")
+    })?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid maintenance time");
+    if &sample.boot_id != boot_id || sample.epoch_seconds < EARLIEST {
+        return Err(invalid());
+    }
+    let elapsed = uptime.checked_sub(sample.uptime).ok_or_else(invalid)?;
+    Duration::from_secs(u64::from(sample.epoch_seconds))
+        .checked_add(elapsed)
+        .filter(|value| value.as_secs() <= u64::from(u32::MAX))
+        .ok_or_else(invalid)
+}
 
 #[derive(Clone, Copy)]
 pub struct Fit {
@@ -70,11 +95,13 @@ fn verify<R: Read>(readers: [R; 2], fits: [Fit; 2]) -> io::Result<()> {
 
 pub fn poll<R: Read>(
     dir: &Path,
-    now: Duration,
+    sample: Option<TimeSample>,
+    uptime: Duration,
     running: &RunningSystem,
     fits: [Fit; 2],
     open: impl FnOnce() -> io::Result<[R; 2]>,
 ) -> io::Result<bool> {
+    let now = time(sample, running.boot_id(), uptime)?;
     let mut store = UbiStore::open().map_err(|error| match error {
         UbiError::Busy => io::ErrorKind::WouldBlock.into(),
         other => io::Error::other(other),
@@ -106,6 +133,56 @@ mod tests {
     use bootctl::SystemId;
     use bootctl::mem::MemStore;
     use bootctl::record::{FLAG_FALLBACK_ALLOWED, Record};
+
+    #[test]
+    fn maintenance_uses_only_a_current_boot_sample() {
+        let start = Duration::from_secs(31);
+        let sample = TimeSample {
+            boot_id: [7; 16],
+            epoch_seconds: EARLIEST,
+            uptime: start,
+        };
+        let now = |s, at| time(s, &sample.boot_id, at);
+        assert_eq!(
+            now(None, start).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        for (s, at) in [
+            (
+                TimeSample {
+                    boot_id: [8; 16],
+                    ..sample
+                },
+                start,
+            ),
+            (
+                TimeSample {
+                    epoch_seconds: EARLIEST - 1,
+                    ..sample
+                },
+                start,
+            ),
+            (sample, start - Duration::from_nanos(1)),
+            (sample, Duration::MAX),
+            (
+                TimeSample {
+                    epoch_seconds: u32::MAX,
+                    ..sample
+                },
+                start + Duration::from_secs(1),
+            ),
+        ] {
+            assert_eq!(
+                now(Some(s), at).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let elapsed = Duration::from_millis(1501);
+        assert_eq!(
+            now(Some(sample), start + elapsed).unwrap(),
+            Duration::from_secs(u64::from(EARLIEST)) + elapsed
+        );
+    }
 
     fn fits() -> [Fit; 2] {
         [1u8, 2].map(|v| Fit {

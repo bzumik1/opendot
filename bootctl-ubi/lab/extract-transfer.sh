@@ -1,8 +1,14 @@
 #!/bin/sh
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY}
+from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY [--head]}
 commit=09126f02fbff231dc7cb77d13148fa48bead8208
+case $# in
+1) ;;
+2) [ "$2" = --head ] || exit 2
+   commit=$(git -C "$from" rev-parse --verify HEAD) ;;
+*) exit 2 ;;
+esac
 out=$repo/out/ubi-lab/transfer
 rm -rf "$out"
 mkdir -p "$out"
