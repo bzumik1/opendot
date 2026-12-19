@@ -189,7 +189,6 @@ fn the_lab_source_is_an_approved_loopback_origin() {
 }
 
 #[test]
-#[ignore = "needs the drains between streams"]
 fn the_cue_is_drained_before_a_delayed_source() {
     let counts = run_fake(Mode::CueDelay, 1, None).unwrap();
     assert!(counts.contains("frames_in=55680 frames_out=111360 begins=2 drains=2"));
@@ -198,7 +197,6 @@ fn the_cue_is_drained_before_a_delayed_source() {
 }
 
 #[test]
-#[ignore = "needs the drains between streams"]
 fn each_speech_target_is_drained_before_the_next_source() {
     let counts = run_fake(Mode::PairDelay, 1, None).unwrap();
     assert!(counts.contains("frames_in=96000 frames_out=192000 begins=2 drains=2"));
@@ -285,12 +283,39 @@ fn the_machine_check_reads_the_device_tree_and_the_interfaces() {
     assert!(require_virtual(&long.0).is_err());
 }
 
+const WORKER: &str = "PLAYER_LOOP_GUARD_WORKER";
+
 #[test]
 fn opening_the_device_checks_the_loopback_identity_first() {
+    if std::env::var_os(WORKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opening_the_device_checks_the_loopback_identity_first",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(WORKER, "1")
+            .env("ALSA_CONFIG_PATH", "/nonexistent/player-loop-alsa.conf")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("guard refused: ALSA_CONFIG_PATH is set"),
+            "{stdout}"
+        );
+        return;
+    }
     let errno = Arc::new(Mutex::new(None));
     let error = Device::open(Arc::new(AtomicU64::new(0)), Arc::clone(&errno))
         .err()
         .unwrap();
-    assert!(!error.starts_with("snd_pcm_open"), "{error}");
+    assert_eq!(error, "ALSA_CONFIG_PATH is set");
     assert_eq!(*errno.lock().unwrap(), None);
+    println!("guard refused: {error}");
 }

@@ -15,6 +15,8 @@ on:
       - "tools/abort_line*.py"
       - "tools/ring_release*.py"
       - "tools/wake-word-*"
+      - "tools/player-loop/**"
+      - "tools/loopback-pcm.rs"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
@@ -33,6 +35,8 @@ on:
       - "tools/abort_line*.py"
       - "tools/ring_release*.py"
       - "tools/wake-word-*"
+      - "tools/player-loop/**"
+      - "tools/loopback-pcm.rs"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
@@ -116,3 +120,17 @@ jobs:
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part real-time
       - name: Wake word under QEMU, whole chain
         run: python -I tools/ha-wake-word-check.py target/aarch64-unknown-linux-musl/release/opendot-agent local/wake-word/okay_nabu.tflite --runner qemu-aarch64
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2-dev
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
+          cargo test --locked --manifest-path tools/player-loop/Cargo.toml
+          cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bin player-loop --test lab -- -D warnings
