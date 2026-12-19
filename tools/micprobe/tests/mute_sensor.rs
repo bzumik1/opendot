@@ -1,5 +1,6 @@
 mod common;
 
+use common::{anchor_after, at};
 use micprobe::frame::{Layout, Sku};
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
 use micprobe::mute_sensor::{
@@ -7,6 +8,7 @@ use micprobe::mute_sensor::{
     eviocgsw,
 };
 use micprobe::synth::{Scene, render};
+use micprobe::timeline::{Anchor, TimedReading};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
@@ -192,33 +194,39 @@ fn query_error_drops_the_device_and_reopens() {
 #[test]
 fn queue_overflow_inserts_unknown_before_the_survivors() {
     let mut q = ReadingQueue::new(3);
-    q.push(MuteReading::Unmuted);
-    q.push(MuteReading::Unmuted);
-    assert_eq!(q.drain(), vec![MuteReading::Unmuted, MuteReading::Unmuted]);
-    for r in [
+    q.push(at(1, MuteReading::Unmuted));
+    q.push(at(2, MuteReading::Unmuted));
+    assert_eq!(
+        q.drain(),
+        vec![at(1, MuteReading::Unmuted), at(2, MuteReading::Unmuted)]
+    );
+    for (k, r) in [
         MuteReading::Unmuted,
         MuteReading::Muted,
         MuteReading::Unmuted,
         MuteReading::Unmuted,
         MuteReading::Unmuted,
-    ] {
-        q.push(r);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        q.push(at(10 + k, r));
     }
     assert_eq!(q.overflows(), 2);
     assert_eq!(
         q.drain(),
         vec![
-            MuteReading::Unknown,
-            MuteReading::Unmuted,
-            MuteReading::Unmuted,
-            MuteReading::Unmuted
+            at(11, MuteReading::Unknown),
+            at(12, MuteReading::Unmuted),
+            at(13, MuteReading::Unmuted),
+            at(14, MuteReading::Unmuted)
         ]
     );
     assert!(q.drain().is_empty());
 }
 
 fn run_gate(
-    readings_per_block: impl Fn(usize) -> Vec<MuteReading>,
+    readings_per_block: impl Fn(usize) -> Vec<TimedReading>,
     seconds: f64,
 ) -> (Gate, Vec<i32>, Vec<i32>) {
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, seconds)).capture;
@@ -228,6 +236,7 @@ fn run_gate(
     );
     let mut out = Vec::new();
     for (k, mut block) in common::chunks(&cap, 960).into_iter().enumerate() {
+        g.anchor(anchor_after(g.frames(), block[0].len()));
         for r in readings_per_block(k) {
             g.observe(r);
         }
@@ -246,11 +255,11 @@ fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
         |k| {
             let mut q = q.borrow_mut();
             if k == 60 {
-                q.push(MuteReading::Muted);
-                q.push(MuteReading::Unmuted);
-                q.push(MuteReading::Unmuted);
+                q.push(at(k * 960 - 2, MuteReading::Muted));
+                q.push(at(k * 960 - 1, MuteReading::Unmuted));
+                q.push(at(k * 960, MuteReading::Unmuted));
             } else {
-                q.push(MuteReading::Unmuted);
+                q.push(at(k * 960, MuteReading::Unmuted));
             }
             q.drain()
         },
@@ -285,7 +294,10 @@ fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
             if k == 50 {
                 w.borrow_mut().query_errors.push_back(io::ErrorKind::Other);
             }
-            vec![s.borrow_mut().read().reading]
+            vec![
+                s.borrow_mut()
+                    .read_timed(|| Anchor::nominal(k as u64 * 960, 96_000).mono_ns),
+            ]
         },
         1.5,
     );
@@ -315,7 +327,10 @@ fn a_sensor_that_stops_answering_goes_stale() {
     let (g, out, _) = run_gate(
         |k| {
             if k < 50 {
-                vec![s.borrow_mut().read().reading]
+                vec![
+                    s.borrow_mut()
+                        .read_timed(|| Anchor::nominal(k as u64 * 960, 96_000).mono_ns),
+                ]
             } else {
                 Vec::new()
             }
@@ -343,7 +358,10 @@ fn unverified_polarity_keeps_the_gate_closed_whatever_the_switch_says() {
     let (g, out, _) = run_gate(
         |k| {
             set(&w, k % 2 == 0);
-            vec![s.borrow_mut().read().reading]
+            vec![
+                s.borrow_mut()
+                    .read_timed(|| Anchor::nominal(k as u64 * 960, 96_000).mono_ns),
+            ]
         },
         1.0,
     );

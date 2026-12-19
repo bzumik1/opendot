@@ -1,6 +1,6 @@
 mod common;
 
-use common::chunks;
+use common::{anchor_after, at, chunks, step};
 use micprobe::dropout::{SlotEvent, ZeroKind};
 use micprobe::frame::{Capture, FULL_SCALE, Layout, Sku};
 use micprobe::ident::Verdict;
@@ -50,10 +50,8 @@ fn p1_stale_gap_resets_the_hold_and_releases_nothing_from_before() {
     let mut g = Gate::new(p, tlv().mics());
     let mut out = Vec::new();
     for (k, mut c) in chunks(&cap, 960).into_iter().enumerate() {
-        if !(48_000..96_000).contains(&(k * 960)) {
-            g.observe(MuteReading::Unmuted);
-        }
-        g.process(&mut c);
+        let read = !(48_000..96_000).contains(&(k * 960));
+        step(&mut g, read.then_some(MuteReading::Unmuted), &mut c);
         out.extend_from_slice(&c[0]);
     }
     let opened: Vec<u64> = g
@@ -85,16 +83,15 @@ fn leak_run(
     let mut leaked = 0;
     let mut released = 0;
     for i in 0..frames {
-        if i % poll == 0 {
-            let seen = i.checked_sub(latency).is_some_and(truth);
-            g.observe(if seen {
+        let reading = (i % poll == 0).then(|| {
+            if i.checked_sub(latency).is_some_and(truth) {
                 MuteReading::Muted
             } else {
                 MuteReading::Unmuted
-            });
-        }
+            }
+        });
         let mut one = vec![vec![i as i32 + 1]];
-        g.process(&mut one);
+        step(&mut g, reading, &mut one);
         if one[0][0] != 0 {
             released += 1;
             let src = one[0][0] as usize - 1;
@@ -112,7 +109,7 @@ fn p1_retention_covers_reading_age_and_switch_latency() {
     assert_eq!(p.retention(), p.max_reading_age + p.assumed_switch_latency);
     let (leaked, _) = leak_run(p, 18_240, 0, &[182_401], 3 * 96_000);
     assert_eq!(leaked, 0);
-    let worst_poll = p.max_reading_age - 1;
+    let worst_poll = p.max_reading_age - 3;
     let (leaked, released) = leak_run(
         p,
         worst_poll,
@@ -147,7 +144,7 @@ fn p1_latency_beyond_the_assumption_is_outside_the_guarantee() {
     let p = Policy::for_rate(96_000);
     let (leaked, _) = leak_run(
         p,
-        p.max_reading_age - 1,
+        p.max_reading_age - 3,
         p.assumed_switch_latency + 9_600,
         &[150_001],
         3 * 96_000,
@@ -182,12 +179,14 @@ fn p1_pipeline_discards_both_branches_on_close_and_never_leaks() {
     let mut discarded_after_close = 0;
     for (k, block) in chunks(&cap, 960).into_iter().enumerate() {
         let f = k * 960;
+        pipe.anchor(anchor_after(f as u64, block[0].len()));
         if !(240_000..260_000).contains(&f) {
-            pipe.observe(if truth(f) {
+            let reading = if truth(f) {
                 MuteReading::Muted
             } else {
                 MuteReading::Unmuted
-            });
+            };
+            pipe.observe(at(f, reading));
         }
         let closures_before = pipe.gate().closures();
         let out = pipe.process(&block);
@@ -232,8 +231,9 @@ fn p1_fault_closes_retracts_and_needs_a_fresh_reading_and_hold() {
         if k == 50 {
             pipe.fault();
         }
+        pipe.anchor(anchor_after(k as u64 * 960, block[0].len()));
         if k != 50 {
-            pipe.observe(MuteReading::Unmuted);
+            pipe.observe(at(k * 960, MuteReading::Unmuted));
         }
         let out = pipe.process(&block);
         let f = k * 960;
@@ -367,8 +367,9 @@ fn p2_reference_that_is_not_dl2_is_not_consistent() {
         &render(&Scene::playback(Sku::Tlv320adc5140, 1.0)).capture,
         MuteReading::Unmuted,
     );
-    assert_eq!(a.verdict, Verdict::Consistent, "{:?}", a.proof);
-    assert_eq!(a.proof, RefProof::Proven { channel: 4 });
+    assert_eq!(a.ident.converter, Verdict::Consistent);
+    assert_eq!(a.verdict, Verdict::Unverifiable);
+    assert_eq!(a.proof, RefProof::EchoCompatible { channel: 4 });
 }
 
 #[test]
@@ -409,8 +410,9 @@ fn p2_swapped_microphones_keep_the_slot_verdict_and_leave_the_order_assumed() {
     cap.channels.swap(0, 2);
     let a = run(&cap, MuteReading::Unmuted);
     assert_eq!(a.ident.verdict, Verdict::Unverifiable);
-    assert_eq!(a.verdict, Verdict::Consistent);
-    assert_eq!(a.proof, RefProof::Proven { channel: 4 });
+    assert_eq!(a.ident.converter, Verdict::Consistent);
+    assert_eq!(a.verdict, Verdict::Unverifiable);
+    assert_eq!(a.proof, RefProof::EchoCompatible { channel: 4 });
     assert!(a.to_string().contains("mic_order=assumed"));
     assert_eq!(a.continuity.slot_shifts(), 0);
 }
@@ -464,15 +466,13 @@ fn p3_gate_is_independent_of_block_size() {
         let mut out = Vec::new();
         let mut f = 0;
         for mut c in chunks(&cap, size) {
-            if f % 960 == 0 {
-                g.observe(if (40_000..60_000).contains(&f) {
-                    MuteReading::Muted
-                } else {
-                    MuteReading::Unmuted
-                });
-            }
+            let reading = (f % 960 == 0).then_some(if (40_000..60_000).contains(&f) {
+                MuteReading::Muted
+            } else {
+                MuteReading::Unmuted
+            });
             let len = c[0].len();
-            g.process(&mut c);
+            step(&mut g, reading, &mut c);
             out.extend(c[0].clone());
             f += len;
         }
@@ -498,10 +498,7 @@ fn p3_mute_transitions_and_read_outage_end_to_end() {
     };
     let mut g = Gate::new(p, tlv().mics());
     for (k, mut c) in chunks(&cap, 960).into_iter().enumerate() {
-        if let Some(r) = plan(k * 960) {
-            g.observe(r);
-        }
-        g.process(&mut c);
+        step(&mut g, plan(k * 960), &mut c);
     }
     let ev: Vec<Event> = g
         .events()

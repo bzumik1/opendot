@@ -1,4 +1,5 @@
 use crate::mute::{MuteReading, SW_MUTE_DEVICE};
+use crate::timeline::TimedReading;
 use std::collections::VecDeque;
 use std::io;
 
@@ -167,6 +168,14 @@ impl<O: Opener> MuteSensor<O> {
         Ok(())
     }
 
+    pub fn read_timed(&mut self, now_ns: impl FnOnce() -> u64) -> TimedReading {
+        let taken_ns = now_ns();
+        TimedReading {
+            reading: self.read().reading,
+            taken_ns,
+        }
+    }
+
     pub fn read(&mut self) -> Sample {
         if self.device.is_none()
             && let Err(status) = self.attach()
@@ -211,8 +220,8 @@ impl<O: Opener> MuteSensor<O> {
 #[derive(Clone, Debug)]
 pub struct ReadingQueue {
     capacity: usize,
-    items: VecDeque<MuteReading>,
-    overflowed: bool,
+    items: VecDeque<TimedReading>,
+    lost: Option<TimedReading>,
     overflows: u64,
 }
 
@@ -221,27 +230,30 @@ impl ReadingQueue {
         ReadingQueue {
             capacity: capacity.max(1),
             items: VecDeque::new(),
-            overflowed: false,
+            lost: None,
             overflows: 0,
         }
     }
 
-    pub fn push(&mut self, reading: MuteReading) {
-        if self.items.len() == self.capacity {
-            self.items.pop_front();
-            self.overflowed = true;
+    pub fn push(&mut self, timed: TimedReading) {
+        if self.items.len() == self.capacity
+            && let Some(dropped) = self.items.pop_front()
+        {
+            self.lost = Some(TimedReading {
+                reading: MuteReading::Unknown,
+                ..dropped
+            });
             self.overflows += 1;
         }
-        self.items.push_back(reading);
+        self.items.push_back(timed);
     }
 
-    pub fn drain(&mut self) -> Vec<MuteReading> {
-        let mut out = Vec::with_capacity(self.items.len() + 1);
-        if std::mem::take(&mut self.overflowed) {
-            out.push(MuteReading::Unknown);
-        }
-        out.extend(self.items.drain(..));
-        out
+    pub fn drain(&mut self) -> Vec<TimedReading> {
+        self.lost
+            .take()
+            .into_iter()
+            .chain(self.items.drain(..))
+            .collect()
     }
 
     pub fn overflows(&self) -> u64 {

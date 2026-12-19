@@ -1,6 +1,7 @@
 use crate::decimate::Decimator;
 use crate::frame::{FULL_SCALE, Layout};
-use crate::mute::{Gate, MuteReading, Policy};
+use crate::mute::{Gate, Policy};
+use crate::timeline::{Anchor, TimedReading};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
@@ -36,6 +37,15 @@ impl FrontEnd {
         self.mic_dec.iter_mut().for_each(Decimator::reset);
     }
 
+    pub fn empty(&self) -> Output {
+        let wideband = if self.wideband { self.mics.len() } else { 0 };
+        Output {
+            wideband: vec![Vec::new(); wideband],
+            voice_mics: vec![Vec::new(); self.mics.len()],
+            voice_refs: vec![Vec::new(); self.refs.len()],
+        }
+    }
+
     pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {
         let norm =
             |c: &[i32]| -> Vec<f64> { c.iter().map(|&s| f64::from(s) / FULL_SCALE).collect() };
@@ -69,6 +79,7 @@ impl FrontEnd {
 
 #[derive(Clone, Debug)]
 pub struct Pipeline {
+    channels: usize,
     gate: Gate,
     front: FrontEnd,
     closures: u64,
@@ -78,6 +89,7 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn new(layout: &Layout, policy: Policy, wideband: bool) -> Option<Pipeline> {
         Some(Pipeline {
+            channels: layout.channels(),
             gate: Gate::new(policy, layout.mics()),
             front: FrontEnd::new(layout, wideband)?,
             closures: 0,
@@ -93,8 +105,18 @@ impl Pipeline {
         self.discarded_blocks
     }
 
-    pub fn observe(&mut self, reading: MuteReading) {
-        self.gate.observe(reading);
+    pub fn anchor(&mut self, anchor: Anchor) {
+        self.gate.anchor(anchor);
+    }
+
+    pub fn observe(&mut self, timed: TimedReading) {
+        self.gate.observe(timed);
+    }
+
+    pub fn xrun(&mut self) {
+        self.gate.xrun();
+        self.front.discard();
+        self.closures = self.gate.closures();
     }
 
     pub fn fault(&mut self) {
@@ -104,6 +126,11 @@ impl Pipeline {
     }
 
     pub fn process(&mut self, block: &[Vec<i32>]) -> Output {
+        if block.len() != self.channels || block.iter().any(|c| c.len() != block[0].len()) {
+            self.fault();
+            self.discarded_blocks += 1;
+            return self.front.empty();
+        }
         let mut gated = block.to_vec();
         self.gate.process(&mut gated);
         let closed_now = self.gate.closures() != self.closures;

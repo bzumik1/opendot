@@ -1,6 +1,7 @@
 use micprobe::frame::{Layout, Sku};
 use micprobe::split::FrontEnd;
 use micprobe::synth::{Scene, render};
+use micprobe::timeline::{Anchor, TimedReading};
 use micprobe::tone::sine_rms_dbfs;
 
 fn quiet_ultrasonic() -> Scene {
@@ -49,7 +50,11 @@ fn closed_gate_silences_both_branches() {
     let layout = Layout::ul9(s.sku);
     let mut gate =
         micprobe::mute::Gate::new(micprobe::mute::Policy::for_rate(96_000), layout.mics());
-    gate.observe(micprobe::mute::MuteReading::Unknown);
+    gate.anchor(Anchor::nominal(r.capture.frames() as u64, 96_000));
+    gate.observe(TimedReading {
+        reading: micprobe::mute::MuteReading::Unknown,
+        taken_ns: 0,
+    });
     gate.process(&mut r.capture.channels);
     let mut fe = FrontEnd::new(&layout, true).unwrap();
     let out = fe.process(&r.capture.channels);

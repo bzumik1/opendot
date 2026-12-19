@@ -175,6 +175,14 @@ impl Capture {
         self.channels.first().map_or(0, Vec::len)
     }
 
+    pub fn even(&self) -> bool {
+        self.channels.iter().all(|c| c.len() == self.frames())
+    }
+
+    pub fn common_frames(&self) -> usize {
+        self.channels.iter().map(Vec::len).min().unwrap_or(0)
+    }
+
     pub fn seconds(&self) -> f64 {
         self.frames() as f64 / f64::from(self.rate)
     }

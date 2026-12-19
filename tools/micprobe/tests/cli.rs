@@ -37,10 +37,13 @@ fn playback_scenario_reports_layout_and_lags() {
     let (ok, out, _) = analyze(&bytes, &["--mute", "unmuted", "--expect-frames", "96000"]);
     assert!(ok);
     assert!(
-        out.contains("identification=consistent converter=consistent reference=live-unproven"),
+        out.contains("identification=unverifiable converter=consistent reference=live-unproven"),
         "{out}"
     );
-    assert!(out.contains("reference_proof=proven ch4"), "{out}");
+    assert!(
+        out.contains("reference_proof=unproven origin=unattributed echo_compatible=ch4 "),
+        "{out}"
+    );
     assert!(out.contains("mic_order=assumed"), "{out}");
     assert!(
         out.contains("sync ref=ch4 mic=ch0 full_rate lag=48 "),

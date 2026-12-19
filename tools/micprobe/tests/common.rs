@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use micprobe::frame::Capture;
+use micprobe::mute::{Gate, MuteReading};
+use micprobe::timeline::{Anchor, TimedReading};
 
 pub fn sine(rate: u32, hz: f64, rms_dbfs: f64, frames: usize) -> Vec<f64> {
     let a = 10f64.powf(rms_dbfs / 20.0) * 2f64.sqrt();
@@ -18,4 +20,27 @@ pub fn chunks(cap: &Capture, size: usize) -> Vec<Vec<Vec<i32>>> {
         f = end;
     }
     out
+}
+
+pub fn at(frame: usize, reading: MuteReading) -> TimedReading {
+    at_rate(frame, reading, 96_000)
+}
+
+pub fn at_rate(frame: usize, reading: MuteReading, rate: u32) -> TimedReading {
+    TimedReading {
+        reading,
+        taken_ns: Anchor::nominal(frame as u64, rate).mono_ns,
+    }
+}
+
+pub fn anchor_after(frame: u64, block: usize) -> Anchor {
+    Anchor::nominal((frame + block as u64).next_multiple_of(960), 96_000)
+}
+
+pub fn step(g: &mut Gate, reading: Option<MuteReading>, block: &mut [Vec<i32>]) {
+    g.anchor(anchor_after(g.frames(), block[0].len()));
+    if let Some(r) = reading {
+        g.observe(at(g.frames() as usize, r));
+    }
+    g.process(block);
 }

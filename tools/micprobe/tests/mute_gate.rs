@@ -1,6 +1,6 @@
 mod common;
 
-use common::chunks;
+use common::{chunks, step};
 use micprobe::frame::{Layout, Sku};
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
 use micprobe::synth::{Rng, Scene, render};
@@ -54,8 +54,7 @@ fn no_reading_and_unknown_keep_the_gate_closed() {
     assert_eq!(g.state(), Err(Closed::NoReading));
     let mut g = gate();
     for mut c in chunks(&cap, 960) {
-        g.observe(MuteReading::Unknown);
-        g.process(&mut c);
+        step(&mut g, Some(MuteReading::Unknown), &mut c);
         assert!(mic_output(&c).iter().all(|&v| v == 0));
     }
     assert_eq!(g.state(), Err(Closed::Unknown));
@@ -79,8 +78,7 @@ fn unmuted_opens_after_the_hold_and_output_is_delayed_by_the_retract() {
     let mut g = gate();
     let mut out = vec![Vec::new(); 6];
     for mut c in chunks(&cap, 960) {
-        g.observe(MuteReading::Unmuted);
-        g.process(&mut c);
+        step(&mut g, Some(MuteReading::Unmuted), &mut c);
         for (o, x) in out.iter_mut().zip(c) {
             o.extend(x);
         }
@@ -107,12 +105,12 @@ fn mute_closes_at_once_and_retracts_what_was_in_flight() {
     let mut g = gate();
     let mut out = vec![Vec::new(); 6];
     for (k, mut c) in chunks(&cap, 960).into_iter().enumerate() {
-        g.observe(if k * 960 < mute_at {
+        let reading = if k * 960 < mute_at {
             MuteReading::Unmuted
         } else {
             MuteReading::Muted
-        });
-        g.process(&mut c);
+        };
+        step(&mut g, Some(reading), &mut c);
         for (o, x) in out.iter_mut().zip(c) {
             o.extend(x);
         }
@@ -137,9 +135,8 @@ fn stale_reading_closes_the_gate() {
     let p = policy();
     let cap = speech(1.5);
     let mut g = gate();
-    g.observe(MuteReading::Unmuted);
     let mut a = cap.channels.clone();
-    g.process(&mut a);
+    step(&mut g, Some(MuteReading::Unmuted), &mut a);
     assert_eq!(g.state(), Err(Closed::Stale));
     let stale_at = (p.max_reading_age + 1) as u64;
     assert!(a[0][stale_at as usize..].iter().all(|&v| v == 0));
@@ -154,8 +151,7 @@ fn digital_zero_while_unmuted_is_a_suspected_cut_and_needs_a_new_hold() {
     let cap = render(&s).capture;
     let mut g = gate();
     for mut c in chunks(&cap, 960) {
-        g.observe(MuteReading::Unmuted);
-        g.process(&mut c);
+        step(&mut g, Some(MuteReading::Unmuted), &mut c);
     }
     let ev = g.events();
     let suspect = (60_000 + p.suspect_zero_run - 1) as u64;
@@ -195,12 +191,12 @@ fn random_readings_never_release_audio_captured_while_not_safely_open() {
         };
         let refresh = rng.uniform() > -0.9;
         for i in f..f + n {
-            if i == f && refresh || (i - f) % 4800 == 0 && refresh {
-                g.observe(r);
+            let read = refresh && (i - f) % 4800 == 0;
+            if read {
                 reading = r;
             }
             let mut one = vec![vec![i as i32 + 1]];
-            g.process(&mut one);
+            step(&mut g, read.then_some(r), &mut one);
             open.push(g.is_open());
             unmuted.push(reading == MuteReading::Unmuted);
             if one[0][0] != 0 {

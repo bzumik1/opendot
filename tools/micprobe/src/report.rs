@@ -4,6 +4,7 @@ use crate::frame::{Capture, Layout};
 use crate::ident::{Activity, Identification, Reference, Verdict, identify};
 use crate::mute::{Event, Gate, MuteReading, Policy};
 use crate::sync::{LagEstimate, LagJump, estimate_lag, track};
+use crate::timeline::{Anchor, TimedReading};
 use crate::tone::sine_rms_dbfs;
 use std::fmt::{self, Write};
 
@@ -11,7 +12,7 @@ pub const ULTRASONIC_PROBES_HZ: [f64; 5] = [21_000.0, 25_000.0, 30_000.0, 35_000
 pub const MAX_ECHO_LAG_VOICE: i64 = 320;
 pub const MIC_PAIR_LAG_LIMIT: i64 = 16;
 const REFINE: i64 = 8;
-pub const MIN_ECHO_LAG_FULL: i64 = 1;
+pub const MIN_ECHO_LAG_FULL: i64 = MIC_PAIR_LAG_LIMIT + 1;
 pub const COPY_PEAK: f64 = 0.98;
 
 #[derive(Clone, Debug)]
@@ -40,7 +41,7 @@ pub struct GateSummary {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RefProof {
-    Proven { channel: usize },
+    EchoCompatible { channel: usize },
     Unproven(String),
 }
 
@@ -59,6 +60,7 @@ pub struct Analysis {
     pub ultrasonic: Vec<(usize, Vec<(f64, f64)>)>,
     pub gate: GateSummary,
     pub truncated: bool,
+    pub uneven: bool,
 }
 
 fn voice(cap: &Capture, ch: usize) -> Vec<f64> {
@@ -90,21 +92,29 @@ fn prove(ident: &Identification, reference: Option<usize>, echo: &[MicSync]) -> 
         };
         if f.peak >= COPY_PEAK {
             return RefProof::Unproven(format!(
-                "ch{} matches ch{r} too closely (peak {:.3}) for an echo through the speaker: a copy of a microphone, not DL2",
+                "ch{} matches ch{r} too closely (peak {:.3}) for an echo through the speaker: like a copy of a microphone",
                 m.mic, f.peak
             ));
         }
         if f.lag < MIN_ECHO_LAG_FULL {
             return RefProof::Unproven(format!(
-                "ch{} does not lag ch{r} (lag {}): not causal through the speaker",
+                "ch{} lags ch{r} by {}, within the {MIC_PAIR_LAG_LIMIT} samples possible between microphones: cannot be told from a microphone copy",
                 m.mic, f.lag
             ));
         }
     }
-    RefProof::Proven { channel: r }
+    RefProof::EchoCompatible { channel: r }
 }
 
 pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
+    let uneven = !cap.even();
+    let trimmed;
+    let cap = if uneven {
+        trimmed = cap.slice(0, cap.common_frames());
+        &trimmed
+    } else {
+        cap
+    };
     let ident = identify(cap, layout);
     let live = |i: usize| {
         ident
@@ -151,10 +161,10 @@ pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
             .collect()
     });
     let proof = prove(&ident, reference, &echo);
-    let verdict = match (ident.converter, &proof) {
-        (Verdict::Mismatch, _) => Verdict::Mismatch,
-        (Verdict::Consistent, RefProof::Proven { .. }) => Verdict::Consistent,
-        _ => Verdict::Unverifiable,
+    let verdict = if uneven {
+        Verdict::Mismatch
+    } else {
+        ident.verdict
     };
 
     let live_mics: Vec<usize> = mics.iter().copied().filter(|&m| live(m)).collect();
@@ -200,13 +210,17 @@ pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
     let mut f = 0;
     while f < cap.frames() {
         let end = (f + block).min(cap.frames());
-        gate.observe(opts.mute);
+        gate.anchor(Anchor::nominal(end as u64, cap.rate));
+        gate.observe(TimedReading {
+            reading: opts.mute,
+            taken_ns: Anchor::nominal(f as u64, cap.rate).mono_ns,
+        });
         let mut chunk = cap.slice(f, end).channels;
         gate.process(&mut chunk);
         f = end;
     }
     let truncated = opts.trailing_bytes > 0;
-    if truncated {
+    if truncated || uneven {
         gate.fault();
     }
     let gate = GateSummary {
@@ -234,6 +248,7 @@ pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
         ultrasonic,
         gate,
         truncated,
+        uneven,
     }
 }
 
@@ -293,6 +308,12 @@ impl fmt::Display for Analysis {
                 self.continuity.trailing_bytes
             );
         }
+        if self.uneven {
+            let _ = writeln!(
+                s,
+                "input=uneven-channels gate=forced-closed statistics cover the common length"
+            );
+        }
         let _ = writeln!(
             s,
             "identification={} converter={} reference={}",
@@ -301,10 +322,10 @@ impl fmt::Display for Analysis {
             self.ident.reference.name()
         );
         match &self.proof {
-            RefProof::Proven { channel } => {
+            RefProof::EchoCompatible { channel } => {
                 let _ = writeln!(
                     s,
-                    "reference_proof=proven ch{channel} lags every live microphone causally and is not a copy"
+                    "reference_proof=unproven origin=unattributed echo_compatible=ch{channel} every live microphone lags it by more than the array allows; DL2 needs a known playback to prove"
                 );
             }
             RefProof::Unproven(why) => {
