@@ -47,6 +47,8 @@ The standard profile is unchanged. The pair profile is opt-in and never writes i
 
 ### Build and run
 
+The optional [weekly read test](weekly-boot-reads.md) checks both FIT volumes with simulated ECC reports and a controlled clock.
+
 See [50 full-size installs and 25 rollbacks](ota-rounds.md) for the shared inputs, separate Home Assistant and ARM64 runs, and checks after each round.
 
 ```sh

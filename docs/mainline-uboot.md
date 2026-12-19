@@ -1229,7 +1229,7 @@ U-Boot reads `CurrentEL` in `board_init_f` and logs it.
 4. **UBI `ro_mode`:** not independent. It follows from layer 2 (no `MTD_WRITEABLE`), with the shared EC/VID I/O unit of section 1.1 as a bonus trigger. It is listed because it is what stops UBI's own scrub, wear-levelling and erase during attach. Attach with an explicit VID offset of 2048.
 5. **CI gate:** the forbidden-symbol scan of `.config`, `nm` showing no program or erase symbols, and `fdtget` showing `read-only` on every partition.
 
-**Read disturb.** BL2 and U-Boot read the `uboot_*` and `boot_*` PEBs on every boot, and Linux never does, so their bit-flips are never scrubbed. Linux reads both `boot_*` volumes weekly (`cat /dev/ubi0_N >/dev/null`), which lets Linux's UBI scrub them. Scrubbing `uboot_*` remaps PEBs, so it goes to `risk-reviewer` before it is enabled.
+**Read disturb.** BL2 and U-Boot repeatedly read the bootloader and FIT blocks. The current read-only Linux image cannot refresh them. The [weekly read lab](weekly-boot-reads.md) exercises UBI relocation for the two FIT volumes on synthetic NAND. Deployment is pending. Remapping blocks in `uboot_*` still needs risk review.
 
 ### 5.3 The slot record in `cache`
 
