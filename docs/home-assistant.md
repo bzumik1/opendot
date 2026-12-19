@@ -193,6 +193,25 @@ Home Assistant keys a config entry on the MAC address, so the identity comes fro
 
 `tools/ha-sensors-check.py AGENT` runs this against aioesphomeapi on a synthetic sysfs with the bench values: the metadata, repeated reading, invalid and limit values, removal and return under other numbers, both reads hanging during a paced voice run, going stale, recovery, an agent restart under `ReconnectLogic` with a sensor missing, and a new session.
 
+#### Live readings on the former USB bench
+
+On 19 December 2026 the default ARM64 agent from 0cffd28 ran temporarily in RAM under the [sensor supervisor](bench-supervise.md#temporary-sensor-check) from cf24321. The board stayed on kernel 6.12.120-echo64, normal slot A, boot sequence 7, with UBI read-only. [Start](https://github.com/bzumik1/opendot/issues/1#issuecomment-7876202726) · [Result and cleanup](https://github.com/bzumik1/opendot/issues/1#issuecomment-7876235801)
+
+An isolated Home Assistant Core 2026.12.2 accepted the temporary device after rejecting a wrong Noise key. The registry showed uptime and the three diagnostic sensors. Four observations of Home Assistant state, 11 seconds apart, gave these values.
+
+| Observation | CPU temperature (°C) | Visible raw | Infrared raw |
+| --- | ---: | ---: | ---: |
+| 1 | 32.713 | 0 | 0 |
+| 2 | 32.713 | 0 | 0 |
+| 3 | 32.442 | 0 | 0 |
+| 4 | 32.306 | 0 | 0 |
+
+The temperature changed during the session. Both light counts stayed at zero with calibscale 256 and integration time 721 ms. The transport distinguishes zero from a missing reading. This check cannot prove the light sensor reacts or distinguish the channels when their readings are equal. The 58 checks included repeated registry polls. The agent reports changes, so these observations do not imply four separate network messages per sensor.
+
+The lab side uses `tools/ha-core-live-sensors.sh` from the repository root. It needs the local image pinned by `tools/ha-core-sensors-check.sh`. Supply a disposable lab Noise key as one base64 line on stdin. The script prints the private path for a separate operator to listen on before ESPHome connects. Forward each connection from that Unix socket to the supervised agent over a pinned SSH loopback forward. The operator must replace the listener for each connection, including after the wrong key test. No SSH key enters the container. The lab container has only loopback, an empty sysfs and a temporary HA configuration. The script does not connect to a board, manage the Echo lock or install anything by itself.
+
+The same transport first ran against a Mac agent with copied sensor files. On the board, the operator checked both executable hashes and used a second pinned SSH session. After the test, HA unloaded and removed the entry. The verified child exited on TERM with status 0. Its supervisor reaped it, both processes and the listening socket disappeared, and the temporary files, key and Echo lock were removed. The boot ID and mounts stayed unchanged. This check did not use the owner's HA, audio, buttons or LEDs.
+
 #### With a real Home Assistant Core
 
 ```sh

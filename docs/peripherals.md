@@ -1,6 +1,6 @@
 # LED ring, buttons, light sensor and temperature
 
-The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command, without dependencies. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. It has not run on an Echo. How the agent uses it, with simulated devices only, is in [voice-peripherals.md](voice-peripherals.md).
+The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command, without dependencies. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. The agent read CPU temperature and both light channels in a [temporary Echo trial](home-assistant.md#live-readings-on-the-former-usb-bench). The agent uses simulated buttons and LEDs in [voice-peripherals.md](voice-peripherals.md).
 
 ```sh
 opendot-peripherals inventory
