@@ -39,6 +39,7 @@ const SUBSCRIBE_API_AUDIO: u64 = 1 | 4;
 const REQUEST_USE_VAD: u64 = 1;
 
 const EVENT_ERROR: u64 = 0;
+const EVENT_RUN_START: u64 = 1;
 const EVENT_RUN_END: u64 = 2;
 const EVENT_STT_END: u64 = 4;
 const EVENT_INTENT_START: u64 = 5;
@@ -187,6 +188,7 @@ enum Phase {
     AwaitingEnd { deadline: Instant },
     Aborting,
     Draining { deadline: Instant, heard: bool },
+    Retiring { deadline: Instant },
 }
 
 impl Phase {
@@ -198,7 +200,7 @@ impl Phase {
             Self::Streaming { .. } => "streaming",
             Self::AwaitingEnd { .. } => "awaiting the end",
             Self::Aborting => "aborting",
-            Self::Draining { .. } => "draining",
+            Self::Draining { .. } | Self::Retiring { .. } => "draining",
         }
     }
 }
@@ -335,6 +337,7 @@ struct Inner {
     speech: Option<Speech>,
     unanswered: bool,
     ended: bool,
+    started: bool,
     probe: Option<Probe>,
     run: u32,
     sent: u32,
@@ -364,7 +367,9 @@ impl Inner {
 
     fn abort(&mut self, why: &str) {
         let phase = match self.phase {
-            Phase::Idle | Phase::Aborting | Phase::Draining { .. } => return,
+            Phase::Idle | Phase::Aborting | Phase::Draining { .. } | Phase::Retiring { .. } => {
+                return;
+            }
             Phase::Starting { .. } => Phase::Idle,
             _ => Phase::Aborting,
         };
@@ -423,7 +428,10 @@ impl Inner {
     }
 
     fn drop_run(&mut self, why: &str) {
-        let ending = matches!(self.phase, Phase::Aborting | Phase::Draining { .. });
+        let ending = matches!(
+            self.phase,
+            Phase::Aborting | Phase::Draining { .. } | Phase::Retiring { .. }
+        );
         if self.phase != Phase::Idle {
             self.settle(Phase::Idle, why);
             if !ending {
@@ -492,7 +500,7 @@ impl Inner {
     fn due(&self) -> Option<bool> {
         let settled = match self.phase {
             Phase::Idle | Phase::Starting { .. } => true,
-            Phase::Draining { .. } => self.announcing(),
+            Phase::Draining { .. } | Phase::Retiring { .. } => self.announcing(),
             _ => false,
         };
         self.played().filter(|_| self.responding && settled)
@@ -635,6 +643,7 @@ impl Voice {
                 speech: None,
                 unanswered: false,
                 ended: false,
+                started: false,
                 probe: None,
                 run: 0,
                 sent: 0,
@@ -806,7 +815,8 @@ impl Voice {
 
     pub fn is_done(&self, id: u64) -> bool {
         let inner = self.lock();
-        !inner.owned_by(id) || (inner.phase == Phase::Idle && !inner.responding)
+        !inner.owned_by(id)
+            || (matches!(inner.phase, Phase::Idle | Phase::Retiring { .. }) && !inner.responding)
     }
 
     pub fn leave(&self, id: u64, held: bool, unacknowledged: bool) {
@@ -820,7 +830,10 @@ impl Voice {
             Phase::Requested { .. } | Phase::Streaming { .. } | Phase::Aborting => {
                 "is cut, the stop could not be sent"
             }
-            Phase::Draining { .. } if held => "is cut, the stop could not be sent",
+            Phase::Draining { .. } | Phase::Retiring { .. } if held => {
+                "is cut, the stop could not be sent"
+            }
+            Phase::Retiring { .. } => "is cut, the client took the stop, its end is open",
             Phase::Draining { heard: true, .. } if !inner.unanswered => {
                 "is cut, the client took the stop, its end is open"
             }
@@ -1202,6 +1215,9 @@ impl Voice {
             return;
         }
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
+        if kind == EVENT_RUN_START {
+            inner.started = true;
+        }
         if kind == EVENT_TTS_START {
             inner.responding = true;
             #[cfg(feature = "simulated-peripherals")]
@@ -1336,6 +1352,7 @@ impl Voice {
                     outlet.send(RUN_REQUEST, &run_request(inner.phrase))?;
                     inner.unanswered = true;
                     inner.ended = false;
+                    inner.started = false;
                     inner.phase = Phase::Requested {
                         deadline: now + self.timing.response,
                     };
@@ -1435,8 +1452,27 @@ impl Voice {
                             },
                         ));
                     }
+                    if inner.started {
+                        let deadline = now + self.timing.end;
+                        inner.phase = Phase::Retiring { deadline };
+                        eprintln!(
+                            "voice: run {} no end after the stop, the pipeline was started, waiting",
+                            inner.run
+                        );
+                        continue;
+                    }
                     inner.settle(Phase::Idle, "no end after the stop");
                 }
+                Phase::Retiring { deadline } if now >= deadline => {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "no end of the started pipeline after the stop",
+                    ));
+                }
+                Phase::Retiring { deadline } if inner.due().is_some() => {
+                    return Ok(Wait::writable(deadline));
+                }
+                Phase::Retiring { deadline } => return Ok(Wait::until(deadline)),
                 Phase::Draining { deadline, .. } if inner.due().is_some() => {
                     return Ok(Wait::writable(deadline));
                 }
@@ -2170,6 +2206,56 @@ mod tests {
         assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
         assert_eq!(voice.status().run, 2);
+    }
+
+    #[test]
+    fn slow_cancellation_keeps_the_next_run_out_of_the_old_pipeline() {
+        for before_answer in [true, false] {
+            let mut quick = timing();
+            quick.drain = Duration::from_millis(100);
+            let (voice, _, mut client) = ready(quick);
+            voice.start(MAX_FRAMES).unwrap();
+            client.expect(RUN_REQUEST);
+            if before_answer {
+                event(&mut client, 1);
+            }
+            answer(&mut client, 0, false);
+            client.expect(AUDIO);
+            if !before_answer {
+                event(&mut client, 1);
+            }
+            voice.stop();
+            while client.receive().unwrap().0 == AUDIO {}
+            sync(&mut client);
+            thread::sleep(Duration::from_millis(300));
+            expect_silence(&mut client);
+            check_cut(&voice);
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            full_run(&voice, &mut client, 5);
+        }
+    }
+
+    #[test]
+    fn missing_end_of_a_started_pipeline_retires_the_connection() {
+        let mut quick = timing();
+        quick.drain = Duration::from_millis(100);
+        quick.end = Duration::from_millis(400);
+        let (voice, addr, mut client) = ready(quick);
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        event(&mut client, 1);
+        voice.set_mute(Mute::On);
+        while client.receive().unwrap().0 == AUDIO {}
+        sync(&mut client);
+        assert!(client.receive().is_none());
+        wait_phase(&voice, "idle");
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.start(1), Err(Refused::NoClient));
+        let mut next = connect(addr);
+        subscribe(&mut next, 4);
+        full_run(&voice, &mut next, 5);
     }
 
     #[test]
