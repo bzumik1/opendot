@@ -20,3 +20,6 @@ micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", features = ["simulation"], optional = true }
 opendot-peripherals = { path = "../peripherals" }
 wake-word = { path = "../wake-word", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)'] }

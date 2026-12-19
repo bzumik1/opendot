@@ -14,6 +14,9 @@ mod console;
 mod diagnostics;
 #[cfg(feature = "announce")]
 mod dl2;
+#[cfg(all(test, feature = "announce", opendot_aloop))]
+#[path = "../../tools/player-loop/src/encrypted.rs"]
+mod encrypted_loop;
 #[cfg(feature = "simulated-peripherals")]
 mod history;
 #[cfg(feature = "announce")]
@@ -138,20 +141,13 @@ fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Con
 }
 
 #[cfg(feature = "announce")]
-fn announcer(
+pub(crate) fn player_with_sink(
     sources: Vec<http_source::Origin>,
-    capture: Option<&std::path::Path>,
+    sink: announce::Device,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
     dl2: bool,
 ) -> Result<Arc<announce::Player>, String> {
-    let secure = sources.iter().filter(|source| source.secured()).count();
-    let plain = sources.len() - secure;
-    let sink = announce::SoftwareSink::default();
-    let sink: announce::Device = match capture {
-        Some(path) => Box::new(announce::Capture::create(sink, path)?),
-        None => Box::new(sink),
-    };
     let sink: announce::Device = if dl2 {
         Box::new(dl2::Dl2::new(sink, Arc::clone(&output)))
     } else {
@@ -171,6 +167,25 @@ fn announcer(
             return Err("the voice satellite already has another output".into());
         }
     }
+    Ok(player)
+}
+
+#[cfg(feature = "announce")]
+fn announcer(
+    sources: Vec<http_source::Origin>,
+    capture: Option<&std::path::Path>,
+    output: Arc<output::Output>,
+    voice: Option<Arc<voice::Voice>>,
+    dl2: bool,
+) -> Result<Arc<announce::Player>, String> {
+    let secure = sources.iter().filter(|source| source.secured()).count();
+    let plain = sources.len() - secure;
+    let sink = announce::SoftwareSink::default();
+    let sink: announce::Device = match capture {
+        Some(path) => Box::new(announce::Capture::create(sink, path)?),
+        None => Box::new(sink),
+    };
+    let player = player_with_sink(sources, sink, output, voice, dl2)?;
     let extra = if secure == 0 {
         String::new()
     } else {

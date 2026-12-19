@@ -1106,9 +1106,13 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "announce")]
-    pub(crate) fn encrypted_playback(sink: crate::announce::Device, pcm: &[u8]) {
+    pub(crate) fn encrypted_playback(
+        sink: crate::announce::Device,
+        pcm: &[u8],
+        on_playing: impl FnOnce(),
+    ) {
         use crate::{
-            announce::tests::url,
+            api::tests::start_once,
             http_source::tests::{origin, serve},
             wav::tests::header,
         };
@@ -1128,7 +1132,7 @@ pub(crate) mod tests {
         let mut config = noise_config();
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
-        let (addr, clients) = start_counted(config);
+        let (addr, server) = start_once(config);
         let mut client = subscribed_player(addr, false);
 
         let full = level(100, false);
@@ -1143,13 +1147,15 @@ pub(crate) mod tests {
         client.send(COMMAND_REQUEST as u16, &volume(1.0));
         assert_eq!(client.expect(STATE_RESPONSE), idle);
 
-        let command = plain(url(source.addr).as_bytes()).into_bytes();
+        let command =
+            plain(format!("http://{}/announce/x.wav", source.addr).as_bytes()).into_bytes();
         client.send(COMMAND_REQUEST as u16, &command);
         let mut reported = client.expect(STATE_RESPONSE);
         if reported == idle {
             reported = client.expect(STATE_RESPONSE);
         }
         assert_eq!(reported, playing);
+        on_playing();
         while reported == playing {
             reported = client.expect(STATE_RESPONSE);
         }
@@ -1160,9 +1166,10 @@ pub(crate) mod tests {
         assert!(player.wait_closed(Instant::now() + Duration::from_secs(5)));
         sync(&mut client);
         let request = source.handle.join().unwrap().unwrap();
-        assert!(request.starts_with("GET /announce/x.wav?token=t HTTP/1.1\r\n"));
+        assert!(request.starts_with("GET /announce/x.wav HTTP/1.1\r\n"));
         drop(client);
-        wait_for_free_slots(&clients);
+        server.join().unwrap();
+        assert_eq!(Arc::strong_count(&player), 1);
     }
 
     #[cfg(feature = "announce")]
@@ -1175,7 +1182,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "announce")]
-    struct FakeSink(Arc<Mutex<Played>>, std::time::Duration);
+    struct FakeSink(Arc<Mutex<Played>>, Option<std::sync::mpsc::Receiver<()>>);
 
     #[cfg(feature = "announce")]
     impl pcm::Sink for FakeSink {
@@ -1189,7 +1196,11 @@ pub(crate) mod tests {
         }
 
         fn drain(&mut self, _: &AtomicBool) -> bool {
-            std::thread::sleep(self.1);
+            if let Some(release) = self.1.take() {
+                release
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
             self.0.lock().unwrap().drains += 1;
             true
         }
@@ -1203,7 +1214,7 @@ pub(crate) mod tests {
     #[test]
     fn an_encrypted_play_command_reaches_the_dl2_output_at_full_level() {
         use crate::{dl2, pcm::Sink};
-        use std::{f64::consts::TAU, time::Duration};
+        use std::f64::consts::TAU;
 
         let tone = |frame: usize, rate: u32| {
             20_000.0 * (TAU * 1_000.0 * frame as f64 / f64::from(rate)).sin()
@@ -1212,11 +1223,12 @@ pub(crate) mod tests {
             .flat_map(|frame| (tone(frame, 48_000).round() as i16).to_le_bytes())
             .collect();
         let played = Arc::new(Mutex::new(Played::default()));
-        let sink = FakeSink(Arc::clone(&played), Duration::from_millis(300));
-        encrypted_playback(Box::new(sink), &source);
+        let (release, gate) = std::sync::mpsc::channel();
+        let sink = FakeSink(Arc::clone(&played), Some(gate));
+        encrypted_playback(Box::new(sink), &source, || release.send(()).unwrap());
 
         let expected = Arc::new(Mutex::new(Played::default()));
-        let sink = FakeSink(Arc::clone(&expected), Duration::ZERO);
+        let sink = FakeSink(Arc::clone(&expected), None);
         let mut direct = dl2::Dl2::new(sink, Arc::new(Output::default()));
         let cancel = AtomicBool::new(false);
         direct.begin(PLAYED_FORMAT);

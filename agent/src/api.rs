@@ -1037,6 +1037,20 @@ pub(crate) mod tests {
         start_counted(config).0
     }
 
+    #[cfg(feature = "announce")]
+    pub(crate) fn start_once(config: Config) -> (SocketAddr, thread::JoinHandle<()>) {
+        let server = Server::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), config).unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (stream, _) = server.listener.accept().unwrap();
+            let reason = Connection::new(stream, &server.config, Instant::now())
+                .run()
+                .unwrap();
+            assert_eq!(reason, "peer closed");
+        });
+        (addr, handle)
+    }
+
     pub(crate) fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
