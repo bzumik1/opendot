@@ -1,7 +1,13 @@
 mod api;
+#[cfg(feature = "simulated-output")]
+mod console;
 mod noise;
+#[cfg(feature = "simulated-output")]
+mod output;
 #[cfg(feature = "simulated-peripherals")]
 mod panel;
+#[cfg(feature = "simulated-output")]
+mod pcm;
 mod proto;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
@@ -85,6 +91,11 @@ fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
     Err(format!("unknown voice source {name:?}: use synthetic"))
 }
 
+#[cfg(feature = "simulated-output")]
+fn ignore(input: &mut dyn BufRead) {
+    let _ = io::copy(input, &mut io::sink());
+}
+
 fn serve(args: &[OsString]) -> Result<(), String> {
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
@@ -94,6 +105,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut voice = None;
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
+    #[cfg(feature = "simulated-output")]
+    let mut output = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -116,6 +129,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                     panel::PROFILES
                 ))?);
             }
+            #[cfg(feature = "simulated-output")]
+            "--output" if value == "simulated" => {
+                output = Some(Arc::new(output::Output::default()));
+            }
+            #[cfg(feature = "simulated-output")]
+            "--output" => return Err(format!("unknown output {value:?}: use simulated")),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -138,12 +157,17 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let panel = match (peripherals, &voice) {
         (None, _) => None,
         (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
-            Some(panel::Panel::new(profile, Arc::clone(voice))?)
+            let output = output.clone().unwrap_or_default();
+            Some(panel::Panel::new(profile, Arc::clone(voice), output)?)
         }
         (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
     };
     let (voice, console) = voice.map(|(source, _)| source).unzip();
     config.voice = voice;
+    #[cfg(feature = "simulated-output")]
+    {
+        config.output = output.clone();
+    }
     let mode = if config.encryption.is_some() {
         "Noise encryption"
     } else {
@@ -159,6 +183,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let console = match (console, panel) {
         (Some(console), Some(panel)) => Some(panel.run(console)?),
         (console, _) => console,
+    };
+    #[cfg(feature = "simulated-output")]
+    let console = match output {
+        Some(output) => Some(output::console(
+            output,
+            console.unwrap_or_else(|| Box::new(ignore)),
+        )),
+        None => console,
     };
     if let Some(console) = console {
         std::thread::Builder::new()
@@ -245,6 +277,28 @@ mod tests {
         assert_eq!(
             refusal(&["--peripherals", "simulated-lp5036:20"]),
             "unknown option --peripherals"
+        );
+    }
+
+    #[cfg(not(feature = "simulated-output"))]
+    #[test]
+    fn the_default_build_has_no_output() {
+        assert_eq!(
+            refusal(&["--output", "simulated"]),
+            "unknown option --output"
+        );
+    }
+
+    #[cfg(feature = "simulated-output")]
+    #[test]
+    fn the_output_is_simulated_and_needs_a_key() {
+        for name in ["", "live", "hw:0,0", "/dev/snd/pcmC0D0p", "simulated:1"] {
+            let refused = refusal(&["--output", name]);
+            assert!(refused.starts_with("unknown output"), "{refused}");
+        }
+        assert_eq!(
+            refusal(&["--mac", "02:00:00:00:00:01", "--output", "simulated"]),
+            "refusing --output without --encryption-key-file"
         );
     }
 

@@ -117,6 +117,8 @@ pub enum Refused {
     Busy,
     Length,
     InputClosed,
+    #[cfg(feature = "simulated-peripherals")]
+    Signalling,
 }
 
 impl fmt::Display for Refused {
@@ -128,6 +130,8 @@ impl fmt::Display for Refused {
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
+            #[cfg(feature = "simulated-peripherals")]
+            Self::Signalling => f.write_str("the signalling is faulty"),
         }
     }
 }
@@ -234,6 +238,8 @@ struct Inner {
     mute: Mute,
     switch: Option<Mute>,
     closings: u64,
+    #[cfg(feature = "simulated-peripherals")]
+    faulty: bool,
     owner: Option<Client>,
     waiting: Option<Waiting>,
     phase: Phase,
@@ -393,6 +399,8 @@ impl Voice {
                 mute: Mute::Unknown,
                 switch: None,
                 closings: 0,
+                #[cfg(feature = "simulated-peripherals")]
+                faulty: false,
                 owner: None,
                 waiting: None,
                 phase: Phase::Idle,
@@ -441,6 +449,10 @@ impl Voice {
             Mute::On => return Err(Refused::Muted),
             Mute::Off => {}
         }
+        #[cfg(feature = "simulated-peripherals")]
+        if inner.faulty {
+            return Err(Refused::Signalling);
+        }
         if !(1..=MAX_FRAMES).contains(&frames) {
             return Err(Refused::Length);
         }
@@ -474,6 +486,16 @@ impl Voice {
     #[cfg(feature = "simulated-peripherals")]
     pub fn set_switch(&self, mute: Mute) {
         self.change_mute(|inner| inner.switch = Some(mute));
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn set_faulty(&self, faulty: bool) {
+        let mut inner = self.lock();
+        inner.faulty = faulty;
+        if faulty {
+            inner.abort("the signalling failed", self.timing.drain);
+            inner.wake();
+        }
     }
 
     fn change_mute(&self, change: impl FnOnce(&mut Inner)) {
@@ -787,6 +809,11 @@ impl Voice {
     }
 }
 
+pub fn clear_wake(mut wake: &UnixStream) {
+    let mut bytes = [0u8; 64];
+    while matches!(wake.read(&mut bytes), Ok(read) if read == bytes.len()) {}
+}
+
 pub struct Link<'a> {
     pub voice: &'a Voice,
     pub id: u64,
@@ -795,11 +822,6 @@ pub struct Link<'a> {
 }
 
 impl Link<'_> {
-    pub fn clear_wake(&self) {
-        let mut bytes = [0u8; 64];
-        while matches!((&self.wake).read(&mut bytes), Ok(read) if read == bytes.len()) {}
-    }
-
     pub fn receive(&self, kind: u32, payload: &[u8]) -> io::Result<Reply> {
         match kind {
             SUBSCRIBE_REQUEST => {

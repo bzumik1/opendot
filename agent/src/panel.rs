@@ -1,5 +1,7 @@
 use crate::{
     Console,
+    console::Split,
+    output::{self, Level, Output},
     voice::{self, MAX_FRAMES, Voice},
 };
 use opendot_peripherals::{
@@ -10,7 +12,7 @@ use opendot_peripherals::{
     simulate::{self, SimulatedInput, SimulatedLeds},
 };
 use std::{
-    io::{self, BufRead, BufReader, Read},
+    io::BufReader,
     num::NonZeroU8,
     sync::{
         Arc,
@@ -21,12 +23,11 @@ use std::{
 };
 
 pub const PROFILES: &str = "simulated-lp5036:CEILING or simulated-is31fl3246:CEILING, then :set-is-muted or :set-is-unmuted";
-const COMMANDS: &str = "panel press|repeat|release|tap volume-up|volume-down|action|mute, panel switch 0|1, panel drop, panel report, panel unplug, panel plug, panel fail MODULE TIMES, panel take MODULE, panel give MODULE, panel status";
+const COMMANDS: &str = "panel press|repeat|release|tap volume-up|volume-down|action|mute, panel switch 0|1, panel drop, panel report, panel unplug, panel plug, panel fail MODULE TIMES, panel take MODULE, panel give MODULE, panel output-mute on|off|toggle, panel status";
 const PREFIX: &str = "panel";
-const MAX_LINE: u64 = 64;
-const SIMULATED_VOLUME: u8 = 50;
 const VOLUME_SHOWN: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(100);
+const _: () = assert!(Volume::STEP == output::STEP);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -67,11 +68,12 @@ enum Command {
     Fail(usize, u32),
     Take(usize),
     Give(usize),
+    OutputMute(Option<bool>),
     Status,
 }
 
 enum Message {
-    Voice,
+    Changed,
     Command(Command),
 }
 
@@ -96,6 +98,9 @@ fn parse(words: &[&str]) -> Option<Command> {
         ["fail", name, times] => Command::Fail(module(name)?, times.parse().ok()?),
         ["take", name] => Command::Take(module(name)?),
         ["give", name] => Command::Give(module(name)?),
+        ["output-mute", "on"] => Command::OutputMute(Some(true)),
+        ["output-mute", "off"] => Command::OutputMute(Some(false)),
+        ["output-mute", "toggle"] => Command::OutputMute(None),
         ["status"] => Command::Status,
         _ => return None,
     })
@@ -114,6 +119,18 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice: voice.unwrap_or_default(),
         volume,
     }
+}
+
+fn shown_volume(level: Level) -> Option<Volume> {
+    Volume::new(if level.muted { 0 } else { level.percent })
+}
+
+fn forward(commands: &Sender<Message>, words: &[&str]) -> bool {
+    let Some(command) = parse(words) else {
+        eprintln!("panel: refused, use {COMMANDS}");
+        return true;
+    };
+    commands.send(Message::Command(command)).is_ok()
 }
 
 fn voice_mute(mute: Mute) -> voice::Mute {
@@ -143,43 +160,55 @@ fn scene_name(state: &State) -> &'static str {
 
 pub struct Panel {
     voice: Arc<Voice>,
+    output: Arc<Output>,
     profile: Profile,
     input: SimulatedInput,
     inputs: Option<Inputs<SimulatedInput>>,
     indicator: Indicator<SimulatedLeds>,
-    volume: Volume,
+    revision: u64,
     volume_until: Option<Instant>,
     closings: u64,
     shown: Option<State>,
     lit: bool,
+    faulty: bool,
+    failure: String,
     retry: Option<Instant>,
     messages: Receiver<Message>,
     sender: Sender<Message>,
 }
 
 impl Panel {
-    pub fn new(profile: Profile, voice: Arc<Voice>) -> Result<Panel, String> {
+    pub fn new(profile: Profile, voice: Arc<Voice>, output: Arc<Output>) -> Result<Panel, String> {
         voice.set_switch(voice::Mute::Unknown);
         let (sender, messages) = channel();
-        let observer = sender.clone();
+        let changed = sender.clone();
         if !voice.observe(move || {
-            let _ = observer.send(Message::Voice);
+            let _ = changed.send(Message::Changed);
         }) {
             return Err("the voice satellite already has an observer".into());
+        }
+        let changed = sender.clone();
+        if !output.observe(move || {
+            let _ = changed.send(Message::Changed);
+        }) {
+            return Err("the output already has an observer".into());
         }
         let ring = simulate::ring(profile.chip);
         let leds = SimulatedLeds::new(&ring);
         Ok(Panel {
             closings: voice.status().closings,
             voice,
+            revision: output.snapshot().0,
+            output,
             profile,
             input: SimulatedInput::default(),
             inputs: None,
             indicator: Indicator::new(ring, leds, profile.ceiling, Order::Unknown),
-            volume: Volume::new(SIMULATED_VOLUME).ok_or("invalid simulated volume")?,
             volume_until: None,
             shown: None,
             lit: false,
+            faulty: false,
+            failure: String::new(),
             retry: None,
             messages,
             sender,
@@ -212,7 +241,9 @@ impl Panel {
                     Polarity::SetIsUnmuted => "set-is-unmuted",
                 }
             );
-            console(&mut BufReader::new(Split { input, commands }));
+            console(&mut BufReader::new(Split::new(input, PREFIX, |words| {
+                forward(&commands, words)
+            })));
         }))
     }
 
@@ -259,19 +290,26 @@ impl Panel {
                 };
                 self.indicator.leds_mut().set(&name, state);
             }
+            Command::OutputMute(muted) => {
+                self.output.change("the panel", |level| Level {
+                    muted: muted.unwrap_or(!level.muted),
+                    ..level
+                });
+            }
             Command::Status => {
                 self.step(Instant::now());
                 let status = self.voice.status();
                 eprintln!(
-                    "panel: {}, volume {} %, switch {}, voice mute {} {}, peak {}",
+                    "panel: {}, {}, switch {}, voice mute {} {}, signalling {}, peak {}",
                     if self.lit { "lit" } else { "released" },
-                    self.volume.percent(),
+                    self.output.level(),
                     self.inputs
                         .as_ref()
                         .and_then(Inputs::switch)
                         .map_or("unknown", |set| if set { "1" } else { "0" }),
                     mute_name(state(&status, None).mute),
                     status.phase,
+                    if self.faulty { "faulty" } else { "ok" },
                     self.indicator.leds().peak()
                 );
             }
@@ -287,10 +325,15 @@ impl Panel {
             self.release(now);
             self.shown = None;
         }
+        let (revision, level) = self.output.snapshot();
+        if revision != self.revision {
+            self.revision = revision;
+            self.volume_until = Some(now + VOLUME_SHOWN);
+        }
         if status.mute != voice::Mute::Off || self.volume_until.is_some_and(|until| now >= until) {
             self.volume_until = None;
         }
-        let volume = self.volume_until.map(|_| self.volume);
+        let volume = self.volume_until.and_then(|_| shown_volume(level));
         self.show(state(&status, volume), now);
         [reopen, self.volume_until, self.retry]
             .into_iter()
@@ -299,10 +342,7 @@ impl Panel {
     }
 
     fn show(&mut self, state: State, now: Instant) {
-        if self.shown == Some(state) {
-            if self.retry.is_some_and(|at| now >= at) {
-                self.release(now);
-            }
+        if self.faulty && !self.recover(state.mute, now) || self.shown == Some(state) {
             return;
         }
         self.shown = Some(state);
@@ -321,8 +361,52 @@ impl Panel {
                 }
             }
             Err(e) => {
-                eprintln!("panel: ring not shown, {e}");
+                self.failed(&format!("ring not shown, {e}"), now);
+                self.lit = true;
                 self.release(now);
+                self.retry = Some(now + RETRY);
+            }
+        }
+    }
+
+    fn failed(&mut self, failure: &str, now: Instant) {
+        if self.failure != failure {
+            self.failure = failure.into();
+            eprintln!("panel: {failure}");
+        }
+        self.retry = Some(now + RETRY);
+        if !self.faulty {
+            self.faulty = true;
+            self.shown = None;
+            self.voice.set_faulty(true);
+            eprintln!("panel: signalling faulty, no run until it is verified");
+        }
+    }
+
+    fn recover(&mut self, mute: Mute, now: Instant) -> bool {
+        if self.retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        if mute != Mute::Off {
+            if self.retry.is_some() {
+                self.release(now);
+            }
+            return false;
+        }
+        match self.indicator.probe() {
+            Ok(()) => {
+                self.released();
+                self.faulty = false;
+                self.failure.clear();
+                self.shown = None;
+                self.voice.set_faulty(false);
+                eprintln!("panel: signalling verified, a new request may start a run");
+                true
+            }
+            Err(e) => {
+                self.indicator.leds_mut().take_writes();
+                self.failed(&format!("ring not verified, {e}"), now);
+                false
             }
         }
     }
@@ -330,10 +414,7 @@ impl Panel {
     fn release(&mut self, now: Instant) {
         match self.indicator.release() {
             Ok(()) => self.released(),
-            Err(e) => {
-                self.retry = Some(now + RETRY);
-                eprintln!("panel: ring not released, {e}");
-            }
+            Err(e) => self.failed(&format!("ring not released, {e}"), now),
         }
     }
 
@@ -413,10 +494,19 @@ impl Panel {
         }
         self.voice.set_switch(voice_mute(mute));
         for event in events {
-            if let Some(volume) = self.volume.after(*event) {
-                self.volume = volume;
+            let mut pressed = false;
+            self.output.change("the panel", |level| {
+                let Some(volume) = Volume::new(level.percent).and_then(|v| v.after(*event)) else {
+                    return level;
+                };
+                pressed = true;
+                Level {
+                    percent: volume.percent(),
+                    ..level
+                }
+            });
+            if pressed {
                 self.volume_until = Some(now + VOLUME_SHOWN);
-                eprintln!("panel: simulated volume {} %", volume.percent());
             }
             match event {
                 Event::Button(Button::Action, Action::Press) if !known || lost => {
@@ -451,38 +541,6 @@ impl Drop for Panel {
     }
 }
 
-struct Split<'a> {
-    input: &'a mut dyn BufRead,
-    commands: Sender<Message>,
-}
-
-impl Read for Split<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let mut line = Vec::new();
-            let most = MAX_LINE.min(buf.len() as u64);
-            (&mut *self.input).take(most).read_until(b'\n', &mut line)?;
-            let text = String::from_utf8_lossy(&line);
-            let words: Vec<_> = text.split_whitespace().collect();
-            let Some((&PREFIX, words)) = words.split_first() else {
-                buf[..line.len()].copy_from_slice(&line);
-                return Ok(line.len());
-            };
-            if line.last() != Some(&b'\n') {
-                return Ok(0);
-            }
-            match parse(words) {
-                Some(command) => {
-                    if self.commands.send(Message::Command(command)).is_err() {
-                        return Ok(0);
-                    }
-                }
-                None => eprintln!("panel: refused, use {COMMANDS}"),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +549,7 @@ mod tests {
         voice::{EVENT_RESPONSE, Link, Outlet, RUN_RESPONSE, SUBSCRIBE_REQUEST, Timing},
     };
     use opendot_peripherals::indicator::{Change, Leds};
+    use std::io::{self, Read};
 
     const BOTH: [&str; 2] = [
         "simulated-lp5036:20:set-is-muted",
@@ -512,7 +571,12 @@ mod tests {
     }
 
     fn panel(name: &str) -> Panel {
-        let mut panel = Panel::new(profile(name).unwrap(), Arc::new(Voice::synthetic())).unwrap();
+        let mut panel = Panel::new(
+            profile(name).unwrap(),
+            Arc::new(Voice::synthetic()),
+            Arc::default(),
+        )
+        .unwrap();
         panel.step(Instant::now());
         panel
     }
@@ -550,7 +614,8 @@ mod tests {
             Timing::default(),
             Box::new(|frames| Some(Box::new(voice::Synthetic::new(frames)))),
         ));
-        let mut panel = Panel::new(profile(name).unwrap(), Arc::clone(&voice)).unwrap();
+        let mut panel =
+            Panel::new(profile(name).unwrap(), Arc::clone(&voice), Arc::default()).unwrap();
         voice.set_mute(voice::Mute::Off);
         panel.step(Instant::now());
         let link = voice.attach().unwrap();
@@ -563,6 +628,14 @@ mod tests {
         assert_eq!(voice.status().phase, "streaming");
         assert_eq!(colors(&panel), vec![(255, [0, 0, 20]); 12]);
         run(&mut panel, &link);
+    }
+
+    fn recovered(panel: &mut Panel) {
+        for _ in 0..20 {
+            let Some(at) = panel.retry else { break };
+            panel.step(at);
+        }
+        assert!(!panel.faulty);
     }
 
     fn on_both(run: impl Fn(&mut Panel, &Link)) {
@@ -667,7 +740,7 @@ mod tests {
                 assert!(dark(panel), "{command}");
                 assert_eq!(panel.voice.status().mute, voice::Mute::On);
             }
-            assert_eq!(panel.volume.percent(), 55);
+            assert_eq!(panel.output.level().percent, 55);
         });
     }
 
@@ -717,9 +790,10 @@ mod tests {
             assert_eq!(panel.voice.status().phase, "idle");
             panel.voice.start(MAX_FRAMES).unwrap();
             panel.step(Instant::now());
-            assert_eq!(panel.voice.status().phase, "starting");
-            panel.release(Instant::now());
-            assert!(panel.retry.is_none(), "the failing write was not used up");
+            assert!(panel.faulty);
+            assert_eq!(panel.voice.status().phase, "idle");
+            recovered(panel);
+            assert_eq!(panel.voice.status().phase, "idle");
             assert!(dark(panel));
         });
     }
@@ -809,7 +883,7 @@ mod tests {
         let mut panel = panel(BOTH[0]);
         panel.voice.set_mute(voice::Mute::Off);
         act(&mut panel, "tap volume-down");
-        assert_eq!(panel.volume.percent(), 45);
+        assert_eq!(panel.output.level().percent, 45);
         assert_eq!(colors(&panel), vec![(255, [10; 3]); 12]);
         let until = panel.volume_until.unwrap();
         assert_eq!(panel.step(until - Duration::from_millis(1)), Some(until));
@@ -854,9 +928,164 @@ mod tests {
             let modules = colors(panel);
             assert_eq!(modules[3], (255, [7; 3]));
             assert!(modules.iter().all(|m| *m == modules[3] || m.1 == [0; 3]));
+            assert!(panel.faulty);
             act(panel, "switch 1");
             assert_eq!(colors(panel)[3], (255, [7; 3]));
+            act(panel, "switch 0");
+            assert!(panel.faulty);
+            act(panel, "give 3");
+            recovered(panel);
         });
+    }
+
+    #[test]
+    fn a_fault_before_the_start_refuses_every_request_until_it_is_verified() {
+        on_both(|panel, link| {
+            event(link, RUN_END);
+            panel.step(Instant::now());
+            let run = panel.voice.status().run;
+            act(panel, "fail 5 1000");
+            act(panel, "tap volume-up");
+            assert!(panel.faulty && dark(panel));
+            assert_eq!(panel.output.level().percent, 55);
+            act(panel, "tap action");
+            assert_eq!(
+                panel.voice.start(MAX_FRAMES),
+                Err(voice::Refused::Signalling)
+            );
+            for _ in 0..3 {
+                panel.step(panel.retry.unwrap());
+                assert!(panel.faulty);
+            }
+            act(panel, "fail 5 0");
+            recovered(panel);
+            let status = panel.voice.status();
+            assert_eq!((status.run, status.phase), (run, "idle"));
+            act(panel, "tap action");
+            let status = panel.voice.status();
+            assert_eq!((status.run, status.phase), (run + 1, "starting"));
+        });
+    }
+
+    #[test]
+    fn a_fault_at_the_start_cancels_before_any_audio() {
+        on_both(|panel, link| {
+            event(link, RUN_END);
+            panel.step(Instant::now());
+            act(panel, "fail 5 1000");
+            act(panel, "tap action");
+            let status = panel.voice.status();
+            assert!(panel.faulty && dark(panel));
+            assert_eq!((status.phase, status.sent), ("idle", 0));
+        });
+    }
+
+    #[test]
+    fn a_fault_during_the_run_cancels_it_for_good() {
+        on_both(|panel, link| {
+            let run = panel.voice.status().run;
+            act(panel, "take 3");
+            assert_eq!(panel.voice.status().phase, "streaming");
+            panel.output.set_percent(80, "the API");
+            panel.step(Instant::now());
+            assert!(panel.faulty);
+            let status = panel.voice.status();
+            assert_eq!((status.mute, status.phase), (voice::Mute::Off, "aborting"));
+            let sent = status.sent;
+            act(panel, "give 3");
+            recovered(panel);
+            panel.voice.step(link.id, &mut Open).unwrap();
+            event(link, RUN_END);
+            panel.step(Instant::now());
+            let status = panel.voice.status();
+            assert_eq!((status.run, status.phase, status.sent), (run, "idle", sent));
+        });
+    }
+
+    #[test]
+    fn a_release_at_mute_is_no_fault_but_a_failed_one_is() {
+        on_both(|panel, _| {
+            act(panel, "switch 1");
+            assert!(!panel.faulty && panel.retry.is_none() && dark(panel));
+            act(panel, "switch 0");
+            assert!(!panel.faulty);
+        });
+        on_both(|panel, link| {
+            act(panel, "fail 5 2");
+            act(panel, "switch 1");
+            assert!(panel.faulty);
+            while let Some(at) = panel.retry {
+                panel.step(at);
+            }
+            assert!(panel.faulty && dark(panel));
+            assert_eq!(panel.voice.start(MAX_FRAMES), Err(voice::Refused::Muted));
+            event(link, RUN_END);
+            act(panel, "switch 0");
+            assert!(!panel.faulty);
+            assert_eq!(panel.voice.status().phase, "idle");
+        });
+    }
+
+    #[test]
+    fn the_output_and_the_microphone_mute_are_independent() {
+        on_both(|panel, _| {
+            for muted in [true, false] {
+                panel.output.set_muted(muted, "the API");
+                panel.step(Instant::now());
+                let status = panel.voice.status();
+                assert_eq!((status.mute, status.phase), (voice::Mute::Off, "streaming"));
+            }
+            panel.output.set_muted(true, "the API");
+            act(panel, "switch 1");
+            for mute in [voice::Mute::On, voice::Mute::Unknown] {
+                panel.voice.set_mute(mute);
+                for command in [
+                    "output-mute on",
+                    "output-mute off",
+                    "output-mute toggle",
+                    "output-mute toggle",
+                    "tap volume-up",
+                ] {
+                    act(panel, command);
+                    assert_ne!(panel.voice.status().mute, voice::Mute::Off, "{command}");
+                    assert!(panel.voice.start(MAX_FRAMES).is_err() && dark(panel));
+                }
+                panel.output.change("the API", |_| Level {
+                    percent: 100,
+                    muted: false,
+                });
+                panel.step(Instant::now());
+                assert_ne!(panel.voice.status().mute, voice::Mute::Off);
+                assert!(dark(panel));
+            }
+            assert!(!panel.output.level().muted);
+            act(panel, "tap mute");
+            act(panel, "switch 0");
+            assert!(!panel.output.level().muted);
+        });
+    }
+
+    #[test]
+    fn a_remote_change_and_the_buttons_share_one_level_and_the_ring_shows_it() {
+        for name in BOTH {
+            let mut panel = panel(name);
+            panel.voice.set_mute(voice::Mute::Off);
+            act(&mut panel, "switch 0");
+            panel.output.set_percent(100, "the API");
+            panel.step(Instant::now());
+            assert_eq!(colors(&panel), vec![(255, [20; 3]); 12]);
+            act(&mut panel, "tap volume-down");
+            assert_eq!(panel.output.level().percent, 95);
+            act(&mut panel, "output-mute on");
+            assert!(colors(&panel).iter().all(|c| c.1 == [0; 3]));
+            act(&mut panel, "tap volume-down");
+            let level = panel.output.level();
+            assert_eq!((level.percent, level.muted), (90, true));
+            act(&mut panel, "output-mute toggle");
+            assert!(!panel.output.level().muted && !dark(&panel));
+            panel.step(panel.volume_until.unwrap());
+            assert!(dark(&panel));
+        }
     }
 
     #[test]
@@ -889,7 +1118,12 @@ mod tests {
     #[test]
     fn a_dead_panel_closes_the_voice() {
         let voice = Arc::new(Voice::synthetic());
-        let mut panel = Panel::new(profile(BOTH[0]).unwrap(), Arc::clone(&voice)).unwrap();
+        let mut panel = Panel::new(
+            profile(BOTH[0]).unwrap(),
+            Arc::clone(&voice),
+            Arc::default(),
+        )
+        .unwrap();
         voice.set_mute(voice::Mute::Off);
         panel.step(Instant::now());
         assert_eq!(voice.status().mute, voice::Mute::Off);
@@ -911,12 +1145,12 @@ mod tests {
         let (commands, queue) = channel();
         let mut input: &[u8] = b"start 5\npanel switch 1\npanel nonsense\nstop\npanel drop";
         let mut rest = String::new();
-        BufReader::new(Split {
-            input: &mut input,
-            commands,
-        })
+        BufReader::new(Split::new(&mut input, PREFIX, |words| {
+            forward(&commands, words)
+        }))
         .read_to_string(&mut rest)
         .unwrap();
+        drop(commands);
         assert_eq!(rest, "start 5\nstop\n");
         let queue: Vec<_> = queue.into_iter().collect();
         assert!(matches!(

@@ -108,6 +108,34 @@ impl<L: Leds> Indicator<L> {
         first
     }
 
+    pub fn probe(&mut self) -> Result<()> {
+        self.release()?;
+        self.check()?;
+        let probed = (0..self.held.len()).try_for_each(|i| self.rewrite(i));
+        let released = self.release();
+        probed.and(released)
+    }
+
+    fn rewrite(&mut self, i: usize) -> Result<()> {
+        let Some(Held { baseline, .. }) = self.held[i] else {
+            return Ok(());
+        };
+        let name = &self.ring.modules[i].name;
+        for change in [
+            Change::Intensity(baseline.intensity),
+            Change::Brightness(baseline.brightness),
+        ] {
+            self.leds
+                .write(name, change)
+                .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
+        }
+        let now = self.state(name)?;
+        if now != baseline {
+            return Err(Error::Busy(format!("{name} ({now})")));
+        }
+        Ok(())
+    }
+
     fn check(&mut self) -> Result<()> {
         let taking = self.held.iter().all(Option::is_none);
         let mut now = Vec::new();

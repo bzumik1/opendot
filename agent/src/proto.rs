@@ -135,7 +135,8 @@ impl Message {
 pub enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
-    Fixed,
+    Fixed32(u32),
+    Fixed64,
 }
 
 pub struct Fields<'a>(&'a [u8]);
@@ -165,12 +166,15 @@ impl<'a> Fields<'a> {
         let field = u32::try_from(tag >> 3).map_err(|_| FrameError::Varint)?;
         let value = match tag & 7 {
             0 => Value::Varint(self.varint()?),
-            1 => self.take(8).map(|_| Value::Fixed)?,
+            1 => self.take(8).map(|_| Value::Fixed64)?,
             2 => {
                 let length = self.varint()?;
                 Value::Bytes(self.take(length)?)
             }
-            5 => self.take(4).map(|_| Value::Fixed)?,
+            5 => {
+                let (bytes, _) = self.take(4)?.as_chunks::<4>();
+                Value::Fixed32(bytes.first().map_or(0, |b| u32::from_le_bytes(*b)))
+            }
             _ => return Err(FrameError::WireType),
         };
         Ok((field, value))
@@ -260,7 +264,7 @@ mod tests {
         let bytes = Message::default()
             .uint(1, 300)
             .bytes(2, &[7, 8])
-            .fixed32(3, 1)
+            .fixed32(3, 0x0102_0304)
             .into_bytes();
         let fields: Result<Vec<_>, _> = Fields::new(&bytes).collect();
         assert_eq!(
@@ -268,7 +272,7 @@ mod tests {
             [
                 (1, Value::Varint(300)),
                 (2, Value::Bytes(&[7, 8])),
-                (3, Value::Fixed)
+                (3, Value::Fixed32(0x0102_0304))
             ]
         );
         for bad in [

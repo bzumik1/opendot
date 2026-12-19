@@ -6,7 +6,8 @@ publish = false
 
 [features]
 simulated-voice-input = ["dep:micprobe", "dep:voice-input"]
-simulated-peripherals = ["dep:opendot-peripherals"]
+simulated-output = []
+simulated-peripherals = ["dep:opendot-peripherals", "simulated-output"]
 
 [dependencies]
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }

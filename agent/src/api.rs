@@ -1,3 +1,5 @@
+#[cfg(feature = "simulated-output")]
+use crate::output::{self, Output};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
@@ -7,7 +9,7 @@ use std::{
     fmt, fs,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -129,6 +131,8 @@ pub struct Config {
     pub handshake_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
+    #[cfg(feature = "simulated-output")]
+    pub output: Option<Arc<Output>>,
 }
 
 impl Config {
@@ -143,6 +147,8 @@ impl Config {
             handshake_timeout: Duration::from_secs(5),
             encryption: None,
             voice: None,
+            #[cfg(feature = "simulated-output")]
+            output: None,
         }
     }
 }
@@ -158,6 +164,10 @@ impl Server {
         check_listen(listen, config.encryption.is_some())?;
         if config.voice.is_some() && config.encryption.is_none() {
             return Err("refusing --voice without --encryption-key-file".into());
+        }
+        #[cfg(feature = "simulated-output")]
+        if config.output.is_some() && config.encryption.is_none() {
+            return Err("refusing --output without --encryption-key-file".into());
         }
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
@@ -239,6 +249,8 @@ enum Flow {
 struct Connection<'a> {
     stream: TcpStream,
     voice: Option<voice::Link<'a>>,
+    #[cfg(feature = "simulated-output")]
+    output: Option<output::Link<'a>>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -255,6 +267,8 @@ impl<'a> Connection<'a> {
         Self {
             stream,
             voice: None,
+            #[cfg(feature = "simulated-output")]
+            output: None,
             config,
             noise: config
                 .encryption
@@ -277,6 +291,10 @@ impl<'a> Connection<'a> {
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
+        }
+        #[cfg(feature = "simulated-output")]
+        if let Some(output) = self.config.output.as_deref() {
+            self.output = Some(output.attach()?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -321,17 +339,19 @@ impl<'a> Connection<'a> {
                 wait = wait.min(due - now);
             }
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
-            if let Some((voice, id)) = voice {
-                let step = voice.step(id, &mut self)?;
-                if let Some(until) = step.until {
-                    wait = wait.min(until.saturating_duration_since(Instant::now()));
-                }
-                if !self.poll(wait, step)? {
-                    continue;
-                }
-            } else {
+            let mut step = match voice {
+                Some((voice, id)) => voice.step(id, &mut self)?,
+                None => Wait::default(),
+            };
+            step.writable |= self.report_output()?;
+            if let Some(until) = step.until {
+                wait = wait.min(until.saturating_duration_since(Instant::now()));
+            }
+            if self.wakes().next().is_none() {
                 self.stream
                     .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            } else if !self.poll(wait, step)? {
+                continue;
             }
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok("peer closed"),
@@ -354,22 +374,50 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
-        let Some(link) = &self.voice else {
-            return Ok(true);
+    fn wakes(&self) -> impl Iterator<Item = &UnixStream> {
+        let voice = self.voice.iter().map(|link| &link.wake);
+        #[cfg(feature = "simulated-output")]
+        let voice = voice.chain(self.output.iter().map(|link| &link.wake));
+        voice
+    }
+
+    #[cfg(not(feature = "simulated-output"))]
+    fn report_output(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "simulated-output")]
+    fn report_output(&mut self) -> io::Result<bool> {
+        let Some((revision, level)) = self.output.as_ref().and_then(output::Link::pending) else {
+            return Ok(false);
         };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = output::state(fnv1_hash(output::OBJECT_ID), level);
+        self.send(output::STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.output {
+            link.reported(revision);
+        }
+        Ok(false)
+    }
+
+    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
         let events = if step.writable {
             libc::POLLIN | libc::POLLOUT
         } else {
             libc::POLLIN
         };
-        let mut fds = [
-            poll_fd(self.stream.as_raw_fd(), events),
-            poll_fd(link.wake.as_raw_fd(), libc::POLLIN),
-        ];
+        let mut fds = vec![poll_fd(self.stream.as_raw_fd(), events)];
+        fds.extend(
+            self.wakes()
+                .map(|wake| poll_fd(wake.as_raw_fd(), libc::POLLIN)),
+        );
         poll_all(&mut fds, wait)?;
-        if fds[1].revents != 0 {
-            link.clear_wake();
+        for (fd, wake) in fds[1..].iter().zip(self.wakes()) {
+            if fd.revents != 0 {
+                voice::clear_wake(wake);
+            }
         }
         Ok(fds[0].revents & !libc::POLLOUT != 0)
     }
@@ -430,9 +478,26 @@ impl<'a> Connection<'a> {
             }
             LIST_ENTITIES_REQUEST => {
                 self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                #[cfg(feature = "simulated-output")]
+                if self.output.is_some() {
+                    let entity = output::entity(fnv1_hash(output::OBJECT_ID));
+                    self.send(output::LIST_ENTITIES_RESPONSE, &entity)?;
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
-            SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
+            SUBSCRIBE_STATES_REQUEST => {
+                self.next_state = Some(Instant::now());
+                #[cfg(feature = "simulated-output")]
+                if let Some(link) = &mut self.output {
+                    link.subscribe();
+                }
+            }
+            #[cfg(feature = "simulated-output")]
+            output::COMMAND_REQUEST => {
+                if let Some(link) = &mut self.output {
+                    link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload)?;
+                }
+            }
             kind => {
                 let reply = match &self.voice {
                     Some(link) => link.receive(kind, &frame.payload)?,
@@ -515,7 +580,7 @@ fn server_info() -> String {
     format!("opendot-agent {}", env!("CARGO_PKG_VERSION"))
 }
 
-fn fnv1_hash(text: &str) -> u32 {
+pub(crate) fn fnv1_hash(text: &str) -> u32 {
     text.bytes().fold(2_166_136_261u32, |hash, byte| {
         hash.wrapping_mul(16_777_619) ^ u32::from(byte)
     })
