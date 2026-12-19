@@ -376,6 +376,8 @@ pub struct Voice {
     make_source: MakeSource,
     inner: Mutex<Inner>,
     observer: OnceLock<Observer>,
+    #[cfg(feature = "announce")]
+    on_start: OnceLock<Observer>,
 }
 
 impl Voice {
@@ -413,7 +415,22 @@ impl Voice {
                 sent: 0,
             }),
             observer: OnceLock::new(),
+            #[cfg(feature = "announce")]
+            on_start: OnceLock::new(),
         }
+    }
+
+    #[cfg(feature = "announce")]
+    pub fn on_start(&self, hook: impl Fn() + Send + Sync + 'static) -> bool {
+        self.on_start.set(Box::new(hook)).is_ok()
+    }
+
+    #[cfg(feature = "announce")]
+    pub fn listening(&self) -> bool {
+        matches!(
+            self.lock().phase,
+            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
+        )
     }
 
     fn lock(&self) -> Locked<'_> {
@@ -469,6 +486,10 @@ impl Voice {
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
+        #[cfg(feature = "announce")]
+        if let Some(hook) = self.on_start.get() {
+            hook();
+        }
         inner.wake();
         Ok(())
     }

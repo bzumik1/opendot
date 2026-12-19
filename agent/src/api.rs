@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "simulated-output")]
+pub const OUTPUT_NEEDS_KEY: &str = "refusing --output without --encryption-key-file";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:6053";
 pub const DEFAULT_INTERFACE: &str = "wlan0";
 
@@ -133,6 +135,8 @@ pub struct Config {
     pub voice: Option<Arc<Voice>>,
     #[cfg(feature = "simulated-output")]
     pub output: Option<Arc<Output>>,
+    #[cfg(feature = "simulated-output")]
+    pub player: Option<Arc<dyn output::Playback>>,
 }
 
 impl Config {
@@ -149,6 +153,8 @@ impl Config {
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
+            #[cfg(feature = "simulated-output")]
+            player: None,
         }
     }
 }
@@ -167,7 +173,7 @@ impl Server {
         }
         #[cfg(feature = "simulated-output")]
         if config.output.is_some() && config.encryption.is_none() {
-            return Err("refusing --output without --encryption-key-file".into());
+            return Err(OUTPUT_NEEDS_KEY.into());
         }
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
@@ -388,16 +394,16 @@ impl<'a> Connection<'a> {
 
     #[cfg(feature = "simulated-output")]
     fn report_output(&mut self) -> io::Result<bool> {
-        let Some((revision, level)) = self.output.as_ref().and_then(output::Link::pending) else {
+        let Some((reports, report)) = self.output.as_ref().and_then(output::Link::pending) else {
             return Ok(false);
         };
         if !self.writable()? {
             return Ok(true);
         }
-        let state = output::state(fnv1_hash(output::OBJECT_ID), level);
+        let state = output::state(fnv1_hash(output::OBJECT_ID), report);
         self.send(output::STATE_RESPONSE, &state)?;
         if let Some(link) = &mut self.output {
-            link.reported(revision);
+            link.reported(reports);
         }
         Ok(false)
     }
@@ -480,7 +486,8 @@ impl<'a> Connection<'a> {
                 self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
                 #[cfg(feature = "simulated-output")]
                 if self.output.is_some() {
-                    let entity = output::entity(fnv1_hash(output::OBJECT_ID));
+                    let plays = self.config.player.is_some();
+                    let entity = output::entity(fnv1_hash(output::OBJECT_ID), plays);
                     self.send(output::LIST_ENTITIES_RESPONSE, &entity)?;
                 }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
@@ -495,7 +502,8 @@ impl<'a> Connection<'a> {
             #[cfg(feature = "simulated-output")]
             output::COMMAND_REQUEST => {
                 if let Some(link) = &mut self.output {
-                    link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload)?;
+                    let player = self.config.player.as_deref();
+                    link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
                 }
             }
             kind => {

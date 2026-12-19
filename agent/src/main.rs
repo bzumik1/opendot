@@ -1,6 +1,10 @@
+#[cfg(feature = "announce")]
+mod announce;
 mod api;
 #[cfg(feature = "simulated-output")]
 mod console;
+#[cfg(feature = "announce")]
+mod http_source;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -12,6 +16,8 @@ mod proto;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
+#[cfg(feature = "announce")]
+mod wav;
 
 use std::{
     env,
@@ -91,6 +97,36 @@ fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
     Err(format!("unknown voice source {name:?}: use synthetic"))
 }
 
+#[cfg(feature = "announce")]
+fn announcer(
+    source: http_source::Origin,
+    capture: Option<&std::path::Path>,
+    output: Arc<output::Output>,
+    voice: Option<Arc<voice::Voice>>,
+) -> Result<Arc<dyn output::Playback>, String> {
+    let sink = announce::SoftwareSink::default();
+    let sink: announce::Device = match capture {
+        Some(path) => Box::new(announce::Capture::create(sink, path)?),
+        None => Box::new(sink),
+    };
+    let input = voice.clone();
+    let player = Arc::new(announce::Player::new(
+        source,
+        http_source::Limits::default(),
+        sink,
+        output,
+        Box::new(move || input.as_ref().is_some_and(|voice| voice.listening())),
+    ));
+    if let Some(voice) = voice {
+        let player = Arc::clone(&player);
+        if !voice.on_start(move || player.interrupt()) {
+            return Err("the voice satellite already stops another output".into());
+        }
+    }
+    eprintln!("announce: playing from one approved loopback source, software output only");
+    Ok(player)
+}
+
 #[cfg(feature = "simulated-output")]
 fn ignore(input: &mut dyn BufRead) {
     let _ = io::copy(input, &mut io::sink());
@@ -107,6 +143,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut peripherals = None;
     #[cfg(feature = "simulated-output")]
     let mut output = None;
+    #[cfg(feature = "announce")]
+    let (mut announce_source, mut announce_capture) = (None, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -135,6 +173,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             }
             #[cfg(feature = "simulated-output")]
             "--output" => return Err(format!("unknown output {value:?}: use simulated")),
+            #[cfg(feature = "announce")]
+            "--announce-source" => announce_source = Some(http_source::Origin::parse(&value)?),
+            #[cfg(feature = "announce")]
+            "--announce-capture" => announce_capture = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -167,6 +209,18 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     #[cfg(feature = "simulated-output")]
     {
         config.output = output.clone();
+    }
+    #[cfg(feature = "announce")]
+    if announce_source.is_some() || announce_capture.is_some() {
+        let source = announce_source.ok_or("--announce-capture needs --announce-source")?;
+        let output = output
+            .clone()
+            .ok_or("--announce-source needs --output simulated")?;
+        if config.encryption.is_none() {
+            return Err(api::OUTPUT_NEEDS_KEY.into());
+        }
+        let capture = announce_capture.as_deref();
+        config.player = Some(announcer(source, capture, output, config.voice.clone())?);
     }
     let mode = if config.encryption.is_some() {
         "Noise encryption"
@@ -286,6 +340,31 @@ mod tests {
         assert_eq!(
             refusal(&["--output", "simulated"]),
             "unknown option --output"
+        );
+    }
+
+    #[cfg(not(feature = "announce"))]
+    #[test]
+    fn a_build_without_the_feature_has_no_announcements() {
+        for option in ["--announce-source", "--announce-capture"] {
+            assert_eq!(refusal(&[option, "x"]), format!("unknown option {option}"));
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn announcements_need_an_approved_source_and_a_simulated_output() {
+        let source = "http://127.0.0.1:8000/announce/";
+        let refused = refusal(&["--announce-source", "http://example.com:80/token/"]);
+        assert!(!refused.contains("example") && !refused.contains("token"));
+        let device = ["--mac", "02:00:00:00:00:01"];
+        assert_eq!(
+            refusal(&[&device[..], &["--announce-source", source]].concat()),
+            "--announce-source needs --output simulated"
+        );
+        assert_eq!(
+            refusal(&[&device[..], &["--announce-capture", "/nowhere/x"]].concat()),
+            "--announce-capture needs --announce-source"
         );
     }
 

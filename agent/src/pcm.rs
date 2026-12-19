@@ -8,7 +8,7 @@ const UNITY: i64 = 1 << 16;
 const RAMPS_PER_SECOND: u32 = 50;
 const PIECES_PER_SECOND: u32 = 200;
 const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
-const SAMPLE_BYTES: usize = 2;
+pub const SAMPLE_BYTES: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -21,7 +21,7 @@ impl Format {
         RATES.contains(&self.rate) && matches!(self.channels, 1 | 2)
     }
 
-    fn frame_bytes(self) -> usize {
+    pub fn frame_bytes(self) -> usize {
         usize::from(self.channels) * SAMPLE_BYTES
     }
 }
@@ -30,6 +30,27 @@ pub trait Sink {
     fn begin(&mut self, format: Format);
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool;
     fn drain(&mut self, cancel: &AtomicBool) -> bool;
+    #[cfg(feature = "announce")]
+    fn discard(&mut self) {}
+}
+
+#[cfg(feature = "announce")]
+impl<S: Sink + ?Sized> Sink for Box<S> {
+    fn begin(&mut self, format: Format) {
+        (**self).begin(format);
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        (**self).write(pcm, cancel)
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        (**self).drain(cancel)
+    }
+
+    fn discard(&mut self) {
+        (**self).discard();
+    }
 }
 
 fn target(level: Level) -> i64 {
@@ -148,6 +169,12 @@ impl<S: Sink> Sink for Attenuated<S> {
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         self.stream.take().is_some() && !cancel.load(Ordering::SeqCst) && self.sink.drain(cancel)
+    }
+
+    #[cfg(feature = "announce")]
+    fn discard(&mut self) {
+        self.stream = None;
+        self.sink.discard();
     }
 }
 

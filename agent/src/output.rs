@@ -9,6 +9,7 @@ use std::{
     io::{self, BufReader, ErrorKind, Write},
     os::unix::net::UnixStream,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    time::Instant,
 };
 
 pub const LIST_ENTITIES_RESPONSE: u32 = 63;
@@ -19,8 +20,18 @@ pub const STEP: u8 = 5;
 
 const FEATURE_VOLUME_SET: u64 = 1 << 2;
 const FEATURE_VOLUME_MUTE: u64 = 1 << 3;
+const FEATURE_PLAY_MEDIA: u64 = 1 << 9;
 const FEATURE_VOLUME_STEP: u64 = 1 << 10;
+const FEATURE_STOP: u64 = 1 << 12;
+const FEATURE_MEDIA_ANNOUNCE: u64 = 1 << 20;
+const PURPOSES: [u64; 2] = [0, 1];
+const PLAYED_FORMAT: pcm::Format = pcm::Format {
+    rate: 48_000,
+    channels: 1,
+};
 const STATE_IDLE: u64 = 1;
+const STATE_PLAYING: u64 = 2;
+const COMMAND_STOP: u64 = 2;
 const COMMAND_MUTE: u64 = 3;
 const COMMAND_UNMUTE: u64 = 4;
 const COMMAND_VOLUME_UP: u64 = 6;
@@ -43,9 +54,22 @@ impl fmt::Display for Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub level: Level,
+    pub playing: bool,
+}
+
+pub trait Playback: Send + Sync {
+    fn announce(&self, url: &str, received: Instant) -> Result<(), String>;
+    fn stop(&self);
+}
+
 struct Inner {
     level: Level,
     revision: u64,
+    playing: bool,
+    reports: u64,
     next_id: u64,
     listeners: Vec<(u64, UnixStream)>,
 }
@@ -66,10 +90,21 @@ impl Default for Output {
                     muted: false,
                 },
                 revision: 0,
+                playing: false,
+                reports: 0,
                 next_id: 0,
                 listeners: Vec::new(),
             }),
             observer: OnceLock::new(),
+        }
+    }
+}
+
+impl Inner {
+    fn report(&mut self) {
+        self.reports += 1;
+        for (_, waker) in &self.listeners {
+            let _ = (&*waker).write(&[0]);
         }
     }
 }
@@ -88,6 +123,7 @@ impl Output {
         self.lock().level
     }
 
+    #[cfg(any(test, feature = "simulated-peripherals"))]
     pub fn snapshot(&self) -> (u64, Level) {
         let inner = self.lock();
         (inner.revision, inner.level)
@@ -103,9 +139,7 @@ impl Output {
         inner.level = level;
         inner.revision += 1;
         eprintln!("output: {level}, by {by}");
-        for (_, waker) in &inner.listeners {
-            let _ = (&*waker).write(&[0]);
-        }
+        inner.report();
         drop(inner);
         if let Some(observer) = self.observer.get() {
             observer();
@@ -119,6 +153,20 @@ impl Output {
 
     pub fn set_muted(&self, muted: bool, by: &str) {
         self.change(by, |level| Level { muted, ..level });
+    }
+
+    #[cfg(feature = "announce")]
+    pub fn set_playing(&self, playing: bool) {
+        let mut inner = self.lock();
+        if inner.playing != playing {
+            inner.playing = playing;
+            inner.report();
+        }
+    }
+
+    #[cfg(all(test, feature = "announce"))]
+    pub fn playing(&self) -> bool {
+        self.lock().playing
     }
 
     pub fn attach(&self) -> io::Result<Link<'_>> {
@@ -144,6 +192,10 @@ enum Refused {
     Volume(f32),
     Command(u64),
     Playback,
+    Music,
+    Mixed,
+    Url,
+    Player(String),
 }
 
 impl fmt::Display for Refused {
@@ -152,6 +204,10 @@ impl fmt::Display for Refused {
             Self::Volume(volume) => write!(f, "volume {volume} is not within 0-1"),
             Self::Command(command) => write!(f, "command {command} is not supported"),
             Self::Playback => f.write_str("media and announcements are not supported"),
+            Self::Music => f.write_str("only announcements are played"),
+            Self::Mixed => f.write_str("an announcement comes alone in its command"),
+            Self::Url => f.write_str("the media address is not text"),
+            Self::Player(reason) => f.write_str(reason),
         }
     }
 }
@@ -162,7 +218,8 @@ struct Request {
     device: u64,
     command: Option<u64>,
     volume: Option<f32>,
-    playback: bool,
+    media: Option<Vec<u8>>,
+    announcement: Option<bool>,
 }
 
 impl Request {
@@ -171,6 +228,7 @@ impl Request {
         let (mut command, mut volume) = (0, 0.0);
         let (mut has_command, mut has_volume) = (false, false);
         let (mut has_media, mut has_announcement) = (false, false);
+        let (mut media, mut announcement) = (Vec::new(), false);
         for field in Fields::new(payload) {
             match field? {
                 (1, Value::Fixed32(key)) => request.key = key,
@@ -179,8 +237,9 @@ impl Request {
                 (4, Value::Varint(has)) => has_volume = has != 0,
                 (5, Value::Fixed32(bits)) => volume = f32::from_bits(bits),
                 (6, Value::Varint(has)) => has_media = has != 0,
-                (7, Value::Bytes(_)) | (9, Value::Varint(_)) => {}
+                (7, Value::Bytes(url)) => media = url.to_vec(),
                 (8, Value::Varint(has)) => has_announcement = has != 0,
+                (9, Value::Varint(value)) => announcement = value != 0,
                 (10, Value::Varint(device)) => request.device = device,
                 (1..=10, _) => return Err(FrameError::WireType),
                 _ => {}
@@ -188,15 +247,23 @@ impl Request {
         }
         request.command = has_command.then_some(command);
         request.volume = has_volume.then_some(volume);
-        request.playback = has_media || has_announcement;
+        request.media = has_media.then_some(media);
+        request.announcement = has_announcement.then_some(announcement);
         Ok(request)
     }
 
-    fn check(&self) -> Result<(), Refused> {
-        if self.playback {
-            return Err(Refused::Playback);
+    fn check(&self, plays: bool) -> Result<(), Refused> {
+        let stops = plays && self.command == Some(COMMAND_STOP);
+        match (&self.media, self.announcement) {
+            (None, None) => {}
+            _ if !plays => return Err(Refused::Playback),
+            (None, Some(_)) if stops => {}
+            (Some(_), Some(true)) if self.command.is_none() && self.volume.is_none() => {}
+            (Some(_), None | Some(false)) => return Err(Refused::Music),
+            _ => return Err(Refused::Mixed),
         }
         if let Some(command) = self.command
+            && !stops
             && !matches!(
                 command,
                 COMMAND_MUTE | COMMAND_UNMUTE | COMMAND_VOLUME_UP | COMMAND_VOLUME_DOWN
@@ -239,16 +306,26 @@ impl Link<'_> {
         self.reported = None;
     }
 
-    pub fn pending(&self) -> Option<(u64, Level)> {
-        let (revision, level) = self.output.snapshot();
-        (self.subscribed && self.reported != Some(revision)).then_some((revision, level))
+    pub fn pending(&self) -> Option<(u64, Report)> {
+        let inner = self.output.lock();
+        let report = Report {
+            level: inner.level,
+            playing: inner.playing,
+        };
+        (self.subscribed && self.reported != Some(inner.reports)).then_some((inner.reports, report))
     }
 
-    pub fn reported(&mut self, revision: u64) {
-        self.reported = Some(revision);
+    pub fn reported(&mut self, reports: u64) {
+        self.reported = Some(reports);
     }
 
-    pub fn receive(&mut self, key: u32, payload: &[u8]) -> io::Result<()> {
+    pub fn receive(
+        &mut self,
+        key: u32,
+        payload: &[u8],
+        player: Option<&dyn Playback>,
+    ) -> io::Result<()> {
+        let received = Instant::now();
         let request = Request::parse(payload).map_err(|e| {
             io::Error::new(
                 ErrorKind::InvalidData,
@@ -259,13 +336,28 @@ impl Link<'_> {
             eprintln!("output: command for another entity ignored");
             return Ok(());
         }
-        match request.check() {
-            Ok(()) => {
-                self.output.change("the API", |level| request.apply(level));
-            }
-            Err(refused) => eprintln!("output: refused, {refused}"),
+        if let Err(refused) = self.perform(&request, player, received) {
+            eprintln!("output: refused, {refused}");
         }
         self.reported = None;
+        Ok(())
+    }
+
+    fn perform(
+        &self,
+        request: &Request,
+        player: Option<&dyn Playback>,
+        received: Instant,
+    ) -> Result<(), Refused> {
+        request.check(player.is_some())?;
+        if let (Some(player), Some(url)) = (player, &request.media) {
+            let url = std::str::from_utf8(url).map_err(|_| Refused::Url)?;
+            return player.announce(url, received).map_err(Refused::Player);
+        }
+        if let (Some(player), Some(COMMAND_STOP)) = (player, request.command) {
+            player.stop();
+        }
+        self.output.change("the API", |level| request.apply(level));
         Ok(())
     }
 }
@@ -279,22 +371,31 @@ impl Drop for Link<'_> {
     }
 }
 
-pub fn entity(key: u32) -> Vec<u8> {
-    Message::default()
+pub fn entity(key: u32, plays: bool) -> Vec<u8> {
+    let mut features = FEATURE_VOLUME_SET | FEATURE_VOLUME_MUTE | FEATURE_VOLUME_STEP;
+    let mut message = Message::default()
         .string(1, OBJECT_ID)
         .fixed32(2, key)
-        .string(3, "Announcer")
-        .uint(
-            11,
-            FEATURE_VOLUME_SET | FEATURE_VOLUME_MUTE | FEATURE_VOLUME_STEP,
-        )
-        .into_bytes()
+        .string(3, "Announcer");
+    if plays {
+        features |= FEATURE_PLAY_MEDIA | FEATURE_STOP | FEATURE_MEDIA_ANNOUNCE;
+        for purpose in PURPOSES {
+            let format = Message::default()
+                .string(1, "wav")
+                .uint(2, PLAYED_FORMAT.rate.into())
+                .uint(3, PLAYED_FORMAT.channels.into())
+                .uint(4, purpose)
+                .uint(5, pcm::SAMPLE_BYTES as u64);
+            message = message.bytes(9, &format.into_bytes());
+        }
+    }
+    message.uint(11, features).into_bytes()
 }
 
-pub fn state(key: u32, level: Level) -> Vec<u8> {
+pub fn state(key: u32, Report { level, playing }: Report) -> Vec<u8> {
     Message::default()
         .fixed32(1, key)
-        .uint(2, STATE_IDLE)
+        .uint(2, if playing { STATE_PLAYING } else { STATE_IDLE })
         .float(3, f32::from(level.percent) / 100.0)
         .bool(4, level.muted)
         .into_bytes()
@@ -366,6 +467,11 @@ mod tests {
         Level { percent, muted }
     }
 
+    fn state(key: u32, level: Level) -> Vec<u8> {
+        let playing = false;
+        super::state(key, Report { level, playing })
+    }
+
     fn volume(value: f32) -> Vec<u8> {
         Message::default()
             .fixed32(1, key())
@@ -423,7 +529,7 @@ mod tests {
             state(0x0403_0201, level(0, false)),
             [0x0d, 1, 2, 3, 4, 0x10, 1]
         );
-        let entity = entity(key());
+        let entity = entity(key(), false);
         let fields: Result<Vec<_>, _> = Fields::new(&entity).collect();
         assert_eq!(
             fields.unwrap(),
@@ -442,7 +548,7 @@ mod tests {
         let mut client = connect(addr);
         client.send(LIST, &[]);
         client.expect(SENSOR);
-        assert_eq!(client.expect(LIST_ENTITIES_RESPONSE), entity(key()));
+        assert_eq!(client.expect(LIST_ENTITIES_RESPONSE), entity(key(), false));
         client.expect(DONE);
 
         let mut client = connect(start(noise_config()));
@@ -569,7 +675,7 @@ mod tests {
             (1.0, 100),
         ] {
             let request = Request::parse(&volume(value)).unwrap();
-            assert_eq!(request.check(), Ok(()));
+            assert_eq!(request.check(false), Ok(()));
             assert_eq!(request.apply(level(50, true)), level(percent, true));
         }
         for percent in 0..=100u8 {
@@ -637,5 +743,122 @@ mod tests {
         console(Arc::clone(&output), next)(&mut input);
         assert_eq!(rest.recv().unwrap(), "start\nstatus\n");
         assert_eq!(output.level(), level(20, true));
+    }
+
+    #[derive(Default)]
+    struct Calls(Mutex<Vec<String>>);
+
+    impl Playback for Calls {
+        fn announce(&self, url: &str, _: Instant) -> Result<(), String> {
+            self.0.lock().unwrap().push(url.into());
+            if url.ends_with("busy") {
+                return Err("busy".into());
+            }
+            Ok(())
+        }
+
+        fn stop(&self) {
+            self.0.lock().unwrap().push("stop".into());
+        }
+    }
+
+    fn media(url: &[u8], announcement: bool) -> Message {
+        Message::default()
+            .fixed32(1, key())
+            .bool(6, true)
+            .bytes(7, url)
+            .bool(8, announcement)
+            .bool(9, announcement)
+    }
+
+    #[test]
+    fn a_player_adds_playing_to_the_entity() {
+        assert_eq!(key(), 0x1ddc_4c7a);
+        let flags = |payload: &[u8]| {
+            Fields::new(payload)
+                .filter_map(|field| match field.unwrap() {
+                    (11, Value::Varint(flags)) => Some(flags),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&entity(key(), false)), [0x40c]);
+        assert_eq!(flags(&entity(key(), true)), [0x10_160c]);
+        let formats: Vec<_> = Fields::new(&entity(key(), true))
+            .filter_map(|field| match field.unwrap() {
+                (9, Value::Bytes(format)) => Some(format.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            formats,
+            [
+                b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x28\x02".to_vec(),
+                b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x20\x01\x28\x02".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn announcements_and_stop_reach_the_player() {
+        let calls = Arc::new(Calls::default());
+        let output = Arc::new(Output::default());
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::clone(&calls) as Arc<dyn Playback>);
+        let mut client = subscribed(start(config), level(50, false));
+        let idle = state(key(), level(50, false));
+        let encoded_by_aioesphomeapi = [
+            13, 122, 76, 220, 29, 48, 1, 58, 36, 104, 116, 116, 112, 58, 47, 47, 49, 50, 55, 46,
+            48, 46, 48, 46, 49, 58, 56, 49, 50, 51, 47, 97, 110, 110, 111, 117, 110, 99, 101, 47,
+            120, 46, 119, 97, 118, 64, 1, 72, 1,
+        ];
+        for payload in [
+            encoded_by_aioesphomeapi.to_vec(),
+            [13, 122, 76, 220, 29, 16, 1, 24, 2].to_vec(),
+            media(b"busy", true).into_bytes(),
+            media(b"music", false).into_bytes(),
+            media(b"\xff", true).into_bytes(),
+            media(b"loud", true)
+                .bool(4, true)
+                .float(5, 1.0)
+                .into_bytes(),
+            media(b"mixed", true).bool(2, true).uint(3, 2).into_bytes(),
+        ] {
+            client.send(COMMAND_REQUEST as u16, &payload);
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{payload:?}");
+        }
+        assert_eq!(
+            *calls.0.lock().unwrap(),
+            ["http://127.0.0.1:8123/announce/x.wav", "stop", "busy"]
+        );
+        assert_eq!(output.level(), level(50, false));
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn playing_is_reported_and_survives_a_reconnect() {
+        let (output, addr) = serve();
+        let mut client = subscribed(addr, level(50, false));
+        let playing = |level| {
+            let playing = true;
+            super::state(key(), Report { level, playing })
+        };
+        output.set_playing(true);
+        assert_eq!(client.expect(STATE_RESPONSE), playing(level(50, false)));
+        output.set_playing(true);
+        output.set_percent(20, "test");
+        assert_eq!(client.expect(STATE_RESPONSE), playing(level(20, false)));
+        assert_eq!(output.snapshot().0, 1);
+        drop(client);
+        let mut client = connect(addr);
+        client.send(SUBSCRIBE, &[]);
+        let first = [client.receive().unwrap(), client.receive().unwrap()];
+        assert!(first.contains(&(STATE_RESPONSE, playing(level(20, false)))));
+        output.set_playing(false);
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state(key(), level(20, false))
+        );
     }
 }
