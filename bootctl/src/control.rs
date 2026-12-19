@@ -10,7 +10,7 @@ use crate::confirm::{
     CONFIRMATION_TTL, DeviceKey, Nonce, SIGNATURE_BYTES, SigningKey, Statement, VerifyingKey,
     fresh_nonce,
 };
-use crate::identity::{BootId, BuildIdentity, SystemId, hex, unhex};
+use crate::identity::{BootId, BuildIdentity, RunningSystem, SystemId, hex, unhex};
 use crate::slot::Slot;
 
 const HEADER: &str = "opendot-trial-ledger 1";
@@ -70,6 +70,12 @@ pub struct Recovery {
     pub boot_id: BootId,
     pub slot: Slot,
     pub build: BuildIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub running: RunningSystem,
+    pub committed: bool,
 }
 
 #[derive(Debug)]
@@ -282,18 +288,37 @@ impl Controller {
         &self.ledger
     }
 
-    pub fn begin(&mut self, order: &Order) -> Result<(), ControlError> {
-        if !order.build.is_complete() {
+    pub fn build_failed(&self, build: &BuildIdentity) -> bool {
+        self.ledger
+            .attempts
+            .iter()
+            .any(|a| a.outcome == Outcome::Failed && a.order.build == *build)
+    }
+
+    pub fn admissible(
+        &self,
+        device: &DeviceKey,
+        build: &BuildIdentity,
+    ) -> Result<(), ControlError> {
+        if !build.is_complete() {
             return Err(ControlError::IncompleteBuild);
         }
-        for a in &self.ledger.attempts {
-            if a.outcome == Outcome::Started && a.order.device == order.device {
-                return Err(ControlError::AttemptOpen);
-            }
-            if a.outcome == Outcome::Failed && a.order.build == order.build {
-                return Err(ControlError::BuildFailed);
-            }
+        if self
+            .ledger
+            .attempts
+            .iter()
+            .any(|a| a.outcome == Outcome::Started && a.order.device == *device)
+        {
+            return Err(ControlError::AttemptOpen);
         }
+        if self.build_failed(build) {
+            return Err(ControlError::BuildFailed);
+        }
+        Ok(())
+    }
+
+    pub fn begin(&mut self, order: &Order) -> Result<(), ControlError> {
+        self.admissible(&order.device, &order.build)?;
         let mut attempts = self.ledger.attempts.clone();
         attempts.push(Attempt {
             order: *order,
@@ -330,6 +355,19 @@ impl Controller {
         self.queries
             .insert(*device, (nonce, now + CONFIRMATION_TTL));
         Ok(nonce)
+    }
+
+    pub fn observe(
+        &mut self,
+        device: &DeviceKey,
+        signed: &[u8],
+        now: Instant,
+    ) -> Result<Seen, ControlError> {
+        let statement = self.answer(device, signed, now)?;
+        Ok(Seen {
+            running: statement.running,
+            committed: statement.committed,
+        })
     }
 
     pub fn receive(
