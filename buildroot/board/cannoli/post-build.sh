@@ -6,6 +6,9 @@ OPENDOT=$(cd "$BR2_EXTERNAL_OPENDOT_PATH/.." && pwd)
 LOCAL=${OPENDOT_LOCAL_DIR:-$OPENDOT/local}
 RUST_TARGET=aarch64-unknown-linux-musl
 AGENT_BUILD=$BUILD_DIR/opendot-agent
+CARGO_LOG=$AGENT_BUILD/cargo-messages.json
+CRATES_TXT=$AGENT_BUILD/crates.txt
+NOTICES=$TARGET/usr/share/licenses/opendot-agent
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
 case "$AGENT_HTTPS" in
@@ -30,15 +33,39 @@ if [ "$AGENT_HTTPS" = 1 ]; then
 		AR_aarch64_unknown_linux_musl="$HOST_DIR/bin/aarch64-linux-ar" \
 		CFLAGS_aarch64_unknown_linux_musl="--sysroot=$STAGING_DIR"
 fi
-set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent
+cd "$OPENDOT"
+SYSROOT=$(env -i "$@" rustc --print sysroot)
+cd - > /dev/null
+[ -n "$SYSROOT" ] && [ -d "$SYSROOT" ] || { echo "post-build: rustc --print sysroot gave no directory" >&2; exit 1; }
+set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent --message-format=json-render-diagnostics
 if [ "$AGENT_HTTPS" = 1 ]; then
 	set -- "$@" --features announce-https
 fi
 
+install -d "$AGENT_BUILD"
+rm -f "$CARGO_LOG" "$CRATES_TXT"
 cd "$OPENDOT"
-env -i "$@"
+env -i "$@" > "$CARGO_LOG"
 cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
+
+python3 -I "$OPENDOT/tools/agent-notices.py" "$AGENT_HTTPS" "$CARGO_LOG" "$CRATES_TXT"
+RUST_DOC=$SYSROOT/share/doc/rust
+for f in "$CRATES_TXT" "$RUST_DOC/COPYRIGHT-library.html" "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$RUST_DOC"/licenses/*.txt; do
+	[ -f "$f" ] && [ -s "$f" ] || { echo "post-build: $f is missing or empty; the agent notices need it" >&2; exit 1; }
+done
+for d in "$NOTICES" "$NOTICES/licenses"; do
+	[ ! -L "$d" ] && { [ ! -e "$d" ] || [ -d "$d" ]; } || { echo "post-build: $d is not a plain directory" >&2; exit 1; }
+done
+install -d -m 0755 "$NOTICES" "$NOTICES/licenses"
+find "$NOTICES" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
+find "$NOTICES/licenses" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
+install -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
+install -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
+install -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"
+for f in "$RUST_DOC"/licenses/*.txt; do
+	install -m 0644 "$f" "$NOTICES/licenses/$(basename "$f")"
+done
 
 for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent; do
 	[ -x "$TARGET/$f" ] || { echo "post-build: $f is missing; the agent service needs it" >&2; exit 1; }

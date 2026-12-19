@@ -15,6 +15,8 @@ on:
       - Cargo.lock
       - tools/build-image.sh
       - tools/test-agent-image-https.sh
+      - tools/agent-notices.py
+      - tools/agent-notices-test.py
       - .github/workflows/image.yml
 permissions:
   contents: read
@@ -32,6 +34,8 @@ jobs:
           persist-credentials: false
       - name: Test the agent HTTPS build opt-in
         run: sh tools/test-agent-image-https.sh
+      - name: Test the agent notices generator
+        run: python3 -I -B tools/agent-notices-test.py
       - name: Restore downloads
         uses: actions/cache@v4
         with:

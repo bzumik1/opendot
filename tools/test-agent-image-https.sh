@@ -62,9 +62,30 @@ env > "@WORK@/cargo.env"
 printf '%s\n' "$@" > "@WORK@/cargo.args"
 mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
 echo agent > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-agent"
+echo '{"reason":"compiler-artifact","stub":true}'
+echo "cargo stub diagnostic" >&2
+if [ -e "@WORK@/cargo.fail" ]; then
+	echo '{"reason":"build-finished","success":false}'
+	exit 101
+fi
+echo '{"reason":"build-finished","success":true}'
 STUB
-sed -i "s#@WORK@#$WORK#g" "$WORK/bin/cargo"
-chmod 755 "$WORK/bin/docker" "$WORK/bin/cargo"
+cat > "$WORK/bin/rustc" <<'STUB'
+#!/bin/sh
+pwd > "@WORK@/rustc.cwd"
+env > "@WORK@/rustc.env"
+printf '%s\n' "$@" > "@WORK@/rustc.args"
+if [ -e "@WORK@/rustc.fail" ]; then
+	echo "rustc stub failure" >&2
+	exit 1
+fi
+if [ -e "@WORK@/rustc.empty" ]; then
+	exit 0
+fi
+echo "@WORK@/sysroot"
+STUB
+sed -i "s#@WORK@#$WORK#g" "$WORK/bin/cargo" "$WORK/bin/rustc"
+chmod 755 "$WORK/bin/docker" "$WORK/bin/cargo" "$WORK/bin/rustc"
 export FAKE_DIR=$WORK
 
 run_build_image() {
@@ -155,8 +176,45 @@ for tool in aarch64-linux-gcc aarch64-linux-ar; do
 done
 printf 'BR2_TARGET_GENERIC_HOSTNAME="testhost"\n' > "$WORK/br2-config"
 
+mkdir -p "$WORK/opendot/tools" "$WORK/opendot/agent/licenses"
+cat > "$WORK/opendot/tools/agent-notices.py" <<'STUB'
+import os
+import sys
+
+work = "@WORK@"
+with open(work + "/gen.args", "w") as handle:
+    handle.write("\n".join(sys.argv[1:]) + "\n")
+with open(work + "/gen.state", "w") as handle:
+    handle.write("isolated=%d cwd=%s\n" % (sys.flags.isolated, os.getcwd()))
+if os.path.exists(work + "/gen.fail"):
+    print("agent-notices stub failure", file=sys.stderr)
+    sys.exit(1)
+with open(sys.argv[2], "rb") as handle:
+    lines = len(handle.read().splitlines())
+if os.path.exists(work + "/gen.empty"):
+    text = ""
+else:
+    text = "stub notices profile %s, %d log lines\n" % (sys.argv[1], lines)
+with open(sys.argv[3], "w") as handle:
+    handle.write(text)
+STUB
+sed -i "s#@WORK@#$WORK#g" "$WORK/opendot/tools/agent-notices.py"
+echo "musl stub copyright" > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
+mkdir -p "$WORK/sysroot/share/doc/rust/licenses"
+echo "rust stub copyright" > "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html"
+echo "licence a" > "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt"
+echo "licence b" > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+echo "not a licence" > "$WORK/sysroot/share/doc/rust/licenses/README.md"
+
+KEEP_TARGET=
+
 prepare_target() {
-	rm -rf "$WORK/target" "$WORK/cargo-build" "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd"
+	if [ -n "$KEEP_TARGET" ]; then
+		rm -f "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" "$WORK/gen.args" "$WORK/gen.state"
+		return 0
+	fi
+	rm -rf "$WORK/target" "$WORK/cargo-build" "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" \
+		"$WORK/rustc.env" "$WORK/rustc.args" "$WORK/rustc.cwd" "$WORK/gen.args" "$WORK/gen.state"
 	mkdir -p "$WORK/target/usr/bin" "$WORK/target/sbin" "$WORK/target/usr/sbin" "$WORK/target/etc/init.d" \
 		"$WORK/target/etc/opendot" "$WORK/target/lib" "$WORK/target/usr/lib"
 	for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent etc/init.d/S01syslogd; do
@@ -204,6 +262,7 @@ build
 aarch64-unknown-linux-musl
 -p
 opendot-agent
+--message-format=json-render-diagnostics
 ARGS
 }
 
@@ -260,6 +319,124 @@ check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "STAGING_DIR is 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR=
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/cargo.args" ]' "opt-in with an empty STAGING_DIR stops before cargo"
+
+NOTICE_DIR=usr/share/licenses/opendot-agent
+
+post_default
+status=$?
+base_args > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/cargo.args"' "notices: default run succeeds with the JSON message format"
+check 'grep -qx "cargo stub diagnostic" "$WORK/post.out"' "notices: cargo stderr stays visible"
+check 'grep -q "\"reason\":\"compiler-artifact\"" "$WORK/cargo-build/opendot-agent/cargo-messages.json" && ! grep -q "cargo stub diagnostic" "$WORK/cargo-build/opendot-agent/cargo-messages.json" && ! grep -q "compiler-artifact" "$WORK/post.out"' "notices: only cargo stdout goes to the log file"
+check '[ "$(cat "$WORK/gen.args")" = "$(printf "0\n%s\n%s" "$WORK/cargo-build/opendot-agent/cargo-messages.json" "$WORK/cargo-build/opendot-agent/crates.txt")" ]' "notices: generator gets the profile, the log and the output"
+check 'grep -qx "isolated=1 cwd=.*" "$WORK/gen.state"' "notices: generator runs under python3 -I"
+check '[ "$(cat "$WORK/rustc.args")" = "$(printf "%s\n%s" --print sysroot)" ] && [ "$(cat "$WORK/rustc.cwd")" = "$WORK/opendot" ]' "notices: rustc prints the sysroot from the repository"
+check '! grep -q "^CFLAGS=\|^CC=\|^CARGO_BUILD_TARGET=" "$WORK/rustc.env" && grep -q "^HOME=$WORK/home$" "$WORK/rustc.env"' "notices: rustc runs under env -i with the cargo environment"
+check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "notices: crates.txt is installed from the generator output"
+check 'cmp -s "$WORK/opendot/agent/licenses/musl-COPYRIGHT" "$WORK/target/$NOTICE_DIR/musl-COPYRIGHT" && cmp -s "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/target/$NOTICE_DIR/COPYRIGHT-library.html"' "notices: musl and Rust library copyright files are installed"
+check 'cmp -s "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt" && cmp -s "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/B-LICENSE.txt" && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/README.md" ]' "notices: only the licenses/*.txt files are installed"
+check '[ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 5 ]' "notices: exactly five files are installed"
+modes=$(for f in crates.txt musl-COPYRIGHT COPYRIGHT-library.html licenses/A-LICENSE.txt licenses/B-LICENSE.txt; do stat -c %a "$WORK/target/$NOTICE_DIR/$f"; done | sort -u)
+check '[ "$modes" = 644 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR")" = 755 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR/licenses")" = 755 ]' "notices: files are 0644 and directories 0755"
+
+post_with 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+status=$?
+check 'status_zero && grep -qx "stub notices profile 1, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt" && [ "$(sed -n 1p "$WORK/gen.args")" = 1 ]' "notices: the HTTPS build generates profile 1"
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR/licenses" "$WORK/target/$NOTICE_DIR/keepdir"
+echo old > "$WORK/target/$NOTICE_DIR/crates.txt"
+echo old > "$WORK/target/$NOTICE_DIR/STALE-TOP"
+echo old > "$WORK/target/$NOTICE_DIR/licenses/STALE-LICENSE.txt"
+echo old > "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt"
+ln -s /nonexistent "$WORK/target/$NOTICE_DIR/stale-link"
+echo keep > "$WORK/target/$NOTICE_DIR/keepdir/file"
+echo keep > "$WORK/target/usr/share/licenses/other-package"
+KEEP_TARGET=1
+post_default
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$WORK/target/$NOTICE_DIR/STALE-TOP" ] && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/STALE-LICENSE.txt" ] && [ ! -L "$WORK/target/$NOTICE_DIR/stale-link" ]' "notices: stale files and links are replaced away"
+check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt" && cmp -s "$WORK/sysroot/share/doc/rust/licenses/A-LICENSE.txt" "$WORK/target/$NOTICE_DIR/licenses/A-LICENSE.txt"' "notices: existing files are overwritten with the new content"
+check '[ -f "$WORK/target/$NOTICE_DIR/keepdir/file" ] && [ -f "$WORK/target/usr/share/licenses/other-package" ]' "notices: nothing outside the regular files of the two directories is removed"
+
+prepare_target
+mkdir -p "$WORK/target/usr/share/licenses"
+ln -s "$WORK/outside" "$WORK/target/$NOTICE_DIR"
+mkdir -p "$WORK/outside"
+echo keep > "$WORK/outside/file"
+KEEP_TARGET=1
+post_default
+status=$?
+KEEP_TARGET=
+check 'status_nonzero && [ -f "$WORK/outside/file" ] && grep -q "is not a plain directory" "$WORK/post.out"' "notices: a symlinked notice directory stops the build and nothing behind it is touched"
+rm -rf "$WORK/outside"
+
+touch "$WORK/cargo.fail"
+post_default
+status=$?
+check 'status_nonzero && grep -q "cargo stub diagnostic" "$WORK/post.out" && [ ! -e "$WORK/gen.args" ] && [ ! -e "$WORK/target/usr/bin/opendot-agent" ] && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a failing cargo fails the build before the generator"
+check 'grep -q "\"success\":false" "$WORK/cargo-build/opendot-agent/cargo-messages.json"' "notices: the log of a failed cargo build is preserved"
+rm -f "$WORK/cargo.fail"
+
+touch "$WORK/gen.fail"
+post_default
+status=$?
+check 'status_nonzero && grep -q "agent-notices stub failure" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ] && [ ! -e "$WORK/cargo-build/opendot-agent/crates.txt" ]' "notices: a failing generator fails the build and leaves no crates.txt"
+rm -f "$WORK/gen.fail"
+
+touch "$WORK/gen.empty"
+post_default
+status=$?
+check 'status_nonzero && grep -q "crates.txt is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty generator output fails the build"
+rm -f "$WORK/gen.empty"
+
+touch "$WORK/rustc.fail"
+post_default
+status=$?
+check 'status_nonzero && grep -q "rustc stub failure" "$WORK/post.out" && [ ! -e "$WORK/cargo.args" ]' "notices: a failing rustc stops before cargo"
+rm -f "$WORK/rustc.fail"
+
+touch "$WORK/rustc.empty"
+post_default
+status=$?
+check 'status_nonzero && grep -q "gave no directory" "$WORK/post.out" && [ ! -e "$WORK/cargo.args" ]' "notices: an empty sysroot stops before cargo"
+rm -f "$WORK/rustc.empty"
+
+for missing in COPYRIGHT-library.html; do
+	mv "$WORK/sysroot/share/doc/rust/$missing" "$WORK/missing.keep"
+	post_default
+	status=$?
+	expect_missing="$missing is missing or empty"
+	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $missing fails the build before anything is installed"
+	mv "$WORK/missing.keep" "$WORK/sysroot/share/doc/rust/$missing"
+done
+
+mv "$WORK/sysroot/share/doc/rust/licenses" "$WORK/licenses.keep"
+post_default
+status=$?
+check 'status_nonzero && grep -q "licenses/\*.txt is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing licenses directory fails the build"
+mv "$WORK/licenses.keep" "$WORK/sysroot/share/doc/rust/licenses"
+
+: > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+post_default
+status=$?
+check 'status_nonzero && grep -q "B-LICENSE.txt is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty licence file fails the build"
+echo "licence b" > "$WORK/sysroot/share/doc/rust/licenses/B-LICENSE.txt"
+
+: > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
+post_default
+status=$?
+check 'status_nonzero && grep -q "musl-COPYRIGHT is missing or empty" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty musl-COPYRIGHT fails the build"
+rm "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
+post_default
+status=$?
+check 'status_nonzero && grep -q "musl-COPYRIGHT is missing or empty" "$WORK/post.out"' "notices: a missing musl-COPYRIGHT fails the build"
+echo "musl stub copyright" > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
+
+post_default
+status=$?
+check 'status_zero && [ -s "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: the build passes again with the inputs restored"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]
