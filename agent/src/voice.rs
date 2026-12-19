@@ -328,6 +328,14 @@ struct Speech {
 }
 
 #[cfg(feature = "simulated-peripherals")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation {
+    Fresh,
+    Stale,
+    Refused,
+}
+
+#[cfg(feature = "simulated-peripherals")]
 struct Ring {
     ready: bool,
     since: Instant,
@@ -1094,20 +1102,33 @@ impl Voice {
         self.lock().source.is_none()
     }
 
+    #[cfg(all(test, feature = "simulated-peripherals"))]
+    pub fn is_confirmed(&self) -> bool {
+        self.lock()
+            .ring
+            .as_ref()
+            .is_some_and(|ring| ring.checked.is_some())
+    }
+
     #[cfg(feature = "simulated-peripherals")]
-    pub fn confirm(&self, run: u32, at: Instant) {
+    pub fn confirm(&self, run: u32, at: Instant) -> Confirmation {
         let mut inner = self.lock();
         if inner.run != run || !inner.capturing() {
-            return;
+            return Confirmation::Refused;
         }
         let now = Instant::now();
         let Some(ring) = inner.ring.as_mut().filter(|ring| ring.ready) else {
-            return;
+            return Confirmation::Refused;
         };
+        if at < ring.since {
+            return Confirmation::Stale;
+        }
         let first = ring.checked.is_none();
         let since = ring.since;
+        let mut confirmation = Confirmation::Fresh;
         if now >= ring.checked.unwrap_or(since) + self.timing.signal {
             inner.lose_ring("the ring was not confirmed in time");
+            confirmation = Confirmation::Refused;
         } else {
             ring.checked = Some(at.min(now));
             if first {
@@ -1124,6 +1145,7 @@ impl Voice {
             }
         }
         inner.wake();
+        confirmation
     }
 
     #[cfg(not(feature = "simulated-peripherals"))]
@@ -3180,6 +3202,28 @@ pub(crate) mod tests {
             confirm(&voice);
             expect_silence(&mut client);
             assert_eq!(voice.start(1), Err(Refused::Signalling));
+        }
+
+        #[test]
+        fn a_confirmation_older_than_the_opening_is_never_trusted() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            let since = voice.lock().ring.as_ref().unwrap().since;
+            for age in [1, 100, 400] {
+                let older = since - Duration::from_millis(age);
+                let run = voice.status().run;
+                assert_eq!(voice.confirm(run, older), Confirmation::Stale, "{age}");
+                assert!(!voice.is_confirmed(), "{age}");
+            }
+            expect_silence(&mut client);
+            let status = voice.status();
+            assert_eq!((status.sent, status.ready, status.notice), (0, true, false));
+            let run = voice.status().run;
+            assert_eq!(voice.confirm(run, Instant::now()), Confirmation::Fresh);
+            assert!(voice.is_confirmed());
+            assert!(audio(&client.expect(AUDIO)).is_some());
         }
 
         struct Delayed(Synthetic, bool);

@@ -463,9 +463,12 @@ impl Panel {
                     );
                 }
                 if capturing {
-                    self.check = Some(now + CHECK);
-                    self.confirmed = status.run;
-                    self.voice.confirm(status.run, now);
+                    if self.voice.confirm(status.run, now) == voice::Confirmation::Stale {
+                        self.check = Some(now);
+                    } else {
+                        self.check = Some(now + CHECK);
+                        self.confirmed = status.run;
+                    }
                 }
             }
             Err(e) => {
@@ -1234,6 +1237,128 @@ mod tests {
                 assert_eq!((status.phase, status.sent), ("aborting", 0));
                 assert!(!status.wake());
             });
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    #[derive(Default)]
+    struct Playback(std::sync::atomic::AtomicBool);
+
+    #[cfg(feature = "announce")]
+    impl Playback {
+        fn set(&self, busy: bool) {
+            self.0.store(busy, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    impl crate::speech::Speaker for Playback {
+        fn speak(
+            &self,
+            _: &[&str],
+            _: crate::output::Order,
+            _: crate::speech::Completion,
+        ) -> Result<u64, String> {
+            Err("refused".into())
+        }
+
+        fn hush(&self, _: u64) {}
+
+        fn interrupt(&self) {}
+
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn playing(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn quiet(&self) -> bool {
+            !self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    fn behind_a_playback(name: &str, run: impl Fn(&mut Panel, &Link, &Playback)) {
+        let mut panel = panel(name);
+        let voice = Arc::clone(&panel.voice);
+        let playback = Arc::new(Playback::default());
+        assert!(voice.set_speaker(Arc::clone(&playback) as Arc<dyn crate::speech::Speaker>));
+        voice.set_mute(voice::Mute::Off);
+        verified(&mut panel);
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        playback.set(true);
+        act(&mut panel, "tap action");
+        let status = voice.status();
+        assert_eq!((status.phase, status.sent), ("starting", 0));
+        assert!(!voice.is_confirmed() && dark(&panel));
+        run(&mut panel, &link, &playback);
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_ring_is_confirmed_at_once_when_the_playback_releases_the_output() {
+        for name in BOTH {
+            behind_a_playback(name, |panel, link, playback| {
+                pass(panel, CHECK * 3);
+                assert!(!panel.voice.is_confirmed() && dark(panel));
+                assert_eq!(panel.voice.status().phase, "starting");
+                playback.set(false);
+                panel.voice.step(link.id, &mut Open).unwrap();
+                assert_eq!(panel.voice.status().phase, "requested");
+                assert!(!panel.voice.is_confirmed());
+                let wait = panel.step(clock());
+                assert!(panel.voice.is_confirmed());
+                assert_eq!(colors(panel), vec![(255, [0, 0, 20]); 12]);
+                assert_eq!(panel.voice.status().sent, 0);
+                assert!(wait.is_some_and(|at| at <= clock() + CHECK));
+            });
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_ring_that_fails_after_the_playback_released_the_output_sends_nothing() {
+        for name in BOTH {
+            behind_a_playback(name, |panel, link, playback| {
+                act(panel, "fail 5 1000");
+                assert!(!panel.voice.is_confirmed());
+                playback.set(false);
+                panel.voice.step(link.id, &mut Open).unwrap();
+                panel.step(clock());
+                let status = panel.voice.status();
+                assert_eq!((status.phase, status.sent), ("aborting", 0));
+                assert_eq!(status.capture, voice::Capture::Waiting);
+                assert!(!status.wake() && !panel.voice.is_confirmed());
+                assert!(!panel.health.verified());
+                assert!(colors(panel).iter().all(|m| m.1 != [0, 0, 20]));
+            });
+        }
+    }
+
+    #[test]
+    fn a_confirmation_that_predates_the_opening_is_checked_again_at_once() {
+        for name in BOTH {
+            let mut panel = panel(name);
+            let voice = Arc::clone(&panel.voice);
+            voice.set_mute(voice::Mute::Off);
+            verified(&mut panel);
+            let link = voice.attach().unwrap();
+            subscribe(&link);
+            let earlier = Instant::now() - Duration::from_millis(1);
+            voice.start(MAX_FRAMES).unwrap();
+            let wait = panel.step(earlier);
+            assert!(!voice.is_confirmed());
+            assert!(wait.is_some_and(|at| at <= earlier));
+            let later = clock();
+            let wait = panel.step(later);
+            assert!(voice.is_confirmed());
+            assert_eq!(colors(&panel), vec![(255, [0, 0, 20]); 12]);
+            assert!(wait.is_some_and(|at| at > later));
+            voice.step(link.id, &mut Open).unwrap();
+            assert_eq!(voice.status().phase, "requested");
         }
     }
 
