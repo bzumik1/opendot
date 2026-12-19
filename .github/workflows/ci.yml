@@ -16,6 +16,14 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      - name: UBI host checks
+        working-directory: bootctl-ubi
+        run: |
+          cargo fmt --check --package opendot-bootctl-ubi
+          cargo clippy --locked --lib --test scrub -- -D warnings
+          cargo test --locked --lib --test scrub
+          sh lab/test-check-net-config.sh
+          sh lab/test-run-net.sh
       - name: Agent service and key tool
         run: |
           sh tools/test-agent-service.sh
