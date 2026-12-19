@@ -15,6 +15,8 @@ aarch64-linux-gnu-strip -o "$root/init" "$guest"
 aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
 	"$repo/bootctl/tests/oracle/driver.c" "$board/opendot_ab.c" -o "$root/oracle"
 aarch64-linux-gnu-strip "$root/oracle"
+CC=aarch64-linux-gnu-gcc "$repo/tools/build-ota-sim-supervisor.sh" "$root/supervisor" -static
+aarch64-linux-gnu-strip "$root/supervisor"
 cp -r "$work/pairs/approved" "$work/pairs/builds" "$root/inputs/"
 find "$root" -exec touch -h -d @0 {} +
-sha256sum "$root/init" "$root/oracle"
+sha256sum "$root/init" "$root/oracle" "$root/supervisor"

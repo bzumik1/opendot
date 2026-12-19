@@ -6,13 +6,17 @@ pub mod file {
     use std::io;
     use std::path::Path;
 
+    pub use bootctl_ubi::UbiError as FileError;
     use bootctl_ubi::{UbiError, UbiStore};
     pub use compat::file::{MIN_IO_BYTES, VOLUME_LEB_BYTES, VOLUME_LEBS};
     use compat::record::PAD_BYTE;
     use compat::store::{COPIES, IoError, RecordStore};
 
     #[derive(Debug)]
-    pub struct FileStore(UbiStore);
+    pub struct FileStore {
+        store: UbiStore,
+        ops: u64,
+    }
 
     impl FileStore {
         pub fn create(_: &Path) -> Result<FileStore, UbiError> {
@@ -25,21 +29,43 @@ pub mod file {
                     return Err(UbiError::Io(io::ErrorKind::AlreadyExists.into()));
                 }
             }
-            Ok(FileStore(store))
+            Ok(FileStore { store, ops: 0 })
         }
 
         pub fn open(_: &Path) -> Result<FileStore, UbiError> {
-            UbiStore::open().map(FileStore)
+            UbiStore::open().map(|store| FileStore { store, ops: 0 })
         }
     }
 
     impl RecordStore for FileStore {
         fn read(&mut self, lnum: usize) -> Result<Vec<u8>, IoError> {
-            self.0.read(lnum)
+            self.ops += 1;
+            self.store.read(lnum)
         }
 
         fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
-            self.0.change(lnum, data)
+            self.ops += 1;
+            self.store.change(lnum, data)
+        }
+    }
+
+    impl FileStore {
+        pub fn ops(&self) -> u64 {
+            self.ops
+        }
+
+        pub fn inject(&mut self, _: u64, _: compat::mem::Fault) {
+            panic!("record faults are not available on the UBI store, use the NAND faults");
+        }
+
+        pub fn clear_faults(&mut self) {}
+
+        pub fn reattach(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn powered(&self) -> bool {
+            true
         }
     }
 }

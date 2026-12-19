@@ -18,7 +18,6 @@ pub enum Stage {
 pub enum Fault {
     None,
     NotReady,
-    NotWritten,
     Interrupted(&'static str, u64),
     Damaged(&'static str, u64),
     Swapped,
@@ -164,12 +163,8 @@ impl<'a> Wire<'a> {
         }
     }
 
-    fn written(&mut self) -> io::Result<()> {
+    fn written(&mut self) {
         (self.probe)(Stage::Written);
-        if self.fault == Fault::NotWritten {
-            return Err(io::Error::other("not-written"));
-        }
-        Ok(())
     }
 }
 
@@ -197,8 +192,10 @@ macro_rules! transfer {
             fn damage(&mut self, part: $($lib)::+::volumes::Part, at: u64, data: &mut [u8]) {
                 Wire::damage(self, part.name(), at, data);
             }
-            fn written(&mut self) -> io::Result<()> {
-                Wire::written(self)
+            fn reached(&mut self, point: &str) {
+                if point == "readback" {
+                    Wire::written(self);
+                }
             }
         }
     };

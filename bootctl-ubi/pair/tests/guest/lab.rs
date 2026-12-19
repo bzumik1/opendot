@@ -3,7 +3,8 @@ use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bootctl::file::{FileStore, VOLUME_LEB_BYTES};
 use bootctl::identity::hex;
@@ -11,13 +12,14 @@ use bootctl::record::{self, Record};
 use bootctl::slot::Slot;
 use bootctl::txn::{self, RepairReport};
 use bootctl::uboot::{self, Key, Kind};
-use otactl::approved::{Approved, HEADER, Package};
+use otactl::approved::Package;
 
 use crate::common::oracle::c_boot;
 use crate::common::{confirm_by_hand, controller_key};
 use crate::device::Device;
 use crate::nand;
 use crate::spec::{Shape, Spec};
+use crate::trust::{bench, keys, listed, signed, trust};
 use crate::volumes::{Part, announce, attribute, mapped, measure, open_volume, tail_is_blank};
 use crate::wire::{Fault, Stage, Wire};
 
@@ -25,7 +27,6 @@ pub const BUILDS: &str = "/inputs/builds";
 pub const LAYOUT: u32 = 0x7fff_efff;
 const ROW: usize = 172;
 const TABLE: usize = 128 * ROW;
-const TRIAL_LIMIT: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
@@ -106,8 +107,10 @@ impl Flash {
 }
 
 pub fn real(version: &str) -> Package {
-    let approved = Approved::load(Path::new("/inputs/approved")).unwrap();
-    approved.version(version).unwrap().package
+    listed(Path::new("/inputs/approved"))
+        .version(version)
+        .unwrap()
+        .package
 }
 
 pub fn small(seed: u32, system: u32, fit: u32, shape: Shape) -> Package {
@@ -189,18 +192,16 @@ pub struct Rig {
 }
 
 fn configure(dir: &Path, packages: &[Package]) {
-    let mut approved = format!("{HEADER}\n");
     let mut behaviours = String::new();
     let mut seen = Vec::new();
     for p in packages {
         if seen.contains(p) {
             continue;
         }
-        approved += &format!("build v{} {p}\n", seen.len());
         behaviours += &format!("{} good\n", hex(&p.identity.fit_sha256));
         seen.push(*p);
     }
-    fs::write(dir.join("approved"), approved).unwrap();
+    fs::write(dir.join("approved"), signed(packages)).unwrap();
     fs::write(dir.join("behaviours"), behaviours).unwrap();
 }
 
@@ -214,10 +215,10 @@ impl Rig {
         nand::attach();
         let first = if target == Slot::A { old } else { active };
         let second = if target == Slot::A { active } else { old };
-        let key = controller_key().verifying_key();
+        let keys = keys();
         announce(&first, false);
-        let text = format!("{HEADER}\nbuild v0 {first}\nbuild v1 {second}\n");
-        Device::create(&dir, &key, &text, "", Path::new(BUILDS), &first).unwrap();
+        let list = signed(&[first, second]);
+        Device::create(&dir, &trust(&keys, &list), "", Path::new(BUILDS), &first).unwrap();
         configure(&dir, &[first, second]);
         let mut rig = Rig {
             dir,
@@ -254,6 +255,8 @@ impl Rig {
         fs::write(dir.join("device.key"), "5a".repeat(32)).unwrap();
         let key = controller_key().verifying_key();
         fs::write(dir.join("controller.pub"), hex(&key.to_bytes())).unwrap();
+        fs::write(dir.join("approver.pub"), hex(&keys().1.to_bytes())).unwrap();
+        crate::conditions::create(dir).unwrap();
         fs::write(dir.join("boots"), "0").unwrap();
         fs::create_dir(dir.join("volumes")).unwrap();
         configure(dir, &[active, old, new]);
@@ -268,7 +271,7 @@ impl Rig {
     }
 
     pub fn power_on(&self) -> Device {
-        let dev = Device::power_on(&self.dir, TRIAL_LIMIT).unwrap();
+        let dev = Device::power_on(&self.dir, bench()).unwrap();
         assert!(!dev.running().unwrap().boot().trial);
         dev
     }
@@ -522,6 +525,11 @@ pub fn trial(dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
     let now = dev.running().unwrap();
     assert!(now.boot().trial && now.boot().slot == slot);
     assert_eq!(*now.build(), package.identity);
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        dev.tick().unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
     let statement = dev.statement([7; 32]).unwrap();
     dev.confirm(&confirm_by_hand(&controller_key(), &statement))
         .unwrap();

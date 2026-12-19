@@ -1,8 +1,14 @@
 #[path = "../../../bootctl/tests/common/mod.rs"]
 mod common;
+#[path = "../../../out/ubi-lab/transfer/conditions.rs"]
+#[allow(dead_code, unused_imports)]
+mod conditions;
 #[path = "../../../out/ubi-lab/transfer/device.rs"]
 #[allow(dead_code)]
 mod device;
+#[path = "../../../out/ubi-lab/transfer/faults.rs"]
+#[allow(dead_code)]
+mod faults;
 #[path = "guest/groups.rs"]
 mod groups;
 #[path = "guest/lab.rs"]
@@ -14,6 +20,11 @@ mod nand;
 mod resets;
 #[path = "guest/spec.rs"]
 mod spec;
+#[path = "../../../out/ubi-lab/transfer/supervision.rs"]
+#[allow(dead_code)]
+mod supervision;
+#[path = "guest/trust.rs"]
+mod trust;
 #[path = "guest/volumes.rs"]
 mod volumes;
 #[path = "guest/wire.rs"]
@@ -51,6 +62,8 @@ fn init() {
     mount(c"devtmpfs", c"/dev");
     mount(c"proc", c"/proc");
     mount(c"sysfs", c"/sys");
+    fs::create_dir_all("/dev/shm").unwrap();
+    mount(c"tmpfs", c"/dev/shm");
     let console = OpenOptions::new()
         .read(true)
         .write(true)
@@ -59,6 +72,15 @@ fn init() {
     for fd in 0..3 {
         assert!(unsafe { libc::dup2(console.as_raw_fd(), fd) } >= 0);
     }
+    provide_oracle();
+}
+
+fn provide_oracle() {
+    let built = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(concat!("od_oracle_", env!("CARGO_CRATE_NAME")));
+    fs::create_dir_all(built.parent().unwrap()).unwrap();
+    fs::copy("/oracle", &built).unwrap();
+    unsafe { std::env::set_var("CC", "/init") };
 }
 
 fn wanted() -> Option<Vec<String>> {

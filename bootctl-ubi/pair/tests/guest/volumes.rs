@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use bootctl::file::VOLUME_LEB_BYTES;
 use bootctl::identity::{BuildIdentity, SystemId};
 use bootctl::slot::Slot;
-use otactl::approved::{Approved, MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
+use otactl::approved::{Approved, MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package, carried};
 use otactl::measure::CHUNK;
 use sha2::{Digest, Sha256};
 
@@ -228,9 +228,12 @@ impl Volumes {
     }
 
     pub fn read_back(&self, slot: Slot) -> io::Result<Package> {
-        let approved = Approved::load(&self.approved).map_err(io::Error::other)?;
+        let list = carried(&self.approved)?.ok_or(io::Error::other("no approved builds"))?;
+        let approved = Approved::open(&crate::trust::approver_key().verifying_key(), &list)
+            .map_err(io::Error::other)?
+            .builds;
         let mut known: Vec<Package> = PLAN.lock().unwrap().iter().map(|p| p.package).collect();
-        known.extend(approved.builds().iter().map(|b| b.package));
+        known.extend(approved.iter().map(|b| b.package));
         let read = |part: Part| {
             let lengths: Vec<u32> = known.iter().map(|p| part.bytes(p)).collect();
             measure(slot, part, &lengths)

@@ -2,7 +2,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY}
-commit=0de2f36961cefa2e619ec31b0bea688c107f2b18
+commit=09126f02fbff231dc7cb77d13148fa48bead8208
 out=$repo/out/ubi-lab/transfer
 rm -rf "$out"
 mkdir -p "$out"
@@ -12,10 +12,13 @@ while read -r blob path; do
 	[ "$(git hash-object --no-filters "$out/$(basename "$path")")" = "$blob" ]
 	echo "$blob $path"
 done <<'FILES'
-7ed315ba90ca49a595a5015133c8ca38b4c08c36 ota-sim/src/device.rs
+942bea6c0e80b85ed6297637f9cd0ded3c1ca5d2 ota-sim/src/conditions.rs
+d7f2ddfbeb93cf8e8329012a211612819ae6efd7 ota-sim/src/device.rs
+84e614aca659fb057a6b334db05726221103890a ota-sim/src/faults.rs
+8507976cf7faf4dc7721e367d69bbabc0449816b ota-sim/src/supervision.rs
 93fc1cfd8b2ac97aa18477351ad9437b876a2af2 ota-sim/src/volumes.rs
-a896e5a1910680f3b066a51135725b220f09a3ac ota/src/approved.rs
-46adcadd4ce4f36ae47dc2e581c961c8b4aa00be ota/src/files.rs
+635908673d5dde0b1bd639808668174897ab8935 ota/src/approved.rs
+4fa7c40238a70eed31a3b7404b4ce60bfb8dc0ce ota/src/files.rs
 e219696166514ed1981cbf8082bdb84360ec5973 ota/src/measure.rs
 FILES
 echo "commit $commit" > "$out/ORIGIN"

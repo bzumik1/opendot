@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bootctl::file::VOLUME_LEB_BYTES;
 use bootctl::identity::hex;
@@ -11,12 +11,12 @@ use bootctl::slot::Slot;
 use otactl::approved::{MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
 use otactl::measure::digest;
 
-use crate::common::controller_key;
 use crate::lab::{
     BUILDS, Held, LAYOUT, Outcome, Rig, marker, outage, real, records, running, small, trial,
 };
 use crate::nand;
 use crate::spec::{Shape, Spec};
+use crate::trust::{bench, keys, signed};
 use crate::volumes::{Part, announce, open_volume, start_update};
 use crate::wire::{Fault, Stage, Wire};
 
@@ -168,7 +168,6 @@ fn faults(p: &Package) -> Vec<Fault> {
         Fault::Short(u64::from(p.fit_bytes) + 1),
         Fault::Long,
         Fault::Swapped,
-        Fault::NotWritten,
         Fault::None,
     ]
 }
@@ -176,16 +175,20 @@ fn faults(p: &Package) -> Vec<Fault> {
 fn on_files(active: &Package, old: &Package, new: &Package, fault: Fault, n: usize) -> Answer {
     let dir = format!("/model-{n}");
     let dir = Path::new(&dir);
-    let mut approved = format!("{}\n", otactl::approved::HEADER);
     let mut behaviours = String::new();
-    for (i, p) in [active, old, new].iter().enumerate() {
-        approved += &format!("build v{i} {p}\n");
+    for p in [active, old, new] {
         behaviours += &format!("{} good\n", hex(&p.identity.fit_sha256));
     }
-    let key = controller_key().verifying_key();
+    let keys = keys();
+    let list = signed(&[*active, *old, *new]);
+    let trust = otasim::device::Trust {
+        controller: &keys.0,
+        approver: &keys.1,
+        approved: &list,
+    };
     let builds = Path::new(BUILDS);
-    otasim::device::Device::create(dir, &key, &approved, &behaviours, builds, active).unwrap();
-    let mut dev = otasim::device::Device::power_on(dir, Duration::from_secs(3600)).unwrap();
+    otasim::device::Device::create(dir, &trust, &behaviours, builds, active).unwrap();
+    let mut dev = otasim::device::Device::power_on(dir, model_bench()).unwrap();
     let from = dev.boot_id();
     let mut quiet = |_| {};
     let mut wire = Wire::files(builds, *old, &mut quiet);
@@ -207,7 +210,7 @@ fn on_files(active: &Package, old: &Package, new: &Package, fault: Fault, n: usi
         .filter_map(|l| real_store::read(&mut store, *l))
         .collect();
     drop(store);
-    let mut dev = otasim::device::Device::power_on(dir, Duration::from_secs(3600)).unwrap();
+    let mut dev = otasim::device::Device::power_on(dir, model_bench()).unwrap();
     assert_eq!(dev.running().unwrap().boot().slot, Slot::A);
     let from = dev.boot_id();
     let kept = dev.retained(&from, Slot::B, &new.identity).is_ok();
@@ -702,4 +705,9 @@ fn points() -> String {
         rig.finish();
     }
     format!("emulated_cuts={total} {counts:?}")
+}
+
+fn model_bench() -> otasim::device::Bench {
+    let crate::device::Bench { supervisor, boards } = bench();
+    otasim::device::Bench { supervisor, boards }
 }
