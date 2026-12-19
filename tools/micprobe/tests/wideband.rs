@@ -49,7 +49,7 @@ fn closed_gate_silences_both_branches() {
     let mut r = render(&s);
     let layout = Layout::ul9(s.sku);
     let mut gate =
-        micprobe::mute::Gate::new(micprobe::mute::Policy::for_rate(96_000), layout.mics());
+        micprobe::mute::Gate::new(micprobe::mute::Policy::synthetic(96_000), layout.mics());
     gate.anchor(Anchor::nominal(r.capture.frames() as u64, 96_000));
     gate.observe(TimedReading {
         reading: micprobe::mute::MuteReading::Unknown,

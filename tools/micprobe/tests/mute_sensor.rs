@@ -1,6 +1,6 @@
 mod common;
 
-use common::{anchor_after, at};
+use common::{AGE_DRIFT, ROUNDING, anchor_after, at};
 use micprobe::frame::{Layout, Sku};
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
 use micprobe::mute_sensor::{
@@ -62,7 +62,7 @@ impl SwitchDevice for FakeDevice {
     fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         Ok(copy(&self.0.borrow().codes, buf))
     }
-    fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut w = self.0.borrow_mut();
         w.queries += 1;
         if let Some(k) = w.query_errors.pop_front() {
@@ -231,7 +231,7 @@ fn run_gate(
 ) -> (Gate, Vec<i32>, Vec<i32>) {
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, seconds)).capture;
     let mut g = Gate::new(
-        Policy::for_rate(96_000),
+        Policy::synthetic(96_000),
         Layout::ul9(Sku::Tlv320adc5140).mics(),
     );
     let mut out = Vec::new();
@@ -249,12 +249,12 @@ fn run_gate(
 
 #[test]
 fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let q = RefCell::new(ReadingQueue::new(2));
     let (g, out, _) = run_gate(
         |k| {
             let mut q = q.borrow_mut();
-            if k == 60 {
+            if k == 61 {
                 q.push(at(k * 960 - 2, MuteReading::Muted));
                 q.push(at(k * 960 - 1, MuteReading::Unmuted));
                 q.push(at(k * 960, MuteReading::Unmuted));
@@ -265,7 +265,7 @@ fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
         },
         1.5,
     );
-    let close = 60 * 960;
+    let close = 61 * 960;
     assert!(
         g.events()
             .iter()
@@ -286,12 +286,12 @@ fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
 
 #[test]
 fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let (w, s) = sensor(World::mute_capable(), Polarity::SetMeansMuted);
     let s = RefCell::new(s);
     let (g, out, input) = run_gate(
         |k| {
-            if k == 50 {
+            if k == 61 {
                 w.borrow_mut().query_errors.push_back(io::ErrorKind::Other);
             }
             vec![
@@ -301,13 +301,13 @@ fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
         },
         1.5,
     );
-    let fail = 50 * 960;
+    let fail = 61 * 960;
     assert!(g.events().contains(&Event::Closed {
         frame: fail as u64,
         reason: Closed::Unknown,
         retracted: p.retention()
     }));
-    let reopen = 51 * 960 + p.open_hold;
+    let reopen = 62 * 960 + p.open_hold + ROUNDING;
     assert!(
         g.events().contains(&Event::Opened {
             frame: reopen as u64
@@ -323,10 +323,10 @@ fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
 fn a_sensor_that_stops_answering_goes_stale() {
     let (_, s) = sensor(World::mute_capable(), Polarity::SetMeansMuted);
     let s = RefCell::new(s);
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let (g, out, _) = run_gate(
         |k| {
-            if k < 50 {
+            if k < 62 {
                 vec![
                     s.borrow_mut()
                         .read_timed(|| Anchor::nominal(k as u64 * 960, 96_000).mono_ns),
@@ -337,8 +337,8 @@ fn a_sensor_that_stops_answering_goes_stale() {
         },
         1.0,
     );
-    let last = 49 * 960;
-    let stale = last + p.max_reading_age;
+    let last = 61 * 960;
+    let stale = last + p.max_reading_age - AGE_DRIFT;
     assert!(
         g.events().contains(&Event::Closed {
             frame: stale as u64,
@@ -369,16 +369,21 @@ fn unverified_polarity_keeps_the_gate_closed_whatever_the_switch_says() {
     assert!(out.iter().all(|&v| v == 0));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux {
+    use micprobe::evdev::{EvdevOpener, linux::Kernel};
     use micprobe::mute::MuteReading;
-    use micprobe::mute_sensor::{MuteSensor, Polarity, Status, linux::EvdevOpener};
+    use micprobe::mute_sensor::{MuteSensor, Polarity, Status};
     use std::io;
 
     #[test]
     fn missing_input_is_unknown() {
         let mut s = MuteSensor::new(
             EvdevOpener {
+                sys: Kernel,
                 path: "/nonexistent/input/event99".into(),
             },
             Polarity::SetMeansMuted,
@@ -397,7 +402,13 @@ mod linux {
     fn regular_file_is_refused_before_any_ioctl() {
         let path = std::env::temp_dir().join(format!("micprobe-not-evdev-{}", std::process::id()));
         std::fs::write(&path, b"x").unwrap();
-        let mut s = MuteSensor::new(EvdevOpener { path: path.clone() }, Polarity::SetMeansMuted);
+        let mut s = MuteSensor::new(
+            EvdevOpener {
+                sys: Kernel,
+                path: path.clone(),
+            },
+            Polarity::SetMeansMuted,
+        );
         let r = s.read();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
@@ -413,6 +424,7 @@ mod linux {
     fn character_device_without_evdev_ioctls_is_unknown() {
         let mut s = MuteSensor::new(
             EvdevOpener {
+                sys: Kernel,
                 path: "/dev/null".into(),
             },
             Polarity::SetMeansMuted,

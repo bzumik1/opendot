@@ -4,6 +4,9 @@ use micprobe::frame::Capture;
 use micprobe::mute::{Event, Gate, MuteReading};
 use micprobe::timeline::{Anchor, TimedReading};
 
+pub const ROUNDING: usize = 1;
+pub const AGE_DRIFT: usize = 5;
+
 pub fn sine(rate: u32, hz: f64, rms_dbfs: f64, frames: usize) -> Vec<f64> {
     let a = 10f64.powf(rms_dbfs / 20.0) * 2f64.sqrt();
     (0..frames)

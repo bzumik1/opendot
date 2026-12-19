@@ -14,6 +14,7 @@ pub struct Output {
 pub struct FrontEnd {
     mics: Vec<usize>,
     refs: Vec<usize>,
+    decimation: usize,
     mic_dec: Vec<Decimator>,
     ref_dec: Vec<Decimator>,
     wideband: bool,
@@ -24,13 +25,19 @@ impl FrontEnd {
         let mics = layout.mics();
         let refs = layout.refs();
         let dec = Decimator::to_voice(layout.rate)?;
+        let dec_factor = dec.factor();
         Some(FrontEnd {
             mic_dec: vec![dec.clone(); mics.len()],
             ref_dec: vec![dec; refs.len()],
+            decimation: dec_factor,
             mics,
             refs,
             wideband,
         })
+    }
+
+    pub fn decimation(&self) -> usize {
+        self.decimation
     }
 
     pub fn discard(&mut self) {
@@ -95,6 +102,9 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(layout: &Layout, policy: Policy, wideband: bool) -> Option<Pipeline> {
+        if policy.rate != layout.rate {
+            return None;
+        }
         Some(Pipeline {
             channels: layout.channels(),
             gate: Gate::new(policy, layout.mics()),
@@ -108,6 +118,14 @@ impl Pipeline {
         &self.gate
     }
 
+    pub fn microphone_delay_frames(&self) -> usize {
+        self.gate.policy().retention()
+    }
+
+    pub fn reference_offset(&self) -> usize {
+        self.microphone_delay_frames() / self.front.decimation()
+    }
+
     pub fn discarded_blocks(&self) -> u64 {
         self.discarded_blocks
     }
@@ -118,6 +136,10 @@ impl Pipeline {
 
     pub fn observe(&mut self, timed: TimedReading) {
         self.gate.observe(timed);
+    }
+
+    pub fn confirm_hardware(&mut self, timed: TimedReading) {
+        self.gate.confirm_hardware(timed);
     }
 
     pub fn xrun(&mut self) {

@@ -1,6 +1,7 @@
 use crate::mute::{MuteReading, SW_MUTE_DEVICE};
 use crate::mute_sensor::{
-    EV_SW, Opener, Polarity, Status, SwitchDevice, query_mute_switch, verify_mute_switch,
+    EV_SW, Identity, Opener, Polarity, Status, SwitchDevice, query_mute_switch, same_input,
+    verify_mute_switch,
 };
 use crate::timeline::TimedReading;
 use std::io;
@@ -90,7 +91,7 @@ where
     opener: O,
     device: Option<O::Device>,
     polarity: Polarity,
-    name: Option<String>,
+    identity: Option<Identity>,
     folded: Option<bool>,
     last_event_ns: u64,
     last_poll_ns: u64,
@@ -108,7 +109,7 @@ where
             opener,
             device: None,
             polarity,
-            name: None,
+            identity: None,
             folded: None,
             last_event_ns: 0,
             last_poll_ns: 0,
@@ -126,7 +127,7 @@ where
     }
 
     pub fn device_name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.identity.as_ref().map(|i| i.name.as_str())
     }
 
     fn attach(&mut self) -> Result<(), Status> {
@@ -136,9 +137,9 @@ where
             .map_err(|e| Status::OpenFailed(e.kind()))?;
         self.opens += 1;
         verify_mute_switch(&mut dev)?;
+        same_input(&mut dev, &mut self.identity)?;
         dev.use_monotonic_clock()
             .map_err(|e| Status::ClockFailed(e.kind()))?;
-        self.name = dev.name().ok();
         self.device = Some(dev);
         self.folded = None;
         self.last_event_ns = 0;
@@ -307,88 +308,4 @@ fn drain(dev: &mut impl EventDevice) -> Drained {
     }
     out.doubt = Some(Status::EventFlood);
     out
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub mod linux {
-    use super::{EVIOCSCLOCKID, EventDevice};
-    use crate::mute_sensor::{Opener, SwitchDevice, linux::Evdev};
-    use std::ffi::c_int;
-    use std::io::{self, Read};
-    use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
-
-    const O_NONBLOCK: c_int = 0o4000;
-    const CLOCK_MONOTONIC: c_int = 1;
-
-    #[repr(C)]
-    struct Timespec {
-        sec: i64,
-        nsec: i64,
-    }
-
-    unsafe extern "C" {
-        fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
-    }
-
-    pub fn monotonic_ns() -> io::Result<u64> {
-        let mut t = Timespec { sec: 0, nsec: 0 };
-        if unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(t.sec as u64 * 1_000_000_000 + t.nsec as u64)
-    }
-
-    pub struct EvdevPair {
-        events: Evdev,
-        state: Evdev,
-    }
-
-    impl SwitchDevice for EvdevPair {
-        fn name(&mut self) -> io::Result<String> {
-            self.state.name()
-        }
-
-        fn event_types(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.state.event_types(buf)
-        }
-
-        fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.state.switch_codes(buf)
-        }
-
-        fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.state.switch_state(buf)
-        }
-    }
-
-    impl EventDevice for EvdevPair {
-        fn use_monotonic_clock(&mut self) -> io::Result<()> {
-            self.events.set_int(EVIOCSCLOCKID, CLOCK_MONOTONIC)
-        }
-
-        fn read_events(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.events.file().read(buf)
-        }
-    }
-
-    pub struct EvdevPairOpener {
-        pub path: PathBuf,
-    }
-
-    impl Opener for EvdevPairOpener {
-        type Device = EvdevPair;
-
-        fn open(&mut self) -> io::Result<EvdevPair> {
-            let events = Evdev::open(&self.path, O_NONBLOCK)?;
-            let state = Evdev::open(&self.path, O_NONBLOCK)?;
-            if events.file().metadata()?.rdev() != state.file().metadata()?.rdev() {
-                return Err(io::Error::other("the input changed between two opens"));
-            }
-            Ok(EvdevPair { events, state })
-        }
-    }
 }

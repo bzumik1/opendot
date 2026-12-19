@@ -13,7 +13,7 @@ const USAGE: &str = "usage:
       writes a synthetic raw S32_LE capture to stdout
   micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--source poll|events] [--samples N] [--interval-ms M]
       Linux only: reads SW_MUTE_DEVICE from that input, read-only; opens no PCM
-      poll asks for the state with EVIOCGSW; events also drains the input's event queue (x86_64 and aarch64)";
+      poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)";
 
 struct Args {
     sku: Sku,
@@ -144,15 +144,28 @@ fn run() -> Result<(), Failure> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn mute(args: &Args) -> Result<(), String> {
-    use micprobe::mute_sensor::{MuteSensor, linux::EvdevOpener};
+    use micprobe::evdev::{EvdevOpener, linux::Kernel};
+    use micprobe::mute_sensor::MuteSensor;
     let input = args
         .input
         .as_ref()
         .ok_or("mute needs an explicit --input /dev/input/eventN")?;
-    let mut sensor = MuteSensor::new(EvdevOpener { path: input.into() }, args.polarity);
-    println!("input={input} polarity={}", args.polarity.name());
+    let mut sensor = MuteSensor::new(
+        EvdevOpener {
+            sys: Kernel,
+            path: input.into(),
+        },
+        args.polarity,
+    );
+    println!(
+        "input={input} polarity={} source=poll state=kernel-cache",
+        args.polarity.name()
+    );
     for n in 0..args.samples {
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
@@ -171,10 +184,13 @@ fn mute(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn mute(args: &Args) -> Result<(), String> {
     let _ = (&args.input, args.polarity, args.samples, args.interval_ms);
-    Err("mute reads evdev and needs Linux".to_string())
+    Err("mute reads evdev and needs Linux on x86_64 or aarch64".to_string())
 }
 
 #[cfg(all(
@@ -182,16 +198,20 @@ fn mute(args: &Args) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn mute_events(args: &Args) -> Result<(), String> {
-    use micprobe::mute_events::{MuteEvents, linux};
+    use micprobe::evdev::{EvdevPairOpener, Syscalls, linux::Kernel};
+    use micprobe::mute_events::MuteEvents;
     let input = args
         .input
         .as_ref()
         .ok_or("mute needs an explicit --input /dev/input/eventN")?;
-    linux::monotonic_ns().map_err(|e| e.to_string())?;
-    let opener = linux::EvdevPairOpener { path: input.into() };
+    Kernel.monotonic_ns().map_err(|e| e.to_string())?;
+    let opener = EvdevPairOpener {
+        sys: Kernel,
+        path: input.into(),
+    };
     let mut sensor = MuteEvents::new(opener, args.polarity);
     println!(
-        "input={input} polarity={} source=events",
+        "input={input} polarity={} source=events state=kernel-cache",
         args.polarity.name()
     );
     for n in 0..args.samples {
@@ -200,7 +220,7 @@ fn mute_events(args: &Args) -> Result<(), String> {
         }
         let mut clock = Ok(0);
         let p = sensor.poll(|| {
-            clock = linux::monotonic_ns();
+            clock = Kernel.monotonic_ns();
             *clock.as_ref().unwrap_or(&0)
         });
         let now = clock.map_err(|e| e.to_string())?;

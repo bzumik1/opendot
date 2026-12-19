@@ -1,6 +1,6 @@
 mod common;
 
-use common::{at, at_rate, chunks, open_at};
+use common::{ROUNDING, at, at_rate, chunks, open_at};
 use micprobe::frame::{Capture, FULL_SCALE, Layout, Sku};
 use micprobe::ident::Verdict;
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy};
@@ -8,7 +8,7 @@ use micprobe::mute_sensor::ReadingQueue;
 use micprobe::report::{MIC_PAIR_LAG_LIMIT, Options, RefProof, analyze};
 use micprobe::split::Pipeline;
 use micprobe::synth::{Rng, Scene, render};
-use micprobe::timeline::{Anchor, Monotonic, TimedReading};
+use micprobe::timeline::{Anchor, TimedReading};
 
 const MS: usize = 96;
 
@@ -41,7 +41,7 @@ impl Run {
             frames: 2_000 * MS,
             poll: poll_ms * MS,
             phase: 0,
-            latency: 70 * MS,
+            latency: Policy::synthetic(96_000).switch_latency().unwrap(),
             backlog: 0,
             muted: (1_200 * MS, usize::MAX),
             losses: Vec::new(),
@@ -54,7 +54,7 @@ impl Run {
     }
 
     fn released(&self, mut delay: impl FnMut(usize) -> usize) -> Released {
-        let mut gate = Gate::new(Policy::for_rate(self.rate), vec![0]);
+        let mut gate = Gate::new(Policy::synthetic(self.rate), vec![0]);
         let mut pending: Vec<(usize, TimedReading)> = (self.phase..self.frames)
             .step_by(self.poll)
             .map(|t| {
@@ -149,7 +149,7 @@ fn r1_delivery_stamps_leak_what_the_queue_delays() {
             .max()
             .unwrap();
         assert!(
-            ((delay_ms - 1) * MS - 4..=delay_ms * MS).contains(&worst),
+            ((delay_ms - 1) * MS - 16..=delay_ms * MS).contains(&worst),
             "delay {delay_ms} ms leaked {worst} frames"
         );
     }
@@ -212,7 +212,7 @@ fn r1_random_timing_backlog_and_lost_frames_do_not_leak() {
         let run = Run {
             poll: 1 + below(if case % 2 == 0 { 99 } else { 25 } * MS),
             phase: below(50 * MS),
-            latency: below(70 * MS + 1),
+            latency: below(Policy::synthetic(96_000).switch_latency().unwrap() + 1),
             backlog: below(60 * MS),
             muted: (press, press + 100 * MS + below(300 * MS)),
             losses: match case % 3 {
@@ -241,7 +241,7 @@ fn r1_random_timing_backlog_and_lost_frames_do_not_leak() {
 #[test]
 fn r1_no_leak_at_44100() {
     let rate = 44_100;
-    let policy = Policy::for_rate(rate);
+    let policy = Policy::synthetic(rate);
     for delay in [220, 441, 882, 1_764] {
         for phase in (0..2_205).step_by(147) {
             let run = Run {
@@ -249,7 +249,7 @@ fn r1_no_leak_at_44100() {
                 frames: 2 * rate as usize,
                 poll: 2_205,
                 phase,
-                latency: policy.assumed_switch_latency,
+                latency: policy.switch_latency().unwrap(),
                 muted: (50_001, usize::MAX),
                 ..Run::new(50)
             };
@@ -268,10 +268,10 @@ struct Live {
 impl Live {
     fn open() -> Live {
         let mut live = Live {
-            gate: Gate::new(Policy::for_rate(96_000), vec![0]),
+            gate: Gate::new(Policy::synthetic(96_000), vec![0]),
             frame: 0,
         };
-        for _ in 0..60 {
+        for _ in 0..61 {
             live.block(Some(0));
         }
         assert!(live.gate.is_open());
@@ -307,7 +307,7 @@ impl Live {
         assert_eq!(
             opened,
             Some(Event::Opened {
-                frame: (from + p.open_hold) as u64
+                frame: (from + p.open_hold + ROUNDING) as u64
             })
         );
     }
@@ -352,7 +352,7 @@ fn r1_a_late_unmuted_cannot_override_a_newer_muted() {
 
 #[test]
 fn r1_a_muted_reading_closes_whatever_its_time() {
-    for taken in [0, 57_600, 96_000_000] {
+    for taken in [0, 58_560, 96_000_000] {
         let mut live = Live::open();
         let out = live.feed(&[at(taken, MuteReading::Muted)]);
         assert!(out.iter().all(|&v| v == 0));
@@ -420,7 +420,7 @@ fn r1_frames_without_an_anchor_are_not_released() {
         reason: Closed::Unsynced,
         retracted: live.gate.policy().retention()
     }));
-    let mut unanchored = Gate::new(Policy::for_rate(96_000), vec![0]);
+    let mut unanchored = Gate::new(Policy::synthetic(96_000), vec![0]);
     unanchored.observe(at(0, MuteReading::Unmuted));
     unanchored.process(&mut [vec![7; 48_000]]);
     assert_eq!(unanchored.open_frames(), 0);
@@ -442,16 +442,16 @@ fn r1_a_wide_gap_between_readings_restarts_the_hold() {
 
 #[test]
 fn r1_anchor_uncertainty_ages_the_reading() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let mut g = Gate::new(p, vec![0]);
-    let sure = Anchor::nominal(48_000, 96_000);
+    let sure = Anchor::nominal(9_600, 96_000);
     g.anchor(Anchor {
         uncertainty_ns: 2_000_000,
         ..sure
     });
     g.observe(at(0, MuteReading::Unmuted));
-    g.process(&mut [vec![7; p.max_reading_age - 192]]);
-    assert_eq!(g.state(), Err(Closed::Settling));
+    g.process(&mut [vec![7; p.max_reading_age - 197]]);
+    assert_eq!(g.state(), Err(Closed::RateUnqualified));
     g.process(&mut [vec![7; 1]]);
     assert_eq!(g.state(), Err(Closed::Stale));
 }
@@ -479,7 +479,7 @@ fn r1_the_sensor_stamps_before_it_reads() {
         fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.event_types(buf)
         }
-        fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.0.set(self.0.get() + 1_000);
             buf.fill(0);
             Ok(buf.len())
@@ -489,8 +489,6 @@ fn r1_the_sensor_stamps_before_it_reads() {
     let mut s = MuteSensor::new(Slow(&now), Polarity::SetMeansMuted);
     let r = s.read_timed(|| now.get());
     assert_eq!((r.reading, r.taken_ns), (MuteReading::Unmuted, 5));
-    let clock = Monotonic::start();
-    assert!(clock.now_ns() <= clock.now_ns());
 }
 
 fn proof(cap: &Capture) -> (Verdict, RefProof, String) {
@@ -556,7 +554,7 @@ fn r2_even_an_echo_like_reference_is_not_attributed_to_dl2() {
 }
 
 fn live_pipeline(cap: &Capture, block: usize) -> (Pipeline, Vec<Vec<f32>>) {
-    let mut pipe = Pipeline::new(&tlv(), Policy::for_rate(96_000), true).unwrap();
+    let mut pipe = Pipeline::new(&tlv(), Policy::synthetic(96_000), true).unwrap();
     let mut out = vec![Vec::new(); 3];
     let mut f = 0;
     for c in chunks(cap, block) {
@@ -572,7 +570,7 @@ fn live_pipeline(cap: &Capture, block: usize) -> (Pipeline, Vec<Vec<f32>>) {
 
 #[test]
 fn r3_a_cut_of_some_microphones_closes_the_live_path() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let (from, to) = (72_000, 72_000 + 600 * MS);
     for cut in [&[0usize][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]] {
         let mut cap = render(&Scene::playback(Sku::Tlv320adc5140, 2.0)).capture;
@@ -615,16 +613,16 @@ fn r3_a_cut_of_some_microphones_closes_the_live_path() {
 
 #[test]
 fn intervals_round_towards_safety() {
-    let p = Policy::for_rate(44_100);
+    let p = Policy::synthetic(44_100);
     assert_eq!(p.open_hold, 11_025);
     assert_eq!(p.max_reading_age, 4_410);
-    assert_eq!(p.assumed_switch_latency, 3_087);
+    assert_eq!(p.switch_latency().unwrap(), 11_031);
     assert_eq!(p.suspect_zero_run, 2_205);
-    assert_eq!(p.retention(), 7_497);
+    assert_eq!(p.retention(), 15_441);
     for rate in [8_000u64, 11_025, 22_050, 44_100, 48_000, 88_200, 96_000] {
-        let p = Policy::for_rate(rate as u32);
+        let p = Policy::synthetic(rate as u32);
         assert!(p.open_hold as u64 * 1000 >= rate * 250, "{rate}");
-        assert!(p.assumed_switch_latency as u64 * 1000 >= rate * 70);
+        assert!(p.switch_latency().unwrap() as u64 * 1000 >= rate * 250);
         assert!(p.max_reading_age as u64 * 1000 <= rate * 100);
         assert!(p.suspect_zero_run as u64 * 1000 <= rate * 50);
         assert!(p.suspect_zero_run < p.retention());

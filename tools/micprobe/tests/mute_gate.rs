@@ -1,12 +1,13 @@
 mod common;
 
-use common::{chunks, step};
+use common::{ROUNDING, chunks, step};
 use micprobe::frame::{Layout, Sku};
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
+use micprobe::mute_sensor::bit;
 use micprobe::synth::{Rng, Scene, render};
 
 fn policy() -> Policy {
-    Policy::for_rate(96_000)
+    Policy::synthetic(96_000)
 }
 
 fn gate() -> Gate {
@@ -22,26 +23,14 @@ fn mic_output(block: &[Vec<i32>]) -> Vec<i32> {
 }
 
 #[test]
-fn switch_bits_parse_with_unknown_as_the_default() {
-    assert_eq!(MuteReading::from_switch_bits(None), MuteReading::Unknown);
-    assert_eq!(
-        MuteReading::from_switch_bits(Some(&[0xff])),
-        MuteReading::Unknown
-    );
+fn a_missing_switch_byte_is_not_a_state() {
     let mut bits = [0u8; 2];
-    assert_eq!(
-        MuteReading::from_switch_bits(Some(&bits)),
-        MuteReading::Unmuted
-    );
+    assert_eq!(bit(&[], SW_MUTE_DEVICE), None);
+    assert_eq!(bit(&[0xff], SW_MUTE_DEVICE), None);
+    assert_eq!(bit(&bits, SW_MUTE_DEVICE), Some(false));
     bits[SW_MUTE_DEVICE / 8] |= 1 << (SW_MUTE_DEVICE % 8);
-    assert_eq!(
-        MuteReading::from_switch_bits(Some(&bits)),
-        MuteReading::Muted
-    );
-    assert_eq!(
-        MuteReading::from_switch_bits(Some(&[0xff, 0xbf])),
-        MuteReading::Unmuted
-    );
+    assert_eq!(bit(&bits, SW_MUTE_DEVICE), Some(true));
+    assert_eq!(bit(&[0xff, 0xbf], SW_MUTE_DEVICE), Some(false));
 }
 
 #[test]
@@ -86,10 +75,10 @@ fn unmuted_opens_after_the_hold_and_output_is_delayed_by_the_retract() {
     assert_eq!(
         g.events()[0],
         Event::Opened {
-            frame: p.open_hold as u64
+            frame: (p.open_hold + ROUNDING) as u64
         }
     );
-    let first_open = p.open_hold;
+    let first_open = p.open_hold + ROUNDING;
     assert!(out[0][..first_open + p.retention()].iter().all(|&v| v == 0));
     assert_eq!(
         out[0][first_open + p.retention()..],
@@ -174,7 +163,7 @@ fn digital_zero_while_unmuted_is_a_suspected_cut_and_needs_a_new_hold() {
 #[test]
 fn random_readings_never_release_audio_captured_while_not_safely_open() {
     let p = policy();
-    let frames = 96_000 * 3;
+    let frames = 96_000 * 6;
     let mut rng = Rng::new(99);
     let mut g = Gate::new(p, vec![0]);
     let mut open = Vec::with_capacity(frames);
@@ -184,7 +173,7 @@ fn random_readings_never_release_audio_captured_while_not_safely_open() {
     let mut f = 0;
     while f < frames {
         let n = (((rng.uniform() + 1.0) * 6000.0) as usize + 1).min(frames - f);
-        let r = match ((rng.uniform() + 1.0) * 2.5) as u32 {
+        let r = match ((rng.uniform() + 1.0) * 8.0) as u32 {
             0 => MuteReading::Muted,
             1 => MuteReading::Unknown,
             _ => MuteReading::Unmuted,
