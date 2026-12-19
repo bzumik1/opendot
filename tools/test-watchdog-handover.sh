@@ -234,12 +234,124 @@ ram_tests() {
 	verdict $? "a failed write ends the feeding and is reported"
 }
 
+supervises() {
+	: > "$WORK/watchdog"
+	: > "$WORK/kmsg"
+	timeout 20 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" \
+		--bind "$WORK/watchdog" /dev/watchdog --bind "$WORK/kmsg" /dev/kmsg \
+		sh -c "\"\$1\" $2 || exit 1; sleep 2; ls -l /proc/[0-9]*/fd" sh "$WORK/watchdogd" > "$WORK/out" 2>&1
+	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout ' "$WORK/kmsg"
+	status=$?
+	result "$status" "the supervisor keeps the watchdog open and logs when started $1"
+	[ "$status" = 0 ] || cat "$WORK/out" "$WORK/kmsg"
+}
+
+handover_tree() {
+	H=$WORK/handover
+	mkdir -p "$H/chosen" "$H/out"
+	printf 'b\000' > "$H/chosen/opendot,slot"
+	printf '\000\000\000\001' > "$H/chosen/opendot,trial"
+	: > "$H/kmsg"
+	cat > "$H/init" <<'EOF'
+#!/busybox sh
+PATH=/bin
+/busybox mkdir -p /bin /newroot
+/busybox --install -s /bin
+/watchdogd || exit 1
+mount -t tmpfs tmpfs /newroot || exit 1
+mkdir -p /newroot/bin /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/out
+for f in /busybox $LIBS; do
+	mkdir -p "/newroot$(dirname "$f")"
+	cp "$f" "/newroot$f"
+done
+cp /system-init /newroot/init
+for m in proc sys dev out; do
+	mount --move "/$m" "/newroot/$m" || exit 1
+done
+exec switch_root /newroot /init
+EOF
+	cat > "$H/system-init" <<'EOF'
+#!/busybox sh
+PATH=/bin
+/busybox --install -s /bin
+report() {
+	tries=0
+	until [ -s /run/opendot/supervisor ] && grep -q "$1" /run/opendot/supervisor; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 20 ] || return 1
+		sleep 1
+	done
+	cat /run/opendot/supervisor
+}
+sleep 6
+mount -t tmpfs tmpfs /run
+report '^confirmed never$' > /out/first
+: > /run/opendot/reachable
+report '^confirmed [0-9]' > /out/second
+cat /proc/uptime > /out/uptime
+cat /proc/sys/kernel/random/boot_id > /out/boot-id
+for p in /proc/[0-9]*; do
+	[ "$(cat "$p/comm")" = watchdogd ] && kill -KILL "${p#/proc/}"
+done
+tries=0
+while [ -e /run/opendot/supervisor ] && [ "$tries" -lt 10 ]; do
+	tries=$((tries + 1))
+	sleep 1
+done
+[ -e /run/opendot/supervisor ] || echo gone > /out/after
+EOF
+	chmod 0755 "$H/init" "$H/system-init"
+}
+
+handover_run() {
+	libs=$(ldd "$BUSYBOX" 2> /dev/null | grep -o '/[^ ]*')
+	set --
+	for lib in $libs; do
+		set -- "$@" --ro-bind "$lib" "$lib"
+	done
+	timeout 90 "$WORK/early-uptime" 20 bwrap --unshare-all --as-pid-1 --die-with-parent --uid 0 --gid 0 --cap-add ALL \
+		--proc /proc --dev /dev --dev-bind /dev/null /dev/watchdog --bind "$H/kmsg" /dev/kmsg --tmpfs /sys \
+		--ro-bind "$H/chosen" /sys/firmware/devicetree/base/chosen --bind "$H/out" /out \
+		--ro-bind "$BUSYBOX" /busybox --ro-bind "$H/init" /init --ro-bind "$H/system-init" /system-init \
+		--ro-bind "$WORK/watchdogd-static" /watchdogd "$@" --clearenv --setenv LIBS "$(echo $libs)" /init < /dev/null > "$WORK/out" 2>&1
+}
+
+handed_over() {
+	result "$1" "$2"
+	[ "$1" = 0 ] || tail -n 40 "$WORK/out" "$H/kmsg" "$H"/out/*
+}
+
+handover_tests() {
+	${CC:-cc} -static -O2 -Wall -Wextra -Werror -o "$WORK/watchdogd-static" "$BOARD/stage1/opendot-watchdogd.c" 2> "$WORK/out"
+	result $? "the supervisor compiles as a static program"
+	${CC:-cc} -O2 -Wall -Wextra -Werror -o "$WORK/early-uptime" "$ROOT/tools/early-uptime.c" 2> "$WORK/out"
+	result $? "the uptime helper compiles for the host"
+	handover_tree
+	handover_run
+	first=$H/out/first
+	[ "$(wc -l < "$first")" = 15 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
+		grep -qx "boot-id $(cat "$H/out/boot-id")" "$first" && grep -qx 'end' "$first"
+	handed_over $? "after switch_root the supervisor reports this boot to the new /run"
+	grep -qx 'feed 1' "$first" && grep -qx 'alive 0' "$first" && grep -qx 'keepalive failed' "$first" &&
+		grep -qx 'fed never' "$first" && grep -q 'refused a keepalive' "$H/kmsg"
+	handed_over $? "a device that refuses the keepalive ioctl is reported as a failed feed"
+	confirmed=$(sed -n 's/^confirmed \([0-9]*\)\..*/\1/p' "$H/out/second")
+	[ "${confirmed:-0}" -ge 20 ] && [ "$confirmed" -le "$(cut -d. -f1 "$H/out/uptime")" ]
+	handed_over $? "the confirmation carries the uptime at which it was seen"
+	[ -s "$H/out/after" ]
+	handed_over $? "the report goes away when the supervisor is killed"
+}
+
 supervisor_tests() {
 	${CC:-cc} -O2 -Wall -o "$WORK/watchdogd" "$BOARD/stage1/opendot-watchdogd.c" 2> "$WORK/out"
 	result $? "the supervisor compiles for the host"
 	timeout 10 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" "$WORK/watchdogd"
 	[ $? = 1 ]
 	result $? "the supervisor reports a watchdog it cannot open, so stage 1 resets"
+	supervises "with a console" ''
+	supervises "without an initial console" '0<&- 1>&- 2>&-'
+	supervises "without standard output and error" '1>&- 2>&-'
+	handover_tests
 }
 
 for part in $PARTS; do

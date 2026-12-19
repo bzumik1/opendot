@@ -691,18 +691,20 @@ type HealthChange = fn(&mut txn::LocalHealth);
 fn commit_needs_health_and_remote_reach_of_this_trial() {
     let (mut s, seq) = installed(4);
     let trial = info(Slot::B, BootReason::Trial, seq);
-    let cases: [(HealthChange, Refusal); 5] = [
+    let cases: [(HealthChange, Refusal); 3] = [
         (
             |h| h.boot_completed = false,
             Refusal::Unhealthy(HealthCheck::BootCompleted),
         ),
-        (
-            |h| h.network = false,
-            Refusal::Unhealthy(HealthCheck::Network),
-        ),
-        (|h| h.sshd = false, Refusal::Unhealthy(HealthCheck::Sshd)),
         (|h| h.agent = false, Refusal::Unhealthy(HealthCheck::Agent)),
-        (|h| h.boot_id = id(2), Refusal::HealthFromAnotherBoot),
+        (
+            |h| {
+                let trial = info(Slot::B, BootReason::Trial, 5);
+                h.supervisor =
+                    common::health(&running_as(&trial, &id(2), &identity(build(9)))).supervisor;
+            },
+            Refusal::HealthFromAnotherBoot,
+        ),
     ];
     s.log.clear();
     for (change, want) in cases {
@@ -742,7 +744,7 @@ fn commit_needs_health_and_remote_reach_of_this_trial() {
         (trial, another_length),
     ] {
         let mut p = proof_of(&running_as(&seen, &id(1), &build_seen));
-        p.health = common::health(&id(1));
+        p.health = common::health(&running_as(&trial, &id(1), &good));
         assert_eq!(
             refused(common::commit_trial(
                 &mut s,

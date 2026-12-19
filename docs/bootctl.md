@@ -46,12 +46,22 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 **Why `authorize_trial` exists.** U-Boot boots a requested trial slot without looking at its `BOOTABLE` flag, so a `reboot try-Y` after W1 would start a partial image. Only Linux can prevent that: the updater reboots into a trial only with a `TrialRequest`. A plain `reboot try-Y` by hand bypasses this.
 
 **`Proof`: health and remote reach of the right trial.** `commit_trial`, `adopt_running` and `recreate` take the `RunningSystem`, the current time and a `Proof` of two parts:
-- `LocalHealth`: this boot's `boot_id`, and boot completed, network, sshd and agent all up (`HealthFromAnotherBoot`, `Unhealthy`). It is a plain value, as good as its caller;
+- `LocalHealth`: the supervisor's report (below), plus boot completed and agent up (`Unhealthy`). The last two are plain values, as good as their caller;
 - `RemoteConfirmation`: opaque, not copyable, and made only by `Confirmer::accept` from a valid signature of the controller. `boot_id` must match (`ConfirmationFromAnotherBoot`), every other item too (`ConfirmationForAnotherSystem`), and it must not be older than 60 s (`ConfirmationExpired`).
 
 `OperatorApproval` is still a plain value that names a boot.
 
-**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it: the marker commits nothing, and a signed confirmation or a commit does not set it. An updater needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
+**`SupervisorReport`: what `opendot-watchdogd` really did.** The supervisor writes `/run/opendot/supervisor` after every check (format in [section 5.5](mainline-uboot.md)), and `SupervisorReport::read` reads it; `read_from` and `from_parts` take other files or texts, for the tests. The fields are private and there is no default, so a missing report is an error (`NoReport`) and not a healthy value. A file that is cut short, has a line too many, is not a regular file or contradicts itself (`keepalive ok` without a feed in that check, a confirmation in an expired trial) does not parse.
+
+All three operations need the report of this boot (`HealthFromAnotherBoot`) and refuse with `Refusal::Supervisor` unless:
+- the slot and the trial flag are those of the running system (`Slot`, `Trial`);
+- the check is at most 15 s old, three check intervals, counted on from the read to the moment of the commit (`Stale`). The age comes from `/proc/uptime`, which counts on the same clock as the report;
+- the board is alive and the network is up in that check (`NotAlive`, `NoNetwork`). The supervisor feeds through its tolerance, so feeding alone says nothing about health;
+- the driver accepted the keepalive of that check (`NotFeeding`, `KeepaliveFailed`).
+
+`commit_trial` also needs that no keepalive failed since the supervisor started (`KeepaliveFailedEarlier`), that the trial has not expired, that the supervisor's deadline is the one this crate knows, and that `R` was latched before 300 s (`Deadline`, `Expired`, `NotConfirmed`, `ConfirmedTooLate`). One failed keepalive therefore costs the trial, which is the safe side: the update can be tried again.
+
+**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 
 **After a failed trial** the updater calls `begin_update` again, which clears the failed slot's `BOOTABLE`, so a later fallback cannot land on an image that failed its trial (WallView holds a failed version for the same reason).
 
@@ -193,42 +203,74 @@ The stage 1 file in `tests/data/running-system` is compared with what the real `
 
 ### Real U-Boot and stage 1 output
 
-`tests/handover.rs` takes its boots from `tests/data/handover-63a902e-f9d9bca.txt` instead of making them up. `tools/build-identity.sh` writes that text file from builds kept on the development server, and without arguments compares the two. For each of 15 exported boots it takes the `/chosen` that the U-Boot sandbox of `63a902e` handed to Linux, runs the real stage 1 `/init` on it with the SquashFS and manifest of the `f9d9bca` pair, and keeps the file `/init` wrote. It also checks that `/init` refuses another system under each `/chosen`, that the `Image` and the SquashFS are a pair, and that each `fit-sha256` is the SHA-256 of one of the FIT files.
+`tests/handover.rs` takes its boots from `tests/data/handover.txt` instead of making them up. `tools/build-identity.sh` writes that text file from one build: for each of 11 exported boots it takes the `/chosen` that the U-Boot sandbox handed to Linux, runs the real stage 1 `/init` on it with the SquashFS and manifest of the same build, and keeps the file `/init` wrote. It also checks that `/init` refuses another system under each `/chosen`, that the `Image` and the SquashFS are a pair, and that each `fit-sha256` is the SHA-256 of one of the FIT files, and that `/init` left a `running-system` for every boot.
 
 | Scenario | Result |
 |---|---|
-| trial (run 84), commit, next boot (78) | confirmed once, committed; the records match the exports' `rec-a` and `rec-b` in `seq`, active slot, flags and `max_fail`; the second use of the statement, the confirmation and the proof is refused |
-| fallback after the commit (80) | the build counts as failed and cannot be ordered again; A is adopted only with a recovery confirmation and an operator's approval |
-| trial FIT that does not load (85) | failed, nothing written, a new update can start |
-| the ordered build in B as a fallback (79, 89) | not confirmed, and not committed even if a faulty controller confirms it |
-| another FIT, another SquashFS hash or length in the trial; another FIT in the committed slot (97, 99, 111) | not confirmed, not committed, or reported as another build |
+| `trial-b`, commit, `normal-b` | confirmed once, committed; the records match the exports' `rec-a` and `rec-b` in `seq`, active slot, flags, `max_fail` and build ids; the second use of the statement, the confirmation and the proof is refused |
+| `fallback-a`, after the commit | the build counts as failed and cannot be ordered again; A is adopted only with a recovery confirmation and an operator's approval |
+| `trial-failed-a` (the trial reset) and `trial-load-failed-a` | failed, nothing written, the build cannot be ordered again, a new update can start |
+| a confirmation made during the trial, used in `trial-failed-a`, `fallback-b` or `replaced-b` | not committed |
+| the ordered build in B as a fallback (`fallback-b`, `fallback-b-after-failures`) | not confirmed, and not committed even if a faulty controller confirms it |
+| the other FIT of the same kernel, a FIT hash with one bit changed, another SquashFS hash or length in the trial; the other FIT in the committed slot (`replaced-b`) | not confirmed, not committed, or reported as another build |
 | stage 1 file of another boot or slot | no identity |
-| `fit-sha256` missing (105, a manual boot in the sandbox), any other property or the stage 1 file missing | no identity |
+| `fit-sha256` missing (`manual-a`), any other property or the stage 1 file missing | no identity |
 
-**This is not evidence of one build.** Each part is real, the combination is modelled:
+**This is one build, in the sandbox.** The file says `one-build yes` for a run only when the FIT's `kernel-1` and `fdt-1` are the pair's `Image` and DTB and the `/init` in that `Image` is the one in the repository. That holds for all ten boots with a FIT hash, and a test fails if it stops. The manual boot has no FIT hash, so nothing ties it to a build.
 
 | Input | Origin |
 |---|---|
-| `/chosen`, FIT hashes, `rec-a`, `rec-b` | real: sandbox built from the sources of `63a902e` (its version string says `-dirty`). It is not the device binary |
-| the FITs in most runs | synthetic kernel and DTB. `linux-signed.itb` (110, 111) has the real DTB `5a002bbf`, but another `Image` than `f9d9bca`, and was exported only as a normal boot |
-| stage 1 | the real `/init` of `5611c1d` in `bwrap`, with UBI, the mounts and the watchdog stubbed. The `Image` of `f9d9bca` carries an **older `/init`** (`828ac403`, from `cffb993`) that writes no `running-system` |
-| SquashFS and manifest | real, `f9d9bca`; used for both slots, so only the FIT tells the builds apart |
-| `boot_id`, the record before the update and the boot that installs, build ids, health, keys, link | modelled |
-| one property changed or removed in an export, another FIT hash put into the trial export, another SquashFS identity | modelled from real values |
-| `trial-failed`, `both-failing` | not exported; covered only with made-up input in `trial.rs` and the simulations |
+| `Image` | real: kernel relinked from the commit in the build container, with the stage 1 of `5611c1d`. Only the initramfs is new; the other kernel objects come from the cached build of `f9d9bca` with the same `.config` |
+| SquashFS, manifest, DTB | real, from the same run; byte for byte those of `f9d9bca`, because nothing in the root file system changed. Both slots use the one SquashFS, so only the FIT tells the builds apart |
+| `a.itb`, `b.itb` | real `Image` and DTB, signed by `sign-fit.sh` with the production profile and a throwaway key. They differ only in the timestamp and the signature |
+| `/chosen`, FIT hashes | real: the board's loader files in the U-Boot sandbox, built from a clean commit. It is not the device binary: the test harness, the modelled NAND and the sandbox's `bootm` are in it |
+| `rec-a`, `rec-b` | made by `export-handover.sh`, read by U-Boot from the modelled `cache` volume. `bootctl` reaches the same fields on its own in the test |
+| the state before each boot | set by the harness: the value of `NONRST_REG2` (a trial request, a trial that reset, three failures) and one flipped byte in the FIT of a slot that must not load. No boot follows from the previous one |
+| end of `bootm` | real up to the jump: the kernel is loaded, the DTB is fixed up, `bootm` reports the jump and returns 0, and U-Boot exits with 0. The sandbox cannot run the kernel |
+| stage 1 | the real `/init` in `bwrap`, with UBI, the mounts and the watchdog stubbed |
+| `boot_id`, the boot that installs, health, keys, link | modelled |
+| record backend | files, not UBI |
+| one property changed or removed, another system in `/chosen` or the stage 1 file | modelled from real values |
+| `both-failing`, `fallback-load-failed` | not exported; covered only with made-up input in `trial.rs` and the simulations |
 
-The file says `one-build yes` for a run only when the FIT's `kernel-1` and `fdt-1` are the pair's `Image` and DTB and the `/init` in that `Image` is the one in the repository. Today that is 0 of 15, and a test fails if the file ever claims more than its hashes show. CI has none of the inputs, so it runs only the Rust side. After a change to stage 1 the file has to be compared again by hand.
+#### Repeating it
 
 ```
-tools/build-identity.sh
-tools/build-identity.sh write
+tools/replay-handover-offline.sh kernel SEED REGISTRY WORK [CPU]
+tools/replay-handover-offline.sh export CACHE WORK [CPU]
+tools/replay-handover-offline.sh identity check WORK [CPU]
+cargo test -p opendot-bootctl --test handover
 ```
 
-The first compares the inputs with the committed file, the second replaces it. The script needs `fdtget`, `cpio`, `zstd`, `busybox` and `bwrap`, only reads the inputs, and takes their paths from `PAIR`, `EXPORT`, `LINUX_FIT`, `RUNS` and `FIXTURE`.
+`kernel` copies a finished `OPENDOT_OUT` (`SEED`) and a cargo registry, builds the agent and the root file system again and relinks the kernel from a clean clone of the commit. It then takes `/init` and the manifest out of the bytes of the finished `Image` itself and compares them with the repository and the SquashFS. `export` builds U-Boot and the sandbox from the same input cache as `docs/fit-signatures.md`, section 6.1, signs the two FITs, boots every row and checks it. `LOAD_SLOT_TEST=1` also runs `tools/test-load-slot.sh`, which shares `tools/load-slot-sandbox.sh` with the export. `identity check` compares the result with the committed file, `identity write` replaces it.
+
+Both containers are named by ID, run without network, and are never pulled. The signing key lives on a tmpfs inside the container and goes with it. A new key gives new signatures, so **a second `export` gives other FIT hashes**: `identity check` compares the files of one `WORK`, not two runs. The `Image` and the sandbox's commit do repeat.
+
+`build-identity.sh` itself needs `fdtget`, `cpio`, `zstd`, `busybox` and `bwrap`, only reads its inputs, and takes their paths from `PAIR`, `EXPORT`, `LINUX_FIT`, `RUNS` and `FIXTURE`. CI has none of the inputs, so it runs only the Rust side. After a change to stage 1, the loader or the kernel the file has to be made again by hand.
+
+**The run behind the committed file** (2026-12-19, commit `cb0f02df5336f91c6cc26ac58129212f7545d085`, one core, no network):
+
+| Artifact | SHA-256 |
+|---|---|
+| `cannoli-612-Image`, 11,251,720 B | `2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f` |
+| `/init` in that `Image` | `d69a1bf6fbc9c2367bce3a25e7aea3e31e77006acdd066081caf810e3837148c` |
+| `system-cannoli-base.sqfs` | `ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb` |
+| `mt8519-amazon-cannoli-ro.dtb` | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
+| `a.itb` | `f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647` |
+| `b.itb` | `3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5` |
+| U-Boot sandbox, `2026.10-00001-gf111a62c6f92` | `27c9802876085f40250f3667c4070b5879965c6a288fdb3e90976ede37206f79` |
+| `pair/SHA256SUMS` | `68a16860b130e64732f89464598e88d724b1cf24635552dccc77e6df97a9abfa` |
+| `export/SHA256SUMS` | `155763e989a368bb5850d0e797fc97ec6ebd8b2de2a1f643d0d06a937e288616` |
+
+- All 11 boots ended `bootm` properly and wrote nothing to the NAND. `tools/test-load-slot.sh` in the same container: 166 passed, 0 failed, 4 skipped, because `OPENDOT_LINUX_FIT`, `OPENDOT_TRIO_INPUTS`, `OPENDOT_DEPLOYED_FIT` and `OPENDOT_RUNNING_SYSTEM` were not set.
+- An earlier run from another commit with the same sources gave the same `Image`, pair and sandbox binary. Both reuse the same seed, so this shows that the relink repeats, not that the kernel builds the same from nothing.
+- Against the `Image` of `f9d9bca` (`fc4a038f...`), 76 bytes outside the initramfs differ, and 6 symbols moved, because the initramfs has another size.
+- Negative control with the `Image`, a signed FIT and two handed-over DTBs of `f9d9bca`: none of its boots counts as one build with today's stage 1, and its own `/init` (`828ac403...`) boots the system but leaves no `running-system`, so `build-identity.sh` refuses it.
+- Changing `one-build`, one digit of a FIT hash or the boot reason in the committed file by hand each made `handover.rs` fail.
 
 #### What a new export must contain
 
-One build needs two new things: a kernel bound to its SquashFS that carries the current stage 1, and a U-Boot run over FITs made of that kernel.
+`replay-handover-offline.sh` follows this list; it is also the contract for an export from another place, such as the device.
 
 1. **Pair** (`PAIR`): `cannoli-612-Image`, `System.map`, `initramfs.cpio.zst`, `mt8519-amazon-cannoli-ro.dtb`, `system-cannoli-base.sqfs`, `system-cannoli-base.manifest`, all from one build of a clean commit that contains `5611c1d`, with slot policy `uboot`. If the root file system has not changed, relinking the kernel with the new initramfs is enough.
 2. **FITs** (`EXPORT/*.itb`): `a.itb` and `b.itb` with that `Image` as `kernel-1` and that DTB as `fdt-1`, uncompressed, data inside the FIT. They may differ only in the signature's timestamp, but their SHA-256 must differ. Signed with a temporary key whose public half is in the sandbox's control DTB; the key is deleted after the run and never exported.
@@ -247,7 +289,7 @@ One build needs two new things: a kernel bound to its SquashFS that carries the 
 | the ordered build as a fallback | b, `fallback`, n |
 | manual boot | any, without `fit-sha256` |
 
-6. **Acceptance**: `RUNS="NAME ..." EXPORT=... PAIR=... LINUX_FIT=.../b.itb FIXTURE=NEW tools/build-identity.sh write` reports every boot with a FIT hash as one build. The constants at the top of `handover.rs`, its `seq` numbers and its test of the count then change with the file.
+6. **Acceptance**: `RUNS="NAME ..." EXPORT=... PAIR=... LINUX_FIT=.../b.itb FIXTURE=NEW tools/build-identity.sh write` reports every boot with a FIT hash as one build. The constants at the top of `handover.rs` and its `seq` numbers then change with the file.
 
 Even then it is the sandbox, not the device: the NAND, the real `bootm` and the kernel that reads this `/chosen` still need the USB test unit.
 
@@ -263,7 +305,9 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 84 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 85 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+
+`tests/supervisor.rs` compiles the real `opendot-watchdogd.c` with the host's C compiler and runs it as its usual two processes. `tests/supervisor/shim.c` replaces the clock, the sleep, the watchdog, the interface ioctls and `reboot` at link time, and the paths `/proc`, `/sys` and `/dev` lead to a directory in `/dev/shm`, which must be a tmpfs. The reports it writes go through `SupervisorReport::read_from` into the real `commit_trial` and `adopt_running`. Covered are the exact deadline, slow checks, failed keepalives, the grace and the tolerance, a router outage, a stuck, killed or blocked report writer, closed standard descriptors, a wrong or missing boot identity, and every refusal. It runs no kernel driver.
 
 ## Simulation is not a power-cut test
 
@@ -292,10 +336,10 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 ## Open dependencies
 
 - **Real backend:** a `RecordStore` on `/dev/ubi0_N` for `cache` (`UBI_IOCEBCH` with `{lnum, 4096, dtype}`, one 4096-byte `write()`, readback by `read()`; never `bytes` 0, which is not atomic in UBI; a read-only UBI after a write error reported as `IoError::ReadOnly`), its own review, and `cache` attached read-write, which today's read-only UBI (`docs/buildroot.md`) does not allow. The claim of `cache` (Q3) is still open.
-- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6) merged from the boot-selection branch, and an export of one build ("What a new export must contain"), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
+- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6) is merged and tested on one build in the sandbox. Still missing are the same export from the device and FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
 - **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
 - **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
-- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
+- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. No process calls `SupervisorReport::read` for a commit yet. `boot_completed` and `agent` in `LocalHealth`, and `OperatorApproval` for an operator action, are still plain values that any caller can build. The report is a file: every daemon runs as root, so an image under trial could forge it, like `R`; only the signed confirmation comes from outside. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
 - **Records without build ids:** the records written by the flasher on the test unit carry no build ids that match an image, so `commit_trial` and `adopt_running` refuse on them; the first Linux-written records come from `recreate` or a flasher record with build ids.
 - **A copy U-Boot reads but Linux cannot:** when the newest copy (the one U-Boot booted with) keeps failing to read in Linux, `repair` refuses on every boot (`RecordOlderThanBoot`), so nothing is written and no update can start until that copy reads again. Safe, but there is no automatic way forward; it needs the real backend's error handling and a report to Home Assistant.
 - **Locking:** one writer only. `FileStore` holds a lock for its lifetime; the real backend and the updater need the same (WallView's `wallview-state` holds a `flock` for every write).

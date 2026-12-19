@@ -266,7 +266,7 @@ impl Unit {
     ) -> Result<CommitReport, TxnError> {
         let running = self.running();
         let proof = Proof {
-            health: health(running.boot_id()),
+            health: health(&running),
             remote,
         };
         txn::commit_trial(&mut self.dev.store, &running, &proof, now, 0)
@@ -823,7 +823,7 @@ fn a_committed_build_that_falls_back_counts_as_failed() {
     let remote = unit.confirmer.accept(&c, now).unwrap();
     let running = unit.running();
     let proof = Proof {
-        health: health(running.boot_id()),
+        health: health(&running),
         remote,
     };
     let approval = OperatorApproval {

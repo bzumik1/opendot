@@ -1,0 +1,293 @@
+use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use bootctl::chosen::BootInfo;
+use bootctl::identity::BootId;
+
+use super::{chosen, uuid};
+
+const WRAPPED: [&str; 8] = [
+    "open",
+    "ioctl",
+    "fstatat",
+    "clock_gettime",
+    "fork",
+    "sleep",
+    "sync",
+    "reboot",
+];
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Round {
+    pub at: u64,
+    pub link: u8,
+    pub address: bool,
+    pub keepalive_errno: i32,
+    pub delay_alive: u64,
+    pub delay_confirm: u64,
+}
+
+impl Round {
+    pub fn at(at: u64) -> Round {
+        Round {
+            at,
+            link: 2,
+            address: true,
+            keepalive_errno: 0,
+            delay_alive: 0,
+            delay_confirm: 0,
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} {} {} {} {} {}\n",
+            self.at,
+            self.link,
+            u8::from(self.address),
+            self.keepalive_errno,
+            self.delay_alive,
+            self.delay_confirm
+        )
+    }
+}
+
+pub struct Board {
+    dir: PathBuf,
+    parent: Child,
+    commands: Option<ChildStdin>,
+    rounds: BufReader<ChildStdout>,
+}
+
+fn supervisor() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(concat!("od_supervisor_", env!("CARGO_CRATE_NAME")));
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let status = Command::new(cc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-U_FORTIFY_SOURCE"])
+            .args(WRAPPED.map(|f| format!("-Wl,--wrap={f}")))
+            .arg(root.join("../buildroot/board/cannoli/stage1/opendot-watchdogd.c"))
+            .arg(root.join("tests/supervisor/shim.c"))
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("a host C compiler (cc or $CC) is required for the supervisor");
+        assert!(status.success(), "compiling the supervisor failed");
+        out
+    })
+}
+
+impl Board {
+    pub fn start(dir: &Path, boot: &BootInfo, id: &BootId, first: Round) -> Board {
+        Board::start_changed(dir, boot, id, first, |_| {})
+    }
+
+    pub fn start_changed(
+        dir: &Path,
+        boot: &BootInfo,
+        id: &BootId,
+        first: Round,
+        change: impl FnOnce(&Path),
+    ) -> Board {
+        Board::boot(dir, boot, id, first, change, "")
+    }
+
+    pub fn start_closed(
+        dir: &Path,
+        boot: &BootInfo,
+        id: &BootId,
+        first: Round,
+        closed: &str,
+    ) -> Board {
+        Board::boot(dir, boot, id, first, |_| {}, closed)
+    }
+
+    fn boot(
+        dir: &Path,
+        boot: &BootInfo,
+        id: &BootId,
+        first: Round,
+        change: impl FnOnce(&Path),
+        closed: &str,
+    ) -> Board {
+        let _ = fs::remove_dir_all(dir);
+        let chosen_dir = dir.join("sys/firmware/devicetree/base/chosen");
+        for sub in [
+            chosen_dir.clone(),
+            dir.join("proc/sys/kernel/random"),
+            dir.join("proc/net"),
+            dir.join("proc/1/root/run"),
+            dir.join("proc/20"),
+            dir.join("proc/21"),
+        ] {
+            fs::create_dir_all(sub).unwrap();
+        }
+        for (name, value) in chosen(boot, &[0x5a; 32]) {
+            fs::write(chosen_dir.join(name), value).unwrap();
+        }
+        for (name, text) in [
+            ("events", String::new()),
+            ("kmsg", String::new()),
+            ("watchdog", String::new()),
+            ("proc/sys/kernel/random/boot_id", format!("{}\n", uuid(id))),
+            ("proc/20/comm", "wpa_supplicant\n".into()),
+            ("proc/21/comm", "udhcpc\n".into()),
+            (
+                "proc/net/tcp",
+                "  sl  local_address rem_address   st\n   0: 00000000:0016 00000000:0000 0A\n"
+                    .into(),
+            ),
+            (
+                "proc/net/route",
+                "Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t0101A8C0\t0003\n".into(),
+            ),
+        ] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        change(dir);
+        let mut parent = Command::new(supervisor())
+            .env("OD_BOARD", dir)
+            .env("OD_START", first.line())
+            .env("OD_CLOSED", closed)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let commands = parent.stdin.take();
+        let rounds = BufReader::new(parent.stdout.take().unwrap());
+        assert!(
+            parent.wait().unwrap().success(),
+            "{}",
+            fs::read_to_string(dir.join("kmsg")).unwrap()
+        );
+        let mut board = Board {
+            dir: dir.to_owned(),
+            parent,
+            commands,
+            rounds,
+        };
+        board.finish_round();
+        board
+    }
+
+    fn finish_round(&mut self) {
+        let mut line = String::new();
+        self.rounds.read_line(&mut line).unwrap();
+        let next: u64 = line.trim().parse().expect("the supervisor ended");
+        self.set_uptime(next - 500);
+    }
+
+    pub fn set_uptime(&self, at: u64) {
+        fs::write(
+            self.path("proc/uptime"),
+            format!("{}.{:02} 1.00\n", at / 100, at % 100),
+        )
+        .unwrap();
+    }
+
+    pub fn round(&mut self, round: Round) {
+        self.commands
+            .as_mut()
+            .unwrap()
+            .write_all(round.line().as_bytes())
+            .unwrap();
+        self.finish_round();
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    pub fn report(&self) -> PathBuf {
+        self.path("proc/1/root/run/opendot/supervisor")
+    }
+
+    pub fn mark_reachable(&self) {
+        let dir = self.path("proc/1/root/run/opendot");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(["reach", "able"].concat()), "").unwrap();
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.path("kmsg")).unwrap()
+    }
+
+    pub fn events(&self) -> Vec<String> {
+        fs::read_to_string(self.path("events"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn keepalives(&self) -> usize {
+        self.events()
+            .iter()
+            .filter(|e| e.starts_with("keepalive "))
+            .count()
+    }
+
+    pub fn forks(&self) -> [String; 2] {
+        let events = self.events();
+        let child_of = |parent: &str| {
+            let children: Vec<_> = events
+                .iter()
+                .filter_map(|e| e.strip_prefix("fork ")?.split_once(' '))
+                .filter(|(p, _)| *p == parent)
+                .map(|(_, child)| child.to_owned())
+                .collect();
+            assert_eq!(children.len(), 1, "{events:?}");
+            children[0].clone()
+        };
+        let supervisor = child_of(&self.parent.id().to_string());
+        let reporter = child_of(&supervisor);
+        [supervisor, reporter]
+    }
+
+    pub fn holds_watchdog(&self, pid: &str) -> usize {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter(|fd| {
+                let fd = fd.as_ref().unwrap().path();
+                fs::read_link(fd).is_ok_and(|target| target == self.path("watchdog"))
+            })
+            .count()
+    }
+
+    pub fn signal_reporter(&self, signal: &str) {
+        let status = Command::new("sh")
+            .args(["-c", "kill \"-$0\" \"$1\"", signal, &self.forks()[1]])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    pub fn stop(&mut self) {
+        self.commands = None;
+    }
+}
+
+pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < end, "never happened: {what}");
+        sleep(Duration::from_millis(5));
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = self.parent.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
