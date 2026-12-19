@@ -39,6 +39,22 @@ There is one media player, as before: object id `announcer`, name `Announcer`, t
 - The same player, origins, key and options serve both kinds; there is no second switch. A build or start without a player refuses media of either kind (`media and announcements are not supported`).
 - Any authenticated API client may announce, stop and set the volume. This does not touch the voice satellite, which still has exactly one subscribed client.
 
+### Output health
+
+When playback is configured the agent also publishes the read-only diagnostic binary sensor `output_problem` (name `Output problem`, device class `problem`). A volume-only output omits it. The sensor is off for a fresh player. Ordinary stops and recoverable source errors leave it off. If the sink cannot confirm a halt, the sensor turns on and stays on for the life of that agent process. Each subscriber gets the current state on subscription and a change on failure, even if the media player was already idle.
+
+Check this diagnostic before treating an idle media player as ready for another request. A failed output prevents playback, manual voice starts and wake word starts. The [panel](voice-peripherals.md) reports blocked voice control when unmuted. Changing volume or reconnecting cannot clear the failure. Shutdown returns status 1. A new process starts with fresh state. A restart alone cannot prove that a physical device has stopped emitting sound.
+
+#### Reproducing a failed stop
+
+Run `HA_PULL=never sh tools/test-ha-output-failure.sh` from a committed checkout on x86-64 Linux with Git, Python 3, Rust 1.100, the locked crates cached and the pinned Home Assistant image already available to Docker. The test archives HEAD in a temporary directory, makes the software sink report unhealthy after discard in that copy, and builds a static agent with all features. Its target directory and source copy are removed on exit. The ordinary agent has no option for inducing this fault.
+
+On revision `0f82422` the isolated Home Assistant Core 2026.12.2 test passed 67 checks. It stopped speech after the cue, observed the output problem while the simulated ring remained healthy, disabled and re-enabled the integration, and checked that the same diagnostic remained on. A subsequent announcement and manual start were refused. SIGTERM yielded status 1. The entity went unavailable until Home Assistant connected to a fresh agent. The same sensor then returned to off and the new agent played a one-second reference exactly.
+
+The unmodified all-feature agent passed 275 Home Assistant announcement checks, 141 plain media checks and 103 stepped wake and media checks with synthetic speech. The combined API test passed 202 checks. The host agent passed 435 tests including the opt-in cases, ARM64 user emulation passed 235 selected tests, and the separate playback lab passed 26 host tests. The injected failure uses a software sink. The [loopback checks](player-loop.md) exercise ALSA separately.
+
+Incremental Buildroot builds produced 6774784 bytes of SquashFS by default and 7266304 bytes with HTTPS. Both kernels accepted their own system and rejected the other system and the stock loader policy. Each FIT had 15 configurations signed with a disposable test key. Under ARM64 user emulation both extracted agents advertised only uptime across two encrypted sessions without playback options. With the player enabled, the extracted HTTPS agent passed 159 Home Assistant checks. No physical Echo was used.
+
 ## The path
 
 Command (API thread) → the URL is checked against the approved source → a worker thread writes a local cue and reports `PLAYING` → HTTP GET → WAV header → 4 KiB blocks → volume and mute → software output → the output plays out → `IDLE`.
@@ -329,7 +345,7 @@ The script calls Home Assistant's own actions and compares its entity and the ca
 | `announce-check.py --runs 1` with the `announce-https` build | PASS |
 | spoken answers, HTTPS, sensors, service and the orderly stop joined, debug build with every feature, aioesphomeapi 46.34.0 | PASS: 221 unit tests, `ha-combined-check.py` 197 checks, `announce-check.py` 161, `announce-https-check.py` 32 |
 
-The three rows before the last are of the change that added HTTPS; the rows with Home Assistant were not repeated for it. The rows with `ha-core-check.sh` are from before the announcements were joined with the sensors and the service; the joined agent has not run against Home Assistant itself. The aarch64 run is from before the spoken answers were joined too. The clock at 1970 was a preloaded library that moves `clock_gettime`, `gettimeofday` and `time` for the test process, not a changed system clock.
+The Home Assistant rows in this table predate the integration with sensors and the service. See [output health](#output-health) for the later checks with the integrated agent. The aarch64 run is from before the spoken answers were joined too. The clock at 1970 was a preloaded library that moves `clock_gettime`, `gettimeofday` and `time` for the test process, not a changed system clock.
 
 The first row and the `announce-https` scripts used aioesphomeapi 46.30.0 of the Home Assistant image. `ha-voice-check.py` passes all its 131 checks with that version and then fails on an exception inside aioesphomeapi's `subscribe_voice_assistant`; the agent and the scripts before this change do the same.
 
@@ -350,5 +366,4 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
 - Pause and resume, a queue, a second stream, ducking, and music that comes back after a spoken response. Plain media is the same WAV over the software output: no MP3 or other decoder, and no real output.
-- The plain-media checks have only run as unit tests: `announce-check.py` and the Home Assistant check were changed for them but not run in the container that made the change (no aioesphomeapi and no Home Assistant image). The Results table is from before.
 - CI does not run these scripts.
