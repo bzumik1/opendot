@@ -234,12 +234,27 @@ ram_tests() {
 	verdict $? "a failed write ends the feeding and is reported"
 }
 
+supervises() {
+	: > "$WORK/watchdog"
+	: > "$WORK/kmsg"
+	timeout 20 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" \
+		--bind "$WORK/watchdog" /dev/watchdog --bind "$WORK/kmsg" /dev/kmsg \
+		sh -c "\"\$1\" $2 || exit 1; sleep 2; ls -l /proc/[0-9]*/fd" sh "$WORK/watchdogd" > "$WORK/out" 2>&1
+	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout ' "$WORK/kmsg"
+	status=$?
+	result "$status" "the supervisor keeps the watchdog open and logs when started $1"
+	[ "$status" = 0 ] || cat "$WORK/out" "$WORK/kmsg"
+}
+
 supervisor_tests() {
 	${CC:-cc} -O2 -Wall -o "$WORK/watchdogd" "$BOARD/stage1/opendot-watchdogd.c" 2> "$WORK/out"
 	result $? "the supervisor compiles for the host"
 	timeout 10 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" "$WORK/watchdogd"
 	[ $? = 1 ]
 	result $? "the supervisor reports a watchdog it cannot open, so stage 1 resets"
+	supervises "with a console" ''
+	supervises "without an initial console" '0<&- 1>&- 2>&-'
+	supervises "without standard output and error" '1>&- 2>&-'
 }
 
 for part in $PARTS; do

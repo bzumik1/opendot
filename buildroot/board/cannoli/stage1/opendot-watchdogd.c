@@ -271,6 +271,11 @@ int main(void)
 	bool clear_pending, clear_failed = false;
 	pid_t pid;
 
+	do
+		null = open("/dev/null", O_RDWR | O_CLOEXEC);
+	while (null >= 0 && null <= STDERR_FILENO);
+	if (null >= 0)
+		close(null);
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	wdt = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
 	if (wdt < 0) {
