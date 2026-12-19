@@ -19,6 +19,7 @@ pub const READY: &str = "ready";
 pub enum LinkError {
     Silent,
     Refused(String),
+    Uncertain(String),
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +88,9 @@ impl Link {
         let answer = self.exchange(line).map_err(|_| LinkError::Silent)?;
         if let Some(reason) = answer.strip_prefix("refused ") {
             return Err(LinkError::Refused(plain(reason)));
+        }
+        if let Some(reason) = answer.strip_prefix("uncertain ") {
+            return Err(LinkError::Uncertain(plain(reason)));
         }
         match answer.strip_prefix("ok") {
             Some(rest) => Ok(rest.trim_start().to_owned()),

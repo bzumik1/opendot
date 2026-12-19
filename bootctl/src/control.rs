@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use crate::chosen::BootReason;
 use crate::confirm::{
-    CONFIRMATION_TTL, DeviceKey, Nonce, SIGNATURE_BYTES, SigningKey, Statement, VerifyingKey,
-    fresh_nonce,
+    CONFIRMATION_TTL, DeviceKey, Nonce, SIGNATURE_BYTES, SigningKey, Standing, Statement,
+    VerifyingKey, fresh_nonce,
 };
 use crate::identity::{BootId, BuildIdentity, RunningSystem, SystemId, hex, unhex};
 use crate::slot::Slot;
@@ -76,6 +76,7 @@ pub struct Recovery {
 pub struct Seen {
     pub running: RunningSystem,
     pub committed: bool,
+    pub undecided: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,8 @@ impl From<io::Error> for ControlError {
 pub enum Reply {
     Confirm([u8; SIGNATURE_BYTES]),
     NotYet,
+    Undecided,
+    CommittedNotRunning,
     Committed,
     Failed,
 }
@@ -366,7 +369,8 @@ impl Controller {
         let statement = self.answer(device, signed, now)?;
         Ok(Seen {
             running: statement.running,
-            committed: statement.committed,
+            committed: statement.standing == Standing::Committed,
+            undecided: statement.standing == Standing::Undecided,
         })
     }
 
@@ -416,13 +420,26 @@ impl Controller {
                 Ok(Reply::NotYet)
             };
         }
-        if boot.slot != order.slot || *running.build() != order.build {
+        let fell_back = matches!(boot.reason, BootReason::Fallback | BootReason::BothFailing);
+        let elsewhere = boot.slot != order.slot;
+        if elsewhere {
+            match statement.standing {
+                Standing::Undecided => return Ok(Reply::Undecided),
+                Standing::OtherSlot if !fell_back => return Ok(Reply::CommittedNotRunning),
+                Standing::OtherSlot | Standing::Committed => {}
+            }
+        }
+        if elsewhere || *running.build() != order.build {
             self.ledger.set(index, Outcome::Failed)?;
             return Ok(Reply::Failed);
         }
-        if statement.committed {
-            self.ledger.set(index, Outcome::Committed)?;
-            return Ok(Reply::Committed);
+        match statement.standing {
+            Standing::Undecided => return Ok(Reply::Undecided),
+            Standing::OtherSlot => {}
+            Standing::Committed => {
+                self.ledger.set(index, Outcome::Committed)?;
+                return Ok(Reply::Committed);
+            }
         }
         if boot.reason != BootReason::Trial {
             return Err(ControlError::Mismatch(Item::BootReason));

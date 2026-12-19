@@ -689,6 +689,14 @@ impl Service {
             };
         };
         let running = &seen.running;
+        if seen.undecided {
+            self.note(device, Some("record_undecided".to_owned()));
+            return if late {
+                failed("device_undecided".to_owned())
+            } else {
+                Ok(Step::Again)
+            };
+        }
         if !seen.committed {
             return failed("device_not_committed".to_owned());
         }
@@ -726,10 +734,12 @@ impl Service {
         let seq = match answer {
             Ok(Some(seq)) => seq,
             Err(LinkError::Refused(why)) => return failed(format!("device_refused:{why}")),
-            Ok(None) | Err(LinkError::Silent) if late => {
+            Ok(None) | Err(LinkError::Silent | LinkError::Uncertain(_)) if late => {
                 return failed("device_silent".to_owned());
             }
-            Ok(None) | Err(LinkError::Silent) => return Ok(Step::Again),
+            Ok(None) | Err(LinkError::Silent | LinkError::Uncertain(_)) => {
+                return Ok(Step::Again);
+            }
         };
         let order = Order {
             device: device.key,
@@ -778,6 +788,27 @@ impl Service {
         }
     }
 
+    fn start_committed(&self, device: &Device, link: &Link) -> Result<(), Fatal> {
+        let Some(seen) = self.observe(device, link)? else {
+            return Ok(());
+        };
+        let boot = seen.running.boot();
+        let by_itself = matches!(
+            boot.reason,
+            BootReason::Normal | BootReason::TrialFailed | BootReason::TrialLoadFailed
+        );
+        let mut note = "committed_slot_not_running".to_owned();
+        if by_itself
+            && !seen.committed
+            && !seen.undecided
+            && let Err(e) = link.reboot(seen.running.boot_id())
+        {
+            note = format!("reboot_{}", describe(&e));
+        }
+        self.note(device, Some(note));
+        Ok(())
+    }
+
     fn follow(&self, device: &Device, link: &Link, order: &Order) -> Result<Step, Fatal> {
         match self.receive(device, link)? {
             None => Ok(Step::Again),
@@ -793,6 +824,15 @@ impl Service {
                 self.note(device, note);
                 Ok(Step::Again)
             }
+            Some(Reply::Undecided) => {
+                self.observe(device, link)?;
+                self.note(device, Some("commit_undecided".to_owned()));
+                Ok(Step::Again)
+            }
+            Some(Reply::CommittedNotRunning) => {
+                self.start_committed(device, link)?;
+                Ok(Step::Again)
+            }
             Some(Reply::Committed) => Ok(Step::Finish(None)),
             Some(Reply::Failed) => Ok(Step::Finish(Some("trial_failed".to_owned()))),
         }
@@ -803,5 +843,6 @@ fn describe(e: &LinkError) -> String {
     match e {
         LinkError::Silent => "device_silent".to_owned(),
         LinkError::Refused(why) => format!("device_refused:{why}"),
+        LinkError::Uncertain(why) => format!("outcome_uncertain:{why}"),
     }
 }

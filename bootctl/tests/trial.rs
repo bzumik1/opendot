@@ -15,6 +15,7 @@ use bootctl::confirm::{
 use bootctl::control::{ControlError, Controller, Item, Ledger, Order, Outcome, Recovery, Reply};
 use bootctl::file::{FileStore, leb_path};
 use bootctl::identity::{BuildIdentity, IdentityError, RunningSystem, SystemId};
+use bootctl::mem::{Fault, MemStore};
 use bootctl::record::LEB_SIZE;
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
@@ -652,7 +653,8 @@ fn the_controller_confirms_only_the_ordered_trial() {
         seq: 6,
         build: good,
     };
-    let snap = Snapshot::load(&mut bootctl::mem::MemStore::erased());
+    let old = record(6, Slot::A, [build(1), build(9)]).encode().unwrap();
+    let snap = Snapshot::load(&mut MemStore::with_copies(old.clone(), old));
     for (name, slot, reason, seq, boot, seen, want) in cases {
         let dir = scratch("ordered");
         let mut control = controller(&dir);
@@ -1115,4 +1117,192 @@ fn missing_or_malformed_handover_leaves_no_identity() {
     assert!(matches!(read(), Err(E::NoStage1Identity)));
     fs::remove_dir_all(unit.dir.join("chosen")).unwrap();
     assert!(matches!(read(), Err(E::Io(..))));
+}
+
+const COMMIT_READS: u64 = 2;
+const FIRST_WRITE: u64 = COMMIT_READS;
+const SECOND_WRITE: u64 = COMMIT_READS + 2;
+const FINAL_READS: u64 = COMMIT_READS + 4;
+
+fn interrupt(unit: &mut Unit, control: &mut Controller, at: u64, fault: Fault) -> TxnError {
+    let now = Instant::now();
+    let remote = unit.confirmed(control, now);
+    let store = unit.dev.store.store.as_mut().unwrap();
+    store.inject(store.ops() + at, fault);
+    let error = unit.commit(remote, now).unwrap_err();
+    unit.dev.store.store.as_mut().unwrap().clear_faults();
+    error
+}
+
+fn names(unit: &Unit) -> [Option<Slot>; 2] {
+    unit.files()
+        .map(|raw| bootctl::record::parse(&raw).ok().map(|r| r.active))
+}
+
+fn answered(unit: &mut Unit, control: &mut Controller) -> Reply {
+    match unit.exchange(control, Link::Up, Instant::now()) {
+        Exchange::Answered(reply) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn repair(unit: &mut Unit) -> txn::RepairReport {
+    let boot = unit.dev.boot.unwrap();
+    txn::repair(&mut unit.dev.store, &boot).unwrap()
+}
+
+#[test]
+fn one_written_copy_is_neither_committed_nor_failed_until_it_is_repaired() {
+    for active in Slot::ALL {
+        for fault in [
+            Fault::WriteFails,
+            Fault::PowerCutBefore,
+            Fault::PowerCutTorn(9),
+        ] {
+            let (dir, mut unit, mut control, order) = trial(&format!("first-{active}"), active);
+            let error = interrupt(&mut unit, &mut control, SECOND_WRITE, fault);
+            assert!(error.outcome_uncertain(), "{error:?}");
+            let mut named = names(&unit);
+            named.sort();
+            let mut both = [Some(active), Some(order.slot)];
+            both.sort();
+            assert_eq!(named, both);
+            if fault == Fault::WriteFails {
+                for _ in 0..3 {
+                    assert!(matches!(
+                        answered(&mut unit, &mut control),
+                        Reply::Undecided
+                    ));
+                }
+            }
+            assert_eq!(last(&control), Outcome::Started);
+
+            unit.dev.power_cut();
+            unit.started();
+            control = reopened(&dir, control);
+            let boot = unit.dev.boot.unwrap();
+            assert_eq!((boot.slot, boot.reason), (order.slot, BootReason::Normal));
+            assert!(matches!(
+                answered(&mut unit, &mut control),
+                Reply::Undecided
+            ));
+            assert_eq!(last(&control), Outcome::Started);
+
+            assert!(matches!(
+                repair(&mut unit),
+                txn::RepairReport::Repaired { .. }
+            ));
+            assert!(matches!(
+                answered(&mut unit, &mut control),
+                Reply::Committed
+            ));
+            assert_eq!(last(&control), Outcome::Committed);
+        }
+    }
+}
+
+#[test]
+fn an_old_slot_that_boots_beside_one_new_copy_is_not_a_failed_trial() {
+    for active in Slot::ALL {
+        let (_, mut unit, mut control, order) = trial(&format!("beside-{active}"), active);
+        interrupt(&mut unit, &mut control, SECOND_WRITE, Fault::PowerCutBefore);
+        let newest = names(&unit)
+            .iter()
+            .position(|n| *n == Some(order.slot))
+            .unwrap();
+        unit.dev.power_cut();
+        unit.dev.uboot_unreadable = Some(newest);
+        unit.started();
+        assert_eq!(unit.dev.running(), active);
+        assert!(matches!(
+            answered(&mut unit, &mut control),
+            Reply::Undecided
+        ));
+        repair(&mut unit);
+        assert_eq!(names(&unit), [Some(order.slot); 2]);
+        assert!(matches!(
+            answered(&mut unit, &mut control),
+            Reply::CommittedNotRunning
+        ));
+        assert_eq!(last(&control), Outcome::Started);
+        unit.dev.reboot_orderly();
+        unit.started();
+        assert_eq!(unit.dev.running(), order.slot);
+        assert!(matches!(
+            answered(&mut unit, &mut control),
+            Reply::Committed
+        ));
+    }
+}
+
+#[test]
+fn both_copies_decide_even_when_their_last_reading_or_the_answer_is_lost() {
+    for (at, fault) in [
+        (SECOND_WRITE, Fault::WriteFailsLanded),
+        (SECOND_WRITE, Fault::PowerCutAfter),
+        (FINAL_READS, Fault::ReadFails),
+        (FINAL_READS + 1, Fault::ReadCorrupt { offset: 3, xor: 1 }),
+        (FINAL_READS, Fault::PowerCutBefore),
+    ] {
+        let (_, mut unit, mut control, order) = trial("both", Slot::A);
+        let error = interrupt(&mut unit, &mut control, at, fault);
+        assert!(error.outcome_uncertain(), "{error:?}");
+        assert_eq!(names(&unit), [Some(order.slot); 2]);
+        assert_eq!(last(&control), Outcome::Started);
+        if !unit.dev.store.powered() {
+            unit.dev.power_cut();
+            unit.started();
+        }
+        assert!(matches!(
+            answered(&mut unit, &mut control),
+            Reply::Committed
+        ));
+    }
+}
+
+#[test]
+fn nothing_written_leaves_the_trial_open_and_ends_in_a_fallback() {
+    for fault in [
+        Fault::WriteFails,
+        Fault::PowerCutBefore,
+        Fault::PowerCutTorn(9),
+    ] {
+        let (_, mut unit, mut control, order) = trial("nothing", Slot::A);
+        let before = unit.files();
+        assert!(interrupt(&mut unit, &mut control, FIRST_WRITE, fault).outcome_uncertain());
+        assert_eq!(unit.files(), before);
+        unit.dev.power_cut();
+        unit.started();
+        assert_eq!(unit.dev.running(), Slot::A);
+        assert!(matches!(answered(&mut unit, &mut control), Reply::Failed));
+        assert!(matches!(
+            control.begin(&order),
+            Err(ControlError::BuildFailed)
+        ));
+    }
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_is_never_a_verdict() {
+    for lnum in 0..2 {
+        let (_, mut unit, mut control, _) = trial("unread", Slot::A);
+        let now = Instant::now();
+        for committed in [false, true] {
+            if committed {
+                let remote = unit.confirmed(&mut control, now);
+                unit.commit(remote, now).unwrap();
+            }
+            let store = unit.dev.store.store.as_mut().unwrap();
+            store.inject(store.ops() + lnum, Fault::ReadFails);
+            assert!(matches!(
+                answered(&mut unit, &mut control),
+                Reply::Undecided
+            ));
+            assert_eq!(last(&control), Outcome::Started);
+        }
+        assert!(matches!(
+            answered(&mut unit, &mut control),
+            Reply::Committed
+        ));
+    }
 }

@@ -104,6 +104,10 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+fn discard_new(dir: &Path) -> io::Result<()> {
+    (0..COPIES).try_for_each(|lnum| remove_if_present(&new_path(dir, lnum)))
+}
+
 impl FileStore {
     pub fn create(dir: &Path) -> Result<FileStore, FileError> {
         let parent = match dir.parent() {
@@ -139,9 +143,7 @@ impl FileStore {
                 return Err(FileError::WrongSize { path, bytes });
             }
         }
-        for lnum in 0..COPIES {
-            remove_if_present(&new_path(&dir, lnum))?;
-        }
+        discard_new(&dir)?;
         Ok(FileStore {
             dir,
             _lock: lock,
@@ -155,6 +157,16 @@ impl FileStore {
 
     pub fn inject(&mut self, at_op: u64, fault: Fault) {
         self.faults.push((at_op, fault));
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.faults.clear();
+    }
+
+    pub fn reattach(&mut self) -> io::Result<()> {
+        discard_new(&self.dir)?;
+        self.read_only = false;
+        Ok(())
     }
 
     pub fn ops(&self) -> u64 {

@@ -29,11 +29,34 @@ pub enum ConfirmError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    OtherSlot,
+    Committed,
+    Undecided,
+}
+
+impl Standing {
+    const ALL: [Standing; 3] = [
+        Standing::OtherSlot,
+        Standing::Committed,
+        Standing::Undecided,
+    ];
+
+    fn of(record: &Snapshot, running: Slot) -> Standing {
+        match record.newest() {
+            Some(r) if record.consistent() && r.active == running => Standing::Committed,
+            Some(_) if record.consistent() => Standing::OtherSlot,
+            _ => Standing::Undecided,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Statement {
     pub device: DeviceKey,
     pub controller_nonce: Nonce,
     pub device_nonce: Nonce,
-    pub committed: bool,
+    pub standing: Standing,
     pub running: RunningSystem,
 }
 
@@ -75,12 +98,7 @@ impl Statement {
             &self.controller_nonce,
             &self.device_nonce,
             self.running.boot_id(),
-            &[
-                boot.slot.index(),
-                reason,
-                fail_count,
-                u8::from(self.committed),
-            ],
+            &[boot.slot.index(), reason, fail_count, self.standing as u8],
             &boot.record_seq.to_le_bytes(),
             &build.system.bytes.to_le_bytes(),
             &build.fit_sha256,
@@ -118,7 +136,7 @@ impl Statement {
             device,
             controller_nonce,
             device_nonce,
-            committed: flags[3] == 1,
+            standing: *Standing::ALL.get(usize::from(flags[3]))?,
             running: RunningSystem::claimed(
                 BootInfo {
                     slot: Slot::ALL.into_iter().find(|s| s.index() == flags[0])?,
@@ -202,10 +220,7 @@ impl Confirmer {
             device: self.device.verifying_key().to_bytes(),
             controller_nonce,
             device_nonce: fresh_nonce()?,
-            committed: record.consistent()
-                && record
-                    .newest()
-                    .is_some_and(|r| r.active == running.boot().slot),
+            standing: Standing::of(record, running.boot().slot),
             running: *running,
         };
         let raw = statement.encode();

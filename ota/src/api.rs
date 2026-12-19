@@ -47,12 +47,13 @@ fn device_json(d: &DeviceStatus) -> String {
         |s| {
             let boot = s.running.boot();
             format!(
-                "{{\"version\":{},\"fit_sha256\":\"{}\",\"slot\":\"{}\",\"reason\":\"{}\",\"committed\":{}}}",
+                "{{\"version\":{},\"fit_sha256\":\"{}\",\"slot\":\"{}\",\"reason\":\"{}\",\"committed\":{},\"undecided\":{}}}",
                 optional(d.running.as_deref()),
                 hex(&s.running.build().fit_sha256),
                 boot.slot,
                 boot.reason.name(),
-                s.committed
+                s.committed,
+                s.undecided
             )
         },
     );
