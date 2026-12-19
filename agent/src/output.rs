@@ -525,12 +525,14 @@ pub fn console(output: Arc<Output>, next: Console) -> Console {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::{
         fnv1_hash,
         tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
     };
+    #[cfg(feature = "announce")]
+    use std::sync::atomic::AtomicBool;
     use std::{net::SocketAddr, sync::atomic::AtomicUsize};
 
     const HELLO: u16 = 1;
@@ -1101,5 +1103,141 @@ mod tests {
             client.expect(STATE_RESPONSE),
             state(key(), level(20, false))
         );
+    }
+
+    #[cfg(feature = "announce")]
+    pub(crate) fn encrypted_playback(sink: crate::announce::Device, pcm: &[u8]) {
+        use crate::{
+            announce::tests::url,
+            http_source::tests::{origin, serve},
+            wav::tests::header,
+        };
+        use std::time::Duration;
+
+        let size = u32::try_from(pcm.len()).unwrap();
+        let mut wav = header(PLAYED_FORMAT.rate, PLAYED_FORMAT.channels, Some(size));
+        wav.extend_from_slice(pcm);
+        let source = serve(move |mut stream| {
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            stream.write_all(&wav).unwrap();
+        });
+        let output = Arc::new(Output::default());
+        let sources = vec![origin(source.addr)];
+        let player =
+            crate::player_with_sink(sources, sink, Arc::clone(&output), None, true).unwrap();
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
+        let (addr, clients) = start_counted(config);
+        let mut client = subscribed_player(addr, false);
+
+        let full = level(100, false);
+        let idle = state(key(), full);
+        let playing = super::state(
+            key(),
+            Report {
+                level: full,
+                playing: true,
+            },
+        );
+        client.send(COMMAND_REQUEST as u16, &volume(1.0));
+        assert_eq!(client.expect(STATE_RESPONSE), idle);
+
+        let command = plain(url(source.addr).as_bytes()).into_bytes();
+        client.send(COMMAND_REQUEST as u16, &command);
+        let mut reported = client.expect(STATE_RESPONSE);
+        if reported == idle {
+            reported = client.expect(STATE_RESPONSE);
+        }
+        assert_eq!(reported, playing);
+        while reported == playing {
+            reported = client.expect(STATE_RESPONSE);
+        }
+        assert_eq!(reported, idle);
+        assert_eq!(output.level(), full);
+
+        player.close();
+        assert!(player.wait_closed(Instant::now() + Duration::from_secs(5)));
+        sync(&mut client);
+        let request = source.handle.join().unwrap().unwrap();
+        assert!(request.starts_with("GET /announce/x.wav?token=t HTTP/1.1\r\n"));
+        drop(client);
+        wait_for_free_slots(&clients);
+    }
+
+    #[cfg(feature = "announce")]
+    #[derive(Default)]
+    struct Played {
+        formats: Vec<pcm::Format>,
+        bytes: Vec<u8>,
+        drains: usize,
+        discards: usize,
+    }
+
+    #[cfg(feature = "announce")]
+    struct FakeSink(Arc<Mutex<Played>>, std::time::Duration);
+
+    #[cfg(feature = "announce")]
+    impl pcm::Sink for FakeSink {
+        fn begin(&mut self, format: pcm::Format) {
+            self.0.lock().unwrap().formats.push(format);
+        }
+
+        fn write(&mut self, pcm: &[u8], _: &AtomicBool) -> bool {
+            self.0.lock().unwrap().bytes.extend_from_slice(pcm);
+            true
+        }
+
+        fn drain(&mut self, _: &AtomicBool) -> bool {
+            std::thread::sleep(self.1);
+            self.0.lock().unwrap().drains += 1;
+            true
+        }
+
+        fn discard(&mut self) {
+            self.0.lock().unwrap().discards += 1;
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn an_encrypted_play_command_reaches_the_dl2_output_at_full_level() {
+        use crate::{dl2, pcm::Sink};
+        use std::{f64::consts::TAU, time::Duration};
+
+        let tone = |frame: usize, rate: u32| {
+            20_000.0 * (TAU * 1_000.0 * frame as f64 / f64::from(rate)).sin()
+        };
+        let source: Vec<u8> = (0..48_000)
+            .flat_map(|frame| (tone(frame, 48_000).round() as i16).to_le_bytes())
+            .collect();
+        let played = Arc::new(Mutex::new(Played::default()));
+        let sink = FakeSink(Arc::clone(&played), Duration::from_millis(300));
+        encrypted_playback(Box::new(sink), &source);
+
+        let expected = Arc::new(Mutex::new(Played::default()));
+        let sink = FakeSink(Arc::clone(&expected), Duration::ZERO);
+        let mut direct = dl2::Dl2::new(sink, Arc::new(Output::default()));
+        let cancel = AtomicBool::new(false);
+        direct.begin(PLAYED_FORMAT);
+        assert!(direct.write(&source, &cancel) && direct.drain(&cancel));
+
+        let played = played.lock().unwrap();
+        assert_eq!(played.formats, [dl2::FORMAT]);
+        assert_eq!((played.drains, played.discards), (1, 0));
+        assert_eq!(played.bytes.len(), 4 * source.len());
+        assert!(played.bytes == expected.lock().unwrap().bytes);
+        for (frame, bytes) in played.bytes.as_chunks::<4>().0.iter().enumerate() {
+            let [left, right] = [[bytes[0], bytes[1]], [bytes[2], bytes[3]]];
+            assert_eq!(left, right);
+            if (1_000..95_000).contains(&frame) {
+                let sample = f64::from(i16::from_le_bytes(left));
+                let wanted = tone(frame, 96_000);
+                assert!(
+                    (sample - wanted).abs() <= 20.0,
+                    "{frame}: {sample} {wanted}"
+                );
+            }
+        }
     }
 }
