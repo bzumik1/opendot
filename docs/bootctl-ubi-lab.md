@@ -47,6 +47,8 @@ The standard profile is unchanged. The pair profile is opt-in and never writes i
 
 ### Build and run
 
+See [50 full-size installs and 25 rollbacks](ota-rounds.md) for the shared inputs, separate Home Assistant and ARM64 runs, and checks after each round.
+
 ```sh
 . /workspace/opendot-toolchain/env.sh
 LAB_KERNEL_TREE=/path/to/clean/linux-6.12.120 sh bootctl-ubi/lab/build-kernel-net.sh

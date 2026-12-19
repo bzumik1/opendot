@@ -275,6 +275,8 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 
 ## Reproduction
 
+See [50 full-size installs and 25 rollbacks](ota-rounds.md) for the shared inputs, separate Home Assistant and ARM64 runs, and checks after each round.
+
 Rust checks, no device and no network once the crates are cached:
 
 ```

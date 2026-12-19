@@ -1,0 +1,61 @@
+# Full-size update and rollback series
+
+Code at `bee1e71` exercises the same two releases through two paths. The Home Assistant integration drives a controller and a separate simulated device backed by regular files. An ARM64 QEMU guest drives the transfer and boot control code against Linux UBI on a synthetic NAND. Home Assistant does not control that guest. Neither path boots the transferred kernel or runs on an Echo. Physical updates, power cuts and cold boots in these experiments are all zero.
+
+## Inputs
+
+The two incremental Buildroot outputs came from `0f82422`. Version numbers are lab labels. Version 1.0 uses the default agent, 1.1 uses HTTPS. The first run signed both FITs with one temporary RSA key. Each FIT was 11295818 bytes. All 15 configurations of each verified during approval. A separate disposable Ed25519 key signed the lists for the file-backed device. The guest uses its own test trust fixtures with the same four payloads. Its input list contains lengths and hashes only.
+
+| Build | System bytes | System SHA-256 | FIT SHA-256 |
+| --- | ---: | --- | --- |
+| 1.0 | 6774784 | `41c77df8311ba968201b99bb3894ac159f0e04dc396055b85875ff7f2763b966` | `538691161a4beb00762649a9faee9219d9e6c4bd9f4bb2aeaec19e28d4b733b7` |
+| 1.1 | 7266304 | `9e305e2eccb9f449597a33652b288a1eb92686cb49d1e671a24648a212879e58` | `43dabfbda0e008efaa3db77aae8e7d4fac8b80bde43bb8de5430aaa73ce690a7` |
+
+## What to check
+
+Start with 1.0 in A. Install the other version 50 times. After each even-numbered install, request the previous version by rolling back to its retained slot. Each step changes slots. This keeps 1.0 on A and 1.1 on B, with 25 installs per slot. After the first install all 49 subsequent installs rewrite identical payloads. Matching hashes alone would also pass if the transfer were skipped.
+
+- Home Assistant checks both file timestamps and sizes, hashes both pairs, checks the approval, and requires one new attempt and commit per operation. Both target file stamps must change on install and neither may change on rollback. At the end it checks the supervisor trial log independently. It stops the controller, waits for the entity to become unavailable, then stops the simulated device. After restart it requires both processes to recover the same selection, slots, records, approvals and ledger on one fresh simulated boot.
+- The guest formats once and seeds B with a small filler before counting installs. Each target eraseblock must have a newer UBI sequence number after the install. The guest checks the bootable markers, both record copies, build identities, payload hashes and unmapped tails. It checks which blocks change during a trial, requires one successful supervisor report and reopens the device after UBI reattachment. The original C selection oracle checks record ordering. No new bad block or read-only transition is allowed.
+
+## Results
+
+Home Assistant Core 2026.12.2 passed 177 checks in each of two runs with independently generated test keys. Both loops including process restart took 59 seconds each. Peak resident memory across the two runs was 1916 KiB for the controller and 1812 KiB for the device. Both ended on 1.1 in B. The separate `real` suite passed 338 checks. It killed the device or controller at five transfer points in both directions, 20 interruptions in total. The active pair survived every case. The four single-byte write faults were detected and both trials without confirmation fell back.
+
+The ARM64 series took 379 seconds. All 75 supervised trials committed. The record sequence advanced from 2 to 177 with zero bad blocks. Both paths used identical payload bytes. Comparing all 50 round endpoints gave the same slot and build each time, ending on 1.1 in B. The guest reattached UBI and reopened the device within a single kernel boot.
+
+I edited the host runner while two earlier invocations were reading it. Both shells failed after the guest reported success. The results here use successful reruns of both groups with the runner held fixed.
+
+A separate guest group injected 56 interruptions, including 16 torn systems and 18 torn FITs. No torn payload was marked bootable. Four cases repaired the record. These are emulated interruptions, independent of the uninterrupted series.
+
+## Replay
+
+Use a disposable checkout containing this guide and the pinned commits, both original image directories, the pinned U-Boot utilities, the four packaging inputs under their paths from `tools/linux-fit-inputs.txt`, and the cached containers. Build the three static executables as in [the Home Assistant lab](ota-home-assistant.md#reproduction). Use a new absolute directory path outside the checkout for `LAB`.
+
+```sh
+set -eu
+tools/make-ota-rounds-lab.sh "$UBOOT_TOOLS" "$PACKAGING" "$DEFAULT_PAIR" "$HTTPS_PAIR" "$LAB"
+tools/ha-ota-check.sh "$bin/opendot-ota-controller" "$bin/opendot-ota-sim" "$bin/ota-sim-supervisor" real-rounds "$LAB/approvals" "$LAB/package" >"$LAB/ha.log" 2>&1
+```
+
+The fixture builder checks all eight image file hashes and the packaging inputs. Swapping the two profiles failed before signing. It uses a private copy of the test packaging scripts pinned to the image revision. The normal handover and approval scripts retain their original revision. New keys change FIT hashes on each run. Keep each run's inputs together. Use `real` in place of `real-rounds` for the interruption suite.
+
+For the [pair guest](bootctl-ubi-lab.md), prepare its pinned transfer sources and supervised kernel. In the fresh checkout use the generated pairs instead of `prepare-pairs.sh`.
+
+```sh
+set -eu
+sh bootctl-ubi/lab/extract-transfer.sh "$PWD"
+test ! -e out/ubi-lab/pairs
+test ! -L out/ubi-lab/pairs
+cp -R "$LAB/pairs" out/ubi-lab/pairs
+sh bootctl-ubi/lab/build-pair-guest.sh
+LAB_LOG=series.log sh bootctl-ubi/lab/run-net.sh rounds
+LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh points
+sh bootctl-ubi/lab/test-run-net.sh
+work=${LAB_NET_OUT:-out/ubi-lab-net}
+python3 -I tools/compare-ota-rounds.py "$LAB/approvals/second" "$work/root-pair/inputs" "$LAB/ha.log" "$work/series.log"
+```
+
+Specify `rounds` explicitly. The default group set keeps its previous duration. An older guest printed success for an unknown group without running it. The guest now rejects unknown, empty and duplicate names. The runner requires one success line per requested group and a successful container exit. Tests cover a stale guest, missing or repeated results, panic and timeout after a printed success.
+
+The comparison needs Python 3.11 or later. It checks both input directories and the two logs separately. It cannot authenticate logs or tie a log to a particular signing key. Keep the directories unchanged from preparation through comparison and check both runner exit codes first. The comparison rejected nine altered inputs, including a different slot, version or sequence, repeated logs, a missing success line, a panic, a different check count and a bad block.
