@@ -16,6 +16,7 @@ DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
 LOG=$RUN/recover.log
+BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
 LINK_RESTORE=$RUN/link-restore
 WATCHDOG_MARKER="network lost for"
@@ -728,9 +729,14 @@ diag() {
 	dmesg 2> /dev/null | grep -iE "$IFACE|mt76|mt7663|cfg80211|ieee80211|wifi|sdio|mmc" | tail -n 30 | redact
 }
 
+beat() {
+	echo "$$ $(uptime_now)" > "$BEAT.new" && mv "$BEAT.new" "$BEAT"
+}
+
 run() {
 	while :; do
 		step
+		beat
 		sleep "$CHECK_SECONDS"
 	done
 }
