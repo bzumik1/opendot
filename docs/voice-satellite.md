@@ -142,6 +142,8 @@ The rules are checked first on made-up timelines. Two agents changed on purpose,
 
 `tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
 
+The output of these checks, and what makes them fail at the very end, is in [voice-input.md](voice-input.md#output-and-end-of-the-checks).
+
 ### Real Home Assistant Core
 
 ```sh

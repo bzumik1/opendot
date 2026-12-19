@@ -99,10 +99,40 @@ The check has two parts, and a run without `--part` does both.
 |---|---|---|
 | Source | `simulated-ul9:stepped` | `simulated-ul9` |
 | The input's clock | advances with each captured block | the host's |
-| A busy host | delays the run, does not change the result | closes the input after 100 ms without capture, and the check **fails** |
+| A busy host | delays the run; a standstill of the check above about 250 ms can still fail a step that needs the input closed | closes the input after 100 ms without capture, and the check **fails** |
 | Covers | all latencies, doubts, drift, queue, slow and hanging clients, reconnects, other profiles | a whole run, 250 and 400 ms, a stall of 300 ms, a dropped connection |
 
 Both use the same gate and the same limits. A failed real-time part is never retried or ignored; it prints how often the capture ran late. The first run before the split failed that way: the host delayed the capture by 104 ms and the input closed, as it should. Network and frame pace use the real clock in both parts.
+
+### Output and end of the checks
+
+Some logs of passing checks held binary bytes, also after the final `PASS`, with exit status 0. They came from the Python process of the check, not from the agent. Two threads of the check called `print` at once: the main thread and the one that copies the agent's stderr. In CPython 3.11.2 `TextIOWrapper` releases the interpreter lock while it writes out its pending text. Text another thread adds in that moment is dropped but still counted, so the same number of bytes comes out as whatever the freed memory holds: pieces of the check's own heap, while real lines are missing. That heap also holds the throwaway key and the synthetic audio of the run, so such a log is not safe to publish. The damage shows once output goes to a file or pipe, more often if the reader is slow. Python 3.12.3 and 3.14.10 gave no foreign bytes in the same experiment, only lines broken in two.
+
+`tools/check_run.py` now carries the output and the end of all five checks:
+
+- each line is one write and one flush under one lock;
+- an agent is stopped in one place: kill, wait, read its log to the end. Before, its last lines could miss the check that no key is in the log;
+- `PASS` is the last thing printed, after the event loop and its threads are gone. An agent that panicked or ended by itself, an agent log that is not text, a failed thread and an asyncio task whose exception nobody read now fail the run. The damaged bytes are counted, not printed;
+- a failed check with a running agent stops it and ends, instead of waiting for it forever.
+
+`python -I tools/check_run_test.py` covers this without an agent: whole lines from two threads into a slow pipe, the full log of a killed agent, and the exit status, reason and last line of nine endings. It fails in 5 of 5 runs with `print`, and likewise without each of: the wait for the log, the asyncio handler, the thread handler, the exit status check, the final check for faults and the stop of agents left running. Without the lock alone it passes: the flush per line is enough in 3.11.2, the lock only spares relying on that.
+
+The repeated runs found two races of their own, both hidden on an idle machine:
+
+- the simulated input logged `input: open` before it unmuted the voice, so a `start` sent on that line could be refused. It now logs after the change. With 30 ms added between the two, the old order fails 3 of 3 runs and the new one passes 3 of 3;
+- the check could send `start` before the agent had read the client's subscription. It now waits for the agent to report the client. With the subscription delayed by 1.5 s, the old check fails 3 of 3 runs and the new one passes 3 of 3.
+
+Old (297abf4) and new in turns on the same CPU, at nice 19, Python 3.11.2, on a host shared with other builds:
+
+| Check | Runs each | Old: runs with foreign bytes | Old: failed | New: runs with foreign bytes | New: failed |
+|---|---|---|---|---|---|
+| `ha-api-check.py`, x86-64 and aarch64 | 20 | 0 | 0 | 0 | 0 |
+| `ha-voice-check.py`, x86-64 and aarch64 | 20 | 1 | 0 | 0 | 0 |
+| `ha-voice-input-check.py`, simulated time, both | 12 | 1 | 0 | 0 | 0 |
+| `ha-voice-input-check.py`, real time, both | 20 | 2 | 2, unmute race | 0 | 0 |
+| the same, x86-64, output read at about 250 kB/s | 15 | 4 | 0 | 0 | 1 |
+
+The one failure is the positive control at 400 ms, in a run in which the capture stood still for up to 106 ms. In an earlier series, with the host's load near 20 on 14 CPUs, more runs failed with timeouts and standstills of up to 4.4 s; these checks need a host that lets them run.
 
 ### Results
 
