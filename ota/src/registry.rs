@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use bootctl::confirm::{DeviceKey, VerifyingKey};
 use bootctl::identity::{BuildIdentity, unhex};
 
-use crate::approved::{Approved, Build};
+use crate::approved::{Build, Builds};
 use crate::files::is_name;
 
 pub const HEADER: &str = "opendot-ota-registry 2";
@@ -26,7 +26,7 @@ pub struct Device {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Registry {
-    builds: Approved,
+    builds: Builds,
     devices: Vec<Device>,
 }
 
@@ -49,7 +49,7 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
-fn parse_device(fields: &[&str], builds: &Approved) -> Result<Device, &'static str> {
+fn parse_device(fields: &[&str], builds: &Builds) -> Result<Device, &'static str> {
     let [id, key, transport, offer, versions] = fields[..] else {
         return Err("device needs ID PUBLIC_KEY TRANSPORT OFFER VERSION,...");
     };
@@ -139,7 +139,6 @@ impl Registry {
 
     pub fn version_of(&self, device: &Device, identity: &BuildIdentity) -> Option<&str> {
         self.builds
-            .builds()
             .iter()
             .find(|b| b.package.identity == *identity && device.versions.contains(&b.version))
             .map(|b| b.version.as_str())

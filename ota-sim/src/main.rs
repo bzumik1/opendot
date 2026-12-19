@@ -5,15 +5,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bootctl::confirm::VerifyingKey;
+use bootctl::confirm::{SigningKey, VerifyingKey};
 use bootctl::identity::unhex;
-use otactl::approved::Approved;
-use otasim::device::{Behaviour, Device, Failure};
+use otactl::approved::carried;
+use otactl::files;
+use otasim::device::{Behaviour, Device, Failure, Trust};
 use otasim::{lab, server};
 
 const USAGE: &str = "usage: opendot-ota-sim create DIR CONTROLLER_KEY OFFER DEVICE,... VERSION:good|unhealthy|crashing ...
-       opendot-ota-sim create-approved APPROVED BUILDS_DIR DIR CONTROLLER_KEY OFFER DEVICE,... VERSION:good|unhealthy|crashing ...
+       opendot-ota-sim create-approved APPROVED APPROVER_KEY BUILDS_DIR DIR CONTROLLER_KEY OFFER DEVICE,... VERSION:good|unhealthy|crashing ...
        opendot-ota-sim run DIR DEVICE TRIAL_LIMIT_MS";
+
+struct Given<'a> {
+    approved: &'a str,
+    approver: &'a str,
+    source: &'a str,
+}
+
+fn public_key(text: &str) -> Result<VerifyingKey, Failure> {
+    Ok(VerifyingKey::from_bytes(&unhex(text).ok_or(USAGE)?).map_err(|_| USAGE)?)
+}
 
 fn create(
     dir: &str,
@@ -21,9 +32,9 @@ fn create(
     offer: &str,
     devices: &str,
     builds: &[&str],
-    given: Option<(&str, &str)>,
+    given: Option<&Given>,
 ) -> Result<(), Failure> {
-    let key = VerifyingKey::from_bytes(&unhex(key).ok_or(USAGE)?).map_err(|_| USAGE)?;
+    let controller = public_key(key)?;
     let builds: Vec<(&str, Behaviour)> = builds
         .iter()
         .map(|b| {
@@ -34,16 +45,29 @@ fn create(
         .ok_or(USAGE)?;
     let devices: Vec<&str> = devices.split(',').collect();
     let dir = Path::new(dir);
-    let (approved, source) = match given {
-        Some((approved, source)) => (Approved::load(Path::new(approved))?, PathBuf::from(source)),
+    let (approver, approved, source) = match given {
+        Some(g) => {
+            let list = carried(Path::new(g.approved))?.ok_or("no approved builds")?;
+            (public_key(g.approver)?, list, PathBuf::from(g.source))
+        }
         None => {
             let versions: Vec<&str> = builds.iter().map(|(v, _)| *v).collect();
-            (lab::make(dir, &versions)?, dir.join("builds"))
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).map_err(|_| "no randomness")?;
+            let approver = SigningKey::from_bytes(&seed);
+            let list = lab::sign(&approver, 1, &lab::make(dir, &versions)?);
+            files::create(&dir.join("approved"), &list)?;
+            (approver.verifying_key(), list, dir.join("builds"))
         }
+    };
+    let trust = Trust {
+        controller: &controller,
+        approver: &approver,
+        approved: &approved,
     };
     print!(
         "{}",
-        lab::create(dir, &key, &devices, &builds, offer, &approved, &source)?
+        lab::create(dir, &trust, &devices, &builds, offer, &source)?
     );
     Ok(())
 }
@@ -65,13 +89,25 @@ fn main() -> ExitCode {
         [
             "create-approved",
             approved,
+            approver,
             source,
             dir,
             key,
             offer,
             devices,
             builds @ ..,
-        ] => create(dir, key, offer, devices, builds, Some((approved, source))),
+        ] => create(
+            dir,
+            key,
+            offer,
+            devices,
+            builds,
+            Some(&Given {
+                approved,
+                approver,
+                source,
+            }),
+        ),
         ["run", dir, name, limit] => run(dir, name, limit),
         _ => Err(USAGE.into()),
     };

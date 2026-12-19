@@ -34,6 +34,7 @@ REFUSALS = {
 }
 FAILURES = {
     "abandoned",
+    "approval_not_available",
     "build_not_available",
     "device_not_committed",
     "device_silent",

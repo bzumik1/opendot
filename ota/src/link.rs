@@ -76,15 +76,24 @@ impl Link {
         Ok(stream)
     }
 
-    fn exchange(&self, line: &str) -> io::Result<String> {
+    fn exchange(&self, request: &[u8]) -> io::Result<String> {
         let mut stream = self.connect()?;
-        stream.write_all(format!("{line}\n").as_bytes())?;
-        stream.shutdown(Shutdown::Write)?;
+        match stream.write_all(request) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            result => {
+                result?;
+                stream.shutdown(Shutdown::Write)?;
+            }
+        }
         read_line(&stream)
     }
 
     fn call(&self, line: &str) -> Result<String, LinkError> {
-        let answer = self.exchange(line).map_err(|_| LinkError::Silent)?;
+        self.ask(format!("{line}\n").as_bytes())
+    }
+
+    fn ask(&self, request: &[u8]) -> Result<String, LinkError> {
+        let answer = self.exchange(request).map_err(|_| LinkError::Silent)?;
         if let Some(reason) = answer.strip_prefix("refused ") {
             return Err(LinkError::Refused(plain(reason)));
         }
@@ -105,6 +114,11 @@ impl Link {
     pub fn confirm(&self, confirmation: &[u8; SIGNATURE_BYTES]) -> Result<(), LinkError> {
         self.call(&format!("confirm {}", hex(confirmation)))
             .map(drop)
+    }
+
+    pub fn approve(&self, list: &[u8]) -> Result<(), LinkError> {
+        let line = format!("approve {}\n", list.len());
+        self.ask(&[line.as_bytes(), list].concat()).map(drop)
     }
 
     pub fn install(

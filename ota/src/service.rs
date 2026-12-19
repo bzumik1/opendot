@@ -10,6 +10,7 @@ use bootctl::confirm::SigningKey;
 use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome, Reply, Seen};
 use bootctl::identity::BuildIdentity;
 
+use crate::approved::carried;
 use crate::files::is_request;
 use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
@@ -124,6 +125,7 @@ struct Inner {
 pub struct Service {
     registry: Registry,
     builds: PathBuf,
+    approved: PathBuf,
     settings: Settings,
     inner: Mutex<Inner>,
     wake: Condvar,
@@ -199,6 +201,7 @@ impl Service {
         Ok(Service {
             registry,
             builds: state.join("builds"),
+            approved: state.join("approved"),
             settings,
             inner: Mutex::new(Inner {
                 control: Controller::new(key, ledger),
@@ -708,6 +711,15 @@ impl Service {
             let Ok(mut sources) = Sources::open(&self.builds, &build.package) else {
                 return failed("build_not_available".to_owned());
             };
+            let Ok(list) = carried(&self.approved) else {
+                return failed("approval_not_available".to_owned());
+            };
+            match list.map_or(Ok(()), |l| link.approve(&l)) {
+                Ok(()) => {}
+                Err(LinkError::Refused(why)) => return failed(format!("device_refused:{why}")),
+                Err(LinkError::Silent) if late => return failed("device_silent".to_owned()),
+                Err(LinkError::Silent) => return Ok(Step::Again),
+            }
             let kept = self.depart(device, job, running.build())?;
             match link.install(from_boot, slot, &build.package, &mut sources) {
                 Ok(seq) => Ok(Some(seq)),
