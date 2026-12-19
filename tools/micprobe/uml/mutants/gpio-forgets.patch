@@ -1,0 +1,12 @@
+A successful GPIO read forgets earlier mute failures.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -338,4 +338,6 @@
+ 		if (ret < 0)
+ 			WRITE_ONCE(data->mute_gpio_fault, true);
++		else
++			WRITE_ONCE(data->mute_gpio_fault, false);
+ #endif
+ 		return ret;

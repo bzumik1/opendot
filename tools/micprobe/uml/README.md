@@ -1,6 +1,6 @@
 # The mute driver against a simulated CPLD
 
-A test of `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`, `0004-gpio-amzncpld-count-irq-failures.patch`, `gpio-keys` and `micprobe --source` in User Mode Linux. Nothing here goes into an image. What the results mean is in `docs/mic.md`, "The driver against a simulated CPLD".
+A test of `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`, `0004-gpio-amzncpld-count-irq-failures.patch`, `0005-gpio-amzncpld-retain-mute-read-failure.patch`, `gpio-keys` and `micprobe --source` in User Mode Linux. Nothing here goes into an image. What the results mean is in `docs/mic.md`, "The driver against a simulated CPLD".
 
 ## Run
 
@@ -15,7 +15,7 @@ It needs an x86_64 Linux host with a kernel toolchain (`gcc`, `make`, `flex`, `b
 | `run.sh all` | the driver as Buildroot builds it, then every mutant |
 | `run.sh driver` | the driver only |
 | `run.sh NAME` | one mutant from `mutants/` |
-| `check.sh` | no kernel: lints, and checks that the patches and mutants apply. This is what CI runs. `um-build.patch` is not checked, it needs the kernel tree |
+| `check.sh` | no kernel: lints, and checks that the patches apply and mutants pass both git apply and GNU patch with zero fuzz. This is what CI runs. `um-build.patch` is not checked, it needs the kernel tree |
 
 | Variable | Default | |
 | --- | --- | --- |

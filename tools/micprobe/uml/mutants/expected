@@ -7,3 +7,4 @@ level-read-writes first-open-restores-the-state totals guarded-first-open guarde
 no-bogus-event edge-inside-window-recovered
 no-window-lock busy-in-window-status busy-in-window-set busy-in-window-reread window-waits-for-the-reader concurrent-reads
 irq-forgets limit-clear-bit-stuck-4-allows-interrupts limit-clear-bit-stuck-5-allows-interrupts
+gpio-forgets gpio-fault-survives-refresh

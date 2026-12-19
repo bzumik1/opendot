@@ -242,6 +242,10 @@ fn the_direct_source_reports_faults_and_exits_4() {
         text.contains("line=none status=open-failed:errno-2"),
         "{text}"
     );
+    assert!(
+        text.contains("irq_faults=unknown gpio_fault=unknown"),
+        "{text}"
+    );
     assert!(text.contains("compare=no-direct"), "{text}");
     assert!(text.contains("faults=1 agree=0"), "{text}");
     assert!(text.contains("evdev_lost=1 end=no-direct"), "{text}");

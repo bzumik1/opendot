@@ -1,0 +1,49 @@
+Subject: [PATCH] gpio: amzncpld: retain failed mute GPIO reads for diagnostics
+
+Expose a per-device flag because gpio-keys can retain its old switch
+state after an unsuccessful read. Only the diagnostic build records the
+fault. Reading the flag never accesses the bus.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -161,4 +161,5 @@
+ 	u64 mute_diag_seq;
+ 	u64 mute_irq_faults;
++	bool mute_gpio_fault;
+ #endif
+ };
+@@ -319,4 +320,5 @@
+ 	struct amzncpld_data *data = gpiochip_get_data(chip);
+ 	const struct amzncpld_regs *regs = data->regs;
++	int ret;
+ 
+ 	switch (offset) {
+@@ -332,5 +334,10 @@
+ 		return amzncpld_read_bit(data, regs->reg_io, regs->mask_btn_vol_dn_l);
+ 	case AMZ_CPLD_GPIO_MUTE_STATE_L:
+-		return amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++		ret = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++		if (ret < 0)
++			WRITE_ONCE(data->mute_gpio_fault, true);
++#endif
++		return ret;
+ 	case AMZ_CPLD_GPIO_INT_STATUS:
+ 		return amzncpld_read_bit(data, regs->reg_interrupt_1, regs->mask_ext_int_l);
+@@ -817,5 +824,15 @@
+ static DEVICE_ATTR_ADMIN_RO(mute_irq_faults);
+ 
++static ssize_t mute_gpio_fault_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct amzncpld_data *data = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(data->mute_gpio_fault));
++}
++static DEVICE_ATTR_ADMIN_RO(mute_gpio_fault);
++
+ static struct attribute *amzncpld_attrs[] = {
++	&dev_attr_mute_gpio_fault.attr,
+ 	&dev_attr_mute_irq_faults.attr,
+ 	&dev_attr_mute_diag.attr,

@@ -3,11 +3,9 @@ Reading the mute line as a GPIO, which gpio-keys does, writes a register.
 ---
 --- a/drivers/gpio/gpio-amzncpld.c
 +++ b/drivers/gpio/gpio-amzncpld.c
-@@ -330,6 +330,7 @@
- 	case AMZ_CPLD_GPIO_BTN_VOL_DN_L:
+@@ -334,4 +334,5 @@
  		return amzncpld_read_bit(data, regs->reg_io, regs->mask_btn_vol_dn_l);
  	case AMZ_CPLD_GPIO_MUTE_STATE_L:
 +		i2c_smbus_write_byte_data(data->client, regs->reg_mute, 0);
- 		return amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
- 	case AMZ_CPLD_GPIO_INT_STATUS:
- 		return amzncpld_read_bit(data, regs->reg_interrupt_1, regs->mask_ext_int_l);
+ 		ret = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
+ #ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG

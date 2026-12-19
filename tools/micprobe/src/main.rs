@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
       unverified gpio-keys only; stops on the first invalid poll with exit status 4, never reopens
   micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
       diagnostic, needs a kernel with CONFIG_GPIO_AMZNCPLD_MUTE_DIAG and root: reads the mute line from the CPLD and compares it with the input's events
-      raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, if the last sample does not agree, or if the IRQ fault count is nonzero or unavailable";
+      raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, if the last sample does not agree, or if the IRQ count or GPIO fault flag is nonzero or unavailable";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -429,9 +429,10 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
         );
         tally.add(&direct, &poll, &found);
     }
+    let gpio_fault = sensor.gpio_fault();
     let irq_faults = sensor.irq_faults();
     println!(
-        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} irq_faults={} absence_of_pulses=not-proven",
+        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} irq_faults={} gpio_fault={} absence_of_pulses=not-proven",
         tally.reads,
         tally.busy,
         tally.faults,
@@ -442,9 +443,14 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
         tally.evdev_lost,
         tally.end(),
         sensor.opens(),
-        irq_faults.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+        irq_faults.map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+        match gpio_fault {
+            Some(false) => "0",
+            Some(true) => "1",
+            None => "unknown",
+        }
     );
-    if !tally.passed() || irq_faults != Some(0) {
+    if !tally.passed() || irq_faults != Some(0) || gpio_fault != Some(false) {
         return Err(Failure::Diagnostic);
     }
     Ok(())

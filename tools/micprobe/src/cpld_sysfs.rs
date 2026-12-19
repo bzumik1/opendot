@@ -44,12 +44,24 @@ pub struct SysfsCpld {
 
 impl crate::cpld::CpldSensor<SysfsOpener> {
     pub fn irq_faults(&mut self) -> Option<u64> {
+        self.fault_value("mute_irq_faults")
+    }
+
+    pub fn gpio_fault(&mut self) -> Option<bool> {
+        match self.fault_value("mute_gpio_fault")? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn fault_value(&mut self, attribute: &str) -> Option<u64> {
         let known = self.identity()?.clone();
         let held = self.held_device()?;
         if held.identity().ok()? != known {
             return None;
         }
-        let path = held.dir.join("mute_irq_faults");
+        let path = held.dir.join(attribute);
         if !path.symlink_metadata().ok()?.is_file() {
             return None;
         }

@@ -25,6 +25,7 @@ done
 grep -q mute_diag "$driver" || die "the driver has no diagnostic"
 for p in "$here"/mutants/*.patch; do
 	git apply --check "$p" || die "$(basename "$p") does not apply"
+	patch --dry-run -s -F0 --batch "$driver" < "$p" || die "$(basename "$p") fails with GNU patch"
 	awk -v n="$(basename "$p" .patch)" '$1 == n && NF > 1 { f = 1 } END { exit !f }' \
 		"$here/mutants/expected" || die "$(basename "$p") has no expected failures"
 done

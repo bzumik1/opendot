@@ -324,6 +324,23 @@ fn isolation(report: &mut Report) {
 }
 
 fn identity(bus: &Bus, report: &mut Report) {
+    let flag = bus.dev.join("mute_gpio_fault");
+    let mode = fs::metadata(&flag).expect("GPIO fault flag");
+    let before = bus.stats();
+    let value = fs::read_to_string(&flag).expect("GPIO fault");
+    let after = bus.stats();
+    report.check(
+        &bus.name("gpio-fault-flag"),
+        mode.mode() & 0o7777 == 0o400
+            && mode.uid() == 0
+            && fs::write(flag, "0").is_err()
+            && value == "0\n"
+            && after.writes(&before) == 0
+            && ["keys_reads", "diag_reads", "driver_reads", "other_reads"]
+                .iter()
+                .all(|k| after.since(&before, k) == 0),
+        format!("initial={} {}", value.trim(), after.origins(&before)),
+    );
     let counter = bus.dev.join("mute_irq_faults");
     let mode = fs::metadata(&counter).expect("fault counter");
     let before = bus.stats();
@@ -655,6 +672,9 @@ fn lost_edges(bus: &Bus, report: &mut Report) {
         "fail keys 110 0 1",
         "level 0",
     );
+}
+
+fn irq_errors(bus: &Bus, report: &mut Report) {
     for transfer in 1..=5 {
         bus.reset();
         let log = kernel_log().matches("failed to clear irq").count();
@@ -710,6 +730,7 @@ fn stuck_clear(bus: &Bus, report: &mut Report) {
                 && delivered
                 && quiet.exit == 4
                 && quiet.last("compare") == "agree"
+                && quiet.count("gpio_fault") == i64::from(bus.model == "cpld45575")
                 && quiet.count("irq_faults") == faults
                 && next.count("irq_faults") == faults
                 && next.exit == 4;
@@ -886,6 +907,21 @@ fn evdev_open(bus: &Bus, report: &mut Report) {
 }
 
 fn guarded_open(bus: &Bus, report: &mut Report) {
+    bus.reset();
+    bus.ctl("fail keys 110 0 1");
+    let log = kernel_log();
+    let input = bus.hold_input();
+    let messages = kernel_log();
+    let errors = messages
+        .strip_prefix(&log)
+        .map(|d| d.matches("failed to get gpio state: -110").count());
+    let flag = fs::read_to_string(bus.dev.join("mute_gpio_fault")).expect("GPIO fault");
+    report.check(
+        &bus.name("volume-error-is-not-mute"),
+        errors == Some(1) && flag == "0\n" && input.muted() == 0,
+        format!("errors={errors:?} gpio_fault={}", flag.trim()),
+    );
+    drop(input);
     for (name, held, fail, expected) in [
         ("guarded-first-open", false, false, 1),
         ("guarded-held-cache", true, false, 0),
@@ -947,6 +983,27 @@ fn guarded_open(bus: &Bus, report: &mut Report) {
             ),
         );
         drop(holder);
+        if fail {
+            let input = bus.hold_input();
+            pause(300);
+            let p = bus.probe(8, 200, || {});
+            let irq = if bus.model == "cpld45575" { 0 } else { 9 };
+            report.check(
+                &bus.name("gpio-fault-survives-refresh"),
+                input.muted() == 1
+                    && p.exit == 4
+                    && p.last("compare") == "agree"
+                    && p.count("faults") == 0
+                    && p.count("irq_faults") == irq
+                    && p.count("gpio_fault") == 1,
+                format!(
+                    "gpio_fault={} irq_faults={} {}",
+                    p.count("gpio_fault"),
+                    p.count("irq_faults"),
+                    p.brief()
+                ),
+            );
+        }
     }
 }
 
@@ -1078,13 +1135,21 @@ fn run(report: &mut Report) {
             pulses,
             transfer_errors,
             evdev_open,
-            guarded_open,
-            lost_edges,
-            stuck_clear,
-            totals,
         ] {
             test(bus, report);
         }
+        if bus.model == "cpld45575" {
+            guarded_open(bus, report);
+            lost_edges(bus, report);
+            irq_errors(bus, report);
+            stuck_clear(bus, report);
+        } else {
+            irq_errors(bus, report);
+            stuck_clear(bus, report);
+            guarded_open(bus, report);
+            lost_edges(bus, report);
+        }
+        totals(bus, report);
     }
     wrong_input(&buses, report);
     kernel_health(report);

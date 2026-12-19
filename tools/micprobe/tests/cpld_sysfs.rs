@@ -246,3 +246,30 @@ fn the_irq_fault_count_requires_the_same_bound_diagnostic() {
     tree.write("devices/i2c-4/4-0008/mute_diag", REPORT.as_bytes());
     assert_eq!(sensor.irq_faults(), None);
 }
+
+#[test]
+fn the_mute_gpio_flag_is_binary_and_separate_from_interrupt_faults() {
+    use micprobe::cpld::CpldSensor;
+    let tree = Tree::new();
+    let mut sensor = CpldSensor::new(tree.opener());
+    let path = "devices/i2c-4/4-0008/mute_gpio_fault";
+    tree.write("devices/i2c-4/4-0008/mute_irq_faults", b"0\n");
+    let mut clock = [4, 10].into_iter();
+    sensor.read(|| Ok(clock.next().unwrap())).unwrap();
+    assert_eq!(sensor.gpio_fault(), None);
+    for (value, expected) in [
+        ("0\n", Some(false)),
+        ("1\n", Some(true)),
+        ("2\n", None),
+        ("00\n", None),
+        ("0", None),
+        ("0\n1\n", None),
+    ] {
+        tree.write(path, value.as_bytes());
+        assert_eq!(sensor.gpio_fault(), expected);
+        assert_eq!(sensor.irq_faults(), Some(0));
+    }
+    tree.write(path, b"0\n");
+    tree.link("bus/i2c/drivers/other", "devices/i2c-4/4-0008/driver");
+    assert_eq!(sensor.gpio_fault(), None);
+}

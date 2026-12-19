@@ -119,7 +119,7 @@ mutant() {
 	expected=$(awk -v n="$name" '$1 == n { for (i = 2; i <= NF; i++) { print $i "[cpld45575]"; print $i "[cpld45165]" } }' "$here/mutants/expected" | sort)
 	[ -n "$expected" ] || die "no expected failures for $name"
 	cp "$work/driver.c" "$work/mutant.c"
-	patch -s -F0 --batch "$work/mutant.c" < "$patch"
+	patch -s -F0 --batch "$work/mutant.c" < "$patch" || die "cannot apply $name"
 	use_driver "$work/mutant.c"
 	build_kernel "$name"
 	boot "$name"
