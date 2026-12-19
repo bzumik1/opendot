@@ -268,6 +268,9 @@ impl Capture {
 
     fn follow(&self, last: State, state: State) -> State {
         if state != last {
+            if let Some(mute) = mute(state) {
+                self.voice.set_mute(mute);
+            }
             let frame = self.microphones.frame();
             match state {
                 State::Open => eprintln!("input: open at frame {frame}"),
@@ -276,9 +279,6 @@ impl Capture {
                     "input: closed at frame {frame}, {reason}, {} samples dropped so far",
                     self.tap.dropped()
                 ),
-            }
-            if let Some(mute) = mute(state) {
-                self.voice.set_mute(mute);
             }
         }
         state
