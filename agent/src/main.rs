@@ -112,7 +112,7 @@ fn announcer(
     capture: Option<&std::path::Path>,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
-) -> Result<Arc<dyn output::Playback>, String> {
+) -> Result<Arc<announce::Player>, String> {
     let sink = announce::SoftwareSink::default();
     let sink: announce::Device = match capture {
         Some(path) => Box::new(announce::Capture::create(sink, path)?),
@@ -250,6 +250,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         config.output = output.clone();
     }
     #[cfg(feature = "announce")]
+    let mut announcing = None;
+    #[cfg(feature = "announce")]
     if announce_source.is_some() || announce_capture.is_some() {
         let source = announce_source.ok_or("--announce-capture needs --announce-source")?;
         let output = output
@@ -259,7 +261,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
         let capture = announce_capture.as_deref();
-        config.player = Some(announcer(source, capture, output, config.voice.clone())?);
+        let player = announcer(source, capture, output, config.voice.clone())?;
+        announcing = Some(Arc::clone(&player));
+        config.player = Some(player);
     }
     if let Some(root) = sensors {
         config.sensors = Some(sensors::Sensors::start(root, sensors::TIMING)?);
@@ -271,7 +275,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     };
     let server = api::Server::bind(listen, config)?;
     signals
-        .watch(stopping)
+        .watch(stopping, move || {
+            #[cfg(feature = "announce")]
+            if let Some(player) = announcing {
+                player.close();
+            }
+        })
         .map_err(|e| format!("cannot wait for signals: {e}"))?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
     if let (Some(interface), Some(addr)) = (mdns_interface, mdns_listen) {

@@ -219,6 +219,7 @@ impl Job {
 struct State {
     next_id: u64,
     current: Option<Job>,
+    closed: bool,
     #[cfg(test)]
     last: Option<Report>,
     #[cfg(test)]
@@ -253,7 +254,10 @@ impl Shared {
     }
 
     fn end(&self, why: Outcome) {
-        let mut state = self.lock();
+        self.take(&mut self.lock(), why);
+    }
+
+    fn take(&self, state: &mut State, why: Outcome) {
         if let Some(job) = state.current.take() {
             job.end(why);
             self.output.set_playing(false);
@@ -303,8 +307,17 @@ impl Player {
         self.shared.end(Outcome::Interrupted);
     }
 
-    fn replace(&self) -> Job {
+    pub fn close(&self) {
         let mut state = self.shared.lock();
+        state.closed = true;
+        self.shared.take(&mut state, Outcome::Stopped);
+    }
+
+    fn replace(&self) -> Option<Job> {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return None;
+        }
         state.next_id += 1;
         let job = Job {
             id: state.next_id,
@@ -314,7 +327,7 @@ impl Player {
         if let Some(previous) = state.current.replace(job.clone()) {
             previous.end(Outcome::Replaced);
         }
-        job
+        Some(job)
     }
 }
 
@@ -326,7 +339,7 @@ impl Playback for Player {
             return Err("busy with earlier announcements".into());
         }
         let worker = Worker(Arc::clone(&self.shared));
-        let job = self.replace();
+        let job = self.replace().ok_or("the agent is stopping")?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
@@ -746,6 +759,36 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_player_goes_quiet_and_stays_quiet() {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(8000));
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        let h = harness(script.addr);
+        let url = url(script.addr);
+        h.player.announce(&url, Instant::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.close();
+        assert!(!h.output.playing());
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+        for _ in 0..3 {
+            assert_eq!(
+                h.player.announce(&url, Instant::now()),
+                Err("the agent is stopping".into())
+            );
+            assert!(!h.output.playing());
+            assert!(h.player.shared.lock().current.is_none());
+            assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), 0);
+        }
+        h.player.close();
+        h.player.interrupt();
+    }
+
+    #[test]
     fn stop_and_replace_interrupt_quickly() {
         let (hold, release) = mpsc::channel::<()>();
         let script = serve(move |mut s| {
@@ -905,14 +948,23 @@ mod tests {
             let _ = release.recv_timeout(Duration::from_secs(3));
         });
         let h = harness(addr);
+        let workers = &h.player.shared.workers;
+        workers.store(MAX_WORKERS, Ordering::SeqCst);
+        assert_eq!(
+            h.player.announce(&url(addr), Instant::now()),
+            Err("busy with earlier announcements".into())
+        );
+        assert_eq!(workers.load(Ordering::SeqCst), MAX_WORKERS);
+        assert!(h.player.shared.lock().current.is_none());
+        workers.store(0, Ordering::SeqCst);
         let mut accepted = 0;
         for _ in 0..10 {
             if h.player.announce(&url(addr), Instant::now()).is_ok() {
                 accepted += 1;
             }
+            assert!(workers.load(Ordering::SeqCst) <= MAX_WORKERS);
         }
-        assert!((1..=MAX_WORKERS).contains(&accepted), "{accepted}");
-        assert!(h.player.shared.workers.load(Ordering::SeqCst) <= MAX_WORKERS);
+        assert!(accepted >= 1);
         h.player.stop();
         settle(&h.player);
         drop(hold);

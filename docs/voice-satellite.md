@@ -93,10 +93,11 @@ SIGTERM and SIGINT end the agent in order. Without that the connection would clo
 
 Both signals are blocked in every thread, and one thread takes them with `sigwait`, so nothing runs in a signal handler. From the first signal on:
 
-1. No new connection, subscription, `start` or other console command is accepted; the console answers `refused, the agent stops`. A waiting client does not move up.
-2. The source is dropped. A run that still needs audio is aborted the same way as by `stop`: the stop goes out over the existing Noise connection, in front of all waiting messages and behind at most the rest of one encrypted frame. A run that was already aborted gets no second stop.
-3. A complete command is left alone. Complete means that the end of the audio was sent, or that the client ended the audio itself. The agent waits for its `RUN_END` and logs no abort.
-4. The connection stays open until the run is over, for at most 2.5 s; after an abort the 2 s for `RUN_END` apply as well. Then the agent logs `stopped` and exits.
+1. A running announcement ends at once and no new one is accepted ([announcements.md](announcements.md#together-with-assist)).
+2. No new connection, subscription, `start` or other console command is accepted; the console answers `refused, the agent stops`. A waiting client does not move up.
+3. The source is dropped. A run that still needs audio is aborted the same way as by `stop`: the stop goes out over the existing Noise connection, in front of all waiting messages and behind at most the rest of one encrypted frame. A run that was already aborted gets no second stop.
+4. A complete command is left alone. Complete means that the end of the audio was sent, or that the client ended the audio itself. The agent waits for its `RUN_END` and logs no abort.
+5. The connection stays open until the run is over, for at most 2.5 s; after an abort the 2 s for `RUN_END` apply as well. Then the agent logs `stopped` and exits.
 
 Further signals stay pending and change nothing, so a supervisor may repeat SIGTERM. The agent sends no `DisconnectRequest`.
 

@@ -27,12 +27,17 @@ impl Signals {
         Ok(Self(stop))
     }
 
-    pub fn watch(self, voice: Option<Arc<Voice>>) -> io::Result<()> {
+    pub fn watch(
+        self,
+        voice: Option<Arc<Voice>>,
+        silence: impl FnOnce() + Send + 'static,
+    ) -> io::Result<()> {
         thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
                 let signal = self.wait();
                 unsafe { libc::alarm(HARD_LIMIT_SECS) };
+                silence();
                 let clean = voice.is_none_or(|voice| {
                     voice.close();
                     eprintln!("stopping on {signal}");
