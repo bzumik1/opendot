@@ -9,7 +9,7 @@ fn main() -> ExitCode {
     };
     let Some(mode) = mode else {
         eprintln!(
-            "usage: player-loop play|stop|malformed|truncated|cue-delay|pair-delay < 48000-hz-mono-s16le.raw"
+            "usage: player-loop play|stop|halt-fault|malformed|truncated|cue-delay|pair-delay < 48000-hz-mono-s16le.raw"
         );
         return ExitCode::from(2);
     };
