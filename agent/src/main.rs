@@ -1,11 +1,22 @@
 mod api;
 mod noise;
+#[cfg(feature = "simulated-peripherals")]
+mod panel;
 mod proto;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
 
-use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, BufRead},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
 const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]";
 
@@ -48,17 +59,17 @@ fn read_uptime() -> Option<u64> {
     uptime_secs(&fs::read_to_string("/proc/uptime").ok()?)
 }
 
-type Console = Box<dyn FnOnce() + Send>;
+type Console = Box<dyn FnOnce(&mut dyn BufRead) + Send>;
 
 fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
     let voice = Arc::new(voice::Voice::synthetic());
     let console = Arc::clone(&voice);
-    let run = move || {
+    let run = move |input: &mut dyn BufRead| {
         eprintln!(
             "voice: synthetic source, no microphone; commands on stdin: {}",
             voice::COMMANDS
         );
-        voice::console(&console, &mut std::io::stdin().lock());
+        voice::console(&console, input);
     };
     (voice, Box::new(run))
 }
@@ -81,6 +92,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mac = None;
     let mut key_file = None;
     let mut voice = None;
+    #[cfg(feature = "simulated-peripherals")]
+    let mut peripherals = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -95,7 +108,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
-            "--voice" => voice = Some(voice_source(&value)?),
+            "--voice" => voice = Some((voice_source(&value)?, value)),
+            #[cfg(feature = "simulated-peripherals")]
+            "--peripherals" => {
+                peripherals = Some(panel::profile(&value).ok_or(format!(
+                    "unknown peripherals {value:?}: use {}",
+                    panel::PROFILES
+                ))?);
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -114,7 +134,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(path) = key_file {
         config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
     }
-    let (voice, console) = voice.unzip();
+    #[cfg(feature = "simulated-peripherals")]
+    let panel = match (peripherals, &voice) {
+        (None, _) => None,
+        (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
+            Some(panel::Panel::new(profile, Arc::clone(voice))?)
+        }
+        (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
+    };
+    let (voice, console) = voice.map(|(source, _)| source).unzip();
     config.voice = voice;
     let mode = if config.encryption.is_some() {
         "Noise encryption"
@@ -127,10 +155,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         identity.name,
         server.local_addr().map_err(|e| e.to_string())?
     );
+    #[cfg(feature = "simulated-peripherals")]
+    let console = match (console, panel) {
+        (Some(console), Some(panel)) => Some(panel.run(console)?),
+        (console, _) => console,
+    };
     if let Some(console) = console {
         std::thread::Builder::new()
             .name("voice".into())
-            .spawn(console)
+            .spawn(move || console(&mut io::stdin().lock()))
             .map_err(|e| format!("cannot start the voice console: {e}"))?;
     }
     server.run()
@@ -181,5 +214,35 @@ mod tests {
     fn invalid_input() {
         assert_eq!(memory_kib("MemTotal: 100 MB", "MemTotal"), None);
         assert_eq!(uptime_secs("42.bad"), None);
+    }
+
+    fn refusal(args: &[&str]) -> String {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        serve(&args).unwrap_err()
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    #[test]
+    fn the_default_build_has_no_peripherals() {
+        assert_eq!(
+            refusal(&["--peripherals", "simulated-lp5036:20"]),
+            "unknown option --peripherals"
+        );
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn peripherals_are_simulated_and_need_a_simulated_voice() {
+        let refused = refusal(&["--peripherals", "lp5036:20"]);
+        assert!(refused.starts_with("unknown peripherals"), "{refused}");
+        assert_eq!(
+            refusal(&[
+                "--mac",
+                "02:00:00:00:00:01",
+                "--peripherals",
+                "simulated-lp5036:20"
+            ]),
+            "--peripherals needs a simulated --voice"
+        );
     }
 }

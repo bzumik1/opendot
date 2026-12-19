@@ -6,7 +6,7 @@ use opendot_peripherals::{
     indicator::{Change, Indicator, Outcome},
     ring::{self, Chip, MAX, ModuleState, Ring},
     scene::{Mute, Order, State, Voice, Volume},
-    simulate::SimulatedLeds,
+    simulate::{self, SimulatedLeds},
 };
 use std::num::NonZeroU8;
 
@@ -359,5 +359,12 @@ fn phases_of_the_agent_map_to_voice_states() {
         ("new phase", None),
     ] {
         assert_eq!(Voice::from_phase(phase), voice);
+    }
+}
+
+#[test]
+fn simulated_rings_match_the_discovered_ones() {
+    for (_sysfs, ring) in both() {
+        assert_eq!(simulate::ring(ring.chip), ring);
     }
 }

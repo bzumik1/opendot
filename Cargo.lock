@@ -402,6 +402,7 @@ dependencies = [
  "base64",
  "libc",
  "micprobe",
+ "opendot-peripherals",
  "snow",
  "voice-input",
 ]
