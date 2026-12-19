@@ -934,21 +934,26 @@ impl Voice {
                         .source
                         .as_mut()
                         .map_or(Supply::End, |source| source.read(&mut frame));
-                    match read {
-                        Supply::Frame => {
-                            let message = Message::default().bytes(1, &frame).into_bytes();
-                            outlet.send(AUDIO, &message)?;
-                            inner.sent += 1;
-                            return Ok(Wait::until(started + self.timing.frame * inner.sent));
-                        }
+                    let message = match read {
+                        Supply::Frame => Message::default().bytes(1, &frame).into_bytes(),
                         Supply::Pending => return Ok(Wait::until(now + PENDING_RETRY)),
                         Supply::Lost => {
                             inner.abort("the input closed", self.timing.drain);
                             continue;
                         }
-                        Supply::End => {}
+                        Supply::End => Message::default().bool(2, true).into_bytes(),
+                    };
+                    #[cfg(feature = "simulated-peripherals")]
+                    if self.unconfirmed(inner, Instant::now()).is_some() {
+                        inner
+                            .lose_ring("ring confirmation expired during input", self.timing.drain);
+                        continue;
                     }
-                    outlet.send(AUDIO, &Message::default().bool(2, true).into_bytes())?;
+                    outlet.send(AUDIO, &message)?;
+                    if matches!(read, Supply::Frame) {
+                        inner.sent += 1;
+                        return Ok(Wait::until(started + self.timing.frame * inner.sent));
+                    }
                     let deadline = now + self.timing.end;
                     inner.settle(Phase::AwaitingEnd { deadline }, "the source is empty");
                 }
@@ -1925,6 +1930,61 @@ mod tests {
             confirm(&voice);
             expect_silence(&mut client);
             assert_eq!(voice.start(1), Err(Refused::Signalling));
+        }
+
+        struct Delayed(Synthetic, bool);
+        impl AudioSource for Delayed {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                if self.1 && self.0.frames > 0 {
+                    return self.0.read(frame);
+                }
+                thread::sleep(Duration::from_millis(310));
+                self.0.read(frame)
+            }
+            fn discard(&mut self) {}
+        }
+
+        #[test]
+        fn delayed_read_must_not_send_after_ring_check_expires() {
+            late_check(false)
+        }
+
+        #[test]
+        fn delayed_end_must_not_send_after_ring_check_expires() {
+            late_check(true)
+        }
+
+        fn late_check(end: bool) {
+            let voice = Arc::new(Voice::with_source(
+                timing(),
+                Box::new(move |frames| Some(Box::new(Delayed(Synthetic::new(frames), end)))),
+            ));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe(&mut client, 4);
+            voice.set_mute(Mute::Off);
+            voice.set_ring(true);
+            voice.start(1).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            let checked = Instant::now();
+            confirm(&voice);
+            if end {
+                assert!(audio(&client.expect(AUDIO)).is_some());
+            }
+            let (kind, payload) = client.receive().unwrap();
+            eprintln!(
+                "received kind={kind}, bytes={} after {:?}",
+                payload.len(),
+                checked.elapsed()
+            );
+            assert_eq!(kind, RUN_REQUEST);
+            assert!(payload.is_empty());
+            wait_not(&voice, "streaming");
+            let status = voice.status();
+            eprintln!("after {:?} sent={}", checked.elapsed(), status.sent);
+            assert_eq!(status.sent, u32::from(end));
         }
 
         struct Discarding(Synthetic, Arc<AtomicUsize>);
