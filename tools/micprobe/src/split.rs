@@ -1,0 +1,124 @@
+use crate::decimate::Decimator;
+use crate::frame::{FULL_SCALE, Layout};
+use crate::mute::{Gate, MuteReading, Policy};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Output {
+    pub wideband: Vec<Vec<f32>>,
+    pub voice_mics: Vec<Vec<f32>>,
+    pub voice_refs: Vec<Vec<f32>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrontEnd {
+    mics: Vec<usize>,
+    refs: Vec<usize>,
+    mic_dec: Vec<Decimator>,
+    ref_dec: Vec<Decimator>,
+    wideband: bool,
+}
+
+impl FrontEnd {
+    pub fn new(layout: &Layout, wideband: bool) -> Option<FrontEnd> {
+        let mics = layout.mics();
+        let refs = layout.refs();
+        let dec = Decimator::to_voice(layout.rate)?;
+        Some(FrontEnd {
+            mic_dec: vec![dec.clone(); mics.len()],
+            ref_dec: vec![dec; refs.len()],
+            mics,
+            refs,
+            wideband,
+        })
+    }
+
+    pub fn discard(&mut self) {
+        self.mic_dec.iter_mut().for_each(Decimator::reset);
+    }
+
+    pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {
+        let norm =
+            |c: &[i32]| -> Vec<f64> { c.iter().map(|&s| f64::from(s) / FULL_SCALE).collect() };
+        let mut out = Output::default();
+        for (k, &m) in self.mics.iter().enumerate() {
+            let x = norm(&gated[m]);
+            if self.wideband {
+                out.wideband.push(x.iter().map(|&v| v as f32).collect());
+            }
+            out.voice_mics.push(
+                self.mic_dec[k]
+                    .run(&x)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+            );
+        }
+        for (k, &r) in self.refs.iter().enumerate() {
+            let x = norm(&gated[r]);
+            out.voice_refs.push(
+                self.ref_dec[k]
+                    .run(&x)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+            );
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pipeline {
+    gate: Gate,
+    front: FrontEnd,
+    closures: u64,
+    discarded_blocks: u64,
+}
+
+impl Pipeline {
+    pub fn new(layout: &Layout, policy: Policy, wideband: bool) -> Option<Pipeline> {
+        Some(Pipeline {
+            gate: Gate::new(policy, layout.mics()),
+            front: FrontEnd::new(layout, wideband)?,
+            closures: 0,
+            discarded_blocks: 0,
+        })
+    }
+
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    pub fn discarded_blocks(&self) -> u64 {
+        self.discarded_blocks
+    }
+
+    pub fn observe(&mut self, reading: MuteReading) {
+        self.gate.observe(reading);
+    }
+
+    pub fn fault(&mut self) {
+        self.gate.fault();
+        self.front.discard();
+        self.closures = self.gate.closures();
+    }
+
+    pub fn process(&mut self, block: &[Vec<i32>]) -> Output {
+        let mut gated = block.to_vec();
+        self.gate.process(&mut gated);
+        let closed_now = self.gate.closures() != self.closures;
+        self.closures = self.gate.closures();
+        if closed_now || !self.gate.is_open() {
+            self.front.discard();
+        }
+        let mut out = self.front.process(&gated);
+        if closed_now || !self.gate.is_open() {
+            self.discarded_blocks += 1;
+            for v in out.wideband.iter_mut().chain(out.voice_mics.iter_mut()) {
+                v.iter_mut().for_each(|x| *x = 0.0);
+            }
+            self.front.discard();
+        }
+        out
+    }
+}
