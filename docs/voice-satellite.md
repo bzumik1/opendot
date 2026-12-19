@@ -222,7 +222,7 @@ The synthetic satellite check uses a temporary internal Docker network. The [UL9
 
 | Real | Replaced |
 |---|---|
-| Home Assistant Core: its start-up, config entries, entity registry, state machine, `assist_pipeline`, `conversation`, `assist_satellite` | the speech engines: component `opendot_test` has an STT that records the audio and always answers "what time is it", and a TTS that returns 0.1 s of silence |
+| Home Assistant Core: its start-up, config entries, entity registry, state machine, `assist_pipeline`, `conversation`, `assist_satellite` | the speech engines: component `opendot_test` has an STT that records the audio and by default answers "what time is it", and a TTS that returns 0.1 s of silence |
 | the `esphome` integration with its config flow, and aioesphomeapi 46.30.0 over Noise on loopback | the microphone: the agent's `synthetic` source |
 | the agent's binary, as a separate process | the person: the test calls the config flow in-process instead of the web interface, and types the agent's console commands |
 
@@ -231,6 +231,30 @@ Not covered: mDNS discovery, the web interface, playback (nothing fetches the TT
 Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte, and the pace at which it gets it; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; a second client that subscribes during a run and leaves; the agent killed and restarted during a run. After a mute, a disabled entry and a restart, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
 
 Result on 2026-12-19, x86-64 debug build: PASS, 169 checks, one run with the agent as documented here.
+
+### Spoken commands and a virtual light
+
+`tools/ha-core-light-check.py` runs the static x86-64 agent with generated UL9 audio and the pinned [Okay Nabu model](wake-word.md#engine-and-models). The Linux container runs with no network adapter except loopback. Home Assistant Core uses the ESPHome integration over Noise and its built-in conversation agent. The satellite and two template lights are in the same area. Only one of those lights is exposed to Assist. Another exposed light is in a separate area. Each light has its own input boolean for state. Only the exposed light in the satellite's room should turn on and then off.
+
+The test STT takes up to two seconds of incoming PCM and compares it with the two command recordings by normalized cross-correlation. It returns the best phrase only for a score of at least 0.8 and a lead above 0.15. The matcher gets audio alone. It uses the same clips that drive the microphone simulation, so it tests transport and command selection for two known recordings. It cannot transcribe arbitrary speech. The TTS remains a silent fixture.
+
+The test sends “lights on” alone first. It must start no pipeline. A wake phrase followed by a reversed command must stop before intent handling. Then “Okay Nabu” followed by “lights on” and “lights off” in separate runs must produce the expected transcripts, completed actions and exactly two state changes. The test compares each STT sample with a separate reconstruction of the simulated microphone and checks the wake phrase ended before the transmitted audio began. This run is separate from the [ARM64 virtual sound card test](voice-input.md#wake-phrase-and-command-on-the-guest-clock).
+
+Use the static release agent built with `simulated-voice-input` as in [the input checks](voice-input.md#with-a-real-home-assistant-core). Generate the recordings with flite and SoX in a dedicated directory containing only these test clips.
+
+```sh
+set -eu
+mkdir -p local/light-clips
+for name in word on off; do
+    phrase="lights $name"
+    if [ "$name" = word ]; then phrase="okay nabu"; fi
+    flite -voice slt -t "$phrase" -o "local/light-clips/$name.wav"
+    sox -R "local/light-clips/$name.wav" -r 16000 -c 1 -b 16 -t raw "local/light-clips/$name.pcm" gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+done
+for mode in wake-light:stepped wake-light; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
+done
+```
 
 ### A stalled connection with Home Assistant
 

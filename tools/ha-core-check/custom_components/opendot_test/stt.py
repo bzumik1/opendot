@@ -38,16 +38,20 @@ class TestSpeechToText(SpeechToTextEntity):
     async def async_process_audio_stream(self, metadata, stream):
         call = Call(metadata)
         self.hass.data["opendot_test"].append(call)
+        recognize = self.hass.data.get("opendot_test_recognize")
         try:
             async for chunk in stream:
                 call.audio += chunk
                 call.arrivals.append((time.monotonic(), len(call.audio)))
+                if recognize and len(call.audio) >= 64000:
+                    break
             await asyncio.sleep(self.hass.data.get("opendot_test_delay", 0))
         except BaseException as error:
             call.outcome = type(error).__name__
             raise
         call.outcome = "finished"
-        return SpeechResult(TRANSCRIPT, SpeechResultState.SUCCESS)
+        text = await asyncio.to_thread(recognize, bytes(call.audio)) if recognize else TRANSCRIPT
+        return SpeechResult(text, SpeechResultState.SUCCESS if text else SpeechResultState.ERROR)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):

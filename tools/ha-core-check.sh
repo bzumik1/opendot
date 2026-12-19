@@ -11,6 +11,7 @@ output-failure) check=ha-core-output-failure-check.py ;;
 stall) check=ha-core-stall-check.py ;;
 stop) check=ha-core-stop-check.py ;;
 answers) check=ha-core-answer-check.py ;;
+wake-light | wake-light:stepped) check=ha-core-light-check.py ;;
 wake | wake:stepped) check=ha-core-wake-check.py ;;
 wake-media | wake-media:stepped) check=ha-core-wake-media-check.py ;;
 simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
@@ -27,7 +28,7 @@ esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
 	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|https]" >&2
-	echo "       $0 STATIC_X86_64_AGENT wake|wake:stepped|wake-media|wake-media:stepped MODEL RECORDINGS" >&2
+	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake|wake:stepped|wake-media|wake-media:stepped MODEL RECORDINGS" >&2
 	exit 2
 fi
 agent=$(realpath "$1")
@@ -37,6 +38,11 @@ case $source in
 simulated-dl2) set -- "$1" ;;
 simulated-dl2:control) set -- "$1" --output simulated --expect-refusal ;;
 simulated-*) set -- "$1" --source "$source" ;;
+wake-light*)
+	model=$(realpath "$3")
+	recordings=$(realpath "$4")
+	set -- "$1" /model /recordings --source "simulated-ul9${source#wake-light}"
+	;;
 wake-media*)
 	model=$(realpath "$3")
 	recordings=$(realpath "$4")
@@ -52,7 +58,7 @@ esac
 tools=$(dirname "$(realpath "$0")")
 shift
 
-if [ "$check" = ha-core-input-check.py ]; then
+if [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ]; then
 	network=none
 else
 	network=opendot-ha-check-$$
