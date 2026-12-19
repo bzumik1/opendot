@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-simulated-voice-input = ["dep:micprobe", "dep:voice-input"]
+simulated-voice-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
 simulated-peripherals = ["dep:opendot-peripherals"]
 
 [dependencies]
@@ -15,3 +15,4 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", features = ["simulation"], optional = true }
 opendot-peripherals = { path = "../peripherals", optional = true }
+wake-word = { path = "../wake-word", optional = true }

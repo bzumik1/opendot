@@ -142,7 +142,7 @@ impl Shared {
     }
 }
 
-fn pcm(x: f32) -> i16 {
+pub fn pcm(x: f32) -> i16 {
     (f64::from(x) * 32_768.0).round() as i16
 }
 
@@ -168,6 +168,10 @@ impl Tap {
             id,
             left: samples,
         })
+    }
+
+    pub fn skipped_samples(&self) -> usize {
+        self.0.skipped_samples
     }
 
     pub fn dropped(&self) -> u64 {

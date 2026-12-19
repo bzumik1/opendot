@@ -12,6 +12,7 @@ use std::{
 };
 use voice_input::{
     CAPACITY, Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Read, Reason, Session, State, Tap,
+    pcm,
     simulation::{
         LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, policy,
         sample,
@@ -64,12 +65,16 @@ impl Rig {
     }
 
     fn step(&mut self) -> State {
+        self.step_with(|_| {})
+    }
+
+    fn step_with(&mut self, released: impl FnOnce(&[f32])) -> State {
         let (block, captured) = self.microphones.block();
         self.now.fetch_max(
             self.microphones.timebase().ns(self.microphones.frame()),
             Ordering::SeqCst,
         );
-        self.input.block(&block, captured)
+        self.input.block_with(&block, captured, released)
     }
 
     fn until(&mut self, state: State) -> u64 {
@@ -750,6 +755,68 @@ fn a_frame_and_its_time_name_each_other() {
             microphones.block();
             let frame = microphones.frame();
             assert_eq!(timebase.frame(timebase.ns(frame)), frame);
+        }
+    }
+}
+
+#[test]
+fn a_listener_gets_released_samples_of_an_open_input_and_nothing_else() {
+    for seed in 1..=10 {
+        let mut rig = Rig::open(seed);
+        rig.run(60_000);
+        let started = rig.microphones.frame();
+        let mut heard = Vec::new();
+        let mut closed_blocks = 0;
+        let mut listen = |rig: &mut Rig, frames: u64| {
+            let to = rig.microphones.frame() + frames;
+            let mut heard = Vec::new();
+            while rig.microphones.frame() < to {
+                let mut called = false;
+                let state = rig.step_with(|samples| {
+                    called = true;
+                    heard.extend(samples.iter().map(|&sample| pcm(sample)));
+                });
+                assert_eq!(called, state == State::Open);
+                closed_blocks += u32::from(!called);
+            }
+            heard
+        };
+        heard.extend(listen(&mut rig, 60_000));
+        let (pressed, _) = rig.microphones.press(LATENCY);
+        heard.extend(listen(&mut rig, LATENCY + 20_000));
+        assert!(matches!(rig.input.state(), State::Closed(_)));
+        rig.microphones.release(0).unwrap();
+        assert!(listen(&mut rig, HOLD - LONGEST_BLOCK).is_empty());
+        assert!(closed_blocks > 0);
+        let retained = 2 * LATENCY;
+        let found = Reference::new(0).locate(&rig, &heard, started - retained, started);
+        assert_eq!(found.len(), 1);
+        let last = found[0] + 6 * (heard.len() as u64 - 1);
+        assert!(last < pressed, "{last} {pressed}");
+    }
+}
+
+#[test]
+fn speech_is_added_to_the_microphones_and_ends() {
+    let mut microphones = Microphones::new(Arc::new(|| 0), 1);
+    let (from, to) = microphones.say(vec![600; 1000].into());
+    assert_eq!((from, to), (0, 6000));
+    while microphones.frame() < 2 * to {
+        let first = microphones.frame();
+        let (block, _) = microphones.block();
+        for (channel, samples) in block.iter().enumerate() {
+            for (frame, &value) in (first..).zip(samples) {
+                let spoken = value - sample(frame, channel, false);
+                let expected = if channel < 3 && frame < to - 6 {
+                    600 * 65_532
+                } else {
+                    0
+                };
+                assert!(
+                    spoken == expected || channel < 3 && (to - 6..to).contains(&frame),
+                    "{channel} {frame} {spoken}"
+                );
+            }
         }
     }
 }
