@@ -3,11 +3,11 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGE1=$ROOT/buildroot/board/cannoli/stage1
-FIXTURE=${FIXTURE:-$ROOT/bootctl/tests/data/handover-63a902e-f9d9bca.txt}
-PAIR=${PAIR:-/workspace/opendot-offline-image/artifacts/f9d9bca}
-EXPORT=${EXPORT:-/workspace/opendot-boot-selection/out/fit-identity/load-slot-test-1}
-LINUX_FIT=${LINUX_FIT:-/workspace/opendot-boot-selection/out/fit-identity/linux-signed.itb}
-RUNS=${RUNS:-77.boot 78.boot 79.boot 80.boot 84.boot 85.boot 86.boot 89.boot 92.boot 95.boot 97.boot 99.boot 105.manual 110.boot 111.boot}
+FIXTURE=${FIXTURE:-$ROOT/bootctl/tests/data/handover.txt}
+PAIR=${PAIR:-}
+EXPORT=${EXPORT:-}
+LINUX_FIT=${LINUX_FIT:-}
+RUNS=${RUNS:-normal-a trial-b normal-b trial-failed-a trial-load-failed-a fallback-a fallback-b manual-a fallback-b-after-failures no-record-a replaced-b}
 MODE=${1:-check}
 
 fail() {
@@ -19,11 +19,12 @@ case "$MODE" in
 check | write) ;;
 *) fail "usage: $0 [check | write]" ;;
 esac
+[ -n "$PAIR" ] && [ -n "$EXPORT" ] || fail "PAIR and EXPORT must name the directories of one build (docs/bootctl.md)"
 for tool in fdtget cpio zstd bwrap busybox; do
 	command -v "$tool" > /dev/null || fail "$tool is missing"
 done
 for file in "$PAIR/cannoli-612-Image" "$PAIR/System.map" "$PAIR/initramfs.cpio.zst" "$PAIR/mt8519-amazon-cannoli-ro.dtb" \
-	"$PAIR/system-cannoli-base.sqfs" "$PAIR/system-cannoli-base.manifest" "$EXPORT/rec-a" "$EXPORT/rec-b" "$LINUX_FIT"; do
+	"$PAIR/system-cannoli-base.sqfs" "$PAIR/system-cannoli-base.manifest" "$EXPORT/rec-a" "$EXPORT/rec-b" ${LINUX_FIT:+"$LINUX_FIT"}; do
 	[ -f "$file" ] || fail "$file is missing"
 done
 
@@ -69,7 +70,7 @@ pair_init=$(sha "$WORK/pair-init")
 image=$(sized "$PAIR/cannoli-612-Image")
 dtb=$(sized "$PAIR/mt8519-amazon-cannoli-ro.dtb")
 
-for fit in "$EXPORT"/*.itb "$LINUX_FIT"; do
+for fit in "$EXPORT"/*.itb ${LINUX_FIT:+"$LINUX_FIT"}; do
 	echo "$(sha "$fit") $fit"
 done > "$WORK/fits"
 
