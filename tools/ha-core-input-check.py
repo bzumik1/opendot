@@ -94,7 +94,7 @@ async def cut(hass, agent, satellite, call, mark, label):
     check("stt-end" not in core.event_names(core.pipeline_runs(hass)[-1]), f"{label}: the pipeline stops before a transcript")
 
 
-async def press(hass, agent, satellite, content, latency):
+async def press(hass, agent, satellite, content, latency, while_muted=None):
     label = f"mute reported after {latency} ms"
     call, started = await begin(hass, agent, label)
     mark = agent.mark()
@@ -117,6 +117,8 @@ async def press(hass, agent, satellite, content, latency):
     answer = await agent.command("start 5")
     check(answer == "voice: refused, muted", f"{label}: a start is refused ({answer})")
     await core.quiet(hass, agent, label)
+    if while_muted:
+        await while_muted()
     mark = agent.mark()
     await agent.command("release")
     [released] = await logged(agent, mark, r"released at frame (\d+)")
@@ -144,7 +146,7 @@ async def doubt(hass, agent, satellite, content, command, reasons):
     await run(hass, agent, satellite, content, f"new start after {label}")
 
 
-async def reconnect(hass, agent, satellite, content, entry):
+async def reconnect(hass, agent, satellite, content, entry, while_disabled=None):
     label = "entry disabled"
     call, started = await begin(hass, agent, label)
     mark = agent.mark()
@@ -156,6 +158,8 @@ async def reconnect(hass, agent, satellite, content, entry):
     [opened] = await logged(agent, mark, r"input: open at frame (\d+)")
     answer = await agent.command("start 5")
     check(answer.endswith("no Assist client is subscribed"), f"{label}: a start is refused ({answer})")
+    if while_disabled:
+        await while_disabled()
     mark = agent.mark()
     await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
     await agent.wait_for(mark, "voice: client subscribed")
