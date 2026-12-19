@@ -784,6 +784,38 @@ check "own down is undone" "$(link) $(ups)" "0x1003 1"
 check "disabled networks are respected" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -cE '^wpa_cli (reassociate|scan)$')" 0
 common_checks
 
+CASE=heartbeat
+setup
+mkdir -p "$T/beatbin"
+cat > "$T/beatbin/sleep" << 'EOS'
+#!/bin/sh
+[ "$1" = 15 ] || exit 0
+echo "$PPID" > "$T/loop"
+cat "$T/run/recover.beat" >> "$T/beats" 2> /dev/null || echo none >> "$T/beats"
+n=$(wc -l < "$T/beats")
+echo "$((900 + n * 15)).42 9999.00" > "$T/proc/uptime"
+[ "$n" -lt 3 ] || kill "$PPID"
+EOS
+cat > "$T/beatbin/arping" << 'EOS'
+#!/bin/sh
+cat "$T/run/recover.beat" >> "$T/during" 2> /dev/null || echo none >> "$T/during"
+EOS
+chmod +x "$T/beatbin/sleep" "$T/beatbin/arping"
+echo "900.42 9999.00" > "$T/proc/uptime"
+PATH="$T/beatbin:$WORK/bin:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL="$T/ctrl" OPENDOT_PROC="$T/proc" \
+	OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" OPENDOT_KILL="$WORK/bin/fakekill" $SHELL_UNDER_TEST "$SCRIPT" run 2> /dev/null
+loop=$(cat "$T/loop")
+check "one beat after each completed step" "$(cat "$T/beats")" "$loop 900
+$loop 915
+$loop 930"
+check "no beat before a step is complete" "$(uniq "$T/during")" "none
+$loop 900
+$loop 915"
+check "the beat appears whole" "$(ls "$T/run" | grep -c 'recover.beat.new')" 0
+rm "$T/run/recover.beat"
+at 1000
+check "a single step makes no beat" "$([ -e "$T/run/recover.beat" ] && echo beat)" ""
+
 CASE=diag-redacted
 setup
 disassociate_no_scan

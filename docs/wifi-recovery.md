@@ -87,6 +87,8 @@ An episode ends when `wlan0` is associated again. Because the cheap actions repe
 - *Hold and disabled networks.* A hold set during a cycle does not stop the supervisor from undoing its own `down`, but it suppresses the reassociation. The same applies if every network was disabled meanwhile.
 - *Signals.* `TERM`, `INT` and `HUP` during a cycle are answered after the restore; the instance then exits with 143. After a `SIGKILL` the next instance continues from the record. A record whose owner still runs is left to that owner, so `S42wifirecover restart` does not make two instances work on the link.
 
+**Heartbeat.** After every completed check the supervisor writes its PID and the uptime to `/run/wifi/recover.beat` (written as `.new` and renamed). A check in progress writes nothing. Tools that watch the supervisor read this file, not the time of `recover.state`.
+
 A cycle takes at most about 70 s when every call hangs. The watchdog's checks (`wlan0` exists, the daemons run, port 22 listens) do not depend on the link being up.
 
 What remains open:
