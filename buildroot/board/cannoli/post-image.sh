@@ -102,6 +102,7 @@ PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/stage1/check-binding.sh" "$IMAGE_OUT" 
 	"$LINUX_DIR/usr/initramfs_inc_data" "$SQFS_OUT" "$policy"
 sh "$BOARD_DIR/stage1/system-manifest.sh" "$SQFS_OUT" "$policy" | cmp -s - "$MANIFEST_OUT" ||
 	fail "$MANIFEST_OUT does not describe $SQFS_OUT"
+sh "$BOARD_DIR/stage1/check-watchdog.sh" "$KCONFIG" "$LINUX_DIR/System.map" "$IMAGE_OUT"
 echo "post-image: $IMAGE_OUT accepts only $SQFS_OUT (slot policy $policy)"
 
 (
