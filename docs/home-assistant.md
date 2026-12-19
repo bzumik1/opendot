@@ -143,7 +143,40 @@ Every change of state is recorded, and distinct values in the three sensors show
 
 Result on 2026-12-19, x86-64 debug build: PASS with the snapshots (76 checks, then 34 after the restart of Home Assistant) and without them (75 and 34). As a control, three agents broken on purpose each failed the check: the channels swapped, 0 sent as missing, and no age limit.
 
-Not covered: an Echo with its drivers and timing, a light sensor that reacts to light, Jakub's Home Assistant, its web interface, mDNS, a network with loss, and voice at the same time (`ha-sensors-check.py` has that, without Home Assistant).
+Not covered: an Echo with its drivers and timing, a light sensor that reacts to light, Jakub's Home Assistant, its web interface, mDNS, and a network with loss. Voice at the same time has its own check, below.
+
+#### Voice and the sensors together in Home Assistant Core
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
+tools/ha-core-voice-sensors-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
+```
+
+One agent has `--voice simulated-ul9` (the real clock, [voice-input.md](voice-input.md)) and `--sensors` on a synthetic sysfs, and one Home Assistant 2026.12.2 uses both over Noise. `tools/ha-core-voice-sensors-check.py` takes its steps and limits from `ha-core-input-check.py` and `ha-core-sensors-check.py` and adds no tolerance of its own. Image, isolation, throwaway keys and the empty `/sys` are as above. It takes about 4 minutes and 320 MiB, at nice 19 on one CPU: the one that was idle the most in the 5 s before, or `CHECK_CPU`.
+
+| Situation | Voice | Sensors |
+|---|---|---|
+| new values during a run | a complete run | each changes once, between the first and the last audio frame at the STT |
+| both reads hang before the start | a complete run | keep their values |
+| the samples pass 30 s during a run | a complete run | each becomes unknown once, during the audio |
+| both reads still hang | a complete run without any value | stay unknown |
+| the reads return during a run | a complete run | each gets its new value once, during the audio |
+| mute during a run, both reads hanging (the switch reports after 100 and after 250 ms) | no transcript, no intent, nothing captured after the press; a start is refused | age to unknown and come back while muted, which starts nothing |
+| release | nothing for 2 s, then a new start gives a complete run | |
+| entry disabled during a run, then enabled | nothing by itself, then a complete run | only the new values |
+| agent killed during a run, restarted with both reads hanging | nothing by itself, then a complete run | unknown, then the first samples during another run |
+
+A complete run starts and ends normally, and has exactly one STT call and one intent. The STT gets exactly the frames asked for, and every sample is the one the simulated microphones must give at that frame, without a gap or a repeat. That a read hangs is read from the kernel (both reader threads wait in the FIFO), not assumed. At the end the accepted starts equal the STT calls, the complete runs equal the intents, and the 10 registry entries are the ones from the beginning. The check fails if a key or raw bytes reach a log.
+
+**The check needs a CPU that is free in time.** The simulated microphones keep real time, so when the host holds the agent back for about 100 ms, the gate closes as `unsynced` and the run ends, as it should. This is not hidden or retried. The last lines say how long the agent's threads waited for the CPU and the longest wait. Only the scheduler adds to that number; a thread that waits for a lock or a read inside the agent does not. A FAIL with `unsynced` and a longest wait of about 100 ms or more is the host: repeat it on a quieter CPU. A FAIL with a short wait is a real one.
+
+Result on 2026-12-19, x86-64 debug build, on a host busy with other work: PASS with 371 checks in 5 of 6 runs of this version. In the sixth the agent's threads waited up to 115 ms for the CPU, the capture came 107 ms late and the gate closed as `unsynced`. Earlier versions without that measurement failed on a late capture once in 4 runs on the idlest CPU (514 ms late) and twice in 4 runs on the last CPU, which other jobs also used (up to 16 s late); there the cause is likely the same but was not measured. In the passing runs the newest sample at the STT was captured 256 to 288 ms before the press when the switch reports after 100 ms, and 122 to 130 ms before it when it reports after 250 ms.
+
+As a control, six agents broken on purpose failed, each where it should: both hung reads stop the connection, one read keeps the other from starting, no age limit, a start by itself after the release, one changed sample value, and the light channels swapped. So did a copy of the check that logged the key.
+
+**A run cut by a lost connection may still become an intent.** When the entry is disabled during a run, Home Assistant treats the audio it has as a finished sentence; in some runs its one intent was handled, in others it was cancelled first. This is Home Assistant's behaviour, the same without sensors ([voice-satellite.md](voice-satellite.md)), so the check prints the number and does not judge it. Mute is not affected: there the pipeline is aborted.
+
+Not covered: an Echo, its drivers, microphones and switch, a real speech engine, a network with loss, several clients, and sensors read while the CPU is under the load of real audio processing.
 
 ## Reconnection
 

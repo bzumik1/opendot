@@ -199,6 +199,8 @@ At the STT, stepped clock:
 
 After each mute: no transcript, the pipeline stops before `stt-end`, a `start` is refused because the input is muted, and after the release there is no audio, STT call or pipeline run for 2 s. A new `start` gives a complete run whose oldest sample was captured after that start. The same holds after an xrun, a gap, and the entry disabled and enabled during a run. The pace of the frames is judged by the unchanged `frame_pace.py`.
 
+The same source together with the sensors, with reads that hang, age and return during runs and mute, is in [home-assistant.md](home-assistant.md#voice-and-the-sensors-together-in-home-assistant-core).
+
 ```sh
 cargo test -p voice-input --features simulation
 cargo build -p opendot-agent --features simulated-voice-input
