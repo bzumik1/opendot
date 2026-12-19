@@ -263,7 +263,7 @@ python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build 
 ```
 
 The other checks cover one function each. This one runs one agent with the voice input, buttons, mute and ring, output volume, announcements, sensors and mDNS together, with the source `synthetic` and with the simulated microphone array, over files and loopback only. It needs aioesphomeapi; `--runner qemu-aarch64` runs an ARM build. It checks:
-- nothing turns itself on: with the options of the service both builds offer the uptime sensor only, each option turns on only its own function, the default build refuses the gated options, and the supervisor and the image build pass no such option or feature;
+- nothing turns itself on: with the options of the service both builds offer the uptime sensor only, each option turns on only its own function, the default build refuses the gated options, and the supervisor passes no such option. The [optional image profile](agent-image-https.md) compiles HTTPS support;
 - an agent with everything on starts no run, fetches nothing and plays nothing until it is asked;
 - an announcement while a button changes the volume and the sensors change; a run that takes over from it; an announcement refused during the run; the mute switch; an announcement while muted;
 - SIGTERM when idle, SIGTERM and SIGINT then SIGTERM during an announcement, SIGTERM during a run, SIGTERM while a run waits for its answer and an announcement plays, and SIGTERM during a spoken answer, which the client hears of once as not played: status 0 within 1.5 s, one abort at most, no sample, frame or request afterwards, and the ring released.
@@ -343,7 +343,7 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 ## Not done
 
 - A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
-- HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. Image integration and CA provisioning are open.
+- HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
