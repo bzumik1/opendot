@@ -114,7 +114,7 @@ fn plan() -> Result<Plan, String> {
         "--input",
         "/dev/input/event0",
         "--source",
-        "events",
+        "events-once",
         "--samples",
         samples,
         "--interval-ms",

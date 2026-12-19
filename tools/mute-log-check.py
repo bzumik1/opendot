@@ -3,7 +3,7 @@ import re
 import sys
 
 INPUT = "/dev/input/event0"
-HEADER = f"input={INPUT} polarity=unverified source=events state=kernel-cache"
+HEADER = f"input={INPUT} polarity=unverified source=events-once state=kernel-cache"
 FOOTER = "opens=1 failures=0"
 NAME = "gpio-keys"
 READINGS = "[Unknown]"
@@ -62,7 +62,7 @@ def parse(lines, errors):
             continue
         found = SAMPLE.fullmatch(line)
         if not found:
-            errors.append(f"line {number}: not a line of micprobe mute --source events: {shown(line)}")
+            errors.append(f"line {number}: not a line of micprobe mute --source events-once: {shown(line)}")
             continue
         index = int(found[1])
         raw = int(found[3]) if found[3] in ("0", "1") else -1
@@ -177,7 +177,7 @@ def check(mode, text, exit_code, stderr=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="Checks the output of micprobe mute --source events from bench-supervise built with bench_mute"
+        description="Checks the output of micprobe mute --source events-once from bench-supervise built with bench_mute"
     )
     parser.add_argument("mode", choices=sorted(SAMPLES))
     parser.add_argument("log")

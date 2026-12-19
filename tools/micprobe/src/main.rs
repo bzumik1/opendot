@@ -14,6 +14,8 @@ const USAGE: &str = "usage:
   micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--source poll|events] [--samples N] [--interval-ms M]
       Linux only: reads SW_MUTE_DEVICE from that input, read-only; opens no PCM
       poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)
+  micprobe mute --source events-once --input /dev/input/eventN [--samples N] [--interval-ms M]
+      unverified gpio-keys only; stops on the first invalid poll with exit status 4, never reopens
   micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
       diagnostic, needs a kernel with CONFIG_GPIO_AMZNCPLD_MUTE_DIAG and root: reads the mute line from the CPLD and compares it with the input's events
       raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, or if the last sample does not agree";
@@ -22,6 +24,7 @@ const USAGE: &str = "usage:
 enum Source {
     Poll,
     Events,
+    EventsOnce,
     Direct,
 }
 
@@ -81,6 +84,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.source = match value.as_str() {
                     "poll" => Source::Poll,
                     "events" => Source::Events,
+                    "events-once" => Source::EventsOnce,
                     "direct" => Source::Direct,
                     _ => return Err(format!("unknown source {value}")),
                 }
@@ -95,6 +99,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if !(1..=10_000).contains(&a.samples) || a.interval_ms > 10_000 {
         return Err("--samples must be 1..=10000 and --interval-ms at most 10000".to_string());
+    }
+    if a.source == Source::EventsOnce && a.polarity != Polarity::Unverified {
+        return Err("--source events-once requires unverified polarity".into());
     }
     if a.source == Source::Direct {
         if a.polarity != Polarity::Unverified {
@@ -169,7 +176,7 @@ fn run() -> Result<(), Failure> {
         }
         "mute" => match args.source {
             Source::Poll => Ok(mute(&args)?),
-            Source::Events => Ok(mute_events(&args)?),
+            Source::Events | Source::EventsOnce => mute_events(&args),
             Source::Direct => mute_direct(&args),
         },
         _ => Err(USAGE.into()),
@@ -229,33 +236,73 @@ fn mute(args: &Args) -> Result<(), String> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn mute_events(args: &Args) -> Result<(), String> {
+fn mute_events(args: &Args) -> Result<(), Failure> {
     use micprobe::evdev::{EvdevPairOpener, Syscalls, linux::Kernel};
     use micprobe::mute_events::MuteEvents;
     let input = args
         .input
         .as_ref()
         .ok_or("mute needs an explicit --input /dev/input/eventN")?;
-    Kernel.monotonic_ns().map_err(|e| e.to_string())?;
     let opener = EvdevPairOpener {
         sys: Kernel,
         path: input.into(),
     };
+    let once = args.source == Source::EventsOnce;
+    let source = if once { "events-once" } else { "events" };
     let mut sensor = MuteEvents::new(opener, args.polarity);
     println!(
-        "input={input} polarity={} source=events state=kernel-cache",
+        "input={input} polarity={} source={source} state=kernel-cache",
         args.polarity.name()
     );
-    for n in 0..args.samples {
-        if n > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
+    event_series(&mut sensor, args.samples, args.interval_ms, once, || {
+        Kernel.monotonic_ns()
+    })
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn event_series<O>(
+    sensor: &mut micprobe::mute_events::MuteEvents<O>,
+    samples: u32,
+    interval_ms: u64,
+    once: bool,
+    mut now_ns: impl FnMut() -> io::Result<u64>,
+) -> Result<(), Failure>
+where
+    O: micprobe::mute_sensor::Opener,
+    O::Device: micprobe::mute_events::EventDevice,
+{
+    let mut previous = None;
+    let clock_error = |e: io::Error| {
+        if once {
+            Failure::Diagnostic
+        } else {
+            Failure::Usage(e.to_string())
         }
-        let mut clock = Ok(0);
+    };
+    for n in 0..samples {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        }
+        let start = now_ns().map_err(clock_error)?;
+        let mut first = Some(start);
+        let mut clock = Ok(start);
         let p = sensor.poll(|| {
-            clock = Kernel.monotonic_ns();
+            if let Some(t) = first.take() {
+                return t;
+            }
+            clock = now_ns();
             *clock.as_ref().unwrap_or(&0)
         });
-        let now = clock.map_err(|e| e.to_string())?;
+        let now = clock.map_err(clock_error)?;
+        if once && now < start {
+            return Err(Failure::Diagnostic);
+        }
         for e in &p.edges {
             println!(
                 "edge sample={n} raw={} age_us={}",
@@ -271,6 +318,11 @@ fn mute_events(args: &Args) -> Result<(), String> {
             p.status.name(),
             sensor.device_name().unwrap_or("none")
         );
+        if once && !valid_event_poll(previous, sensor.device_name(), &p) {
+            println!("opens={} failures={}", sensor.opens(), sensor.failures());
+            return Err(Failure::Diagnostic);
+        }
+        previous = p.raw;
     }
     println!("opens={} failures={}", sensor.opens(), sensor.failures());
     Ok(())
@@ -280,8 +332,8 @@ fn mute_events(args: &Args) -> Result<(), String> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn mute_events(_: &Args) -> Result<(), String> {
-    Err("mute --source events reads evdev and needs Linux on x86_64 or aarch64".to_string())
+fn mute_events(_: &Args) -> Result<(), Failure> {
+    Err("mute --source events reads evdev and needs Linux on x86_64 or aarch64".into())
 }
 
 #[cfg(all(
@@ -418,6 +470,179 @@ fn main() -> ExitCode {
                 "micprobe: input ends with a partial frame of {n} bytes; the gate was forced closed"
             );
             ExitCode::from(3)
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn valid_event_poll(
+    previous: Option<bool>,
+    name: Option<&str>,
+    poll: &micprobe::mute_events::Poll,
+) -> bool {
+    use micprobe::mute_sensor::Status;
+    if name != Some("gpio-keys") || poll.raw.is_none() {
+        return false;
+    }
+    let Some(mut level) = previous else {
+        return poll.status == Status::Verifying && poll.edges.is_empty();
+    };
+    if poll.status != Status::PolarityUnverified {
+        return false;
+    }
+    for edge in &poll.edges {
+        if edge.raw == level {
+            return false;
+        }
+        level = edge.raw;
+    }
+    poll.raw == Some(level)
+}
+
+#[test]
+fn guarded_polls_must_agree_across_the_initial_verification() {
+    use micprobe::mute_events::{Edge, Poll};
+    use micprobe::mute_sensor::Status;
+    let name = Some("gpio-keys");
+    for raw in [false, true] {
+        let mut poll = Poll {
+            readings: Vec::new(),
+            edges: Vec::new(),
+            raw: Some(raw),
+            status: Status::Verifying,
+        };
+        assert!(valid_event_poll(None, name, &poll));
+        assert!(!valid_event_poll(None, Some("other"), &poll));
+        assert!(!valid_event_poll(Some(raw), name, &poll));
+        poll.status = Status::PolarityUnverified;
+        assert!(!valid_event_poll(None, name, &poll));
+        assert!(valid_event_poll(Some(raw), name, &poll));
+        assert!(!valid_event_poll(Some(!raw), name, &poll));
+        poll.edges.push(Edge { raw, at_ns: 1 });
+        assert!(valid_event_poll(Some(!raw), name, &poll));
+        assert!(!valid_event_poll(Some(raw), name, &poll));
+        poll.status = Status::EventsLost;
+        assert!(!valid_event_poll(Some(!raw), name, &poll));
+        poll.status = Status::Verifying;
+        assert!(!valid_event_poll(None, name, &poll));
+        poll.edges.clear();
+        poll.raw = None;
+        assert!(!valid_event_poll(None, name, &poll));
+    }
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+    use micprobe::mute::SW_MUTE_DEVICE;
+    use micprobe::mute_events::{EventDevice, InputEvent, MuteEvents};
+    use micprobe::mute_sensor::{EV_SW, Opener, SwitchDevice};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct Input {
+        queries: Rc<Cell<u32>>,
+        fault: u32,
+        lost: bool,
+    }
+
+    impl Opener for Input {
+        type Device = Self;
+        fn open(&mut self) -> io::Result<Self> {
+            Ok(self.clone())
+        }
+    }
+
+    impl SwitchDevice for Input {
+        fn name(&mut self) -> io::Result<String> {
+            Ok("gpio-keys".into())
+        }
+        fn event_types(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf[EV_SW / 8] = 1 << (EV_SW % 8);
+            Ok(buf.len())
+        }
+        fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf[SW_MUTE_DEVICE / 8] = 1 << (SW_MUTE_DEVICE % 8);
+            Ok(buf.len())
+        }
+        fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.queries.set(self.queries.get() + 1);
+            if !self.lost && self.queries.get() == self.fault {
+                return Err(io::Error::from_raw_os_error(19));
+            }
+            Ok(buf.len())
+        }
+    }
+
+    impl EventDevice for Input {
+        fn use_monotonic_clock(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_events(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.lost && self.queries.get() == self.fault {
+                self.lost = false;
+                let dropped = InputEvent {
+                    sec: 0,
+                    usec: 0,
+                    kind: 0,
+                    code: 3,
+                    value: 0,
+                };
+                buf[..24].copy_from_slice(&dropped.encode());
+                buf[24..48].copy_from_slice(&InputEvent { code: 0, ..dropped }.encode());
+                return Ok(48);
+            }
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    #[test]
+    fn faults_stop_the_series_before_another_query_or_reopen() {
+        for lost in [false, true] {
+            for fault in [2, 4, 5, 6] {
+                let queries = Rc::new(Cell::new(0));
+                let input = Input {
+                    queries: queries.clone(),
+                    fault,
+                    lost,
+                };
+                let mut sensor = MuteEvents::new(input, Polarity::Unverified);
+                let result = event_series(&mut sensor, 5, 0, true, || Ok(1));
+                assert_eq!(matches!(result, Err(Failure::Diagnostic)), fault <= 5);
+                assert_eq!(queries.get(), fault.min(5));
+                assert_eq!(sensor.opens(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_clock_read_cannot_open_or_continue_the_input() {
+        for fail in [1, 2, 3, 4] {
+            let input = Input {
+                queries: Rc::default(),
+                fault: 0,
+                lost: false,
+            };
+            let mut sensor = MuteEvents::new(input, Polarity::Unverified);
+            let mut calls = 0;
+            let result = event_series(&mut sensor, 5, 0, true, || {
+                calls += 1;
+                if calls == fail {
+                    Err(io::ErrorKind::Other.into())
+                } else {
+                    Ok(1)
+                }
+            });
+            assert!(matches!(result, Err(Failure::Diagnostic)));
+            assert_eq!(calls, fail);
+            assert_eq!(sensor.opens(), u64::from(fail != 1));
         }
     }
 }

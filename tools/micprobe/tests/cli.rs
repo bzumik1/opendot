@@ -246,3 +246,41 @@ fn the_direct_source_reports_faults_and_exits_4() {
     assert!(text.contains("faults=1 agree=0"), "{text}");
     assert!(text.contains("evdev_lost=1 end=no-direct"), "{text}");
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn events_once_stops_on_the_first_failed_poll() {
+    for (input, opens) in [("/nonexistent/event9", 0), ("/dev/null", 1)] {
+        let out = micprobe()
+            .args([
+                "mute",
+                "--source",
+                "events-once",
+                "--input",
+                input,
+                "--samples",
+                "50",
+                "--interval-ms",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("polarity=unverified source=events-once state=kernel-cache"));
+        assert!(text.contains("sample=0 readings=[Unknown] raw=none"));
+        assert!(!text.contains("sample=1"));
+        assert!(text.ends_with(&format!("opens={opens} failures=1\n")));
+    }
+}
+
+#[test]
+fn events_once_refuses_verified_polarity() {
+    for polarity in ["set-is-muted", "set-is-unmuted"] {
+        let (ok, out, err) = mute(&["--source", "events-once", "--polarity", polarity]);
+        assert!(!ok && out.is_empty() && err.contains("unverified"));
+    }
+}

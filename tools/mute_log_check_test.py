@@ -10,7 +10,7 @@ spec = importlib.util.spec_from_file_location("mute_log_check", pathlib.Path(__f
 mute_log_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mute_log_check)
 
-HEADER = "input=/dev/input/event0 polarity=unverified source=events state=kernel-cache"
+HEADER = "input=/dev/input/event0 polarity=unverified source=events-once state=kernel-cache"
 FOOTER = "opens=1 failures=0"
 START = "bench-supervise: child 4242 of supervisor 4240, lifetime {} s, then TERM, KILL after 5 s"
 END = "bench-supervise: child 4242 reaped: exit status: 0"
@@ -99,8 +99,9 @@ class Fails(unittest.TestCase):
         for bad in (
             HEADER.replace("unverified", "set-is-muted"),
             HEADER.replace("unverified", "set-is-unmuted"),
-            HEADER.replace("events", "poll"),
-            HEADER.replace("events", "direct"),
+            HEADER.replace("events-once", "events"),
+            HEADER.replace("events-once", "poll"),
+            HEADER.replace("events-once", "direct"),
             HEADER.replace("event0", "event1"),
             HEADER.replace("kernel-cache", "cpld-register"),
             HEADER + " ",

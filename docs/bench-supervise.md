@@ -93,8 +93,8 @@ e1ad6e7d2f887d664499b1d600340387b7852abf608036340df91a68647e06cd  bench-supervis
 
 | Argument | Command | Lifetime |
 |---|---|---|
-| `quiet` | `./micprobe mute --input /dev/input/event0 --source events --samples 50 --interval-ms 100` | 20 s, then TERM, KILL after 5 s |
-| `presses` | `./micprobe mute --input /dev/input/event0 --source events --samples 300 --interval-ms 100` | 50 s, then TERM, KILL after 5 s |
+| `quiet` | `./micprobe mute --input /dev/input/event0 --source events-once --samples 50 --interval-ms 100` | 20 s, then TERM, KILL after 5 s |
+| `presses` | `./micprobe mute --input /dev/input/event0 --source events-once --samples 300 --interval-ms 100` | 50 s, then TERM, KILL after 5 s |
 
 Any other argument, none, or more than one ends with status 125 before anything starts. There is no `--source direct`, no polarity option, no other input and no audio, and the build reads nothing from the environment (`BENCH_*` has no effect). The bounded supervision (TERM, KILL, reaping, the death signal, passing the status on) is the same code as in the default build, and `--cfg bench_test` cannot be combined with it.
 
@@ -104,11 +104,31 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise-mute
 ```
 
-With rustc 1.100.0 the SHA-256 is `2ad3114c94911940ac717a124ce8c168496802eb6e28b0b64b692974f4e6c335` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
+Build the matching probe from the repository root with `cargo build --manifest-path tools/micprobe/Cargo.toml --locked --release --target aarch64-unknown-linux-musl`. Verify both static executables before starting. SHA-256 with rustc 1.100.0:
+
+```
+a88dbe6a3af3418fe228f1a78ea9363852f61eac3d15e8447ebe355effaa5a72  bench-supervise-mute
+36694ee2e6e2ae44011511db698f3d501de186d384e86d9e06278a9df0d70152  micprobe
+```
+
+The first failed poll ends the probe with status 4. Do not retry. Keep the output and check the kernel log. After an input failure the original `events` mode can reopen the device, which can refresh the switch state. The supervisor now selects only [events-once](mic.md) and the checker rejects the old header. The probe cannot see all kernel errors. Continue to monitor the kernel independently and stop at any CPLD, input or I²C error.
+
+### One quiet run on the former USB bench
+
+This procedure covers only `quiet`. It does not authorize the run. Before taking the lock, confirm the owner's specific consent for this unit, USB still disconnected, the buttons untouched and the owner available to cut power. Post Start in #1 with the way back below. Use two pinned SSH sessions. Stop before opening the input if any prerequisite cannot be checked.
+
+1. Match the booted image to the reviewed gpio-amzncpld driver and device tree using the build records. Confirm the CPLD is cpld45575. Check the same normal committed A boot with zero failures, sequence 7, read-only UBI, available RAM, service PIDs and system mounts before and under the lock.
+2. Check event0 in sysfs and the device node. Require gpio-keys, physical path gpio-keys/input0, matching device numbers and no user process holding the node. Save Handlers from /proc/bus/input/devices and CONFIG_VT from /proc/config.gz. A kernel keyboard handler can already hold the device. With kbd present, report a cached observation only. Without an existing holder, opening can read four CPLD lines over I²C. A stray interrupt can cause a CPLD acknowledgement.
+3. Under the owned lock use a new private directory with mode 0700 on executable /run tmpfs. Check both executable hashes on the unit. Save the boot ID, CPLD and gpio-keys interrupt counters across CPUs and a full kernel log baseline. Check the device identity and numbers again immediately before launching the supervisor once.
+4. Monitor at one-second intervals. Compare the entire kernel log after the baseline marker. A lost marker, missing monitor reading, changed boot ID, increased interrupt count or new relevant message ends the test. Include I²C, CPLD, gpio-keys, failed to get gpio state, failed to clear irq, hung tasks, oops and watchdog messages. A failed GPIO read can leave a plausible cached level even when the probe exits successfully.
+5. For an early stop verify the supervisor and child executable paths, the child's parent PID, lock ownership and absence of a reap message. Send TERM to the verified supervisor so its five-second escalation applies. Never signal after reap. Treat status 125 or missing reap as stuck. Check the kernel log and counters again at least ten seconds after reap. Require an unchanged boot, services, mounts and counters, no surviving probe or helper, clean kernel log and the full log check below.
+6. Keep private verified copies off the unit of stdout, stderr, status, kernel log and before/after state before removing only the named files and directory. Release only the owned lock after checks. Report Done in #1. Status 4 is inconclusive. Record any anomaly and do not retry.
+
+The way back after a clean reap is removal of the temporary files. No persistent installation is involved. If stuck or disconnected, leave the files and lock, keep an explicit hold in #1 and notify the owner. Never unbind, write the CPLD, press a button to clear an error or reboot remotely. The owner may need to cut power. A watchdog or panic may reset the unit automatically and erase the tmpfs lock. A new boot ends the trial. If reachable, check the slot, failure count and sequence read-only and report them.
 
 ### Checking the log
 
-`micprobe` exits 0 when every read failed, so its status alone proves nothing. `tools/mute-log-check.py` runs on the host, on a copy of the log, and never touches a device:
+A clean probe exit does not check the number or spacing of presses. `tools/mute-log-check.py` runs on the host, on a copy of the log, and never touches a device:
 
 ```
 ./bench-supervise-mute quiet > mute.log 2> mute.err; echo $? > mute.rc
@@ -117,7 +137,7 @@ python3 tools/mute-log-check.py quiet mute.log --exit-code "$(cat mute.rc)" --st
 
 It fails, and exits 1, unless all of this holds:
 
-- the exit status is 0 (124 is the supervisor's deadline) and the log has the exact header `input=/dev/input/event0 polarity=unverified source=events state=kernel-cache`, the exact last line `opens=1 failures=0` and no other line than `edge` and `sample` lines;
+- the exit status is 0 (124 is the supervisor's deadline) and the log has the exact header `input=/dev/input/event0 polarity=unverified source=events-once state=kernel-cache`, the exact last line `opens=1 failures=0` and no other line than `edge` and `sample` lines;
 - there are 50 (`quiet`) or 300 (`presses`) samples, numbered 0, 1, 2 and so on in order, each edge line directly before the sample line with its number;
 - every sample reads `readings=[Unknown]`, `raw=0` or `raw=1`, `name=gpio-keys`, and the status `verifying` for sample 0 and `polarity-unverified` for every other one. Every other status fails: `ok`, `changed`, `events-lost`, `event-flood`, `bad-sequence`, `bad-timestamp`, `state-mismatch`, `partial-read`, `identity-changed` and every open, read or query failure (`open-failed:…`, `read-failed:…`, `query-failed:…`);
 - the raw value of a sample is the level after the edges up to and including that sample, and every edge changes the level;
@@ -141,5 +161,7 @@ The check says which raw levels were seen and when they changed. It makes no cla
 It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; for the fixed build that it starts the agent with exactly its arguments and a lifetime of 300 s; for the mute build everything under "Mute build"; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
 
 `tools/mute_log_check_test.py` (stdlib `unittest`, 47 tests) covers the log check with simulated outputs: both quiet levels, presses in both directions at their limits, the exit statuses, a log of failed reads with exit status 0, every status but the expected two, other headers and last lines, wrong counts and numbering, readings and names, edges out of place, the stderr check and the command line. Thirteen conditions of the check (the exit status, the footer, the readings, the name, the status, the numbering, the level rules, the head and tail limits and the two-edge rule) were switched off one at a time in a copy, and a test failed every time.
+
+On 20 December 2026 both ARM64 programs ran under QEMU user emulation on an HP host without /dev/input, with a shell wrapper invoking QEMU for the probe. Each mode emitted one failed sample, zero successful opens and one failure. The supervisor reaped the child and returned 4. The checker rejected both logs. No switch was exercised.
 
 The aarch64 mute build was also run under `qemu-aarch64` with a shell script as `./micprobe`: the script got exactly the fixed arguments of `quiet`, and a wrong argument ended with 125. The aarch64 build was also run under `qemu-aarch64` with the aarch64 agent behind a wrapper script: the agent listened, TERM to it ended it with status 0, and killing the helper ended the agent.
