@@ -4,6 +4,7 @@ export PATH=/usr/sbin:/sbin:/bin
 
 DATA=/mnt/data
 NEWROOT=/newroot
+IDENTITY=$NEWROOT/etc/opendot/running-system
 MANIFEST=/etc/opendot/system.manifest
 CHOSEN=/sys/firmware/devicetree/base/chosen
 BLOCK_BYTES=4096
@@ -120,6 +121,17 @@ verify_system() {
 	log "$SYSTEM_VOLUME matches the system manifest, SHA-256 $sha256"
 }
 
+publish_identity() {
+	mkdir -p "${IDENTITY%/*}" &&
+		rm -rf "$IDENTITY" "$IDENTITY.new" &&
+		read -r boot_id < /proc/sys/kernel/random/boot_id &&
+		[ "${#boot_id}" -eq 36 ] &&
+		printf 'format 1\nboot-id %s\nslot %s\nslot-policy %s\nbytes %s\nsha256 %s\n' \
+			"$boot_id" "$slot" "$policy" "$bytes" "$sha256" > "$IDENTITY.new" &&
+		chmod 0444 "$IDENTITY.new" &&
+		mv "$IDENTITY.new" "$IDENTITY"
+}
+
 /sbin/opendot-watchdogd || fail "watchdog supervisor did not start"
 
 read_manifest
@@ -187,6 +199,11 @@ umask 022
 [ -s "$NEWROOT/root/.ssh/authorized_keys" ] || fail "no SSH authorized_keys"
 
 rm -f "$NEWROOT/run/opendot/reachable"
+
+publish_identity 2> /dev/kmsg || {
+	rm -rf "$IDENTITY" "$IDENTITY.new"
+	log "the identity of $SYSTEM_VOLUME was not published, this boot cannot be confirmed"
+}
 
 mount --move /proc "$NEWROOT/proc"
 mount --move /sys "$NEWROOT/sys"

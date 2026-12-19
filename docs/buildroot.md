@@ -73,7 +73,8 @@ The build then lists them in `/etc/opendot-local` and warns; such an image must 
 3. finds the one volume named `system_<slot>`, checks its state and size, makes it a block device with `ubiblock`, checks its SHA-256 against the manifest, and only then mounts the SquashFS read-only under a tmpfs overlay;
 4. mounts `ubi0:userdata` read-only and copies, with `umask 077`, TECHO5's `wpa_supplicant.conf` (`/data/techo5-linux/`, else Fire OS's `/data/misc/wifi/`) to `/etc/wpa_supplicant/` (0600), the keys from `/data/misc/echolocal/ssh/authorized_keys`, `/data/techo5-linux/authorized_keys` and `/data/techo5-linux/ssh/authorized_keys` merged with the image's own into `/root/.ssh/authorized_keys` (0600, folder 0700), TECHO5's Dropbear host key `/data/techo5-linux/dropbear/dropbear_ed25519_host_key` (0600) and TECHO5's kept Wi-Fi address `/data/techo5-linux/wlan-mac`; symbolic links are not followed; then unmounts `userdata`;
 5. resets if there is no Wi-Fi configuration or no `authorized_keys` at all, since the system could not be reached;
-6. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
+6. writes what it verified to `/etc/opendot/running-system` (see "System binding");
+7. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
 
 Any failed step is logged to `/dev/kmsg` and followed by `echo b > /proc/sysrq-trigger` (mounting `/proc` first if it is missing). sysrq `b` is an emergency restart that runs no reboot notifiers, so under mainline U-Boot `reboot-mode-opendot` does not write a clean `OD_STATE` and the failure counts. If the write fails and stage 1 is still running, `/init` exits: the kernel panics (`Attempted to kill init!`) and, with `panic=5`, does the same kind of emergency restart after 5 s. The panic stops every process, the supervisor included, so nothing feeds the watchdog any more, and a running watchdog resets the board within about 32 s even if the restart does nothing. If the write succeeds but the restart does not, it never returns: arm64 `machine_restart()` stops the other CPUs and spins with interrupts off, so again nothing feeds the watchdog [S]. Stage 1 never calls `reboot -f`: that runs the notifiers and would turn the failure into a clean end (`C0`). `post-image.sh` requires `CONFIG_MAGIC_SYSRQ=y` and `panic=5`. Nothing is written to `/data`. If `userdata` does not mount, the image's own settings (`local/`) are used.
 
@@ -124,6 +125,19 @@ It then reads exactly `bytes` from `/dev/ubiblock0_N` in 4096-byte blocks. Paddi
 
 **Time.** The check runs after `opendot-watchdogd` has set its 30 s timeout and feeds it, so it does not use up U-Boot's 15 s, which end when `mtk_wdt` probes (0.62 s of kernel time on the test unit). It does delay Wi-Fi and SSH, and counts against the 180 s grace period and the 300 s trial deadline. Reading and hashing 6.5 MB on the MT8519 has not been measured; BusyBox 1.37.0 hashes in plain C there (its SHA-256 acceleration is x86 only).
 
+**What userspace learns.** Just before `switch_root`, stage 1 writes `/etc/opendot/running-system` (0444) into the overlay, replacing whatever the image has there:
+
+```
+format 1
+boot-id <boot_id of this boot>
+slot b
+slot-policy uboot
+bytes 6520832
+sha256 <64 hex digits>
+```
+
+The length and the hash are the ones it compared with the volume, not a claim of the image. The file is in `/etc` because the image's `fstab` mounts a new tmpfs over `/run`, and in the tmpfs layer of the overlay, so it is gone after a reset; `boot-id` shows a copy from another boot. If it cannot be written, stage 1 logs it and starts the system without the file: the system is verified and must stay reachable, but this boot cannot be confirmed or committed. It is not the watchdog's `/run/opendot/reachable` and has no effect on it. It says nothing about the kernel, the initramfs or the DTB; that needs U-Boot ([`bootctl`](bootctl.md), "Identity of the running system").
+
 **What it does not cover.**
 - SquashFS reads from NAND again after the check. Data that changes later (a block that decays, or an attacker on the SPI bus) is not caught by the hash, only by ECC and the decompressor. `dm-verity` would check every read; it needs a hash tree, `CONFIG_DM_VERITY` and a root hash in the same manifest.
 - `userdata` is not signed. Wi-Fi settings, the Dropbear host key and `authorized_keys` come from it after the check, so whoever can write `userdata` can add an SSH key.
@@ -131,7 +145,7 @@ It then reads exactly `bytes` from `/dev/ubiblock0_N` in 4096-byte blocks. Paddi
 - An older `boot_X` and `system_X` pair, correctly signed, still starts; there is no rollback protection here.
 - Every boot reads the whole SquashFS once more. UBI is read-only, so a block with correctable bit flips is reported but never moved. The extra reads are small next to what read-disturb limits usually are, but the limit of this NAND and its bit-flip trend are not known.
 
-**Tests.** `tools/test-rootfs-binding.sh init` runs the real `/init` in a `bwrap` sandbox on files in place of the volumes, with stubs for `mount`, `ubiattach`, `ubiblock`, `switch_root`, `reboot` and the supervisor: both slots, a bad or missing slot or trial flag, a swapped, changed, short or erased system, read errors, volume states (also ones that change during the hash) and manifests. `/init` runs as PID 1 of its own PID namespace and sysrq `b` is a plain file, so every refusal also tests a reset that fails: `/init` must end with nothing mounted from NAND and no `reboot`, and a feeder it started must be gone. The namespace stands in for the kernel panic; the panic and the resets themselves need the board. Each start must hash before the mount. `tools/test-rootfs-binding.sh build` tests the three build scripts. `REAL_SQFS` and `REAL_MANIFEST` put a built pair in place of the synthetic one. The `rootfs-binding` CI job runs both.
+**Tests.** `tools/test-rootfs-binding.sh init` runs the real `/init` in a `bwrap` sandbox on files in place of the volumes, with stubs for `mount`, `ubiattach`, `ubiblock`, `switch_root`, `reboot` and the supervisor: both slots, a bad or missing slot or trial flag, a swapped, changed, short or erased system, read errors, volume states (also ones that change during the hash) and manifests. `/init` runs as PID 1 of its own PID namespace and sysrq `b` is a plain file, so every refusal also tests a reset that fails: `/init` must end with nothing mounted from NAND and no `reboot`, and a feeder it started must be gone. The namespace stands in for the kernel panic; the panic and the resets themselves need the board. Each start must hash before the mount, and a start must leave exactly this boot's `running-system`, also when the image brings its own file or link; a refusal leaves none. `tools/test-rootfs-binding.sh build` tests the three build scripts. `REAL_SQFS` and `REAL_MANIFEST` put a built pair in place of the synthetic one. The `rootfs-binding` CI job runs both.
 
 **Read-only UBI.** With `ubi0` read-only in the DTB, the MTD partition has no `MTD_WRITEABLE` flag and UBI attaches in read-only mode, so neither OpenDot nor a bug in the new kernel's UBI, UBIFS or SPI-NAND code can change TECHO5's volumes: UBI does no wear-levelling, scrubbing or erasing and UBIFS does no journal replay to flash. `ubiblock` and a read-only SquashFS work on top of that, and UBIFS mounts read-only. The cost: UBI cannot move data off a block with correctable bit flips, and an unclean `userdata` is mounted from its in-memory replay only.
 
