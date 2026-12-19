@@ -15,7 +15,8 @@ use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
 use bootctl::txn::{self, ImageEvidence, LocalHealth, Proof, TxnError};
 use bootctl::uboot::{self, Inputs, Key, RawRecord};
-use otactl::approved::{Approved, Package};
+use otactl::approved::{Approved, Package, carried};
+use otactl::files;
 use otactl::measure::{CHUNK, fit_path, read_only, system_path};
 use sha2::{Digest, Sha256};
 
@@ -87,7 +88,7 @@ pub trait Transfer {
     fn allowed(&mut self, part: Part, at: u64, most: usize) -> io::Result<usize>;
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
     fn damage(&mut self, part: Part, at: u64, data: &mut [u8]);
-    fn written(&mut self) -> io::Result<()>;
+    fn reached(&mut self, point: &str);
 }
 
 fn sha(data: &[u8]) -> [u8; 32] {
@@ -130,12 +131,19 @@ fn receive(
         .map_err(|_| format!("{name}-not-written").into())
 }
 
+pub struct Trust<'a> {
+    pub controller: &'a VerifyingKey,
+    pub approver: &'a VerifyingKey,
+    pub approved: &'a [u8],
+}
+
 pub struct Device {
     dir: PathBuf,
     volumes: Volumes,
     store: FileStore,
     key: SigningKey,
     controller: VerifyingKey,
+    approver: VerifyingKey,
     confirmer: Confirmer,
     bench: Bench,
     reg: u32,
@@ -150,8 +158,18 @@ pub struct Device {
     time: (Instant, Instant),
 }
 
-fn approved(dir: &Path) -> Result<Approved, Failure> {
-    Ok(Approved::load(&dir.join("approved"))?)
+fn public_key(dir: &Path, name: &str) -> Result<VerifyingKey, Failure> {
+    let bytes = unhex(&fs::read_to_string(dir.join(name))?).ok_or("bad public key")?;
+    Ok(VerifyingKey::from_bytes(&bytes).map_err(|_| "bad public key")?)
+}
+
+fn stored(dir: &Path) -> Result<Vec<u8>, Failure> {
+    Ok(carried(&dir.join("approved"))?.ok_or("no approved builds")?)
+}
+
+fn approved(dir: &Path, approver: &VerifyingKey) -> Result<Approved, Failure> {
+    Ok(Approved::open(approver, &stored(dir)?)
+        .map_err(|e| format!("the stored approval is {e}"))?)
 }
 
 fn behaviour(dir: &Path, build: &BuildIdentity) -> Result<Behaviour, Failure> {
@@ -188,11 +206,12 @@ fn uuid(id: &BootId) -> String {
 
 fn choose(
     dir: &Path,
+    approver: &VerifyingKey,
     volumes: &Volumes,
     store: &mut FileStore,
     reg: u32,
 ) -> Result<(BootInfo, u32), Failure> {
-    let approved = approved(dir)?;
+    let approved = approved(dir, approver)?;
     store.reattach()?;
     let snap = faults::under(dir, Stage::Boot, store, Snapshot::load)?;
     if snap.power_lost() {
@@ -212,7 +231,11 @@ fn choose(
                 max_fail: r.max_fail,
             }),
         },
-        |s| volumes.read_back(s).is_ok_and(|p| approved.holds(&p)),
+        |s| {
+            volumes
+                .read_back(s)
+                .is_ok_and(|p| approved.builds.holds(&p))
+        },
     );
     let info = decision.boot_info().ok_or("U-Boot stopped")?;
     Ok((info, decision.reg))
@@ -221,19 +244,32 @@ fn choose(
 impl Device {
     pub fn create(
         dir: &Path,
-        controller: &VerifyingKey,
-        approved: &str,
+        trust: &Trust,
         behaviours: &str,
         builds: &Path,
         first: &Package,
     ) -> Result<VerifyingKey, Failure> {
+        if trust.approver == trust.controller {
+            return Err("the controller's key cannot approve builds".into());
+        }
+        if !Approved::open(trust.approver, trust.approved)?
+            .builds
+            .holds(first)
+        {
+            return Err("the first build is not approved".into());
+        }
         fs::create_dir(dir)?;
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|_| "no randomness")?;
-        otactl::files::create(&dir.join("device.key"), hex(&seed).as_bytes())?;
-        fs::write(dir.join("controller.pub"), hex(&controller.to_bytes()))?;
+        files::create(&dir.join("device.key"), hex(&seed).as_bytes())?;
+        for (name, key) in [
+            ("controller.pub", trust.controller),
+            ("approver.pub", trust.approver),
+        ] {
+            files::create(&dir.join(name), hex(&key.to_bytes()).as_bytes())?;
+        }
+        files::create(&dir.join("approved"), trust.approved)?;
         fs::write(dir.join("boots"), "0")?;
-        fs::write(dir.join("approved"), approved)?;
         fs::write(dir.join("behaviours"), behaviours)?;
         let volumes = Volumes::create(&dir.join("volumes"))?;
         for (part, path) in [
@@ -277,13 +313,11 @@ impl Device {
         let key = SigningKey::from_bytes(
             &unhex(&fs::read_to_string(dir.join("device.key"))?).ok_or("bad device key")?,
         );
-        let controller = VerifyingKey::from_bytes(
-            &unhex(&fs::read_to_string(dir.join("controller.pub"))?).ok_or("bad controller key")?,
-        )
-        .map_err(|_| "bad controller key")?;
+        let controller = public_key(dir, "controller.pub")?;
+        let approver = public_key(dir, "approver.pub")?;
         let boots: u32 = fs::read_to_string(dir.join("boots"))?.parse()?;
         let volumes = Volumes::open(&dir.join("volumes"))?;
-        let (boot, reg) = choose(dir, &volumes, &mut store, 0)?;
+        let (boot, reg) = choose(dir, &approver, &volumes, &mut store, 0)?;
         let build = volumes.read_back(boot.slot)?.identity;
         let mut device = Device {
             dir: dir.to_owned(),
@@ -293,6 +327,7 @@ impl Device {
             key,
             controller,
             bench,
+            approver,
             reg,
             boots,
             boot,
@@ -444,7 +479,13 @@ impl Device {
 
     fn restart(&mut self) -> Result<(), Failure> {
         self.release()?;
-        let (boot, reg) = choose(&self.dir, &self.volumes, &mut self.store, self.reg)?;
+        let (boot, reg) = choose(
+            &self.dir,
+            &self.approver,
+            &self.volumes,
+            &mut self.store,
+            self.reg,
+        )?;
         self.booted(boot, reg)
     }
 
@@ -579,6 +620,48 @@ impl Device {
         }
     }
 
+    fn approved(&self) -> Result<Approved, Failure> {
+        approved(&self.dir, &self.approver)
+    }
+
+    pub fn approve(&mut self, list: &[u8], transfer: &mut dyn Transfer) -> Result<u64, Failure> {
+        let path = self.dir.join("approved");
+        let offered = Approved::open(&self.approver, list).map_err(|e| format!("approval-{e}"))?;
+        let held = self.approved()?;
+        let not_stored = |_| "approval-not-stored";
+        if offered.sequence < held.sequence {
+            return Err("approval-older".into());
+        }
+        if offered.sequence == held.sequence {
+            if stored(&self.dir)? != list {
+                return Err("approval-conflicts".into());
+            }
+            files::sync_parent(&path).map_err(not_stored)?;
+            return Ok(held.sequence);
+        }
+        let running = offered.builds.by_fit(&self.build.fit_sha256);
+        if running.is_none_or(|p| p.identity != self.build) {
+            return Err("approval-drops-the-running-build".into());
+        }
+        let other = self.boot.slot.other();
+        let bootable = Snapshot::load(&mut self.store)
+            .newest()
+            .is_none_or(|r| r.is_bootable(other));
+        if bootable
+            && let Ok(pair) = self.volumes.read_back(other)
+            && held.builds.holds(&pair)
+            && !offered.builds.holds(&pair)
+        {
+            return Err("approval-drops-the-retained-build".into());
+        }
+        transfer.reached("approval-checked");
+        let new = files::stage(&path, list).map_err(not_stored)?;
+        transfer.reached("approval-written");
+        files::publish(&new, &path).map_err(not_stored)?;
+        transfer.reached("approval-stored");
+        Ok(offered.sequence)
+    }
+
     pub fn install(
         &mut self,
         from: &BootId,
@@ -587,7 +670,7 @@ impl Device {
         transfer: &mut dyn Transfer,
     ) -> Result<u32, Failure> {
         self.same_boot(from)?;
-        if !approved(&self.dir)?.holds(package) {
+        if !self.approved()?.builds.holds(package) {
             return Err("not-approved".into());
         }
         self.settle()?;
@@ -620,13 +703,14 @@ impl Device {
             Ok(_) => return Err("too-long".into()),
             Err(_) => return Err("not-closed".into()),
         }
-        transfer.written()?;
+        transfer.reached("readback");
         let readback = self.volumes.read_back(slot)?;
         if readback.fit_bytes != package.fit_bytes {
             return Err("the-slot-holds-another-length".into());
         }
-        let approved = approved(&self.dir)?;
+        let approved = self.approved()?;
         let bound = approved
+            .builds
             .by_fit(&readback.identity.fit_sha256)
             .ok_or("the-slot-holds-an-unapproved-FIT")?;
         let evidence = ImageEvidence {
@@ -651,7 +735,7 @@ impl Device {
         self.same_boot(from)?;
         self.settle()?;
         let held = self.volumes.read_back(slot)?;
-        if held.identity != *build || !approved(&self.dir)?.holds(&held) {
+        if held.identity != *build || !self.approved()?.builds.holds(&held) {
             return Err("the-slot-holds-another-build".into());
         }
         Ok(

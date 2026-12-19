@@ -15,7 +15,7 @@ pub fn is_request(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
+pub fn sync_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -34,7 +34,7 @@ pub fn create(path: &Path, data: &[u8]) -> io::Result<()> {
     sync_parent(path)
 }
 
-pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn stage(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
     let mut name = path.as_os_str().to_owned();
     name.push(".new");
     let new = PathBuf::from(name);
@@ -46,6 +46,14 @@ pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
         .open(&new)?;
     file.write_all(data)?;
     file.sync_all()?;
-    fs::rename(&new, path)?;
+    Ok(new)
+}
+
+pub fn publish(new: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(new, path)?;
     sync_parent(path)
+}
+
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    publish(&stage(path, data)?, path)
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bootctl::identity::{BuildIdentity, SystemId, hex, unhex};
 use bootctl::slot::Slot;
-use otactl::approved::Package;
+use otactl::approved::{MAX_LIST_BYTES, Package};
 use otactl::link::{READY, next_line, read_line};
 
 use crate::device::{Device, Failure, PowerLost, Transfer, Uncertain};
@@ -104,9 +104,28 @@ impl Transfer for Incoming<'_> {
         }
     }
 
-    fn written(&mut self) -> io::Result<()> {
-        self.stall("readback", 0);
-        Ok(())
+    fn reached(&mut self, point: &str) {
+        self.stall(point, 0);
+    }
+}
+
+fn list(bytes: &str, transfer: &mut Incoming) -> Result<Vec<u8>, Failure> {
+    let bytes: usize = bytes.parse().map_err(|_| MALFORMED)?;
+    if bytes > MAX_LIST_BYTES {
+        return Err("approval-too-long".into());
+    }
+    let mut list = vec![0; bytes + 1];
+    let mut at = 0;
+    loop {
+        match transfer.read(&mut list[at..]) {
+            Ok(0) if at == bytes => {
+                list.truncate(bytes);
+                return Ok(list);
+            }
+            Ok(n) if n > 0 && at + n <= bytes => at += n,
+            Ok(0) | Err(_) => return Err("approval-interrupted".into()),
+            Ok(_) => return Err("approval-too-long".into()),
+        }
     }
 }
 
@@ -119,6 +138,10 @@ fn act(device: &mut Device, line: &str, transfer: &mut Incoming) -> Result<Strin
             let signature: [u8; 64] = unhex(signature).ok_or(MALFORMED)?;
             device.confirm(&signature)?;
             String::new()
+        }
+        ["approve", bytes] => {
+            let list = list(bytes, transfer)?;
+            device.approve(&list, transfer)?.to_string()
         }
         ["install", from, s, ref package @ ..] => {
             let from = unhex(from).ok_or(MALFORMED)?;

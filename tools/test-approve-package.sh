@@ -13,12 +13,36 @@ uboot=$(realpath "$3")
 name=opendot-ota-test
 fit=cannoli-612.itb
 system="system-cannoli-base"
+image=$(sed -n 's/^FIT_IMAGE=//p' "$repo/tools/handover-tools.sh")
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+keys=$(mktemp -d /dev/shm/ota-approve.XXXXXX)
+trap 'rm -rf "$work" "$keys"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 mkdir "$work/out"
 count=0
+
+[ "$(stat -f -c %T "$keys")" = tmpfs ] || { echo "/dev/shm is not a tmpfs" >&2; exit 1; }
+
+openssl_here() {
+	docker run --rm -i --pull=never --network none --read-only --cap-drop ALL \
+		--security-opt no-new-privileges --tmpfs /tmp:size=1m "$@"
+}
+
+raw_public() {
+	openssl_here --entrypoint sh "$image" -euc \
+		'cat >/tmp/k; openssl pkey -in /tmp/k -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d " \n"' <"$1"
+}
+
+umask 077
+for key in approver other; do
+	openssl_here --entrypoint openssl "$image" genpkey -algorithm ed25519 >"$keys/$key.pem"
+done
+openssl_here --entrypoint openssl "$image" genpkey -algorithm x25519 >"$keys/x25519.pem"
+openssl_here --entrypoint openssl "$image" genpkey -algorithm ed25519 -aes256 -pass pass:test >"$keys/locked.pem"
+umask 022
+approver_public=$(raw_public "$keys/approver.pem")
+other_public=$(raw_public "$keys/other.pem")
 
 fresh() {
 	rm -rf "$work/package"
@@ -26,6 +50,9 @@ fresh() {
 	crt=$made/trust/$name.crt
 	want=$(cat "$made/trust/$name.sha256")
 	tools=$uboot
+	approver=$keys/approver.pem
+	public=$approver_public
+	sequence=7
 }
 
 sums() {
@@ -33,7 +60,8 @@ sums() {
 }
 
 approve() {
-	"$repo/tools/approve-package.sh" "$work/package" "$crt" "$want" "$handover" "$tools" "$work/out/approved" >"$work/log" 2>&1
+	"$repo/tools/approve-package.sh" "$work/package" "$crt" "$want" "$approver" "$public" "$sequence" \
+		"$handover" "$tools" "$work/out/approved" >"$work/log" 2>&1
 }
 
 refused() {
@@ -85,6 +113,37 @@ approve || { tail -5 "$work/log" >&2; exit 1; }
 [ "$(sed -n 's/^build \([^ ]*\) .*/\1/p' "$work/out/approved/approved" | tr '\n' ' ')" = "1.0 1.1 " ]
 [ "$(awk '/^build/ { print $6 }' "$work/out/approved/approved" | sort -u | wc -l)" = 2 ]
 echo "ok: the package with two different systems is approved"
+list=$work/out/approved/approved
+[ "$(sed -n 1,2p "$list")" = "opendot-ota-approved 2
+sequence 7" ]
+[ "$(tail -n 1 "$list" | grep -cE '^signature [0-9a-f]{128}$')" = 1 ]
+[ "$(grep -c '^signature' "$list")" = 1 ]
+verify() {
+	openssl_here --env "PUBLIC=$1" --entrypoint python3 "$image" -I -c '
+import os, subprocess, sys
+body, _, signature = sys.stdin.buffer.read().rpartition(b"signature ")
+for name, data in (("m", b"opendot approved builds 1\0" + body), ("s", bytes.fromhex(signature.decode())),
+                   ("k", bytes.fromhex("302a300506032b6570032100" + os.environ["PUBLIC"]))):
+    with open("/tmp/" + name, "wb") as file:
+        file.write(data)
+sys.exit(subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", "/tmp/k",
+                         "-in", "/tmp/m", "-sigfile", "/tmp/s"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode)'
+}
+verify "$approver_public" <"$list"
+if verify "$other_public" <"$list"; then
+	echo "FAIL: the signature verifies with another key" >&2
+	exit 1
+fi
+if sed 's/^sequence 7$/sequence 8/' "$list" | verify "$approver_public"; then
+	echo "FAIL: the signature does not cover the sequence" >&2
+	exit 1
+fi
+grep -qx "approver $approver_public" "$work/out/approved/report"
+if grep -rq "PRIVATE KEY" "$work/out" "$work/log"; then
+	echo "FAIL: the private key was written out" >&2
+	exit 1
+fi
+echo "ok: the list is signed by the approver, with its sequence"
 refused_before=$(sha256sum "$work/out/approved/approved")
 if approve; then
 	echo "FAIL: an existing output was replaced" >&2
@@ -126,6 +185,11 @@ rm -r "$work/package/1.0"
 cp -R "$work/package/1.1" "$work/package/1.2"
 sums
 refused "one FIT under two versions" "two versions have the same FIT"
+
+fresh
+mv "$work/package/1.1" "$work/package/$(printf '%065d' 1)"
+sums
+refused "a version name that no device accepts" "bad version name"
 
 fresh
 edit "$work/package/1.1/$fit" data
@@ -187,7 +251,7 @@ crt=$made/refused/foreign-key/$name.crt
 refused "a foreign certificate" "the certificate has the fingerprint [0-9a-f]*, not the expected"
 want=$(docker run --rm --pull=never --network none --mount "type=bind,src=$crt,dst=/crt,readonly" \
 	--entrypoint sh \
-	"$(sed -n 's/^FIT_IMAGE=//p' "$repo/tools/handover-tools.sh")" -euc \
+	"$image" -euc \
 	"openssl x509 -noout -modulus -in /crt | sed 's/^Modulus=//' | tr 'A-F' 'a-f' | tr -d '\n' | sha256sum | cut -d' ' -f1")
 refused "the package checked with a foreign certificate and its fingerprint" "the signature or a hash of .* does not verify"
 
@@ -203,4 +267,36 @@ printf '#!/bin/sh\nexit 0\n' >"$work/tools/fit_check_sign"
 tools=$work/tools
 refused "another fit_check_sign" "the U-Boot tools are not the known ones"
 
-echo "PASS: 2 accepted states and $count refusals"
+fresh
+public=$other_public
+refused "a key other than the expected approver's" "the approver's key is not the expected Ed25519 key"
+
+fresh
+approver=$keys/x25519.pem
+public=$(raw_public "$approver")
+refused "a key of another kind" "the approver's key is not the expected Ed25519 key"
+
+fresh
+approver=$keys/locked.pem
+refused "a key behind a passphrase" "the approver's key cannot be read"
+
+fresh
+cp "$keys/approver.pem" "$keys/open.pem"
+chmod 640 "$keys/open.pem"
+approver=$keys/open.pem
+refused "an approver's key that others can read" "the approver's key is open to others"
+
+fresh
+cp "$made/trust/$name.crt" "$work/package/approver.pem"
+chmod 600 "$work/package/approver.pem"
+approver=$work/package/approver.pem
+refused "an approver's key from the package itself" "the approver's key comes from the package"
+
+for sequence in 0 01 -1 1x 10000000000000000000; do
+	fresh_sequence=$sequence
+	fresh
+	sequence=$fresh_sequence
+	refused "the sequence $sequence" "the sequence is (not a whole number from 1|too long)"
+done
+
+echo "PASS: 3 accepted states and $count refusals"

@@ -24,13 +24,13 @@ use bootctl::record::Record;
 use bootctl::slot::Slot;
 use bootctl::snapshot::{Copy, Snapshot};
 use otactl::api;
-use otactl::approved::{Approved, Package};
+use otactl::approved::{Approved, Builds, MAX_LIST_BYTES, Package};
 use otactl::journal::Journal;
 use otactl::link::next_line;
 use otactl::measure::{fit_path, system_path};
 use otactl::registry::Registry;
 use otactl::service::{Denied, DeviceStatus, Progress, Service, Settings};
-use otasim::device::Behaviour;
+use otasim::device::{Behaviour, Device, Trust};
 use otasim::volumes::Part;
 use otasim::{conditions, lab, server};
 
@@ -41,6 +41,20 @@ const BUILDS: [(&str, Behaviour); 5] = [
     ("sick", Behaviour::Unhealthy),
     ("crash", Behaviour::Crashing),
 ];
+
+fn approver() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+
+fn subset(builds: &Builds, versions: &[&str]) -> Builds {
+    let mut some = Builds::default();
+    for version in versions {
+        let line = builds.version(version).unwrap().to_string();
+        let fields: Vec<&str> = line.split(' ').collect();
+        some.add(&fields[1..]).unwrap();
+    }
+    some
+}
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -65,6 +79,7 @@ fn supervisor() -> &'static Path {
 struct Bench {
     dir: PathBuf,
     boards: PathBuf,
+    all: Builds,
     devices: Vec<(String, Option<Child>)>,
     service: Option<Arc<Service>>,
     workers: Vec<JoinHandle<()>>,
@@ -72,6 +87,10 @@ struct Bench {
 
 impl Bench {
     fn new(names: &[&str]) -> Bench {
+        Bench::knowing(names, &BUILDS.map(|(v, _)| v))
+    }
+
+    fn knowing(names: &[&str], known: &[&str]) -> Bench {
         let dir = env::temp_dir().join(format!("ota-{}-{}", std::process::id(), id()));
         fs::create_dir(&dir).unwrap();
         let boards = Path::new("/dev/shm").join(dir.file_name().unwrap());
@@ -79,13 +98,25 @@ impl Bench {
         Ledger::create(&dir.join("ledger")).unwrap();
         Journal::create(&dir.join("journal")).unwrap();
         let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
-        let approved = lab::make(&dir, &BUILDS.map(|(v, _)| v)).unwrap();
+        let all = lab::make(&dir, &BUILDS.map(|(v, _)| v)).unwrap();
+        let every = lab::sign(&approver(), 1, &all);
+        let trust = Trust {
+            controller: &key,
+            approver: &approver().verifying_key(),
+            approved: &every,
+        };
         let builds = dir.join("builds");
-        let registry = lab::create(&dir, &key, names, &BUILDS, "1.1", &approved, &builds).unwrap();
+        let registry = lab::create(&dir, &trust, names, &BUILDS, "1.1", &builds).unwrap();
         fs::write(dir.join("registry"), registry).unwrap();
+        let list = lab::sign(&approver(), 1, &subset(&all, known));
+        for name in names {
+            fs::write(dir.join(name).join("approved"), &list).unwrap();
+        }
+        fs::write(dir.join("approved"), &list).unwrap();
         let mut bench = Bench {
             dir,
             boards,
+            all,
             devices: names.iter().map(|n| ((*n).to_owned(), None)).collect(),
             service: None,
             workers: Vec::new(),
@@ -104,7 +135,7 @@ impl Bench {
         let settings = Settings {
             idle: Duration::from_millis(60),
             step: Duration::from_millis(15),
-            link_timeout: Duration::from_secs(3),
+            link_timeout: Duration::from_secs(20),
             prepare_limit: Duration::from_secs(5),
         };
         let end = Instant::now() + Duration::from_secs(5);
@@ -222,6 +253,15 @@ impl Bench {
         fs::remove_file(mark).unwrap();
     }
 
+    fn lost(&self, name: &str, op: &str) {
+        let untouched = format!("lose-request {op} 100000");
+        let end = Instant::now() + Duration::from_secs(60);
+        while fs::read_to_string(self.dir.join(name).join("fault")).unwrap() == untouched {
+            assert!(Instant::now() < end, "{:?}", self.status(name));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn release(&self, name: &str) {
         fs::remove_file(self.dir.join(name).join("fault")).unwrap();
     }
@@ -267,14 +307,37 @@ impl Bench {
     }
 
     fn package(&self, version: &str) -> Package {
-        let approved = Approved::load(&self.dir.join("one/approved")).unwrap();
-        approved.version(version).unwrap().package
+        self.all.version(version).unwrap().package
     }
 
     fn files(&self, version: &str) -> [PathBuf; 2] {
         let builds = self.dir.join("builds");
         let package = self.package(version);
         [system_path(&builds, &package), fit_path(&builds, &package)]
+    }
+
+    fn list(&self, sequence: u64, versions: &[&str]) -> Vec<u8> {
+        lab::sign(&approver(), sequence, &subset(&self.all, versions))
+    }
+
+    fn carry(&self, list: &[u8]) {
+        fs::write(self.dir.join("approved"), list).unwrap();
+    }
+
+    fn held(&self, name: &str) -> Vec<u8> {
+        fs::read(self.dir.join(name).join("approved")).unwrap()
+    }
+
+    fn approve(&self, request: &[u8]) -> Option<String> {
+        let dir = fs::canonicalize(self.dir.join("one")).unwrap();
+        let mut stream = UnixStream::connect(server::socket(&dir)).unwrap();
+        let _the_answer_decides = stream.write_all(request);
+        let _closed_by_the_device = stream.shutdown(Shutdown::Write);
+        next_line(&mut BufReader::new(stream)).ok()
+    }
+
+    fn offer(&self, list: &[u8]) -> Option<String> {
+        self.approve(&[format!("approve {}\n", list.len()).as_bytes(), list].concat())
     }
 
     fn raw(&self, package: &str, slot: Slot, parts: &[&[u8]]) -> Vec<String> {
@@ -519,11 +582,12 @@ fn every_lost_message_is_survived() {
 fn a_controller_restart_resumes_the_same_job() {
     let mut b = Bench::new(&["one"]);
     for (op, version) in [("try", "1.1"), ("confirm", "1.2"), ("statement", "1.1")] {
-        b.fault("one", &format!("lose-request {op} 4"));
+        b.fault("one", &format!("lose-request {op} 100000"));
         let r = id();
         b.service().install(&r, "one", version).unwrap();
-        thread::sleep(Duration::from_millis(30));
+        b.lost("one", op);
         b.stop();
+        b.fault("one", &format!("lose-request {op} 2"));
         b.start();
         assert_eq!(b.service().install(&r, "one", version), Ok(()));
         assert_eq!(b.finish(&r), None, "{op}");
@@ -845,4 +909,296 @@ fn damaged_state_and_a_registry_without_an_open_build_are_refused() {
         fs::write(&path, &good).unwrap();
     }
     assert!(open(&b.dir, &text).is_ok());
+}
+
+#[test]
+fn a_later_approved_build_is_installed_and_rolled_back() {
+    let mut b = Bench::knowing(&["one"], &["1.0"]);
+    let kept = b.pair("one", Slot::A);
+    let record = b.record("one");
+    assert_eq!(b.install("one", "1.1"), some("device_refused:not-approved"));
+    fs::remove_file(b.dir.join("approved")).unwrap();
+    assert_eq!(b.install("one", "1.1"), some("device_refused:not-approved"));
+    assert_eq!(b.record("one"), record);
+    assert_eq!(b.held("one"), b.list(1, &["1.0"]));
+    let list = b.list(2, &["1.0", "1.1"]);
+    b.carry(&list);
+    assert_eq!(b.install("one", "1.1"), None);
+    assert_eq!(b.held("one"), list);
+    assert_eq!(b.pair("one", Slot::A), kept);
+    b.runs("one", "1.1");
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
+    assert_eq!(b.rollback("one"), None);
+    b.power_off("one");
+    b.power_on("one");
+    b.wait("one", "a cold start", |s| {
+        s.seen
+            .is_some_and(|s| s.running.boot().reason != BootReason::Trial)
+    });
+    b.runs("one", "1.1");
+    assert_eq!(b.held("one"), list);
+    let next = b.list(3, &["1.1", "1.2"]);
+    b.carry(&next);
+    assert_eq!(
+        b.install("one", "1.2"),
+        some("device_refused:approval-drops-the-retained-build")
+    );
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
+    assert_eq!(b.held("one"), list);
+}
+
+#[test]
+fn a_list_that_is_not_the_approvers_next_one_changes_nothing() {
+    let b = Bench::knowing(&["one"], &["1.0"]);
+    let held = b.list(5, &["1.0", "1.1"]);
+    assert_eq!(b.offer(&held).unwrap(), "ok 5");
+    assert_eq!(
+        b.install("one", "1.1"),
+        some("device_refused:approval-older")
+    );
+    b.carry(&held);
+    assert_eq!(b.install("one", "1.1"), None);
+    let record = b.record("one");
+    let pairs = [Slot::A, Slot::B].map(|s| b.pair("one", s));
+    let all = BUILDS.map(|(v, _)| v);
+    let next = b.list(6, &all);
+    let flipped = |at: usize| {
+        let mut list = next.clone();
+        list[at] ^= 1;
+        list
+    };
+    let controller = SigningKey::from_bytes(&[7; 32]);
+    let text = String::from_utf8(next.clone()).unwrap();
+    let body = &text[..text.rfind("signature ").unwrap()];
+    let old = String::from_utf8(held.clone()).unwrap();
+    let old_signature = &old[old.rfind("signature ").unwrap()..];
+    let cases = [
+        (lab::sign(&controller, 6, &b.all), "approval-bad-signature"),
+        (flipped(30), "approval-bad-signature"),
+        (flipped(60), "approval-bad-signature"),
+        (
+            format!("{body}{old_signature}").into_bytes(),
+            "approval-bad-signature",
+        ),
+        (
+            text.replace("sequence 6", "sequence 7").into_bytes(),
+            "approval-bad-signature",
+        ),
+        (body.as_bytes().to_vec(), "approval-not-signed"),
+        (Vec::new(), "approval-not-signed"),
+        (next[..next.len() - 1].to_vec(), "approval-not-signed"),
+        ([&next[..], b"\n"].concat(), "approval-not-signed"),
+        (vec![255; 100], "approval-not-signed"),
+        (b.list(4, &all), "approval-older"),
+        (b.list(1, &["1.0"]), "approval-older"),
+        (b.list(5, &all), "approval-conflicts"),
+        (
+            b.list(6, &["1.0", "1.2"]),
+            "approval-drops-the-running-build",
+        ),
+        (
+            b.list(6, &["1.1", "1.2"]),
+            "approval-drops-the-retained-build",
+        ),
+        (b.list(6, &[]), "approval-malformed"),
+        (b.list(0, &all), "approval-malformed"),
+        (vec![b'x'; MAX_LIST_BYTES + 1], "approval-too-long"),
+    ];
+    for (list, why) in &cases {
+        assert_eq!(b.offer(list).unwrap(), format!("refused {why}"));
+        assert_eq!(b.held("one"), held, "{why}");
+    }
+    let claims = |bytes: usize| [format!("approve {bytes}\n").as_bytes(), &next].concat();
+    for (request, why) in [
+        (claims(next.len() + 1), "approval-interrupted"),
+        (claims(next.len() - 1), "approval-too-long"),
+        (b"approve x\n".to_vec(), "malformed"),
+        (b"approve\n".to_vec(), "malformed"),
+    ] {
+        assert_eq!(b.approve(&request).unwrap(), format!("refused {why}"));
+        assert_eq!(b.held("one"), held, "{why}");
+    }
+    assert!(!b.dir.join("one/approved.new").exists());
+    assert_eq!(b.record("one"), record);
+    assert_eq!([Slot::A, Slot::B].map(|s| b.pair("one", s)), pairs);
+    for bad in [vec![b'x'; MAX_LIST_BYTES + 1], next.clone()] {
+        b.carry(&bad);
+        let path = b.dir.join("approved");
+        if bad == next {
+            fs::rename(&path, b.dir.join("aside")).unwrap();
+            symlink(b.dir.join("aside"), &path).unwrap();
+        }
+        assert_eq!(b.install("one", "1.2"), some("approval_not_available"));
+    }
+    assert_eq!(b.status("one").previous.as_deref(), Some("1.0"));
+    assert_eq!(b.offer(&held).unwrap(), "ok 5");
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
+    assert_eq!(b.offer(&next).unwrap(), "ok 6");
+    assert_eq!(b.held("one"), next);
+}
+
+#[test]
+fn a_lost_approval_is_sent_again_and_starts_nothing_by_itself() {
+    let mut b = Bench::knowing(&["one"], &["1.0"]);
+    for (kind, sequence, version) in [("lose-request", 2, "1.1"), ("lose-reply", 3, "1.2")] {
+        let list = b.list(sequence, &["1.0", "1.1", "1.2"]);
+        b.carry(&list);
+        b.fault("one", &format!("{kind} approve 3"));
+        assert_eq!(b.install("one", version), None, "{kind}");
+        assert_eq!(b.held("one"), list);
+        b.runs("one", version);
+    }
+    let before = b.record("one");
+    let list = b.list(4, &BUILDS.map(|(v, _)| v));
+    b.carry(&list);
+    b.fault("one", "lose-reply approve 100000");
+    let r = id();
+    b.service().install(&r, "one", "sick").unwrap();
+    while b.held("one") != list {
+        thread::sleep(Duration::from_millis(5));
+    }
+    b.stop();
+    b.start();
+    assert_eq!(b.finish(&r), some("device_silent"));
+    assert_eq!(b.record("one"), before);
+    assert_eq!(b.status("one").previous.as_deref(), Some("1.1"));
+    assert_eq!(b.outcomes(), [Outcome::Committed; 2]);
+    b.release("one");
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.1");
+}
+
+#[test]
+fn a_kill_around_the_approval_leaves_the_old_or_the_new_list() {
+    let mut b = Bench::knowing(&["one"], &["1.0"]);
+    let old = b.held("one");
+    let new = b.list(2, &["1.0", "1.1"]);
+    b.carry(&new);
+    let pair = b.pair("one", Slot::A);
+    for (point, stored) in [
+        ("approval-checked", false),
+        ("approval-written", false),
+        ("approval-stored", true),
+    ] {
+        for device_dies in [true, false] {
+            fs::write(b.dir.join("one/approved"), &old).unwrap();
+            let record = b.record("one");
+            b.fault("one", &format!("stall {point} 0"));
+            let r = id();
+            b.service().install(&r, "one", "1.1").unwrap();
+            b.stalled("one");
+            assert_eq!(b.offer(&new).unwrap(), "refused busy");
+            let held = if stored { &new } else { &old };
+            assert_eq!(&b.held("one"), held, "{point}");
+            assert_eq!(b.record("one"), record);
+            assert_eq!(b.pair("one", Slot::A), pair);
+            if device_dies {
+                b.power_off("one");
+                assert_eq!(&b.held("one"), held, "{point}");
+                b.release("one");
+                b.power_on("one");
+            } else {
+                b.crash_controller("one");
+            }
+            assert_eq!(b.finish(&r), None, "{point}");
+            assert_eq!(b.held("one"), new);
+            b.runs("one", "1.1");
+            assert_eq!(b.rollback("one"), None);
+            b.runs("one", "1.0");
+        }
+    }
+    b.power_off("one");
+    fs::write(b.dir.join("one/approved.new"), &new[..100]).unwrap();
+    b.power_on("one");
+    b.wait("one", "back", |s| s.reachable);
+    assert_eq!(b.held("one"), new);
+    let next = b.list(3, &["1.0", "1.1", "1.2"]);
+    b.carry(&next);
+    assert_eq!(b.install("one", "1.2"), None);
+    assert_eq!(b.held("one"), next);
+}
+
+#[test]
+fn an_approval_during_a_transfer_waits_and_during_a_trial_keeps_both_pairs() {
+    let b = Bench::new(&["one"]);
+    b.fault("one", "stall fit 2500");
+    let r = id();
+    b.service().install(&r, "one", "1.1").unwrap();
+    b.stalled("one");
+    let held = b.held("one");
+    let next = b.list(2, &["1.0", "1.1"]);
+    assert_eq!(b.offer(&next).unwrap(), "refused busy");
+    assert_eq!(b.held("one"), held);
+    b.fault("one", "lose-request confirm 1000");
+    b.wait("one", "a trial", |s| s.trial_open);
+    let end = Instant::now() + Duration::from_secs(2);
+    while b.offer(&b.list(2, &["1.0"])).unwrap() != "refused approval-drops-the-running-build" {
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(
+        b.offer(&b.list(2, &["1.1"])).unwrap(),
+        "refused approval-drops-the-retained-build"
+    );
+    assert_eq!(b.offer(&next).unwrap(), "ok 2");
+    b.release("one");
+    assert_eq!(b.finish(&r), None);
+    b.runs("one", "1.1");
+}
+
+#[test]
+fn a_device_is_set_up_only_with_a_list_of_a_separate_approver() {
+    let b = Bench::new(&["one"]);
+    let controller = SigningKey::from_bytes(&[7; 32]);
+    let create = |approver: &SigningKey, list: &[u8]| {
+        let trust = Trust {
+            controller: &controller.verifying_key(),
+            approver: &approver.verifying_key(),
+            approved: list,
+        };
+        let home = b.dir.join("new");
+        let first = b.package("1.0");
+        let result = Device::create(&home, &trust, "", &b.dir.join("builds"), &first);
+        (result.map(drop).map_err(|e| e.to_string()), home.exists())
+    };
+    let own = lab::sign(&controller, 1, &b.all);
+    for (key, list, why) in [
+        (
+            &controller,
+            &own,
+            "the controller's key cannot approve builds",
+        ),
+        (&approver(), &own, "bad-signature"),
+        (
+            &approver(),
+            &b.list(1, &["1.1"]),
+            "the first build is not approved",
+        ),
+    ] {
+        assert_eq!(create(key, list), (Err(why.to_owned()), false));
+    }
+    assert_eq!(create(&approver(), &b.list(1, &["1.0"])), (Ok(()), true));
+    let held = Approved::open(&approver().verifying_key(), &b.held("new")).unwrap();
+    assert_eq!(held.sequence, 1);
+}
+
+#[test]
+fn a_damaged_stored_list_is_not_used() {
+    let mut b = Bench::new(&["one"]);
+    b.power_off("one");
+    let mut list = b.held("one");
+    list[40] ^= 1;
+    fs::write(b.dir.join("one/approved"), list).unwrap();
+    let started = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"))
+        .args(["run", b.dir.to_str().unwrap(), "one", "3000"])
+        .output()
+        .unwrap();
+    assert!(!started.status.success());
+    let why = String::from_utf8(started.stderr).unwrap();
+    assert!(
+        why.contains("the stored approval is bad-signature"),
+        "{why}"
+    );
 }

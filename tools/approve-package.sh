@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-if [ $# -ne 6 ] || [ ! -d "$1" ] || [ ! -f "$2" ] || [ ! -d "$5" ]; then
-	echo "usage: $0 PACKAGE_DIR KEY_NAME.crt EXPECTED_MODULUS_SHA256 HANDOVER_REPO UBOOT_TOOLS_DIR NEW_OUTPUT_DIR" >&2
-	echo "The certificate and its expected fingerprint are the trusted input and must not come from PACKAGE_DIR." >&2
+if [ $# -ne 9 ] || [ ! -d "$1" ] || [ ! -f "$2" ] || [ ! -f "$4" ] || [ ! -d "$8" ]; then
+	echo "usage: $0 PACKAGE_DIR KEY_NAME.crt EXPECTED_MODULUS_SHA256 APPROVER_KEY.pem EXPECTED_APPROVER_PUBLIC_KEY SEQUENCE HANDOVER_REPO UBOOT_TOOLS_DIR NEW_OUTPUT_DIR" >&2
+	echo "The certificate, the approver's key and what is expected of them are the trusted input and must not come from PACKAGE_DIR." >&2
 	exit 2
 fi
 repo=$(dirname "$(dirname "$(realpath "$0")")")
@@ -11,10 +11,13 @@ repo=$(dirname "$(dirname "$(realpath "$0")")")
 package=$(realpath "$1")
 crt=$(realpath "$2")
 want=$3
+approver=$(realpath "$4")
+public=$5
+sequence=$6
 cpu=${OPENDOT_CPU:-0}
-[ ! -e "$6" ] && [ ! -L "$6" ] || fail "$6 exists"
-parent=$(realpath "$(dirname "$6")")
-out=$parent/$(basename "$6")
+[ ! -e "$9" ] && [ ! -L "$9" ] || fail "$9 exists"
+parent=$(realpath "$(dirname "$9")")
+out=$parent/$(basename "$9")
 
 case $crt in
 "$package"/*) fail "the certificate comes from the package it should verify" ;;
@@ -27,6 +30,21 @@ case $want in
 *[!0-9a-f]*) fail "the expected fingerprint is not lowercase hex" ;;
 esac
 [ ${#want} -eq 64 ] || fail "the expected fingerprint is not 64 hex digits"
+case $approver in
+"$package"/*) fail "the approver's key comes from the package it should approve" ;;
+esac
+case $(stat -c %a "$approver") in
+400 | 600) ;;
+*) fail "the approver's key is open to others, its mode must be 400 or 600" ;;
+esac
+case $public in
+*[!0-9a-f]*) fail "the expected approver's public key is not lowercase hex" ;;
+esac
+[ ${#public} -eq 64 ] || fail "the expected approver's public key is not 64 hex digits"
+case $sequence in
+'' | 0* | *[!0-9]*) fail "the sequence is not a whole number from 1" ;;
+esac
+[ ${#sequence} -le 19 ] || fail "the sequence is too long"
 
 work=$(mktemp -d)
 stage=
@@ -36,7 +54,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
-handover_tools "$4" "$5" "$work"
+handover_tools "$7" "$8" "$work"
 stage=$(mktemp -d "$parent/.approve.XXXXXX")
 
 docker run --rm -i --init --pull=never --network none --read-only \
@@ -46,7 +64,8 @@ docker run --rm -i --init --pull=never --network none --read-only \
 	--mount "type=bind,src=$package,dst=/package,readonly" \
 	--mount "type=bind,src=$crt,dst=/trust/$name.crt,readonly" \
 	--mount "type=bind,src=$stage,dst=/out" \
-	--env "COMMIT=$TOOLS_COMMIT" --env "NAME=$name" --env "WANT=$want" --env PYTHONDONTWRITEBYTECODE=1 \
+	--env "COMMIT=$TOOLS_COMMIT" --env "NAME=$name" --env "WANT=$want" \
+	--env "SEQUENCE=$sequence" --env PYTHONDONTWRITEBYTECODE=1 \
 	--entrypoint nice "$FIT_IMAGE" -n 19 taskset -c "$cpu" sh -eu <<'CHECK' || fail "nothing was approved"
 refuse() {
 	echo "refused: $*" >&2
@@ -82,6 +101,7 @@ for version in $versions; do
 	case $version in
 	[!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) refuse "bad version name" ;;
 	esac
+	[ ${#version} -le 64 ] || refuse "bad version name"
 	for file in ORIGIN cannoli-612-Image cannoli-612.itb mt8519-amazon-cannoli-ro.dtb \
 		system-cannoli-base.manifest system-cannoli-base.sqfs; do
 		echo "./$version/$file"
@@ -111,7 +131,7 @@ signature() {
 }
 
 mkdir /out/builds
-echo "opendot-ota-approved 1" >/tmp/approved
+printf 'opendot-ota-approved 2\nsequence %s\n' "$SEQUENCE" >/tmp/approved
 fits=
 for version in $versions; do
 	fit=$version/cannoli-612.itb
@@ -140,6 +160,7 @@ for file in *; do
 	[ "$(sha "$file")" = "${file%.*}" ] || refuse "$file changed"
 done
 rm -r "$snapshot"
+[ "$(stat -c %s /tmp/approved)" -le 16000 ] || refuse "the list of builds is too long"
 {
 	echo "key $NAME $WANT"
 	echo "tools $COMMIT"
@@ -148,7 +169,39 @@ rm -r "$snapshot"
 cp /tmp/approved /out/approved
 CHECK
 
-sync "$stage/approved" "$stage/builds"/* "$stage"
+signature=$(docker run --rm -i --init --pull=never --network none --read-only \
+	--cap-drop ALL --security-opt no-new-privileges \
+	--tmpfs /tmp:size=1m \
+	--mount "type=bind,src=$approver,dst=/approver.pem,readonly" \
+	--mount "type=bind,src=$stage/approved,dst=/approved,readonly" \
+	--env "PUBLIC=$public" \
+	--entrypoint nice "$FIT_IMAGE" -n 19 taskset -c "$cpu" sh -eu <<'SIGN'
+refuse() {
+	echo "refused: $*" >&2
+	exit 1
+}
+
+openssl pkey -in /approver.pem -passin pass: -pubout -outform DER -out /tmp/public.der 2>/dev/null ||
+	refuse "the approver's key cannot be read"
+[ "$(od -An -v -tx1 /tmp/public.der | tr -d ' \n')" = "302a300506032b6570032100$PUBLIC" ] ||
+	refuse "the approver's key is not the expected Ed25519 key"
+{
+	printf 'opendot approved builds 1\0'
+	cat /approved
+} >/tmp/message
+openssl pkeyutl -sign -rawin -inkey /approver.pem -passin pass: -in /tmp/message -out /tmp/signature ||
+	refuse "the list was not signed"
+openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey /tmp/public.der \
+	-in /tmp/message -sigfile /tmp/signature >/dev/null || refuse "the signature does not verify"
+od -An -v -tx1 /tmp/signature | tr -d ' \n'
+SIGN
+) || fail "nothing was approved"
+[ ${#signature} -eq 128 ] || fail "the signature has another length"
+echo "signature $signature" >>"$stage/approved"
+echo "approver $public" >>"$stage/report"
+echo "sequence $sequence" >>"$stage/report"
+
+sync "$stage/approved" "$stage/report" "$stage/builds"/* "$stage/builds" "$stage"
 mv -nT "$stage" "$out"
 [ ! -d "$stage" ] || fail "$out appeared meanwhile"
 stage=
