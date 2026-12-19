@@ -1,0 +1,178 @@
+#![cfg(unix)]
+
+use micprobe::cpld::{CpldDevice, CpldOpener, Fault, Model};
+use micprobe::cpld_sysfs::{EventNode, SysfsOpener};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const REPORT: &str = "v1 model=cpld45575 reg=0xf1 mask=0x20 raw=1 begin_ns=5 end_ns=9 seq=3\n";
+const INPUT: EventNode = EventNode {
+    major: 13,
+    minor: 65,
+};
+
+struct Tree(PathBuf);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cells(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+impl Tree {
+    fn new() -> Tree {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("micprobe-sysfs-{}-{n}", std::process::id()));
+        let tree = Tree(root);
+        tree.write("bus/i2c/drivers/amzn_cpld/bind", b"");
+        tree.write("bus/i2c/drivers/other/bind", b"");
+        tree.write("bus/spi/uevent", b"");
+        tree.write("devices/i2c-4/4-0008/name", b"cpld45575\n");
+        tree.write("devices/i2c-4/4-0008/mute_diag", REPORT.as_bytes());
+        tree.write("firmware/cpld/phandle", &cells(&[7]));
+        tree.link("bus/i2c", "devices/i2c-4/4-0008/subsystem");
+        tree.link("bus/i2c/drivers/amzn_cpld", "devices/i2c-4/4-0008/driver");
+        tree.link("firmware/cpld", "devices/i2c-4/4-0008/of_node");
+        tree.link("devices/i2c-4/4-0008", "bus/i2c/devices/4-0008");
+        tree.key("button@3", 1, 248, &[7, 3, 1]);
+        tree.key("button@4", 5, 14, &[7, 4, 1]);
+        tree.write("devices/keys/input/input1/event1/dev", b"13:65\n");
+        tree.link("devices/keys", "devices/keys/input/input1/device");
+        tree.link(
+            "devices/keys/input/input1",
+            "devices/keys/input/input1/event1/device",
+        );
+        tree.link("firmware/keys", "devices/keys/of_node");
+        tree.link("devices/keys/input/input1/event1", "dev/char/13:65");
+        tree
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, data: &[u8]) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn link(&self, target: &str, name: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        symlink(self.path(target), path).unwrap();
+    }
+
+    fn key(&self, name: &str, kind: u32, code: u32, gpios: &[u32]) {
+        let at = |leaf: &str| format!("firmware/keys/{name}/{leaf}");
+        self.write(&at("linux,input-type"), &cells(&[kind]));
+        self.write(&at("linux,code"), &cells(&[code]));
+        self.write(&at("gpios"), &cells(gpios));
+    }
+
+    fn opener(&self) -> SysfsOpener {
+        SysfsOpener {
+            sys: self.0.clone(),
+            device: self.path("bus/i2c/devices/4-0008"),
+            input: INPUT,
+            is_sysfs: |_| Ok(true),
+        }
+    }
+
+    fn fault(&self) -> Fault {
+        self.opener().open().unwrap().identity().unwrap_err()
+    }
+}
+
+#[test]
+fn the_cpld_is_identified_by_driver_model_and_wiring() {
+    let tree = Tree::new();
+    let mut dev = tree.opener().open().unwrap();
+    let id = dev.identity().unwrap();
+    assert_eq!(
+        (id.model, id.phandle, id.active_low),
+        (Model::Cpld45575, 7, true)
+    );
+    assert!(Path::new(&id.path).ends_with("devices/i2c-4/4-0008"));
+    for _ in 0..2 {
+        let mut buf = [0; 256];
+        let n = dev.read_report(&mut buf).unwrap();
+        assert_eq!(&buf[..n], REPORT.as_bytes());
+    }
+    tree.write("devices/i2c-4/4-0008/name", b"cpld45165\n");
+    tree.key("button@4", 5, 14, &[7, 4, 0]);
+    let id = tree.opener().open().unwrap().identity().unwrap();
+    assert_eq!((id.model, id.active_low), (Model::Cpld45165, false));
+}
+
+#[test]
+fn anything_that_is_not_the_wired_cpld_is_refused() {
+    type Damage = fn(&Tree);
+    let cases: [(Damage, Fault); 9] = [
+        (
+            |t| t.write("devices/i2c-4/4-0008/name", b"cpld1\n"),
+            Fault::UnknownModel,
+        ),
+        (
+            |t| t.link("bus/i2c/drivers/other", "devices/i2c-4/4-0008/driver"),
+            Fault::NotTheCpld,
+        ),
+        (
+            |t| t.link("bus/spi", "devices/i2c-4/4-0008/subsystem"),
+            Fault::NotTheCpld,
+        ),
+        (|t| t.key("button@4", 5, 14, &[8, 4, 1]), Fault::NotWired),
+        (|t| t.key("button@4", 5, 14, &[7, 6, 1]), Fault::NotWired),
+        (|t| t.key("button@4", 5, 14, &[7, 4]), Fault::NotWired),
+        (|t| t.key("button@4", 5, 13, &[7, 4, 1]), Fault::NotWired),
+        (|t| t.key("button@5", 5, 14, &[7, 4, 1]), Fault::NotWired),
+        (
+            |t| t.write("firmware/cpld/phandle", &[0, 0, 7]),
+            Fault::NotWired,
+        ),
+    ];
+    for (n, (damage, fault)) in cases.into_iter().enumerate() {
+        let tree = Tree::new();
+        damage(&tree);
+        assert_eq!(tree.fault(), fault, "{n}");
+    }
+}
+
+#[test]
+fn a_file_outside_sysfs_or_a_replaced_attribute_is_refused() {
+    let tree = Tree::new();
+    let mut opener = tree.opener();
+    opener.is_sysfs = |_| Ok(false);
+    assert_eq!(
+        opener.open().unwrap().identity().unwrap_err(),
+        Fault::NotSysfs
+    );
+    let mut dev = tree.opener().open().unwrap();
+    let attribute = tree.path("devices/i2c-4/4-0008/mute_diag");
+    fs::rename(&attribute, tree.path("old")).unwrap();
+    fs::write(&attribute, REPORT).unwrap();
+    assert_eq!(dev.identity().unwrap_err(), Fault::Replaced);
+}
+
+#[test]
+fn a_kernel_without_the_diagnostic_fails_to_open() {
+    let tree = Tree::new();
+    fs::remove_file(tree.path("devices/i2c-4/4-0008/mute_diag")).unwrap();
+    let fault = tree.opener().open().err().unwrap();
+    assert_eq!(fault.name(), "open-failed:errno-2");
+}
+
+#[test]
+fn device_numbers_are_split_as_linux_packs_them() {
+    let node = |major, minor| EventNode { major, minor };
+    assert_eq!(EventNode::from_rdev(0x0d41), node(13, 65));
+    assert_eq!(EventNode::from_rdev(0x10_0d00), node(13, 256));
+}
