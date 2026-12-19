@@ -1415,7 +1415,7 @@ E11 watchdog at its maximum; bootm 0x48200000
 
 **Trial boot:**
 - **Reachability deadline.** `R` must be seen within `TRIAL_DEADLINE` = 300 s of boot (`CLOCK_BOOTTIME`). Until then the supervisor feeds on `L` as on any boot. If the deadline passes without a confirmation, it logs `trial not confirmed by 300 s, not feeding` and stops feeding for good; the watchdog resets the board within 30 s, `OD_STATE` is still `Y3`, and U-Boot boots X with reason `trial-failed` and an unchanged `FAIL_COUNT` (E6). Once `R` is seen, the deadline is gone for the rest of the boot and feeding follows `L`. The 180 s grace lies inside the deadline, so the worst case back to X is about 330 s; the kernel's 120 s open timeout plays no part, because stage 1 opens the watchdog first.
-- **Commit** only after `R`. The design's commit is one record update made in the confirmed trial boot itself, while `/chosen` still says `opendot,slot` = Y and `opendot,trial` = 1 (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`. Linux cannot write `cache` yet (no `bootctl`), so on the USB test unit the commit is a flasher session in a later boot. That is the exception: the session is run only when the trial boot's log shows `R` (`confirmed`) and the trial stayed up past the deadline, and the flasher checks that `system_Y` and `boot_Y` still hold the trialed images.
+- **Commit** only after `R`. The design's commit is one record update made in the confirmed trial boot itself, while `/chosen` still says `opendot,slot` = Y and `opendot,trial` = 1 (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`. The Linux side also requires a signed confirmation of exactly this trial and build, which `R` does not replace ([`bootctl`](bootctl.md), "Remote confirmation"). Linux cannot write `cache` yet (`bootctl` has no UBI backend), so on the USB test unit the commit is a flasher session in a later boot. That is the exception: the session is run only when the trial boot's log shows `R` (`confirmed`) and the trial stayed up past the deadline, and the flasher checks that `system_Y` and `boot_Y` still hold the trialed images.
 - **No commit:** an orderly reboot (`C0`, the record still says X), the deadline above, or any abnormal end (`Y3`) brings back X.
 - **Access-point outage during a trial:** no confirmation, so the trial falls back to X. That costs one retry of the update, never the committed slot.
 - **Vol+ (M2)** starts a key trial of Y under OpenDot U-Boot; without a commit it lasts until the next reset. It does not help when the cause is in `userdata` (stage 1 copies the same Wi-Fi settings and keys into either slot). A committed slot that runs but cannot be reached is left to fixing the network, or to USB on the test unit; on `echo1` under the stock loader the case does not arise, because OpenDot never becomes the default there.
@@ -1439,6 +1439,13 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`;
   - `opendot,el = <EL>` and `opendot,cntfrq = <Hz>`, the exception level U-Boot ran at and its `CNTFRQ_EL0` (section 3.11; also in `phase3-ram-linux`).
+  - **Required, not implemented:** `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs. Linux cannot commit a trial without it ([`bootctl`](bootctl.md), "Identity of the running system"). The contract:
+    - 32 raw bytes over the first `fdt_totalsize(fit)` bytes of the copy in RAM that was checked and is booted, taken after E9 accepted it and before `bootm` changes anything; never a second read of `boot_X`;
+    - the FIT keeps all its data inside `fdt_totalsize`; U-Boot refuses one with external data, because the hash would not cover it;
+    - the hash is of the whole FIT, so the configuration that boots must be the one that was verified;
+    - U-Boot writes the property on every NAND boot, replaces one the DTB brings, and stops that boot attempt when it cannot compute or write it. `post-image.sh` should also refuse a DTB with any `opendot,*` property in `/chosen`;
+    - the RAM and diagnostic paths never set it;
+    - it is a measurement. That the FIT is genuine follows only from its signature (PR #24).
 - Watchdog settings such as `nowayout` are kernel config, never boot arguments.
 
 ### 5.7 Failure modes

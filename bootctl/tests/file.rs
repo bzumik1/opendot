@@ -381,10 +381,10 @@ fn apply(step: Step, vol: &mut Volume, c: &Case) -> Result<(), TxnError> {
             let lease = txn::begin_update(vol, &c.boot, target)?;
             txn::mark_installed(vol, &c.boot, lease, &evidence(build(9))).map(drop)
         }
-        Step::Commit => txn::commit_trial(vol, &c.boot, &id, &p, running, 0).map(drop),
+        Step::Commit => common::commit_trial(vol, &c.boot, &id, &p, running, 0).map(drop),
         Step::Adopt => {
             let approval = txn::OperatorApproval { boot_id: id };
-            txn::adopt_running(vol, &c.boot, &id, &approval, &p, running, 0).map(drop)
+            common::adopt_running(vol, &c.boot, &id, &approval, &p, running, 0).map(drop)
         }
     }
 }

@@ -1,4 +1,8 @@
+use std::time::Instant;
+
 use crate::chosen::{BootInfo, BootReason};
+use crate::confirm::RemoteConfirmation;
+use crate::identity::{BootId, BuildIdentity, RunningSystem, SystemId};
 use crate::record::{
     BuildId, FLAG_FALLBACK_ALLOWED, MAX_FAIL_DEFAULT, Record, RecordError, SEQ_FIRST,
 };
@@ -7,16 +11,13 @@ use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
 use crate::store::{IoError, RecordStore};
 
-pub type BootId = [u8; 16];
-pub type Sha256 = [u8; 32];
-
 const NO_BUILD_ID: BuildId = [0; 8];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageCheck {
     FitHash,
     RootfsHash,
-    FitRootfsId,
+    FitSystem,
     ZeroBuildId,
 }
 
@@ -52,6 +53,7 @@ pub enum Refusal {
     Unhealthy(HealthCheck),
     ConfirmationFromAnotherBoot,
     ConfirmationForAnotherSystem,
+    ConfirmationExpired,
     ApprovalFromAnotherBoot,
     AlreadyCommitted,
     NotSlotA,
@@ -117,30 +119,26 @@ impl InactiveSlotLease {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageEvidence {
-    pub manifest_fit_sha256: Sha256,
-    pub manifest_rootfs_sha256: Sha256,
-    pub readback_fit_sha256: Sha256,
-    pub readback_rootfs_sha256: Sha256,
-    pub fit_rootfs_id: BuildId,
+    pub manifest: BuildIdentity,
+    pub readback: BuildIdentity,
+    pub fit_system: SystemId,
 }
 
 impl ImageEvidence {
     pub fn build_id(&self) -> Result<BuildId, ImageCheck> {
-        if self.readback_fit_sha256 != self.manifest_fit_sha256 {
+        if self.readback.fit_sha256 != self.manifest.fit_sha256 {
             return Err(ImageCheck::FitHash);
         }
-        if self.readback_rootfs_sha256 != self.manifest_rootfs_sha256 {
+        if self.readback.system != self.manifest.system {
             return Err(ImageCheck::RootfsHash);
         }
-        let mut id = NO_BUILD_ID;
-        id.copy_from_slice(&self.readback_rootfs_sha256[..8]);
-        if id == NO_BUILD_ID {
+        if !self.readback.is_complete() {
             return Err(ImageCheck::ZeroBuildId);
         }
-        if self.fit_rootfs_id != id {
-            return Err(ImageCheck::FitRootfsId);
+        if self.fit_system != self.readback.system {
+            return Err(ImageCheck::FitSystem);
         }
-        Ok(id)
+        Ok(self.readback.system.build_id())
     }
 }
 
@@ -148,7 +146,7 @@ impl ImageEvidence {
 pub struct TrialRequest {
     slot: Slot,
     seq: u32,
-    build_id: BuildId,
+    build: BuildIdentity,
 }
 
 impl TrialRequest {
@@ -160,33 +158,14 @@ impl TrialRequest {
         self.seq
     }
 
-    pub fn build_id(&self) -> BuildId {
-        self.build_id
+    pub fn build(&self) -> &BuildIdentity {
+        &self.build
     }
 
     pub fn reboot_argument(&self) -> &'static str {
         match self.slot {
             Slot::A => "try-a",
             Slot::B => "try-b",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BootIdentity {
-    pub boot_id: BootId,
-    pub slot: Slot,
-    pub record_seq: u32,
-    pub build_id: BuildId,
-}
-
-impl BootIdentity {
-    pub fn new(boot: &BootInfo, boot_id: &BootId, build_id: BuildId) -> BootIdentity {
-        BootIdentity {
-            boot_id: *boot_id,
-            slot: boot.slot,
-            record_seq: boot.record_seq,
-            build_id,
         }
     }
 }
@@ -219,26 +198,25 @@ impl LocalHealth {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RemoteConfirmation {
-    pub seen: BootIdentity,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Proof {
     pub health: LocalHealth,
     pub remote: RemoteConfirmation,
 }
 
 impl Proof {
-    fn check(&self, running: &BootIdentity) -> Result<(), Refusal> {
-        if self.remote.seen.boot_id != running.boot_id {
+    fn check(&self, running: &RunningSystem, now: Instant) -> Result<(), Refusal> {
+        let seen = self.remote.seen();
+        if seen.boot_id() != running.boot_id() {
             return Err(Refusal::ConfirmationFromAnotherBoot);
         }
-        if self.remote.seen != *running {
+        if seen != running {
             return Err(Refusal::ConfirmationForAnotherSystem);
         }
-        self.health.check(&running.boot_id)
+        if self.remote.expired(now) {
+            return Err(Refusal::ConfirmationExpired);
+        }
+        self.health.check(running.boot_id())
     }
 }
 
@@ -497,7 +475,7 @@ pub fn authorize_trial(
     store: &mut dyn RecordStore,
     boot: &BootInfo,
     target: Slot,
-    build_id: BuildId,
+    build: &BuildIdentity,
 ) -> Result<TrialRequest, TxnError> {
     require_committed_boot(boot)?;
     if target == boot.slot {
@@ -508,29 +486,30 @@ pub fn authorize_trial(
     if !rec.is_bootable(target) {
         return Err(Refusal::TargetNotBootable.into());
     }
-    require_build(&rec, target, build_id)?;
+    require_build(&rec, target, build.system.build_id())?;
     Ok(TrialRequest {
         slot: target,
         seq: rec.seq,
-        build_id,
+        build: *build,
     })
 }
 
 pub fn commit_trial(
     store: &mut dyn RecordStore,
-    boot: &BootInfo,
-    boot_id: &BootId,
+    running: &RunningSystem,
     proof: &Proof,
-    running_build: BuildId,
+    now: Instant,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
+    let boot = running.boot();
+    let running_build = running.build().system.build_id();
     if !boot.trial || boot.reason != BootReason::Trial {
         return Err(Refusal::NotAnUpdateTrial.into());
     }
-    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
+    proof.check(running, now)?;
     let (snap, rec) = writable(store)?;
-    let running = boot.slot;
-    if rec.active == running {
+    let slot = boot.slot;
+    if rec.active == slot {
         return Err(Refusal::AlreadyCommitted.into());
     }
     if rec.seq != boot.record_seq {
@@ -540,13 +519,13 @@ pub fn commit_trial(
         }
         .into());
     }
-    if !rec.is_bootable(running) {
+    if !rec.is_bootable(slot) {
         return Err(Refusal::TargetNotBootable.into());
     }
-    require_build(&rec, running, running_build)?;
+    require_build(&rec, slot, running_build)?;
     let mut next = successor(&rec);
-    next.active = running;
-    next.flags |= running.bootable_flag() | running.other().bootable_flag();
+    next.active = slot;
+    next.flags |= slot.bootable_flag() | slot.other().bootable_flag();
     next.commit_time = commit_time;
     write_record(store, &snap, &next)?;
     Ok(CommitReport { record: next })
@@ -554,26 +533,27 @@ pub fn commit_trial(
 
 pub fn adopt_running(
     store: &mut dyn RecordStore,
-    boot: &BootInfo,
-    boot_id: &BootId,
+    running: &RunningSystem,
     approval: &OperatorApproval,
     proof: &Proof,
-    running_build: BuildId,
+    now: Instant,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
+    let boot = running.boot();
+    let running_build = running.build().system.build_id();
     if boot.trial {
         return Err(Refusal::TrialBoot.into());
     }
     if !matches!(boot.reason, BootReason::Fallback | BootReason::BothFailing) {
         return Err(Refusal::NotInFallback.into());
     }
-    if approval.boot_id != *boot_id {
+    if approval.boot_id != *running.boot_id() {
         return Err(Refusal::ApprovalFromAnotherBoot.into());
     }
-    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
+    proof.check(running, now)?;
     let (snap, rec) = writable(store)?;
-    let running = boot.slot;
-    if rec.active == running {
+    let slot = boot.slot;
+    if rec.active == slot {
         return Err(Refusal::NotInFallback.into());
     }
     if rec.seq != boot.record_seq {
@@ -583,13 +563,13 @@ pub fn adopt_running(
         }
         .into());
     }
-    if !rec.is_bootable(running) {
+    if !rec.is_bootable(slot) {
         return Err(Refusal::TargetNotBootable.into());
     }
-    require_build(&rec, running, running_build)?;
+    require_build(&rec, slot, running_build)?;
     let mut next = successor(&rec);
-    next.active = running;
-    next.flags = running.bootable_flag() | (rec.flags & FLAG_FALLBACK_ALLOWED);
+    next.active = slot;
+    next.flags = slot.bootable_flag() | (rec.flags & FLAG_FALLBACK_ALLOWED);
     next.commit_time = commit_time;
     write_record(store, &snap, &next)?;
     Ok(CommitReport { record: next })
@@ -597,12 +577,13 @@ pub fn adopt_running(
 
 pub fn recreate(
     store: &mut dyn RecordStore,
-    boot: &BootInfo,
-    boot_id: &BootId,
+    running: &RunningSystem,
     proof: &Proof,
-    running_build: BuildId,
+    now: Instant,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
+    let boot = running.boot();
+    let running_build = running.build().system.build_id();
     if boot.trial {
         return Err(Refusal::TrialBoot.into());
     }
@@ -612,7 +593,7 @@ pub fn recreate(
     if boot.slot != Slot::A {
         return Err(Refusal::NotSlotA.into());
     }
-    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
+    proof.check(running, now)?;
     if running_build == NO_BUILD_ID {
         return Err(Refusal::NoBuildId.into());
     }

@@ -246,14 +246,15 @@ fn crash_after_commit_before_reboot_boots_the_new_slot() {
         healthy: true,
     };
     txn::mark_installed(&mut dev.store, &boot, lease, &evidence(build(9))).unwrap();
-    let request = txn::authorize_trial(&mut dev.store, &boot, Slot::B, build(9)).unwrap();
+    let request =
+        txn::authorize_trial(&mut dev.store, &boot, Slot::B, &common::identity(build(9))).unwrap();
     dev.reboot_try(&request);
     let d = dev.boot(Key::None);
     assert!(d.trial);
     let trial = dev.boot.unwrap();
     let id = common::boot_id(dev.boots);
     let c = dev.proof();
-    txn::commit_trial(&mut dev.store, &trial, &id, &c, build(9), 1).unwrap();
+    common::commit_trial(&mut dev.store, &trial, &id, &c, build(9), 1).unwrap();
     dev.crash();
     let d = dev.boot(Key::None);
     assert_eq!(d.slot, Slot::B);
@@ -368,7 +369,7 @@ fn interrupted_adopt_running_leaves_old_or_new() {
     let approval = txn::OperatorApproval { boot_id: id };
     let start = clean.store.ops();
     let c = clean.proof();
-    txn::adopt_running(&mut clean.store, &boot, &id, &approval, &c, build(2), 0).unwrap();
+    common::adopt_running(&mut clean.store, &boot, &id, &approval, &c, build(2), 0).unwrap();
     let n = clean.store.ops() - start;
     let mut effective = 0;
     for at in 0..n {
@@ -377,7 +378,7 @@ fn interrupted_adopt_running_leaves_old_or_new() {
             let base = dev.store.ops();
             dev.store.inject(base + at, fault);
             let c = dev.proof();
-            let r = txn::adopt_running(&mut dev.store, &boot, &id, &approval, &c, build(2), 0);
+            let r = common::adopt_running(&mut dev.store, &boot, &id, &approval, &c, build(2), 0);
             if dev.store.fired > 0 {
                 effective += 1;
             }
@@ -425,14 +426,14 @@ fn interrupted_recreate_leaves_no_record_or_the_new_one() {
     let id = common::boot_id(7);
     let c = common::proof(&no_record, &id, build(1));
     let start = clean.store.ops();
-    txn::recreate(&mut clean.store, &no_record, &id, &c, build(1), 0).unwrap();
+    common::recreate(&mut clean.store, &no_record, &id, &c, build(1), 0).unwrap();
     let n = clean.store.ops() - start;
     for at in 0..n {
         for fault in faults() {
             let (mut dev, _) = fresh_no_record();
             let base = dev.store.ops();
             dev.store.inject(base + at, fault);
-            let r = txn::recreate(&mut dev.store, &no_record, &id, &c, build(1), 0);
+            let r = common::recreate(&mut dev.store, &no_record, &id, &c, build(1), 0);
             dev.store.power_on();
             dev.store.clear_faults();
             let rec = dev.newest();
@@ -441,7 +442,7 @@ fn interrupted_recreate_leaves_no_record_or_the_new_one() {
             }
             match rec {
                 None => {
-                    txn::recreate(&mut dev.store, &no_record, &id, &c, build(1), 0).unwrap();
+                    common::recreate(&mut dev.store, &no_record, &id, &c, build(1), 0).unwrap();
                 }
                 Some(rec) => {
                     assert_eq!(rec.seq, 1);

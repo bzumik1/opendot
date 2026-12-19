@@ -10,7 +10,7 @@ use bootctl::txn::{
     TxnError,
 };
 use bootctl::uboot::{self, Inputs, Key, RawRecord};
-use common::{build, evidence, info, proof, record};
+use common::{build, evidence, identity, info, proof, proof_of, record, running_as};
 
 fn store(seq: u32, active: Slot) -> MemStore {
     let enc = record(seq, active, [build(1), build(2)]).encode().unwrap();
@@ -184,17 +184,26 @@ type Mutation = fn(&mut txn::ImageEvidence);
 #[test]
 fn mark_installed_checks_fit_and_rootfs() {
     let boot = info(Slot::A, BootReason::Normal, 4);
-    let cases: [(Mutation, ImageCheck); 4] = [
-        (|e| e.readback_fit_sha256[3] ^= 1, ImageCheck::FitHash),
+    let cases: [(Mutation, ImageCheck); 7] = [
+        (|e| e.readback.fit_sha256[3] ^= 1, ImageCheck::FitHash),
         (
-            |e| e.readback_rootfs_sha256[31] ^= 1,
+            |e| e.readback.system.sha256[31] ^= 1,
             ImageCheck::RootfsHash,
         ),
-        (|e| e.fit_rootfs_id[0] ^= 1, ImageCheck::FitRootfsId),
+        (|e| e.readback.system.bytes += 4096, ImageCheck::RootfsHash),
+        (|e| e.fit_system.sha256[31] ^= 1, ImageCheck::FitSystem),
+        (|e| e.fit_system.bytes += 4096, ImageCheck::FitSystem),
         (
             |e| {
-                e.readback_rootfs_sha256 = [0; 32];
-                e.manifest_rootfs_sha256 = [0; 32];
+                e.readback.system.sha256 = [0; 32];
+                e.manifest.system.sha256 = [0; 32];
+            },
+            ImageCheck::ZeroBuildId,
+        ),
+        (
+            |e| {
+                e.readback.fit_sha256 = [0; 32];
+                e.manifest.fit_sha256 = [0; 32];
             },
             ImageCheck::ZeroBuildId,
         ),
@@ -245,7 +254,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
     let (mut s, seq) = installed(4);
     let trial = info(Slot::B, BootReason::Trial, seq);
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &info(Slot::B, BootReason::Key, seq),
             &id(1),
@@ -256,7 +265,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         Refusal::NotAnUpdateTrial
     );
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &info(Slot::A, BootReason::Normal, seq),
             &id(1),
@@ -267,7 +276,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         Refusal::NotAnUpdateTrial
     );
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &trial,
             &id(1),
@@ -278,7 +287,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         Refusal::ConfirmationFromAnotherBoot
     );
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &trial,
             &id(1),
@@ -289,7 +298,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         Refusal::BuildMismatch
     );
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &trial,
             &id(1),
@@ -300,7 +309,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         Refusal::NoBuildId
     );
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &info(Slot::B, BootReason::Trial, seq - 1),
             &id(1),
@@ -314,7 +323,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
         }
     );
     assert!(changes(&s).len() == 4);
-    let r = txn::commit_trial(
+    let r = common::commit_trial(
         &mut s,
         &trial,
         &id(1),
@@ -328,7 +337,7 @@ fn commit_requires_a_verified_confirmed_update_trial() {
     assert!(r.record.fallback_allowed());
     assert_eq!(r.record.commit_time, 77);
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &trial,
             &id(1),
@@ -347,7 +356,7 @@ fn commit_refuses_a_trial_of_a_slot_cleared_by_w1() {
     let lease = txn::begin_update(&mut s, &boot, Slot::B).unwrap();
     let trial = info(Slot::B, BootReason::Trial, lease.seq());
     assert_eq!(
-        refused(txn::commit_trial(
+        refused(common::commit_trial(
             &mut s,
             &trial,
             &id(1),
@@ -364,7 +373,7 @@ fn commit_across_seq_wrap_is_chosen_by_uboot() {
     let (mut s, seq) = installed(0xffff_fffc);
     assert_eq!(seq, 0xffff_fffe);
     let trial = info(Slot::B, BootReason::Trial, seq);
-    let r = txn::commit_trial(
+    let r = common::commit_trial(
         &mut s,
         &trial,
         &id(1),
@@ -422,7 +431,7 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
     let fb = info(Slot::B, BootReason::Fallback, 6);
     let ok = OperatorApproval { boot_id: id(3) };
     assert_eq!(
-        refused(txn::adopt_running(
+        refused(common::adopt_running(
             &mut s,
             &info(Slot::A, BootReason::Normal, 6),
             &id(3),
@@ -434,7 +443,7 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
         Refusal::NotInFallback
     );
     assert_eq!(
-        refused(txn::adopt_running(
+        refused(common::adopt_running(
             &mut s,
             &fb,
             &id(3),
@@ -446,7 +455,7 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
         Refusal::ApprovalFromAnotherBoot
     );
     assert_eq!(
-        refused(txn::adopt_running(
+        refused(common::adopt_running(
             &mut s,
             &fb,
             &id(3),
@@ -458,7 +467,7 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
         Refusal::ConfirmationFromAnotherBoot
     );
     assert_eq!(
-        refused(txn::adopt_running(
+        refused(common::adopt_running(
             &mut s,
             &fb,
             &id(3),
@@ -469,7 +478,7 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
         )),
         Refusal::BuildMismatch
     );
-    let r = txn::adopt_running(
+    let r = common::adopt_running(
         &mut s,
         &fb,
         &id(3),
@@ -495,7 +504,7 @@ fn recreate_only_when_both_copies_are_readable_and_invalid() {
     let boot = info(Slot::A, BootReason::NoRecord, 0);
     let mut s = store(6, Slot::A);
     assert_eq!(
-        refused(txn::recreate(
+        refused(common::recreate(
             &mut s,
             &boot,
             &id(1),
@@ -508,7 +517,7 @@ fn recreate_only_when_both_copies_are_readable_and_invalid() {
     let mut s = MemStore::erased();
     s.inject(0, bootctl::mem::Fault::ReadFails);
     assert_eq!(
-        refused(txn::recreate(
+        refused(common::recreate(
             &mut s,
             &boot,
             &id(1),
@@ -520,7 +529,7 @@ fn recreate_only_when_both_copies_are_readable_and_invalid() {
     );
     let mut s = MemStore::erased();
     assert_eq!(
-        refused(txn::recreate(
+        refused(common::recreate(
             &mut s,
             &info(Slot::B, BootReason::Key, 0),
             &id(1),
@@ -531,7 +540,7 @@ fn recreate_only_when_both_copies_are_readable_and_invalid() {
         Refusal::TrialBoot
     );
     assert_eq!(
-        refused(txn::recreate(
+        refused(common::recreate(
             &mut s,
             &boot,
             &id(1),
@@ -541,7 +550,7 @@ fn recreate_only_when_both_copies_are_readable_and_invalid() {
         )),
         Refusal::ConfirmationFromAnotherBoot
     );
-    let r = txn::recreate(
+    let r = common::recreate(
         &mut s,
         &boot,
         &id(1),
@@ -618,16 +627,16 @@ fn a_trial_needs_a_verified_pair_that_names_the_build() {
         let mut s = store(4, x);
         let lease = txn::begin_update(&mut s, &boot, y).unwrap();
         assert_eq!(
-            refused(txn::authorize_trial(&mut s, &boot, y, build(9))),
+            refused(txn::authorize_trial(&mut s, &boot, y, &identity(build(9)))),
             Refusal::TargetNotBootable
         );
         let rec = txn::mark_installed(&mut s, &boot, lease, &evidence(build(9))).unwrap();
         assert_eq!(
-            refused(txn::authorize_trial(&mut s, &boot, y, build(8))),
+            refused(txn::authorize_trial(&mut s, &boot, y, &identity(build(8)))),
             Refusal::BuildMismatch
         );
         assert_eq!(
-            refused(txn::authorize_trial(&mut s, &boot, x, build(9))),
+            refused(txn::authorize_trial(&mut s, &boot, x, &identity(build(9)))),
             Refusal::TargetIsRunning
         );
         assert_eq!(
@@ -635,7 +644,7 @@ fn a_trial_needs_a_verified_pair_that_names_the_build() {
                 &mut s,
                 &info(x, BootReason::BothFailing, 4),
                 y,
-                build(9)
+                &identity(build(9))
             )),
             Refusal::BootReason(BootReason::BothFailing)
         );
@@ -644,7 +653,7 @@ fn a_trial_needs_a_verified_pair_that_names_the_build() {
                 &mut s,
                 &info(x, BootReason::Normal, rec.seq + 1),
                 y,
-                build(9)
+                &identity(build(9))
             )),
             Refusal::RecordOlderThanBoot {
                 at_boot: rec.seq + 1,
@@ -655,14 +664,19 @@ fn a_trial_needs_a_verified_pair_that_names_the_build() {
             let mut half = s.clone();
             half.lebs[lnum] = store(4, x).lebs[0].clone();
             assert_eq!(
-                refused(txn::authorize_trial(&mut half, &boot, y, build(9))),
+                refused(txn::authorize_trial(
+                    &mut half,
+                    &boot,
+                    y,
+                    &identity(build(9))
+                )),
                 Refusal::RecordsDiverge
             );
         }
-        let request = txn::authorize_trial(&mut s, &boot, y, build(9)).unwrap();
+        let request = txn::authorize_trial(&mut s, &boot, y, &identity(build(9))).unwrap();
         assert_eq!(
-            (request.slot(), request.seq(), request.build_id()),
-            (y, rec.seq, build(9))
+            (request.slot(), request.seq(), *request.build()),
+            (y, rec.seq, identity(build(9)))
         );
         assert_eq!(
             request.reboot_argument(),
@@ -671,57 +685,77 @@ fn a_trial_needs_a_verified_pair_that_names_the_build() {
     }
 }
 
-type ProofChange = fn(&mut Proof);
+type HealthChange = fn(&mut txn::LocalHealth);
 
 #[test]
 fn commit_needs_health_and_remote_reach_of_this_trial() {
     let (mut s, seq) = installed(4);
     let trial = info(Slot::B, BootReason::Trial, seq);
-    let good = conf(&trial, 1, build(9));
-    let cases: [(ProofChange, Refusal); 9] = [
+    let cases: [(HealthChange, Refusal); 5] = [
         (
-            |p| p.health.boot_completed = false,
+            |h| h.boot_completed = false,
             Refusal::Unhealthy(HealthCheck::BootCompleted),
         ),
         (
-            |p| p.health.network = false,
+            |h| h.network = false,
             Refusal::Unhealthy(HealthCheck::Network),
         ),
-        (
-            |p| p.health.sshd = false,
-            Refusal::Unhealthy(HealthCheck::Sshd),
-        ),
-        (
-            |p| p.health.agent = false,
-            Refusal::Unhealthy(HealthCheck::Agent),
-        ),
-        (|p| p.health.boot_id = id(2), Refusal::HealthFromAnotherBoot),
-        (
-            |p| p.remote.seen.boot_id = id(2),
-            Refusal::ConfirmationFromAnotherBoot,
-        ),
-        (
-            |p| p.remote.seen.slot = Slot::A,
-            Refusal::ConfirmationForAnotherSystem,
-        ),
-        (
-            |p| p.remote.seen.record_seq -= 1,
-            Refusal::ConfirmationForAnotherSystem,
-        ),
-        (
-            |p| p.remote.seen.build_id = build(1),
-            Refusal::ConfirmationForAnotherSystem,
-        ),
+        (|h| h.sshd = false, Refusal::Unhealthy(HealthCheck::Sshd)),
+        (|h| h.agent = false, Refusal::Unhealthy(HealthCheck::Agent)),
+        (|h| h.boot_id = id(2), Refusal::HealthFromAnotherBoot),
     ];
     s.log.clear();
     for (change, want) in cases {
-        let mut p = good;
-        change(&mut p);
+        let mut p = conf(&trial, 1, build(9));
+        change(&mut p.health);
         assert_eq!(
-            refused(txn::commit_trial(&mut s, &trial, &id(1), &p, build(9), 0)),
+            refused(common::commit_trial(
+                &mut s,
+                &trial,
+                &id(1),
+                &p,
+                build(9),
+                0
+            )),
             want
         );
     }
+
+    let mut another_kernel = identity(build(9));
+    another_kernel.fit_sha256[31] ^= 1;
+    let mut another_tail = identity(build(9));
+    another_tail.system.sha256[31] ^= 1;
+    let mut another_length = identity(build(9));
+    another_length.system.bytes += 4096;
+    let failing = BootInfo {
+        fail_count: 1,
+        ..trial
+    };
+    let good = identity(build(9));
+    for (seen, build_seen) in [
+        (info(Slot::A, BootReason::Trial, seq), good),
+        (info(Slot::B, BootReason::Trial, seq - 1), good),
+        (info(Slot::B, BootReason::Key, seq), good),
+        (failing, good),
+        (trial, another_kernel),
+        (trial, another_tail),
+        (trial, another_length),
+    ] {
+        let mut p = proof_of(&running_as(&seen, &id(1), &build_seen));
+        p.health = common::health(&id(1));
+        assert_eq!(
+            refused(common::commit_trial(
+                &mut s,
+                &trial,
+                &id(1),
+                &p,
+                build(9),
+                0
+            )),
+            Refusal::ConfirmationForAnotherSystem
+        );
+    }
     assert!(s.log.is_empty());
-    txn::commit_trial(&mut s, &trial, &id(1), &good, build(9), 0).unwrap();
+    let good = conf(&trial, 1, build(9));
+    common::commit_trial(&mut s, &trial, &id(1), &good, build(9), 0).unwrap();
 }

@@ -3,17 +3,22 @@
 pub mod oracle;
 pub mod updater;
 
+use std::time::{Duration, Instant};
+
 use bootctl::chosen::{BootInfo, BootReason};
+use bootctl::confirm::{Confirmer, STATEMENT_BYTES, SigningKey};
+use bootctl::identity::{BootId, BuildIdentity, RunningSystem, Sha256, SystemId};
 use bootctl::mem::MemStore;
 use bootctl::record::{self, BuildId, FLAG_FALLBACK_ALLOWED, Record};
 use bootctl::seq;
 use bootctl::slot::Slot;
+use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
 use bootctl::txn::{
-    BootId, BootIdentity, ImageEvidence, LocalHealth, Proof, RemoteConfirmation, Sha256,
-    TrialRequest,
+    self, CommitReport, ImageEvidence, LocalHealth, OperatorApproval, Proof, TrialRequest, TxnError,
 };
 use bootctl::uboot::{self, Action, Decision, Inputs, Key, RawRecord};
+use ed25519_dalek::Signer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
@@ -78,13 +83,21 @@ pub fn sha(build: BuildId) -> Sha256 {
     s
 }
 
+pub fn identity(build: BuildId) -> BuildIdentity {
+    BuildIdentity {
+        fit_sha256: sha(build).map(|b| b ^ 0xa5),
+        system: SystemId {
+            bytes: 73728,
+            sha256: sha(build),
+        },
+    }
+}
+
 pub fn evidence(build: BuildId) -> ImageEvidence {
     ImageEvidence {
-        manifest_fit_sha256: sha(build),
-        manifest_rootfs_sha256: sha(build),
-        readback_fit_sha256: sha(build),
-        readback_rootfs_sha256: sha(build),
-        fit_rootfs_id: build,
+        manifest: identity(build),
+        readback: identity(build),
+        fit_system: identity(build).system,
     }
 }
 
@@ -94,19 +107,153 @@ pub fn boot_id(n: u32) -> BootId {
     id
 }
 
-pub fn proof(boot: &BootInfo, id: &BootId, build: BuildId) -> Proof {
-    Proof {
-        health: LocalHealth {
-            boot_id: *id,
-            boot_completed: true,
-            network: true,
-            sshd: true,
-            agent: true,
+pub fn hex(bytes: &[u8]) -> String {
+    oracle::hex(bytes)
+}
+
+pub fn uuid(id: &BootId) -> String {
+    let h = hex(id);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+pub fn chosen(boot: &BootInfo, fit: &Sha256) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("opendot,slot", format!("{}\0", boot.slot).into_bytes()),
+        (
+            "opendot,boot-reason",
+            format!("{}\0", boot.reason.name()).into_bytes(),
+        ),
+        (
+            "opendot,trial",
+            u32::from(boot.trial).to_be_bytes().to_vec(),
+        ),
+        ("opendot,fail-count", boot.fail_count.to_be_bytes().to_vec()),
+        ("opendot,record-seq", boot.record_seq.to_be_bytes().to_vec()),
+        ("opendot,fit-sha256", fit.to_vec()),
+    ]
+}
+
+pub fn stage1(slot: Slot, id: &BootId, system: &SystemId) -> String {
+    format!(
+        "format 1\nboot-id {}\nslot {slot}\nslot-policy uboot\nbytes {}\nsha256 {}\n",
+        uuid(id),
+        system.bytes,
+        hex(&system.sha256)
+    )
+}
+
+pub fn running_as(boot: &BootInfo, id: &BootId, build: &BuildIdentity) -> RunningSystem {
+    let props = chosen(boot, &build.fit_sha256);
+    RunningSystem::from_parts(
+        |name| {
+            props
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_slice())
         },
-        remote: RemoteConfirmation {
-            seen: BootIdentity::new(boot, id, build),
-        },
+        &format!("{}\n", uuid(id)),
+        &stage1(boot.slot, id, &build.system),
+    )
+    .unwrap()
+}
+
+pub fn running(boot: &BootInfo, id: &BootId, build: BuildId) -> RunningSystem {
+    let mut identity = identity(build);
+    if build == [0; 8] {
+        identity.fit_sha256 = [1; 32];
     }
+    running_as(boot, id, &identity)
+}
+
+pub fn device_key(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+pub fn controller_key() -> SigningKey {
+    SigningKey::from_bytes(&[0xc0; 32])
+}
+
+pub fn confirm_by_hand(key: &SigningKey, signed_statement: &[u8]) -> [u8; 64] {
+    let mut message = b"opendot trial confirmation 1\0".to_vec();
+    message.extend_from_slice(&signed_statement[..STATEMENT_BYTES]);
+    key.sign(&message).to_bytes()
+}
+
+pub fn health(id: &BootId) -> LocalHealth {
+    LocalHealth {
+        boot_id: *id,
+        boot_completed: true,
+        network: true,
+        sshd: true,
+        agent: true,
+    }
+}
+
+pub fn proof_of(running: &RunningSystem) -> Proof {
+    let now = Instant::now() + Duration::from_secs(3600);
+    let mut confirmer = Confirmer::new(device_key(1), controller_key().verifying_key());
+    let record = Snapshot::load(&mut MemStore::erased());
+    let statement = confirmer.statement(running, &record, [7; 32], now).unwrap();
+    let confirmation = confirm_by_hand(&controller_key(), &statement);
+    Proof {
+        health: health(running.boot_id()),
+        remote: confirmer.accept(&confirmation, now).unwrap(),
+    }
+}
+
+pub fn proof(boot: &BootInfo, id: &BootId, build: BuildId) -> Proof {
+    proof_of(&running(boot, id, build))
+}
+
+pub fn commit_trial(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    id: &BootId,
+    proof: &Proof,
+    build: BuildId,
+    commit_time: u64,
+) -> Result<CommitReport, TxnError> {
+    let running = running(boot, id, build);
+    txn::commit_trial(store, &running, proof, Instant::now(), commit_time)
+}
+
+pub fn adopt_running(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    id: &BootId,
+    approval: &OperatorApproval,
+    proof: &Proof,
+    build: BuildId,
+    commit_time: u64,
+) -> Result<CommitReport, TxnError> {
+    let running = running(boot, id, build);
+    txn::adopt_running(
+        store,
+        &running,
+        approval,
+        proof,
+        Instant::now(),
+        commit_time,
+    )
+}
+
+pub fn recreate(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    id: &BootId,
+    proof: &Proof,
+    build: BuildId,
+    commit_time: u64,
+) -> Result<CommitReport, TxnError> {
+    let running = running(boot, id, build);
+    txn::recreate(store, &running, proof, Instant::now(), commit_time)
 }
 
 pub fn record(seq: u32, active: Slot, builds: [BuildId; 2]) -> Record {

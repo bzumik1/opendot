@@ -14,6 +14,9 @@
 | `chosen` | `/chosen` from OpenDot U-Boot (section 5.6) parsed from property bytes: slot, boot reason, trial, fail count, record `seq`. Absent `opendot,slot` means the stock loader; malformed or inconsistent properties are errors, never defaults |
 | `uboot` | A Rust model of `od_decide()` and `od_load_failed()`, used by the simulator. It is checked against the real C on every run of the tests, and again at every simulated restart (below) |
 | `txn` | The record transactions, with their preconditions |
+| `identity` | Which system runs: `/chosen`, the kernel's `boot_id` and what stage 1 verified, joined into a `RunningSystem` (see [Identity of the running system](#identity-of-the-running-system)) |
+| `confirm` | The device side of a signed remote confirmation, and its wire format (see [Remote confirmation](#remote-confirmation)) |
+| `control` | The remote side: orders, the answer to a device's statement, and the ledger of attempts (see [The controller](#the-controller-and-failed-builds)) |
 | `store`, `mem` | The `RecordStore` trait (`read(lnum)`, `change(lnum, 4096 bytes)`), whose `change` stands for one atomic LEB change, and `MemStore`, an in-memory store with fault injection |
 | `file` | `FileStore`, the same trait over a directory of regular files with the geometry of `cache` (see [The file backend](#the-file-backend)) |
 
@@ -27,8 +30,8 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 |---|---|---|
 | `repair(boot)` | every boot, first | the newest valid copy, raw and `seq` unchanged, over the stale, invalid or unreadable one (`UBI_IOCEBCH` maps a fresh PEB, so it also cures a LEB that no longer reads). Equal `seq` with different content counts as stale on LEB 1, because U-Boot reads LEB 0 then. Refuses when the newest valid copy is older than the `seq` U-Boot booted with (`RecordOlderThanBoot`): a newer copy that now reads as invalid must not be overwritten by an older record. Refuses too when the `seq` is the booted one, the boot reason says the committed slot runs, and the record names the other slot (`RecordContradictsBoot`) |
 | `begin_update(target)` (W1) | committed boot (`trial` 0, reason `normal`, `trial-failed` or `trial-load-failed`), running slot = record's active slot, target = the other slot | `seq + 1`, target `BOOTABLE` cleared and its build id zeroed. Returns an `InactiveSlotLease`, the only way to reach `mark_installed`. If the target is already not `BOOTABLE`, the lease comes without a write |
-| `mark_installed(lease, evidence)` | same boot conditions; record `seq` still the lease's, target still not `BOOTABLE` | `seq + 1`, target `BOOTABLE`, its build id = first 8 bytes of the rootfs SHA-256. `ImageEvidence` must show FIT readback = manifest, rootfs readback = manifest, and the rootfs id the FIT declares = the rootfs build id |
-| `authorize_trial(target, build)` | same boot conditions; both copies read again, valid and identical; target `BOOTABLE` with exactly this build id | nothing. Returns a `TrialRequest` (slot, `seq`, build id, the reboot argument `try-a` or `try-b`), which cannot be built any other way |
+| `mark_installed(lease, evidence)` | same boot conditions; record `seq` still the lease's, target still not `BOOTABLE` | `seq + 1`, target `BOOTABLE`, its build id = first 8 bytes of the rootfs SHA-256. `ImageEvidence` must show FIT readback = manifest, rootfs readback = manifest (length and SHA-256), and the system manifest inside the FIT = the rootfs |
+| `authorize_trial(target, build)` | same boot conditions; both copies read again, valid and identical; target `BOOTABLE` with exactly this build id | nothing. Returns a `TrialRequest` (slot, `seq`, build identity, the reboot argument `try-a` or `try-b`), which cannot be built any other way |
 | `commit_trial` | `trial` 1 with reason `trial` (a Vol+ `key` trial never commits); record `seq` = `/chosen` `record-seq`; running slot `BOOTABLE` and not active; its recorded build id = the running build; a `Proof` for this trial (below) | `seq + 1`, active = running, both slots `BOOTABLE`, `FALLBACK_ALLOWED` kept |
 | `adopt_running` | after `fallback` or `both-failing`, running ≠ active, with an `OperatorApproval` and a `Proof` for this boot, running build = recorded build | `seq + 1`, active = running, the failing slot's `BOOTABLE` cleared, so the next `begin_update` may target it |
 | `recreate` | both copies readable and invalid, reason `no-record`, running slot A, with a `Proof` | `seq` 1, active A, only A `BOOTABLE` (E5) |
@@ -42,13 +45,75 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 
 **Why `authorize_trial` exists.** U-Boot boots a requested trial slot without looking at its `BOOTABLE` flag, so a `reboot try-Y` after W1 would start a partial image. Only Linux can prevent that: the updater reboots into a trial only with a `TrialRequest`. A plain `reboot try-Y` by hand bypasses this.
 
-**`Proof`: health and remote reach of the right trial.** `commit_trial`, `adopt_running` and `recreate` take a `Proof` of two parts, and refuse when either is missing, failed or about another system:
-- `LocalHealth`: this boot's `boot_id`, and boot completed, network, sshd and agent all up (`HealthFromAnotherBoot`, `Unhealthy`);
-- `RemoteConfirmation`: what the remote side says it reached, a `BootIdentity` of `boot_id`, slot, record `seq` and build id. `boot_id` must match (`ConfirmationFromAnotherBoot`) and so must the rest (`ConfirmationForAnotherSystem`), so a confirmation of the old system, or of an earlier trial, cannot commit this one.
+**`Proof`: health and remote reach of the right trial.** `commit_trial`, `adopt_running` and `recreate` take the `RunningSystem`, the current time and a `Proof` of two parts:
+- `LocalHealth`: this boot's `boot_id`, and boot completed, network, sshd and agent all up (`HealthFromAnotherBoot`, `Unhealthy`). It is a plain value, as good as its caller;
+- `RemoteConfirmation`: opaque, not copyable, and made only by `Confirmer::accept` from a valid signature of the controller. `boot_id` must match (`ConfirmationFromAnotherBoot`), every other item too (`ConfirmationForAnotherSystem`), and it must not be older than 60 s (`ConfirmationExpired`).
 
-**`Proof` and `OperatorApproval` are only as good as their caller.** They are plain values; nothing in this crate proves that the supervisor latched `R`, that the health checks ran or that an operator approved. They make the precondition explicit in every signature and reject a value from another boot, slot, record or build, nothing more. Tying them to the real source is an open dependency (below). The 300 s deadline is the supervisor's (it stops feeding), not the commit's: once `R` is latched the deadline is gone (section 5.5).
+`OperatorApproval` is still a plain value that names a boot.
+
+**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it: the marker commits nothing, and a signed confirmation or a commit does not set it. An updater needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 
 **After a failed trial** the updater calls `begin_update` again, which clears the failed slot's `BOOTABLE`, so a later fallback cannot land on an image that failed its trial (WallView holds a failed version for the same reason).
+
+## Identity of the running system
+
+Three sources, each naming something the others cannot:
+
+| Source | Item | Why it can be believed |
+|---|---|---|
+| U-Boot, `/chosen` | slot, boot reason, trial, fail count, record `seq` | U-Boot decided them; the DTB is only a carrier |
+| U-Boot, `/chosen/opendot,fit-sha256` | SHA-256 of the FIT, so of kernel, initramfs and DTB together | U-Boot hashes what it boots. **Does not exist yet**, see below |
+| stage 1, `/etc/opendot/running-system` | length and SHA-256 of the SquashFS | stage 1 hashed the volume against the manifest inside its own kernel before the mount ([Buildroot](buildroot.md), "System binding") |
+| kernel | `boot_id` | random for each boot |
+
+`RunningSystem::read` joins them and refuses when the stage 1 file is missing, malformed, from another boot or for another slot, when its policy is not `uboot`, and when `fit-sha256` is missing, not 32 bytes or zero. There is no partial identity. Nothing is taken from the `cache` record (it is not signed; `commit_trial` compares the record with the running system, never the other way round), from an image's own version string or from a hash userspace computes over `boot_X`: that volume may have changed since U-Boot read it.
+
+**Same root file system, another kernel.** The SquashFS hash does not tell two FITs apart, and builds that differ only in the kernel, the DTB or the slot policy of stage 1 can share one SquashFS. A build is therefore a `BuildIdentity`: FIT SHA-256, SquashFS length and SquashFS SHA-256. The record has room for 8 bytes per slot and keeps the start of the SquashFS hash; so `mark_installed` and `authorize_trial` cannot tell from the record which FIT is in the slot. The confirmation of the trial does.
+
+**No circular dependency.** SquashFS, then its manifest in the initramfs, then the `Image`, then the FIT, then the FIT's hash. No step needs a later one: the FIT hash is in none of the files, it is measured at boot and listed beside the FIT in the update. That is also why stage 1 cannot supply it: a kernel cannot contain the hash of the FIT that contains it.
+
+**What U-Boot must hand over.** `opendot,fit-sha256` is specified in `docs/mainline-uboot.md` section 5.6; no U-Boot code sets it. Until then `RunningSystem::read` ends in `NoFitIdentity` on every device, and `commit_trial`, `adopt_running` and `recreate` cannot be called. That is intended: nothing commits without proof. `repair`, `begin_update`, `mark_installed` and `authorize_trial` need only `BootInfo`.
+
+**What it does not prove.** Root on the running system can write the stage 1 file and lie to the updater. The identity is measured by verified code (U-Boot, stage 1) but reported by the system under trial, and the device key lies in storage that the same system can read; there is no hardware root of trust and no attestation. So it catches a mix-up, a wrong pair, a stale or foreign answer, not a malicious image: keeping those out is the job of the FIT signature (PR #24), without which whoever writes `boot_X` also chooses the manifest.
+
+## Remote confirmation
+
+Ed25519 (`ed25519-dalek`, strict verification) and nonces from the kernel (`getrandom`). The device has its own key and knows the controller's public key; the controller knows each device's public key. No keys are in the repository, the tests use constant ones.
+
+| Step | Direction | Bytes |
+|---|---|---|
+| query | controller to device | 32, a nonce |
+| statement | device to controller | 192 + a 64-byte signature by the device |
+| confirmation | controller to device | 64, a signature by the controller over the same 192 bytes |
+
+The statement has fixed offsets, integers little-endian: device public key 32, controller nonce 32, device nonce 32, `boot_id` 16, slot 1, boot reason 1, fail count 1, committed 1, record `seq` 4, SquashFS length 4, FIT SHA-256 32, SquashFS SHA-256 32, zero 4. The two signatures start with different contexts (`opendot device statement 1\0`, `opendot trial confirmation 1\0`), so neither passes for the other.
+
+- The confirmation names every item because it signs all of them, and the device parses nothing from the network: it checks one signature against the statement it holds in memory.
+- A statement is valid for 60 s on the monotonic clock, for one confirmation. A new query replaces it. A wrong signature does not consume it, so garbage cannot block a real confirmation; a flood of queries can, which costs the trial and never commits it.
+- It is held only in the updater's memory. A restarted updater has no pending statement, and a restarted device has another `boot_id`.
+- `committed` tells the controller that the record already names the running slot. It is information, not a condition for anything on the device.
+- The transport needs no secrecy or integrity of its own.
+
+## The controller and failed builds
+
+`Controller` runs on the remote side. An `Order` says what is expected before the device reboots: device key, the `boot_id` it starts from, slot, `seq` and `BuildIdentity`. The build must come from the release manifest, not from the device.
+
+`begin` writes the order to the ledger first, so a controller that crashes still knows about the attempt. It refuses while an attempt on that device is open, and when the same build has failed on any device. `receive` then judges a statement with a valid signature and the nonce of the last query (each nonce answers once, within 60 s):
+
+| The device reports | Answer |
+|---|---|
+| the ordered slot, `seq` and build, reason `trial`, a new `boot_id` | the confirmation |
+| the ordered slot and build after a new `boot_id`, with the record already naming that slot | `Committed`, attempt closed |
+| the ordered slot and build, but another `seq` or reason | refused, the attempt stays open |
+| still the boot it started from | `NotYet` |
+| another boot on the old slot, or another build in the new one (a wrong FIT and system pair) | `Failed`, attempt closed |
+| after `Committed`: `fallback` or `both-failing` on the other slot | the build counts as failed after all |
+
+**A failed build is not repeated by itself.** It stays refused, across restarts of the controller, until an operator calls `allow_retry` for exactly that build. `abandon` closes an attempt whose device stays silent, as failed. The reason is not known to the controller, so an outage of the network during the trial, or a power cut between `begin` and the trial, also needs the operator. A fixed kernel over the same SquashFS is a new build and is allowed; so is a rebuild of the same source that comes out with other bytes, which the ledger cannot recognise.
+
+The ledger is a text file, replaced as a whole (new file, `fsync`, rename, `fsync` of the directory) under a lock. A missing, damaged or locked ledger is an error, never an empty one; `create` is a separate call and does not overwrite. After a failed write the controller refuses further changes until the ledger is opened again.
+
+`confirm_recovery` signs for `adopt_running` and `recreate`: only for the reasons `fallback`, `both-failing` and `no-record`, with `boot_id`, slot and build given by the operator. It never signs for a trial.
 
 ## The file backend
 
@@ -110,7 +175,23 @@ The fault set, each injected at one store operation: a power cut before a change
 | `an_unhealthy_trial_rolls_back_in_both_directions` | no commit without health; U-Boot returns to X, and Y is disabled in both copies |
 | the other three | geometry, refused paths and files, the read-only state after a failed write |
 
-**Do the tests notice a defect?** Nine deliberate defects were tried in a copy, and each failed at least one test: U-Boot's C choosing the other copy on a tie, the write order reversed, only one copy written, readback and verification removed, commit without `Proof`, the read-only state forgotten, W1's write skipped, a reserved `seq` at the wrap, and the rest of the LEB filled with zeros. This was done by hand and is not part of the test run.
+`tests/trial.rs` runs both sides together: the device on `FileStore` with the C code as its loader, its identity read from files, the messages through Unix socket pairs in the same process, and the controller with its ledger on disk.
+
+| Tests | What they show |
+|---|---|
+| correct trial | A to B and B to A commit, and the controller learns of it before and after the reboot |
+| substitution | a confirmation over a statement with any one byte changed is refused, by the device and by the controller; each item replaced in a correctly signed statement (slot, `seq`, reason, `boot_id`, FIT, tail and length of the SquashFS) is not confirmed; another device's statement or confirmation is refused |
+| another pair | the same SquashFS under another FIT, or the reverse, is neither confirmed nor committed |
+| restart | of the device, the updater and the controller: no earlier confirmation is accepted |
+| expiry and replay | at the controller, at `accept` and at the commit; a second use of a statement, nonce or confirmation |
+| network loss | no link, or a lost or cut statement or confirmation: the record files do not change and the device returns to the old slot; a link that comes back in time is enough |
+| missing data | each `/chosen` property, `fit-sha256` of wrong size or zero, each line of the stage 1 file, another boot's or slot's file |
+| failed builds | refused on the same and another device, after a restart of the controller, until `allow_retry`; a late fallback; a damaged, missing or locked ledger |
+| latch | the marker alone commits nothing, a commit does not create it |
+
+The stage 1 file in `tests/data/running-system` is compared with what the real `/init` writes by `tools/test-rootfs-binding.sh`, and parsed here, so the two sides cannot drift apart.
+
+**Do the tests notice a defect?** Nineteen deliberate defects in `identity`, `confirm`, `control` and the checks of `Proof` were each caught by `trial.rs` or `txn.rs`: expiry, single use, nonces, separate contexts and each comparison left out in turn, and the ledger's refusal removed. For the record and the file backend, nine deliberate defects were tried in a copy, and each failed at least one test: U-Boot's C choosing the other copy on a tie, the write order reversed, only one copy written, readback and verification removed, commit without `Proof`, the read-only state forgotten, W1's write skipped, a reserved `seq` at the wrap, and the rest of the LEB filled with zeros. This was done by hand and is not part of the test run.
 
 `tests/txn.rs` covers each refusal: wrong boot reason, repair of an unreadable copy and its refusal below the booted `seq`, trial boot, target = running, running ≠ committed, unreadable or divergent copies, each failed image check, a lease overtaken by another write, a trial of a slot that is not `BOOTABLE` or holds another build, health or a confirmation from another boot, slot, record or build, each failed health check, an approval from another boot, a record that contradicts the boot, a mismatched or missing build id, a key trial, a record changed since boot, the write order, a commit across the `seq` wrap that U-Boot then picks, and `recreate` only on readable invalid copies.
 
@@ -122,7 +203,7 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 54 tests take about 100 s on one core. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 73 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 ## Simulation is not a power-cut test
 
@@ -151,10 +232,10 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 ## Open dependencies
 
 - **Real backend:** a `RecordStore` on `/dev/ubi0_N` for `cache` (`UBI_IOCEBCH` with `{lnum, 4096, dtype}`, one 4096-byte `write()`, readback by `read()`; never `bytes` 0, which is not atomic in UBI; a read-only UBI after a write error reported as `IoError::ReadOnly`), its own review, and `cache` attached read-write, which today's read-only UBI (`docs/buildroot.md`) does not allow. The claim of `cache` (Q3) is still open.
-- **Rootfs id in the FIT:** `ImageEvidence.fit_rootfs_id` assumes the FIT declares the SHA-256 (or its first 8 bytes) of the SquashFS it boots, signed with the configuration (PR #24). The image build does not do this yet; without it, "FIT and rootfs match" is checked against the manifest only.
-- **Running build id:** `commit_trial` and `adopt_running` need the running system's build id, from a hash of `system_Y` or a `/chosen` property; neither exists.
-- **Proof and approval source:** `RemoteConfirmation` stands for the supervisor's latched `R` (section 5.5, PR #22, `/run/opendot/reachable` read only by `opendot-watchdogd`), `LocalHealth` for the supervisor's checks, `OperatorApproval` for an operator action. Today any caller can build them. `R` is an empty marker without an identity, so the remote side must also pass on the `boot_id`, slot, record `seq` and build id it saw. How that reaches the updater, whether a Home Assistant session may confirm, and where an approval comes from need their own design; until then these types should not be constructible outside that source.
-- **A failed version:** nothing here remembers that a build failed its trial; after the rollback the updater must not offer the same build again by itself.
+- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
+- **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
+- **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
+- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
 - **Records without build ids:** the records written by the flasher on the test unit carry no build ids that match an image, so `commit_trial` and `adopt_running` refuse on them; the first Linux-written records come from `recreate` or a flasher record with build ids.
 - **A copy U-Boot reads but Linux cannot:** when the newest copy (the one U-Boot booted with) keeps failing to read in Linux, `repair` refuses on every boot (`RecordOlderThanBoot`), so nothing is written and no update can start until that copy reads again. Safe, but there is no automatic way forward; it needs the real backend's error handling and a report to Home Assistant.
 - **Locking:** one writer only. `FileStore` holds a lock for its lifetime; the real backend and the updater need the same (WallView's `wallview-state` holds a `flock` for every write).

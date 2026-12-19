@@ -7,7 +7,7 @@ use bootctl::snapshot::Snapshot;
 use bootctl::txn;
 use bootctl::uboot::Key;
 
-use super::{Content, Device, SimStore, boot_id, build, evidence};
+use super::{Content, Device, SimStore, boot_id, build, evidence, identity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -52,7 +52,7 @@ fn try_slot<S: SimStore>(
     target: Slot,
     build: BuildId,
 ) -> Result<(), Interrupted> {
-    let request = txn::authorize_trial(&mut dev.store, boot, target, build);
+    let request = txn::authorize_trial(&mut dev.store, boot, target, &identity(build));
     lost(dev)?;
     if let Ok(request) = request {
         assert_eq!(request.slot(), target);
@@ -98,7 +98,7 @@ pub fn drive<S: SimStore>(dev: &mut Device<S>, plan: &mut Plan) -> Result<Outcom
             let proof = dev.proof();
             let id = boot_id(dev.boots);
             let running_build = dev.running_build();
-            let r = txn::commit_trial(&mut dev.store, &boot, &id, &proof, running_build, 1);
+            let r = super::commit_trial(&mut dev.store, &boot, &id, &proof, running_build, 1);
             lost(dev)?;
             if r.is_ok() {
                 dev.reboot_orderly();
