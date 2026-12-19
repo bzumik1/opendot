@@ -546,10 +546,30 @@ mod tests {
     }
 
     fn start(config: Config) -> SocketAddr {
+        start_counted(config).0
+    }
+
+    fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
+        let clients = Arc::clone(&server.clients);
         thread::spawn(move || server.run());
-        addr
+        (addr, clients)
+    }
+
+    fn settle(clients: &AtomicUsize, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let held = clients.load(Ordering::SeqCst);
+            if held == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server still holds {held} client slots 2 s after its clients left, expected {expected}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -814,16 +834,19 @@ mod tests {
 
     #[test]
     fn noise_session_reconnect_and_concurrency() {
-        let addr = start(noise_config());
+        let (addr, slots) = start_counted(noise_config());
         let mut client = NoiseClient::connect(addr);
         client.session();
         client.send(DISCONNECT_REQUEST as u16, &[]);
         client.expect(DISCONNECT_RESPONSE);
         assert!(client.frame().is_none());
+        settle(&slots, 0);
 
         let mut client = NoiseClient::connect(addr);
         client.session();
+        assert_eq!(slots.load(Ordering::SeqCst), 1);
         drop(client);
+        settle(&slots, 0);
 
         let mut clients: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| NoiseClient::connect(addr))
@@ -838,14 +861,16 @@ mod tests {
             })
             .collect();
         let mut clients: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
         let mut extra = NoiseClient::connect(addr);
         assert!(extra.frame().is_none());
+        settle(&slots, MAX_CLIENTS);
         for client in &mut clients {
             client.send(PING_REQUEST as u16, &[]);
             client.expect(PING_RESPONSE);
         }
         drop(clients);
-        thread::sleep(Duration::from_millis(200));
+        settle(&slots, 0);
         NoiseClient::connect(addr).session();
     }
 
@@ -909,7 +934,7 @@ mod tests {
         let mut config = noise_config();
         config.hello_timeout = Duration::from_secs(10);
         config.handshake_timeout = Duration::from_millis(300);
-        let addr = start(config);
+        let (addr, slots) = start_counted(config);
 
         let holders: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| {
@@ -927,7 +952,7 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 
-        thread::sleep(Duration::from_millis(100));
+        settle(&slots, 0);
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
         thread::sleep(Duration::from_millis(600));
