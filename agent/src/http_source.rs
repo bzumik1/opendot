@@ -7,6 +7,7 @@ use crate::{
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -230,9 +231,8 @@ impl Transport {
             let stream = Stream::open(origin.addr(), identity, sample, limits, cancel)?;
             return Ok(Self::Tls(Box::new(stream)));
         }
-        let _ = (cancel, order);
-        let stream = TcpStream::connect_timeout(&origin.addr(), limits.connect)
-            .map_err(|_| Refusal::Connect)?;
+        let _ = order;
+        let stream = connect(origin.addr(), limits.connect, cancel)?;
         stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(READ_SLICE)))
@@ -495,6 +495,101 @@ fn read_head(wire: &mut Wire) -> io::Result<Framing> {
         (false, Some(length)) => Framing::Length(length),
         (false, None) => Framing::Close,
     })
+}
+
+fn begin_connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    let family = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
+    let socket = unsafe { libc::socket(family, kind, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let socket = {
+        let stream = TcpStream::from(socket);
+        stream.set_nonblocking(true)?;
+        OwnedFd::from(stream)
+    };
+    let result = match addr {
+        SocketAddr::V4(v4) => {
+            let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            raw.sin_family = libc::AF_INET as libc::sa_family_t;
+            raw.sin_port = v4.port().to_be();
+            raw.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            let size = size_of_val(&raw) as libc::socklen_t;
+            unsafe { libc::connect(socket.as_raw_fd(), (&raw const raw).cast(), size) }
+        }
+        SocketAddr::V6(v6) => {
+            let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            raw.sin6_port = v6.port().to_be();
+            raw.sin6_addr.s6_addr = v6.ip().octets();
+            let size = size_of_val(&raw) as libc::socklen_t;
+            unsafe { libc::connect(socket.as_raw_fd(), (&raw const raw).cast(), size) }
+        }
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error);
+        }
+    }
+    Ok(TcpStream::from(socket))
+}
+
+pub(crate) fn connect(
+    addr: SocketAddr,
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, Refusal> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Refusal::Cancelled);
+    }
+    let deadline = Instant::now() + limit;
+    let stream = begin_connect(addr).map_err(|_| Refusal::Connect)?;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Refusal::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(Refusal::Connect);
+        }
+        let mut fd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let slice = READ_SLICE.as_millis() as libc::c_int;
+        let ready = unsafe { libc::poll(&raw mut fd, 1, slice) };
+        if ready > 0 {
+            break;
+        }
+        if ready < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err(Refusal::Connect);
+        }
+    }
+    if !matches!(stream.take_error(), Ok(None)) {
+        return Err(Refusal::Connect);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Refusal::Cancelled);
+    }
+    stream
+        .set_nonblocking(false)
+        .map_err(|_| Refusal::Connect)?;
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -783,5 +878,67 @@ pub mod tests {
         assert_eq!(Refusal::from_io(&error), Refusal::Cancelled);
         assert!(started.elapsed() < Duration::from_millis(300));
         drop(hold);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn full() -> (TcpListener, Vec<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let addr = listener.local_addr().unwrap();
+        let wait = Duration::from_millis(100);
+        let held: Vec<TcpStream> = (0..4)
+            .map_while(|_| TcpStream::connect_timeout(&addr, wait).ok())
+            .collect();
+        assert!(
+            TcpStream::connect_timeout(&addr, wait).is_err(),
+            "the backlog did not fill"
+        );
+        (listener, held)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_ends_a_pending_connect() {
+        let (listener, held) = full();
+        let addr = listener.local_addr().unwrap();
+        let patient = Limits {
+            connect: Duration::from_secs(10),
+            ..quick()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let fetching = thread::spawn(move || {
+            fetch(
+                &origin(addr),
+                "/announce/a.wav",
+                patient,
+                stop,
+                &Order::now(),
+            )
+            .map(|_| ())
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(!fetching.is_finished());
+        let started = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(fetching.join().unwrap(), Err(Refusal::Cancelled));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop((listener, held));
+    }
+
+    #[test]
+    fn a_cancelled_fetch_never_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let result = fetch(
+            &origin(listener.local_addr().unwrap()),
+            "/announce/a.wav",
+            quick(),
+            Arc::new(AtomicBool::new(true)),
+            &Order::now(),
+        )
+        .map(|_| ());
+        assert_eq!(result, Err(Refusal::Cancelled));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 }
