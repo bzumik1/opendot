@@ -23,6 +23,8 @@ COMPACT_MAC = MAC.replace(":", "")
 NAME = "opendot-000001"
 MAX_CLIENTS = 4
 AGENT_LOG = []
+OPENED = (": connected",)
+ENDED = (": closed (", ": rejected, ")
 
 
 def start_agent(binary, port, key_file=None):
@@ -49,6 +51,16 @@ def drain(agent):
         print(f"  agent: {line.rstrip()}")
 
 
+def logged(*events):
+    return sum(any(event in line for event in events) for line in list(AGENT_LOG))
+
+
+async def wait_logged(count, *events):
+    async with asyncio.timeout(10):
+        while logged(*events) < count:
+            await asyncio.sleep(0.01)
+
+
 def stop(agent):
     agent.kill()
     agent.wait()
@@ -73,6 +85,7 @@ def make_client(port, psk):
 
 
 async def session(port, expect_uptime, psk=None):
+    ended = logged(*ENDED)
     client = make_client(port, psk)
     await asyncio.wait_for(client.connect(login=True), 10)
     info = await client.device_info()
@@ -100,14 +113,17 @@ async def session(port, expect_uptime, psk=None):
     else:
         check(state.missing_state, "uptime reported as missing without /proc")
     await client.disconnect()
+    await wait_logged(ended + 1, *ENDED)
     return uptime.key
 
 
 async def refused(port, psk, error, message):
+    ended = logged(*ENDED)
     client = make_client(port, psk)
     try:
         await asyncio.wait_for(client.connect(login=True), 10)
     except error:
+        await wait_logged(ended + 1, *ENDED)
         check(True, message)
     else:
         await client.disconnect()
@@ -160,27 +176,30 @@ async def concurrent_clients(port, psk):
     infos = await asyncio.gather(*(c.device_info() for c in clients))
     check(all(i.name == NAME for i in infos), f"{MAX_CLIENTS} encrypted clients at once")
     await refused(port, psk, APIConnectionError, f"client {MAX_CLIENTS + 1} is turned away")
+    ended = logged(*ENDED)
     await asyncio.gather(*(c.disconnect() for c in clients))
-    await asyncio.sleep(0.5)
+    await wait_logged(ended + MAX_CLIENTS, *ENDED)
 
 
 async def unauthenticated_holders(port, psk, expect_uptime):
     loop = asyncio.get_running_loop()
     opened = loop.time()
+    connected = logged(*OPENED)
     holders = []
     for _ in range(MAX_CLIENTS):
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(b"\x01\x00\x00")
         await writer.drain()
         holders.append((reader, writer))
-    await asyncio.sleep(0.5)
+    await wait_logged(connected + MAX_CLIENTS, *OPENED)
     await refused(port, psk, APIConnectionError, f"{MAX_CLIENTS} clients without the key hold every slot")
+    ended = logged(*ENDED)
     for reader, writer in holders:
         await asyncio.wait_for(reader.read(), 15)
         writer.close()
     elapsed = loop.time() - opened
     check(4 <= elapsed < 8, f"the agent closed them after {elapsed:.1f} s, at the 5 s handshake deadline")
-    await asyncio.sleep(0.2)
+    await wait_logged(ended + MAX_CLIENTS, *ENDED)
     await session(port, expect_uptime, psk)
 
 

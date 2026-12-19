@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+
+image=${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d}
+
+if [ $# -ne 1 ] || [ ! -f "$1" ]; then
+	echo "usage: $0 STATIC_X86_64_AGENT" >&2
+	exit 2
+fi
+agent=$(realpath "$1")
+tools=$(dirname "$(realpath "$0")")
+
+network=opendot-ha-check-$$
+
+docker network create --internal "$network" >/dev/null
+trap 'docker network rm "$network" >/dev/null' EXIT
+trap 'exit 130' INT TERM
+
+nice -n 10 docker run --rm --init --pull missing \
+	--network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--tmpfs /tmp:mode=1777,size=256m \
+	--mount "type=bind,src=$agent,dst=/agent,readonly" \
+	--mount "type=bind,src=$tools,dst=/tools,readonly" \
+	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
+	--workdir /tmp --entrypoint python3 \
+	"$image" /tools/ha-core-check.py /agent

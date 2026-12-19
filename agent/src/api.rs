@@ -191,9 +191,10 @@ impl Server {
             let spawned = thread::Builder::new()
                 .name(format!("api {peer}"))
                 .spawn(move || {
-                    let _slot = slot;
                     eprintln!("{peer}: connected");
-                    match Connection::new(stream, &config, accepted).run() {
+                    let result = Connection::new(stream, &config, accepted).run();
+                    drop(slot);
+                    match result {
                         Ok(reason) => eprintln!("{peer}: closed ({reason})"),
                         Err(e) => eprintln!("{peer}: closed ({e})"),
                     }
@@ -246,6 +247,7 @@ struct Connection<'a> {
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
+    keepalive_unanswered: bool,
 }
 
 impl<'a> Connection<'a> {
@@ -264,6 +266,7 @@ impl<'a> Connection<'a> {
             accepted,
             last_received: accepted,
             ping_sent: false,
+            keepalive_unanswered: false,
         }
     }
 
@@ -304,6 +307,7 @@ impl<'a> Connection<'a> {
                 if now >= ping_due {
                     self.send(PING_REQUEST, &[])?;
                     self.ping_sent = true;
+                    self.keepalive_unanswered = true;
                     continue;
                 }
                 wait = wait.min(ping_due - now);
@@ -419,6 +423,7 @@ impl<'a> Connection<'a> {
             }
             DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
+            PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
             DEVICE_INFO_REQUEST => {
                 let response = device_info(&self.config.identity, self.voice.is_some());
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
@@ -810,6 +815,7 @@ pub(crate) mod tests {
         stream: TcpStream,
         buffer: Vec<u8>,
         transport: Option<snow::TransportState>,
+        pub(crate) answers_pings: bool,
     }
 
     impl NoiseClient {
@@ -822,6 +828,7 @@ pub(crate) mod tests {
                 stream,
                 buffer: Vec::new(),
                 transport: None,
+                answers_pings: true,
             }
         }
 
@@ -894,6 +901,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn send(&mut self, kind: u16, payload: &[u8]) {
+            self.try_send(kind, payload).unwrap();
+        }
+
+        fn try_send(&mut self, kind: u16, payload: &[u8]) -> io::Result<()> {
             let mut plain = kind.to_be_bytes().to_vec();
             plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             plain.extend_from_slice(payload);
@@ -907,10 +918,20 @@ pub(crate) mod tests {
             let mut bytes = vec![0x01];
             bytes.extend_from_slice(&(length as u16).to_be_bytes());
             bytes.extend_from_slice(&sealed[..length]);
-            self.stream.write_all(&bytes).unwrap();
+            self.stream.write_all(&bytes)
         }
 
         pub(crate) fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
+            loop {
+                let (kind, payload) = self.receive_any()?;
+                if kind != PING_REQUEST || !self.answers_pings {
+                    return Some((kind, payload));
+                }
+                let _ = self.try_send(PING_RESPONSE as u16, &[]);
+            }
+        }
+
+        fn receive_any(&mut self) -> Option<(u32, Vec<u8>)> {
             let frame = self.frame()?;
             let mut plain = vec![0u8; frame.len()];
             let length = self
