@@ -74,3 +74,30 @@ gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o ul9-timing-
 ```
 
 It prints `110 cases, 0 failures` and exits 0 when everything holds. The cases cover complete runs with an exact expected report (and the smallest and largest period), every argument rejection, the identity checks, a failure of each setup call, each read-back mismatch, and the runtime refusals above. Each case also checks that the names opened are `hw:0` and `hw:0,9`, that the PCM is capture and nonblocking, that the clock is monotonic, that no handle or ALSA object is left open and that the scratch buffer is zero afterwards. The same command with `-fsanitize=address,undefined` passes.
+
+## Offline analysis
+
+`tools/ul9_timing_analyze.py` reads one report from stdin (Python standard library only, at most 16384 bytes, nothing else is opened, no network, no device) and prints a summary. `tools/ul9_timing_analyze_test.py` tests it:
+
+```
+python3 -B -m unittest tools/ul9_timing_analyze_test.py
+python3 -I -B tools/ul9_timing_analyze.py < report.txt
+```
+
+Exit codes: 0 for a valid report (flags do not change it), 1 for a rejected report (one line on stderr, nothing on stdout), 2 for a usage error.
+
+A report is rejected unless it is exactly one complete report in the grammar of the Output section: the header, the geometry with `card=mt-snd-card device=hw:0,9` and the fixed fields, 4 periods and a buffer of 4 × period, a period of 1–4800 frames, the start line, period lines with indexes 0, 1, 2 … without gap, and a `complete reads=N` line that matches the count and is the last line. Integers are plain decimal without sign, space or leading zero (`delay` may be negative); lines end in a single newline; any other byte is rejected. Brackets must be ordered (`start before ≤ start after ≤ before ≤ after`, each period starting at or after the end of the previous one), the trigger timestamp must be the same on every line, `status_ns` must not go backwards, and `avail` and `avail_max` must not exceed the buffer. Identity strings are compared exactly, so a report from another environment has to be remapped to the two identity strings before it is analysed.
+
+A `status_ns` earlier than the `before_ns` of the same line is normal and is not rejected, and a `status_ns` repeated from the previous line is accepted as an observation.
+
+The summary gives, per period and as min/max:
+
+- the age of the status timestamp, `before_ns − status_ns` (negative when the status lies after `before_ns`),
+- the bracket `after_ns − before_ns` and its maximum,
+- the number of repeated status timestamps and how many of them have the same pointer,
+- the pointer estimate `index × period + avail` (frames captured since the start: the periods already read plus the frames waiting) and the residual `(status_ns − trigger_ns) − pointer / rate`,
+- the same residual for the naive pointer `(index + 1) × period`, and which of the two has the smaller worst residual.
+
+All arithmetic is exact (integers and rational numbers, no floating point); printed nanoseconds are rounded half up, and the flags compare the exact values. The tolerance is one nominal period (5 ms for 480 frames at 96 kHz), and a deviation of exactly that size is not flagged. Flags (`flag index=N <code>`, or `flag report <code>`) mark: a trigger outside the start bracket, a status after `after_ns`, a status before the trigger, `avail_max` below `avail`, a pointer that goes backwards, a status that advances without the pointer, a repeated status with a changed pointer, a residual larger than one nominal period, and a status step that differs from the pointer step by more than one nominal period. A flag is an observation about the numbers; the output states that no capture time, mute, gate or safety conclusion follows from it, and nothing in it authorizes any.
+
+Illustrative only, not from a device: in a QEMU `snd-aloop` lab with a period of 480 frames the first status showed `avail=1152` and the second `avail=672` with an identical status timestamp. With the estimate above both lines give the pointer 1152, so the repeated timestamp is one observation of one pointer (residual 0), while the naive `(index + 1) × period` puts the two lines at 480 and 960 frames and leaves a residual of several milliseconds. The test `test_the_summary_of_the_qemu_shaped_report` uses synthetic numbers of that shape. How a real driver stamps its status is still what a bench session has to find out.
