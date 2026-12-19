@@ -34,7 +34,7 @@ mod pcm;
 #[path = "../agent/src/proto.rs"]
 mod proto;
 
-use alsa::{AlsaSink, Fault, Pcm, State};
+use alsa::{AlsaSink, Pcm, Report, Reported, State, conclude};
 use output::{Level, Output};
 use pcm::{Attenuated, Format, Sink};
 
@@ -462,40 +462,6 @@ impl Pcm for Device {
     }
 }
 
-struct Reported {
-    sink: AlsaSink<Device>,
-    fault: Arc<Mutex<Option<Fault>>>,
-}
-
-impl Reported {
-    fn record(&self, played: bool) -> bool {
-        if !played {
-            *self.fault.lock().unwrap_or_else(PoisonError::into_inner) = self.sink.fault();
-        }
-        played
-    }
-}
-
-impl Sink for Reported {
-    fn begin(&mut self, format: Format) {
-        self.sink.begin(format);
-    }
-
-    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
-        let played = self.sink.write(pcm, cancel);
-        self.record(played)
-    }
-
-    fn drain(&mut self, cancel: &AtomicBool) -> bool {
-        let played = self.sink.drain(cancel);
-        self.record(played)
-    }
-
-    fn discard(&mut self) {
-        self.sink.discard();
-    }
-}
-
 fn wait_for_input() -> Result<bool, String> {
     let mut fds = PollFd {
         fd: 0,
@@ -539,26 +505,23 @@ fn play() -> Result<(u64, u64), String> {
     }
     let frames = Arc::new(AtomicU64::new(0));
     let errno = Arc::new(Mutex::new(None));
-    let fault = Arc::new(Mutex::new(None));
+    let report = Arc::new(Mutex::new(Report::default()));
     let device = Device::open(Arc::clone(&frames), Arc::clone(&errno))?;
     let mut player = Attenuated::new(
         dl2::Dl2::new(
-            Reported {
-                sink: AlsaSink::new(device, dl2::FORMAT, BUFFER as u32),
-                fault: Arc::clone(&fault),
-            },
+            Reported::new(
+                AlsaSink::new(device, dl2::FORMAT, BUFFER as u32),
+                Arc::clone(&report),
+            ),
             Arc::clone(&output),
         ),
         output,
     );
     let result = feed(&mut player);
     drop(player);
-    let fault = *fault.lock().unwrap_or_else(PoisonError::into_inner);
+    let report = *report.lock().unwrap_or_else(PoisonError::into_inner);
     let errno = *errno.lock().unwrap_or_else(PoisonError::into_inner);
-    match result {
-        Ok(bytes) => Ok((bytes, frames.load(Ordering::SeqCst))),
-        Err(error) => Err(format!("{error} (fault {fault:?}, errno {errno:?})")),
-    }
+    conclude(result, report, errno, frames.load(Ordering::SeqCst))
 }
 
 fn feed(player: &mut impl Sink) -> Result<u64, String> {

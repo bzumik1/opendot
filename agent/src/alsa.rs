@@ -1,6 +1,9 @@
 use crate::pcm::{Format, Sink};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,6 +34,7 @@ pub enum Fault {
     Xrun,
     State,
     Errno(i32),
+    Halt(i32),
 }
 
 pub trait Pcm {
@@ -60,6 +64,7 @@ pub struct AlsaSink<P> {
     phase: Phase,
     rest: Vec<u8>,
     fault: Option<Fault>,
+    halted: Option<i32>,
 }
 
 fn errno(code: i32) -> Fault {
@@ -83,6 +88,7 @@ impl<P: Pcm> AlsaSink<P> {
             phase: Phase::Idle,
             rest: Vec::new(),
             fault: None,
+            halted: None,
         }
     }
 
@@ -90,19 +96,33 @@ impl<P: Pcm> AlsaSink<P> {
         self.fault
     }
 
-    pub fn abandon(&mut self) {
-        if self.phase == Phase::Running {
-            let _ = self.pcm.halt();
+    pub fn halt_error(&self) -> Option<i32> {
+        self.halted
+    }
+
+    fn stop(&mut self) {
+        if self.phase != Phase::Running {
+            return;
         }
+        if let Err(code) = self.pcm.halt() {
+            self.halted.get_or_insert(code);
+            self.fault.get_or_insert(Fault::Halt(code));
+        }
+    }
+
+    pub fn abandon(&mut self) {
+        self.stop();
         self.rest.clear();
-        self.phase = Phase::Idle;
+        self.phase = if self.halted.is_some() {
+            Phase::Dead
+        } else {
+            Phase::Idle
+        };
     }
 
     fn fail(&mut self, fault: Fault) -> bool {
         self.fault = Some(fault);
-        if self.phase == Phase::Running {
-            let _ = self.pcm.halt();
-        }
+        self.stop();
         self.rest.clear();
         self.phase = Phase::Dead;
         false
@@ -191,6 +211,12 @@ impl<P: Pcm> AlsaSink<P> {
 
 impl<P: Pcm> Sink for AlsaSink<P> {
     fn begin(&mut self, format: Format) {
+        if let Some(code) = self.halted {
+            self.rest.clear();
+            self.fault = Some(Fault::Halt(code));
+            self.phase = Phase::Dead;
+            return;
+        }
         if format != self.format {
             self.abandon();
             self.fault = Some(Fault::Format);
@@ -259,6 +285,74 @@ impl<P: Pcm> Sink for AlsaSink<P> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub fault: Option<Fault>,
+    pub halt: Option<i32>,
+}
+
+pub struct Reported<P> {
+    sink: AlsaSink<P>,
+    report: Arc<Mutex<Report>>,
+}
+
+impl<P: Pcm> Reported<P> {
+    pub fn new(sink: AlsaSink<P>, report: Arc<Mutex<Report>>) -> Self {
+        Self { sink, report }
+    }
+
+    fn record(&self, played: bool) -> bool {
+        let halt = self.sink.halt_error();
+        if !played || halt.is_some() {
+            let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+            report.fault = self.sink.fault();
+            report.halt = halt;
+        }
+        played
+    }
+}
+
+impl<P: Pcm> Sink for Reported<P> {
+    fn begin(&mut self, format: Format) {
+        self.sink.begin(format);
+        self.record(true);
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        let played = self.sink.write(pcm, cancel);
+        self.record(played)
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        let played = self.sink.drain(cancel);
+        self.record(played)
+    }
+
+    #[cfg(feature = "announce")]
+    fn discard(&mut self) {
+        self.sink.discard();
+        self.record(true);
+    }
+}
+
+pub fn conclude(
+    result: Result<u64, String>,
+    report: Report,
+    errno: Option<i32>,
+    frames: u64,
+) -> Result<(u64, u64), String> {
+    let Report { fault, halt } = report;
+    match result {
+        Ok(_) if halt.is_some() => Err(format!(
+            "halt failed (fault {fault:?}, halt {halt:?}, errno {errno:?})"
+        )),
+        Ok(bytes) => Ok((bytes, frames)),
+        Err(error) => Err(format!(
+            "{error} (fault {fault:?}, halt {halt:?}, errno {errno:?})"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +389,7 @@ mod tests {
         wait_error: Option<i32>,
         drain_error: Option<i32>,
         queued_error: Option<i32>,
+        halt_error: Option<i32>,
         interrupts: usize,
         stuck: bool,
         zero_writes: bool,
@@ -324,6 +419,7 @@ mod tests {
                 wait_error: None,
                 drain_error: None,
                 queued_error: None,
+                halt_error: None,
                 interrupts: 0,
                 stuck: false,
                 zero_writes: false,
@@ -458,6 +554,9 @@ mod tests {
 
         fn halt(&mut self) -> Result<(), i32> {
             self.halts += 1;
+            if let Some(code) = self.halt_error {
+                return Err(code);
+            }
             self.state = State::Setup;
             self.queued = 0;
             Ok(())
@@ -990,6 +1089,326 @@ mod tests {
             assert_eq!(sink.pcm.written, input);
         }
         assert_eq!(sink.pcm.prepares, 3);
+    }
+
+    fn refuses_every_new_stream(sink: &mut AlsaSink<Fake>, code: i32) {
+        let cancel = quiet();
+        let seen = (
+            sink.pcm.prepares,
+            sink.pcm.writes,
+            sink.pcm.drains,
+            sink.pcm.halts,
+        );
+        for format in [FORMAT, MONO] {
+            sink.begin(format);
+            assert_eq!(sink.fault(), Some(Fault::Halt(code)));
+            assert_eq!(sink.halt_error(), Some(code));
+            assert!(!sink.write(&bytes(10, 1), &cancel));
+            assert!(!sink.drain(&cancel));
+            sink.abandon();
+            assert_eq!(sink.halt_error(), Some(code));
+        }
+        assert_eq!(
+            (
+                sink.pcm.prepares,
+                sink.pcm.writes,
+                sink.pcm.drains,
+                sink.pcm.halts
+            ),
+            seen
+        );
+    }
+
+    #[test]
+    fn a_failed_halt_on_cancel_is_latched_and_refuses_the_next_stream() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut fake = Fake {
+            on_write: Some((4, Arc::clone(&cancel))),
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        fake.accept = 100;
+        let mut sink = sink(fake);
+        sink.begin(FORMAT);
+        assert!(!sink.write(&bytes(5_000, 1), &cancel));
+        assert_eq!(sink.fault(), Some(Fault::Cancelled));
+        assert_eq!(sink.halt_error(), Some(EIO));
+        assert_eq!(sink.pcm.halts, 1);
+        cancel.store(false, Ordering::SeqCst);
+        sink.pcm.halt_error = None;
+        refuses_every_new_stream(&mut sink, EIO);
+        assert_eq!(sink.pcm.halts, 1);
+        assert_eq!(sink.pcm.prepares, 1);
+    }
+
+    #[test]
+    fn a_failed_halt_after_a_stall_or_a_drain_failure_is_latched() {
+        let cancel = quiet();
+        let stalled = Fake {
+            consume: false,
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = sink(stalled);
+        sink.begin(FORMAT);
+        assert!(!sink.write(&bytes(20_000, 1), &cancel));
+        assert_eq!(sink.fault(), Some(Fault::Stalled));
+        assert_eq!(sink.halt_error(), Some(EIO));
+        sink.pcm.halt_error = None;
+        refuses_every_new_stream(&mut sink, EIO);
+
+        let broken = Fake {
+            drain_error: Some(EBADFD),
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = self::sink(broken);
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(500, 1), &cancel));
+        assert!(!sink.drain(&cancel));
+        assert_eq!(sink.fault(), Some(Fault::Errno(EBADFD)));
+        assert_eq!(sink.halt_error(), Some(EIO));
+        refuses_every_new_stream(&mut sink, EIO);
+    }
+
+    #[test]
+    fn a_failed_discard_halt_is_visible_and_survives_begin_and_reuse() {
+        let cancel = quiet();
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = sink(fake);
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(500, 1), &cancel));
+        assert_eq!(sink.fault(), None);
+        sink.abandon();
+        assert_eq!(sink.fault(), Some(Fault::Halt(EIO)));
+        assert_eq!(sink.halt_error(), Some(EIO));
+        assert_eq!(sink.pcm.halts, 1);
+        sink.pcm.halt_error = None;
+        refuses_every_new_stream(&mut sink, EIO);
+        assert_eq!(sink.pcm.halts, 1);
+    }
+
+    #[test]
+    fn a_failed_halt_on_a_format_change_is_latched() {
+        let cancel = quiet();
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = sink(fake);
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(500, 1), &cancel));
+        sink.begin(Format {
+            rate: 8_000,
+            channels: 1,
+        });
+        assert_eq!(sink.halt_error(), Some(EIO));
+        assert!(!sink.write(&bytes(10, 1), &cancel));
+        refuses_every_new_stream(&mut sink, EIO);
+    }
+
+    #[test]
+    fn the_first_failed_halt_is_kept() {
+        let cancel = quiet();
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = sink(fake);
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(500, 1), &cancel));
+        sink.abandon();
+        sink.pcm.halt_error = Some(EBADFD);
+        sink.abandon();
+        assert_eq!(sink.halt_error(), Some(EIO));
+        assert_eq!(sink.fault(), Some(Fault::Halt(EIO)));
+    }
+
+    #[test]
+    fn a_successful_halt_leaves_no_latch_and_the_sink_is_reusable() {
+        let cancel = quiet();
+        let mut sink = sink(Fake::default());
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(500, 1), &cancel));
+        sink.abandon();
+        assert_eq!((sink.fault(), sink.halt_error()), (None, None));
+        let again = bytes(300, 4);
+        sink.pcm.written.clear();
+        sink.begin(FORMAT);
+        assert_eq!((sink.fault(), sink.halt_error()), (None, None));
+        assert!(sink.write(&again, &cancel));
+        assert!(sink.drain(&cancel));
+        assert_eq!(sink.pcm.written, again);
+        assert_eq!((sink.pcm.prepares, sink.pcm.halts), (2, 1));
+        assert_eq!(sink.fault(), None);
+    }
+
+    #[test]
+    fn a_failed_halt_is_not_masked_by_the_cancel_that_caused_it_until_begin() {
+        let cancel = AtomicBool::new(true);
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let mut sink = sink(fake);
+        let free = quiet();
+        sink.begin(FORMAT);
+        assert!(sink.write(&bytes(10, 1), &free));
+        assert!(!sink.drain(&cancel));
+        assert_eq!(sink.fault(), Some(Fault::Cancelled));
+        assert_eq!(sink.halt_error(), Some(EIO));
+        sink.begin(FORMAT);
+        assert_eq!(sink.fault(), Some(Fault::Halt(EIO)));
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_failed_discard_halt_through_the_dl2_chain_refuses_the_next_stream() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let mut player = chain(&fake);
+        let cancel = quiet();
+        player.begin(MONO);
+        assert!(player.write(&tone()[..4_096], &cancel));
+        fake.lock().unwrap().halt_error = Some(EIO);
+        player.discard();
+        fake.lock().unwrap().halt_error = None;
+        let (prepares, writes, drains) = {
+            let fake = fake.lock().unwrap();
+            assert_eq!(fake.halts, 1);
+            (fake.prepares, fake.writes, fake.drains)
+        };
+        player.begin(MONO);
+        assert!(!player.write(&tone()[..4_096], &cancel));
+        assert!(!player.drain(&cancel));
+        let fake = fake.lock().unwrap();
+        assert_eq!(
+            (fake.prepares, fake.writes, fake.drains, fake.halts),
+            (prepares, writes, drains, 1)
+        );
+    }
+
+    fn reported(fake: Fake) -> (Reported<Fake>, Arc<Mutex<Report>>) {
+        let report = Arc::new(Mutex::new(Report::default()));
+        let sink = Reported::new(sink(fake), Arc::clone(&report));
+        (sink, report)
+    }
+
+    fn seen(report: &Arc<Mutex<Report>>) -> Report {
+        *report.lock().unwrap()
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_failed_halt_on_cancel_is_reported_and_fails_the_run() {
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let (mut reported, report) = reported(fake);
+        let cancel = quiet();
+        reported.begin(FORMAT);
+        assert!(reported.write(&bytes(500, 1), &cancel));
+        assert_eq!(seen(&report), Report::default());
+        reported.discard();
+        let halted = Report {
+            fault: Some(Fault::Halt(EIO)),
+            halt: Some(EIO),
+        };
+        assert_eq!(seen(&report), halted);
+        let error = conclude(Err("cancelled".into()), halted, Some(EIO), 0).unwrap_err();
+        assert!(error.starts_with("cancelled ("));
+        assert!(error.contains("halt Some(5)") && error.contains("Halt(5)"));
+        let error = conclude(Ok(1_000), halted, Some(EIO), 500).unwrap_err();
+        assert!(error.starts_with("halt failed ("));
+    }
+
+    #[test]
+    fn a_failed_halt_after_a_cancelled_write_keeps_both_faults() {
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let (mut reported, report) = reported(fake);
+        let cancel = quiet();
+        reported.begin(FORMAT);
+        assert!(reported.write(&bytes(500, 1), &cancel));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!reported.write(&bytes(500, 1), &cancel));
+        assert_eq!(
+            seen(&report),
+            Report {
+                fault: Some(Fault::Cancelled),
+                halt: Some(EIO)
+            }
+        );
+    }
+
+    #[test]
+    fn the_report_keeps_the_halt_across_a_new_stream() {
+        let fake = Fake {
+            halt_error: Some(EIO),
+            ..Fake::default()
+        };
+        let (mut reported, report) = reported(fake);
+        let cancel = quiet();
+        reported.begin(FORMAT);
+        assert!(reported.write(&bytes(500, 1), &cancel));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!reported.write(&bytes(500, 1), &cancel));
+        cancel.store(false, Ordering::SeqCst);
+        reported.begin(FORMAT);
+        assert!(!reported.write(&bytes(500, 1), &cancel));
+        assert!(!reported.drain(&cancel));
+        assert_eq!(
+            seen(&report),
+            Report {
+                fault: Some(Fault::Halt(EIO)),
+                halt: Some(EIO)
+            }
+        );
+        assert_eq!(
+            (reported.sink.pcm.prepares, reported.sink.pcm.halts),
+            (1, 1)
+        );
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_successful_discard_reports_nothing_and_the_sink_is_reused() {
+        let (mut reported, report) = reported(Fake::default());
+        let cancel = quiet();
+        reported.begin(FORMAT);
+        assert!(reported.write(&bytes(500, 1), &cancel));
+        reported.discard();
+        assert_eq!(seen(&report), Report::default());
+        reported.begin(FORMAT);
+        assert!(reported.write(&bytes(500, 2), &cancel));
+        assert!(reported.drain(&cancel));
+        assert_eq!(seen(&report), Report::default());
+        assert_eq!(
+            (reported.sink.pcm.prepares, reported.sink.pcm.halts),
+            (2, 1)
+        );
+        assert_eq!(
+            conclude(Ok(1_000), seen(&report), None, 500),
+            Ok((1_000, 500))
+        );
+    }
+
+    #[test]
+    fn failures_without_a_halt_keep_their_message_and_gain_the_halt_field() {
+        let report = Report {
+            fault: Some(Fault::Xrun),
+            halt: None,
+        };
+        let error = conclude(Err("playback failed".into()), report, Some(EPIPE), 0).unwrap_err();
+        assert_eq!(
+            error,
+            "playback failed (fault Some(Xrun), halt None, errno Some(32))"
+        );
     }
 
     struct Shared(Arc<Mutex<Fake>>);

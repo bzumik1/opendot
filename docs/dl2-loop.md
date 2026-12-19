@@ -10,9 +10,9 @@
 
 - Standard input only: raw 48000 Hz mono S16LE, non-empty, an even number of bytes.
 - No arguments. Any argument prints the usage and exits 2.
-- Nothing goes to standard output. Exit 0 prints `ok bytes_in=… frames_out=…` on standard error. Exit 1 prints one `refused:` or failure line.
+- Nothing goes to standard output. Exit 0 prints `ok bytes_in=… frames_out=…` on standard error. Exit 1 prints one `refused:` or failure line that ends with the sink fault, the halt error and the last errno, for example `(fault Some(Cancelled), halt Some(5), errno Some(5))`.
 - The tool refuses any `ALSA_*` environment variable. Use only a controlled guest with the stock ALSA configuration, no user configuration and no physical sound devices. Environment checks alone cannot establish what a local ALSA configuration does.
-- SIGINT and SIGTERM drop the queued audio and exit 1.
+- SIGINT and SIGTERM drop the queued audio and exit 1. If that drop fails, the line names the halt error.
 
 ## Build
 
@@ -49,11 +49,13 @@ Only `hw:0,0`, playback, nonblocking. Read-write interleaved, S16LE, 2 channels,
 - Partial writes and a trailing partial frame are carried. `EAGAIN` and `EINTR` are retried inside bounded waits of 20 ms. A write with no progress for 2 s fails with `Stalled`.
 - The sink polls the PCM state after requesting a drain. Only `Setup` is completion. `Prepared` re-issues the drain. The wait is bounded by the queued time plus one second.
 - A failed delay query, an underrun (`EPIPE`, `Xrun`) or an unexpected state fails the stream and drops the queued audio. There is no xrun recovery.
-- A cancel flag or `discard` drops the queued audio. The sink then accepts a new stream.
+- A cancel flag or `discard` drops the queued audio with `snd_pcm_drop`. If a stream was running and the drop succeeds, the sink then accepts a new stream.
+- A failed drop is a halt failure. The sink keeps the first halt error, reports it as `Fault::Halt` and refuses every later `begin`, `write` and `drain` without a further prepare, write or drain on the device. The latch survives `discard`, `begin` and a format change. Only a new sink clears it, so the lab exits 1 and a new process is needed. The earlier fault, such as `Cancelled` or `Stalled`, stays visible until the next `begin`.
+- The lab records the fault and the halt error after every write, drain, begin and discard, so a halt failure on a cancel is reported even though the cancel itself has no playback result. A run that ends normally but has a halt error still exits 1.
 
 ## Tests
 
-`alsa.rs` carries a fake PCM with virtual time. The tests cover partial writes, short and empty streams, the stall bounds, cancel and reuse after it, drain failures and the full `Dl2` chain. They run on the host with `cargo test --features announce`.
+`alsa.rs` carries a fake PCM with virtual time. The tests cover partial writes, short and empty streams, the stall bounds, cancel and reuse after it, drain failures, the full `Dl2` chain, a successful drop followed by reuse, a failed drop after a cancel, a stall, a drain failure, a format change and a discard, the latch across `begin` and reuse, and the report that the lab prints. They run on the host with `cargo test --features announce`.
 
 ## Verification at `63c3abf`
 
