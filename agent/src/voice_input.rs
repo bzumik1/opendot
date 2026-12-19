@@ -669,6 +669,131 @@ mod tests {
     const KINDS: [&str; 4] = ["empty", "cut frame", "stray byte", "oversized"];
 
     #[cfg(all(opendot_aloop, feature = "announce"))]
+    fn aborted_client(
+        mut client: crate::api::tests::NoiseClient,
+    ) -> thread::JoinHandle<(crate::api::tests::NoiseClient, Vec<Vec<u8>>)> {
+        thread::spawn(move || {
+            let mut received = Vec::new();
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                match kind {
+                    AUDIO => {
+                        received.push(audio(&payload).expect("an aborted run has no end marker"))
+                    }
+                    RUN_REQUEST => {
+                        assert!(payload.is_empty());
+                        break;
+                    }
+                    _ => panic!("unexpected packet {kind}"),
+                }
+            }
+            (client, received)
+        })
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_delayed_mute() {
+        const PERIOD: usize = 1920;
+        let Built {
+            voice, mut capture, ..
+        } = build(stepped(), &options(None)).unwrap();
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let mut client = connect(start(config));
+        subscribe_client(&mut client, 4);
+        ul9::open_aligned(&mut capture);
+        let source = ul9::source();
+        let start = capture.microphones.frame();
+        let skipped = ul9::skipped(&capture, PERIOD);
+        let offset = skipped - capture.input.reference_offset();
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        let peer = aborted_client(client);
+        let mut press = None;
+        let mut opened = 0;
+        let mut periods = 0;
+        crate::encrypted_loop::ul9_stream(&source, None, |period| {
+            let bytes = period.unwrap();
+            assert_eq!(bytes.len(), PERIOD * voice_input::FRAME_BYTES);
+            periods += 1;
+            let end = start + periods * PERIOD as u64;
+            let muted = press.is_some_and(|(_, report)| end >= report);
+            if muted && opened == periods - 1 {
+                assert_eq!(voice.status().phase, "streaming");
+                assert_eq!(voice.status().mute, Mute::Off);
+            }
+            let state = ul9::deliver(&mut capture, bytes);
+            if muted {
+                assert_eq!(state, State::Closed(Reason::Gate(Closed::Muted)));
+                assert_eq!(voice.status().mute, Mute::On);
+            } else {
+                assert_eq!(state, State::Open);
+                opened += 1;
+            }
+            if periods == 30 {
+                press = Some(capture.microphones.press(250 * FRAMES_PER_MS));
+            }
+        })
+        .unwrap();
+        let (at, reported) = press.unwrap();
+        assert_eq!(reported - at, 250 * FRAMES_PER_MS);
+        assert_eq!(periods, 50);
+        let before = (at - start) as usize;
+        let safe = ul9::decimated(&source[..before * voice_input::FRAME_BYTES], 0);
+        let queued = opened as usize * PERIOD / ul9::FACTOR - skipped;
+        assert!(offset + queued <= safe.len());
+        let allowed = ul9::frames(&safe[offset..offset + queued]);
+        assert_eq!(allowed.len(), 15);
+        let (mut client, received) = peer.join().unwrap();
+        assert!(received.len() >= 10);
+        assert!(allowed.starts_with(&received));
+        assert_eq!(voice.status().sent as usize, received.len());
+        let discarded = queued - received.len() * FRAME_SAMPLES;
+        assert!(discarded > 0);
+        assert_eq!(capture.tap.dropped(), discarded as u64);
+        end_run(&mut client);
+        wait_phase(&voice, "idle");
+        expect_silence(&mut client);
+        assert_eq!(voice.start(1), Err(Refused::Muted));
+        assert!(capture.tap.start(1).is_none());
+        let released = capture.microphones.release(0).unwrap();
+        ul9::open_aligned(&mut capture);
+        let hold = capture.microphones.frame() - released;
+        assert!(hold >= HOLD);
+        expect_silence(&mut client);
+        let mut next = source;
+        for frame in next.as_chunks_mut::<{ voice_input::FRAME_BYTES }>().0 {
+            frame.rotate_left(4);
+        }
+        let expected = ul9::frames(&ul9::decimated(&next, 0)[offset..]);
+        assert_ne!(expected[0], received[0]);
+        voice.start(3).unwrap();
+        for part in next
+            .as_chunks::<{ PERIOD * voice_input::FRAME_BYTES }>()
+            .0
+            .iter()
+            .take(25)
+        {
+            assert_eq!(ul9::deliver(&mut capture, part), State::Open);
+        }
+        accept(&mut client);
+        for wanted in &expected[..3] {
+            assert!(audio(&client.expect(AUDIO)).unwrap() == *wanted);
+        }
+        assert_eq!(client.expect(AUDIO), [0x10, 1]);
+        end_run(&mut client);
+        wait_phase(&voice, "idle");
+        expect_silence(&mut client);
+        println!(
+            "UL9 mute press={before} report={} opened={opened} sent={} discarded={discarded} hold={hold} fresh=3",
+            reported - start,
+            received.len()
+        );
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_overrun() {
@@ -702,23 +827,7 @@ mod tests {
         let expected = ul9::frames(&ul9::decimated(&source, 0)[offset..]);
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
-        let peer = thread::spawn(move || {
-            let mut received = Vec::new();
-            loop {
-                let (kind, payload) = client.receive().unwrap();
-                match kind {
-                    AUDIO => {
-                        received.push(audio(&payload).expect("an aborted run has no end marker"))
-                    }
-                    RUN_REQUEST => {
-                        assert!(payload.is_empty());
-                        break;
-                    }
-                    _ => panic!("unexpected packet {kind}"),
-                }
-            }
-            (client, received)
-        });
+        let peer = aborted_client(client);
         let mut live = 0;
         let result =
             crate::encrypted_loop::ul9_stream(&source, Some(action), |period| match period {
