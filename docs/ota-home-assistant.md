@@ -11,9 +11,10 @@ Home Assistant starts an update or a rollback and shows its state. A separate co
 | `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
 | `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
-| `tools/approve-package.sh` | Verifies the signatures and the FIT to SquashFS binding of a package, and only then makes the manifest of approved builds and the store of their files |
+| `tools/approve-package.sh` | Verifies the signatures and the FIT to SquashFS binding of a package, and only then signs the list of approved builds and makes the store of their files |
 | `tools/handover-tools.sh` | The commit, image ID and hashes of the tools that the two scripts around it use |
 | `tools/make-ota-test-package.sh`, `tools/test-approve-package.sh` | A test package signed with throwaway keys, and the packages that approval must refuse |
+| `tools/make-ota-test-approvals.sh` | Five signed lists of the test package for the test with Home Assistant, made by `approve-package.sh` with throwaway keys |
 | `tools/ha-ota-check.sh`, `.py` | The test with real Home Assistant Core |
 
 ## Decision: update entity plus services
@@ -39,14 +40,14 @@ The socket has mode 0600. A request is one line and the answer one line of JSON:
 
 ## Transfer of a build
 
-**Approved builds.** A `build` line binds one version to the length and SHA-256 of one FIT and of one SquashFS. The controller has these lines in its registry. The device has its own copy in `approved` (first line `opendot-ota-approved 1`, then the same `build` lines), written when the device is set up and never sent over the socket. A build is accepted only when all four values match one line of the device's own copy. A FIT may have at most 12,697,600 B and a system at most 131,088,384 B.
+**Approved builds.** A `build` line binds one version to the length and SHA-256 of one FIT and of one SquashFS. The controller has these lines in its registry. The device has its own signed list in `approved`, see "A new build for a device that is set up". A build is accepted only when all four values match one line of the device's own list. A FIT may have at most 12,697,600 B and a system at most 131,088,384 B.
 
 **Files.** The controller reads only `builds/SYSTEM_SHA256.sqfs` and `builds/FIT_SHA256.itb` in its state directory. The names come from the registry. Links and files that are not regular are refused. Both files are read and compared with the registry in full before the device is contacted.
 
 | Step | Controller | Device |
 |---|---|---|
 | 1 | Checks both files. On a mismatch the job ends with `build_not_available` and the device is not touched | |
-| 2 | Writes to the journal that the transfer starts | |
+| 2 | Sends the signed list, if it has one, and waits for `ok`. Then writes to the journal that the transfer starts | Verifies the list and stores it, or keeps the one it has |
 | 3 | `install BOOT_ID SLOT FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256` | Checks that it is the same boot and that the build is in its own `approved`, then runs `begin_update`. Only then it answers `ready` |
 | 4 | Sends the system | Empties the target's FIT, then its system. Writes the system and syncs it. A wrong length or hash ends here, before any byte of the FIT is written |
 | 5 | Sends the FIT and closes its side | Writes the FIT and syncs it. Data after the last byte are refused |
@@ -67,9 +68,54 @@ Any failure answers `refused WHY` and leaves the target not bootable. Both sides
 
 The device refuses a `volumes` directory that is a link or lies in `/dev`, `/sys` or `/proc`.
 
+### A new build for a device that is set up
+
+A list of approved builds is one file, so the builds and their signature can only be replaced together:
+
+```
+opendot-ota-approved 2
+sequence N
+build VERSION FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256
+...
+signature ED25519_SIGNATURE
+```
+
+The signature is plain Ed25519 over the bytes `opendot approved builds 1`, a zero byte, and everything in the file before the `signature` line. OpenSSL makes it, `ed25519-dalek` (`verify_strict`) checks it. A list has at most 16 KiB. It is always complete: it replaces the earlier one and adds nothing to it. `N` starts at 1 and grows with every list.
+
+**Keys.** There are three, and none stands in for another:
+
+| Key | Who holds the private part | What it is for |
+|---|---|---|
+| Approver (Ed25519) | Only the person who runs `approve-package.sh` | Which builds a device may accept. The device has the public key in `approver.pub`, pinned when it is set up; no message can change it |
+| Controller (Ed25519) | The controller | The confirmation of a trial. Set-up refuses a device whose approver is its controller |
+| FIT (RSA-4096) | Whoever builds the images | The signature of the kernel configurations |
+
+The controller reads the list from `approved` in its state directory and passes it on as it is. It neither checks nor changes it, and has no key to make one. Home Assistant never sees it.
+
+**Delivery.** It is part of every install, before the journal records a transfer and before `begin_update`: `approve BYTES`, then exactly that many bytes. The device takes the list only if all of this holds, otherwise it answers `refused` and keeps the one it has:
+
+| Check | Refusal |
+|---|---|
+| The whole message arrived | `approval-interrupted`, `approval-too-long` |
+| The pinned approver signed it | `approval-not-signed`, `approval-bad-signature` |
+| It has the right form | `approval-malformed` |
+| Its sequence is not lower than that of the stored list | `approval-older` |
+| With the same sequence it is the same file | `approval-conflicts` |
+| It still has the running build | `approval-drops-the-running-build` |
+| It still has the build in the other slot, if a rollback could start it | `approval-drops-the-retained-build` |
+| It could be written | `approval-not-stored` |
+
+A new list is written beside the old one, synced and renamed over it, and the directory is synced. A power cut leaves one whole list or the other. Storing a list changes no slot and no boot record.
+
+**Lost answers.** Sending the same list again is harmless: the device answers `ok` without writing. So the controller repeats the message until it has an answer or the preparation limit ends the job with `device_silent`. The device may then already have the new list. That starts nothing, and the next install goes on from there. A controller that is killed here resumes the job after its start, because no transfer had begun.
+
+A refusal ends the job with `device_refused:approval-…` before any transfer, so the build in the other slot stays available for a rollback. A rollback sends no list and works whatever the controller carries. Without a file `approved` the controller sends none, and the device decides by the list it has. A file that is unreadable, a link or too long ends the job with `approval_not_available`.
+
+**What the operator does** for a new build: runs `approve-package.sh` over a package with all the builds still in use and the new one, with the next sequence; copies the new files into the controller's `builds/`; replaces its `approved`, by a rename; adds the build to the registry; restarts the controller.
+
 ### Before a build is approved
 
-`tools/approve-package.sh` is the only place where signatures are checked. It runs where the list of approved builds is made, not in the controller and not on the device.
+`tools/approve-package.sh` is the only place where the signature of a FIT is checked. It runs where the list of approved builds is made, not in the controller and not on the device.
 
 **Trusted input.** Everything else, all of `PACKAGE_DIR` included, is untrusted.
 
@@ -77,6 +123,8 @@ The device refuses a `volumes` directory that is a link or lies in `/dev`, `/sys
 |---|---|
 | The certificate `KEY_NAME.crt` with the public key | An argument. Refused if it lies in the package |
 | The expected SHA-256 of its modulus | A separate argument. The operator must know it from somewhere other than the package or the place of the certificate; the script cannot check that |
+| The approver's private key | An argument: an unencrypted PEM file with the mode 400 or 600, not from the package |
+| The approver's expected public key and the sequence | Two arguments. The key must be the one that the devices have pinned |
 | `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from commit `6ef409b` pinned in `tools/handover-tools.sh`, so a changed working tree has no effect |
 | `fit_check_sign`, `fdt_add_pubkey` (U-Boot) | A directory; their SHA-256 is pinned in the same file |
 | The container image with `dtc`, OpenSSL and `dumpimage` | Its local ID, pinned in the same file, without a network |
@@ -89,16 +137,18 @@ The device refuses a `volumes` directory that is a link or lies in `/dev`, `/sys
 4. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
 5. The manifest, the lengths, the commit in `ORIGIN`, and that no two versions have the same FIT.
 
-The list and the store appear together under the new name, by one rename, after the last check. A refusal leaves nothing behind.
+**Signing.** Only then does a second container start, without a network. It sees the private key and the finished list, nothing of the package; the container that reads the untrusted package never has the key. OpenSSL compares the public part with the expected one, signs, and verifies the signature with the expected key. The script never copies or prints the private key.
 
-**What the device does.** Before `begin_update` it compares the lengths and hashes of the offered build with its own `approved`. It verifies no RSA signature and does not unpack the FIT. So it relies on `approved` having been made by this script and delivered unchanged; that delivery is the second trusted input, and it is simulated here by writing the file when the device is created.
+The list and the store appear together under the new name, by one rename, after that. A refusal leaves nothing behind. The script does not know the earlier lists: that the sequence is the next one, and that no build still in use is missing, is up to the operator, and each device checks it again.
+
+**What the device does.** Before `begin_update` it compares the lengths and hashes of the offered build with its own list, whose signature it verifies at every use. It verifies no RSA signature and does not unpack the FIT. So it relies on the approver signing only what this script has checked. Two things are trusted at set-up, and simulated here by writing the files when the device is created: the approver's public key and the first list.
 
 ### What is modelled
 
 | Real here | Modelled |
 |---|---|
 | Two kernels and two different SquashFS files built by the handover tools of commit `6ef409b`, in FITs signed with a throwaway test key, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
-| Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The device trusts only its `approved` |
+| Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The list of approved builds is signed, and the files are compared with it |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
 | `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
 | | stage1, the kernel and the health of the booted system. The images never run; `good`, `unhealthy` or `crashing` is set per build in `behaviours` |
@@ -154,6 +204,9 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
 | Approved files missing, changed or swapped in the controller | `build_not_available`; the device is not contacted and the earlier build stays available for a rollback |
 | Transfer interrupted, or its answer lost | `transfer_unknown`; nothing is sent again, no trial |
+| The list of approved builds in the controller is unreadable, a link or too long | `approval_not_available`; the device is not asked to install |
+| Device refuses the list of approved builds | `job_failed`, `device_refused:approval-…` in `last_error`; the device keeps its list, both builds and the rollback |
+| Answer to the list lost, or the device restarts there | The list is sent again; `device_silent` after the preparation limit |
 | Device refuses the build or its readback differs | `job_failed` in Home Assistant, `device_refused:WHY` in `last_error`; no trial |
 | Any other answer lost between two parts | The same question is asked again; one trial only |
 | Controller does not answer | `request_not_sent` or `outcome_unknown`, see above |
@@ -189,9 +242,17 @@ The real files need a clone with commit `6ef409b`, the two U-Boot tools, the loc
 ```
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
 tools/test-approve-package.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR
-tools/approve-package.sh local/two-systems/package local/two-systems/trust/opendot-ota-test.crt MODULUS_SHA256 HANDOVER_REPO UBOOT_TOOLS_DIR local/approved
-tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approved local/two-systems
+tools/make-ota-test-approvals.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR local/approvals
+tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approvals local/two-systems
 ```
+
+One package is approved with:
+
+```
+tools/approve-package.sh PACKAGE_DIR KEY_NAME.crt MODULUS_SHA256 APPROVER_KEY.pem APPROVER_PUBLIC_KEY SEQUENCE HANDOVER_REPO UBOOT_TOOLS_DIR NEW_OUTPUT_DIR
+```
+
+`make-ota-test-approvals.sh` keeps its private keys in `/dev/shm`, removes them when it ends, and fails if one is in the output. Its lists are `first` (sequence 1, only 1.0), `second` (2, both builds), `conflict` (2, only 1.1), `dropped` (3, only 1.1) and `foreign` (3, both, by another approver).
 
 `make-ota-test-package.sh` creates its keys in a tmpfs of a container without a network. They disappear with it and are never printed; the output keeps only the certificate and its fingerprint, in `trust/` beside `package/`. The script fails if it finds a private key in the output. `refused/` holds three FITs that must never be approved: signed with a foreign key of the same name, unsigned, and validly signed but meant for the other system.
 
@@ -205,6 +266,7 @@ mkdir -p "$HA/opendot_ota"
 key=$(opendot-ota-controller init state)
 opendot-ota-sim create lab "$key" 1.1 one 1.0:good 1.1:good 1.2:unhealthy > state/registry
 mv lab/builds state/builds
+cp lab/approved state/approved
 opendot-ota-sim run lab one 60000 &
 opendot-ota-controller serve state "$HA/opendot_ota/control.sock" --simulation
 ```
@@ -215,35 +277,45 @@ Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab`
 
 One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script):
 
-- 224 checks passed before the restart of Home Assistant and 19 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
+- 225 checks passed before the restart of Home Assistant and 20 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
 - They also cover a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
 - The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
-- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
+- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 38 s.
 
-`test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, and 26 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, and another `fit_check_sign`.
+`test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, the list signed by the approver including its sequence, and 37 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, another `fit_check_sign`, a version name that is too long, an approver's key that is not the expected one, of another kind, behind a passphrase, open to others or from the package, and five wrong sequences.
 
-The run `real` on the same day, with that package (two FITs of 11,361,354 B, systems of 6,520,832 B for 1.0 and 6,606,848 B for 1.1): 250 checks passed.
+The run `real` on the same day, with that package (two FITs of 11,361,354 B, systems of 6,520,832 B for 1.0 and 6,606,848 B for 1.1): 336 checks passed.
 
+- The device is set up with 1.0 only. The files and the registry line of 1.1 reach the controller later. Without the new list, and with the old one, the device answers `not-approved`.
+- Refused while 1.0 runs: a list by another approver, one signed with the controller's own key, a changed sequence, no signature, a cut signature, and a list without 1.0. Refused while 1.1 runs: the earlier list, another list with the same sequence, and one without the 1.0 kept for the rollback. Each time the stored list, the boot records, the ledger and the contents and modification times of both slots stay the same.
+- A list that never arrives ends in `device_silent`, with nothing changed. Then one install with the device killed between writing the new list and renaming it: the old list is still there, the restarted device gets the list again, the first answer to it is lost, and 1.1 is installed in one trial. Meanwhile a second install and a rollback are refused.
+- With a list in the controller that the device refuses, the rollback to the untouched 1.0 works. A controller killed while it waits for the answer to the list finishes the same install after its start.
 - The foreign, the unsigned and the mispaired FIT, put into the controller's registry and store as if it had been taken over, requested from Home Assistant while 1.0 and while 1.1 runs. The device answers `not-approved` each time; its boot records, both slots and the ledger stay unchanged, so `begin_update` did not run. The device refuses them because they are not on its list, not because it saw the signature.
 - Installs and rollbacks into both slots, 1.0 to 1.1 and back, each with the other SquashFS. After each, the target holds the approved bytes, and the files of the active slot have the same hashes and modification times as before.
 - For each direction, the device and the controller killed with `SIGKILL` at five points: before the system, 3,000,000 B into it, before the FIT, 5,000,000 B into it, and before the readback. Each ends in `transfer_unknown`, with the active pair unchanged, nothing sent again and no trial.
 - A lost request and a lost answer, one byte changed while writing either part, a trial without its confirmation, and two FITs swapped in the controller.
-- Peak resident memory at the end of the run: 1,668 kB for the controller and 1,512 kB for the device.
+- Peak resident memory at the end of the run: 1,676 kB for the controller and 1,552 kB for the device.
 
-The Rust tests repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
+The Rust tests repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail. So did seven in the delivery of the list: no check of the signature, an older list accepted, a conflicting one accepted, the running or the retained build dropped, the controller's key accepted as the approver's, and an install that goes on without an answer to the list.
 
 The 50 rounds move small files between simulated slots, and `real` moves real ones between regular files. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
 
-Home Assistant's own `analytics` and `marketplace` log errors in this container because it has no network. Its warnings about blocking calls come from the test script.
+Home Assistant's own `analytics` and `marketplace` log errors in this container because it has no network.
+
+**Blocking calls.** Earlier runs logged warnings about blocking calls in the event loop. All of them named the test script, none the integration, which only uses asyncio sockets. The last one, `scandir` after `PASS`, was the removal of the test's own directory. The test now does its file and process work in threads, prints `PASS` after the directory and the loop are gone, and fails when Home Assistant reports a blocking call. Neither run had one; a `listdir` put into the test's event loop on purpose made it fail.
 
 ## Remaining limitations
 
 - **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design.
-- **Signature of the FIT.** The device trusts its list. Whoever can write `approved` on the device, or run the approval with another certificate, can approve anything. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
+- **Signature of the FIT.** The device trusts its approver. Whoever has the approver's private key can approve anything, also without `approve-package.sh`. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
 - **One system for two builds.** The boot record names a build by its system only, so it cannot tell apart two builds that share a SquashFS; the FIT's hash in the signed statement and in the full readback does. The approval does not refuse such a pair of builds. The `real` run now uses two systems, so it no longer covers this case with real files.
 - **Time limit of the answer.** The answer to a transfer, including the readback, must come within the link timeout (30 s). Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
 - **Old state.** The formats of the registry and the journal changed to version 2. Version 1 is refused and not converted; no device uses it.
-- **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing, no signed release manifest, no way to add an approved build to a device that is already set up and no replacement of a key.
+- **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing. The approver's key cannot be replaced or revoked on a device, and where a production key would be kept is not decided; `approve-package.sh` takes neither a key behind a passphrase nor one in a hardware token.
+- **An older list written directly.** The sequence is kept only in the list itself. Whoever can write the files of a device can put back an older signed list, or another `approver.pub`. Nothing in hardware prevents that.
+- **A damaged list.** The device does not use a list that does not verify. The model of U-Boot also reads the list, so in the simulator such a device does not boot. On an Echo U-Boot does not read it.
+- **Content of a list.** It is not bound to one device, and it must hold every build that some device still runs or keeps for a rollback, so the packages of those builds must be kept. A build can be left out only when no slot holds it any more. Leaving it out is not an urgent revocation.
+- **A controller with an older list** than the device has cannot install anything, only roll back, until it gets the current one.
 - **Recovery.** `confirm_recovery` and `adopt_running` are not reachable from Home Assistant. A device that runs its fallback refuses updates with `device_not_committed`.
 - **Place.** The controller must run on the same machine as Home Assistant, as the same user and with a shared configuration directory. It is not packaged as an add-on or a service, and where it finally runs is not decided.
 - **Unavailable entity.** `update.install` while the controller is down reports success to its caller, and only Repairs, the sensor and Home Assistant's log say that nothing was sent (see "When the controller does not answer"). A client that looks only at the answer of the call is misled.
