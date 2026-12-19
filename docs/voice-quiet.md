@@ -36,7 +36,7 @@ Wait for the ready indication before speaking a command. An immediate command ca
 
 ## Limits
 
-A start accepted during playback can end idle if the input is closed when the worker finishes. A blocked HTTP connect can delay a start by up to three seconds. A panel confirmation during the wait may cost another 200 ms until the next check. A worker still busy at the ten-second deadline prevents that start.
+A start accepted during playback can end idle if the input is closed when the worker finishes. Connection cancellation and the measured panel handoff are covered in [the follow-up tests](assist-https.md). A worker still busy at the ten-second deadline prevents that start.
 
 The simulation uses 350 ms retention, 5 ms clock error and 500 ppm rate tolerance. Real capture uncertainty, playback halt, DMA and amplifier delay, room decay and microphone leakage remain unmeasured. No physical input or output was enabled by these changes.
 

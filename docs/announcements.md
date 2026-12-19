@@ -138,7 +138,7 @@ So the **clock of the Home Assistant machine must be synchronised** (NTP). If it
 
 ### Setting up Home Assistant
 
-Home Assistant builds the URLs it sends, so its own configuration must give exactly the approved origin. Read in the source of 2026.12.2 (`helpers/network.py`), not run:
+Home Assistant builds the URLs it sends, so its own configuration must give exactly the approved origin. The table follows `helpers/network.py` in 2026.12.2. The [HA Core integration check](assist-https.md) exercised the first row with only the internal URL configured.
 
 | TLS by | Use | Why |
 |---|---|---|
@@ -225,7 +225,7 @@ Limits:
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
 | concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
-| cancellation | checked every 50 ms while reading and every 10 ms while the output waits |
+| cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
 `Content-Length` and `Transfer-Encoding: chunked` together, two different lengths, another transfer coding or a chunk not followed by CRLF end the announcement with an error; a body shorter than its length or a chunked body without its last chunk ends as `stream ended early` after the audio received; a body without length or chunking is read to the close.
 
@@ -343,7 +343,7 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 ## Not done
 
 - A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
-- HTTPS with a real Home Assistant, on an ARM build or on an Echo: its time, its speed at TLS and its memory are not measured. No image has the feature, the options or a way to put the CA file on the device.
+- HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. Image integration and CA provisioning are open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.

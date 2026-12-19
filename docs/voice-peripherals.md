@@ -77,7 +77,7 @@ This is the decision of the project's UX specialist of 2026-12-19, implemented *
 | the microphone's mute is `on` or `unknown` | this comes first and stops everything. The ring is only released, never tested |
 | after the start of the agent | mute and ring are both unverified. The ring counts as verified after 5 s of good checks |
 | the ring is not verified | no run starts, whoever asks: `refused, the signalling is not verified`. The wake is off |
-| a run starts | the blue has to be written within 500 ms. Audio from before that is discarded and no frame leaves earlier |
+| a run starts | the blue has to be confirmed within 500 ms of source opening. A panel step that began before opening cannot confirm it and [rechecks immediately](assist-https.md). Audio from before that is discarded and no frame leaves earlier |
 | until all audio of the run has left | the ring is written again and read back every 200 ms, also when nothing changes; without a check in the last 250 ms no further frame leaves, without one for 500 ms the run is aborted |
 | a fault while listening | the run is aborted at once, waiting audio is dropped, no frame follows, a late answer is dropped, and no run starts by itself |
 | a fault after the end of listening | the answer may finish; the next start is blocked |
