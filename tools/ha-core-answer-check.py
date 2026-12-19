@@ -110,10 +110,10 @@ class Place:
         await asyncio.sleep(seconds)
         check(self.player.capture.size == size, f"{label}: no sample follows")
 
-    def exact(self, expected, label, segment=0):
+    async def exact(self, expected, label, segment=0):
         begin, rate, channels = self.heard()[segment]
         check((rate, channels) == (RATE, 1), f"{label}: 48 kHz mono")
-        samples = self.player.capture.read(begin)
+        samples = await self.player.capture.aread(begin)
         check(samples == expected, f"{label}: the output gets it sample for sample ({len(samples)} samples)")
         check(
             self.satellite.size_at_end() == self.player.capture.size,
@@ -127,7 +127,7 @@ class Place:
         await self.reported(True, label)
         check(self.satellite.states == WHOLE, f"{label}: listening, processing, responding, idle")
         check(len(self.heard()) == 1, f"{label}: one sound and no cue")
-        self.exact(audio.scaled(FIRST, percent, muted), label)
+        await self.exact(audio.scaled(FIRST, percent, muted), label)
 
 
 async def answers(place):
@@ -145,7 +145,7 @@ async def answers(place):
     run = core.event_names(core.pipeline_runs(place.hass)[-1])
     check(run[-1] == "run-end", "long answer: the pipeline ended long before")
     await place.reported(True, "long answer")
-    captured, original = place.player.capture.read(begin), audio.tone(RATE, 3, 550)
+    captured, original = await place.player.capture.aread(begin), audio.tone(RATE, 3, 550)
     found = audio.change(captured, original, audio.scaled(original, 20))
     check(len(captured) == len(original), "long answer: no sample is lost")
     check(found and found[0] >= before and found[1] - found[0] <= announcer.RAMP, "long answer: the volume changes in it after a ramp")
@@ -186,7 +186,7 @@ async def cancelled(place):
     await place.playing("microphone muted in the answer", RATE // 8)
     await agent.command("mute on")
     await place.reported(True, "microphone muted in the answer")
-    place.exact(audio.scaled(FIRST, 70), "microphone muted in the answer")
+    await place.exact(audio.scaled(FIRST, 70), "microphone muted in the answer")
     await agent.command("mute off")
 
 
@@ -213,7 +213,7 @@ async def new_run(place):
     await place.reported(True, f"{label}: its own answer")
     begin = place.heard()[-1][0]
     check(begin == silent, f"{label}: nothing was played while it listened")
-    check(place.player.capture.read(begin) == audio.scaled(FIRST, 70), f"{label}: its own answer is whole")
+    check(await place.player.capture.aread(begin) == audio.scaled(FIRST, 70), f"{label}: its own answer is whole")
     check(bytes(calls[-1].audio) == core.synthetic(60)[: len(calls[-1].audio)], f"{label}: the STT has the agent's frames only")
 
 
@@ -253,7 +253,7 @@ async def announcements(place):
         check(len(parts) == len(expected), f"{label}: {len(parts)} sounds and no cue of the agent")
         ends = [begin for begin, _, _ in parts[1:]] + [size]
         for (begin, *_), end, samples in zip(parts, ends, expected):
-            captured = place.player.capture.read(begin, end)
+            captured = await place.player.capture.aread(begin, end)
             if samples is None:
                 check(len(captured) > RATE // 10 and max(captured) > 500, f"{label}: the first sound is audible ({len(captured)} samples)")
             else:
@@ -278,7 +278,7 @@ async def announcement_conflicts(place):
     await place.reported(True, label)
     check(call.outcome != "listening", f"{label}: the run is over ({call.outcome})")
     check(place.satellite.states[-2:] == ["responding", "idle"], f"{label}: responding, then idle")
-    place.exact(tone, label)
+    await place.exact(tone, label)
     size = len(call.audio)
     await core.quiet(hass, agent, f"after {label}")
     check(len(call.audio) == size, f"{label}: the microphone stays closed")
@@ -290,7 +290,7 @@ async def announcement_conflicts(place):
     await place.playing(label)
     await announce(place, message="tone 440 1", preannounce=False)
     await place.reported(True, label)
-    check(place.player.capture.read(place.heard()[-1][0]) == tone, f"{label}: the announcement is whole")
+    check(await place.player.capture.aread(place.heard()[-1][0]) == tone, f"{label}: the announcement is whole")
 
     label = "two announcements at once"
     place.begin()
@@ -304,7 +304,7 @@ async def announcement_conflicts(place):
         raise SystemExit(f"FAIL: {label}: the second is accepted")
     await first
     await place.reported(True, label)
-    place.exact(tone, label)
+    await place.exact(tone, label)
 
     label = "stop in the announcement"
     place.begin()
@@ -329,7 +329,7 @@ async def announcement_conflicts(place):
     place.count += 1
     await place.reported(True, f"{label}: the answer")
     check(place.heard()[-1][0] == silent, f"{label}: nothing was played while it listened")
-    check(place.player.capture.read(silent) == audio.scaled(FIRST, 70), f"{label}: the answer is whole")
+    check(await place.player.capture.aread(silent) == audio.scaled(FIRST, 70), f"{label}: the answer is whole")
 
 
 async def reconnection(place, entry):

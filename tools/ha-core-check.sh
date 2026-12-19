@@ -13,6 +13,7 @@ answers) check=ha-core-answer-check.py ;;
 wake | wake:stepped) check=ha-core-wake-check.py ;;
 simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
 simulated-lp5036 | simulated-is31fl3246) check=ha-core-output-check.py ;;
+simulated-dl2 | simulated-dl2:control) check=ha-core-dl2-check.py ;;
 *) check= ;;
 esac
 case $source in
@@ -21,7 +22,7 @@ wake*) most=4 ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake|wake:stepped MODEL RECORDINGS" >&2
 	exit 2
 fi
@@ -29,6 +30,8 @@ agent=$(realpath "$1")
 model=/dev/null
 recordings=/dev/null
 case $source in
+simulated-dl2) set -- "$1" ;;
+simulated-dl2:control) set -- "$1" --output simulated --expect-refusal ;;
 simulated-*) set -- "$1" --source "$source" ;;
 wake*)
 	model=$(realpath "$3")

@@ -1,4 +1,5 @@
 import array
+import asyncio
 import math
 import pathlib
 import re
@@ -56,6 +57,9 @@ class Capture:
         samples = array.array("h")
         samples.frombytes(data[: len(data) - len(data) % 2])
         return samples
+
+    async def aread(self, start, end=None):
+        return await asyncio.to_thread(self.read, start, end)
 
 
 def change(captured, before, after):
