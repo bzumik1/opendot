@@ -770,7 +770,9 @@ mod tests {
 
     fn decoded(frame: &[u8]) -> Vec<i16> {
         frame
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect()
     }
