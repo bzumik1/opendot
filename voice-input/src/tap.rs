@@ -221,16 +221,15 @@ mod tests {
 
     #[test]
     fn the_skip_and_the_stall_limit_follow_the_policy() {
-        for (latency, age, skip, stall) in [
+        for (latency_ms, age, skip, stall) in [
             (0, 9600, 1640, 100_000_000),
-            (10_080, 9600, 3320, 100_000_000),
-            (10_081, 9600, 3321, 100_000_000),
-            (14_400, 4800, 3240, 50_000_000),
+            (110, 9600, 3401, 100_000_000),
+            (250, 9600, 5642, 100_000_000),
+            (250, 4800, 4842, 50_000_000),
         ] {
             let policy = Policy {
-                assumed_switch_latency: latency,
                 max_reading_age: age,
-                ..Policy::for_rate(UL9_RATE)
+                ..Policy::synthetic_with_latency(UL9_RATE, latency_ms)
             };
             assert_eq!(skipped_samples(&policy), skip);
             assert_eq!(stall_ns(&policy), stall);

@@ -7,21 +7,23 @@ use std::{
     io::{self, BufRead, Read},
     sync::{
         Arc,
+        atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, Sender, TryRecvError, channel},
     },
     thread,
     time::{Duration, Instant},
 };
 use voice_input::{
-    Clock, Input, Polarity, Reason, Session, State, Tap,
-    simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, frame_at, policy},
+    Clock, Input, MAX_LATENCY_MS, Polarity, Reason, Session, State, Tap,
+    simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, Timebase, policy},
 };
 
-const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, events, unplug, stall";
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
 const FRAMES_PER_MS: u64 = 96;
 const MAX_MS: u64 = 1000;
+const MAX_DRIFT_PPM: i32 = 2000;
 const LOST_FRAMES: u64 = 4800;
 const CLOCK_ERROR_NS: u64 = 40_000_000;
 const UNPLUGGED_NS: u64 = 400_000_000;
@@ -36,6 +38,7 @@ enum Action {
     Xrun,
     Gap,
     Clock,
+    Drift(i32),
     Events,
     Unplug,
     Stall,
@@ -72,25 +75,29 @@ impl AudioSource for TapSource {
 pub struct Profile {
     polarity: Polarity,
     latency_ms: u32,
+    stepped: bool,
 }
 
 pub fn profile(name: &str) -> Option<Profile> {
-    let (polarity, latency_ms) = match name.strip_prefix("simulated-ul9")? {
-        "" => (POLARITY, SYNTHETIC_LATENCY_MS),
-        ":unverified" => (Polarity::Unverified, SYNTHETIC_LATENCY_MS),
-        latency => (
-            POLARITY,
-            latency
-                .strip_prefix(':')?
-                .parse()
-                .ok()
-                .filter(|ms| u64::from(*ms) <= MAX_MS)?,
-        ),
+    let mut options = name.split(':');
+    if options.next() != Some("simulated-ul9") {
+        return None;
+    }
+    let mut profile = Profile {
+        polarity: POLARITY,
+        latency_ms: SYNTHETIC_LATENCY_MS,
+        stepped: false,
     };
-    Some(Profile {
-        polarity,
-        latency_ms,
-    })
+    for option in options {
+        match option {
+            "unverified" => profile.polarity = Polarity::Unverified,
+            "stepped" => profile.stepped = true,
+            latency => {
+                profile.latency_ms = latency.parse().ok().filter(|ms| *ms <= MAX_LATENCY_MS)?;
+            }
+        }
+    }
+    Some(profile)
 }
 
 fn voice(tap: Tap) -> Voice {
@@ -105,21 +112,29 @@ fn voice(tap: Tap) -> Voice {
 
 pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
     let epoch = Instant::now();
-    let clock: Clock = Arc::new(move || START_NS + epoch.elapsed().as_nanos() as u64);
+    let real: Clock = Arc::new(move || START_NS + epoch.elapsed().as_nanos() as u64);
+    let stepped = profile.stepped.then(|| Arc::new(AtomicU64::new(START_NS)));
+    let clock: Clock = match stepped.clone() {
+        Some(now) => Arc::new(move || now.load(Ordering::SeqCst)),
+        None => Arc::clone(&real),
+    };
     let microphones = Microphones::new(Arc::clone(&clock), SEED);
-    let policy = policy(profile.latency_ms);
+    let timebase = microphones.timebase();
     let (input, tap) = Input::ul9(
         microphones.switch(),
         profile.polarity,
         0,
-        policy,
+        policy(profile.latency_ms),
         Arc::clone(&clock),
     )
     .ok_or("the simulated input refused its microphone or policy")?;
+    let report = gate_report(&input);
+    let clock_name = if profile.stepped { "stepped" } else { "real" };
     let voice = Arc::new(voice(tap.clone()));
     let capture = Capture {
         voice: Arc::clone(&voice),
-        clock: Arc::clone(&clock),
+        real,
+        stepped,
         microphones,
         input,
         tap,
@@ -128,11 +143,8 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
     let console_voice = Arc::clone(&voice);
     let run = move || {
         eprintln!("voice: simulated UL9 input, no microphone; commands on stdin: {COMMANDS}");
-        eprintln!(
-            "input: synthetic switch profile of {} ms, not a hardware measurement; retention {} frames",
-            profile.latency_ms,
-            policy.retention()
-        );
+        eprintln!("{report}");
+        eprintln!("input: clock={clock_name}");
         let (actions, queue) = channel();
         let started = thread::Builder::new()
             .name("capture".into())
@@ -141,9 +153,30 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
             eprintln!("input: cannot start the capture: {e}");
             return;
         }
-        console(&console_voice, &clock, &actions, &mut io::stdin().lock());
+        console(
+            &console_voice,
+            &clock,
+            &timebase,
+            &actions,
+            &mut io::stdin().lock(),
+        );
     };
     Ok((voice, Box::new(run)))
+}
+
+fn gate_report(input: &Input<Switch>) -> String {
+    let policy = input.policy();
+    let latency = policy
+        .profile
+        .latency_ms()
+        .map_or_else(|| "none".into(), |ms| ms.to_string());
+    format!(
+        "input: gate profile={} latency_ms={latency} retention_frames={} reference_offset={} max_rate_error_ppm={} proof=none",
+        policy.profile.name(),
+        input.retention_frames(),
+        input.reference_offset(),
+        policy.max_rate_error_ppm,
+    )
 }
 
 #[derive(Default)]
@@ -151,6 +184,7 @@ struct Blocks {
     count: u64,
     shortest: usize,
     longest: usize,
+    latest_ns: u64,
 }
 
 impl Blocks {
@@ -167,7 +201,8 @@ impl Blocks {
 
 struct Capture {
     voice: Arc<Voice>,
-    clock: Clock,
+    real: Clock,
+    stepped: Option<Arc<AtomicU64>>,
     microphones: Microphones,
     input: Input<Switch>,
     tap: Tap,
@@ -212,9 +247,13 @@ impl Capture {
             }
             let (block, captured) = self.microphones.block();
             self.blocks.add(block[0].len());
-            let left = captured.mono_ns.saturating_sub((self.clock)());
-            thread::sleep(Duration::from_nanos(left));
-            let late = (self.clock)().saturating_sub(captured.mono_ns);
+            let due = self.microphones.timebase().ns(self.microphones.frame());
+            thread::sleep(Duration::from_nanos(due.saturating_sub((self.real)())));
+            let late = (self.real)().saturating_sub(due);
+            if let Some(now) = &self.stepped {
+                now.store(due, Ordering::SeqCst);
+            }
+            self.blocks.latest_ns = self.blocks.latest_ns.max(late);
             if late >= LATE_NS {
                 eprintln!(
                     "input: the capture ran {} ms late at frame {}",
@@ -256,14 +295,16 @@ impl Capture {
             Action::Xrun => {}
             Action::Gap => self.microphones.lose_frames(LOST_FRAMES),
             Action::Clock => self.microphones.mistime(CLOCK_ERROR_NS),
+            Action::Drift(ppm) => self.microphones.drift(ppm),
             Action::Events => self.microphones.switch().lose_events(),
             Action::Unplug => self.microphones.switch().unplug(UNPLUGGED_NS),
             Action::Stall => thread::sleep(STALL),
             Action::Report => eprintln!(
-                "input: {} blocks of {} to {} frames, at frame {}",
+                "input: {} blocks of {} to {} frames, at most {} ms late, at frame {}",
                 self.blocks.count,
                 self.blocks.shortest,
                 self.blocks.longest,
+                self.blocks.latest_ns / 1_000_000,
                 self.microphones.frame()
             ),
         }
@@ -296,6 +337,11 @@ fn parse(line: &str) -> Option<Command> {
         ["xrun"] => Action::Xrun,
         ["gap"] => Action::Gap,
         ["clock"] => Action::Clock,
+        ["drift", ppm] => Action::Drift(
+            ppm.parse()
+                .ok()
+                .filter(|ppm: &i32| ppm.unsigned_abs() <= MAX_DRIFT_PPM as u32)?,
+        ),
         ["events"] => Action::Events,
         ["unplug"] => Action::Unplug,
         ["stall"] => Action::Stall,
@@ -305,7 +351,13 @@ fn parse(line: &str) -> Option<Command> {
     Some(Command::Simulate(action))
 }
 
-fn console(voice: &Voice, clock: &Clock, actions: &Sender<Action>, input: &mut dyn BufRead) {
+fn console(
+    voice: &Voice,
+    clock: &Clock,
+    timebase: &Timebase,
+    actions: &Sender<Action>,
+    input: &mut dyn BufRead,
+) {
     loop {
         let mut line = Vec::new();
         match input.take(MAX_LINE).read_until(b'\n', &mut line) {
@@ -314,7 +366,7 @@ fn console(voice: &Voice, clock: &Clock, actions: &Sender<Action>, input: &mut d
         }
         match parse(&String::from_utf8_lossy(&line)) {
             Some(Command::Start(frames)) => {
-                let frame = frame_at((clock)());
+                let frame = timebase.frame((clock)());
                 match voice.start(frames) {
                     Ok(()) => eprintln!("input: started at frame {frame}"),
                     Err(reason) => {
@@ -343,19 +395,20 @@ fn console(voice: &Voice, clock: &Clock, actions: &Sender<Action>, input: &mut d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use voice_input::simulation::frame_ns;
 
     #[test]
     fn only_simulated_inputs_exist() {
-        for (name, polarity, latency_ms) in [
-            ("simulated-ul9", POLARITY, 110),
-            ("simulated-ul9:150", POLARITY, 150),
-            ("simulated-ul9:unverified", Polarity::Unverified, 110),
+        for (name, polarity, latency_ms, stepped) in [
+            ("simulated-ul9", POLARITY, 250, false),
+            ("simulated-ul9:150", POLARITY, 150, false),
+            ("simulated-ul9:stepped", POLARITY, 250, true),
+            ("simulated-ul9:333:stepped", POLARITY, 333, true),
+            ("simulated-ul9:unverified", Polarity::Unverified, 250, false),
         ] {
             let expected = Profile {
                 polarity,
                 latency_ms,
+                stepped,
             };
             assert_eq!(profile(name), Some(expected));
         }
@@ -366,6 +419,7 @@ mod tests {
             "/dev/input/event0",
             "simulated-ul9:",
             "simulated-ul9:1001",
+            "simulated-ul9:live",
             "simulated-ul9150",
         ] {
             assert_eq!(profile(name), None);
@@ -380,6 +434,8 @@ mod tests {
             "open",
             "press 1001",
             "press",
+            "drift 2001",
+            "drift",
             "start",
         ] {
             assert_eq!(parse(line), None, "{line}");
@@ -388,7 +444,32 @@ mod tests {
             parse("press 105\n"),
             Some(Command::Simulate(Action::Press(105)))
         );
+        assert_eq!(
+            parse("drift -400"),
+            Some(Command::Simulate(Action::Drift(-400)))
+        );
         assert_eq!(parse("start 5"), Some(Command::Start(5)));
+    }
+
+    #[test]
+    fn the_report_names_the_profile_and_no_proof() {
+        for (latency_ms, retention, offset) in [(250, 33_612, 5602), (70, 16_326, 2721)] {
+            let microphones = Microphones::new(Arc::new(|| START_NS), 1);
+            let (input, _) = Input::ul9(
+                microphones.switch(),
+                POLARITY,
+                0,
+                policy(latency_ms),
+                Arc::new(|| START_NS),
+            )
+            .unwrap();
+            assert_eq!(
+                gate_report(&input),
+                format!(
+                    "input: gate profile=synthetic latency_ms={latency_ms} retention_frames={retention} reference_offset={offset} max_rate_error_ppm=500 proof=none"
+                )
+            );
+        }
     }
 
     #[test]
@@ -401,6 +482,8 @@ mod tests {
         );
         for reason in [
             Reason::Gate(Closed::Settling),
+            Reason::Gate(Closed::RateUnqualified),
+            Reason::Gate(Closed::Unproven),
             Reason::Gate(Closed::Xrun),
             Reason::Malformed,
             Reason::Clock,
@@ -426,7 +509,7 @@ mod tests {
         .unwrap();
         let mut step = |microphones: &mut Microphones| {
             let (block, captured) = microphones.block();
-            now.store(frame_ns(microphones.frame()), Ordering::SeqCst);
+            now.store(captured.mono_ns, Ordering::SeqCst);
             input.block(&block, captured)
         };
         while step(&mut microphones) != State::Open {}

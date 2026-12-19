@@ -4,13 +4,21 @@ use crate::{
 };
 use micprobe::{
     frame::{Layout, Sku, UL9_CHANNELS, UL9_RATE},
-    mute::{Closed, Policy},
+    mute::{Closed, Policy, Profile},
     mute_events::{EventDevice, MuteEvents},
     mute_sensor::{Opener, Polarity, Status},
     split::Pipeline,
     timeline::Anchor,
 };
 use std::{fmt, sync::Arc};
+
+pub const MAX_LATENCY_MS: u32 = 1000;
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+pub trait SimulatedSwitch: Opener<Device: EventDevice> + sealed::Sealed {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Captured {
@@ -47,21 +55,25 @@ pub enum State {
 }
 
 fn acceptable(policy: &Policy) -> bool {
-    let limit = Policy::for_rate(UL9_RATE);
-    policy.rate == limit.rate
+    let limit = Policy::synthetic(UL9_RATE);
+    let Profile::Synthetic { latency_ms } = policy.profile else {
+        return false;
+    };
+    latency_ms <= MAX_LATENCY_MS
+        && policy.rate == limit.rate
         && policy.open_hold >= limit.open_hold
         && (1..=limit.max_reading_age).contains(&policy.max_reading_age)
         && policy.max_reading_lead <= limit.max_reading_lead
         && policy.max_sync_error <= limit.max_sync_error
-        && policy.assumed_switch_latency <= UL9_RATE as usize
+        && policy.max_anchor_lead <= limit.max_anchor_lead
+        && policy.max_rate_error_ppm <= limit.max_rate_error_ppm
         && policy.suspect_zero_run <= limit.suspect_zero_run
         && policy.nonzero_while_muted <= limit.nonzero_while_muted
 }
 
 pub struct Input<O>
 where
-    O: Opener,
-    O::Device: EventDevice,
+    O: SimulatedSwitch,
 {
     pipeline: Pipeline,
     events: MuteEvents<O>,
@@ -74,8 +86,7 @@ where
 
 impl<O> Input<O>
 where
-    O: Opener,
-    O::Device: EventDevice,
+    O: SimulatedSwitch,
 {
     pub fn ul9(
         opener: O,
@@ -99,6 +110,18 @@ where
             state: State::Closed(Reason::Gate(Closed::NoReading)),
         };
         Some((input, Tap(shared)))
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.pipeline.gate().policy()
+    }
+
+    pub fn retention_frames(&self) -> usize {
+        self.pipeline.microphone_delay_frames()
+    }
+
+    pub fn reference_offset(&self) -> usize {
+        self.pipeline.reference_offset()
     }
 
     pub fn state(&self) -> State {
@@ -158,10 +181,12 @@ where
                     Pushed::Overflow => self.doubt(Reason::Overflow),
                 }
             }
-            Err(Closed::Settling) if gate.closures() != closures => {
+            Err(Closed::Settling | Closed::RateUnqualified) if gate.closures() != closures => {
                 self.close(Reason::Gate(Closed::Unsynced))
             }
-            Err(Closed::Settling) if self.rearming && poll.status == Status::Ok => {
+            Err(Closed::Settling | Closed::RateUnqualified)
+                if self.rearming && poll.status == Status::Ok =>
+            {
                 self.shared.close();
                 self.state = State::Rearming;
                 self.state
@@ -188,8 +213,7 @@ where
 
 impl<O> Drop for Input<O>
 where
-    O: Opener,
-    O::Device: EventDevice,
+    O: SimulatedSwitch,
 {
     fn drop(&mut self) {
         self.shared.close();

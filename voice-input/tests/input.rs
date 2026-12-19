@@ -1,17 +1,20 @@
 use micprobe::{
     decimate::{VOICE_BETA, VOICE_CUTOFF_HZ, VOICE_TAPS, kaiser_lowpass},
-    mute::{Closed, Policy},
+    mute::{Closed, Evidence, Policy, Profile},
     mute_sensor::Status,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use voice_input::{
-    CAPACITY, Captured, Clock, Input, Polarity, Read, Reason, Session, State, Tap,
+    CAPACITY, Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Read, Reason, Session, State, Tap,
     simulation::{
-        LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, frame_at,
-        policy, sample,
+        LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, policy,
+        sample,
     },
 };
 
@@ -63,7 +66,7 @@ impl Rig {
     fn step(&mut self) -> State {
         let (block, captured) = self.microphones.block();
         self.now.fetch_max(
-            voice_input::simulation::frame_ns(self.microphones.frame()),
+            self.microphones.timebase().ns(self.microphones.frame()),
             Ordering::SeqCst,
         );
         self.input.block(&block, captured)
@@ -168,10 +171,11 @@ fn nothing_captured_after_a_press_leaves_at_any_point_of_any_block() {
         let sent_before = sent.len();
         assert!(sent_before > 0);
 
-        let (pressed, edge) = rig.microphones.press(match seed % 4 {
+        let (pressed, edge) = rig.microphones.press(match seed % 5 {
             0 => 100 * FRAMES_PER_MS,
             1 => 105 * FRAMES_PER_MS,
-            2 => LATENCY,
+            2 => 249 * FRAMES_PER_MS,
+            3 => LATENCY,
             _ => random.random(LATENCY + 1),
         });
         assert_eq!(rig.stream(&mut session, 40_000, &mut sent), Read::Lost);
@@ -206,7 +210,7 @@ fn nothing_captured_after_a_press_leaves_at_any_point_of_any_block() {
 
 #[test]
 fn the_retention_and_the_skip_follow_the_assumed_latency() {
-    for latency_ms in [0, 70, 105, 110, 150] {
+    for latency_ms in [0, 70, 105, 110, 249, 250, 251, 333] {
         for seed in 80..84 {
             let mut rig = Rig::assuming(latency_ms, seed, POLARITY, 0);
             rig.until(State::Open);
@@ -215,9 +219,13 @@ fn the_retention_and_the_skip_follow_the_assumed_latency() {
             let mut sent = Vec::new();
             rig.stream(&mut session, 60_000, &mut sent);
             let (first, last) = newest_frames(&rig, &sent, started);
-            let retention = policy(latency_ms).retention() as u64;
+            let drifted = (u64::from(latency_ms) * 96 * 10_005).div_ceil(10_000);
+            let retention = (9600 + drifted).next_multiple_of(6);
+            assert_eq!(rig.input.retention_frames() as u64, retention);
+            assert_eq!(rig.input.reference_offset() as u64, retention / 6);
             assert!((started..started + 2 * LONGEST_BLOCK).contains(&(first - 240)));
-            assert!(last <= rig.microphones.frame() - retention);
+            let delay = rig.microphones.frame() - 1 - last;
+            assert!((retention..retention + 32 * 6).contains(&delay), "{delay}");
 
             let latency = u64::from(latency_ms) * FRAMES_PER_MS;
             let (pressed, _) = rig.microphones.press(latency);
@@ -240,14 +248,30 @@ fn a_looser_policy_is_refused() {
     assert!(accepted(|_| {}));
     assert!(accepted(|p| p.open_hold += 1));
     assert!(accepted(|p| p.max_reading_age -= 1));
-    let looser: [fn(&mut Policy); 9] = [
+    assert!(accepted(
+        |p| p.profile = Profile::Synthetic { latency_ms: 0 }
+    ));
+    let looser: [fn(&mut Policy); 13] = [
         |p| p.rate = 48_000,
         |p| p.open_hold -= 1,
         |p| p.max_reading_age += 1,
         |p| p.max_reading_age = 0,
         |p| p.max_reading_lead += 1,
         |p| p.max_sync_error += 1,
-        |p| p.assumed_switch_latency = 96_001,
+        |p| p.max_anchor_lead += 1,
+        |p| p.max_rate_error_ppm += 1,
+        |p| {
+            p.profile = Profile::Synthetic {
+                latency_ms: MAX_LATENCY_MS + 1,
+            }
+        },
+        |p| p.profile = Profile::Live(Evidence::NONE),
+        |p| {
+            p.profile = Profile::Live(Evidence {
+                polarity: POLARITY,
+                latency_bound_ms: NonZeroU32::new(250),
+            })
+        },
         |p| p.suspect_zero_run += 1,
         |p| p.nonzero_while_muted += 1,
     ];
@@ -258,19 +282,122 @@ fn a_looser_policy_is_refused() {
 
 #[test]
 fn a_switch_slower_than_assumed_leaks_and_the_reference_shows_it() {
-    let mut rig = Rig::open(5);
-    let started = rig.microphones.frame();
-    let mut session = rig.tap.start(ALL).unwrap();
-    let mut sent = Vec::new();
-    rig.stream(&mut session, 60_000, &mut sent);
-    let latency = 300 * FRAMES_PER_MS;
-    let (pressed, _) = rig.microphones.press(latency);
-    assert_eq!(rig.stream(&mut session, 60_000, &mut sent), Read::Lost);
-    let (_, last) = newest_frames(&rig, &sent, started);
-    let retention = policy(SYNTHETIC_LATENCY_MS).retention() as u64;
-    assert!(last > pressed);
-    assert!(last <= pressed + latency - retention);
-    assert!(sent.iter().any(|&sample| sample > 20_000));
+    let mut random = Microphones::new(Arc::new(|| 0), 7);
+    for latency_ms in [251, 300, 350, 400, 600] {
+        for seed in 1..=10 {
+            let mut rig = Rig::open(seed);
+            let started = rig.microphones.frame();
+            let mut session = rig.tap.start(ALL).unwrap();
+            let mut sent = Vec::new();
+            rig.stream(&mut session, 50_000 + random.random(9000), &mut sent);
+            let latency = latency_ms * FRAMES_PER_MS;
+            let (pressed, _) = rig.microphones.press(latency);
+            assert_eq!(rig.stream(&mut session, 70_000, &mut sent), Read::Lost);
+            let (_, last) = newest_frames(&rig, &sent, started);
+            let leaked = (last + 1).saturating_sub(pressed);
+            assert!(leaked <= latency - LATENCY, "{latency_ms} {leaked}");
+            let retention = rig.input.retention_frames() as u64;
+            assert!(leaked <= latency.saturating_sub(retention));
+            if latency_ms >= 400 {
+                assert!(leaked > 0);
+                assert!(leaked + LONGEST_BLOCK + 32 * 6 >= latency - retention);
+            }
+            if latency_ms == 600 {
+                assert!(sent.iter().any(|&sample| sample > 20_000));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drift_inside_the_tolerance_keeps_the_bound() {
+    for ppm in [-450, -200, 200, 450] {
+        for seed in 1..=6 {
+            let mut rig = Rig::new(seed, POLARITY, 0);
+            rig.microphones.drift(ppm);
+            let started = rig.until(State::Open);
+            let mut session = rig.tap.start(ALL).unwrap();
+            let mut sent = Vec::new();
+            for _ in 0..6 {
+                assert_eq!(rig.stream(&mut session, 96_000, &mut sent), Read::Pending);
+                assert_eq!(rig.input.state(), State::Open);
+            }
+            let (pressed, edge) = rig.microphones.press(0);
+            let edge_ns = rig.microphones.timebase().ns(edge);
+            assert_eq!(rig.stream(&mut session, 40_000, &mut sent), Read::Lost);
+            assert!(edge_ns <= rig.now.load(Ordering::SeqCst));
+            let (_, last) = newest_frames(&rig, &sent, started);
+            assert!(last < pressed);
+            rig.microphones.release(0);
+            rig.until(State::Open);
+
+            let mut session = rig.tap.start(ALL).unwrap();
+            let started = rig.microphones.frame();
+            let mut sent = Vec::new();
+            rig.stream(&mut session, 60_000, &mut sent);
+            let late = 250 * u64::from(1_000_000_u32.saturating_add_signed(ppm)) * 96;
+            let (pressed, _) = rig.microphones.press(late / 1_000_000);
+            assert_eq!(rig.stream(&mut session, 40_000, &mut sent), Read::Lost);
+            let (_, last) = newest_frames(&rig, &sent, started);
+            assert!(last < pressed);
+        }
+    }
+}
+
+#[test]
+fn a_drift_beyond_the_tolerance_closes_and_stays_closed() {
+    for ppm in [-5000, -1000, -700, 700, 1000, 5000] {
+        for seed in 1..=6 {
+            let mut rig = Rig::open(seed);
+            let mut session = rig.tap.start(ALL).unwrap();
+            rig.run(50_000);
+            rig.microphones.drift(ppm);
+            let at = rig.microphones.frame();
+            rig.until(State::Closed(Reason::Gate(Closed::Unsynced)));
+            let budget = 4_000_000 / (u64::from(ppm.unsigned_abs()) - 500);
+            assert!(rig.microphones.frame() - at <= budget + 2 * LONGEST_BLOCK);
+            assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+            let to = rig.microphones.frame() + 10 * HOLD;
+            while rig.microphones.frame() < to {
+                let state = rig.step();
+                assert!(
+                    matches!(
+                        state,
+                        State::Closed(Reason::Gate(Closed::Unsynced | Closed::RateUnqualified))
+                    ),
+                    "{ppm} {state:?}"
+                );
+                assert!(rig.tap.start(ALL).is_none());
+            }
+            rig.microphones.drift(0);
+            let at = rig.microphones.frame();
+            assert!(rig.until(State::Open) >= at);
+            assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+        }
+    }
+}
+
+#[test]
+fn small_losses_add_up_and_close() {
+    for seed in 1..=10 {
+        let mut rig = Rig::open(seed);
+        let mut session = rig.tap.start(ALL).unwrap();
+        rig.run(50_000);
+        let mut lost = 0;
+        while rig.input.state() == State::Open {
+            rig.microphones.lose_frames(2);
+            lost += 2;
+            rig.step();
+            assert!(lost <= 40, "{lost}");
+        }
+        assert_eq!(
+            rig.input.state(),
+            State::Closed(Reason::Gate(Closed::Unsynced))
+        );
+        assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+        let at = rig.microphones.frame();
+        assert!(rig.until(State::Open) - at >= HOLD);
+    }
 }
 
 type Doubt = (&'static str, fn(&mut Rig), Option<Reason>);
@@ -408,7 +535,7 @@ fn every_doubt_closes_drops_holds_and_needs_a_new_start() {
             assert_eq!(drain(&mut session, &mut sent), Read::Lost, "{name}");
             let restarted = rig.microphones.frame();
             let mut session = rig.tap.start(ALL).unwrap();
-            rig.stream(&mut session, 30_000, &mut sent);
+            rig.stream(&mut session, 45_000, &mut sent);
             let (first, _) = newest_frames(&rig, &sent, restarted);
             assert!(first - 240 >= restarted, "{name}");
         }
@@ -525,12 +652,12 @@ fn a_start_inside_a_block_excludes_the_frames_before_it() {
         let before = rig.now.load(Ordering::SeqCst);
         let inside = before + (captured.mono_ns - before) / 2;
         rig.now.store(inside, Ordering::SeqCst);
-        let started = frame_at(inside);
+        let started = rig.microphones.timebase().frame(inside);
         let mut session = rig.tap.start(ALL).unwrap();
         rig.now.store(captured.mono_ns, Ordering::SeqCst);
         rig.input.block(&block, captured);
         let mut sent = Vec::new();
-        rig.stream(&mut session, 40_000, &mut sent);
+        rig.stream(&mut session, 45_000, &mut sent);
         let (first, _) = newest_frames(&rig, &sent, started);
         assert!(first - 240 >= started);
     }
@@ -543,7 +670,7 @@ fn only_the_chosen_microphone_is_sent() {
         let started = rig.until(State::Open);
         let mut session = rig.tap.start(ALL).unwrap();
         let mut sent = Vec::new();
-        rig.stream(&mut session, 30_000, &mut sent);
+        rig.stream(&mut session, 45_000, &mut sent);
         for channel in 0..6 {
             let found =
                 Reference::new(channel).locate(&rig, &sent, started, started + 4 * LONGEST_BLOCK);
@@ -564,4 +691,59 @@ fn dropping_the_input_closes_the_session() {
     drop(input);
     assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
     assert!(tap.start(ALL).is_none());
+}
+
+#[test]
+fn a_reader_that_pauses_gets_every_sample_in_order_or_nothing() {
+    for seed in 1..=10 {
+        let mut rig = Rig::open(seed);
+        let started = rig.microphones.frame();
+        let mut session = rig.tap.start(ALL).unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..12 {
+            let pause = rig.microphones.random(90_000);
+            rig.run(pause);
+            assert_eq!(drain(&mut session, &mut sent), Read::Pending);
+        }
+        newest_frames(&rig, &sent, started);
+        rig.until(State::Closed(Reason::Overflow));
+        let before = sent.len();
+        assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+        assert_eq!(sent.len(), before);
+        assert!((1..=CAPACITY as u64).contains(&rig.tap.dropped()));
+        rig.until(State::Open);
+        assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+    }
+}
+
+#[test]
+fn runs_one_after_another_never_share_a_sample() {
+    let mut rig = Rig::open(77);
+    let mut newest = 0;
+    for _ in 0..20 {
+        let started = rig.microphones.frame();
+        let mut session = rig.tap.start(ALL).unwrap();
+        let mut sent = Vec::new();
+        let frames = 40_000 + rig.microphones.random(20_000);
+        assert_eq!(rig.stream(&mut session, frames, &mut sent), Read::Pending);
+        let (first, last) = newest_frames(&rig, &sent, started);
+        assert!(first - 240 >= started && first - 240 > newest);
+        newest = last;
+        drop(session);
+        rig.until(State::Open);
+    }
+}
+
+#[test]
+fn a_frame_and_its_time_name_each_other() {
+    let mut microphones = Microphones::new(Arc::new(|| 0), 3);
+    for ppm in [0, 450, -450, 2000, -2000] {
+        microphones.drift(ppm);
+        let timebase = microphones.timebase();
+        for _ in 0..2000 {
+            microphones.block();
+            let frame = microphones.frame();
+            assert_eq!(timebase.frame(timebase.ns(frame)), frame);
+        }
+    }
 }

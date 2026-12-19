@@ -1,4 +1,6 @@
-use crate::{Captured, Clock, Polarity};
+pub use micprobe::mute::SYNTHETIC_LATENCY_MS;
+
+use crate::{Captured, Clock, Polarity, SimulatedSwitch, input::sealed::Sealed};
 use micprobe::{
     frame::{UL9_CHANNELS, UL9_RATE},
     mute::{Policy, SW_MUTE_DEVICE},
@@ -13,10 +15,12 @@ use std::{
 
 pub const START_NS: u64 = 10_000_000_000;
 pub const LONGEST_BLOCK: u64 = 1500;
-pub const SYNTHETIC_LATENCY_MS: u32 = 110;
 pub const POLARITY: Polarity = Polarity::SetMeansMuted;
 
+pub const MAX_DRIFT_PPM: i32 = 10_000;
+
 const NS: u128 = 1_000_000_000;
+const MILLION: u128 = 1_000_000;
 const ENODEV: i32 = 19;
 const SYN_DROPPED: u16 = 3;
 const PRESSED: i32 = 0x6000_0000;
@@ -24,18 +28,66 @@ const REFERENCE: i32 = -0x6000_0000;
 const UNWIRED: i32 = 0x3333_3300;
 
 pub fn policy(latency_ms: u32) -> Policy {
-    Policy {
-        assumed_switch_latency: (UL9_RATE / 1000 * latency_ms) as usize,
-        ..Policy::for_rate(UL9_RATE)
+    Policy::synthetic_with_latency(UL9_RATE, latency_ms)
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    frame: u64,
+    ns: u64,
+    ppm: i32,
+}
+
+impl Segment {
+    fn rate_millionths(self) -> u128 {
+        u128::from(UL9_RATE) * u128::from(1_000_000_u32.saturating_add_signed(self.ppm))
+    }
+
+    fn ns(self, frame: u64) -> u64 {
+        let frames = u128::from(frame.saturating_sub(self.frame));
+        self.ns + (frames * NS * MILLION).div_ceil(self.rate_millionths()) as u64
+    }
+
+    fn frame(self, ns: u64) -> u64 {
+        let elapsed = u128::from(ns.saturating_sub(self.ns));
+        self.frame + (elapsed * self.rate_millionths() / (NS * MILLION)) as u64
     }
 }
 
-pub fn frame_ns(frame: u64) -> u64 {
-    START_NS + (u128::from(frame) * NS / u128::from(UL9_RATE)) as u64
+#[derive(Clone)]
+pub struct Timebase(Arc<Mutex<Segment>>);
+
+impl Default for Timebase {
+    fn default() -> Timebase {
+        Timebase(Arc::new(Mutex::new(Segment {
+            frame: 0,
+            ns: START_NS,
+            ppm: 0,
+        })))
+    }
 }
 
-pub fn frame_at(ns: u64) -> u64 {
-    (u128::from(ns.saturating_sub(START_NS)) * u128::from(UL9_RATE) / NS) as u64
+impl Timebase {
+    fn lock(&self) -> MutexGuard<'_, Segment> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn ns(&self, frame: u64) -> u64 {
+        self.lock().ns(frame)
+    }
+
+    pub fn frame(&self, ns: u64) -> u64 {
+        self.lock().frame(ns)
+    }
+
+    fn drift(&self, frame: u64, ppm: i32) {
+        let mut segment = self.lock();
+        *segment = Segment {
+            frame,
+            ns: segment.ns(frame),
+            ppm: ppm.clamp(-MAX_DRIFT_PPM, MAX_DRIFT_PPM),
+        };
+    }
 }
 
 pub fn sample(frame: u64, channel: usize, pressed: bool) -> i32 {
@@ -110,6 +162,10 @@ impl Switch {
     }
 }
 
+impl Sealed for Switch {}
+
+impl SimulatedSwitch for Switch {}
+
 impl Opener for Switch {
     type Device = Device;
 
@@ -147,7 +203,7 @@ impl SwitchDevice for Device {
         Ok(set_bit(SW_MUTE_DEVICE, buf))
     }
 
-    fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let now_ns = (self.switch.clock)();
         let mut kernel = self.switch.lock();
         if self.opened_ns < kernel.gone_until_ns {
@@ -189,6 +245,7 @@ impl EventDevice for Device {
 
 pub struct Microphones {
     switch: Switch,
+    timebase: Timebase,
     frame: u64,
     random: u64,
     presses: Vec<(u64, u64)>,
@@ -202,6 +259,7 @@ impl Microphones {
                 kernel: Arc::default(),
                 clock,
             },
+            timebase: Timebase::default(),
             frame: 0,
             random: seed | 1,
             presses: Vec::new(),
@@ -211,6 +269,14 @@ impl Microphones {
 
     pub fn switch(&self) -> Switch {
         self.switch.clone()
+    }
+
+    pub fn timebase(&self) -> Timebase {
+        self.timebase.clone()
+    }
+
+    pub fn drift(&mut self, ppm: i32) {
+        self.timebase.drift(self.frame, ppm);
     }
 
     pub fn frame(&self) -> u64 {
@@ -246,9 +312,10 @@ impl Microphones {
     }
 
     fn edge(&mut self, frame: u64, value: bool) {
+        let at_ns = self.timebase.ns(frame);
         let mut kernel = self.switch.lock();
         let after = kernel.edges.back().map_or(0, |edge| edge.0 + 1);
-        kernel.edges.push_back((frame_ns(frame).max(after), value));
+        kernel.edges.push_back((at_ns.max(after), value));
     }
 
     pub fn lose_frames(&mut self, frames: u64) {
@@ -277,7 +344,7 @@ impl Microphones {
             .collect();
         self.frame += frames;
         let captured = Captured {
-            mono_ns: frame_ns(self.frame) - std::mem::take(&mut self.clock_error_ns),
+            mono_ns: self.timebase.ns(self.frame) - std::mem::take(&mut self.clock_error_ns),
             uncertainty_ns: 0,
         };
         (block, captured)

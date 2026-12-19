@@ -3,6 +3,7 @@ import asyncio
 import base64
 import importlib.util
 import math
+import operator
 import os
 import pathlib
 import re
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from importlib.metadata import version
 
 spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__file__).with_name("ha-voice-check.py"))
@@ -23,17 +25,28 @@ RATE = 96000
 FACTOR = 6
 TAPS = 241
 READING_AGE_MS = 100
-ASSUMED_LATENCY_MS = 110
+RATE_ERROR_PPM = 500
+ASSUMED_LATENCY_MS = 250
 HOLD = 24000
 LONGEST_BLOCK = 1500
+LONGEST_READ = voice.FRAME_SAMPLES * FACTOR
 SEARCH = 12000
 MASK = 2**32 - 1
 OPEN = math.inf
 LOG = api.AGENT_LOG
 
 
+def sumprod(taps, samples):
+    return math.fsum(map(operator.mul, taps, samples))
+
+
 def milliseconds(frames):
     return frames * 1000 / RATE
+
+
+def retained(assumed):
+    switch = -(-assumed * RATE * (10**6 + RATE_ERROR_PPM) // 10**9)
+    return -(-(READING_AGE_MS * RATE // 1000 + switch) // FACTOR) * FACTOR
 
 
 def bessel(x):
@@ -84,7 +97,7 @@ class Microphones:
         for start in range(SEARCH - TAPS - FACTOR * 20):
             for i in range(20):
                 at = start + FACTOR * i
-                if abs(math.sumprod(self.taps, captured[at : at + TAPS]) * 32768 - samples[i]) > 0.505:
+                if abs(sumprod(self.taps, captured[at : at + TAPS]) * 32768 - samples[i]) > 0.505:
                     break
             else:
                 found.append(first + start)
@@ -97,7 +110,7 @@ class Microphones:
         oldest = found[0]
         captured = self.captured(oldest, oldest + FACTOR * len(samples) + TAPS, 0)
         wrong = sum(
-            abs(math.sumprod(self.taps, captured[FACTOR * i : FACTOR * i + TAPS]) * 32768 - sample) > 0.505
+            abs(sumprod(self.taps, captured[FACTOR * i : FACTOR * i + TAPS]) * 32768 - sample) > 0.505
             for i, sample in enumerate(samples)
         )
         check(wrong == 0, "every sample is the filtered capture, without a gap or a repeat")
@@ -105,7 +118,7 @@ class Microphones:
 
 
 class Agent(voice.Agent):
-    def __init__(self, binary, port, key_file, source="simulated-ul9"):
+    def __init__(self, binary, port, key_file, source):
         self.process = subprocess.Popen(
             [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, "--voice", source],
             stdin=subprocess.PIPE,
@@ -123,14 +136,6 @@ class Agent(voice.Agent):
                     if match := re.search(pattern, line):
                         return [int(group) if group.isdecimal() else group for group in match.groups()]
                 await asyncio.sleep(0.005)
-
-
-class Assist(voice.Assist):
-    delay = 0
-
-    async def start(self, *arguments):
-        await asyncio.sleep(self.delay)
-        return await super().start(*arguments)
 
 
 async def until_open(agent):
@@ -205,15 +210,19 @@ async def press(agent, assist, microphones, latency, frames, assumed=ASSUMED_LAT
     flight = count - known
     print(
         f"   {len(newest)} samples: {known * voice.FRAME_SAMPLES} sent before the press, {flight * voice.FRAME_SAMPLES} sent after it,"
-        f" {len(late)} of them captured after it; the newest was captured {milliseconds(pressed - newest[-1]):.1f} ms before the press"
+        f" {len(late)} of them captured after it; the newest was captured {milliseconds(abs(pressed - newest[-1])):.1f} ms {'after' if late else 'before'} the press"
     )
+    slack = latency * RATE // 1000 - retained(assumed)
+    leaked = newest[-1] + 1 - pressed
     if latency <= assumed:
         check(not late, "no received sample holds anything captured after the press")
+    elif slack < LONGEST_BLOCK + LONGEST_READ:
+        check(leaked <= max(slack, 0), f"outside the bound: {len(late)} samples captured after the press, at most latency - retention")
     else:
-        bound = latency - assumed - READING_AGE_MS
-        check(late, f"negative control: {len(late)} leaked samples are found")
-        check(max(samples) > 20000, "negative control: the pressed level is in the audio")
-        check(milliseconds(newest[-1] - pressed) <= bound, f"negative control: the leak stays below latency - retention ({bound:.0f} ms)")
+        check(late, f"positive control: {len(late)} leaked samples are found")
+        check(leaked <= slack, f"positive control: the leak of {milliseconds(leaked):.1f} ms stays below latency - retention ({milliseconds(slack):.1f} ms)")
+        if slack > 2 * (LONGEST_BLOCK + LONGEST_READ):
+            check(max(samples) > 20000, "positive control: the pressed level is in the audio")
     check("refused" in await agent.command("start 5"), "start refused while muted")
     since = len(LOG)
     await agent.command("release")
@@ -280,47 +289,99 @@ async def heard_enough(agent, assist, microphones):
     await whole_run(agent, assist, microphones, opened)
 
 
-async def disconnection(agent, assist, microphones, port, key):
-    print("-- the client disconnects")
+async def blocked_client(agent, assist, microphones):
+    print("-- a client that hangs")
+    started = await begin(agent, assist, 900, 10)
+    since, taken = len(LOG), len(assist.frames)
+    time.sleep(3)
+    [rearming] = await agent.logged(r"input: rearming at frame (\d+)", since)
+    count = await ended(agent, assist)
+    check(any("the client does not answer" in line for line in LOG[since:]), "the agent ends the run because the client does not answer")
+    allowed = int((voice.PROBE_SECONDS + 0.5) / voice.FRAME_SECONDS)
+    check(count - taken <= allowed, f"{count - taken} frames were on the way, at most {allowed}")
+    microphones.locate(assist.frames, started)
+    assist.event("VOICE_ASSISTANT_RUN_END")
+    opened = await reopened(agent, assist, since, rearming - LONGEST_BLOCK, count)
+    await whole_run(agent, assist, microphones, opened)
+
+
+async def drift(agent, assist, microphones):
+    print("-- the sample clock drifts")
+    for ppm in (400, -400):
+        await agent.command(f"drift {ppm}")
+        await until_open(agent)
+        started = await begin(agent, assist, 100, 100)
+        await asyncio.wait_for(assist.ended.wait(), 10)
+        check(assist.stops == [False], f"{ppm} ppm: a run of 3.2 s is whole")
+        microphones.locate(assist.frames, started)
+        assist.finish()
+        await agent.idle()
+        await press(agent, assist, microphones, ASSUMED_LATENCY_MS - 1, 12)
+    for ppm in (1000, -1000):
+        started = await begin(agent, assist, 900, 10)
+        since = len(LOG)
+        await agent.command(f"drift {ppm}")
+        _, reason, _ = await agent.logged(r"input: closed at frame (\d+), (\S+), (\d+)", since)
+        check(reason == "unsynced", f"{ppm} ppm closes the input: {reason}")
+        count = await ended(agent, assist)
+        microphones.locate(assist.frames, started)
+        assist.event("VOICE_ASSISTANT_RUN_END")
+        await asyncio.sleep(1.5)
+        check(not any("input: open" in line for line in LOG[since:]), f"{ppm} ppm: the input stays closed for 1.5 s")
+        check("refused" in await agent.command("start 5"), f"{ppm} ppm: a start is refused")
+        since = len(LOG)
+        await agent.command("drift 0")
+        [opened] = await agent.logged(r"input: open at frame (\d+)", since)
+        check(len(assist.frames) == count, "open again without drift, but no audio without a new start")
+        await whole_run(agent, assist, microphones, opened)
+
+
+async def disconnection(agent, assist, microphones, port, key, force, wait):
+    print(f"-- the client {'drops the connection' if force else 'disconnects'}, the next one comes {wait} s later")
     await begin(agent, assist, 900, 10)
     since = len(LOG)
-    await assist.client.disconnect(force=True)
+    await assist.client.disconnect(force=force)
     [rearming] = await agent.logged(r"input: rearming at frame (\d+)", since)
     check("refused" in await agent.command("start 5"), "start refused without a client")
-    assist = Assist(await voice.connect(port, key))
+    await asyncio.sleep(wait)
+    assist = voice.Assist(await voice.connect(port, key))
     opened = await reopened(agent, assist, since, rearming - LONGEST_BLOCK, 0)
+    check(assist.request is None and not assist.stops, "the new client is not asked to go on with the old run")
     await whole_run(agent, assist, microphones, opened)
     return assist
 
 
-async def profile(agent, assumed):
-    shown, retention = await agent.logged(r"synthetic switch profile of (\d+) ms, not a hardware measurement; retention (\d+) frames", 0)
-    check(shown == assumed and milliseconds(retention) == assumed + READING_AGE_MS, f"the retention of {milliseconds(retention):.0f} ms follows the {assumed} ms profile")
+async def profile(agent, assumed, clock):
+    name, shown, retention, offset, ppm, proof = await agent.logged(
+        r"input: gate profile=(\w+) latency_ms=(\d+) retention_frames=(\d+) reference_offset=(\d+) max_rate_error_ppm=(\d+) proof=(\w+)", 0
+    )
+    check(f"input: clock={clock}\n" in LOG, f"the input runs on the {clock} clock")
+    check((name, proof) == ("synthetic", "none"), f"the profile is {name}, proof {proof}")
+    check((shown, retention, ppm) == (assumed, retained(assumed), RATE_ERROR_PPM), f"the retention of {retention} frames follows the {assumed} ms profile")
+    check(offset * FACTOR == retention, f"the reference offset of {offset} samples follows the retention")
 
 
 async def other_profile(binary, port, key, key_file, assumed):
     LOG.clear()
     microphones = Microphones()
-    agent = Agent(binary, port, key_file, f"simulated-ul9:{assumed}")
+    agent = Agent(binary, port, key_file, f"simulated-ul9:{assumed}:stepped")
     try:
         await agent.wait_for("commands on stdin")
-        await profile(agent, assumed)
-        assist = Assist(await voice.connect(port, key))
+        await profile(agent, assumed, "stepped")
+        assist = voice.Assist(await voice.connect(port, key))
         await press(agent, assist, microphones, assumed, 12, assumed)
         await assist.client.disconnect()
     finally:
         agent.stop()
 
 
-async def suite(binary, port, directory):
-    key = base64.b64encode(os.urandom(32)).decode()
-    key_file = api.write_key_file(directory, "api.key", api.MAC, key)
+async def simulated_time(binary, port, key, key_file):
     voice.refused_start(binary, ["--voice", "simulated-ul9"], "without --encryption-key-file", "refused without encryption")
 
-    agent = Agent(binary, port, key_file, "simulated-ul9:unverified")
+    agent = Agent(binary, port, key_file, "simulated-ul9:unverified:stepped")
     try:
         await agent.wait_for("commands on stdin")
-        assist = Assist(await voice.connect(port, key))
+        assist = voice.Assist(await voice.connect(port, key))
         await asyncio.sleep(1.5)
         check("mute state is unknown" in await agent.command("start 5"), "an unverified polarity refuses a start")
         check(not any("input: open" in line for line in LOG), "an unverified polarity never opens")
@@ -330,19 +391,19 @@ async def suite(binary, port, directory):
 
     LOG.clear()
     microphones = Microphones()
-    agent = Agent(binary, port, key_file)
+    agent = Agent(binary, port, key_file, "simulated-ul9:stepped")
     try:
         await agent.wait_for("commands on stdin")
-        await profile(agent, ASSUMED_LATENCY_MS)
+        await profile(agent, ASSUMED_LATENCY_MS, "stepped")
         check("refused" in await agent.command("start 5"), "start refused before the first hold")
         check("refused" in await agent.command("mute off"), "the console cannot unmute")
-        assist = Assist(await voice.connect(port, key))
+        assist = voice.Assist(await voice.connect(port, key))
         [opened] = await agent.logged(r"input: open at frame (\d+)", 0)
         check(opened >= HOLD, "the first opening takes at least 250 ms")
         samples, started = await whole_run(agent, assist, microphones, opened, 30)
         for channel in range(1, 6):
             check(not microphones.align(samples, started, channel), f"the audio is not channel {channel}")
-        for latency, frames in ((105, 30), (0, 11), (100, 17), (70, 12), (110, 12)):
+        for latency, frames in ((100, 30), (0, 11), (105, 17), (249, 12), (250, 20), (251, 12), (300, 12)):
             await press(agent, assist, microphones, latency, frames)
         for command, reasons in (
             ("pulse 30", ["muted", "changed"]),
@@ -351,19 +412,22 @@ async def suite(binary, port, directory):
             ("clock", ["unsynced"]),
             ("events", ["events-lost"]),
             ("unplug", ["query-failed:Uncategorized", "open-failed:NotFound"]),
-            ("stall", ["unsynced", "settling", "stale"]),
         ):
             await doubt(agent, assist, microphones, command, reasons)
         await slow_client(agent, assist, microphones)
         await heard_enough(agent, assist, microphones)
-        assist = await disconnection(agent, assist, microphones, port, key)
-        await press(agent, assist, microphones, 300, 12)
+        await blocked_client(agent, assist, microphones)
+        for force, wait in ((True, 0), (False, 0), (True, 0.6), (False, 0.6)):
+            assist = await disconnection(agent, assist, microphones, port, key, force, wait)
+        await drift(agent, assist, microphones)
+        for latency in (400, 600):
+            await press(agent, assist, microphones, latency, 12)
 
         print("-- the console closes")
         since = len(LOG)
         await agent.command("status")
-        blocks, shortest, longest = await agent.logged(r"(\d+) blocks of (\d+) to (\d+) frames", since)
-        check(shortest < 10 and longest > 1000, f"{blocks} irregular blocks of {shortest} to {longest} frames")
+        blocks, shortest, longest, latest = await agent.logged(r"(\d+) blocks of (\d+) to (\d+) frames, at most (\d+) ms late", since)
+        check(shortest < 10 and longest > 1000, f"{blocks} irregular blocks of {shortest} to {longest} frames, at most {latest} ms late")
         await begin(agent, assist, 900, 5)
         agent.process.stdin.close()
         await agent.wait_for("console closed")
@@ -378,7 +442,30 @@ async def suite(binary, port, directory):
     finally:
         agent.stop()
     check(key not in "".join(LOG), "the key is not in the agent log")
-    await other_profile(binary, port, key, key_file, 150)
+    await other_profile(binary, port, key, key_file, 110)
+    await other_profile(binary, port, key, key_file, 333)
+
+
+async def real_time(binary, port, key, key_file):
+    LOG.clear()
+    microphones = Microphones()
+    agent = Agent(binary, port, key_file, "simulated-ul9")
+    try:
+        await agent.wait_for("commands on stdin")
+        await profile(agent, ASSUMED_LATENCY_MS, "real")
+        assist = voice.Assist(await voice.connect(port, key))
+        [opened] = await agent.logged(r"input: open at frame (\d+)", 0)
+        await whole_run(agent, assist, microphones, opened, 30)
+        for latency in (ASSUMED_LATENCY_MS, 400):
+            await press(agent, assist, microphones, latency, 12)
+        await doubt(agent, assist, microphones, "stall", ["unsynced", "settling", "stale"])
+        assist = await disconnection(agent, assist, microphones, port, key, True, 0)
+        await assist.client.disconnect()
+    finally:
+        agent.stop()
+
+
+PARTS = {"simulated-time": simulated_time, "real-time": real_time}
 
 
 async def main():
@@ -386,12 +473,23 @@ async def main():
     parser.add_argument("binary")
     parser.add_argument("--port", type=int, default=16055)
     parser.add_argument("--runner")
+    parser.add_argument("--part", choices=PARTS)
     args = parser.parse_args()
     binary = [args.runner, args.binary] if args.runner else [args.binary]
     print(f"aioesphomeapi {version('aioesphomeapi')}")
     directory = tempfile.mkdtemp(prefix="opendot-voice-input-")
+    key = base64.b64encode(os.urandom(32)).decode()
+    key_file = api.write_key_file(directory, "api.key", api.MAC, key)
     try:
-        await suite(binary, args.port, directory)
+        for part in [args.part] if args.part else PARTS:
+            print(f"== {part}")
+            try:
+                await PARTS[part](binary, args.port, key, key_file)
+            except BaseException:
+                late = [line.strip() for line in LOG if "the capture ran" in line]
+                print(f"FAILED in {part}; the capture ran late {len(late)} times", *late[-5:], sep="\n  ")
+                raise
+            print(f"PASS {part}")
     finally:
         shutil.rmtree(directory)
     print("PASS")
