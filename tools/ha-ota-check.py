@@ -270,6 +270,9 @@ class Lab:
         files = sorted(f for f in (self.root / "one" / "cache").rglob("*") if f.is_file())
         return [(f.name, f.stat().st_mtime_ns, f.read_bytes()) for f in files]
 
+    def running(self, name):
+        return self.processes[name].poll() is None
+
     def resident_kb(self, name):
         status = pathlib.Path(f"/proc/{self.processes[name].pid}/status").read_text()
         return int(next(l for l in status.splitlines() if l.startswith("VmHWM")).split()[1])
@@ -1025,6 +1028,15 @@ def approved_pairs():
     return {version: (system, fit) for _, version, _, fit, _, system in builds}
 
 
+async def offer_second(home):
+    lab = home.lab
+    await lab.kill("controller")
+    await lab.add_builds()
+    await lab.start("controller")
+    await home.until(lambda: home.state().state == "on" and home.state().attributes["latest_version"] == "1.1",
+                     "the operator gave the controller the files of 1.1, Home Assistant offers it")
+
+
 async def new_build(home):
     lab = home.lab
     first, second = await lab.approval("first"), await lab.approval("second")
@@ -1044,11 +1056,7 @@ async def new_build(home):
         check(await lab.untouched() == before, "the stored approval, the boot records, both slots and the ledger are unchanged")
         home.runs(running)
 
-    await lab.kill("controller")
-    await lab.add_builds()
-    await lab.start("controller")
-    await home.until(lambda: home.state().state == "on" and home.state().attributes["latest_version"] == "1.1",
-                     "the operator gave the controller the files of 1.1, Home Assistant offers it")
+    await offer_second(home)
     await refuses(None, "not-approved", "without a new approval")
     await refuses(first, "not-approved", "with the approval it already has")
     await refuses(await lab.approval("foreign"), "approval-bad-signature", "an approval by another approver")
@@ -1222,9 +1230,72 @@ async def real_files(home):
         check(peak < MAX_RESIDENT_KB, f"{name} never held a file in memory: peak {peak} kB")
 
 
+async def real_rounds(home):
+    lab = home.lab
+    first, second = await lab.approval("first"), await lab.approval("second")
+    pairs = await asyncio.to_thread(approved_pairs)
+    check(set(pairs) == {"1.0", "1.1"} and not set(pairs["1.0"]) & set(pairs["1.1"]),
+          "the two approved builds share neither the system nor the FIT")
+    slot, current = home.state().attributes["slot"], "1.0"
+    check(await lab.held() == first and await lab.pair(slot) == pairs["1.0"],
+          f"the device starts with the approval of 1.0 only and its approved files in slot {slot}")
+    await offer_second(home)
+    await lab.carry(second)
+    start = time.monotonic()
+    first_attempts, first_committed = len(await lab.attempts()), await lab.committed()
+    installs = rollbacks = 0
+    slots = []
+
+    async def step(service, expected, **data):
+        nonlocal slot, current, installs, rollbacks
+        target = "b" if slot == "a" else "a"
+        stamps = {s: await lab.written(s) for s in "ab"}
+        attempts, committed = len(await lab.attempts()), await lab.committed()
+        await home.call(service, **data)
+        home.runs(expected)
+        attributes = home.state().attributes
+        rewritten = await lab.written(target) != stamps[target]
+        facts = {
+            "slot": attributes["slot"] == target,
+            "operation": attributes["last_operation"] == service,
+            "error": attributes["last_error"] is None,
+            "target files": await lab.pair(target) == pairs[expected],
+            "previous files": await lab.pair(slot) == pairs[current],
+            "previous slot not written": await lab.written(slot) == stamps[slot],
+            "target written only by an install": rewritten == (service == "install"),
+            "one attempt": len(await lab.attempts()) == attempts + 1,
+            "one commit": await lab.committed() == committed + 1,
+            "approval": await lab.held() == second,
+        }
+        wrong = [name for name, right in facts.items() if not right]
+        installs += service == "install"
+        rollbacks += service == "rollback"
+        check(not wrong, f"install {installs}, rollback {rollbacks}: {service} of {expected} into slot {target}, "
+              f"both pairs are the approved files, slot {slot} is untouched, one committed attempt (wrong: {wrong})")
+        slot, current = target, expected
+        slots.append(slot)
+
+    for number in range(1, ROUNDS + 1):
+        previous = current
+        target = "1.0" if current == "1.1" else "1.1"
+        await step("install", target, version=target)
+        if number % 2 == 0:
+            await step("rollback", previous)
+    total = ROUNDS + ROUNDS // 2
+    check(installs == ROUNDS and rollbacks == ROUNDS // 2, f"{installs} full-size installs and {rollbacks} rollbacks called in Home Assistant")
+    check(len(await lab.attempts()) - first_attempts == total and await lab.committed() - first_committed == total,
+          f"{total} attempts, all committed")
+    check(len(slots) == total and all(one != other for one, other in zip(slots, slots[1:])), "the slots alternated")
+    for name in ("controller", "one"):
+        check(await lab.running(name), f"{name} ran to the end")
+        peak = await lab.resident_kb(name)
+        check(peak < MAX_RESIDENT_KB, f"{name} never held a file in memory: peak {peak} kB")
+    print(f"note: {time.monotonic() - start:.0f} s; simulated devices over files, not a hardware test of #21", flush=True)
+
+
 async def scenario(root, mode):
     lab = Aside(Lab(root))
-    real = mode == "real"
+    real = mode in ("real", "real-rounds")
     await lab.prepare(real)
     try:
         home = Home(lab)
@@ -1245,8 +1316,11 @@ async def scenario(root, mode):
         await home.hass.async_block_till_done()
         home.runs("1.0")
         if real:
-            await new_build(home)
-            await real_files(home)
+            if mode == "real-rounds":
+                await real_rounds(home)
+            else:
+                await new_build(home)
+                await real_files(home)
             await home.stop()
             return
         home.runs("1.0", TWO)
@@ -1316,8 +1390,8 @@ def main():
         run(resumed(*sys.argv[2:]), "note: after the restart")
         return
     mode = sys.argv[1]
-    if mode not in ("checks", "unclear", "outages", "rounds", "all", "real"):
-        raise SystemExit("mode: checks, unclear, outages, rounds, all or real")
+    if mode not in ("checks", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
+        raise SystemExit("mode: checks, unclear, outages, rounds, all, real or real-rounds")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     run(in_own_directory(mode), "PASS")
