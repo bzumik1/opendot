@@ -61,7 +61,7 @@ TECHO5 measured the sum as 8–9 samples at 16 kHz (0.5 ms) under Amazon's 5.4 k
 
 ## `micprobe`
 
-`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and its CI do not build it; `.github/workflows/micprobe.yml` does, see [CI](#ci)). It builds for the host and statically for `aarch64-unknown-linux-musl` (437 kB).
+`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and its CI do not build it; `.github/workflows/micprobe.yml` does, see [CI](#ci)). It builds for the host and statically for `aarch64-unknown-linux-musl` (about 450 kB).
 
 ```
 micprobe synth   --scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic [--sku ...] [--seconds S]
@@ -69,7 +69,7 @@ micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--
 micprobe mute    --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--samples N] [--interval-ms M]
 ```
 
-`synth` writes a synthetic UL9 capture (raw `S32_LE`, 6 channels, 96 kHz) to stdout. `analyze` reads raw UL9 frames from stdin, keeps them in memory only (at most `--max-seconds`, default 10, hard limit 120), writes nothing to disk and prints statistics, never samples. Exit code 2 on any error. On the bench this would one day be a pipe, `arecord … | micprobe analyze`, with no file in between; that step is not taken here (see [Before any device step](#before-any-device-step)).
+`synth` writes a synthetic UL9 capture (raw `S32_LE`, 6 channels, 96 kHz) to stdout. `analyze` reads raw UL9 frames from stdin, keeps them in memory only (at most `--max-seconds`, default 10, hard limit 120), writes nothing to disk and prints statistics, never samples. Exit code 2 on a usage or input error; exit code 3 when the input ends in a partial frame (the report is still printed, with `input=truncated` and the gate forced closed, `final=closed:fault`). On the bench this would one day be a pipe, `arecord … | micprobe analyze`, with no file in between; that step is not taken here (see [Before any device step](#before-any-device-step)).
 
 ### Pipeline
 
@@ -84,13 +84,31 @@ UL9 frames (96 kHz, 6 × S32)
 
 The mute gate comes first, so neither branch ever sees a sample the gate has not released. The wideband tap is split off before any filtering, so a later ultrasonic detector gets the full band without changing the voice path, and the voice branch is the same whether the tap is on or off.
 
+`split::Pipeline` ties the two together for a block-by-block caller. In every block in which the gate closed, and in every block while it is closed, it clears the microphone decimators' history before and after the block and zeroes the block's wideband and voice microphone outputs. So no filter tail of retracted audio reaches either branch after a close, and the first voice sample after a reopen is computed only from released input.
+
+`analyze` is different: its statistics (levels, identification, synchronisation, continuity, wideband probes) read the raw capture **before** the gate, because they describe the stream, not what the agent would pass on. Only its gate lines model the mute. The report says so in its `analysis=pre-gate …` line. The agent must never take audio from that path.
+
 ### What it reports
 
 - **Format**: frames, seconds, and `trailing_bytes` (a partial frame at the end of the input).
 - **Per channel**: role, activity (`digital-zero`, `constant`, `live`), RMS and peak dBFS (RMS re 2³¹), clipped samples, share of exact zeros, share of samples with a non-zero low byte (a 24-bit converter left-aligned in 32 bits leaves it zero, the DL2 reference does not), DC.
-- **Identification** (`consistent`, `unverifiable`, `mismatch`, with notes): every mic slot live; the quiet converter slots are exactly the unwired ones, a slot being quiet when it is digital zero or at least 12 dB under the loudest mic slot (TECHO5's room shows about 20 dB); a single quiet slot elsewhere is reported as a slot rotation with its offset. All mic slots silent is `unverifiable` (a mute cut, routes off, converter asleep or no clock), not a pass. Silent references are `unverifiable`: without playback nothing proves ch4/ch5 are DL2.
-- **Synchronisation**, only with a live reference: per microphone, the lag behind the reference at 16 kHz (search 0–320 samples, 0–20 ms), refined at 96 kHz within ±8 voice samples; peak, peak-to-sidelobe ratio and polarity; a lag track over 0.5 s windows with every jump. The estimator is normalised cross-correlation of first differences (a cheap whitening); a lag is confident at peak ≥ 0.05 and peak-to-sidelobe ≥ 2. Between microphones, the lag against mic0 within ±16 samples at 96 kHz: the L is 31 mm at its longest, 0.09 ms or 9 samples, so a confident larger lag points at a slot or sample shift.
-- **Continuity**: leading zero frames (the stream start, not counted as a loss); dropouts, runs of at least 1 ms in which every channel is exact zero after the stream started (a zero-filled gap: real microphones never give that), with their position and whether they run to the end; slot shifts, 10 ms blocks in which the quietest converter slot (by ≥ 12 dB) moves away from the unwired one for two blocks in a row; `missing_frames` against `--expect-frames`.
+- **Identification**, in three lines that are kept apart:
+  - `converter=` (`consistent`, `unverifiable`, `mismatch`): every mic slot live; the quiet converter slots are exactly the unwired ones, a slot being quiet when it is digital zero or at least 12 dB under the loudest mic slot (TECHO5's room shows about 20 dB); a single quiet slot elsewhere is reported as a slot rotation with its offset. All mic slots silent is `unverifiable` (a mute cut, routes off, converter asleep or no clock), not a pass.
+  - `reference=` (`silent`, `partly-silent`, `live-unproven`) and `reference_proof=`: a live ch4/ch5 is not yet DL2. It is `proven` only when every live microphone has a confident lag behind it at 16 kHz and at 96 kHz, that lag is at least one sample (causal: the speaker comes after the reference), and the full-rate peak is under 0.98 (a copy of a microphone, or a microphone routed into the reference slot, matches almost perfectly and is refused). Otherwise `unproven` with the reason.
+  - `identification=` is `consistent` only when the converter is consistent **and** the reference is proven; a converter mismatch is a `mismatch`; everything else is `unverifiable`.
+  - `mic_order=assumed`: which physical port feeds which slot (ch0 front right, ch1 front left, ch2 rear left) is TECHO5's statement for one unit on Fire OS 5.4. Nothing in one capture can tell the ports apart (swapping two microphone slots leaves every check above `consistent`), so the report never calls the order verified; that needs a known source at a known position on the bench.
+- **Synchronisation**, only with a live reference: per microphone, the lag behind the reference at 16 kHz (search 0–320 samples, 0–20 ms), refined at 96 kHz within ±8 voice samples; peak, peak-to-sidelobe ratio and polarity; a lag track over 0.5 s windows with every jump. The estimator is normalised cross-correlation of first differences (a cheap whitening). A lag is confident only if all of these hold: at least 1024 overlapping samples, at least 16 sidelobe lags to compare against, a finite peak-to-sidelobe ratio ≥ 2 (with no sidelobes it is reported as 0, never infinite), and a peak ≥ max(0.05, 6/√overlap), so two independent noises cannot pass by chance on a short window. Between microphones, the lag against mic0 within ±16 samples at 96 kHz: the L is 31 mm at its longest, 0.09 ms or 9 samples, so a confident larger lag points at a slot or sample shift. The synthetic lags (48/48/54 at 96 kHz) are test inputs taken from TECHO5's 8/8/9; no test treats them as OpenDot's values.
+- **Continuity**: leading zero frames (the stream start, not counted as a loss); `missing_frames` against `--expect-frames`; and every run of at least 1 ms of exact zeros, with its kind:
+
+  | Kind | Condition | Meaning |
+  |---|---|---|
+  | `dropout` | every channel zero, and the references live both before (within 10 ms) and after it, or the run ends the capture | a zero-filled gap while playing: real microphones and a playing DL2 never give that |
+  | `ambiguous-all-zero` | every channel zero, references silent around it | could be a dropout, or a mute cut with nothing playing: not counted as a dropout |
+  | `converter-silent` | every converter slot zero, the references not | the converter or its clock stopped while DL2 ran |
+  | `mics-silent` | the three microphone slots zero, the unwired slot not | the pattern a mute cut is expected to give |
+
+  Slot events, per 10 ms block, only in blocks with at least two converter slots not exact zero: `slot_shift` when the single quiet slot moves away from the unwired one for two blocks in a row (a rotation), `slot_silent` when an additional slot goes quiet (a dead or cut microphone), `slot_back` when it returns. A dead microphone is therefore `slot_silent`, never a shift.
+- **Truncated input**: trailing bytes that do not make a whole frame mean the stream ended mid-frame; the gate gets a fault and stays closed (`input=truncated trailing_bytes=N gate=forced-closed`) and the exit code is 3.
 - **Wideband**: the level of a sine at 21, 25, 30, 35 and 40 kHz on each live microphone (Hann-windowed single-bin DFT). Passive measurement only; nothing is generated.
 - **Gate**: the decision for the given `--mute` reading over the whole capture, frames released, final state and every event.
 
@@ -101,14 +119,18 @@ OpenDot never writes the mute state, and this tool cannot. The gate reacts to re
 | Reading | Gate |
 |---|---|
 | none yet | closed (`no-reading`) |
-| `unknown` (no input device, ioctl failed, bitmap too short) | closed (`unknown`) |
-| older than 200 ms | closed (`stale`) |
+| `unknown` (no input device, ioctl failed, bitmap too short, queue overflow) | closed (`unknown`) |
+| fault (truncated input, or a caller's `fault()`) | closed (`fault`), reading forgotten |
+| 100 ms or older, counted in capture frames, also across blocks with no new reading | closed (`stale`), the hold is forgotten |
 | `muted` | closed at once (`muted`) |
 | `unmuted` for less than 250 ms | closed (`settling`) |
 | `unmuted`, but every microphone exactly zero for 50 ms | closed (`suspect-cut`), event `SuspectCut`, and the 250 ms hold starts again when data returns |
-| `unmuted` for 250 ms, data present | open |
+| `unmuted` for 250 ms of fresh readings, data present | open |
 
-- **Retraction.** Released audio is delayed by 100 ms. When the gate closes, those 100 ms still in the delay line are discarded, and while it is closed it feeds zeros, so a released sample was captured while the gate was open and the gate stayed open for the 100 ms after it. This covers the 50 ms debounce of the `gpio-keys` switch and the event's way to user space; it is an engineering margin, not a measured latency.
+Every close (`no-reading`, `unknown`, `fault`, `stale`, `muted`, `suspect-cut`) forgets when the switch was last unmuted, so after any of them the next fresh `unmuted` reading starts a full 250 ms hold; nothing from before the close counts towards it.
+
+- **Retention.** Released audio is delayed by the retention, 170 ms = the oldest reading the gate accepts (100 ms) + the assumed switch latency (70 ms). When the gate closes, everything still in the delay line is discarded, and while it is closed it feeds zeros. A released sample was therefore captured at least 170 ms before a reading that still said `unmuted` and was at most 100 ms old. If the switch's state reaches user space within 70 ms of the press, no sample captured after the press is released, whatever the polling interval (the simulation with a 190 ms polling interval and the old 100 ms buffer leaked 90 ms; with this rule it leaks nothing, and it does leak once the real latency exceeds 70 ms, which the tests show on purpose).
+- **The latency is an assumption, not a measurement.** 70 ms is an engineering margin for the `gpio-keys` debounce, the interrupt and the `ioctl`; nobody has measured how long the CPLD takes to change line 4 after the button, or how the line relates in time to the cut (TECHO5 uses 500 ms, marked there as unmeasured too). `Policy::assumed_switch_latency` is the one number to replace once bench step 3 has measured it. The gate itself proves only the rule above, given that number. **That the hardware cut removes the microphones' signal is not proven either**: it is TECHO5's description, and `NonZeroWhileMuted` and bench step 3 below exist to check it. Until both are measured, the software gate is the only mute OpenDot relies on.
 - **Readings.** `MuteReading::from_switch_bits` reads `SW_MUTE_DEVICE` from an `EVIOCGSW` bitmap (bit set is muted, a missing or short bitmap is unknown); the device read below gives the gate its readings.
 - **`NonZeroWhileMuted`.** An event, not a failure: microphones not exactly zero for 50 ms while muted. Whether that is normal (the cut removes mic power but the ADC still digitises its own noise) or a cut that does not reach the data is the first thing to measure. The gate is closed either way.
 - **References** pass untouched: they carry the playback, not the room.
@@ -126,13 +148,13 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 | no `EV_SW`, no `SW_MUTE_DEVICE`, capability query fails | `Unknown` | `no-switch-events`, `no-mute-switch`, `capability-failed:<kind>` |
 | `EVIOCGSW` fails or returns too few bytes | `Unknown`, device dropped | `query-failed:<kind>`, `short-bitmap` |
 | next read after any failure | opens and verifies again | |
-| no read for 200 ms | the gate goes `stale` | |
+| no read for 100 ms | the gate goes `stale` and forgets the hold | |
 
 **Polarity.** Until a bench step has shown which value the line takes while muted (step 1 below), the polarity stays `unverified`, so the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
 
-**State, not events.** The sensor asks for the current state on every read and never reads the evdev event queue, so an overflow of the kernel's queue (`SYN_DROPPED`) cannot give it an old state. The cost: a change and its reversal inside one polling interval would go unseen. Polling once per 10 ms capture block is far shorter than the switch's 50 ms debounce plus a second button press.
+**State, not events.** The sensor asks for the current state on every read and never reads the evdev event queue, so an overflow of the kernel's queue (`SYN_DROPPED`) cannot give it an old state. The cost: a change and its reversal inside one polling interval would go unseen. Polling once per 10 ms capture block is far shorter than a press and a second press of the button.
 
-**Queue between threads.** If the sensor runs on its own thread, its readings reach the capture thread through `ReadingQueue`, which is bounded. On overflow it drops the oldest readings and hands the consumer `Unknown` before the survivors. A swallowed `Muted` therefore still closes the gate and retracts, and the 250 ms hold starts again.
+**Queue between threads.** If the sensor runs on its own thread, its readings reach the capture thread through `ReadingQueue`, which is bounded. On overflow it drops the oldest readings and hands the consumer `Unknown` before the survivors. A swallowed `Muted` therefore still closes the gate and discards the retention, and the 250 ms hold starts again.
 
 ### Diagnostic without audio
 
@@ -140,19 +162,20 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 ## Tests on the host
 
-`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 54 tests on macOS, plus 4 that run only on Linux (CI), all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 76 tests on macOS, plus 4 that run only on Linux (CI), all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 | Area | What is checked |
 |---|---|
 | Layout, parsing, levels | UL9 roles and routes for both SKUs, the AK5704's reversed routes; `S32_LE` round trip and trailing bytes; RMS of a full-scale sine (−3.01 dB), zero, clipping, the low byte |
-| Identification | idle is `unverifiable` (reference), playback is `consistent` on both SKUs, a slot rotation is a `mismatch` with its offset, a live unwired slot and one dead microphone are mismatches, all microphones silent is `unverifiable`, a wrong channel count is a mismatch |
+| Identification | idle is `unverifiable` (reference), playback is a `consistent` converter with a `live-unproven` reference on both SKUs (only `analyze` with a proven reference makes it `consistent`), a slot rotation is a `mismatch` with its offset, a live unwired slot and one dead microphone are mismatches, all microphones silent is `unverifiable`, a wrong channel count is a mismatch |
 | Synchronisation | the exact lag of each microphone at 96 kHz and within half a voice sample at 16 kHz; no confident lag between independent noises or on silence; an inverted reference is reported; a lag jump in a track is found in its window; the front end keeps the 8-sample lag at 16 kHz |
 | Voice branch | gain within 0.1 dB at 0.1–6 kHz; ≥ 60 dB down at 9.5, 10, 12, 20, 30, 40 kHz; streaming in odd chunks equals one pass; the delay is a whole number of output samples; rates that are not a multiple of 16 kHz are refused |
 | Wideband tap | a −50 dBFS 30 kHz tone reads −50 ± 0.5 dB on the tap and below −110 dBFS at its 2 kHz alias in the voice branch; the tap is the gated input bit for bit; a closed gate silences both branches |
-| Continuity | clean captures show nothing; two dropouts found to the frame, one at the end; leading zeros and a 50-frame gap are not dropouts; a slot rotation is found at its block; missing frames |
-| Mute | bitmap parsing, unknown as default; no reading or unknown keeps every microphone sample at zero; references untouched; opening after exactly 250 ms with output equal to the input 100 ms late; a mute closes at that frame and retracts 100 ms; a stale reading closes; a cut while unmuted gives `SuspectCut` and a new hold; 3 s of random readings (muted, unknown, unmuted, sometimes no refresh) release only samples that were captured, and stayed, under an open gate and an unmuted reading |
-| Mute sensor | `ioctl` request encoding; `unverified` polarity gives `Unknown` whatever the bit says, and keeps a gate closed through a toggling switch; both declared polarities; inputs without `EV_SW`, without `SW_MUTE_DEVICE` or with a short bitmap are refused; open failures are `Unknown` and a later read recovers; a query error drops the device and the next read reopens it; a sensor error closes the gate at that frame with a 100 ms retraction, and reopening takes a new 250 ms hold; a sensor that stops answering makes the gate `stale`; a queue overflow puts `Unknown` before the survivors, and an overflow that swallowed a `Muted` still closes and retracts. Linux only: a missing path, a regular file and `/dev/null` (a character device without evdev `ioctl`s) are all `Unknown` |
-| CLI | `synth | analyze` end to end, the default `unknown` releases nothing, dropout and trailing bytes on an AK5704 capture, the input limit, bad options; `mute` needs an explicit input and valid options, reports `Unknown` with its status for a missing path and for `/dev/null` (Linux), and refuses elsewhere |
+| Continuity | clean captures show nothing; two dropouts while playing found to the frame, one at the end; leading zeros and a 50-frame gap are not dropouts; a converter-wide cut with silent references is `ambiguous-all-zero` and a mute cut is `mics-silent`, neither a dropout; a slot rotation is found at its block; missing frames |
+| Mute | bitmap parsing, unknown as default; no reading or unknown keeps every microphone sample at zero; references untouched; opening after exactly 250 ms with output equal to the input one retention (170 ms) late; a mute closes at that frame and discards the retention; a stale reading closes at the reading's age, also when no reading arrives at all; a cut while unmuted gives `SuspectCut` and a new hold; 3 s of random readings (muted, unknown, unmuted, sometimes no refresh) release only samples that were captured, and stayed, under an open gate and an unmuted reading |
+| Mute sensor | `ioctl` request encoding; `unverified` polarity gives `Unknown` whatever the bit says, and keeps a gate closed through a toggling switch; both declared polarities; inputs without `EV_SW`, without `SW_MUTE_DEVICE` or with a short bitmap are refused; open failures are `Unknown` and a later read recovers; a query error drops the device and the next read reopens it; a sensor error closes the gate at that frame and discards the retention, and reopening takes a new 250 ms hold; a sensor that stops answering makes the gate `stale`; a queue overflow puts `Unknown` before the survivors, and an overflow that swallowed a `Muted` still closes and retracts. Linux only: a missing path, a regular file and `/dev/null` (a character device without evdev `ioctl`s) are all `Unknown` |
+| CLI | `synth | analyze` end to end, the default `unknown` releases nothing, dropout and trailing bytes on an AK5704 capture, the input limit, bad options; a truncated input exits 3 with `input=truncated` and `final=closed:fault`; the report's `analysis=pre-gate`, `reference_proof` and `mic_order=assumed` lines; `mute` needs an explicit input and valid options, reports `Unknown` with its status for a missing path and for `/dev/null` (Linux), and refuses elsewhere |
+| Review regressions (`review_regressions.rs`) | a stale gap with no calls resets the hold, and the first sample released afterwards was captured a full 250 ms after the fresh reading; with a 190 ms polling interval and random intervals and latencies up to the assumed 70 ms nothing captured after a press is released, beyond it the leak is shown; `Pipeline` releases no marked muted sample on the wideband or voice branch and zeroes both in closing blocks; a fault closes and needs a fresh reading and hold; inputs of 2, 3, 10, 100, 200, 960 and 4800 frames, playback of 100 to 9600 frames, a correlation with no sidelobes and independent noise never give a confident lag or an infinite ratio; a reference that is a microphone copy, a one-sample-late microphone, a single impulse or noise is not `consistent`; swapped microphones stay `consistent` with the order `assumed`; mute-cut and converter-wide zeros are not dropouts and raise no slot event; a dead microphone is `slot_silent` and a `mismatch`, not a shift; a truncated input closes with `fault`; the gate is identical in blocks of 1, 480 and 960 frames; unmuted, muted, unknown, unmuted again and a 30 ms read outage over a 3 s playback capture give exactly the expected opens and closes, with their frames, reasons and retention |
 
 ### CI
 
@@ -183,14 +206,18 @@ Nothing below has run. Each step is for the USB bench unit only, never `echo1`, 
 
 1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `micprobe mute --input /dev/input/eventN --samples 50` on the `gpio-keys` input (with the button untouched, then pressed by Jakub), so the raw bit sets the polarity, and `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
 2. A RAM-only capture of a few seconds from UL9 with the six routes on, through the pipe, mute unmuted, nobody speaking, nothing playing: identification (expect `unverifiable` for the reference, `consistent` otherwise), levels, continuity.
-3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the 100 ms retraction margin with a measured one.
+3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the assumed 70 ms switch latency with a measured one and shows whether the hardware cut removes the signal at all.
 4. Proving ch4/ch5 needs DL2 to run. #26 refuses `ETDM2_OUT` without `opendot,playback-enabled`, so this waits for its playback conditions; it does not change #26.
 
 ## Limits
 
 - Every channel role on mainline is an assumption carried over from TECHO5's 5.4 measurements and echo64's source; OpenDot has measured only that the TLV320ADC5140 probes.
 - The AK5704 layout is TECHO5's statement; no AK5704 unit has been seen.
-- Synthetic data prove the tool's logic, not the hardware: the thresholds (12 dB quiet slot, 1 ms dropout, 50 ms suspect cut, 100 ms retraction, 250 ms hold, 200 ms reading age) are engineering choices to be checked against the first bench reports.
+- Synthetic data prove the tool's logic, not the hardware: the thresholds (12 dB quiet slot, 1 ms dropout, 50 ms suspect cut, 100 ms reading age, 70 ms switch latency, 250 ms hold, the confidence limits of the lag estimator) are engineering choices to be checked against the first bench reports.
+- The synthetic capture is the same for both SKUs: `synth` writes every role into its UL9 slot, and only `--sku` tells `analyze` which layout to expect. The AK5704's reversed routes are tested in the layout, never with AK5704-like signals (its noise floor, its zero-fill behaviour or its start-up are unknown).
+- `analyze` reads the capture before the gate; its statistics are not what the agent would pass on, and it must not become an audio path.
+- Mic order is TECHO5's assumption for one unit; a capture cannot verify it.
+- The leak-free guarantee holds only if the switch's state reaches user space within the assumed 70 ms; a slower path leaks the difference, as the tests show.
 - A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
 - The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
 - `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.

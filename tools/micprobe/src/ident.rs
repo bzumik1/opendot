@@ -45,9 +45,28 @@ pub struct Channel {
     pub level: Level,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reference {
+    Silent,
+    PartlySilent,
+    LiveUnproven,
+}
+
+impl Reference {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reference::Silent => "silent",
+            Reference::PartlySilent => "partly-silent",
+            Reference::LiveUnproven => "live-unproven",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identification {
     pub channels: Vec<Channel>,
+    pub converter: Verdict,
+    pub reference: Reference,
     pub verdict: Verdict,
     pub notes: Vec<String>,
 }
@@ -70,9 +89,12 @@ pub fn identify(cap: &Capture, layout: &Layout) -> Identification {
     let mut notes = Vec::new();
     let mut mismatch = false;
     let mut unverifiable = false;
+    let reference;
     if cap.channels.len() != layout.channels() {
         return Identification {
             channels: Vec::new(),
+            converter: Verdict::Mismatch,
+            reference: Reference::Silent,
             verdict: Verdict::Mismatch,
             notes: vec![format!(
                 "capture has {} channels, layout expects {}",
@@ -155,17 +177,28 @@ pub fn identify(cap: &Capture, layout: &Layout) -> Identification {
         .copied()
         .filter(|&i| channels[i].activity != Activity::Live)
         .collect();
+    let converter = if mismatch {
+        Verdict::Mismatch
+    } else if unverifiable {
+        Verdict::Unverifiable
+    } else {
+        Verdict::Consistent
+    };
     if silent_refs.len() == refs.len() {
-        unverifiable = true;
+        reference = Reference::Silent;
         notes.push(
             "reference channels are silent: nothing plays on DL2 or O30 I40 / O31 I41 are off; their role needs playback to prove"
                 .to_string(),
         );
     } else if !silent_refs.is_empty() {
+        reference = Reference::PartlySilent;
         notes.push(format!(
             "reference channels {silent_refs:?} are silent while others play: one DL2 channel unrouted or a mono source"
         ));
+    } else {
+        reference = Reference::LiveUnproven;
     }
+    unverifiable = true;
 
     let verdict = if mismatch {
         Verdict::Mismatch
@@ -176,6 +209,8 @@ pub fn identify(cap: &Capture, layout: &Layout) -> Identification {
     };
     Identification {
         channels,
+        converter,
+        reference,
         verdict,
         notes,
     }

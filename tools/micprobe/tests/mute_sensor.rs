@@ -261,7 +261,7 @@ fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
         g.events()
             .iter()
             .any(|e| matches!(e, Event::Closed { frame, retracted, .. }
-            if *frame == close as u64 && *retracted == p.retract)),
+            if *frame == close as u64 && *retracted == p.retention())),
         "{:?}",
         g.events()
     );
@@ -269,7 +269,7 @@ fn overflow_that_swallowed_a_mute_still_closes_and_retracts() {
         frame: (close + p.open_hold) as u64
     }));
     assert!(
-        out[close..close + p.open_hold + p.retract]
+        out[close..close + p.open_hold + p.retention()]
             .iter()
             .all(|&v| v == 0)
     );
@@ -293,7 +293,7 @@ fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
     assert!(g.events().contains(&Event::Closed {
         frame: fail as u64,
         reason: Closed::Unknown,
-        retracted: p.retract
+        retracted: p.retention()
     }));
     let reopen = 51 * 960 + p.open_hold;
     assert!(
@@ -303,8 +303,8 @@ fn sensor_errors_close_the_gate_and_recovery_needs_a_new_hold() {
         "{:?}",
         g.events()
     );
-    assert!(out[fail..reopen + p.retract].iter().all(|&v| v == 0));
-    assert_eq!(out[reopen + p.retract], input[reopen]);
+    assert!(out[fail..reopen + p.retention()].iter().all(|&v| v == 0));
+    assert_eq!(out[reopen + p.retention()], input[reopen]);
 }
 
 #[test]
@@ -323,12 +323,12 @@ fn a_sensor_that_stops_answering_goes_stale() {
         1.0,
     );
     let last = 49 * 960;
-    let stale = last + p.max_reading_age + 1;
+    let stale = last + p.max_reading_age;
     assert!(
         g.events().contains(&Event::Closed {
             frame: stale as u64,
             reason: Closed::Stale,
-            retracted: p.retract
+            retracted: p.retention()
         }),
         "{:?}",
         g.events()
