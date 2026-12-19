@@ -24,7 +24,7 @@ const API_VERSION_MAJOR: u64 = 1;
 const API_VERSION_MINOR: u64 = 12;
 const MANUFACTURER: &str = "OpenDot";
 const MODEL: &str = "Echo Dot (5th Gen)";
-const PROJECT_NAME: &str = "opendot.agent";
+pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
 const MAX_WAITING_BYTES: usize = 4096;
 
@@ -798,10 +798,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn wait_for_free_slots(clients: &AtomicUsize) {
+        settle(clients, 0);
+    }
+
+    fn settle(clients: &AtomicUsize, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while clients.load(Ordering::SeqCst) != 0 {
-            assert!(Instant::now() < deadline, "client slots are still held");
-            thread::sleep(Duration::from_millis(1));
+        loop {
+            let held = clients.load(Ordering::SeqCst);
+            if held == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server still holds {held} client slots after 5 s, expected {expected}"
+            );
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -1115,9 +1126,11 @@ pub(crate) mod tests {
         client.send(DISCONNECT_REQUEST as u16, &[]);
         client.expect(DISCONNECT_RESPONSE);
         assert!(client.frame().is_none());
+        wait_for_free_slots(&slots);
 
         let mut client = NoiseClient::connect(addr);
         client.session();
+        assert_eq!(slots.load(Ordering::SeqCst), 1);
         drop(client);
         wait_for_free_slots(&slots);
 
@@ -1137,6 +1150,7 @@ pub(crate) mod tests {
         assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
         let mut extra = NoiseClient::connect(addr);
         assert!(extra.frame().is_none());
+        settle(&slots, MAX_CLIENTS);
         for client in &mut clients {
             client.send(PING_REQUEST as u16, &[]);
             client.expect(PING_RESPONSE);
@@ -1206,7 +1220,7 @@ pub(crate) mod tests {
         let mut config = noise_config();
         config.hello_timeout = Duration::from_secs(10);
         config.handshake_timeout = Duration::from_millis(300);
-        let addr = start(config);
+        let (addr, slots) = start_counted(config);
 
         let holders: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| {
@@ -1224,7 +1238,7 @@ pub(crate) mod tests {
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 
-        thread::sleep(Duration::from_millis(100));
+        wait_for_free_slots(&slots);
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
         thread::sleep(Duration::from_millis(600));

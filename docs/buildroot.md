@@ -66,7 +66,7 @@ The build then lists them in `/etc/opendot-local` and warns; such an image must 
 `/init` mounts `/proc`, `/sys` and `/dev`, starts `opendot-watchdogd`, then:
 1. finds the `ubi0` MTD partition and refuses to go on if the kernel reports it writable, attaches UBI with `ubiattach` and checks that UBI is in read-only mode;
 2. uses `system_b` when `/chosen/opendot,slot` (a string mainline U-Boot sets) is `b`, `system_a` when it is `a`, absent or anything else (so under the stock loader it is always `system_a`), makes it a block device with `ubiblock` and mounts the SquashFS read-only under a tmpfs overlay;
-3. mounts `ubi0:userdata` read-only and copies, with `umask 077`, TECHO5's `wpa_supplicant.conf` (`/data/techo5-linux/`, else Fire OS's `/data/misc/wifi/`) to `/etc/wpa_supplicant/` (0600), the keys from `/data/misc/echolocal/ssh/authorized_keys`, `/data/techo5-linux/authorized_keys` and `/data/techo5-linux/ssh/authorized_keys` merged with the image's own into `/root/.ssh/authorized_keys` (0600, folder 0700), TECHO5's Dropbear host key `/data/techo5-linux/dropbear/dropbear_ed25519_host_key` (0600) and TECHO5's kept Wi-Fi address `/data/techo5-linux/wlan-mac`; symbolic links are not followed; then unmounts `userdata`;
+3. mounts `ubi0:userdata` read-only and copies, with `umask 077`, TECHO5's `wpa_supplicant.conf` (`/data/techo5-linux/`, else Fire OS's `/data/misc/wifi/`) to `/etc/wpa_supplicant/` (0600), the keys from `/data/misc/echolocal/ssh/authorized_keys`, `/data/techo5-linux/authorized_keys` and `/data/techo5-linux/ssh/authorized_keys` merged with the image's own into `/root/.ssh/authorized_keys` (0600, folder 0700), TECHO5's Dropbear host key `/data/techo5-linux/dropbear/dropbear_ed25519_host_key` (0600), TECHO5's kept Wi-Fi address `/data/techo5-linux/wlan-mac` and OpenDot's Home Assistant API key `/data/opendot/api.key` to `/etc/opendot/api.key` (0600, not when `/data/opendot` is a link; see `docs/home-assistant.md`); symbolic links are not followed; then unmounts `userdata`;
 4. resets if there is no Wi-Fi configuration or no `authorized_keys` at all, since the system could not be reached;
 5. moves `/proc`, `/sys` and `/dev` and runs `switch_root` to BusyBox init.
 
@@ -84,12 +84,13 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 |---|---|
 | init | BusyBox init, started by stage 1 |
 | USB console | `CONFIG_USB_G_SERIAL` (CDC-ACM gadget, `0525:a4a7`); a getty on `/dev/ttyGS0`, root without a password, as echo64 gives a shell there (unused on `echo1`) |
-| Wi-Fi | MT7663 firmware (`opendot-mt7663-firmware`: `mt7663pr2h.bin`, `mt7663_n9_v3.bin` and `LICENCE.mediatek` from linux-firmware tag `20250917`, SHA-256 checked, the same files and hashes as echo64), `wireless-regdb`, `wpa_supplicant` with WPA3 and `wpa_cli`. `S41wifi` waits up to 60 s for `wlan0`, sets its address as TECHO5's `techo5-wlan-mac` does (IDME `mac_addr`, `wifi_mac_addr`, `wifi_mac` from `/proc/idme/` or the loader's `/idme` device-tree node, else the kept `wlan-mac`; all-zero, all-ones and group addresses are refused), writes `/run/wifi/wpa_supplicant.conf` with its own `ctrl_interface=DIR=/run/wpa_supplicant`, `update_config=0` and only the `country=` line and `network` blocks of `/etc/wpa_supplicant/wpa_supplicant.conf`, starts `wpa_supplicant -D nl80211`, waits up to 120 s for `wpa_state=COMPLETED` and starts `udhcpc`, which sends the host name (`opendot` unless `local/hostname` says otherwise) so the router lists the board by name even with an unknown address. Logs: `/run/wifi/` (not rotated) and the kernel log |
+| Wi-Fi | MT7663 firmware (`opendot-mt7663-firmware`: `mt7663pr2h.bin`, `mt7663_n9_v3.bin` and `LICENCE.mediatek` from linux-firmware tag `20250917`, SHA-256 checked, the same files and hashes as echo64), `wireless-regdb`, `wpa_supplicant` with WPA3 and `wpa_cli`. `S41wifi` waits up to 60 s for `wlan0`, sets its address as TECHO5's `techo5-wlan-mac` does (IDME `mac_addr`, `wifi_mac_addr`, `wifi_mac` from `/proc/idme/` or the loader's `/idme` device-tree node, else the kept `wlan-mac`; all-zero, all-ones and group addresses are refused), writes `/run/wifi/wpa_supplicant.conf` with its own `ctrl_interface=DIR=/run/wpa_supplicant`, `update_config=0` and only the `country=` line and `network` blocks of `/etc/wpa_supplicant/wpa_supplicant.conf`, writes `/run/wifi/address-set` once the address is settled (the agent service waits for it), starts `wpa_supplicant -D nl80211`, waits up to 120 s for `wpa_state=COMPLETED` and starts `udhcpc`, which sends the host name (`opendot` unless `local/hostname` says otherwise) so the router lists the board by name even with an unknown address. Logs: `/run/wifi/` (not rotated) and the kernel log |
 | SSH | Dropbear with password logins off (`-s`); keys from `local/` or TECHO5's; TECHO5's ed25519 host key, so the Mac sees the same key in both slots; without one Dropbear makes a new key at every boot |
 | Watchdog | `opendot-watchdogd` from stage 1, see above |
 | Audio | `alsa-utils`: `amixer`, `aplay`, `arecord` |
 | Flash | `mtd-utils` with the UBI tools; every partition is read-only under the trial DTB |
-| Agent | `opendot-agent` from `agent/`, built in `post-build.sh` with `cargo --locked` for `aarch64-unknown-linux-musl` (static) |
+| Agent | `opendot-agent` from `agent/`, built in `post-build.sh` with `cargo --locked` for `aarch64-unknown-linux-musl` (static); `S60opendot-agent` runs `opendot-agent-supervise`, which starts `serve` on loopback without a key and on the network with Noise and mDNS when `/etc/opendot/api.key` exists, and restarts it with a backoff (`docs/home-assistant.md`) |
+| Logs | BusyBox `syslogd` (`S01syslogd`) and `klogd` from Buildroot's default BusyBox configuration, into `/var/log/messages` on the tmpfs `/tmp`, rotated by size; checked in the `Image` artifact of `f127b31`. The agent logs through `logger`, and `post-build.sh` fails when `logger`, `syslogd` or its start script are missing |
 
 There is no NTP, Bluetooth stack, audio daemon or update tool yet.
 
@@ -123,6 +124,7 @@ Not verified for OpenDot:
 - Buildroot's musl BusyBox and mtd-utils in place of Alpine's, and Bootlin's GCC 14 for the kernel in place of Alpine 3.25's GCC; echo64's kernel was built with Alpine's.
 - BusyBox init after stage 1 (`/proc`, `/sys` and `/dev` already moved in; `mount -a` may report them as busy).
 - Dropbear with TECHO5's host key and keys.
+- The agent service: the time from boot to `address-set` and the agent's start, `getifaddrs` and multicast on `wlan0`, and a key copied from `userdata`.
 - `reboot-mode-opendot` writes `0xC0` (`0xC1` for `reboot bootloader`) into `NONRST_REG2` [15:8] at every orderly reboot, also under the stock loader on `echo1`. That BL2 and Amazon's loader ignore those bits is assumed, not measured (`docs/mainline-uboot.md` section 5.4).
 - `opendot-bootstate` and the sysrq reset on the real board.
 
@@ -130,6 +132,6 @@ Not verified for OpenDot:
 
 - Astra's study prefers an acknowledgement from the Mac over the local health check, so that a system reachable only from itself still resets. Not done here.
 - How the slot A system should use `/data` later (shared with TECHO5, little free space); today it only reads it.
-- Should the Dropbear host key, Wi-Fi settings and keys live in an OpenDot folder on `/data` rather than in TECHO5's?
+- Should the Dropbear host key, Wi-Fi settings and keys live in an OpenDot folder on `/data` rather than in TECHO5's? The Home Assistant API key already does (`/data/opendot/api.key`, written under TECHO5).
 - Is the root console on `/dev/ttyGS0` without a password acceptable beyond development?
 - `BR2_REPRODUCIBLE`: two full clean builds of this revision have not been compared; the SquashFS never has been.

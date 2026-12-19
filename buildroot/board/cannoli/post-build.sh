@@ -16,6 +16,11 @@ env -i HOME="$HOME" PATH="$PATH" \
 cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
 
+for f in usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent; do
+	[ -x "$TARGET/$f" ] || { echo "post-build: $f is missing; the agent service needs it" >&2; exit 1; }
+done
+ls "$TARGET"/etc/init.d/S*syslogd > /dev/null 2>&1 || { echo "post-build: no syslogd start script" >&2; exit 1; }
+
 needed=$(find "$TARGET" -type f -exec readelf -d {} + 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u)
 for lib in libstdc++ libgomp; do
 	if ! printf '%s\n' "$needed" | grep -q "^$lib\.so"; then
@@ -28,7 +33,7 @@ if [ -L "$TARGET/etc/dropbear" ]; then
 fi
 install -d -m 0700 "$TARGET/etc/dropbear"
 
-rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local"
+rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local" "$TARGET/etc/opendot/api.key"
 rm -rf "$TARGET/root/.ssh"
 install -d -m 0755 "$TARGET/etc/wpa_supplicant"
 sed -n 's/^BR2_TARGET_GENERIC_HOSTNAME="\(.*\)"$/\1/p' "$BR2_CONFIG" > "$TARGET/etc/hostname"

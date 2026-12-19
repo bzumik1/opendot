@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+SUPERVISE=/usr/sbin/opendot-agent-supervise
+PIDFILE=/run/opendot-agent.pid
+
+running() {
+	[ -f "$PIDFILE" ] || return 1
+	pid=$(cat "$PIDFILE")
+	grep -q opendot-agent-supervise "/proc/$pid/cmdline" 2> /dev/null
+}
+
+start() {
+	printf "Starting opendot-agent: "
+	if running; then
+		echo "already running"
+		return 0
+	fi
+	("$SUPERVISE" 2>&1 | logger -t opendot-agent -p daemon.info) < /dev/null > /dev/null 2>&1 &
+	tries=0
+	until running || [ "$tries" -ge 50 ]; do
+		usleep 100000
+		tries=$((tries + 1))
+	done
+	if running; then
+		echo "OK"
+	else
+		echo "FAIL"
+		return 1
+	fi
+}
+
+stop() {
+	printf "Stopping opendot-agent: "
+	if running && ! "$SUPERVISE" stop; then
+		echo "FAIL"
+		return 1
+	fi
+	echo "OK"
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload) stop; start ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

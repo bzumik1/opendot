@@ -11,6 +11,7 @@ LOG=$RUN/wifi.log
 CONNECT_PID=$RUN/connect.pid
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
+ADDRESS_SET=$RUN/address-set
 ASSOC_SECONDS=120
 
 log() {
@@ -74,6 +75,7 @@ connect() {
 	done
 	[ -d "/sys/class/net/$IFACE" ] || { log "no $IFACE after 60 s"; return 1; }
 	set_mac
+	: > "$ADDRESS_SET"
 	build_conf || { log "no network block in $CONF"; return 1; }
 	mkdir -p -m 0700 "$CTRL"
 	: >> "$RUN/wpa_supplicant.log"
@@ -98,6 +100,7 @@ connect() {
 start() {
 	umask 077
 	mkdir -p -m 0700 "$RUN"
+	rm -f "$ADDRESS_SET"
 	[ -r "$CONF" ] || { log "no $CONF"; return 0; }
 	printf "Starting Wi-Fi on %s: " "$IFACE"
 	connect >> "$LOG" 2>&1 &
