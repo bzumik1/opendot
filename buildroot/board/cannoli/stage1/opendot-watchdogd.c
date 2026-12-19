@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <linux/watchdog.h>
 #include <net/if.h>
 #include <net/route.h>
@@ -13,9 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,6 +33,23 @@ enum {
 	TIMEOUT_SECONDS = 30,
 	SSH_PORT = 22,
 	TCP_LISTEN = 0x0A,
+	BOOT_ID_LENGTH = 36,
+	QUEUED_REPORTS = 32,
+};
+
+enum keepalive { KEEPALIVE_NONE, KEEPALIVE_OK, KEEPALIVE_FAILED };
+
+struct report {
+	long long checked, fed, confirmed;
+	unsigned int failures;
+	enum keepalive keepalive;
+	bool alive, network, feed, expired;
+};
+
+struct boot {
+	char id[BOOT_ID_LENGTH + 1];
+	char slot;
+	bool trial;
 };
 
 static const char *const IFACE = "wlan0";
@@ -36,6 +57,7 @@ static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/open
 static const char *const TRIAL_PATH = "firmware/devicetree/base/chosen/opendot,trial";
 static const char *const SLOT_PATH = "firmware/devicetree/base/chosen/opendot,slot";
 static const char *const CONFIRM_PATH = "1/root/run/opendot/reachable";
+static const char *const BOOT_ID_PATH = "sys/kernel/random/boot_id";
 static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
 static int kmsg = -1;
 
@@ -52,12 +74,12 @@ __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
 		dprintf(kmsg, "%s\n", line);
 }
 
-static long uptime_seconds(void)
+static long long uptime_centis(void)
 {
 	struct timespec ts;
 
 	clock_gettime(CLOCK_BOOTTIME, &ts);
-	return (long)ts.tv_sec;
+	return (long long)ts.tv_sec * 100 + ts.tv_nsec / 10000000;
 }
 
 static bool iface_ioctl(unsigned long request, struct ifreq *ifr)
@@ -260,14 +282,177 @@ static bool clear_fail_count(int sys)
 	return cleared;
 }
 
+static bool identify_boot(int proc, int sys, struct boot *boot)
+{
+	char text[BOOT_ID_LENGTH + 2];
+	ssize_t n;
+	int fd;
+
+	fd = openat(proc, BOOT_ID_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, text, sizeof(text));
+	close(fd);
+	if (n != BOOT_ID_LENGTH + 1 || text[BOOT_ID_LENGTH] != '\n')
+		return false;
+	memcpy(boot->id, text, BOOT_ID_LENGTH);
+	boot->id[BOOT_ID_LENGTH] = '\0';
+	if (sys < 0)
+		return false;
+	fd = openat(sys, SLOT_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, text, sizeof(text));
+	close(fd);
+	if (n != 2 || (text[0] != 'a' && text[0] != 'b') || text[1] != '\0')
+		return false;
+	boot->slot = text[0];
+	return true;
+}
+
+static int open_tmpfs_dir(int parent, const char *name)
+{
+	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	struct statfs fs;
+
+	if (fd >= 0 && (fstatfs(fd, &fs) != 0 || fs.f_type != TMPFS_MAGIC)) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int open_report_dir(int proc)
+{
+	int root, run, dir;
+
+	root = openat(proc, "1/root", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (root < 0)
+		return -1;
+	run = open_tmpfs_dir(root, "run");
+	close(root);
+	if (run < 0)
+		return -1;
+	mkdirat(run, "opendot", 0755);
+	dir = open_tmpfs_dir(run, "opendot");
+	close(run);
+	return dir;
+}
+
+static const char *moment(char *text, size_t size, long long centis)
+{
+	if (centis < 0)
+		return "never";
+	snprintf(text, size, "%lld.%02lld", centis / 100, centis % 100);
+	return text;
+}
+
+static void write_report(int proc, const struct boot *boot, const struct report *r)
+{
+	static const char *const results[] = { "none", "ok", "failed" };
+	char text[512], checked[32], fed[32], confirmed_at[32];
+	bool written;
+	int dir, fd, n;
+
+	n = snprintf(text, sizeof(text),
+		     "format 1\nboot-id %s\nslot %c\ntrial %d\nchecked %s\nalive %d\nnetwork %d\nfeed %d\n"
+		     "keepalive %s\nkeepalive-failures %u\nfed %s\ndeadline %d\nconfirmed %s\nexpired %d\nend\n",
+		     boot->id, boot->slot, boot->trial, moment(checked, sizeof(checked), r->checked), r->alive,
+		     r->network, r->feed, results[r->keepalive], r->failures, moment(fed, sizeof(fed), r->fed),
+		     TRIAL_DEADLINE_SECONDS, moment(confirmed_at, sizeof(confirmed_at), r->confirmed), r->expired);
+	if (n < 0 || n >= (int)sizeof(text))
+		return;
+	dir = open_report_dir(proc);
+	if (dir < 0)
+		return;
+	unlinkat(dir, "supervisor.new", 0);
+	fd = openat(dir, "supervisor.new", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0444);
+	if (fd >= 0) {
+		written = write(fd, text, (size_t)n) == n;
+		written = close(fd) == 0 && written;
+		if (!written || renameat(dir, "supervisor.new", dir, "supervisor") != 0)
+			unlinkat(dir, "supervisor.new", 0);
+	}
+	close(dir);
+}
+
+static void remove_report(int proc)
+{
+	int dir = open_report_dir(proc);
+
+	if (dir < 0)
+		return;
+	unlinkat(dir, "supervisor", 0);
+	close(dir);
+}
+
+static void report_until_closed(int queue, int proc, const struct boot *boot)
+{
+	struct report reports[QUEUED_REPORTS];
+	ssize_t n;
+
+	for (;;) {
+		n = read(queue, reports, sizeof(reports));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0 || n % (ssize_t)sizeof(reports[0]) != 0)
+			break;
+		write_report(proc, boot, &reports[n / (ssize_t)sizeof(reports[0]) - 1]);
+	}
+	remove_report(proc);
+}
+
+static int start_reporter(int wdt, int proc, const struct boot *boot)
+{
+	int queue[2];
+	pid_t pid;
+
+	if (pipe(queue) != 0)
+		return -1;
+	if (fcntl(queue[1], F_SETFL, O_NONBLOCK) != 0) {
+		close(queue[0]);
+		close(queue[1]);
+		return -1;
+	}
+	pid = fork();
+	if (pid == 0) {
+		close(wdt);
+		close(queue[1]);
+		prctl(PR_SET_NAME, "opendot-report");
+		report_until_closed(queue[0], proc, boot);
+		_exit(0);
+	}
+	close(queue[0]);
+	if (pid < 0) {
+		close(queue[1]);
+		return -1;
+	}
+	return queue[1];
+}
+
+static bool keep_alive(int wdt, struct report *report)
+{
+	if (ioctl(wdt, WDIOC_KEEPALIVE, 0) == 0) {
+		report->keepalive = KEEPALIVE_OK;
+		report->fed = uptime_centis();
+		return true;
+	}
+	report->keepalive = KEEPALIVE_FAILED;
+	if (report->failures++ == 0)
+		say("the watchdog refused a keepalive: errno %d", errno);
+	return false;
+}
+
 int main(void)
 {
 	int timeout = TIMEOUT_SECONDS;
-	int wdt, proc, sys, null;
+	int wdt, proc, sys, null, reports = -1;
 	const char *last = "";
 	long last_alive = 0, net_since = -1, net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
-	bool trial, trial_valid, is_confirmed = false, expired = false, net_seen = false;
+	struct report report = { .fed = -1, .confirmed = -1 };
+	struct boot boot = { 0 };
+	bool trial, trial_valid, identified, net_seen = false;
 	bool clear_pending, clear_failed = false;
 	pid_t pid;
 
@@ -298,7 +483,9 @@ int main(void)
 		say("WARNING: /chosen has opendot,slot but no valid opendot,trial; treating this boot as a trial");
 	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) != 0)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
-	ioctl(wdt, WDIOC_KEEPALIVE, 0);
+	keep_alive(wdt, &report);
+	identified = trial_valid && identify_boot(proc, sys, &boot);
+	boot.trial = trial;
 
 	pid = fork();
 	if (pid < 0) {
@@ -313,6 +500,7 @@ int main(void)
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGINT, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN);
 	null = open("/dev/null", O_RDWR | O_CLOEXEC);
 	if (null >= 0) {
 		dup2(null, STDIN_FILENO);
@@ -328,9 +516,14 @@ int main(void)
 		say("trial boot: needs a remote confirmation within %d s", TRIAL_DEADLINE_SECONDS);
 	else
 		say("committed boot");
+	if (identified)
+		reports = start_reporter(wdt, proc, &boot);
+	if (reports < 0)
+		say("no supervisor report in this boot, so nothing can be committed");
 
 	for (;;) {
-		long now = uptime_seconds();
+		long long checked = uptime_centis();
+		long now = (long)(checked / 100);
 		const char *problem = alive(proc);
 		bool net = !problem && network_up(proc);
 		bool feed;
@@ -338,9 +531,16 @@ int main(void)
 
 		if (!problem)
 			last_alive = now;
-		if (trial && !is_confirmed && !expired && confirmed(proc)) {
-			is_confirmed = true;
-			say("confirmed at %ld s", now);
+		if (trial && report.confirmed < 0 && !report.expired) {
+			bool seen = confirmed(proc);
+			long long at = uptime_centis();
+
+			if (at >= TRIAL_DEADLINE_SECONDS * 100LL) {
+				report.expired = true;
+			} else if (seen) {
+				report.confirmed = at;
+				say("confirmed at %lld s", at / 100);
+			}
 		}
 		if (net) {
 			if (net_since < 0) {
@@ -356,7 +556,7 @@ int main(void)
 			if (net_seen && net_lost_since < 0)
 				net_lost_since = now;
 		}
-		if (clear_pending && net && now - net_since >= CLEAR_AFTER_SECONDS && (!trial || is_confirmed)) {
+		if (clear_pending && net && now - net_since >= CLEAR_AFTER_SECONDS && (!trial || report.confirmed >= 0)) {
 			if (clear_fail_count(sys)) {
 				say("cleared fail count %u", (unsigned int)fail_count);
 				clear_pending = false;
@@ -365,10 +565,8 @@ int main(void)
 				clear_failed = true;
 			}
 		}
-		if (trial && !is_confirmed && now >= TRIAL_DEADLINE_SECONDS)
-			expired = true;
 
-		if (expired) {
+		if (report.expired) {
 			feed = false;
 			state = "trial not confirmed by 300 s, not feeding";
 		} else if (now < GRACE_SECONDS) {
@@ -385,11 +583,21 @@ int main(void)
 			state = "not alive too long, not feeding";
 		}
 
-		if (feed)
-			ioctl(wdt, WDIOC_KEEPALIVE, 0);
+		report.keepalive = KEEPALIVE_NONE;
+		if (feed && !keep_alive(wdt, &report))
+			state = "the watchdog refuses to be fed";
 		if (strcmp(state, last) != 0) {
 			say("%s", state);
 			last = state;
+		}
+		report.checked = checked;
+		report.alive = !problem;
+		report.network = net;
+		report.feed = feed;
+		if (reports >= 0 && write(reports, &report, sizeof(report)) < 0 && errno == EPIPE) {
+			say("the supervisor report ended, so nothing can be committed in this boot");
+			close(reports);
+			reports = -1;
 		}
 		if (feed && net_lost_since >= 0 && now - net_lost_since >= NET_LOST_SECONDS) {
 			say("network lost for %d s, rebooting once", NET_LOST_SECONDS);
