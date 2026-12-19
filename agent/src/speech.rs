@@ -10,6 +10,7 @@ pub trait Speaker: Send + Sync {
     fn hush(&self, id: u64);
     fn interrupt(&self);
     fn playing(&self) -> bool;
+    fn quiet(&self) -> bool;
 }
 
 pub struct Ticket {

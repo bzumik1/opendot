@@ -182,6 +182,8 @@ impl fmt::Display for Refused {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    Quieting { deadline: Instant, frames: u32 },
     Starting { deadline: Instant },
     Requested { deadline: Instant },
     Streaming { started: Instant },
@@ -195,7 +197,7 @@ impl Phase {
     fn name(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Starting { .. } => "starting",
+            Self::Quieting { .. } | Self::Starting { .. } => "starting",
             Self::Requested { .. } => "requested",
             Self::Streaming { .. } => "streaming",
             Self::AwaitingEnd { .. } => "awaiting the end",
@@ -370,7 +372,7 @@ impl Inner {
             Phase::Idle | Phase::Aborting | Phase::Draining { .. } | Phase::Retiring { .. } => {
                 return;
             }
-            Phase::Starting { .. } => Phase::Idle,
+            Phase::Quieting { .. } | Phase::Starting { .. } => Phase::Idle,
             _ => Phase::Aborting,
         };
         self.settle(phase, why);
@@ -417,12 +419,30 @@ impl Inner {
             .is_some_and(|ring| ring.checked.is_none())
     }
 
+    fn reserved(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Quieting { .. }
+                | Phase::Starting { .. }
+                | Phase::Requested { .. }
+                | Phase::Streaming { .. }
+        )
+    }
+
+    fn enter(&mut self, phrase: Option<&'static str>) {
+        self.run = self.run.wrapping_add(1);
+        self.epoch += 1;
+        self.phrase = phrase;
+        self.sent = 0;
+        #[cfg(feature = "simulated-peripherals")]
+        {
+            self.notice = false;
+        }
+    }
+
     fn close(&mut self) {
         self.waiting = None;
-        if matches!(
-            self.phase,
-            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
-        ) {
+        if self.reserved() {
             self.abort("the agent stops");
         }
     }
@@ -468,7 +488,7 @@ impl Inner {
             ring.ready = false;
         }
         self.epoch += 1;
-        if self.capturing() {
+        if self.reserved() {
             self.abort(why);
         }
     }
@@ -499,7 +519,7 @@ impl Inner {
 
     fn due(&self) -> Option<bool> {
         let settled = match self.phase {
-            Phase::Idle | Phase::Starting { .. } => true,
+            Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. } => true,
             Phase::Draining { .. } | Phase::Retiring { .. } => self.announcing(),
             _ => false,
         };
@@ -754,11 +774,18 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
+    fn quiet(&self) -> bool {
+        self.speaker.get().is_none_or(|speaker| speaker.quiet())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn quiet(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "announce")]
     pub fn input_open(&self) -> bool {
-        matches!(
-            self.lock().phase,
-            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
-        )
+        self.lock().reserved()
     }
 
     fn guard(&self) -> MutexGuard<'_, Inner> {
@@ -825,7 +852,7 @@ impl Voice {
             return;
         }
         let verdict = match inner.phase {
-            Phase::Idle | Phase::Starting { .. } => return,
+            Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. } => return,
             Phase::AwaitingEnd { .. } => "is complete and stays with the client, its end is open",
             Phase::Requested { .. } | Phase::Streaming { .. } | Phase::Aborting => {
                 "is cut, the stop could not be sent"
@@ -876,25 +903,26 @@ impl Voice {
             && inner.phase == Phase::Idle
             && !inner.responding
             && self.closing().is_none()
-            && !self.playing();
+            && !self.playing()
+            && self.quiet();
         ready.then_some(inner.epoch)
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
         let inner = self.lock();
-        if inner.epoch != epoch || inner.waiting.is_some() || inner.responding || self.playing() {
+        if inner.epoch != epoch
+            || inner.waiting.is_some()
+            || inner.responding
+            || self.playing()
+            || !self.quiet()
+        {
             return Err(Refused::Outdated);
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
 
-    fn begin(
-        &self,
-        mut inner: Locked<'_>,
-        frames: u32,
-        phrase: Option<&'static str>,
-    ) -> Result<(), Refused> {
+    fn admit(&self, inner: &Inner, frames: u32) -> Result<(), Refused> {
         if self.closing().is_some() {
             return Err(Refused::Stopping);
         }
@@ -913,26 +941,41 @@ impl Voice {
         if inner.owner.is_none() {
             return Err(Refused::NoClient);
         }
+        Ok(())
+    }
+
+    fn begin(
+        &self,
+        mut inner: Locked<'_>,
+        frames: u32,
+        phrase: Option<&'static str>,
+    ) -> Result<(), Refused> {
+        self.admit(&inner, frames)?;
         if inner.phase != Phase::Idle {
             return Err(Refused::Busy);
         }
-        let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
-        inner.run = inner.run.wrapping_add(1);
-        inner.epoch += 1;
-        inner.phrase = phrase;
-        inner.sent = 0;
-        inner.source = Some(source);
-        #[cfg(feature = "simulated-peripherals")]
+        #[cfg(feature = "announce")]
+        if let Some(speaker) = self.speaker.get()
+            && !speaker.quiet()
         {
-            inner.notice = false;
-            if let Some(ring) = &mut inner.ring {
-                ring.since = Instant::now();
-                ring.checked = None;
+            speaker.interrupt();
+            if !speaker.quiet() {
+                inner.enter(phrase);
+                inner.phase = Phase::Quieting {
+                    deadline: Instant::now() + self.timing.response,
+                    frames,
+                };
+                eprintln!(
+                    "voice: run {} waits for the playback to release the output",
+                    inner.run
+                );
+                inner.wake();
+                return Ok(());
             }
         }
-        inner.phase = Phase::Starting {
-            deadline: Instant::now() + self.timing.response,
-        };
+        let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
+        inner.enter(phrase);
+        self.open(&mut inner, source);
         #[cfg(feature = "announce")]
         if let Some(speaker) = self.speaker.get() {
             speaker.interrupt();
@@ -940,6 +983,31 @@ impl Voice {
         inner.follow_capture();
         inner.wake();
         Ok(())
+    }
+
+    fn open(&self, inner: &mut Inner, source: Box<dyn AudioSource>) {
+        inner.source = Some(source);
+        #[cfg(feature = "simulated-peripherals")]
+        if let Some(ring) = &mut inner.ring {
+            ring.since = Instant::now();
+            ring.checked = None;
+        }
+        inner.phase = Phase::Starting {
+            deadline: Instant::now() + self.timing.response,
+        };
+    }
+
+    fn resume(&self, inner: &mut Inner, frames: u32) {
+        let opened = self
+            .admit(inner, frames)
+            .and_then(|()| (self.make_source)(frames).ok_or(Refused::InputClosed));
+        match opened {
+            Ok(source) => {
+                self.open(inner, source);
+                inner.follow_capture();
+            }
+            Err(reason) => inner.settle(Phase::Idle, &format!("not started, {reason}")),
+        }
     }
 
     #[cfg(any(test, feature = "simulated-voice-input"))]
@@ -1180,7 +1248,9 @@ impl Voice {
             Phase::Draining { .. } if answered && inner.ended => {
                 inner.settle(Phase::Idle, "ended by the client");
             }
-            Phase::Idle | Phase::Starting { .. } | Phase::Draining { .. } if !error => {
+            Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. } | Phase::Draining { .. }
+                if !error =>
+            {
                 return Some((RUN_REQUEST, Vec::new()));
             }
             _ => {}
@@ -1211,7 +1281,12 @@ impl Voice {
 
     fn event(&self, id: u64, kind: u64) {
         let mut inner = self.lock();
-        if !inner.owned_by(id) || matches!(inner.phase, Phase::Idle | Phase::Starting { .. }) {
+        if !inner.owned_by(id)
+            || matches!(
+                inner.phase,
+                Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. }
+            )
+        {
             return;
         }
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
@@ -1339,6 +1414,20 @@ impl Voice {
                     return Ok(Wait::writable(now + self.timing.drain));
                 }
                 Phase::Idle => return Ok(Wait::default()),
+                Phase::Quieting { deadline, .. } if now >= deadline => {
+                    inner.settle(Phase::Idle, "the playback did not release the output");
+                }
+                Phase::Quieting { deadline, frames } => {
+                    if !self.quiet() {
+                        let poll = deadline.min(now + self.timing.frame);
+                        return Ok(if inner.due().is_some() {
+                            Wait::writable(poll)
+                        } else {
+                            Wait::until(poll)
+                        });
+                    }
+                    self.resume(inner, frames);
+                }
                 Phase::Starting { deadline } if now >= deadline => {
                     inner.settle(Phase::Idle, "the request could not be sent");
                 }
@@ -3633,13 +3722,14 @@ pub(crate) mod tests {
     mod answers {
         use super::*;
         use crate::speech::Completion;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
 
         #[derive(Default)]
         struct Fake {
             playing: AtomicBool,
+            busy: AtomicBool,
             calls: Mutex<Vec<String>>,
             done: Mutex<Option<Completion>>,
             refuse: Mutex<bool>,
@@ -3676,6 +3766,10 @@ pub(crate) mod tests {
 
             fn playing(&self) -> bool {
                 self.playing.load(Ordering::SeqCst)
+            }
+
+            fn quiet(&self) -> bool {
+                !self.busy.load(Ordering::SeqCst)
             }
         }
 
@@ -4022,6 +4116,208 @@ pub(crate) mod tests {
             fake.finish(false);
             assert!(client.expect(RESPONSE_FINISHED).is_empty());
             accept(&mut client);
+        }
+
+        struct Counted {
+            voice: Arc<Voice>,
+            fake: Arc<Fake>,
+            opened: Arc<AtomicUsize>,
+            client: NoiseClient,
+        }
+
+        impl Counted {
+            fn opened(&self) -> usize {
+                self.opened.load(Ordering::SeqCst)
+            }
+
+            fn quiet_for_a_while(&mut self) {
+                self.quiet_for_a_while_with(0);
+            }
+
+            fn quiet_for_a_while_with(&mut self, opened: usize) {
+                expect_silence(&mut self.client);
+                assert_eq!(self.opened(), opened);
+                assert!(self.voice.lock().source.is_none());
+            }
+
+            fn ends_idle_without_a_source(&mut self) {
+                wait_phase(&self.voice, "idle");
+                self.fake.busy.store(false, Ordering::SeqCst);
+                self.quiet_for_a_while();
+                assert!(!self.voice.input_open());
+                assert_eq!(self.voice.status().sent, 0);
+            }
+        }
+
+        fn counted(timing: Timing, open: bool) -> Counted {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&opened);
+            let voice = Arc::new(Voice::with_source(
+                timing,
+                Box::new(move |frames| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    open.then(|| Box::new(Synthetic::new(frames)) as Box<dyn AudioSource>)
+                }),
+            ));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let addr = start(config);
+            let mut client = connect(addr);
+            subscribe(&mut client, 4);
+            voice.set_mute(Mute::Off);
+            let fake = Arc::new(Fake::default());
+            assert!(voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
+            Counted {
+                voice,
+                fake,
+                opened,
+                client,
+            }
+        }
+
+        fn busy(timing: Timing) -> Counted {
+            let counted = counted(timing, true);
+            counted.fake.busy.store(true, Ordering::SeqCst);
+            counted.voice.start(1).unwrap();
+            counted
+        }
+
+        #[test]
+        fn a_start_waits_for_every_playback_worker_before_it_opens_the_input() {
+            let mut c = busy(timing());
+            assert_eq!(c.fake.calls(), ["interrupt"]);
+            assert_eq!(c.voice.status().phase, "starting");
+            assert_eq!(c.voice.status().run, 1);
+            assert!(c.voice.input_open());
+            assert_eq!(c.voice.start(1), Err(Refused::Busy));
+            c.quiet_for_a_while();
+            assert_eq!(c.voice.status().phase, "starting");
+            c.fake.busy.store(false, Ordering::SeqCst);
+            accept(&mut c.client);
+            assert_eq!(c.opened(), 1);
+            assert_eq!(audio(&c.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+            assert_eq!(c.client.expect(AUDIO), [0x10, 1]);
+            assert_eq!(c.fake.calls(), Vec::<String>::new());
+            event(&mut c.client, EVENT_RUN_END);
+            wait_phase(&c.voice, "idle");
+        }
+
+        #[test]
+        fn a_start_without_playback_opens_the_input_at_once() {
+            let mut c = counted(timing(), true);
+            c.voice.start(1).unwrap();
+            assert_eq!(c.opened(), 1);
+            assert_eq!(c.fake.calls(), ["interrupt"]);
+            accept(&mut c.client);
+            assert_eq!(audio(&c.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+        }
+
+        #[test]
+        fn a_start_that_finds_the_input_closed_keeps_its_old_answers() {
+            let mut c = counted(timing(), false);
+            assert_eq!(c.voice.start(1), Err(Refused::InputClosed));
+            assert_eq!(c.opened(), 1);
+            assert!(c.fake.calls().is_empty());
+            assert_eq!(c.voice.status().run, 0);
+            c.quiet_for_a_while_with(1);
+            c.fake.busy.store(true, Ordering::SeqCst);
+            c.voice.start(1).unwrap();
+            assert_eq!(c.opened(), 1);
+            c.fake.busy.store(false, Ordering::SeqCst);
+            wait_phase(&c.voice, "idle");
+            assert_eq!(c.opened(), 2);
+            expect_silence(&mut c.client);
+            assert!(!c.voice.input_open());
+        }
+
+        #[test]
+        fn nothing_that_ends_the_wait_brings_the_source_back() {
+            type Act = (&'static str, fn(&mut Counted));
+            let acts: [Act; 5] = [
+                ("stop", |c| c.voice.stop()),
+                ("mute", |c| c.voice.set_mute(Mute::On)),
+                ("unknown mute", |c| c.voice.set_mute(Mute::Unknown)),
+                ("close", |c| c.voice.close()),
+                ("announcement", |c| announce(&mut c.client, URL, "", false)),
+            ];
+            for (name, act) in acts {
+                let mut c = busy(timing());
+                act(&mut c);
+                wait_phase(&c.voice, "idle");
+                c.fake.busy.store(false, Ordering::SeqCst);
+                if name == "close" {
+                    thread::sleep(Duration::from_millis(100));
+                } else {
+                    c.quiet_for_a_while();
+                }
+                assert_eq!(c.opened(), 0, "{name}");
+                assert!(!c.voice.input_open(), "{name}");
+                assert_eq!(c.voice.status().sent, 0, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_disconnect_while_waiting_does_not_start_for_the_next_client() {
+            let c = busy(timing());
+            drop(c.client);
+            let started = Instant::now();
+            while c.voice.status().subscribed {
+                assert!(started.elapsed() < Duration::from_secs(3), "still subscribed");
+                thread::sleep(Duration::from_millis(1));
+            }
+            c.fake.busy.store(false, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(c.opened.load(Ordering::SeqCst), 0);
+            assert_eq!(c.voice.status().phase, "idle");
+            assert!(!c.voice.input_open());
+        }
+
+        #[test]
+        fn a_wait_that_does_not_end_gives_up_and_stays_given_up() {
+            let mut c = busy(Timing {
+                response: Duration::from_millis(150),
+                ..timing()
+            });
+            let waited = Instant::now();
+            wait_phase(&c.voice, "idle");
+            assert!(waited.elapsed() >= Duration::from_millis(100));
+            c.ends_idle_without_a_source();
+            c.voice.start(1).unwrap();
+            assert_eq!(c.voice.status().run, 2);
+        }
+
+        #[test]
+        fn the_report_of_an_interrupted_answer_comes_before_the_new_run() {
+            let mut c = counted(timing(), true);
+            let (voice, fake) = (Arc::clone(&c.voice), Arc::clone(&c.fake));
+            asked(&voice, &mut c.client);
+            tts_end(&mut c.client, "url", URL.as_bytes());
+            event(&mut c.client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            fake.calls();
+            fake.busy.store(true, Ordering::SeqCst);
+            let before = c.opened();
+            voice.start(1).unwrap();
+            assert_eq!(c.opened(), before);
+            assert_eq!(fake.calls(), ["interrupt"]);
+            fake.finish(false);
+            assert!(c.client.expect(RESPONSE_FINISHED).is_empty());
+            c.quiet_for_a_while_with(before);
+            fake.busy.store(false, Ordering::SeqCst);
+            accept(&mut c.client);
+            assert_eq!(c.opened(), before + 1);
+        }
+
+        #[test]
+        fn the_wake_word_waits_for_the_workers_too() {
+            let (voice, fake, _, _client) = speaking();
+            let heard = voice.listening().unwrap();
+            fake.busy.store(true, Ordering::SeqCst);
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            assert_eq!(voice.status().phase, "idle");
+            fake.busy.store(false, Ordering::SeqCst);
+            assert_eq!(voice.listening(), Some(heard));
         }
 
         #[test]

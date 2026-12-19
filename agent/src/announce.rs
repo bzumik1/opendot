@@ -456,6 +456,10 @@ impl Speaker for Player {
     fn playing(&self) -> bool {
         self.shared.lock().current.is_some()
     }
+
+    fn quiet(&self) -> bool {
+        self.shared.workers.load(Ordering::SeqCst) == 0
+    }
 }
 
 struct Target {
@@ -718,6 +722,82 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        entered: Mutex<usize>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn enter(&self) {
+            *self.entered.lock().unwrap() += 1;
+            self.changed.notify_all();
+            let (open, _) = self
+                .changed
+                .wait_timeout_while(
+                    self.open.lock().unwrap(),
+                    Duration::from_secs(3),
+                    |open| !*open,
+                )
+                .unwrap();
+            assert!(*open, "the gate stayed closed");
+        }
+
+        fn wait_entered(&self, count: usize) {
+            let (entered, timeout) = self
+                .changed
+                .wait_timeout_while(
+                    self.entered.lock().unwrap(),
+                    Duration::from_secs(3),
+                    |entered| *entered < count,
+                )
+                .unwrap();
+            assert!(!timeout.timed_out(), "{} workers reached the gate", *entered);
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct Gated(RecordingSink, Arc<Gate>);
+
+    impl Sink for Gated {
+        fn begin(&mut self, format: Format) {
+            self.0.begin(format);
+        }
+
+        fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+            self.0.write(pcm, cancel)
+        }
+
+        fn drain(&mut self, cancel: &AtomicBool) -> bool {
+            self.0.drain(cancel)
+        }
+
+        fn discard(&mut self) {
+            self.0.discard();
+            self.1.enter();
+        }
+    }
+
+    fn gated(addr: SocketAddr) -> (Harness, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        let inner = Arc::clone(&gate);
+        let h = harness_over(addr, move |sink| Box::new(Gated(sink, inner)));
+        (h, gate)
+    }
+
+    fn wait_quiet(player: &Player) {
+        let started = Instant::now();
+        while !player.quiet() {
+            assert!(started.elapsed() < Duration::from_secs(3), "not quiet");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     struct Harness {
         player: Player,
         output: Arc<Output>,
@@ -727,6 +807,10 @@ mod tests {
     }
 
     fn harness(addr: SocketAddr) -> Harness {
+        harness_over(addr, |sink| Box::new(sink))
+    }
+
+    fn harness_over(addr: SocketAddr, wrap: impl FnOnce(RecordingSink) -> Device) -> Harness {
         let record = Arc::new(Mutex::new(Record::default()));
         let (sender, first_block) = mpsc::channel();
         let output = Arc::new(Output::default());
@@ -736,7 +820,7 @@ mod tests {
         let player = Player::new(
             vec![origin(addr)],
             quick(),
-            Box::new(RecordingSink(Arc::clone(&record), sender)),
+            wrap(RecordingSink(Arc::clone(&record), sender)),
             Arc::clone(&output),
             Box::new(move || open.load(Ordering::SeqCst)),
         );
@@ -1221,6 +1305,62 @@ mod tests {
         assert!(h.samples().len() <= count + 240);
         assert_eq!(h.record.lock().unwrap().discards, 1);
         drop(hold);
+    }
+
+    #[test]
+    fn a_cancelled_worker_keeps_the_player_busy_until_it_has_released_the_sink() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let (h, gate) = gated(script.addr);
+        assert!(h.player.quiet());
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(h.player.playing() && !h.player.quiet());
+        h.player.interrupt();
+        gate.wait_entered(1);
+        assert!(!h.player.playing() && !h.output.playing());
+        assert!(!h.player.quiet());
+        assert!(h.player.shared.sink.try_lock().is_err());
+        gate.release();
+        wait_quiet(&h.player);
+        assert!(h.player.shared.sink.try_lock().is_ok());
+        assert_eq!(settle(&h.player).outcome, Outcome::Interrupted);
+        assert_eq!(h.record.lock().unwrap().discards, 1);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_replaced_worker_and_its_successor_are_both_waited_for() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let (h, gate) = gated(script.addr);
+        h.plain();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        gate.wait_entered(1);
+        assert!(h.player.playing());
+        assert!(!h.player.quiet());
+        assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), 2);
+        h.player.interrupt();
+        assert!(!h.player.playing());
+        assert!(!h.player.quiet());
+        gate.release();
+        wait_quiet(&h.player);
+        assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), 0);
+        assert!(h.player.shared.sink.try_lock().is_ok());
+        drop(hold);
+    }
+
+    #[test]
+    fn a_player_that_never_played_or_has_finished_is_quiet() {
+        let script = wav(pcm(960));
+        let h = harness(script.addr);
+        assert!(h.player.quiet());
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        assert!(!h.player.quiet());
+        settle(&h.player);
+        assert!(h.player.quiet() && !h.player.playing());
+        h.player.close();
+        assert!(h.player.quiet());
     }
 
     #[test]
