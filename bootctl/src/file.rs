@@ -50,7 +50,7 @@ impl From<io::Error> for FileError {
 #[derive(Debug)]
 pub struct FileStore {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
     read_only: bool,
     powered: bool,
     ops: u64,
@@ -108,6 +108,12 @@ fn discard_new(dir: &Path) -> io::Result<()> {
     (0..COPIES).try_for_each(|lnum| remove_if_present(&new_path(dir, lnum)))
 }
 
+impl Drop for FileStore {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
 impl FileStore {
     pub fn create(dir: &Path) -> Result<FileStore, FileError> {
         let parent = match dir.parent() {
@@ -146,7 +152,7 @@ impl FileStore {
         discard_new(&dir)?;
         Ok(FileStore {
             dir,
-            _lock: lock,
+            lock,
             read_only: false,
             powered: true,
             ops: 0,
@@ -292,4 +298,17 @@ impl RecordStore for FileStore {
             _ => Ok(()),
         }
     }
+}
+
+#[test]
+fn dropping_the_store_releases_the_writer_even_with_a_duplicate_descriptor() {
+    let dir = std::env::temp_dir().join(format!("opendot-store-{}", std::process::id()));
+    let store = FileStore::create(&dir).unwrap();
+    let duplicate = store.lock.try_clone().unwrap();
+    assert!(matches!(FileStore::open(&dir), Err(FileError::Busy)));
+    drop(store);
+    let reopened = FileStore::open(&dir);
+    drop(duplicate);
+    fs::remove_dir_all(&dir).unwrap();
+    reopened.unwrap();
 }
