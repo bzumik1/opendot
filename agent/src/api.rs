@@ -1,4 +1,7 @@
-use crate::proto::{Frame, Message, encode_frame, parse_frame};
+use crate::{
+    noise::{NoiseKey, Session, Step},
+    proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
+};
 use std::{
     fmt, fs,
     io::{self, ErrorKind, Read, Write},
@@ -71,6 +74,10 @@ impl Mac {
     fn suffix(&self) -> String {
         self.0[3..].iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    pub fn compact(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 impl fmt::Display for Mac {
@@ -117,6 +124,8 @@ pub struct Config {
     pub keepalive: Duration,
     pub idle_timeout: Duration,
     pub hello_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub encryption: Option<Arc<NoiseKey>>,
 }
 
 impl Config {
@@ -128,6 +137,8 @@ impl Config {
             keepalive: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(90),
             hello_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(5),
+            encryption: None,
         }
     }
 }
@@ -140,11 +151,7 @@ pub struct Server {
 
 impl Server {
     pub fn bind(listen: SocketAddr, config: Config) -> Result<Self, String> {
-        if !listen.ip().is_loopback() {
-            return Err(format!(
-                "refusing {listen}: the API is unencrypted, so it listens on loopback only"
-            ));
-        }
+        check_listen(listen, config.encryption.is_some())?;
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
         Ok(Self {
@@ -191,6 +198,15 @@ impl Server {
     }
 }
 
+fn check_listen(listen: SocketAddr, encrypted: bool) -> Result<(), String> {
+    if encrypted || listen.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing {listen}: without --encryption-key-file the API is plaintext and listens on loopback only"
+    ))
+}
+
 struct ClientSlot(Arc<AtomicUsize>);
 
 impl ClientSlot {
@@ -215,6 +231,7 @@ enum Flow {
 struct Connection<'a> {
     stream: TcpStream,
     config: &'a Config,
+    noise: Option<Session<'a>>,
     buffer: Vec<u8>,
     greeted: bool,
     next_state: Option<Instant>,
@@ -228,6 +245,10 @@ impl<'a> Connection<'a> {
         Self {
             stream,
             config,
+            noise: config
+                .encryption
+                .as_deref()
+                .map(|key| Session::new(key, &config.identity.name, &config.identity.mac)),
             buffer: Vec::new(),
             greeted: false,
             next_state: None,
@@ -244,17 +265,25 @@ impl<'a> Connection<'a> {
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
-            let deadline = if self.greeted {
-                self.last_received + self.config.idle_timeout
+            let unauthenticated = self.noise.as_ref().is_some_and(|s| !s.ready());
+            let (deadline, reason) = if self.greeted {
+                (self.last_received + self.config.idle_timeout, "timed out")
+            } else if unauthenticated {
+                let handshake = self.accepted + self.config.handshake_timeout;
+                let hello = self.accepted + self.config.hello_timeout;
+                if handshake < hello {
+                    (handshake, "no handshake in time")
+                } else {
+                    (hello, "no hello in time")
+                }
             } else {
-                self.accepted + self.config.hello_timeout
+                (
+                    self.accepted + self.config.hello_timeout,
+                    "no hello in time",
+                )
             };
             if now >= deadline {
-                return Ok(if self.greeted {
-                    "timed out"
-                } else {
-                    "no hello in time"
-                });
+                return Ok(reason);
             }
             let mut wait = deadline - now;
             if self.greeted && !self.ping_sent {
@@ -289,12 +318,38 @@ impl<'a> Connection<'a> {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
-            while let Some((frame, used)) = parse_frame(&self.buffer)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{e:?}")))?
-            {
-                self.buffer.drain(..used);
+            while let Some(frame) = self.next_frame()? {
                 if let Flow::Close(reason) = self.handle(frame)? {
                     return Ok(reason);
+                }
+            }
+        }
+    }
+
+    fn next_frame(&mut self) -> io::Result<Option<Frame>> {
+        let Some(session) = &mut self.noise else {
+            let Some((frame, used)) = parse_frame(&self.buffer)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{e:?}")))?
+            else {
+                return Ok(None);
+            };
+            self.buffer.drain(..used);
+            return Ok(Some(frame));
+        };
+        loop {
+            let step = match session.take_frame(&mut self.buffer, MAX_PAYLOAD) {
+                Ok(None) => return Ok(None),
+                Ok(Some(frame)) => session.step(&frame),
+                Err(rejected) => Err(rejected),
+            };
+            match step {
+                Ok(Step::Reply(bytes)) => self.stream.write_all(&bytes)?,
+                Ok(Step::Message(kind, payload)) => return Ok(Some(Frame { kind, payload })),
+                Err(rejected) => {
+                    if !rejected.reply.is_empty() {
+                        let _ = self.stream.write_all(&rejected.reply);
+                    }
+                    return Err(io::Error::new(ErrorKind::InvalidData, rejected.reason));
                 }
             }
         }
@@ -340,7 +395,11 @@ impl<'a> Connection<'a> {
     }
 
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
-        self.stream.write_all(&encode_frame(kind, payload))
+        let bytes = match &mut self.noise {
+            None => encode_frame(kind, payload),
+            Some(session) => session.seal(kind, payload)?,
+        };
+        self.stream.write_all(&bytes)
     }
 }
 
@@ -436,7 +495,9 @@ mod tests {
                 Server::bind(addr.parse().unwrap(), config.clone()).is_err(),
                 "{addr}"
             );
+            assert!(check_listen(addr.parse().unwrap(), true).is_ok(), "{addr}");
         }
+        assert!(check_listen("[::1]:6053".parse().unwrap(), false).is_ok());
     }
 
     struct Client(TcpStream, Vec<u8>);
@@ -607,5 +668,270 @@ mod tests {
             .spawn(move || drop(slot));
         assert!(spawned.is_err());
         assert_eq!(clients.load(Ordering::SeqCst), 0);
+    }
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const OTHER_KEY: &str = "HxwdHhscGxoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=";
+
+    fn decode_key(text: &str) -> [u8; 32] {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    fn noise_config() -> Config {
+        let mut config = Config::new(identity(), Arc::new(|| Some(7)));
+        let line = format!("02:00:00:ab:cd:ef {KEY}");
+        config.encryption = Some(Arc::new(NoiseKey::parse(&line, &identity().mac).unwrap()));
+        config
+    }
+
+    struct NoiseClient {
+        stream: TcpStream,
+        buffer: Vec<u8>,
+        transport: Option<snow::TransportState>,
+    }
+
+    impl NoiseClient {
+        fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Self {
+                stream,
+                buffer: Vec::new(),
+                transport: None,
+            }
+        }
+
+        fn frame(&mut self) -> Option<Vec<u8>> {
+            let mut chunk = [0u8; 512];
+            loop {
+                if self.buffer.len() >= 3 {
+                    assert_eq!(self.buffer[0], 0x01);
+                    let length = usize::from(u16::from_be_bytes([self.buffer[1], self.buffer[2]]));
+                    if self.buffer.len() >= 3 + length {
+                        let frame = self.buffer[3..3 + length].to_vec();
+                        self.buffer.drain(..3 + length);
+                        return Some(frame);
+                    }
+                }
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        fn handshake(&mut self, key: &str) -> Result<Vec<u8>, Vec<u8>> {
+            let mut initiator =
+                snow::Builder::new("Noise_NNpsk0_25519_ChaChaPoly_SHA256".parse().unwrap())
+                    .psk(0, &decode_key(key))
+                    .unwrap()
+                    .prologue(b"NoiseAPIInit\x00\x00")
+                    .unwrap()
+                    .build_initiator()
+                    .unwrap();
+            let mut message = [0u8; 128];
+            let length = initiator.write_message(&[], &mut message).unwrap();
+            let mut bytes = vec![0x01, 0x00, 0x00, 0x01];
+            bytes.extend_from_slice(&((length + 1) as u16).to_be_bytes());
+            bytes.push(0x00);
+            bytes.extend_from_slice(&message[..length]);
+            self.stream.write_all(&bytes).unwrap();
+            let hello = self.frame().expect("server hello");
+            let reply = self.frame().expect("handshake reply");
+            if reply[0] != 0x00 {
+                return Err(reply);
+            }
+            initiator.read_message(&reply[1..], &mut message).unwrap();
+            self.transport = Some(initiator.into_transport_mode().unwrap());
+            Ok(hello)
+        }
+
+        fn send(&mut self, kind: u16, payload: &[u8]) {
+            let mut plain = kind.to_be_bytes().to_vec();
+            plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            plain.extend_from_slice(payload);
+            let mut sealed = vec![0u8; plain.len() + 16];
+            let length = self
+                .transport
+                .as_mut()
+                .unwrap()
+                .write_message(&plain, &mut sealed)
+                .unwrap();
+            let mut bytes = vec![0x01];
+            bytes.extend_from_slice(&(length as u16).to_be_bytes());
+            bytes.extend_from_slice(&sealed[..length]);
+            self.stream.write_all(&bytes).unwrap();
+        }
+
+        fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
+            let frame = self.frame()?;
+            let mut plain = vec![0u8; frame.len()];
+            let length = self
+                .transport
+                .as_mut()
+                .unwrap()
+                .read_message(&frame, &mut plain)
+                .unwrap();
+            let kind = u32::from(u16::from_be_bytes([plain[0], plain[1]]));
+            let data_len = usize::from(u16::from_be_bytes([plain[2], plain[3]]));
+            assert_eq!(data_len, length - 4);
+            Some((kind, plain[4..length].to_vec()))
+        }
+
+        fn expect(&mut self, kind: u32) -> Vec<u8> {
+            let (received, payload) = self.receive().expect("connection closed");
+            assert_eq!(received, kind);
+            payload
+        }
+
+        fn session(&mut self) {
+            let hello = self.handshake(KEY).unwrap();
+            assert_eq!(hello, b"\x01opendot-abcdef\x00020000abcdef\x00");
+            self.send(HELLO_REQUEST as u16, &[]);
+            self.expect(HELLO_RESPONSE);
+            self.send(DEVICE_INFO_REQUEST as u16, &[]);
+            assert_eq!(self.expect(DEVICE_INFO_RESPONSE), device_info(&identity()));
+            self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
+            assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));
+        }
+    }
+
+    #[test]
+    fn noise_session_reconnect_and_concurrency() {
+        let addr = start(noise_config());
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        client.send(DISCONNECT_REQUEST as u16, &[]);
+        client.expect(DISCONNECT_RESPONSE);
+        assert!(client.frame().is_none());
+
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        drop(client);
+
+        let mut clients: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| NoiseClient::connect(addr))
+            .collect();
+        let workers: Vec<_> = clients
+            .drain(..)
+            .map(|mut client| {
+                thread::spawn(move || {
+                    client.session();
+                    client
+                })
+            })
+            .collect();
+        let mut clients: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let mut extra = NoiseClient::connect(addr);
+        assert!(extra.frame().is_none());
+        for client in &mut clients {
+            client.send(PING_REQUEST as u16, &[]);
+            client.expect(PING_RESPONSE);
+        }
+        drop(clients);
+        thread::sleep(Duration::from_millis(200));
+        NoiseClient::connect(addr).session();
+    }
+
+    #[test]
+    fn noise_rejects_wrong_key_and_plaintext() {
+        let addr = start(noise_config());
+
+        let mut client = NoiseClient::connect(addr);
+        let reply = client.handshake(OTHER_KEY).unwrap_err();
+        assert_eq!(reply, b"\x01Handshake MAC failure");
+        assert!(client.frame().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        let mut reply = Vec::new();
+        client.0.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"\x01\x00\x13\x01Bad indicator byte");
+
+        let mut client = NoiseClient::connect(addr);
+        let mut huge = vec![0x01, 0x00, 0x00, 0x01, 0x01, 0x00];
+        huge.extend_from_slice(&[0u8; 256]);
+        client.stream.write_all(&huge).unwrap();
+        client.frame().expect("server hello");
+        assert_eq!(client.frame().unwrap(), b"\x01Bad handshake packet len");
+        assert!(client.frame().is_none());
+
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        client.stream.write_all(&[0x01, 0x00, 0x14]).unwrap();
+        client.stream.write_all(&[0xaa; 20]).unwrap();
+        assert!(client.frame().is_none());
+
+        NoiseClient::connect(addr).session();
+    }
+
+    #[test]
+    fn noise_handshake_counts_against_the_hello_deadline() {
+        let mut config = noise_config();
+        config.hello_timeout = Duration::from_millis(300);
+        let addr = start(config);
+        let mut client = NoiseClient::connect(addr);
+        let started = Instant::now();
+        client.stream.write_all(&[0x01, 0x00, 0x00]).unwrap();
+        client.frame().expect("server hello");
+        assert!(client.frame().is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        let mut client = NoiseClient::connect(addr);
+        let started = Instant::now();
+        client.handshake(KEY).unwrap();
+        assert!(client.frame().is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unauthenticated_sessions_end_at_the_handshake_deadline() {
+        let mut config = noise_config();
+        config.hello_timeout = Duration::from_secs(10);
+        config.handshake_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let holders: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| {
+                let mut client = NoiseClient::connect(addr);
+                client.stream.write_all(&[0x01, 0x00, 0x00]).unwrap();
+                client
+            })
+            .collect();
+        let started = Instant::now();
+        for mut client in holders {
+            client.frame().expect("server hello");
+            assert!(client.frame().is_none());
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        thread::sleep(Duration::from_millis(100));
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
     }
 }
