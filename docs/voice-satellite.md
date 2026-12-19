@@ -36,10 +36,11 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantResponse` | 91 | from the client | port 0: send audio over the API; `error`: refused |
 | `VoiceAssistantEventResponse` | 92 | from the client | pipeline events |
 | `VoiceAssistantAudio` | 106 | to the client | 1024 bytes: 512 samples, 16-bit little-endian; `end` true after the last frame |
-| `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer is over; `success` false, because nothing was played |
+| `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer or the announcement is over; `success` is true only if it was played to its end |
+| `VoiceAssistantAnnounceRequest` | 119 | from the client | an announcement, only with an output |
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words |
 
-`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. `SPEAKER`, `TIMERS`, `ANNOUNCE` and `START_CONVERSATION` are not advertised because nothing plays or rings yet; `VoiceAssistantAudio`, timer and announcement messages from the client are ignored.
+`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16). `SPEAKER`, `TIMERS` and `START_CONVERSATION` are never advertised; `VoiceAssistantAudio` and timer messages from the client are ignored, and so are announcements without that output.
 
 **Subscribe flag.** `api.proto` names 1 as the API audio flag of message 89, while aioesphomeapi sends 4. The agent takes either. A subscription with neither flag would need UDP audio and is ignored.
 
@@ -61,7 +62,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 
 Home Assistant shows the satellite as *responding* from `TTS_START` on and leaves that state only when the device says the answer is over, with message 120; `RUN_END` is not enough. Without the message the satellite stayed in *responding* for good, so automations that wait for *idle* never went on.
 
-The agent sends message 120 once for every run that had a `TTS_START`, after the run is over and before the next one is requested. Nothing plays the answer yet, so the output ends when the run does and `success` is false: the message says "not going to play any more", not "played", and the log says `answer reported as not played`. ESPHome sends the same message with `success` true when its media player has finished. Home Assistant 2026.12.2 goes to *idle* either way and does not look at `success`. Playback (#26) has to send it at the real end of the sound, with `success` true only if it was played.
+The agent sends message 120 once for every run that had a `TTS_START`, after the run is over and before the next one is requested. Without an output nothing plays the answer, so it ends when the run does and `success` is false: the message says "not going to play any more", not "played", and the log says `answer reported as not played`. With the output of [announcements.md](announcements.md#the-voice-satellite) the message comes at the real end of the sound, with `success` true only if it was played. ESPHome sends the same message with `success` true when its media player has finished. Home Assistant 2026.12.2 goes to *idle* either way and does not look at `success`.
 
 If the connection is lost before the run is over, no late message follows on the next connection.
 
@@ -99,9 +100,9 @@ In no case does a run or its audio move to another client. The run of the closed
 ## Later work
 
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.
-- **`media_player`** (#26): Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`, which is ignored today. Playback goes over HTTP, not this connection. Echo cancellation or muting the microphone during playback is undecided.
+- **`media_player`** (#26): Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`. Playback goes over HTTP, not this connection, and reaches a software output only ([announcements.md](announcements.md)). The microphone and the output are never open together; interrupting an answer by voice needs echo cancellation and is undecided.
 - **mDNS**: nothing in the voice protocol depends on it, and no advertisement is added here. Voice support is announced only in `DeviceInfoResponse`, so a later `_esphomelib._tcp` record needs no voice field.
-- Wake word, timers, announcements and continued conversation.
+- Wake word, timers and continued conversation.
 
 ## Verification
 
@@ -151,7 +152,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-u
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
 ```
 
-The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `announcements` runs `tools/ha-core-announce-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
+The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `announcements` and `answers` run `tools/ha-core-announce-check.py` and `tools/ha-core-answer-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
 
 Isolation: a temporary Docker network made with `--internal`, with no default route and no working DNS server (both checked at the start); a read-only root file system; no capabilities; the configuration and two random keys in a `tmpfs` that disappears with the container. Nothing is published on the host. Home Assistant has no human user. `--network none` is not possible: `zeroconf` needs an interface with multicast.
 
@@ -161,7 +162,7 @@ Isolation: a temporary Docker network made with `--internal`, with no default ro
 | the `esphome` integration with its config flow, and aioesphomeapi 46.30.0 over Noise on loopback | the microphone: the agent's `synthetic` source |
 | the agent's binary, as a separate process | the person: the test calls the config flow in-process instead of the web interface, and types the agent's console commands |
 
-Not covered: mDNS discovery, the web interface, playback (nothing fetches the TTS URL), a network with loss or delay.
+Not covered: mDNS discovery, the web interface, playback (nothing fetches the TTS URL here; `answers` does), a network with loss or delay.
 
 Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte, and the pace at which it gets it; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; a second client that subscribes during a run and leaves; the agent killed and restarted during a run. After a mute, a disabled entry and a restart, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
 

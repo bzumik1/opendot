@@ -1,6 +1,6 @@
 # Announcements from Home Assistant (software output)
 
-Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` with `announce: true` sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The output keeps the stream's clock and discards the samples. No build opens ALSA, a speaker, a microphone or any other device, and no result below says anything about the Echo's sound.
+Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` with `announce: true` sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). The output keeps the stream's clock and discards the samples. No build opens ALSA, a speaker, a microphone or any other device, and no result below says anything about the Echo's sound.
 
 It is off by default, and nothing in the image, init or CI turns it on:
 - it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
@@ -8,12 +8,14 @@ It is off by default, and nothing in the image, init or CI turns it on:
 
 ```sh
 cargo build --locked -p opendot-agent --features announce
-opendot-agent serve --encryption-key-file PATH --output simulated --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/
+opendot-agent serve --encryption-key-file PATH --output simulated --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/ --announce-source http://127.0.0.1:8123/api/tts_proxy/
 ```
+
+Both sources are needed for everything: the ffmpeg proxy for `media_player` announcements and for any media or sound of `assist_satellite.announce`, the TTS proxy for spoken answers and for announced messages. With the first one only, an answer is refused and reported as not played.
 
 | Option | Meaning |
 |---|---|
-| `--announce-source http://LOOPBACK-IP:PORT/PATH/` | the one approved origin and path prefix |
+| `--announce-source http://LOOPBACK-IP:PORT/PATH/` | an approved origin and path prefix; can be given more than once |
 | `--announce-capture FILE` | for tests: writes the scaled samples that reach the output as raw 16-bit little-endian PCM. The file must not exist, has mode 0600 and ends at 64 MiB; playback goes on without it. It holds whatever was spoken: use it with synthetic speech only. |
 
 The fetching, decoding and announcement control came from the branch `ha-announcements` (#21); volume, mute, the key and the simulated output from the voice satellite. The design follows WallView's media player ([docs/media-player.md](https://github.com/bzumik1/wallview/blob/main/docs/media-player.md)); no code is taken from it.
@@ -49,11 +51,30 @@ The voice input has priority, so that the agent never plays into a listening mic
 - while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`);
 - once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
 
-Announcements never start a run, and the answer of a run is not played by itself: the satellite does not advertise `SPEAKER` or `ANNOUNCE` ([voice-satellite.md](voice-satellite.md)).
+Announcements never start a run.
+
+## The voice satellite
+
+With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
+
+- **No local cue.** The answer follows a question, and Home Assistant has its own sound before an announcement. The sounds of one announcement play in order without a gap of the agent's making; if one fails, the whole announcement fails.
+- **Message 120 is the end of the sound.** It is sent once, when the output has played the last sample, with `success` true. After a failure, a refusal, a stop, a new run or a replacement `success` is false, and the output is silent by then. It also waits for the end of the run; only the report of an announcement does not, because Home Assistant has already cancelled that run.
+- **A new run** ends the sound, and its request is sent only after the output is silent and message 120 is out. So the microphone and the output are never open together.
+- **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, also while its source has not answered yet. `mute on` is about the microphone and lets an answer finish; the mute of the output lets it run in silence.
+- **An answer that comes after its run was aborted** is ignored.
+- **An announcement ends an open run.** If it replaces a playing sound, there is one message 120 for both: Home Assistant takes the next one that arrives as the end of the announcement, whichever sound it was for.
+- **Refused**: a conversation after the announcement (`START_CONVERSATION` is not advertised) and an announcement without audio. An announcement from a client that is not the voice client is answered as not played.
+- The log says `answer playing`, `answer reported as played` or `not played`, and the same for an announcement.
+
+### Why not `SPEAKER`
+
+Home Assistant can also send the answer itself, as raw PCM in message 106, when the device advertises `SPEAKER` and `API_AUDIO`. It needs no URL, so it would also work without loopback. It is not used because Home Assistant 2026.12.2 then decides the end of the answer: `_stream_tts_audio()` sends the audio 384 ms ahead and calls `tts_response_finished()` right after the last chunk. The satellite is *idle* while the device still plays, also when the device has stopped or failed, and message 120 comes too late to change it. The stream is fixed to 16 kHz, and announcements would still need the URLs.
+
+Measured with a throwaway build that advertised `SPEAKER` and sent no message 120: three answers of 3.000 s each left the satellite *idle* 2.593 s after the first chunk, at least 407 ms before the sound could have ended.
 
 ## Formats and Home Assistant's own conversions
 
-Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
+Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, already as 48 kHz mono 16-bit WAV, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
 
 Home Assistant converts speech to **MP3 by default** before the proxy turns it into WAV, so the samples are then not those of the TTS engine: one second of 48 kHz sound arrives as 49,536 samples. `options: {preferred_format: wav}` in `tts.speak` avoids it, and one second arrives as exactly 48,000 samples.
 
@@ -62,10 +83,10 @@ When Home Assistant cannot read the media, its proxy still answers 200 with an e
 ## Source policy and logs
 
 - `--announce-source` must be `http://`, an IPv4 or IPv6 **loopback literal**, an explicit port and a path ending in `/`, with no user, query or fragment; anything else stops the agent at start without echoing the value.
-- A command's URL must have the same scheme, host spelling and port and a path under that prefix; a query is allowed. Refused: other hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
+- A URL must have the same scheme, host spelling and port as one of the sources and a path under its prefix; a query is allowed. Refused: other hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
 - A 3xx response ends the announcement and its `Location` is not fetched. Only status 200 plays.
 - The agent never logs a URL, path, query, token or sample, only fixed reasons and timings.
-- **What this does not limit:** the policy covers what the agent fetches. Home Assistant fetches the media a user or automation names before its proxy passes it on, so who may call `play_media`, and with what, is Home Assistant's decision.
+- **What this does not limit:** the policy covers what the agent fetches. Home Assistant fetches the media a user or automation names before its proxy passes it on, so who may call `play_media` or `announce`, and with what, is Home Assistant's decision.
 
 For each announcement the agent logs the times since the command was decoded: `cue` (first block of the cue at the output), `source response` (HTTP response header; for speech this is mostly its generation), `decode` (from there to the first decoded block) and `first block` (their sum).
 
@@ -119,6 +140,17 @@ This is the isolated Home Assistant of [voice-satellite.md](voice-satellite.md#r
 
 The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source, the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech, `media_stop`, music and unreadable media, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
 
+`answers` instead of `announcements` approves both proxies and runs `tools/ha-core-answer-check.py`. The STT always hears "what time is it", Home Assistant's own conversation agent answers, and the test TTS engine speaks a tone in place of that answer, on request late or not at all. The script counts every message 120 that Home Assistant receives and notes the size of the capture when the satellite's state changes. It checks:
+- answers at 100 and 35 % and muted, sample for sample; *responding* until the last sample is out, then *idle*, long after `run-end`; a change of volume in an answer;
+- `stop` and `media_stop` in an answer, `stop` before a late answer arrives, the microphone muted in an answer;
+- a new run in an answer: the old one reported first, silence before the request, the STT's audio unchanged, its own answer whole;
+- a failing speech engine, and the next answer;
+- `assist_satellite.announce` with a message, with media, with Home Assistant's sound and another one before it, with media that cannot be read; during a run, during an answer, two at once, stopped, and ended by a run;
+- the entry disabled and enabled and the agent killed in an answer, and an answer from a source that is not approved;
+- no address, token, key or text in the log.
+
+`HA_CPUS` limits the container's CPUs and `HA_NICE` lowers its priority. On a busy host Home Assistant can stand still for more than a second; the agent then aborts the run as `the connection is too slow`, and the check fails with that line in its output.
+
 ## Results
 
 2026-12-19, x86_64 Linux container, one shared core at the lowest priority:
@@ -126,9 +158,12 @@ The script calls Home Assistant's own actions and compares its entity and the ca
 | Check | Result |
 |---|---|
 | `announce-check.py`, debug build, with `--default-build` | PASS, 161 checks |
-| `announce-check.py --runs 10`, release build, without it | PASS, 239 checks |
-| `ha-core-check.sh … announcements` | PASS, 158 checks, twice |
+| `announce-check.py --runs 10`, release build, without it, before the voice satellite used the output | PASS, 239 checks |
+| `ha-core-check.sh … announcements` | PASS, 159 checks |
+| `ha-core-check.sh … answers`, the same agent | PASS, 261 checks, twice |
 | `ha-core-check.sh … synthetic`, the same agent | PASS, 169 checks |
+
+The first row used aioesphomeapi 46.30.0 of the Home Assistant image. `ha-voice-check.py` passes all its 131 checks with that version and then fails on an exception inside aioesphomeapi's `subscribe_voice_assistant`; the agent and the scripts before this change do the same.
 
 In the release run volume changes were exact again after 20.0 ms and mute at once, both starting with the next captured samples; the output kept real time (1.000), resident memory stayed at 2.8 MiB, and stop was reported after 3 ms. Times in milliseconds, median [range] of 10:
 
@@ -142,7 +177,8 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 ## Not done
 
 - A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
-- A Home Assistant on another machine: the loopback-only policy refuses its address. Playing from it needs an approved LAN origin, and certificate checks if it uses `https`.
-- `assist_satellite.announce`, continued conversation and playing the answer of an Assist run.
+- A Home Assistant on another machine: the loopback-only policy refuses its address, also for spoken answers. Playing from it needs an approved LAN origin, and certificate checks if it uses `https`.
+- Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
+- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
 - Music, pause and resume, and announcements over music.
-- CI does not run the two scripts.
+- CI does not run these scripts.

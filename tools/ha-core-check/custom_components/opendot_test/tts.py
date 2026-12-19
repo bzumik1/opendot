@@ -1,9 +1,11 @@
 import array
+import asyncio
 import io
 import math
 import wave
 
 from homeassistant.components.tts import TextToSpeechEntity
+from homeassistant.exceptions import HomeAssistantError
 
 
 def recording(rate, samples):
@@ -20,12 +22,12 @@ def speech(message):
     words = message.split()
     if words[0] != "tone":
         return recording(16000, bytes(3200))
-    frequency, seconds = map(int, words[1:])
+    frequency, seconds = int(words[1]), float(words[2])
     return recording(
         48000,
         array.array(
             "h",
-            (round(6000 * math.sin(2 * math.pi * frequency * index / 48000)) for index in range(48000 * seconds)),
+            (round(6000 * math.sin(2 * math.pi * frequency * index / 48000)) for index in range(round(48000 * seconds))),
         ).tobytes(),
     )
 
@@ -37,6 +39,12 @@ class TestTextToSpeech(TextToSpeechEntity):
     _attr_supported_languages = ["en"]
 
     async def async_get_tts_audio(self, message, language, options):
+        answer = self.hass.data.get("opendot_test_answer")
+        if answer and not message.startswith("tone "):
+            message, delay = answer
+            await asyncio.sleep(delay)
+        if message == "broken":
+            raise HomeAssistantError("the test engine fails")
         return "wav", speech(message)
 
 
