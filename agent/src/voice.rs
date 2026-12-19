@@ -59,6 +59,9 @@ const PENDING_RETRY: Duration = Duration::from_millis(4);
 
 pub trait AudioSource: Send {
     fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply;
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self);
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -90,6 +93,9 @@ impl AudioSource for Synthetic {
         }
         Supply::Frame
     }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +137,7 @@ impl fmt::Display for Refused {
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
             #[cfg(feature = "simulated-peripherals")]
-            Self::Signalling => f.write_str("the signalling is faulty"),
+            Self::Signalling => f.write_str("the signalling is not verified"),
         }
     }
 }
@@ -170,6 +176,17 @@ pub struct Status {
     pub phase: &'static str,
     pub run: u32,
     pub sent: u32,
+    #[cfg(feature = "simulated-peripherals")]
+    pub ready: bool,
+    #[cfg(feature = "simulated-peripherals")]
+    pub notice: bool,
+}
+
+#[cfg(feature = "simulated-peripherals")]
+impl Status {
+    pub fn wake(&self) -> bool {
+        self.mute == Mute::Off && self.ready
+    }
 }
 
 impl fmt::Display for Status {
@@ -199,6 +216,10 @@ pub struct Timing {
     pub answer: Duration,
     pub claim: Duration,
     pub run: Duration,
+    #[cfg(feature = "simulated-peripherals")]
+    pub signal: Duration,
+    #[cfg(feature = "simulated-peripherals")]
+    pub fresh: Duration,
 }
 
 impl Default for Timing {
@@ -213,6 +234,10 @@ impl Default for Timing {
             answer: Duration::from_secs(1),
             claim: Duration::from_secs(10),
             run: Duration::from_secs(32),
+            #[cfg(feature = "simulated-peripherals")]
+            signal: Duration::from_millis(500),
+            #[cfg(feature = "simulated-peripherals")]
+            fresh: Duration::from_millis(250),
         }
     }
 }
@@ -233,13 +258,22 @@ struct Probe {
     answered: bool,
 }
 
+#[cfg(feature = "simulated-peripherals")]
+struct Ring {
+    ready: bool,
+    since: Instant,
+    checked: Option<Instant>,
+}
+
 struct Inner {
     next_id: u64,
     mute: Mute,
     switch: Option<Mute>,
     closings: u64,
     #[cfg(feature = "simulated-peripherals")]
-    faulty: bool,
+    ring: Option<Ring>,
+    #[cfg(feature = "simulated-peripherals")]
+    notice: bool,
     owner: Option<Client>,
     waiting: Option<Waiting>,
     phase: Phase,
@@ -282,11 +316,48 @@ impl Inner {
             },
         };
         self.settle(phase, why);
+        self.leave_notice();
     }
 
     fn drop_run(&mut self, why: &str) {
+        let ending = matches!(self.phase, Phase::Aborting { .. } | Phase::Draining { .. });
         if self.phase != Phase::Idle {
             self.settle(Phase::Idle, why);
+            if !ending {
+                self.leave_notice();
+            }
+        }
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn leave_notice(&self) {}
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn leave_notice(&mut self) {
+        if self.ring.is_some() && self.sent > 0 {
+            self.notice = true;
+            eprintln!(
+                "voice: run {} cancelled, Home Assistant may have acted on part of the request; check the result",
+                self.run
+            );
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn listening(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
+        )
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn lose_ring(&mut self, why: &str, drain: Duration) {
+        if let Some(ring) = &mut self.ring {
+            ring.ready = false;
+        }
+        if self.listening() {
+            self.abort(why, drain);
         }
     }
 
@@ -400,7 +471,9 @@ impl Voice {
                 switch: None,
                 closings: 0,
                 #[cfg(feature = "simulated-peripherals")]
-                faulty: false,
+                ring: None,
+                #[cfg(feature = "simulated-peripherals")]
+                notice: false,
                 owner: None,
                 waiting: None,
                 phase: Phase::Idle,
@@ -439,6 +512,10 @@ impl Voice {
             phase: inner.phase.name(),
             run: inner.run,
             sent: inner.sent,
+            #[cfg(feature = "simulated-peripherals")]
+            ready: inner.ring.as_ref().is_none_or(|ring| ring.ready),
+            #[cfg(feature = "simulated-peripherals")]
+            notice: inner.notice,
         }
     }
 
@@ -450,7 +527,7 @@ impl Voice {
             Mute::Off => {}
         }
         #[cfg(feature = "simulated-peripherals")]
-        if inner.faulty {
+        if inner.ring.as_ref().is_some_and(|ring| !ring.ready) {
             return Err(Refused::Signalling);
         }
         if !(1..=MAX_FRAMES).contains(&frames) {
@@ -466,6 +543,14 @@ impl Voice {
         inner.run = inner.run.wrapping_add(1);
         inner.sent = 0;
         inner.source = Some(source);
+        #[cfg(feature = "simulated-peripherals")]
+        {
+            inner.notice = false;
+            if let Some(ring) = &mut inner.ring {
+                ring.since = Instant::now();
+                ring.checked = None;
+            }
+        }
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
@@ -489,12 +574,90 @@ impl Voice {
     }
 
     #[cfg(feature = "simulated-peripherals")]
-    pub fn set_faulty(&self, faulty: bool) {
+    pub fn set_ring(&self, ready: bool) {
         let mut inner = self.lock();
-        inner.faulty = faulty;
-        if faulty {
-            inner.abort("the signalling failed", self.timing.drain);
+        let ring = inner.ring.get_or_insert_with(|| Ring {
+            ready,
+            since: Instant::now(),
+            checked: None,
+        });
+        ring.ready = ready;
+        if !ready {
+            inner.lose_ring("the signalling failed", self.timing.drain);
             inner.wake();
+        }
+    }
+
+    #[cfg(all(test, feature = "simulated-peripherals"))]
+    pub fn is_drained(&self) -> bool {
+        self.lock().source.is_none()
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn confirm(&self, run: u32, at: Instant) {
+        let mut inner = self.lock();
+        if inner.run != run || !inner.listening() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(ring) = inner.ring.as_mut().filter(|ring| ring.ready) else {
+            return;
+        };
+        let first = ring.checked.is_none();
+        let since = ring.since;
+        if now >= ring.checked.unwrap_or(since) + self.timing.signal {
+            inner.lose_ring("the ring was not confirmed in time", self.timing.drain);
+        } else {
+            ring.checked = Some(at.min(now));
+            if first {
+                if let Some(source) = &mut inner.source {
+                    source.discard();
+                }
+                if let Phase::Streaming { started } = &mut inner.phase {
+                    *started = now;
+                }
+                eprintln!(
+                    "voice: run {run} blue written after {} ms, earlier audio discarded",
+                    (now - since).as_millis()
+                );
+            }
+        }
+        inner.wake();
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn watch(&self, _: &mut Inner) -> Wait {
+        Wait::default()
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn watch(&self, inner: &mut Inner) -> Wait {
+        let Some(limit) = inner
+            .ring
+            .as_ref()
+            .filter(|_| inner.listening())
+            .map(|ring| ring.checked.unwrap_or(ring.since) + self.timing.signal)
+        else {
+            return Wait::default();
+        };
+        if Instant::now() < limit {
+            return Wait::until(limit);
+        }
+        inner.lose_ring("the ring was not confirmed in time", self.timing.drain);
+        Wait::default()
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn unconfirmed(&self, _: &Inner, _: Instant) -> Option<Instant> {
+        None
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn unconfirmed(&self, inner: &Inner, now: Instant) -> Option<Instant> {
+        let ring = inner.ring.as_ref()?;
+        match ring.checked {
+            Some(checked) if now < checked + self.timing.fresh => None,
+            checked => Some(checked.unwrap_or(ring.since) + self.timing.signal),
         }
     }
 
@@ -625,6 +788,12 @@ impl Voice {
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
         if kind == EVENT_TTS_START {
             inner.responding = true;
+            #[cfg(feature = "simulated-peripherals")]
+            if inner.ring.is_some()
+                && matches!(inner.phase, Phase::Aborting { .. } | Phase::Draining { .. })
+            {
+                eprintln!("voice: run {} late answer dropped, not played", inner.run);
+            }
         }
         match (kind, inner.phase) {
             (EVENT_RUN_END, _) if !inner.unanswered => {
@@ -655,9 +824,10 @@ impl Voice {
         if !inner.owned_by(id) {
             return Ok(Wait::default());
         }
+        let watched = self.watch(&mut inner);
         let alive = self.probe(&mut inner, outlet)?;
         let wait = self.advance(&mut inner, outlet)?;
-        Ok(wait.or(alive))
+        Ok(wait.or(alive).or(watched))
     }
 
     fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
@@ -752,6 +922,9 @@ impl Voice {
                     if now - due > self.timing.lag {
                         inner.abort("the connection is too slow", self.timing.drain);
                         continue;
+                    }
+                    if let Some(limit) = self.unconfirmed(inner, now) {
+                        return Ok(Wait::until(limit));
                     }
                     if !outlet.writable()? {
                         return Ok(Wait::writable(due + self.timing.lag));
@@ -983,6 +1156,10 @@ mod tests {
             answer: Duration::from_secs(5),
             claim: Duration::from_secs(5),
             run: Duration::from_secs(30),
+            #[cfg(feature = "simulated-peripherals")]
+            signal: Duration::from_millis(500),
+            #[cfg(feature = "simulated-peripherals")]
+            fresh: Duration::from_millis(250),
         }
     }
 
@@ -1642,6 +1819,9 @@ mod tests {
             frame.fill(7);
             self.0.pop().unwrap_or(Supply::End)
         }
+
+        #[cfg(feature = "simulated-peripherals")]
+        fn discard(&mut self) {}
     }
 
     #[test]
@@ -1684,6 +1864,202 @@ mod tests {
         assert_eq!(voice.start(1), Err(Refused::InputClosed));
         assert_eq!(voice.status().run, 2);
         assert_eq!(voice.status().phase, "idle");
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    mod ring {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn with_ring(timing: Timing) -> (Arc<Voice>, SocketAddr, NoiseClient) {
+            let (voice, addr, client) = ready(timing);
+            voice.set_ring(true);
+            (voice, addr, client)
+        }
+
+        fn confirm(voice: &Voice) {
+            voice.confirm(voice.status().run, Instant::now());
+        }
+
+        fn wait_not(voice: &Voice, phase: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while voice.status().phase == phase {
+                assert!(Instant::now() < deadline, "{}", voice.status());
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[test]
+        fn a_start_needs_a_verified_ring() {
+            let (voice, _, mut client) = ready(timing());
+            voice.set_ring(false);
+            assert_eq!(voice.start(1), Err(Refused::Signalling));
+            voice.set_mute(Mute::On);
+            assert_eq!(voice.start(1), Err(Refused::Muted));
+            voice.set_mute(Mute::Unknown);
+            assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+            voice.set_ring(true);
+            assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+            voice.set_mute(Mute::Off);
+            voice.start(1).unwrap();
+            accept(&mut client);
+        }
+
+        #[test]
+        fn no_frame_leaves_before_the_blue_is_written() {
+            let (voice, _, mut client) = with_ring(timing());
+            let started = Instant::now();
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            assert!(voice.status().sent == 0);
+            wait_not(&voice, "streaming");
+            assert!(started.elapsed() >= Duration::from_millis(500));
+            let status = voice.status();
+            assert_eq!(
+                (status.sent, status.ready, status.notice),
+                (0, false, false)
+            );
+            assert!(voice.lock().source.is_none());
+            assert_eq!(client.expect(RUN_REQUEST), []);
+            confirm(&voice);
+            expect_silence(&mut client);
+            assert_eq!(voice.start(1), Err(Refused::Signalling));
+        }
+
+        struct Discarding(Synthetic, Arc<AtomicUsize>);
+
+        impl AudioSource for Discarding {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                self.0.read(frame)
+            }
+
+            fn discard(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        #[test]
+        fn the_first_confirmation_discards_the_earlier_audio_once() {
+            let discarded = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&discarded);
+            let voice = Arc::new(Voice::with_source(
+                timing(),
+                Box::new(move |frames| {
+                    Some(Box::new(Discarding(
+                        Synthetic::new(frames),
+                        Arc::clone(&count),
+                    )))
+                }),
+            ));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe(&mut client, 4);
+            voice.set_mute(Mute::Off);
+            voice.set_ring(true);
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(voice.status().sent, 0);
+            assert_eq!(discarded.load(Ordering::SeqCst), 0);
+            voice.confirm(voice.status().run + 1, Instant::now());
+            assert_eq!(discarded.load(Ordering::SeqCst), 0);
+            for _ in 0..3 {
+                confirm(&voice);
+            }
+            assert_eq!(discarded.load(Ordering::SeqCst), 1);
+            assert!(audio(&client.expect(AUDIO)).is_some());
+        }
+
+        #[test]
+        fn frames_stop_when_the_last_check_is_too_old() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            let checked = Instant::now();
+            confirm(&voice);
+            while checked.elapsed() < Duration::from_millis(300) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let sent = voice.status().sent;
+            assert!((1..=51).contains(&sent), "{sent}");
+            wait_not(&voice, "streaming");
+            assert!(checked.elapsed() >= Duration::from_millis(500));
+            let status = voice.status();
+            assert_eq!((status.sent, status.notice), (sent, true));
+            assert!(voice.lock().source.is_none());
+        }
+
+        #[test]
+        fn a_checked_run_is_complete() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(100).unwrap();
+            accept(&mut client);
+            for frame in expected(100) {
+                confirm(&voice);
+                assert_eq!(audio(&client.expect(AUDIO)), Some(frame));
+            }
+            confirm(&voice);
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            thread::sleep(Duration::from_millis(600));
+            wait_phase(&voice, "awaiting the end");
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            assert!(!voice.status().notice && voice.status().ready);
+        }
+
+        #[test]
+        fn a_lost_ring_ends_the_listening_for_good() {
+            let long = Timing {
+                signal: Duration::from_secs(5),
+                fresh: Duration::from_secs(5),
+                ..timing()
+            };
+            let (voice, _, mut client) = with_ring(long);
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            confirm(&voice);
+            for _ in 0..5 {
+                client.expect(AUDIO);
+            }
+            voice.set_ring(false);
+            let sent = voice.status().sent;
+            assert!(voice.lock().source.is_none());
+            while client.receive().unwrap().0 != RUN_REQUEST {}
+            voice.set_ring(true);
+            confirm(&voice);
+            event(&mut client, EVENT_TTS_START);
+            expect_silence(&mut client);
+            let status = voice.status();
+            assert_eq!((status.sent, status.notice), (sent, true));
+            event(&mut client, EVENT_RUN_END);
+            assert_eq!(client.expect(RESPONSE_FINISHED), []);
+            wait_phase(&voice, "idle");
+            assert!(voice.status().notice);
+            voice.start(1).unwrap();
+            assert!(!voice.status().notice);
+        }
+
+        #[test]
+        fn a_lost_ring_leaves_the_answer_but_mute_does_not() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(1).unwrap();
+            accept(&mut client);
+            confirm(&voice);
+            client.expect(AUDIO);
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            wait_phase(&voice, "awaiting the end");
+            voice.set_ring(false);
+            expect_silence(&mut client);
+            assert_eq!(voice.status().phase, "awaiting the end");
+            assert!(!voice.status().wake() && !voice.status().notice);
+            voice.set_mute(Mute::Unknown);
+            assert_eq!(client.expect(RUN_REQUEST), []);
+            assert!(voice.status().notice);
+        }
     }
 
     #[cfg(feature = "simulated-peripherals")]

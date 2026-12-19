@@ -1,6 +1,8 @@
 mod api;
 #[cfg(feature = "simulated-output")]
 mod console;
+#[cfg(feature = "simulated-peripherals")]
+mod diagnostics;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -158,7 +160,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         (None, _) => None,
         (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
             let output = output.clone().unwrap_or_default();
-            Some(panel::Panel::new(profile, Arc::clone(voice), output)?)
+            let diagnostics = Arc::new(diagnostics::Diagnostics::default());
+            config.diagnostics = Some(Arc::clone(&diagnostics));
+            Some(panel::Panel::new(
+                profile,
+                Arc::clone(voice),
+                output,
+                diagnostics,
+            )?)
         }
         (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
     };

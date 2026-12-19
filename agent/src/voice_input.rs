@@ -69,6 +69,11 @@ impl AudioSource for TapSource {
             voice_input::Read::Lost => Supply::Lost,
         }
     }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self) {
+        self.0.restart();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

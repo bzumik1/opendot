@@ -1,3 +1,5 @@
+#[cfg(feature = "simulated-peripherals")]
+use crate::diagnostics::{self, Diagnostics};
 #[cfg(feature = "simulated-output")]
 use crate::output::{self, Output};
 use crate::{
@@ -133,6 +135,8 @@ pub struct Config {
     pub voice: Option<Arc<Voice>>,
     #[cfg(feature = "simulated-output")]
     pub output: Option<Arc<Output>>,
+    #[cfg(feature = "simulated-peripherals")]
+    pub diagnostics: Option<Arc<Diagnostics>>,
 }
 
 impl Config {
@@ -149,6 +153,8 @@ impl Config {
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
+            #[cfg(feature = "simulated-peripherals")]
+            diagnostics: None,
         }
     }
 }
@@ -251,6 +257,8 @@ struct Connection<'a> {
     voice: Option<voice::Link<'a>>,
     #[cfg(feature = "simulated-output")]
     output: Option<output::Link<'a>>,
+    #[cfg(feature = "simulated-peripherals")]
+    diagnostics: Option<diagnostics::Link<'a>>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -269,6 +277,8 @@ impl<'a> Connection<'a> {
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
+            #[cfg(feature = "simulated-peripherals")]
+            diagnostics: None,
             config,
             noise: config
                 .encryption
@@ -295,6 +305,10 @@ impl<'a> Connection<'a> {
         #[cfg(feature = "simulated-output")]
         if let Some(output) = self.config.output.as_deref() {
             self.output = Some(output.attach()?);
+        }
+        #[cfg(feature = "simulated-peripherals")]
+        if let Some(diagnostics) = self.config.diagnostics.as_deref() {
+            self.diagnostics = Some(diagnostics.attach()?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -344,6 +358,7 @@ impl<'a> Connection<'a> {
                 None => Wait::default(),
             };
             step.writable |= self.report_output()?;
+            step.writable |= self.report_diagnostics()?;
             if let Some(until) = step.until {
                 wait = wait.min(until.saturating_duration_since(Instant::now()));
             }
@@ -378,6 +393,8 @@ impl<'a> Connection<'a> {
         let voice = self.voice.iter().map(|link| &link.wake);
         #[cfg(feature = "simulated-output")]
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
+        #[cfg(feature = "simulated-peripherals")]
+        let voice = voice.chain(self.diagnostics.iter().map(|link| &link.wake));
         voice
     }
 
@@ -397,6 +414,32 @@ impl<'a> Connection<'a> {
         let state = output::state(fnv1_hash(output::OBJECT_ID), level);
         self.send(output::STATE_RESPONSE, &state)?;
         if let Some(link) = &mut self.output {
+            link.reported(revision);
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn report_diagnostics(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn report_diagnostics(&mut self) -> io::Result<bool> {
+        let Some((revision, report)) = self
+            .diagnostics
+            .as_ref()
+            .and_then(diagnostics::Link::pending)
+        else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        for (kind, state) in diagnostics::states(fnv1_hash, report) {
+            self.send(kind, &state)?;
+        }
+        if let Some(link) = &mut self.diagnostics {
             link.reported(revision);
         }
         Ok(false)
@@ -483,12 +526,22 @@ impl<'a> Connection<'a> {
                     let entity = output::entity(fnv1_hash(output::OBJECT_ID));
                     self.send(output::LIST_ENTITIES_RESPONSE, &entity)?;
                 }
+                #[cfg(feature = "simulated-peripherals")]
+                if self.diagnostics.is_some() {
+                    for (kind, entity) in diagnostics::entities(fnv1_hash) {
+                        self.send(kind, &entity)?;
+                    }
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => {
                 self.next_state = Some(Instant::now());
                 #[cfg(feature = "simulated-output")]
                 if let Some(link) = &mut self.output {
+                    link.subscribe();
+                }
+                #[cfg(feature = "simulated-peripherals")]
+                if let Some(link) = &mut self.diagnostics {
                     link.subscribe();
                 }
             }
