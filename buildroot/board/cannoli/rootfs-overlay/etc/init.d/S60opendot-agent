@@ -1,25 +1,43 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 
-SUPERVISE=/usr/sbin/opendot-agent-supervise
-PIDFILE=/run/opendot-agent.pid
+SUPERVISE=${OPENDOT_SUPERVISE:-/usr/sbin/opendot-agent-supervise}
+LOCKFILE=${OPENDOT_LOCKFILE:-/run/opendot-agent.lock}
+
+lock() {
+	exec 9> "$LOCKFILE"
+	tries=0
+	until flock -n 9; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 300 ]; then
+			echo "opendot-agent: another start or stop holds $LOCKFILE" >&2
+			exit 1
+		fi
+		sleep 0.1
+	done
+}
 
 running() {
-	[ -f "$PIDFILE" ] || return 1
-	pid=$(cat "$PIDFILE")
-	grep -q opendot-agent-supervise "/proc/$pid/cmdline" 2> /dev/null
+	"$SUPERVISE" status
 }
 
 start() {
 	printf "Starting opendot-agent: "
-	if running; then
+	running
+	case $? in
+	0)
 		echo "already running"
 		return 0
-	fi
-	("$SUPERVISE" 2>&1 | logger -t opendot-agent -p daemon.info) < /dev/null > /dev/null 2>&1 &
+		;;
+	3)
+		echo "FAIL (still stopping)"
+		return 1
+		;;
+	esac
+	("$SUPERVISE" 2>&1 | logger -t opendot-agent -p daemon.info) < /dev/null > /dev/null 2>&1 9>&- &
 	tries=0
-	until running || [ "$tries" -ge 50 ]; do
-		usleep 100000
+	until running || [ "$tries" -ge 60 ]; do
+		sleep 0.1
 		tries=$((tries + 1))
 	done
 	if running; then
@@ -32,7 +50,7 @@ start() {
 
 stop() {
 	printf "Stopping opendot-agent: "
-	if running && ! "$SUPERVISE" stop; then
+	if ! "$SUPERVISE" stop; then
 		echo "FAIL"
 		return 1
 	fi
@@ -40,8 +58,8 @@ stop() {
 }
 
 case "$1" in
-start) start ;;
-stop) stop ;;
-restart | reload) stop && start ;;
-*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+start) lock; start ;;
+stop) lock; stop ;;
+restart | reload) lock; stop && start ;;
+*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1 ;;
 esac

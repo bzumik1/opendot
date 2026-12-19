@@ -4,12 +4,16 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OVERLAY=$ROOT/buildroot/board/cannoli/rootfs-overlay
 INIT=$OVERLAY/etc/init.d/S60opendot-agent
+SUPERVISE=$OVERLAY/usr/sbin/opendot-agent-supervise
 SHELL_UNDER_TEST=${1:-sh}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/opendot-init-test.XXXXXX")
 failures=0
 checks=0
 
 cleanup() {
+	for file in "$WORK"/pids "$WORK"/run/*.pid "$WORK"/*.other; do
+		[ ! -f "$file" ] || xargs kill -9 < "$file" 2> /dev/null
+	done
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -33,6 +37,171 @@ for action in stop restart reload; do
 	check '[ "$status" -eq 1 ]' "$action reports a supervisor that does not stop ($status)"
 	check '! grep -q -e OK -e already "$WORK/out"' "$action says nothing of success after the failed stop"
 done
+
+mkdir "$WORK/run" "$WORK/bin"
+cat > "$WORK/agent" <<'AGENT'
+#!/bin/sh
+echo $$ >> "$FAKE_DIR/pids"
+trap 'echo term >> "$FAKE_DIR/terms"; [ -e "$FAKE_DIR/stubborn" ] || exit 0' TERM
+while :; do
+	sleep 0.1
+done
+AGENT
+printf '#!/bin/sh\nexec cat >> "%s/log"\n' "$WORK" > "$WORK/bin/logger"
+chmod 755 "$WORK/agent" "$WORK/bin/logger"
+: > "$WORK/address-set"
+: > "$WORK/log"
+export FAKE_DIR="$WORK" OPENDOT_AGENT="$WORK/agent" OPENDOT_API_KEY="$WORK/api.key" OPENDOT_ADDRESS_SET="$WORK/address-set"
+export OPENDOT_PIDFILE="$WORK/run/agent.pid" OPENDOT_CHILDFILE="$WORK/run/agent.child" OPENDOT_LOCKFILE="$WORK/run/agent.lock"
+export OPENDOT_SUPERVISE="$SUPERVISE"
+PATH=$WORK/bin:$PATH
+
+service() {
+	"$SHELL_UNDER_TEST" "$INIT" "$@" > "$WORK/out" 2>&1
+}
+
+wait_for() {
+	tries=0
+	until eval "$1"; do
+		tries=$((tries + 1))
+		[ "$tries" -lt "$2" ] || return 1
+		sleep 0.1
+	done
+}
+
+living() {
+	count=0
+	for pid in $(sort -u "$WORK/pids" 2> /dev/null); do
+		! grep -Fq "$WORK/agent" "/proc/$pid/cmdline" 2> /dev/null || count=$((count + 1))
+	done
+	echo "$count"
+}
+
+supervisors() {
+	count=0
+	for process in /proc/[0-9]*; do
+		[ "$(tr '\0' '\n' < "$process/cmdline" 2> /dev/null | tail -n 1)" = "$SUPERVISE" ] || continue
+		count=$((count + 1))
+	done 2> /dev/null
+	echo "$count"
+}
+
+fresh() {
+	service stop
+	rm -f "$WORK/pids" "$WORK/terms" "$WORK/stubborn"
+}
+
+check 'service start && service start && grep -q "already running" "$WORK/out"' "a second start finds the service running"
+check 'wait_for "[ \"\$(living)\" = 1 ]" 30' "one agent runs"
+check 'service restart && wait_for "[ \"\$(wc -l < \"$WORK/pids\")\" -eq 2 ] && [ \"\$(living)\" = 1 ]" 30' "restart replaces the agent"
+check 'service reload && wait_for "[ \"\$(wc -l < \"$WORK/pids\")\" -eq 3 ] && [ \"\$(living)\" = 1 ]" 30' "reload replaces the agent"
+check 'service stop && [ "$(living)" = 0 ] && service stop' "stop ends it, and a second stop succeeds"
+check '[ -z "$(ls "$WORK/run" | grep -v lock)" ]' "no PID file is left"
+
+fresh
+failed=0
+jobs=
+for job in 1 2 3 4 5 6 7 8; do
+	"$SHELL_UNDER_TEST" "$INIT" start > "$WORK/start.$job" 2>&1 &
+	jobs="$jobs $!"
+done
+for job in $jobs; do
+	wait "$job" || failed=$((failed + 1))
+done
+sleep 1
+check '[ "$failed" -eq 0 ] && [ "$(cat "$WORK"/start.* | grep -c "OK")" -eq 1 ]' "of 8 starts at once one starts it and 7 find it running"
+check '[ "$(sort -u "$WORK/pids" | wc -l)" -eq 1 ] && [ "$(living)" = 1 ] && [ "$(supervisors)" = 1 ]' "8 starts at once run one supervisor and one agent"
+
+failed=0
+jobs=
+for job in 1 2 3 4; do
+	"$SHELL_UNDER_TEST" "$INIT" restart > /dev/null 2>&1 &
+	jobs="$jobs $!"
+done
+for job in $jobs; do
+	wait "$job" || failed=$((failed + 1))
+done
+sleep 1
+check '[ "$failed" -eq 0 ] && [ "$(living)" = 1 ]' "4 restarts at once all succeed and leave one agent"
+check 'service stop && [ "$(living)" = 0 ]' "one stop then ends everything"
+
+fresh
+service start
+wait_for '[ "$(living)" = 1 ]' 30
+check '! "$SUPERVISE" > "$WORK/out" 2>&1 && grep -q "already running" "$WORK/out" && [ "$(living)" = 1 ]' "a second supervisor started by hand refuses"
+check '! "$SUPERVISE" strat 2> /dev/null && [ "$(living)" = 1 ]' "the supervisor refuses an unknown argument"
+
+fresh
+: > "$WORK/stubborn"
+service start
+wait_for '[ "$(living)" = 1 ]' 30
+before=$(cat "$WORK/run/agent.pid")
+for action in stop restart reload; do
+	began=$(cut -d. -f1 /proc/uptime)
+	service "$action"
+	status=$?
+	took=$(($(cut -d. -f1 /proc/uptime) - began))
+	check '[ "$status" -eq 1 ] && grep -q FAIL "$WORK/out" && ! grep -q -e OK -e Starting "$WORK/out"' "$action fails when the agent ignores TERM, after $took s"
+	check '[ "$took" -ge 4 ] && [ "$took" -le 12 ]' "$action gives up in bounded time"
+done
+service start
+status=$?
+check '[ "$status" -eq 1 ] && grep -q "still stopping" "$WORK/out"' "start does not call a service that is stopping running"
+check '[ "$(cat "$WORK/run/agent.pid")" = "$before" ] && [ "$(supervisors)" = 1 ] && [ "$(living)" = 1 ]' "the failed stops start no second agent"
+rm -f "$WORK/stubborn"
+check 'service restart && wait_for "[ \"\$(living)\" = 1 ]" 30 && [ "$(cat "$WORK/run/agent.pid")" != "$before" ]' "once the agent can end, restart replaces it"
+
+fresh
+sleep 300 &
+other=$!
+echo "$other" > "$WORK/sleep.other"
+for stale in "$other" 999999999 "not a number" "-1" "" 0; do
+	echo "$stale" > "$WORK/run/agent.pid"
+	echo "$stale" > "$WORK/run/agent.child"
+	check 'service stop && kill -0 "$other"' "stop with the stale PID '$stale' succeeds and signals no other process"
+	echo "$stale" > "$WORK/run/agent.pid"
+	echo "$stale" > "$WORK/run/agent.child"
+	check 'service start && wait_for "[ \"\$(living)\" = 1 ]" 30 && kill -0 "$other" && [ "$(cat "$WORK/run/agent.pid")" != "$stale" ]' "start over the stale PID '$stale' works"
+	fresh
+done
+
+service start
+wait_for '[ "$(living)" = 1 ]' 30
+echo "$other" > "$WORK/run/agent.child"
+check 'service stop && kill -0 "$other" && [ "$(living)" = 0 ]' "a stale child file beside a live supervisor signals no other process"
+kill "$other" 2> /dev/null
+wait "$other" 2> /dev/null
+
+for action in stop start restart; do
+	fresh
+	service start
+	wait_for '[ "$(living)" = 1 ]' 30
+	old=$(tail -n 1 "$WORK/pids")
+	kill -9 "$(cat "$WORK/run/agent.pid")"
+	sleep 0.3
+	check '[ "$(living)" = 1 ]' "a killed supervisor leaves its agent ($action)"
+	check 'service "$action" && wait_for "! grep -Fq \"$WORK/agent\" /proc/$old/cmdline 2> /dev/null" 60' "$action ends the agent of a killed supervisor"
+	[ "$action" = stop ] || check 'wait_for "[ \"\$(living)\" = 1 ]" 30 && [ "$(tail -n 1 "$WORK/pids")" != "$old" ]' "$action then runs a new agent"
+done
+
+fresh
+: > "$WORK/stubborn"
+service start
+wait_for '[ "$(living)" = 1 ]' 30
+kill -9 "$(cat "$WORK/run/agent.pid")"
+sleep 0.3
+service start
+status=$?
+check '[ "$status" -eq 1 ] && [ "$(living)" = 1 ]' "start fails while the agent of a killed supervisor does not end"
+rm -f "$WORK/stubborn"
+
+fresh
+OPENDOT_SUPERVISE=$WORK/missing service start
+status=$?
+check '[ "$status" -eq 1 ] && grep -q FAIL "$WORK/out"' "start fails when the supervisor cannot run"
+
+fresh
+check '[ "$(living)" = 0 ] && [ "$(supervisors)" = 0 ]' "no agent and no supervisor is left"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]
