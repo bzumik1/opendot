@@ -1,6 +1,6 @@
 use micprobe::{
     decimate::{VOICE_BETA, VOICE_CUTOFF_HZ, VOICE_TAPS, kaiser_lowpass},
-    mute::{Closed, Evidence, Policy, Profile},
+    mute::{Closed, Event, Evidence, Policy, Profile},
     mute_sensor::Status,
 };
 use std::{
@@ -11,8 +11,8 @@ use std::{
     },
 };
 use voice_input::{
-    CAPACITY, Capture, Captured, Clock, EVENTS_KEPT, Input, MAX_LATENCY_MS, Polarity, Read, Reason,
-    Session, State, Tap, pcm,
+    CAPACITY, Capture, Captured, Clock, EVENTS_KEPT, FRAME_BYTES, Input, MAX_LATENCY_MS,
+    MAX_PERIOD_BYTES, MAX_PERIOD_FRAMES, Polarity, Read, Reason, Session, State, Tap, pcm,
     simulation::{
         LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, policy,
         sample,
@@ -564,6 +564,58 @@ fn doubts() -> Vec<Doubt> {
             Some(Reason::Malformed),
         ),
         (
+            "empty period",
+            |rig| {
+                let (_, captured) = rig.microphones.block();
+                rig.now.store(captured.mono_ns, Ordering::SeqCst);
+                rig.input.period(&[], captured);
+            },
+            Some(Reason::Malformed),
+        ),
+        (
+            "period cut inside a frame",
+            |rig| {
+                let (block, captured) = rig.microphones.block();
+                rig.now.store(captured.mono_ns, Ordering::SeqCst);
+                let bytes = interleave(&block);
+                rig.input.period(&bytes[..bytes.len() - 4], captured);
+            },
+            Some(Reason::Malformed),
+        ),
+        (
+            "period with a stray byte",
+            |rig| {
+                let (block, captured) = rig.microphones.block();
+                rig.now.store(captured.mono_ns, Ordering::SeqCst);
+                let mut bytes = interleave(&block);
+                bytes.push(0);
+                rig.input.period(&bytes, captured);
+            },
+            Some(Reason::Malformed),
+        ),
+        (
+            "oversized period",
+            |rig| {
+                let (_, captured) = rig.microphones.block();
+                rig.now.store(captured.mono_ns, Ordering::SeqCst);
+                rig.input
+                    .period(&vec![1; MAX_PERIOD_BYTES + FRAME_BYTES], captured);
+            },
+            Some(Reason::Malformed),
+        ),
+        (
+            "period from the future",
+            |rig| {
+                let now = rig.now.load(Ordering::SeqCst);
+                let captured = Captured {
+                    mono_ns: now + MS,
+                    uncertainty_ns: 0,
+                };
+                rig.input.period(&vec![1; 96 * FRAME_BYTES], captured);
+            },
+            Some(Reason::Clock),
+        ),
+        (
             "short pulse",
             |rig| {
                 rig.microphones.press(0);
@@ -999,11 +1051,11 @@ fn the_gate_history_of_a_long_lived_input_stays_bounded() {
         closures = rig.input.closures();
         let last = events.last().unwrap();
         let frame = match *last {
-            micprobe::mute::Event::Opened { frame }
-            | micprobe::mute::Event::Closed { frame, .. }
-            | micprobe::mute::Event::SuspectCut { frame }
-            | micprobe::mute::Event::PartialCut { frame, .. }
-            | micprobe::mute::Event::NonZeroWhileMuted { frame } => frame,
+            Event::Opened { frame }
+            | Event::Closed { frame, .. }
+            | Event::SuspectCut { frame }
+            | Event::PartialCut { frame, .. }
+            | Event::NonZeroWhileMuted { frame } => frame,
         };
         assert!(frame >= newest, "{cycle}");
         newest = frame;
@@ -1016,4 +1068,258 @@ fn the_gate_history_of_a_long_lived_input_stays_bounded() {
     let mut sent = Vec::new();
     rig.stream(&mut session, 45_000, &mut sent);
     assert!(!sent.is_empty());
+}
+
+fn interleave(block: &[Vec<i32>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for frame in 0..block[0].len() {
+        for channel in block {
+            bytes.extend_from_slice(&channel[frame].to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+    Planar,
+    Period(fn(&[Vec<i32>]) -> Vec<u8>),
+}
+
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    states: Vec<State>,
+    heard: Vec<f32>,
+    sent: Vec<i16>,
+    events: Vec<Event>,
+    closures: u64,
+    dropped: u64,
+}
+
+fn scenario(microphone: usize, edit: fn(&mut [Vec<i32>]), path: Path) -> Outcome {
+    let mut rig = Rig::new(91, POLARITY, microphone);
+    let mut states = Vec::new();
+    let mut heard = Vec::new();
+    let mut sent = Vec::new();
+    let mut session: Option<Session> = None;
+    for index in 0..2600 {
+        match index {
+            900 | 1700 => session = Some(rig.tap.start(ALL).unwrap()),
+            1200 => {
+                rig.microphones.press(LATENCY);
+            }
+            1300 => {
+                rig.microphones.release(0).unwrap();
+            }
+            2000 => session = None,
+            1450 => {
+                rig.microphones.say(vec![600; 3000].into());
+            }
+            2300 => {
+                rig.microphones.lose_frames(500);
+                states.push(rig.input.xrun());
+            }
+            _ => {}
+        }
+        let (mut block, captured) = rig.microphones.block();
+        edit(&mut block);
+        rig.now.fetch_max(
+            rig.microphones.timebase().ns(rig.microphones.frame()),
+            Ordering::SeqCst,
+        );
+        let released = |samples: &[f32]| heard.extend_from_slice(samples);
+        states.push(match path {
+            Path::Planar => rig.input.block_with(&block, captured, released),
+            Path::Period(encode) => rig.input.period_with(&encode(&block), captured, released),
+        });
+        if let Some(session) = &mut session {
+            drain(session, &mut sent);
+        }
+    }
+    assert!(rig.input.closures() > 0);
+    Outcome {
+        states,
+        heard,
+        sent,
+        events: rig.input.events().to_vec(),
+        closures: rig.input.closures(),
+        dropped: rig.tap.dropped(),
+    }
+}
+
+fn untouched(_: &mut [Vec<i32>]) {}
+
+fn extremes(block: &mut [Vec<i32>]) {
+    for (channel, samples) in block.iter_mut().enumerate() {
+        for (index, sample) in samples.iter_mut().enumerate() {
+            match (index + channel) % 41 {
+                0 => *sample = i32::MIN,
+                1 => *sample = i32::MAX,
+                2 => *sample = -1,
+                3 => *sample = 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn loud_where_nothing_is_wired(block: &mut [Vec<i32>]) {
+    for (channel, samples) in block.iter_mut().enumerate().skip(3) {
+        for (index, sample) in samples.iter_mut().enumerate() {
+            *sample = if (index / 7 + channel) % 2 == 0 {
+                i32::MAX
+            } else {
+                i32::MIN
+            };
+        }
+    }
+}
+
+fn other_microphones_changed(microphone: usize) -> fn(&mut [Vec<i32>]) {
+    match microphone {
+        0 => |block| rewrite(block, &[1, 2]),
+        1 => |block| rewrite(block, &[0, 2]),
+        _ => |block| rewrite(block, &[0, 1]),
+    }
+}
+
+fn rewrite(block: &mut [Vec<i32>], channels: &[usize]) {
+    for &channel in channels {
+        for sample in &mut block[channel] {
+            *sample = (sample.wrapping_mul(-3) | 1).wrapping_add(channel as i32);
+        }
+    }
+}
+
+fn big_endian(block: &[Vec<i32>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for frame in 0..block[0].len() {
+        for channel in block {
+            bytes.extend_from_slice(&channel[frame].to_be_bytes());
+        }
+    }
+    bytes
+}
+
+fn first_two_slots_swapped(block: &[Vec<i32>]) -> Vec<u8> {
+    let mut swapped = block.to_vec();
+    swapped.swap(0, 1);
+    interleave(&swapped)
+}
+
+fn one_channel_after_another(block: &[Vec<i32>]) -> Vec<u8> {
+    block
+        .iter()
+        .flatten()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn a_period_gives_the_planar_pipelines_samples_states_and_history() {
+    for microphone in 0..3 {
+        for edit in [untouched, extremes] {
+            let planar = scenario(microphone, edit, Path::Planar);
+            let period = scenario(microphone, edit, Path::Period(interleave));
+            assert!(planar.heard.len() > 100_000);
+            assert!(planar.sent.len() > 10_000);
+            assert!(
+                planar
+                    .states
+                    .contains(&State::Closed(Reason::Gate(Closed::Muted)))
+            );
+            assert!(planar.states.contains(&State::Rearming));
+            assert!(
+                planar
+                    .states
+                    .contains(&State::Closed(Reason::Gate(Closed::Xrun)))
+            );
+            assert!(planar.dropped > 0);
+            assert_eq!(period, planar, "{microphone}");
+        }
+    }
+}
+
+#[test]
+fn only_the_chosen_slot_of_a_period_is_heard() {
+    for microphone in 0..3 {
+        let planar = scenario(microphone, untouched, Path::Planar);
+        for edit in [
+            loud_where_nothing_is_wired,
+            other_microphones_changed(microphone),
+        ] {
+            let period = scenario(microphone, edit, Path::Period(interleave));
+            assert_eq!(period.states, planar.states, "{microphone}");
+            assert_eq!(period.heard, planar.heard, "{microphone}");
+            assert_eq!(period.sent, planar.sent, "{microphone}");
+        }
+    }
+}
+
+#[test]
+fn a_period_with_the_wrong_byte_order_or_slot_order_is_not_the_planar_audio() {
+    let planar = scenario(0, untouched, Path::Planar);
+    assert_eq!(
+        scenario(0, untouched, Path::Period(interleave)).heard,
+        planar.heard
+    );
+    for encode in [
+        big_endian,
+        first_two_slots_swapped,
+        one_channel_after_another,
+    ] {
+        let wrong = scenario(0, untouched, Path::Period(encode));
+        assert_ne!(wrong.heard, planar.heard);
+        assert!(wrong.sent != planar.sent);
+    }
+}
+
+#[test]
+fn a_period_may_hold_as_many_frames_as_the_bound_and_not_one_more() {
+    let mut rig = Rig::open(95);
+    let mut session = rig.tap.start(ALL).unwrap();
+    let mut heard = 0;
+    for _ in 0..3 {
+        let (block, captured) = rig.microphones.block_of(MAX_PERIOD_FRAMES as u64);
+        rig.now.store(captured.mono_ns, Ordering::SeqCst);
+        let bytes = interleave(&block);
+        assert_eq!(bytes.len(), MAX_PERIOD_BYTES);
+        let state = rig
+            .input
+            .period_with(&bytes, captured, |samples| heard += samples.len());
+        assert_eq!(state, State::Open);
+    }
+    assert_eq!(heard, 3 * MAX_PERIOD_FRAMES / 6);
+    drain(&mut session, &mut Vec::new());
+    let (block, captured) = rig.microphones.block_of(MAX_PERIOD_FRAMES as u64 + 1);
+    rig.now.store(captured.mono_ns, Ordering::SeqCst);
+    let state = rig.input.period_with(&interleave(&block), captured, |_| {
+        panic!("a rejected period is not released")
+    });
+    assert_eq!(state, State::Closed(Reason::Malformed));
+    assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+    assert!(rig.tap.start(ALL).is_none());
+}
+
+#[test]
+fn a_rejected_period_releases_nothing_and_drops_the_queue() {
+    let mut rig = Rig::open(96);
+    let mut session = rig.tap.start(ALL).unwrap();
+    rig.run(60_000);
+    assert!(rig.tap.dropped() == 0);
+    let (block, captured) = rig.microphones.block();
+    rig.now.store(captured.mono_ns, Ordering::SeqCst);
+    let bytes = interleave(&block);
+    let state = rig
+        .input
+        .period_with(&bytes[..bytes.len() - 1], captured, |_| {
+            panic!("a rejected period is not released")
+        });
+    assert_eq!(state, State::Closed(Reason::Malformed));
+    assert!(rig.tap.dropped() > 0);
+    let mut sent = Vec::new();
+    assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+    assert!(sent.is_empty());
+    let at = rig.microphones.frame();
+    assert!(rig.until(State::Open) - at >= HOLD);
 }

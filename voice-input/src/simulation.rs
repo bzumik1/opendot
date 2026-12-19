@@ -358,6 +358,10 @@ impl Microphones {
             LONGEST_BLOCK
         };
         let frames = 1 + self.random(longest);
+        self.block_of(frames)
+    }
+
+    pub fn block_of(&mut self, frames: u64) -> (Vec<Vec<i32>>, Captured) {
         let range = self.frame..self.frame + frames;
         let block = (0..UL9_CHANNELS)
             .map(|channel| {

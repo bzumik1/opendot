@@ -7,6 +7,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Part | Where | In the default agent |
 |---|---|---|
 | Adapter: `Input` (capture side), `Tap` and `Session` (voice side) | `voice-input/src/input.rs`, `tap.rs` | no |
+| Bounded adapter for one interleaved `S32_LE` period, `Input::period` | `voice-input/src/period.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input` | `agent/src/voice_input.rs` | no |
 | A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
@@ -68,6 +69,36 @@ A policy is refused if it is not synthetic, if it assumes more than 1000 ms, if 
 ### Drift
 
 The gate measures the sample clock against the host clock and stays closed until the rate is qualified. Up to 500 ppm is covered by the retention. Beyond it the input closes as `unsynced` and does not open again until the rate is back.
+
+## Interleaved periods
+
+`Input::period` and `Input::period_with` take one period as the bytes the capture device would deliver (interleaved `S32_LE`, six 32-bit slots per frame, little-endian, 96 kHz, see [mic.md](mic.md)) and a `Captured`. They decode it with micprobe's existing `Capture::from_s32le` and hand the result to `block_with`. There is no second pipeline: the same gate, the same sealed `SimulatedSwitch`, the same `MuteEvents`, the same timestamp checks, the same queue and the same single selected microphone apply, and nothing here can unmute, confirm hardware or take a `HardwareReading`. `Captured.mono_ns` is the capture time of the **end** of the period, as for `block`.
+
+| Slot | Role | What the input does with it |
+|---|---|---|
+| 0, 1, 2 | microphones | the one chosen by number goes on; the others are dropped |
+| 3 | unwired converter slot | the gate does not see it as speech; it never reaches the output |
+| 4, 5 | references | never reach the output |
+
+- **A period is whole or nothing.** An empty period, one whose length is not a multiple of 24 bytes (a cut frame or a stray byte) and one above `MAX_PERIOD_FRAMES` (4800 frames, 50 ms, `MAX_PERIOD_BYTES` = 115 200) all close the input as `malformed-block`, like a malformed planar block: the pipeline is faulted, the queue is overwritten and dropped, a running session ends, nothing is released and the gate needs its 250 ms again. The length is checked before decoding, so an oversized period allocates nothing.
+- **The scratch is not kept.** The decoded samples live in a buffer owned by the call. It is overwritten with zeros when the call ends, on every path: success, rejection and a panic of the `released` closure. `Input` holds no copy between calls, so dropping it leaves nothing to clear, and dropping it still closes the session. This covers the adapter's buffer only. micprobe's pipeline makes its own copies (the gated block and the normalised samples for the filter) and frees them without overwriting, in the planar path as well, and the caller's own byte buffer is the caller's.
+- **The bound is the adapter's, not the device's.** 4800 frames is a limit chosen for memory and for the gate's timing; it is not a measured period size.
+
+What the tests show, with generated fixtures only (the bytes are built by hand with `to_le_bytes`, not by micprobe's encoder):
+
+- the same scenario, fed once as planar blocks and once as periods, gives equal states, equal released samples, equal queued PCM, equal gate events and closure counts, and equal dropped counts, for each of the three microphones, with a press, a release, a session and its end, speech, an xrun, and with samples at `i32::MIN`, `i32::MAX`, −1 and 1 (signedness);
+- loud full-scale noise in the unwired and the reference slots, and rewritten samples in the microphones that are not chosen, change nothing the chosen microphone gives;
+- big-endian bytes, the first two slots swapped, and the channels one after another instead of interleaved each give different audio, so the checks can see those mistakes;
+- the largest period is accepted and one frame more is closed; each of an empty period, a cut frame, a stray byte, an oversized period and a period dated in the future closes, drops the queue and the session, and holds the input closed until a new hold and a new `start`;
+- the decoded scratch is zero after the guard ends and after a panic unwinds it.
+
+What this does **not** show, and what is a hardware gap:
+
+- Nobody has captured a period from the real UL9 device through this path. The period size, the number of periods and how ALSA delivers them on the Echo are unknown. There is no source in the agent for it, and no option that reads a device, a file or stdin.
+- The slot order is TECHO5's statement for one unit and the TLV320ADC5140 board. micprobe reports it as `assumed`; a period cannot prove it, and swapping two microphone slots changes none of this input's checks except which microphone is heard. An AK5704 board is untested.
+- A period of five channels with a frame count that is a multiple of six has a valid length. The byte count cannot tell the channel count; the device configuration has to.
+- Where the capture timestamp of a period comes from on the Echo (the ALSA timestamp of the last frame, and its error) is not known; a wrong one is noticed only beyond the gate's 5 ms tolerance.
+- The real mute switch, its latency and its polarity are as in [mic.md](mic.md). `Input` still accepts only the simulated switch.
 
 ## What is guaranteed, and from when
 
@@ -223,5 +254,6 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent simul
 - QEMU user mode shows that the AArch64 code gives the same samples, not how fast the Echo's CPU is.
 - Audio lags by the retention: 350 ms with the 250 ms profile. A run cannot start again for at least 250 ms after the last one.
 - A client that takes more than about 1.35 s to accept a run loses it: the queue of 1 s fills, 350 ms after the capture because of the retention, and the input closes.
+- `Input::period` is tested on generated periods only. How the real device delivers them is open ([Interleaved periods](#interleaved-periods)).
 - Which microphone to use, gain and echo cancellation are open.
 - The check with Home Assistant Core is not part of CI; its image has 3.7 GB.
