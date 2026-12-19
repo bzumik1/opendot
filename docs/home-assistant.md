@@ -92,6 +92,7 @@ Home Assistant keys a config entry on the MAC address, so the identity comes fro
 The agent is the server; Home Assistant reconnects. On the agent's side:
 - after a disconnect, a closed socket or a timeout it keeps listening, and every new connection starts a fresh session;
 - after 30 s without a byte from the client it sends a `PingRequest`, and after 90 s of silence it closes the connection, so a client that vanished with the network (no FIN, no RST) does not hold a slot;
+- a client that takes no data for 10 s while the agent has something to send is closed;
 - a restart of the agent drops the connection; aioesphomeapi's `ReconnectLogic`, which Home Assistant uses, reconnects with its backoff;
 - with encryption every connection runs a fresh handshake with new ephemeral keys, so nothing of an earlier session is reused.
 

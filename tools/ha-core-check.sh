@@ -6,14 +6,18 @@ image=${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60
 source=${2:-synthetic}
 case $source in
 synthetic) check=ha-core-check.py ;;
+stall) check=ha-core-stall-check.py ;;
 simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
 *) check= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt 2 ] || [ ! -f "$1" ] || [ -z "$check" ]; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|simulated-ul9|simulated-ul9:stepped]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|stall|simulated-ul9|simulated-ul9:stepped]" >&2
 	exit 2
 fi
-[ "$source" = synthetic ] && set -- "$1" || set -- "$1" --source "$source"
+case $source in
+simulated-*) set -- "$1" --source "$source" ;;
+*) set -- "$1" ;;
+esac
 agent=$(realpath "$1")
 tools=$(dirname "$(realpath "$0")")
 shift
