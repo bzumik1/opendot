@@ -109,20 +109,32 @@ Everything ran on loopback inside a Docker container.
 
 | Layer | Covers |
 |---|---|
-| `cargo test`, module `voice` (27 tests, a `snow` client over Noise) | content and order of all frames; pacing; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; a second subscriber, refused, also while several come during a run; a dead client that makes room, without its run; a client that stops reading; a client that takes audio without answering pings; late, missing, early and contradictory responses; the report of a finished answer; malformed messages; console; off by default |
-| `tools/ha-voice-check.py` (119 checks, real aioesphomeapi over Noise) | the same from Home Assistant's client library: the advertised features, PCM compared byte for byte with an independent generator in Python, graceful end and abort as `handle_stop` reports them, nothing for 0.5 s after stop or mute, `ReconnectLogic` across an agent restart, no key and no event text in the log |
+| `cargo test`, module `voice` (27 tests, a `snow` client over Noise) | content and order of all frames; pacing, batches and length; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; a second subscriber, refused, also while several come during a run; a dead client that makes room, without its run; a client that stops reading; a client that takes audio without answering pings; late, missing, early and contradictory responses; the report of a finished answer; malformed messages; console; off by default |
+| `tools/ha-voice-check.py` (131 checks, real aioesphomeapi over Noise) | the same from Home Assistant's client library: the advertised features, PCM compared byte for byte with an independent generator in Python, graceful end and abort as `handle_stop` reports them, nothing for 0.5 s after stop or mute, `ReconnectLogic` across an agent restart, no key and no event text in the log |
 
 Results on 2026-12-19 (Debian 12 container, Rust 1.100.0, Python 3.11.2, QEMU 7.2.22, `noiseprotocol` 0.3.1):
 
 | Where | aioesphomeapi | Result |
 |---|---|---|
-| `cargo test`, voice tests, 60 runs, and 40 runs with 28 busy loops on 14 cores | none | no failure |
-| `cargo test`, all 40 tests, 60 runs | none | no failure |
+| `cargo test`, all 49 tests, 20 runs pinned to one CPU | none | no failure |
 | `tools/ha-voice-check.py`, x86-64 debug build | 46.35.1 and 46.30.0 | PASS |
 | the same, release `armv7-unknown-linux-musleabihf` under `qemu-arm` and `aarch64-unknown-linux-musl` under `qemu-aarch64` | 46.35.1 | PASS |
 | `tools/ha-api-check.py` (88 checks, voice off), all three builds | 46.35.1 | PASS |
 
-The release binaries are 520 604 bytes (armv7) and 509 992 bytes (aarch64). No crate was added.
+The release binaries are 524 244 bytes (armv7) and 511 544 bytes (aarch64). No crate was added.
+
+### Pace of the frames
+
+`tools/frame_pace.py` judges the arrival times of a whole run, in `ha-voice-check.py` at the client and in `ha-core-check.py` at the STT. The earlier check looked only at the total time and accepted an agent that sends ten frames at once every 320 ms. Now a run fails if
+
+- it is more than 5 % shorter than its audio, or more than 10 % and 0.25 s longer;
+- more than 20 % of the frames come less than half a frame (16 ms) after the one before. A short stall that the agent catches up passes; batches, even of two, do not.
+
+The receiver shares a busy machine with the agent, so it measures how long its own event loop stood still. That time, and no other, is added to the tolerance, and a run in which it exceeds half the audio plus 0.25 s fails as impossible to judge. One of the first three runs with Home Assistant, before this was measured, took 4.44 s instead of 2.98 s at the STT. At least 0.46 s of that was on Home Assistant's side, as the agent aborts when it is more than 1 s late; the rest was not measured.
+
+The rules are checked first on made-up timelines. Two agents changed on purpose, one with batches of ten and one at half speed, fail both `ha-voice-check.py` and `cargo test`; the old check passed the batches.
+
+### Flaky reconnect tests
 
 `noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
@@ -147,7 +159,9 @@ Isolation: a temporary Docker network made with `--internal`, with no default ro
 
 Not covered: mDNS discovery, the web interface, playback (nothing fetches the TTS URL), a network with loss or delay.
 
-Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; a second client that subscribes during a run and leaves; the agent killed and restarted during a run. After a mute, a disabled entry and a restart, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
+Checks: a wrong key is refused and the right one adds the device; the exact set of entities, where the wake word selects are unavailable; nothing starts by itself after subscribing; the PCM that the STT gets, byte for byte, and the pace at which it gets it; the pipeline events from `run-start` to `run-end` in Home Assistant and in the agent; the satellite states *listening*, *processing*, *responding*, *idle*; `mute on` and `mute unknown` during a run, with no transcript; the entry disabled and enabled during a run; a second client that subscribes during a run and leaves; the agent killed and restarted during a run. After a mute, a disabled entry and a restart, 2 s without audio, an STT call or a pipeline run, and then a full run after a new `start`. Home Assistant cuts audio into 10 ms pieces and drops an incomplete last one, so 94 frames reach the STT 256 bytes shorter and 95 frames reach it whole.
+
+Result on 2026-12-19, x86-64 debug build: PASS, 169 checks, three runs in a row with the agent as documented here.
 
 ## Limits
 

@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import base64
+import importlib.util
 import os
 import pathlib
 import shutil
@@ -21,6 +22,10 @@ from homeassistant.const import __version__
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry
 from homeassistant.helpers.event import async_track_state_change_event
+
+spec = importlib.util.spec_from_file_location("frame_pace", pathlib.Path(__file__).with_name("frame_pace.py"))
+pace = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pace)
 
 MAC = "02:00:00:00:00:01"
 TRANSCRIPT = "what time is it"
@@ -241,7 +246,8 @@ async def full_run(hass, agent, satellite, frames, label):
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle before the start")
     satellite.states = []
     check((await agent.command(f"start {frames}")).startswith("voice: mute off"), f"{label}: the run starts")
-    await agent.wait_for(mark, "idle, ended by the client")
+    async with pace.Receiver() as receiver:
+        await agent.wait_for(mark, "idle, ended by the client")
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle again")
     check(len(calls) == count + 1, f"{label}: the test STT is called once")
     call = calls[-1]
@@ -249,6 +255,10 @@ async def full_run(hass, agent, satellite, frames, label):
     whole = len(sent) - len(sent) % CHUNK_BYTES
     check(call.outcome == "finished", f"{label}: the audio stream ends normally")
     check(bytes(call.audio) == sent[:whole], f"{label}: the STT gets the agent's PCM byte for byte ({whole} bytes)")
+    times = [next(at for at, size in call.arrivals if size > index * FRAME_BYTES) for index in range(frames)]
+    fault = pace.pace_fault(times, receiver.stalled)
+    span = f"{times[-1] - times[0]:.2f} s, receiver stood still {receiver.stalled:.2f} s"
+    check(not fault, f"{label}: the frames reach the STT at their pace ({fault or span})")
     meta = call.metadata
     check(
         (meta.format, meta.codec, meta.bit_rate, meta.sample_rate, meta.channel) == ("wav", "pcm", 16, 16000, 1),

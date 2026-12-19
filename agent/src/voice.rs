@@ -1026,11 +1026,25 @@ mod tests {
     #[test]
     fn frames_are_paced() {
         let mut slow = timing();
-        slow.frame = Duration::from_millis(20);
+        let frame = Duration::from_millis(20);
+        slow.frame = frame;
         let (voice, _, mut client) = ready(slow);
-        let started = Instant::now();
-        full_run(&voice, &mut client, 11);
-        assert!(started.elapsed() >= Duration::from_millis(200));
+        voice.start(51).unwrap();
+        accept(&mut client);
+        let times: Vec<_> = (0..51)
+            .map(|_| {
+                client.expect(AUDIO);
+                Instant::now()
+            })
+            .collect();
+        let span = times[50] - times[0];
+        assert!(span >= Duration::from_millis(950), "{span:?}");
+        assert!(span <= Duration::from_millis(1350), "{span:?}");
+        let short = times
+            .windows(2)
+            .filter(|pair| pair[1] - pair[0] < frame / 2)
+            .count();
+        assert!(short <= 10, "{short} frames came in a batch");
     }
 
     #[test]

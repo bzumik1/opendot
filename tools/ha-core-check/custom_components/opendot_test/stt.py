@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass, field
 
 from homeassistant.components.stt import (
@@ -19,6 +20,7 @@ TRANSCRIPT = "what time is it"
 class Call:
     metadata: SpeechMetadata
     audio: bytearray = field(default_factory=bytearray)
+    arrivals: list = field(default_factory=list)
     outcome: str = "listening"
 
 
@@ -38,6 +40,7 @@ class TestSpeechToText(SpeechToTextEntity):
         try:
             async for chunk in stream:
                 call.audio += chunk
+                call.arrivals.append((time.monotonic(), len(call.audio)))
         except BaseException as error:
             call.outcome = type(error).__name__
             raise

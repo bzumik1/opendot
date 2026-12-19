@@ -23,10 +23,13 @@ spec = importlib.util.spec_from_file_location("ha_api_check", pathlib.Path(__fil
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
 check = api.check
+pace_spec = importlib.util.spec_from_file_location("frame_pace", pathlib.Path(__file__).with_name("frame_pace.py"))
+pace = importlib.util.module_from_spec(pace_spec)
+pace_spec.loader.exec_module(pace)
 
 FRAME_SAMPLES = 512
 FRAME_BYTES = FRAME_SAMPLES * 2
-FRAME_SECONDS = FRAME_SAMPLES / 16000
+FRAME_SECONDS = pace.FRAME_SECONDS
 SECRET = "open the secret door"
 PROBE_SECONDS = 0.5 + 1
 
@@ -103,6 +106,7 @@ class Assist:
         self.ended = asyncio.Event()
         self.request = None
         self.frames = []
+        self.times = []
         self.stops = []
         self.finished = []
 
@@ -123,6 +127,7 @@ class Assist:
     async def audio(self, data, data2=None):
         assert not data2
         self.frames.append(bytes(data))
+        self.times.append(time.monotonic())
 
     async def response_finished(self, message):
         self.finished.append(message.success)
@@ -156,19 +161,18 @@ def features(info, client):
 
 async def full_run(agent, assist, frames):
     assist.reset()
-    loop = asyncio.get_running_loop()
     answer = await agent.command(f"start {frames}")
     check(answer.startswith("voice: mute off"), f"manual trigger starts a run of {frames} frames")
     await asyncio.wait_for(assist.started.wait(), 10)
-    started = loop.time()
-    await asyncio.wait_for(assist.ended.wait(), frames * FRAME_SECONDS + 15)
-    elapsed = loop.time() - started
+    async with pace.Receiver() as receiver:
+        await asyncio.wait_for(assist.ended.wait(), frames * FRAME_SECONDS + 15)
     check(assist.request[1] == 1 and not assist.request[3], "the request asks for VAD and names no wake word")
     check(assist.request[2].volume_multiplier == 1.0, "the request leaves the volume alone")
     check([len(f) for f in assist.frames] == [FRAME_BYTES] * frames, f"{frames} frames of {FRAME_BYTES} bytes")
     check(b"".join(assist.frames) == synthetic(frames), "the PCM is the expected one, byte for byte and in order")
     check(assist.stops == [False], "the end of the source ends the stream without an abort")
-    check(elapsed >= (frames - 1) * FRAME_SECONDS * 0.95, f"paced as 16 kHz audio ({elapsed:.2f} s)")
+    fault = pace.pace_fault(assist.times, receiver.stalled)
+    check(not fault, fault or f"paced as 16 kHz audio, one frame at a time ({assist.times[-1] - assist.times[0]:.2f} s, receiver stood still {receiver.stalled:.2f} s)")
     assist.finish()
     await agent.idle()
     check(len(assist.frames) == frames and assist.stops == [False], "RUN_END leaves the satellite idle")
@@ -474,6 +478,8 @@ async def main():
     args = parser.parse_args()
     binary = [args.runner, args.binary] if args.runner else [args.binary]
     print(f"aioesphomeapi {version('aioesphomeapi')}")
+    for name, passed in pace.self_test():
+        check(passed, f"pace check: {name}")
     directory = tempfile.mkdtemp(prefix="opendot-voice-")
     try:
         await suite(binary, args.port, directory)
