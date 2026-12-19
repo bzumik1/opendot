@@ -1328,7 +1328,7 @@ E8  write OD_STATE before any load: TRY(S) → S3, FALLBACK → Y4, BOTH_FAILING
     NORMAL and MANUAL → X2; write fc
 E9  read all of boot_<slot> → 0x48200000; check the FIT: the configuration default names, at least one hash on
     its kernel, fdt and (when present) ramdisk, every one of those hashes verified, their addresses and sizes,
-    no loadables, and fit_config_verify(); record that configuration's name for E11:
+    no loadables, no data outside fdt_totalsize, and fit_config_verify(); record that configuration's name for E11:
     in the production build the default configuration's signature, required = "conf" (fit-signatures.md);
     the development build has no key, so it passes. Each slot is loaded at most once per boot; before each further
     load, OD_STATE is written again, so the slot that boots stays inside the counted loop of E6:
@@ -1341,7 +1341,7 @@ E9  read all of boot_<slot> → 0x48200000; check the FIT: the configuration def
         Since PR #17 this is the only failure that parks: an opendot_boot that returns after a slot loaded
         runs the "; reset" of Design A's bootcmd instead (section 3.11)
 E10 /chosen fixups and reboot-mode-opendot and bootstate set to okay (section 5.6)
-E11 watchdog at its maximum; opendot_boot: bootm 0x48200000#<the configuration E9 verified>; if bootm loaded
+E11 watchdog at its maximum; opendot_boot: SHA-256 of the FIT in RAM for /chosen; bootm 0x48200000#<the configuration E9 verified>; if bootm loaded
     anything else, the fixup of E10 fails and U-Boot resets (fit-signatures.md, section 1.1)
 ```
 
@@ -1389,6 +1389,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `opendot,boot-reason = "normal" | "trial" | "key" | "trial-failed" | "trial-load-failed" | "fallback" | "fallback-load-failed" | "manual" | "both-failing" | "no-record"`;
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`;
+  - `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs, over the first `fdt_totalsize` bytes of the copy in RAM that E9 accepted. Every NAND boot through `opendot_boot` has it, replacing one the DTB brings; a boot that cannot write it stops. RAM boots, diagnostics and a manual `bootm` never have it. It is a measurement, not a proof of origin ([fit-signatures.md, section 1.2](fit-signatures.md#12-the-identity-of-the-fit-that-boots));
   - `opendot,el = <EL>` and `opendot,cntfrq = <Hz>`, the exception level U-Boot ran at and its `CNTFRQ_EL0` (section 3.11; also in `phase3-ram-linux`).
 - Watchdog settings such as `nowayout` are kernel config, never boot arguments.
 

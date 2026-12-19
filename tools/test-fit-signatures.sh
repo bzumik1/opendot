@@ -600,10 +600,11 @@ head -c "$(($(wc -c <"$s/two-signed.itb") - 4096))" "$s/two-signed.itb" >"$s/tru
 path_refuses "a truncated FIT" "$prod" truncated.itb "$ENOEXEC"
 
 make_fit external.itb Image-a none "" -E
-path_boots "development, external data" "" "$dev" external.itb conf-a "$A" board-a 0-0
-head -c "$(($(wc -c <"$s/external.itb") - 1100000))" "$s/external.itb" >"$s/external-cut.itb"
-fdtput -t s "$s/external-cut.itb" /configurations default conf-b
-path_refuses "external data past the end of the read" "$dev" external-cut.itb "$ENODATA"
+path_refuses "external data after the FIT, which its hash would not cover" "$dev" external.itb "$ENODATA"
+make_fit position.itb Image-a none "" -E -p 0x2000
+path_refuses "external data at a fixed position" "$dev" position.itb "$ENODATA"
+edited two.itb external-other.itb -t x "$s/external-other.itb" /images/kernel-b data-offset 0
+path_refuses "external data of an image the default configuration does not use" "$dev" external-other.itb "$ENODATA"
 
 make_fit ramdisk.itb Image-a none 'ramdisk = "ramdisk-1";'
 sign_select ramdisk.itb ramdisk-signed.itb

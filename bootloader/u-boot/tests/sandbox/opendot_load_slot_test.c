@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <command.h>
+#include <env.h>
 #include <errno.h>
 #include <mapmem.h>
 #include <os.h>
@@ -9,6 +10,7 @@
 #include <vsprintf.h>
 #include <asm/io.h>
 #include <dm/ofnode.h>
+#include <linux/libfdt.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
 #include <linux/sizes.h>
@@ -78,6 +80,17 @@ void od_test_reg_write(void *addr, unsigned int val, enum sandboxio_size_t size)
 		od_nonrst_reg2 = val;
 	else
 		printf("UNEXPECTED register write 0x%lx\n", (ulong)addr);
+}
+
+int od_test_setprop_namelen(void *fdt, int node, const char *name, int namelen,
+			    const void *val, int len)
+{
+	const char *fail = env_get("od_test_setprop_fail");
+
+	if (fail && strlen(fail) == namelen && !memcmp(fail, name, namelen))
+		return -FDT_ERR_NOSPACE;
+
+	return fdt_setprop_namelen(fdt, node, name, namelen, val, len);
 }
 
 void od_telemetry_init(void)
