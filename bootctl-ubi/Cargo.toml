@@ -15,12 +15,12 @@ name = "guest"
 harness = false
 
 [dependencies]
+sha2 = { version = "0.11.3", default-features = false }
 libc = "0.2.191"
 opendot-bootctl = { path = "../bootctl" }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", default-features = false }
-sha2 = { version = "0.11.3", default-features = false }
 
 [profile.dev]
 opt-level = 1

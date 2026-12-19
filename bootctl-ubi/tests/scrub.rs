@@ -223,7 +223,15 @@ fn a_process_that_dies_in_the_scan_leaves_its_attempt() {
         panic!("the scan did not run");
     }
     let dir = Dir::new("death");
-    let child = Command::new(std::env::current_exe().unwrap())
+    let exe = std::env::current_exe().unwrap();
+    let mut command = if let Some(runner) = std::env::var_os("OPENDOT_SCRUB_TEST_RUNNER") {
+        let mut command = Command::new(runner);
+        command.arg(exe);
+        command
+    } else {
+        Command::new(exe)
+    };
+    let child = command
         .args([
             "--exact",
             "a_process_that_dies_in_the_scan_leaves_its_attempt",
@@ -312,6 +320,10 @@ fn links_and_special_files_refuse_the_scan() {
     fs::create_dir(dir.state()).unwrap();
     assert_eq!(dir.refuses(START).kind(), ErrorKind::InvalidData);
     fs::remove_dir(dir.state()).unwrap();
+
+    fs::hard_link(&other, dir.staged()).unwrap();
+    assert_eq!(dir.refuses(START).kind(), ErrorKind::InvalidData);
+    fs::remove_file(dir.staged()).unwrap();
 
     symlink(&other, dir.staged()).unwrap();
     assert_eq!(dir.refuses(START).kind(), ErrorKind::InvalidData);

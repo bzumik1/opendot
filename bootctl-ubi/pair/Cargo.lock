@@ -138,6 +138,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "opendot-bootctl",
+ "sha2",
 ]
 
 [[package]]

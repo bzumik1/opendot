@@ -147,6 +147,11 @@ fn run() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "scrub-interrupt") {
+        volumes::refuse_everything_but_the_lab().unwrap();
+        net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
+        groups::interrupt_scrub();
+    }
     if args.get(1).is_some_and(|a| a == "install") {
         volumes::refuse_everything_but_the_lab().unwrap();
         groups::child(&args[2..]);

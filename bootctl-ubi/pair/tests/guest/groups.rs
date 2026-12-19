@@ -21,7 +21,9 @@ use crate::spec::{Shape, Spec};
 use crate::trust::{bench, keys, signed};
 use crate::volumes::{Part, announce, measure, open_volume, start_update};
 use crate::wire::{Fault, Stage, Wire};
-use bootctl_ubi::scrub::{WEEK, Weekly, read_pair};
+use bootctl_ubi::maintenance::{Fit, poll};
+use bootctl_ubi::scrub::{WEEK, read_pair};
+use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
@@ -875,6 +877,46 @@ fn payloads(packages: &[Package; 2]) {
     }
 }
 
+fn schedule_dir(slot: Slot) -> std::path::PathBuf {
+    Path::new("/dev/shm").join(format!("weekly-{slot}"))
+}
+
+fn fit_plan(packages: [Package; 2]) -> [Fit; 2] {
+    packages.map(|p| Fit {
+        build: p.identity,
+        bytes: p.fit_bytes.into(),
+    })
+}
+
+fn interruption_time() -> Duration {
+    WEEK * 3 + Duration::from_secs(3600)
+}
+
+pub fn interrupt_scrub() -> ! {
+    let record = records()[0];
+    let slot = record.active;
+    let fits = fit_plan(["old", "new"].map(real));
+    let boot = crate::common::info(slot, bootctl::BootReason::Normal, record.seq);
+    let current = crate::common::running_as(
+        &boot,
+        &crate::common::boot_id(1),
+        &fits[usize::from(slot.index())].build,
+    );
+    let result = poll(
+        &schedule_dir(slot),
+        interruption_time(),
+        &current,
+        fits,
+        || -> std::io::Result<[fs::File; 2]> {
+            let mut file = open_volume(slot, Part::Fit, false)?;
+            std::io::Read::read_exact(&mut file, &mut [0; 4096])?;
+            unsafe { libc::raise(libc::SIGKILL) };
+            panic!("maintenance child survived")
+        },
+    );
+    panic!("expected an interrupted read, got {result:?}");
+}
+
 fn scrub_both_fits(rig: &mut Rig) -> usize {
     let packages = match rig.target {
         Slot::A => [rig.old, rig.active],
@@ -882,14 +924,53 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     };
     let bytes = packages.map(|p| u64::from(p.fit_bytes));
     let bad = bad_blocks();
+    let dir = schedule_dir(rig.target.other());
+    fs::create_dir(&dir).unwrap();
+    let fits = fit_plan(packages);
+    let device = rig.power_on();
+    let current = device.running().unwrap();
+    let no_read = || -> std::io::Result<[fs::File; 2]> { panic!("unexpected FIT open") };
+    let blocked = poll(&dir, Duration::ZERO, &current, fits, no_read).unwrap_err();
+    assert_eq!(blocked.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    drop(device);
+    let mut trial = *current.boot();
+    trial.trial = true;
+    trial.reason = bootctl::BootReason::Trial;
+    let mut stale = *current.boot();
+    stale.record_seq += 1;
+    let mut wrong = fits;
+    wrong[usize::from(rig.target.index())].build.system.sha256[0] ^= 1;
+    for (boot, offered) in [(trial, fits), (stale, fits), (*current.boot(), wrong)] {
+        let invalid = crate::common::running_as(&boot, current.boot_id(), current.build());
+        let err = poll(&dir, Duration::ZERO, &invalid, offered, no_read).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+    let scheduled = |at, due| {
+        let mut opened = false;
+        let result = poll(&dir, at, &current, fits, || {
+            assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
+            opened = true;
+            let fit = |slot| {
+                let id = Part::Fit.id(slot);
+                for name in ["upd_marker", "corrupted"] {
+                    assert_eq!(crate::volumes::attribute(id, name)?, "0");
+                }
+                open_volume(slot, Part::Fit, false)
+            };
+            Ok([fit(Slot::A)?, fit(Slot::B)?])
+        });
+        assert_eq!(opened, due, "{result:?}");
+        result
+    };
     rig.freeze();
     let before = Flash::scan();
     let blocks = fit_blocks(&before);
     let copies = cache_copies();
     assert!(copies[0].is_some() && copies[0] == copies[1]);
-    read_fits(bytes).unwrap();
+    assert!(scheduled(Duration::ZERO, true).unwrap());
     untouched(&before, "reading clean blocks changed the flash");
-    let mut weekly = Weekly::resume(Duration::ZERO);
     let active = rig.target.other();
     let last = bytes[usize::from(active.index())] as u32 - 1;
     let peb = blocks[&(Part::Fit.id(active), last / LEB)][0].0 + 13;
@@ -899,27 +980,17 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     read_fits(bytes).unwrap();
     untouched(&before, "a read below the threshold moved a block");
     mark(127);
-    assert!(
-        !weekly
-            .poll(WEEK - Duration::from_secs(1), || panic!())
-            .unwrap()
-    );
-    let failure = weekly.poll(WEEK, || read_fits(bytes)).unwrap_err();
+    assert!(!scheduled(WEEK - Duration::from_secs(1), false).unwrap());
+    let failure = scheduled(WEEK, true).unwrap_err();
     assert_eq!(failure.raw_os_error(), Some(libc::EBADMSG));
-    assert_eq!(weekly.last_success(), Some(Duration::ZERO));
     untouched(&before, "an uncorrectable read changed the flash");
     mark(0);
-    assert!(
-        !weekly
-            .poll(WEEK + Duration::from_secs(3599), || panic!())
-            .unwrap()
-    );
+    assert!(!scheduled(WEEK + Duration::from_secs(3599), false).unwrap());
     flip_every_fit_block(&blocks, bytes);
     untouched(&before, "blocks moved before they were read");
     let start = Instant::now();
     let retry = WEEK + Duration::from_secs(3600);
-    assert!(weekly.poll(retry, || read_fits(bytes)).unwrap());
-    assert_eq!(weekly.last_success(), Some(retry));
+    assert!(scheduled(retry, true).unwrap());
     nand::wait_for("UBI to move every FIT block", || {
         relocated(&blocks, &fit_blocks(&Flash::scan()))
     });
@@ -970,13 +1041,31 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert_eq!(outcome.name(), "Old/Old/bootable");
     assert!(!outcome.diverged);
     rig.finish();
-    let mut resumed = Weekly::resume(weekly.last_success().unwrap());
-    assert!(
-        !resumed
-            .poll(retry + WEEK - Duration::from_secs(1), || panic!())
-            .unwrap()
-    );
-    assert!(resumed.poll(retry + WEEK, || read_fits(bytes)).unwrap());
+    assert!(!scheduled(retry + WEEK - Duration::from_secs(1), false).unwrap());
+    assert!(scheduled(retry + WEEK, true).unwrap());
+    let status = Command::new("/proc/self/exe")
+        .arg("scrub-interrupt")
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    let interrupted = interruption_time();
+    assert!(!scheduled(interrupted + Duration::from_secs(3599), false).unwrap());
+    let recovered = interrupted + Duration::from_secs(3600);
+    assert!(scheduled(recovered, true).unwrap());
+    let mut mismatch = fits;
+    mismatch[usize::from(rig.target.index())].build.fit_sha256[31] ^= 1;
+    let mismatch_at = recovered + WEEK;
+    let error = poll(&dir, mismatch_at, &current, mismatch, || {
+        Ok([
+            open_volume(Slot::A, Part::Fit, false)?,
+            open_volume(Slot::B, Part::Fit, false)?,
+        ])
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "boot payload mismatch");
+    assert!(!scheduled(mismatch_at + Duration::from_secs(3599), false).unwrap());
+    assert!(scheduled(mismatch_at + Duration::from_secs(3600), true).unwrap());
     untouched(&after, "the scrubbed blocks moved again");
     let dev = rig.power_on();
     assert_eq!(running(&dev), rig.target.other());
@@ -1004,7 +1093,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2"
     )
 }
 

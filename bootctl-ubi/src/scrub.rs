@@ -3,6 +3,7 @@ mod saved;
 use std::io::{self, Read};
 use std::time::Duration;
 
+pub(crate) use saved::poll_prepared;
 pub use saved::poll_saved;
 
 pub const BOOT_BYTES: u64 = 53 * bootctl::file::VOLUME_LEB_BYTES as u64;

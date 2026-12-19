@@ -18,7 +18,9 @@ fn encode(state: &Weekly) -> [u8; STATE_BYTES] {
     let mut bytes = [0; STATE_BYTES];
     bytes[..8].copy_from_slice(MAGIC);
     for (field, time) in bytes[8..BODY_BYTES]
-        .chunks_exact_mut(16)
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
         .zip([state.last_success, state.last_attempt])
     {
         if let Some(time) = time {
@@ -102,7 +104,7 @@ impl Saved {
         match fs::symlink_metadata(&self.staged) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-            Ok(meta) if meta.is_file() => fs::remove_file(&self.staged)?,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => fs::remove_file(&self.staged)?,
             Ok(_) => return Err(invalid("staged maintenance state is not a plain file")),
         }
         let mut file = OpenOptions::new()
@@ -122,6 +124,14 @@ pub fn poll_saved(
     now: Duration,
     scan: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<bool> {
+    poll_prepared(dir, now, || Ok(scan))
+}
+
+pub(crate) fn poll_prepared<F: FnOnce() -> io::Result<()>>(
+    dir: &Path,
+    now: Duration,
+    prepare: impl FnOnce() -> io::Result<F>,
+) -> io::Result<bool> {
     let saved = Saved::open(dir)?;
     let mut weekly = saved.load()?;
     let attempt = Weekly {
@@ -129,6 +139,7 @@ pub fn poll_saved(
         last_attempt: Some(now),
     };
     let scanned = weekly.poll(now, || {
+        let scan = prepare()?;
         saved.save(&attempt)?;
         scan()
     })?;

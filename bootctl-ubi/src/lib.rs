@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod maintenance;
 pub mod scrub;
 mod sys;
 mod target;
