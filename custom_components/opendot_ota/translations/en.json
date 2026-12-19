@@ -1,0 +1,54 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "OpenDot OTA",
+        "description": "Connect to the OpenDot OTA controller that runs next to Home Assistant. Devices and builds come from the controller's registry."
+      }
+    },
+    "error": {
+      "cannot_connect": "The controller does not answer on opendot_ota/control.sock in the configuration directory."
+    }
+  },
+  "services": {
+    "rollback": {
+      "name": "Roll back",
+      "description": "Starts a trial of the build the device ran before the last successful update. It is kept only if the device confirms it like any other update."
+    },
+    "allow_retry": {
+      "name": "Allow retry",
+      "description": "Lifts the block of a build that failed a trial, on all devices. It starts nothing.",
+      "fields": {
+        "version": {
+          "name": "Version",
+          "description": "The registered version that failed."
+        }
+      }
+    },
+    "abandon": {
+      "name": "Abandon trial",
+      "description": "Gives up on an open trial of a device that stays silent. The trial counts as failed; nothing is committed."
+    }
+  },
+  "exceptions": {
+    "abandoned": { "message": "The trial of {version} was abandoned and counts as failed." },
+    "already_running": { "message": "The device already runs {version}." },
+    "attempt_open": { "message": "A trial of this device is still open." },
+    "build_failed": { "message": "{version} failed a trial and is blocked. Allow a retry first." },
+    "busy": { "message": "Another update or rollback of this device is in progress." },
+    "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
+    "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
+    "device_silent": { "message": "The device does not answer. {version} was not tried." },
+    "exposed_to_assistant": { "message": "This entity is exposed to a voice assistant. Stop exposing it before you update the device." },
+    "job_failed": { "message": "The request for {version} failed: {code}." },
+    "not_failed": { "message": "{version} is not blocked." },
+    "not_in_trial": { "message": "The device has no open trial." },
+    "nothing_to_roll_back_to": { "message": "There is no earlier build to roll back to." },
+    "operator_only": { "message": "Only an administrator can do this, directly and not by voice, a script or an automation." },
+    "request_unanswered": { "message": "The controller did not answer. Check the state of the device before you repeat the request." },
+    "still_open": { "message": "The request is still open. The controller continues with it." },
+    "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },
+    "unknown_build": { "message": "{version} is not a build registered for this device." },
+    "unknown_device": { "message": "The controller does not know this device." }
+  }
+}

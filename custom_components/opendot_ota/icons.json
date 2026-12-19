@@ -1,0 +1,7 @@
+{
+  "services": {
+    "rollback": { "service": "mdi:backup-restore" },
+    "allow_retry": { "service": "mdi:lock-open-check" },
+    "abandon": { "service": "mdi:close-octagon" }
+  }
+}

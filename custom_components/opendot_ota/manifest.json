@@ -1,0 +1,14 @@
+{
+  "domain": "opendot_ota",
+  "name": "OpenDot OTA",
+  "codeowners": ["@bzumik1"],
+  "config_flow": true,
+  "dependencies": ["homeassistant", "update"],
+  "documentation": "https://github.com/bzumik1/opendot/blob/main/docs/ota-home-assistant.md",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/bzumik1/opendot/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}
