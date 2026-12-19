@@ -9,6 +9,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Adapter: `Input` (capture side), `Tap` and `Session` (voice side) | `voice-input/src/input.rs`, `tap.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input` | `agent/src/voice_input.rs` | no |
+| A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
 
 Two sources are easy to confuse:
@@ -32,7 +33,7 @@ The default build refuses `--voice simulated-ul9`. No build has an option that r
 
 At the start the agent prints `input: gate profile=synthetic latency_ms=250 retention_frames=33612 reference_offset=5602 max_rate_error_ppm=500 proof=none`. `proof=none` is the point: nothing here is evidence about a real switch.
 
-The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `drift PPM`, `events`, `unplug` and `stall`. It has no `mute off`: only the gate can unmute.
+The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `drift PPM`, `events`, `unplug`, `stall` and `say N`, which adds recording *N* of the `--simulated-speech` options to the three microphones. It has no `mute off`: only the gate can unmute.
 
 ## Rules
 
@@ -41,6 +42,7 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 - **Closed by default.** Unknown or unverified polarity, a lost or failed switch, lost events, a press, a pulse, an xrun, a gap, a bad or future timestamp, a malformed block, a full queue or a stalled capture closes the input. Closing overwrites and drops the queue and ends the session for good.
 - **Opening** needs the gate's 250 ms of verified unmuted state again, and then a new explicit `start`.
 - **The end of any run** (stop, end of the audio, the client heard enough, disconnect) also empties the retention and starts a new 250 ms hold. Home Assistant's answer is not aborted by it.
+- **A listener hears only what the gate released.** `Input::block_with` hands the released samples of one block to a closure, and only when the input is open after that block. Nothing else in the agent sees audio outside a run; the only user is the wake word.
 - **Only audio captured after `start`.** The block in progress at `start`, the retention and the filter's history are skipped.
 
 ### The policy is given, not assumed

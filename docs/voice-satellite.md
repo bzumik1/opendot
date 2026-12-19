@@ -32,12 +32,12 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 |---|---|---|---|
 | `PingRequest` / `PingResponse` | 7 / 8 | both | while audio is sent: is the client still taking it? |
 | `SubscribeVoiceAssistantRequest` | 89 | from the client | the client takes voice runs, or stops taking them |
-| `VoiceAssistantRequest` | 90 | to the client | `start` true with flag `USE_VAD`, no wake word, volume multiplier 1; or empty (`start` false) to abort |
+| `VoiceAssistantRequest` | 90 | to the client | `start` true with flag `USE_VAD`, the wake word phrase if one started the run ([wake-word.md](wake-word.md), only in the simulated input's build), volume multiplier 1; or empty (`start` false) to abort |
 | `VoiceAssistantResponse` | 91 | from the client | port 0: send audio over the API; `error`: refused |
 | `VoiceAssistantEventResponse` | 92 | from the client | pipeline events |
 | `VoiceAssistantAudio` | 106 | to the client | 1024 bytes: 512 samples, 16-bit little-endian; `end` true after the last frame |
 | `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer is over; `success` false, because nothing was played |
-| `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words |
+| `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from |
 
 `DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. `SPEAKER`, `TIMERS`, `ANNOUNCE` and `START_CONVERSATION` are not advertised because nothing plays or rings yet; `VoiceAssistantAudio`, timer and announcement messages from the client are ignored.
 
@@ -101,7 +101,7 @@ In no case does a run or its audio move to another client. The run of the closed
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.
 - **`media_player`** (#26): Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`, which is ignored today. Playback goes over HTTP, not this connection. Echo cancellation or muting the microphone during playback is undecided.
 - **mDNS**: nothing in the voice protocol depends on it, and no advertisement is added here. Voice support is announced only in `DeviceInfoResponse`, so a later `_esphomelib._tcp` record needs no voice field.
-- Wake word, timers, announcements and continued conversation.
+- Timers, announcements and continued conversation.
 
 ## Verification
 

@@ -4,6 +4,8 @@ mod proto;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
+#[cfg(feature = "simulated-voice-input")]
+mod wake;
 
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -63,13 +65,22 @@ fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
     (voice, Box::new(run))
 }
 
-fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
-    if name == "synthetic" {
-        return Ok(synthetic_voice());
-    }
+#[derive(Default)]
+struct Options {
+    wake_word: Option<PathBuf>,
+    speech: Vec<PathBuf>,
+}
+
+fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Console), String> {
     #[cfg(feature = "simulated-voice-input")]
     if let Some(profile) = voice_input::profile(name) {
-        return voice_input::simulated(profile);
+        return voice_input::simulated(profile, options);
+    }
+    if options.wake_word.is_some() || !options.speech.is_empty() {
+        return Err("--wake-word and --simulated-speech need --voice simulated-ul9".into());
+    }
+    if name == "synthetic" {
+        return Ok(synthetic_voice());
     }
     Err(format!("unknown voice source {name:?}: use synthetic"))
 }
@@ -81,6 +92,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mac = None;
     let mut key_file = None;
     let mut voice = None;
+    let mut options = Options::default();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -95,10 +107,18 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
-            "--voice" => voice = Some(voice_source(&value)?),
+            "--voice" => voice = Some(value),
+            "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
+            "--simulated-speech" => options.speech.push(PathBuf::from(value)),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
+    let voice = match voice.as_deref() {
+        None if options.wake_word.is_some() || !options.speech.is_empty() => {
+            return Err("--wake-word and --simulated-speech need --voice".into());
+        }
+        voice => voice.map(|name| voice_source(name, &options)).transpose()?,
+    };
     let listen: SocketAddr = listen
         .parse()
         .map_err(|_| format!("invalid listen address {listen:?}"))?;

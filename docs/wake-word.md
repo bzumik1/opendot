@@ -1,0 +1,151 @@
+# The wake word
+
+The crate `wake-word/` recognises one fixed phrase in 16 kHz mono PCM on the device, without a network. The agent can feed it with the microphone stream that the mute gate has released ([voice-input.md](voice-input.md)) and start one Assist run when it hears the phrase ([voice-satellite.md](voice-satellite.md)).
+
+**It only listens to the simulated UL9 input. Nothing opens a microphone, all speech below was made by speech synthesisers, and no number below was measured on an Echo.**
+
+It is off by default, twice: the code is only in a build with the feature `simulated-voice-input`, and that build listens only when it is given a model.
+
+```sh
+tools/wake-word-models.sh local/wake-word
+cargo build -p opendot-agent --features simulated-voice-input
+target/debug/opendot-agent serve --encryption-key-file KEY --voice simulated-ul9 \
+  --wake-word local/wake-word/okay_nabu.tflite --simulated-speech word.pcm
+```
+
+| Option (feature build only) | Meaning |
+|---|---|
+| `--wake-word PATH` | listen, with one of the pinned models. Any other file, or one that is not a regular file, is refused at the start |
+| `--simulated-speech PATH` | a recording (raw 16-bit little-endian mono, 16 kHz, at most 60 s) that the console command `say N` adds to the simulated microphones; repeat it for more |
+
+Both need `--voice simulated-ul9`. The agent prints `wake: on, "Okay Nabu"` or `wake: off`, and one line for every phrase it hears. It never logs, stores or sends audio or scores of what it did not recognise.
+
+## Engine and models
+
+The models are microWakeWord's streaming TFLite models (int8, 52–60 KB), which ESPHome devices use. The crate runs them with its own code in safe Rust, without a C or C++ library: the fixed-point microfrontend (30 ms windows, 10 ms step, 40 bands), and an interpreter for exactly the operators these models contain. Its only dependency is `sha2`, so it builds for `aarch64-unknown-linux-musl` like the rest of the agent.
+
+| Model | Phrase | SHA-256 | Cutoff |
+|---|---|---|---|
+| `okay_nabu`, recommended | Okay Nabu | `0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891` | 247 of 255 |
+| `hey_jarvis` | Hey Jarvis | `21a7976add39ee24ec96c63d96b7aaa18e24d1d9824b963e451da8feb4b78b77` | 247 |
+| `hey_mycroft` | Hey Mycroft | `c2a9b6ed51182db72e014781d5a4ece1929dc232a40b5b4be384f0295f0e1571` | 242 |
+
+`tools/wake-word-models.sh` downloads them and their licence from [esphome/micro-wake-word-models](https://github.com/esphome/micro-wake-word-models) at commit `40ff33f57f8fc6ad71a75ef085abbf742495b225` and checks each hash. They are never committed. The agent checks the hash again and has no way to load another model, so the parser only ever sees these three files. A phrase counts when the mean of the last five results exceeds the cutoff, as in the models' own manifests.
+
+### Licences
+
+- **Models:** Apache-2.0, © 2024-2026 Open Home Foundation. The repository's `NOTICE` covers the `.tflite` and `.json` files and grants no trademark rights. An image that ships a model has to ship `LICENSE` and the notice with it.
+- **Training data:** the notice for the models does not change what they were trained on: speech made with Piper, and as background or negative data FSD50K (several Creative Commons licences), FMA (CC BY), WHAM! (**CC BY-NC**), VOiCES, Common Voice and DiPCo. Whether the non-commercial data matters for the weights is not settled law; the publisher releases them under Apache-2.0. Jakub should know this before a model goes into a published image.
+- **Code:** `wake-word/src/frontend.rs` is a rewrite of TensorFlow's microfrontend (Apache-2.0) and KISS FFT (BSD-3-Clause); see `wake-word/NOTICE` and `LICENSES/`.
+
+### What was not chosen
+
+Judged from their licences, sources and documentation; none of them was tried.
+
+| | Why not |
+|---|---|
+| openWakeWord | its pretrained models are CC BY-NC-SA 4.0 |
+| crate `micro-wakeword` 0.1.3 | brings a prebuilt 3.6 MB `libtensorflowlite_c.so` and C++, and its own live listener |
+| TensorFlow Lite Micro, built from source | a C++ toolchain for musl for a dozen operators |
+| Porcupine | a closed engine with access keys |
+
+## When a word starts a run
+
+`Listener` (`agent/src/wake.rs`) gets samples only from `Input::block_with`, which calls it for a block that the gate released and that the input accepted as open. A heard phrase starts a run only if **all** of this holds, from the first sample the detector saw until the start:
+
+- the mute state is verified as off;
+- a client is subscribed and it is the same one, with no second one waiting;
+- no run is active and no answer is being spoken;
+- the input stayed open: no xrun, gap, clock fault, lost events, unplugged switch, stall or rearming.
+
+Every change of the mute state, the client or the run raises a counter in `Voice`. The listener remembers the counter it began with and clears the detector (filter history, network state, results) as soon as it differs; `wake()` compares it again under the lock that starts the run. So half a word before an interruption and half after it do not add up, and a word heard under old conditions is refused, never postponed.
+
+**No start from old audio.** Listening begins with the first block captured after the conditions hold, and the samples still in the retention (350 ms) are skipped. After a detection everything is cleared, and the run that follows clears it again, so one word starts one run. The run itself sends only audio captured after the start, as every run does. It carries the phrase in `VoiceAssistantRequest.wake_word_phrase` and starts at speech recognition; Home Assistant is not asked to check the word again, because that would need the audio from before the start.
+
+## Results
+
+2026-12-19, Debian 12 container, release builds, one CPU of a busy host at nice 19. Speech from espeak-ng (18 voice and speed combinations) and flite (5 voices), 23 in all. `okay_nabu` was tried in two spellings, so it has 46 recordings.
+
+### Recognition
+
+`tools/wake-word-speech.py`, recordings at a peak of −6 dBFS:
+
+| | `okay_nabu` | `hey_jarvis` | `hey_mycroft` |
+|---|---|---|---|
+| The wake word, detected | **40 of 46** (espeak-ng 30 of 36, flite 10 of 10) | 6 of 23 | 15 of 23 |
+| Detected twice | 0 | 0 | 0 |
+| Near misses, falsely accepted | **50 of 368** | 12 of 322 | 151 of 322 |
+| Ordinary sentences | 0 in 20.6 min | 0 | 0 |
+| A long text read by 23 voices | 0 in 13.6 h | 0 in 13.6 h | 0 in 13.6 h |
+| Noise and tones | 0 in 2.3 min | 0 | 0 |
+| The other wake words | 0 in 2.8 min | 0 | 0 |
+
+`okay_nabu` is the only one of the three that hears most of these voices and is fairly selective. Its near misses are phrases that sound alike: "okay bamboo" 19 of 23, "okay now" 8, "okay new boots" 7, "okay no" 6, "okay taboo" 3, "okay boo", "hey nabu" and "a K nap" 2 each, "okay nobody" 1. "Okay bamboo" will wake it.
+
+The long text is the same one for every voice, so the 13.6 h are not 13.6 h of different speech.
+
+**Level and noise.** In the simulated input's noise (about −31 dBFS at 16 kHz), and with one flite voice:
+
+| Peak of the speech | Missed |
+|---|---|
+| −6 dBFS | 0 of 360, lowest score 252.6 |
+| −12 dBFS | 5 of 360, lowest score 243.4 |
+
+At −18 dBFS in similar white noise, several voices were missed in most of 40 attempts. The score depends on the exact noise: the same word at the same level passes at one moment and fails at another. `tools/ha-wake-word-check.py` therefore speaks at −6 dBFS; at −12 dBFS it failed now and then for this reason alone.
+
+### Against the reference
+
+`tools/wake-word-reference.py` compares the crate with `pymicro-features` 2.0.2 and the reference kernels of `ai-edge-litert` 2.5.0, on a generated signal and four recordings, for all three models: every probability is equal. One value in 25 280 differs by 1 and one in 23 920 by 2 between the feature extractors, because a filter weight rounds differently; builds of the reference differ from each other in the same way. aarch64 under QEMU gives the same digests as x86-64. `wake-word/tests/reference.rs` pins the generated signal's digests.
+
+### The whole chain
+
+`tools/ha-wake-word-check.py` runs the agent with synthesised speech and the real aioesphomeapi 46.35.1. It checks that:
+
+- nothing starts by default, with an unverified switch, or for a word spoken before a client came;
+- the word starts exactly one run that names the phrase, and every sample of it was captured after the start;
+- sentences, another wake word and a modulated tone start nothing;
+- nothing starts when the word is spoken while muted or is interrupted by a press, xrun, gap, clock fault, lost events, unplugged switch, stall or lost client, also not afterwards, and the next whole word works;
+- a second word during a run, or one during an explicit run, starts nothing, then or later;
+- closing the console ends it.
+
+It passed 4 times on x86-64 and 3 times with the aarch64 build under QEMU, 74 checks each, with recordings at −6 dBFS. The run started 453–529 ms after the end of the word.
+
+### Memory and speed
+
+| x86-64 host | |
+|---|---|
+| Speed of the detector | 470–580 times real time, about 0.2 % of one CPU |
+| Slowest 10 ms step, with the host's scheduling | 3–5 ms |
+| The detector's own memory | 54–65 KB, the model included |
+| Process with only the detector | 2.1 MB resident before loading, 2.6 MB after, 3.0 MB peak |
+| Agent with the simulated input, real clock, a client connected, 60 s, twice | 2.1 and 2.4 % CPU and 3.8–3.9 MB without `--wake-word`; 2.4 and 2.5 % and 4.0 MB with it |
+| Agent binary, aarch64 musl | 514 KB by default; 633 KB with the whole feature, so with the simulated input too |
+
+The simulated microphones and the filter chain dominate the agent's CPU time; the difference made by the wake word is within the noise of the measurement. The same detector under `qemu-aarch64` ran about 100 times faster than real time.
+
+These are numbers of the host. **QEMU says that the AArch64 code computes the same, not how fast or how well it does on the Echo.**
+
+## Limits
+
+- **Synthetic speech only.** No person, room, distance, echo or Echo microphone was involved. The rates above compare models and catch regressions; they do not predict how well it works in a kitchen.
+- **Words right after the wake word are lost.** The run starts about 0.5 s after the end of the word, because of the 350 ms retention and the detector's window, and only audio captured after that is sent. Say the phrase, wait for the run, then speak. Nothing signals the start yet.
+- **Deaf for about 1.5 s** after every reset, at first after opening, after a run and after an interruption: the retention is skipped, then the detector needs one second.
+- While an answer is spoken it does not listen, and there is no echo cancellation. Barge-in is not possible.
+- The gate's drop of the retention applies to the listener as well. The policy is the simulated 250 ms profile, not a measured one.
+- Home Assistant cannot see or choose the wake word: message 122 is still answered without wake words. There is no sensitivity setting.
+- One microphone, no gain. What the Echo's level is, and so whether −12 dBFS or −40 dBFS is typical, is unknown.
+- CPU load, memory and thermal behaviour on the MT8519 are unknown. So is whether a continuous capture is acceptable there at all.
+
+## Repeating it
+
+```sh
+tools/wake-word-models.sh local/wake-word
+cargo build --release -p wake-word --examples
+cargo build --release -p opendot-agent --features simulated-voice-input
+OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test -p wake-word -- --include-ignored
+python -I tools/wake-word-reference.py target/release/examples/trace local/wake-word
+python -I tools/wake-word-speech.py target/release/examples/score local/wake-word --model okay_nabu --require 0.8
+python -I tools/ha-wake-word-check.py target/release/opendot-agent local/wake-word/okay_nabu.tflite
+```
+
+The speech tools need espeak-ng, flite and sox. The comparison with the reference needs `pymicro-features`, `ai-edge-litert` and numpy; the last line needs `aioesphomeapi`. Add `--runner qemu-aarch64` for an aarch64 build.

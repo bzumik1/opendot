@@ -404,6 +404,7 @@ dependencies = [
  "micprobe",
  "snow",
  "voice-input",
+ "wake-word",
 ]
 
 [[package]]

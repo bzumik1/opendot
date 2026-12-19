@@ -106,6 +106,8 @@ pub enum Refused {
     Busy,
     Length,
     InputClosed,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Outdated,
 }
 
 impl fmt::Display for Refused {
@@ -117,6 +119,7 @@ impl fmt::Display for Refused {
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
+            Self::Outdated => f.write_str("the conditions changed since it was heard"),
         }
     }
 }
@@ -218,6 +221,8 @@ struct Probe {
 
 struct Inner {
     next_id: u64,
+    epoch: u64,
+    phrase: Option<&'static str>,
     mute: Mute,
     owner: Option<Client>,
     waiting: Option<Waiting>,
@@ -331,6 +336,8 @@ impl Voice {
             make_source,
             inner: Mutex::new(Inner {
                 next_id: 0,
+                epoch: 0,
+                phrase: None,
                 mute: Mute::Unknown,
                 owner: None,
                 waiting: None,
@@ -362,7 +369,35 @@ impl Voice {
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        let mut inner = self.lock();
+        self.begin(self.lock(), frames, None)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn listening(&self) -> Option<u64> {
+        let inner = self.lock();
+        let ready = inner.mute == Mute::Off
+            && inner.owner.is_some()
+            && inner.waiting.is_none()
+            && inner.phase == Phase::Idle
+            && !inner.responding;
+        ready.then_some(inner.epoch)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+        let inner = self.lock();
+        if inner.epoch != epoch || inner.waiting.is_some() || inner.responding {
+            return Err(Refused::Outdated);
+        }
+        self.begin(inner, MAX_FRAMES, Some(phrase))
+    }
+
+    fn begin(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        frames: u32,
+        phrase: Option<&'static str>,
+    ) -> Result<(), Refused> {
         match inner.mute {
             Mute::Unknown => return Err(Refused::MuteUnknown),
             Mute::On => return Err(Refused::Muted),
@@ -379,6 +414,8 @@ impl Voice {
         }
         let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
         inner.run = inner.run.wrapping_add(1);
+        inner.epoch += 1;
+        inner.phrase = phrase;
         inner.sent = 0;
         inner.source = Some(source);
         inner.phase = Phase::Starting {
@@ -396,6 +433,9 @@ impl Voice {
 
     pub fn set_mute(&self, mute: Mute) {
         let mut inner = self.lock();
+        if inner.mute != mute {
+            inner.epoch += 1;
+        }
         inner.mute = mute;
         if mute != Mute::Off {
             inner.abort("muted", self.timing.drain);
@@ -429,6 +469,7 @@ impl Voice {
         inner.responding = false;
         inner.probe = None;
         eprintln!("voice: client gone, {why}");
+        inner.epoch += 1;
         inner.owner = inner.waiting.take().map(|waiting| waiting.client);
         if inner.owner.is_some() {
             eprintln!("voice: the waiting client is subscribed");
@@ -446,6 +487,7 @@ impl Voice {
             waker: Arc::clone(waker),
         };
         if inner.owner.is_none() {
+            inner.epoch += 1;
             inner.owner = Some(client);
             eprintln!("voice: client subscribed");
             return;
@@ -615,7 +657,7 @@ impl Voice {
                     if inner.responding || !outlet.writable()? {
                         return Ok(Wait::writable(deadline));
                     }
-                    outlet.send(RUN_REQUEST, &run_request())?;
+                    outlet.send(RUN_REQUEST, &run_request(inner.phrase))?;
                     inner.unanswered = true;
                     inner.ended = false;
                     inner.phase = Phase::Requested {
@@ -778,13 +820,17 @@ fn malformed(error: FrameError) -> io::Error {
     )
 }
 
-fn run_request() -> Vec<u8> {
+fn run_request(phrase: Option<&str>) -> Vec<u8> {
     let audio_settings = Message::default().float(3, 1.0).into_bytes();
-    Message::default()
+    let request = Message::default()
         .bool(1, true)
         .uint(3, REQUEST_USE_VAD)
-        .bytes(4, &audio_settings)
-        .into_bytes()
+        .bytes(4, &audio_settings);
+    match phrase {
+        Some(phrase) => request.string(5, phrase),
+        None => request,
+    }
+    .into_bytes()
 }
 
 fn event_name(kind: u64) -> &'static str {
@@ -915,7 +961,7 @@ mod tests {
     }
 
     fn accept(client: &mut NoiseClient) {
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         client.send(RUN_RESPONSE as u16, &[]);
     }
 
@@ -1113,10 +1159,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_word_starts_one_run_under_the_conditions_it_was_heard_in() {
+        const PHRASE: &str = "Okay Nabu";
+        let (voice, addr) = serve(timing());
+        assert_eq!(voice.listening(), None);
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.listening(), None);
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        for mute in [Mute::On, Mute::Unknown] {
+            let heard = voice.listening().unwrap();
+            voice.set_mute(mute);
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+            voice.set_mute(Mute::Off);
+            assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        }
+
+        let heard = voice.listening().unwrap();
+        client.send(SUBSCRIBE_REQUEST as u16, &[]);
+        sync(&mut client);
+        assert_eq!(voice.listening(), None);
+        subscribe(&mut client, 4);
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+
+        let heard = voice.listening().unwrap();
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.wake(heard, PHRASE), Ok(()));
+        assert_eq!(voice.listening(), None);
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some(PHRASE)));
+        answer(&mut client, 0, true);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert!(voice.listening().is_some());
+
+        let heard = voice.listening().unwrap();
+        voice.start(1).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert_eq!(voice.status().run, 2);
+    }
+
+    #[test]
     fn stop_before_the_response_sends_no_audio() {
         let (voice, _, mut client) = ready(timing());
         voice.start(10).unwrap();
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         voice.stop();
         assert!(client.expect(RUN_REQUEST).is_empty());
         client.send(RUN_RESPONSE as u16, &[]);
@@ -1320,7 +1409,7 @@ mod tests {
         short.drain = Duration::from_millis(100);
         let (voice, addr, mut client) = ready(short);
         voice.start(1).unwrap();
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         assert!(client.expect(RUN_REQUEST).is_empty());
         assert!(client.receive().is_none());
         wait_phase(&voice, "idle");

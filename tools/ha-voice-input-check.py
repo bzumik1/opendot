@@ -118,9 +118,9 @@ class Microphones:
 
 
 class Agent(voice.Agent):
-    def __init__(self, binary, port, key_file, source):
+    def __init__(self, binary, port, key_file, source, *options):
         self.process = subprocess.Popen(
-            [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, "--voice", source],
+            [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, "--voice", source, *options],
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
