@@ -284,9 +284,11 @@ The test opens the nonblocking capture substream on the single verified Loopback
 
 Before each read the lab checks the ALSA running state and reads the monotonic trigger and status times. It compares elapsed time with the sum of frames already read and frames available, divided by 96000. This counts queued frames even when the reader falls behind. Status age, absolute timing error and the change in timing error each have a 5 ms limit. The reader clears the destination on failure and refuses subsequent reads. This check measures PCM continuity. It cannot establish when an ADC sampled the audio. The gate still receives simulated capture timestamps.
 
+The lab reader returns the time at the end of the raw period only after an exact read. At 96 kHz, subtract `(avail - period) × 31250 / 3` ns from the ALSA status time to account for newer frames still queued. Reject a result at or before the trigger. Round down to whole nanoseconds. The uncertainty is the smallest whole-nanosecond radius covering both the unrounded estimate and the trigger plus the nominal duration of all frames read so far. This measures agreement between two estimates under the same rate assumption. It gives no bound on hardware latency. The marker can split a raw period, so these times do not directly date the reassembled payload blocks.
+
 | Test | Evidence |
 | --- | --- |
-| `delayed_capture` | After a 50 ms delay the reader catches up with at least two periods queued. Six reads succeed. |
+| `delayed_capture` | After a 50 ms delay the reader catches up with at least two periods queued. Six reads succeed. Relative to the first read, each end time agrees with the expected multiple of 20 ms within the sum of the two uncertainties. |
 | `missed_period` | A separate read consumes one period outside the tracker. The next two calls return ESTALE and clear the buffer. |
 | `encrypted_ul9_missed_period` | After the payload, a separate read consumes one period while the voice session is streaming. The next check detects the jump. The test passes the fault to the input, verifies the client received only a matching prefix without an end marker and checks that unknown mute blocks a restart. |
 | `six_channel_order` | All 2304000 bytes of a one-second counter pattern agree, including low bits and slot order. |
@@ -329,8 +331,8 @@ for t in encrypted_loop::ul9::delayed_capture encrypted_loop::ul9::missed_period
     voice_input::tests::encrypted_ul9_overrun voice_input::tests::encrypted_ul9_missed_period \
     voice_input::tests::encrypted_ul9_periods voice_input::tests::encrypted_ul9_delayed_mute
 do
-    /test-agent --exact "$t" --ignored --nocapture --test-threads=1 >/tmp/report 2>&1 || { cat /tmp/report; exit 1; }
-    cat /tmp/report
+    /test-agent --exact "$t" --ignored --nocapture --test-threads=1 >/tmp/report 2>/tmp/errors || { cat /tmp/report /tmp/errors; exit 1; }
+    cat /tmp/report /tmp/errors
     /bin/busybox grep -q '^test result: ok. 1 passed; 0 failed' /tmp/report
     [ "$(cat /proc/asound/card0/pcm0p/sub0/status)" = closed ]
     [ "$(cat /proc/asound/card0/pcm1c/sub0/status)" = closed ]

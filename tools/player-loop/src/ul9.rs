@@ -103,7 +103,7 @@ impl Reader {
         reader
     }
 
-    fn period(&mut self, bytes: &mut [u8]) -> Result<(), i32> {
+    fn period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, i32> {
         assert_eq!(bytes.len(), BYTES);
         bytes.fill(0);
         if let Some(code) = self.failed {
@@ -117,17 +117,17 @@ impl Reader {
         result
     }
 
-    fn read_period(&mut self, bytes: &mut [u8]) -> Result<(), i32> {
+    fn read_period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, i32> {
         let ready = unsafe { snd_pcm_wait(self.pcm, 500) };
         if ready != 1 {
             return Err(ready);
         }
-        self.monitor.check(self.pcm)?;
+        let end = self.monitor.check(self.pcm)?;
         let read = unsafe { snd_pcm_readi(self.pcm, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) };
         if read != PERIOD as c_long {
             return Err(read as i32);
         }
-        Ok(())
+        Ok(end)
     }
 
     fn close(mut self) {
@@ -250,7 +250,7 @@ pub(crate) fn stream(
                 .period(&mut buffer)
                 .inspect_err(|&err| deliver(Err(err)));
             assert!(buffer.iter().all(|&b| b == 0));
-            result
+            result.map(|_| ())
         } else {
             Ok(())
         };
@@ -299,10 +299,17 @@ fn six_channel_order() {
 fn delayed_capture() {
     let mut reader = Reader::open();
     let mut bytes = vec![0; BYTES];
-    reader.period(&mut bytes).unwrap();
+    let first = reader.period(&mut bytes).unwrap();
     thread::sleep(Duration::from_millis(50));
-    for _ in 0..5 {
-        reader.period(&mut bytes).unwrap();
+    for n in 1..=5 {
+        let end = reader.period(&mut bytes).unwrap();
+        let delta = end.mono_ns - first.mono_ns;
+        assert!(delta.abs_diff(n * 20_000_000) <= first.uncertainty_ns + end.uncertainty_ns);
+        assert!(end.uncertainty_ns <= 5_000_000);
+        println!(
+            "UL9 delayed period={n} delta_ns={delta} uncertainty_ns={}",
+            end.uncertainty_ns
+        );
     }
     assert!(reader.monitor.peak >= 2 * PERIOD as u64);
     assert_eq!(reader.monitor.count, 6);

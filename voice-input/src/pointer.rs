@@ -1,3 +1,5 @@
+use crate::Captured;
+
 const NANOS_PER_3_FRAMES: i128 = 31_250;
 const TOLERANCE_NS: u64 = 5_000_000;
 const TOLERANCE_THIRDS: u128 = 3 * TOLERANCE_NS as u128;
@@ -9,6 +11,12 @@ pub struct Observation {
     pub queried_ns: u64,
     pub avail: u64,
     pub avail_max: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timing {
+    pub end: Captured,
+    pub residual_ns: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +65,10 @@ impl Tracker {
     }
 
     pub fn observe(&mut self, o: Observation) -> Result<i64, Error> {
+        self.observe_period(o).map(|timing| timing.residual_ns)
+    }
+
+    pub fn observe_period(&mut self, o: Observation) -> Result<Timing, Error> {
         if let Some(error) = self.failed {
             return Err(error);
         }
@@ -67,7 +79,7 @@ impl Tracker {
         result
     }
 
-    fn check(&mut self, o: Observation) -> Result<i64, Error> {
+    fn check(&mut self, o: Observation) -> Result<Timing, Error> {
         if o.trigger_ns == 0 || o.status_ns == 0 || o.queried_ns == 0 {
             return Err(Error::ZeroTimestamp);
         }
@@ -113,6 +125,14 @@ impl Tracker {
             return Err(Error::Residual);
         }
         let nanos = i64::try_from(residual / 3).map_err(|_| Error::Overflow)?;
+        let end = thirds(o.status_ns - o.trigger_ns, o.avail - self.period);
+        if end <= 0 {
+            return Err(Error::ClockOrder);
+        }
+        let mono_ns = o.trigger_ns + (end / 3) as u64;
+        let rounding = end % 3;
+        let uncertainty = (residual - rounding).abs().max(rounding);
+        let uncertainty_ns = ((uncertainty + 2) / 3) as u64;
         self.consumed = self
             .consumed
             .checked_add(self.period)
@@ -123,7 +143,13 @@ impl Tracker {
             queried_ns: o.queried_ns,
             pointer,
         });
-        Ok(nanos)
+        Ok(Timing {
+            end: Captured {
+                mono_ns,
+                uncertainty_ns,
+            },
+            residual_ns: nanos,
+        })
     }
 }
 
@@ -164,6 +190,52 @@ mod tests {
         let mut t = tracker();
         assert_eq!(t.observe(at(PERIOD_NS, PERIOD)), Ok(0));
         t
+    }
+
+    #[test]
+    fn draining_a_single_status_dates_each_period_separately() {
+        let mut t = tracker();
+        for n in 1..=4 {
+            let mut o = at(4 * PERIOD_NS + 700, (5 - n) * PERIOD);
+            o.queried_ns += n * 1000;
+            let timing = t.observe_period(o).unwrap();
+            assert_eq!(timing.end.mono_ns, TRIGGER + n * PERIOD_NS + 700);
+            assert_eq!(timing.end.uncertainty_ns, 700);
+            assert_eq!(timing.residual_ns, 700);
+        }
+    }
+
+    #[test]
+    fn fractional_frames_cover_both_estimates_without_rounding_up_the_end() {
+        for period in 960..963 {
+            for tail in 0..3 {
+                for shift in [-4999999_i64, -1, 0, 1, 4999999] {
+                    let elapsed = ((period + tail) * 31250 / 3) as u64;
+                    let o = at(
+                        elapsed.checked_add_signed(shift).unwrap(),
+                        (period + tail) as u64,
+                    );
+                    let end = Tracker::new(period as u64, BUFFER)
+                        .unwrap()
+                        .observe_period(o)
+                        .unwrap()
+                        .end;
+                    let center = 3 * i128::from(end.mono_ns);
+                    let status = 3 * i128::from(o.status_ns) - tail * 31250;
+                    let nominal = 3 * i128::from(TRIGGER) + period * 31250;
+                    assert!((0..3).contains(&(status - center)));
+                    let radius = (nominal - center).abs().max(status - center);
+                    assert_eq!(end.uncertainty_ns, ((radius + 2) / 3) as u64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_end_is_permanent_across_both_interfaces() {
+        let mut t = Tracker::new(1, BUFFER).unwrap();
+        assert_eq!(t.observe_period(at(10_416, 2)), Err(Error::ClockOrder));
+        rejects(t, at(20_833, 2), Error::ClockOrder);
     }
 
     #[test]

@@ -97,7 +97,7 @@ impl Monitor {
         );
     }
 
-    pub(super) fn check(&mut self, pcm: *mut c_void) -> Result<(), i32> {
+    pub(super) fn check(&mut self, pcm: *mut c_void) -> Result<voice_input::Captured, i32> {
         let mut query = timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -128,13 +128,13 @@ impl Monitor {
             }
         };
         let avail = obs.avail;
-        let error = self.tracker.observe(obs).map_err(|why| {
+        let timing = self.tracker.observe_period(obs).map_err(|why| {
             eprintln!("UL9 clock refused after {} periods: {why:?}", self.count);
             -libc::ESTALE
         })?;
         self.peak = self.peak.max(avail);
-        self.max_error = self.max_error.max(error.unsigned_abs());
+        self.max_error = self.max_error.max(timing.residual_ns.unsigned_abs());
         self.count += 1;
-        Ok(())
+        Ok(timing.end)
     }
 }
