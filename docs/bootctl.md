@@ -113,6 +113,8 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 
 The ledger is a text file, replaced as a whole (new file, `fsync`, rename, `fsync` of the directory) under a lock. A missing, damaged or locked ledger is an error, never an empty one; `create` is a separate call and does not overwrite. After a failed write the controller refuses further changes until the ledger is opened again.
 
+`observe` reads a signed statement without judging an attempt, so that a caller can show what a device runs; it confirms nothing and closes nothing. `admissible` says whether `begin` would refuse an order, before anything is written to the device.
+
 `confirm_recovery` signs for `adopt_running` and `recreate`: only for the reasons `fallback`, `both-failing` and `no-record`, with `boot_id`, slot and build given by the operator. It never signs for a trial.
 
 ## The file backend
@@ -203,7 +205,7 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 73 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 74 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 ## Simulation is not a power-cut test
 
@@ -235,8 +237,8 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 - **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
 - **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
 - **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
-- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
+- **Transport and callers:** `ota/` runs `Controller` for simulated devices and takes requests from Home Assistant, with `allow_retry` and `abandon` for the operator ([ota-home-assistant.md](ota-home-assistant.md)). Nothing carries the three messages to a real device yet, no process runs `Confirmer` on one, and where the controller finally runs is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `confirm_recovery` still needs an operator's interface. The remote side also sets `R` (section 5.5) separately.
 - **Records without build ids:** the records written by the flasher on the test unit carry no build ids that match an image, so `commit_trial` and `adopt_running` refuse on them; the first Linux-written records come from `recreate` or a flasher record with build ids.
 - **A copy U-Boot reads but Linux cannot:** when the newest copy (the one U-Boot booted with) keeps failing to read in Linux, `repair` refuses on every boot (`RecordOlderThanBoot`), so nothing is written and no update can start until that copy reads again. Safe, but there is no automatic way forward; it needs the real backend's error handling and a report to Home Assistant.
 - **Locking:** one writer only. `FileStore` holds a lock for its lifetime; the real backend and the updater need the same (WallView's `wallview-state` holds a `flock` for every write).
-- **Not covered:** `OD_STATE` and `FAIL_COUNT` writes (kernel `reboot-mode-opendot` and `opendot-bootstate`), the image writer, signatures, the trigger from Home Assistant.
+- **Not covered:** `OD_STATE` and `FAIL_COUNT` writes (kernel `reboot-mode-opendot` and `opendot-bootstate`), the image writer, signatures.
