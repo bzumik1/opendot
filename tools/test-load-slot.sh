@@ -379,8 +379,10 @@ run() {
 defects() {
 	missing=
 	result=
-	for want in "$@" "writes=0" "GUARD outside=kept"; do
+	loads=1
+	for want in "$@"; do
 		case $want in
+		LOADS=*) loads=${want#LOADS=} ;;
 		SLOT=*)
 			result=$(sandbox_errno SLOT)
 			case $want:$result in
@@ -402,10 +404,11 @@ absent: $want" ;;
 	done
 	[ -n "$result" ] || missing="$missing
 no result is checked"
-	for line in "NAND reads" "GUARD outside"; do
-		n=$(grep -c "^$line=" "$log") || true
-		[ "$n" = 1 ] || missing="$missing
-$n lines $line="
+	for line in "NAND reads=.* writes=0" "GUARD outside=kept"; do
+		n=$(grep -c "^${line%%=*}=" "$log") || true
+		sound=$(grep -c "^$line\( \|$\)" "$log") || true
+		[ "$n:$sound" = "$loads:$loads" ] || missing="$missing
+$n lines ${line%%=*}=, $sound of them good, not $loads"
 	done
 	for bad in NAND-SETUP-FAILED UNEXPECTED; do
 		! grep -q "$bad" "$log" || missing="$missing
@@ -727,7 +730,7 @@ booted b fallback 0000b400 "record A, A with external data: B boots"
 
 g="$empty$(put boot_a "$t/a.itb" $A)$(put boot_b "$t/b.itb" $B)$(record rec-a)"
 run prod "$g od_nand seal && od_late 0; opendot_boot; $(kept first); od_slot b; opendot_boot; $(kept second); bootm 48200000; $(kept manual); opendot_boot; $(kept again); echo FINISHED=yes"
-check "four boots in one U-Boot session, with a manual bootm third" "LATE=0" "SLOT=0" "OpenDot: bootm loaded verified conf-a" "OpenDot: bootm loaded verified conf-b"
+check "four boots in one U-Boot session, with a manual bootm third" "LOADS=2" "LATE=0" "SLOT=0" "OpenDot: bootm loaded verified conf-a" "OpenDot: bootm loaded verified conf-b"
 identity "opendot_boot of boot_a" "$(handed first)" "$t/a.itb"
 identity "then od_load_slot() and opendot_boot of boot_b" "$(handed second)" "$t/b.itb"
 no_identity "then a manual bootm of the same FIT" "$(handed manual)"
