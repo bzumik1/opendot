@@ -7,19 +7,19 @@ use crate::common::{build, info, record};
 
 const WARM_RESET_BITS: u32 = 0x2003;
 
-fn boot(reg: u32, copies: &[Vec<u8>; 2]) -> CBoot {
+pub(crate) fn boot(reg: u32, copies: &[Vec<u8>; 2]) -> CBoot {
     let copies = [0, 1].map(|l| Some(&copies[l][..bootctl::record::RECORD_LEN]));
     let c = oracle::c_boot(reg, Key::None, copies, [true; 2]);
     assert!(!c.stopped, "{c:?}");
     c
 }
 
-fn warm_reset(reg: u32) -> u32 {
+pub(crate) fn warm_reset(reg: u32) -> u32 {
     assert_eq!(reg & uboot::REG_MODE_MASK, 0);
     reg | WARM_RESET_BITS
 }
 
-fn reboot(reg: u32, state: u8) -> u32 {
+pub(crate) fn reboot(reg: u32, state: u8) -> u32 {
     warm_reset((reg & !uboot::REG_STATE_MASK) | (u32::from(state) << uboot::REG_STATE_SHIFT))
 }
 

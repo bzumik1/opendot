@@ -7,6 +7,8 @@ mod health;
 #[allow(dead_code)]
 #[path = "guest/nand.rs"]
 mod nand;
+#[path = "guest/recovery.rs"]
+mod recovery;
 #[path = "../../bootctl/tests/device/selection.rs"]
 mod selection;
 #[allow(dead_code)]

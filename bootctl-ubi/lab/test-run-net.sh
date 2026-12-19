@@ -38,15 +38,30 @@ run() {
 pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
 writers=
+recoveries=
 reads=
 for slot in a b; do
+    for reason in fallback both-failing no-record; do
+        seq=3
+        if [ "$reason" = no-record ]; then
+            [ "$slot" = a ] || continue
+            seq=1
+        fi
+        recovery="LAB recovery reason=$reason slot=$slot read_errors=4 stalled_writes=0 retry_writes=2 cold=$slot seq=$seq"
+        recoveries="$recoveries$recovery\n"
+    done
     for scenario in split unsettled; do
         line="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
         writers="$writers$line\n"
         reads="${reads}LAB recovery read_errors=4 extra_writes=0 copies=2,3\n"
     done
 done
-summary="LAB health ok trials=10\n$pass"
+end="LAB health ok trials=10 recoveries=5\n$pass"
+summary="$recoveries$end"
+run fail healthnorecovery 0 "$writers$reads$end" health
+run fail healthduplicaterecovery 0 "$writers$reads$recoveries$summary" health
+wrong=$(printf '%s' "$recoveries" | sed 's/cold=b/cold=a/g')
+run fail healthwrongslot 0 "$writers$reads$wrong$end" health
 run pass health 0 "$writers$reads$summary" health
 run fail healthnoreads 0 "$writers$summary" health
 run fail healthold 0 "LAB health ok trials=6\n$pass" health

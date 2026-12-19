@@ -51,7 +51,7 @@ fn local_agent_health() {
     println!("LAB health {expected} elapsed_ms={}", elapsed.as_millis());
 }
 
-fn signal_guest(request: &str, reply: &str) {
+pub(crate) fn signal_guest(request: &str, reply: &str) {
     fs::write(format!("/run/{request}"), []).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !Path::new("/run").join(reply).exists() {
@@ -64,10 +64,10 @@ fn signal_guest(request: &str, reply: &str) {
 }
 
 pub(crate) struct Watched {
-    device: DeviceLink,
+    pub(crate) device: DeviceLink,
     board: Board,
-    checks: usize,
-    settlements: usize,
+    pub(crate) checks: usize,
+    pub(crate) settlements: usize,
     lose_message: bool,
 }
 
@@ -102,8 +102,12 @@ impl Watched {
         };
         watched.round_now().unwrap();
         eventually("the watchdog latches reachability", || {
-            SupervisorReport::read()
-                .is_ok_and(|r| r.confirmed().is_some() && r.boot_id() == running.boot_id())
+            SupervisorReport::read().is_ok_and(|r| {
+                r.confirmed().is_some() == running.boot().trial
+                    && r.network()
+                    && r.feed()
+                    && r.boot_id() == running.boot_id()
+            })
         });
         watched
     }

@@ -45,9 +45,19 @@ if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
 	exit 1
 fi
 if [ "${1-}" = health ]; then
-    grep -qx 'LAB health ok trials=10' "$log"
+    grep -qx 'LAB health ok trials=10 recoveries=5' "$log"
     [ "$(grep -c 'LAB recovery read_errors=4 extra_writes=0 copies=2,3$' "$log")" -eq 4 ] || { echo "incomplete trial read fault checks" >&2; exit 1; }
+    [ "$(grep -c '^LAB recovery reason=' "$log")" -eq 5 ] || exit 1
     for slot in a b; do
+        for reason in fallback both-failing no-record; do
+            seq=3
+            if [ "$reason" = no-record ]; then
+                [ "$slot" = a ] || continue
+                seq=1
+            fi
+            result="LAB recovery reason=$reason slot=$slot read_errors=4 stalled_writes=0 retry_writes=2 cold=$slot seq=$seq"
+            [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated $reason for $slot" >&2; exit 1; }
+        done
         for scenario in split unsettled; do
             result="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated $scenario for $slot" >&2; exit 1; }

@@ -40,9 +40,11 @@ cd /
 id=$(cat /proc/sys/kernel/random/boot_id)
 printf 'format 1\nboot-id %s\nslot a\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" 1 >/etc/opendot/running-system
 trials=0
+recoveries=0
 check() {
     echo "LAB case $1"
     case "$2" in
+        fallback|both-failing|no-record) test_name=recovery::manual ;;
         split|unsettled) test_name=interrupted_trial ;;
         *) test_name=health::local_agent_health ;;
     esac
@@ -53,11 +55,14 @@ check() {
         case "$2" in
             expired) changes=0 ;;
             unsettled) changes=1 ;;
-            trial|lost|split) changes=2 ;;
+            trial|lost|split|fallback|both-failing|no-record) changes=2 ;;
             *) return 0 ;;
         esac
         grep -E "LAB nand changes=$changes other_data_pages=[1-9][0-9]* detached=yes$" /tmp/test
-        trials=$((trials + 1))
+        case "$2" in
+            fallback|both-failing|no-record) recoveries=$((recoveries + 1)) ;;
+            *) trials=$((trials + 1)) ;;
+        esac
     fi
 }
 s=/usr/sbin/opendot-agent-supervise
@@ -94,27 +99,49 @@ check changed-key agent
 cp /tmp/key "$key"
 check restored ok
 agent=$(cat /run/opendot-agent.child)
+pause_check() {
+    rm -f /run/pause-agent /run/paused /run/resume-agent /run/resumed
+    (
+        while [ ! -e /run/pause-agent ]; do sleep 0.02; done
+        kill -STOP "$agent"
+        while ! grep -q '^State:.*T ' "/proc/$agent/status"; do sleep 0.02; done
+        : >/run/paused
+        while [ ! -e /run/resume-agent ]; do sleep 0.02; done
+        kill -CONT "$agent"
+        : >/run/resumed
+    ) &
+    pauser=$!
+    check "$1" "$2"
+    wait "$pauser"
+}
 for slot in a b; do
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
     if [ "$ubi" = 1 ]; then
         check "writer-$slot-split" split
         check "writer-$slot-unsettled" unsettled
+        chosen=/proc/device-tree/chosen
+        printf '\000\000\000\000' >"$chosen/opendot,trial"
+        for reason in fallback both-failing no-record; do
+            case "$reason" in
+                fallback) printf '\000\000\000\003' >"$chosen/opendot,fail-count" ;;
+                both-failing) printf '\000\000\000\007' >"$chosen/opendot,fail-count" ;;
+                no-record)
+                    [ "$slot" = a ] || continue
+                    printf '\000\000\000\000' >"$chosen/opendot,fail-count"
+                    printf '\000\000\000\000' >"$chosen/opendot,record-seq"
+                    ;;
+            esac
+            printf '%s\000' "$reason" >"$chosen/opendot,boot-reason"
+            pause_check "recover-$slot-$reason" "$reason"
+        done
+        printf 'trial\000' >"$chosen/opendot,boot-reason"
+        printf '\000\000\000\001' >"$chosen/opendot,trial"
+        printf '\000\000\000\000' >"$chosen/opendot,fail-count"
+        printf '\000\000\000\002' >"$chosen/opendot,record-seq"
     fi
     for scenario in expired trial lost; do
-        rm -f /run/pause-agent /run/paused /run/resume-agent /run/resumed
-        (
-            while [ ! -e /run/pause-agent ]; do sleep 0.02; done
-            kill -STOP "$agent"
-            while ! grep -q '^State:.*T ' "/proc/$agent/status"; do sleep 0.02; done
-            : >/run/paused
-            while [ ! -e /run/resume-agent ]; do sleep 0.02; done
-            kill -CONT "$agent"
-            : >/run/resumed
-        ) &
-        pauser=$!
-        check "mid-commit-$slot-$scenario" "$scenario"
-        wait "$pauser"
+        pause_check "mid-commit-$slot-$scenario" "$scenario"
     done
 done
 kill -STOP "$agent"
@@ -132,7 +159,8 @@ check shutdown boot
 wait "$pid"
 if [ "$ubi" = 1 ]; then
     [ "$trials" -eq 10 ]
-    echo "LAB health ok trials=$trials"
+    [ "$recoveries" -eq 5 ]
+    echo "LAB health ok trials=$trials recoveries=$recoveries"
     echo 'LAB PASSED'
 else
     echo LAB-PASS
