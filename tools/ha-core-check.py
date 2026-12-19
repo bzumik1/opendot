@@ -8,6 +8,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 
 from aioesphomeapi import APIClient
@@ -26,6 +27,12 @@ from homeassistant.helpers.event import async_track_state_change_event
 spec = importlib.util.spec_from_file_location("frame_pace", pathlib.Path(__file__).with_name("frame_pace.py"))
 pace = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pace)
+if "check_run" not in sys.modules:
+    run_spec = importlib.util.spec_from_file_location("check_run", pathlib.Path(__file__).with_name("check_run.py"))
+    sys.modules["check_run"] = importlib.util.module_from_spec(run_spec)
+    run_spec.loader.exec_module(sys.modules["check_run"])
+check_run = sys.modules["check_run"]
+say = check_run.say
 
 MAC = "02:00:00:00:00:01"
 TRANSCRIPT = "what time is it"
@@ -71,7 +78,7 @@ def check(condition, message):
     if not condition:
         raise SystemExit(f"FAIL: {message}")
     checks += 1
-    print(f"ok: {message}", flush=True)
+    say(f"ok: {message}")
 
 
 def synthetic(frames):
@@ -104,20 +111,16 @@ class Agent:
 
     def __init__(self, binary, port, key_file):
         self.lines = []
-        self.process = subprocess.Popen(
+        self.process = check_run.Process(
             [binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC,
              "--encryption-key-file", key_file, "--voice", "synthetic"],
+            self.heard,
             stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
         )
-        self.drained = asyncio.get_running_loop().run_in_executor(None, self.drain)
 
-    def drain(self):
-        for line in self.process.stderr:
-            print(f"  agent: {line.rstrip()}", flush=True)
-            self.log.append(line)
-            self.lines.append(line.strip())
+    def heard(self, line):
+        self.log.append(line)
+        self.lines.append(line.strip())
 
     def mark(self):
         return len(self.lines)
@@ -131,8 +134,7 @@ class Agent:
 
     async def command(self, line):
         mark = self.mark()
-        self.process.stdin.write(line + "\n")
-        self.process.stdin.flush()
+        self.process.send(line)
         async with asyncio.timeout(10):
             while True:
                 for answer in self.lines[mark:]:
@@ -141,9 +143,7 @@ class Agent:
                 await asyncio.sleep(0.005)
 
     async def kill(self):
-        self.process.kill()
-        await asyncio.to_thread(self.process.wait)
-        await self.drained
+        await asyncio.to_thread(self.process.stop)
 
 
 class Satellite:
@@ -228,7 +228,7 @@ async def check_entities(hass, entry):
     found = entities()
     for entity_id, item in sorted(found.items()):
         state = hass.states.get(entity_id)
-        print(f"  entity: {entity_id} = {state.state if state else item.disabled_by} ({item.unique_id})")
+        say(f"  entity: {entity_id} = {state.state if state else item.disabled_by} ({item.unique_id})")
     kinds = {item.unique_id.removeprefix(MAC).strip("-/"): entity_id for entity_id, item in found.items()}
     check(kinds.keys() == ENTITIES, f"the entities are exactly {', '.join(sorted(ENTITIES))}")
     check(
@@ -277,7 +277,7 @@ async def full_run(hass, agent, satellite, frames, label):
     check(answer["response_type"] == "action_done", f"{label}: the conversation agent handles the sentence")
     seen = [line.split(" event ")[1] for line in agent.since(mark, " event ")]
     check([name for name in seen if name not in OPTIONAL_STAGES] == STAGES, f"{label}: the agent sees the same events")
-    print(f"  satellite states: {satellite.states}")
+    say(f"  satellite states: {satellite.states}")
     check(
         satellite.states == ["listening", "processing", "responding", "idle"],
         f"{label}: the satellite goes through listening, processing and responding to idle",
@@ -318,7 +318,7 @@ def check_cut(call, line, label):
 
 def note_lost_run(hass, call, label):
     run = event_names(pipeline_runs(hass)[-1])
-    print(f"note: {label}: Home Assistant ended the STT call as '{call.outcome}', its pipeline reached {run[-1]}")
+    say(f"note: {label}: Home Assistant ended the STT call as '{call.outcome}', its pipeline reached {run[-1]}")
 
 
 async def mute_run(hass, agent, satellite, state):
@@ -474,7 +474,7 @@ def prepare():
     return config, key_file, key, wrong_key
 
 
-async def main(binary, config, key_file, key, wrong_key):
+async def main(binary, config, key_file, key, wrong_key, scenario):
     hass = await bootstrap.async_setup_hass(runner.RuntimeConfig(config_dir=str(config), skip_pip=True))
     check(hass is not None and not hass.config.recovery_mode, f"Home Assistant {__version__} starts")
     try:
@@ -482,15 +482,21 @@ async def main(binary, config, key_file, key, wrong_key):
         await scenario(hass, binary, key_file, key, wrong_key)
     finally:
         await hass.async_stop()
-    print(f"PASS: {checks} checks")
+
+
+def run(binary, scenario=scenario):
+    check_isolation()
+    prepared = prepare()
+    loop = runner.create_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(main(binary, *prepared, scenario))
+    finally:
+        check_run.stop_all()
+    check_run.finish(f"PASS: {checks} checks")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("agent")
-    arguments = parser.parse_args()
-    check_isolation()
-    prepared = prepare()
-    loop = runner.create_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(main(arguments.agent, *prepared))
+    run(parser.parse_args().agent)

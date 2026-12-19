@@ -147,6 +147,10 @@ The rules are checked first on made-up timelines. Two agents changed on purpose,
 
 `tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
 
+### Output and end of the checks
+
+`tools/check_run.py`, taken with its test from commit 1c536a8 of the voice input branch, owns the output and the end of every Python check here. When two threads print at once, CPython 3.11.2 can lose text and write freed memory of the check into the log instead, which may hold the throwaway key. So each line is written at once under a lock; a killed agent's log is read to its end before the check goes on; `PASS` is the last thing printed. An agent that panicked or ended by itself, a log that is not text, a failed thread and a lost asyncio exception fail the run, and a failed check does not wait for a running agent. `python -I tools/check_run_test.py` covers this without an agent.
+
 ### Real Home Assistant Core
 
 ```sh

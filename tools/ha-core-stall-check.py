@@ -5,12 +5,10 @@ import pathlib
 import socket
 import threading
 
-from homeassistant import runner
-
 spec = importlib.util.spec_from_file_location("base", pathlib.Path(__file__).with_name("ha-core-check.py"))
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
-check, until = base.check, base.until
+check, until, say = base.check, base.until, base.say
 
 STALL_SECONDS = 6
 RECOGNITION_SECONDS = 1.5
@@ -185,10 +183,9 @@ class Lab:
         check(base.synthetic(FRAMES).startswith(bytes(call.audio)), f"{label}: the STT has only the agent's frames")
         executed = any("intent-start" in run for run in self.stages())
         self.lost.append(executed)
-        print(
+        say(
             f"note: {label}: reconnected while the old STT call was running: {recognising}; "
-            f"it ended as '{call.outcome}'; Home Assistant carried out the cut sentence: {executed}",
-            flush=True,
+            f"it ended as '{call.outcome}'; Home Assistant carried out the cut sentence: {executed}"
         )
 
 
@@ -219,7 +216,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await lab.full_run("run after the reconnect")
         await lab.lose("lost, offline for 5 s", 5)
         await lab.full_run("run after 5 s offline")
-        print(f"note: cut sentences carried out after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
+        say(f"note: cut sentences carried out after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
     finally:
         proxy.flowing.set()
         await agent.kill()
@@ -232,9 +229,4 @@ if __name__ == "__main__":
     parser.add_argument("agent")
     parser.add_argument("--repeat", type=int, default=20)
     arguments = parser.parse_args()
-    base.check_isolation()
-    base.scenario = scenario
-    prepared = base.prepare()
-    loop = runner.create_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(base.main(arguments.agent, *prepared))
+    base.run(arguments.agent, scenario)
