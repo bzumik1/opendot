@@ -55,7 +55,8 @@ class Announcer(core.Satellite):
         )
 
     async def play(self, media, announce=True):
-        await self.call("play_media", media_content_id=media, media_content_type="music", announce=announce)
+        extra = {} if announce is None else {"announce": announce}
+        await self.call("play_media", media_content_id=media, media_content_type="music", **extra)
 
     async def level(self, percent, muted=False):
         if round(self.attributes["volume_level"] * 100) != percent:
@@ -78,7 +79,14 @@ def streams(agent, mark):
     return audio.segments(agent.lines[mark:])
 
 
-async def stream_start(agent, mark, label):
+async def stream_start(agent, mark, label, cue=True):
+    if not cue:
+        line = await agent.wait_for(mark, "announce: first block", 20)
+        check("(cue " not in line, f"{label}: the log has no cue time")
+        await until(lambda: streams(agent, mark), f"{label}: the stream starts")
+        [(stream, rate, channels)] = streams(agent, mark)
+        check((rate, channels) == (RATE, 1), f"{label}: 48 kHz mono and no cue")
+        return stream
     await until(lambda: len(streams(agent, mark)) == 2, f"{label}: the stream follows the cue")
     (cue, _, _), (stream, rate, channels) = streams(agent, mark)
     check((stream - cue, rate, channels) == (2 * audio.CUE_SAMPLES, RATE, 1), f"{label}: 48 kHz mono after the whole cue")
@@ -90,13 +98,13 @@ async def ended(agent, mark, outcome, label, seconds=20):
     check(line.startswith(f"announce: ended ({outcome})"), f"{label}: {line.removeprefix('announce: ')}")
 
 
-async def whole(agent, player, start, percent, muted, label, frequency=440):
+async def whole(agent, player, start, percent, muted, label, frequency=440, cue=True):
     mark = agent.mark()
     player.states = []
     await start()
     await ended(agent, mark, "finished", label)
     await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
-    begins = await stream_start(agent, mark, label)
+    begins = await stream_start(agent, mark, label, cue)
     samples = await player.capture.aread(begins)
     expected = audio.scaled(audio.tone(RATE, 1, frequency), percent, muted)
     check(samples == expected, f"{label}: the output gets the speech sample for sample, scaled ({len(samples)} samples)")
@@ -109,6 +117,12 @@ async def volumes(agent, player):
         await whole(agent, player, lambda: player.speak("tone 440 1"), percent, muted, label)
     await player.level(50)
     await whole(agent, player, lambda: player.play(speech("tone 660 1")), 50, False, "play_media with announce", 660)
+    for percent, muted in ((100, False), (35, False), (100, True)):
+        await player.level(percent, muted)
+        label = f"play_media without announce at {percent} %{', muted' if muted else ''}"
+        await whole(agent, player, lambda: player.play(speech("tone 550 1"), announce=False), percent, muted, label, 550, False)
+    await player.level(50)
+    await whole(agent, player, lambda: player.play(speech("tone 330 1"), announce=None), 50, False, "play_media with no announce", 330, False)
     captured = []
     for percent in (100, 25):
         await player.level(percent)
@@ -120,19 +134,23 @@ async def volumes(agent, player):
     check(captured[1] == audio.scaled(captured[0], 25), "the default format: the same samples, scaled")
 
 
-async def changes(agent, player):
+async def changes(agent, player, plain=False):
+    kind = "plain media" if plain else "speech"
     await player.level(100)
     mark = agent.mark()
-    await player.speak("tone 440 30")
-    start = await stream_start(agent, mark, "long speech")
+    if plain:
+        await player.play(speech("tone 440 30"), announce=False)
+    else:
+        await player.speak("tone 440 30")
+    start = await stream_start(agent, mark, f"long {kind}", not plain)
     original = audio.tone(RATE, 30)
     position, level = 0, (100, False)
     for percent, muted in ((20, False), (20, True), (20, False), (70, False)):
-        label = f"{level[0]} %{' muted' * level[1]} to {percent} %{' muted' * muted} during the speech"
+        label = f"{level[0]} %{' muted' * level[1]} to {percent} %{' muted' * muted} during the {kind}"
         before = (player.capture.size - start) // 2
         await player.level(percent, muted)
         size = player.capture.size
-        await until(lambda: player.capture.size > size + RATE, f"{label}: the speech goes on")
+        await until(lambda: player.capture.size > size + RATE, f"{label}: the {kind} goes on")
         captured = (await player.capture.aread(start))[position:]
         part = original[position : position + len(captured)]
         found = audio.change(captured, audio.scaled(part, *level), audio.scaled(part, percent, muted))
@@ -148,11 +166,11 @@ async def changes(agent, player):
 
 
 async def failures(agent, player):
-    size, mark = player.capture.size, agent.mark()
-    await player.play(speech("tone 440 1"), announce=False)
-    await agent.wait_for(mark, "output: refused, only announcements are played")
-    await until(lambda: player.state == "idle", "play_media without announce: idle")
-    check(player.capture.size == size, "play_media without announce: nothing is played")
+    mark = agent.mark()
+    await player.play("http://127.0.0.1:1/none.wav", announce=False)
+    await ended(agent, mark, "failed: WAV header truncated", "plain media that Home Assistant cannot read")
+    await until(lambda: player.state == "idle", "plain media that Home Assistant cannot read: idle")
+    check(not streams(agent, mark), "plain media that Home Assistant cannot read: no cue and no sample")
     mark = agent.mark()
     await player.play("http://127.0.0.1:1/none.wav")
     await ended(agent, mark, "failed: WAV header truncated", "media that Home Assistant cannot read")
@@ -178,6 +196,19 @@ async def conflict(hass, agent, satellite, player):
     await agent.command("stop")
     await until(lambda: satellite.state == "idle", "stop: the satellite is idle")
     await core.quiet(hass, agent, "after the run")
+    mark = agent.mark()
+    await player.play(speech("tone 440 30"), announce=False)
+    await stream_start(agent, mark, "plain media before the run", cue=False)
+    await core.streaming(hass, agent, "run during plain media")
+    await ended(agent, mark, "interrupted by the voice input", "run during plain media")
+    await until(lambda: player.state == "idle", "run during plain media: the player is idle")
+    mark, size = agent.mark(), player.capture.size
+    await player.play(speech("tone 440 1"), announce=False)
+    await agent.wait_for(mark, "output: refused, the voice input is open")
+    check((player.capture.size, player.state) == (size, "idle"), "plain media during the run: nothing is played")
+    await agent.command("stop")
+    await until(lambda: satellite.state == "idle", "stop: the satellite is idle after plain media")
+    await core.quiet(hass, agent, "after the run with plain media")
     mark, size = agent.mark(), player.capture.size
     await core.full_run(hass, agent, satellite, core.FRAMES, "whole Assist run")
     await core.quiet(hass, agent, "after the whole run")
@@ -252,6 +283,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await core.quiet_start(hass, agent)
         await volumes(agent, player)
         await changes(agent, player)
+        await changes(agent, player, plain=True)
         await failures(agent, player)
         check(not agent.since(0, "requested") and not core.pipeline_runs(hass), "no announcement starts an Assist run")
         await conflict(hass, agent, satellite, player)

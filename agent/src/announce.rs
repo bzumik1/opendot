@@ -391,8 +391,8 @@ impl Player {
     }
 }
 
-impl Playback for Player {
-    fn announce(&self, url: &str, order: Order) -> Result<(), String> {
+impl Player {
+    fn begin(&self, url: &str, order: Order, cue: bool) -> Result<(), String> {
         let target = self.admit(url)?;
         let worker = self.worker()?;
         let job = self.replace().ok_or(STOPPING)?;
@@ -401,13 +401,23 @@ impl Playback for Player {
             return Err("the voice input is open".into());
         }
         let task = Task {
-            cue: true,
+            cue,
             targets: vec![target],
             limits: self.limits,
             order,
             job,
         };
         self.spawn(worker, task, None)
+    }
+}
+
+impl Playback for Player {
+    fn announce(&self, url: &str, order: Order) -> Result<(), String> {
+        self.begin(url, order, true)
+    }
+
+    fn play(&self, url: &str, order: Order) -> Result<(), String> {
+        self.begin(url, order, false)
     }
 
     fn stop(&self) {
@@ -671,6 +681,7 @@ mod tests {
         cue_bytes: usize,
         largest_block: usize,
         discards: usize,
+        plain: bool,
     }
 
     struct RecordingSink(Arc<Mutex<Record>>, mpsc::Sender<()>);
@@ -687,7 +698,7 @@ mod tests {
         fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
             let mut record = self.0.lock().unwrap();
             record.largest_block = record.largest_block.max(pcm.len());
-            if record.formats.len() == 1 {
+            if record.formats.len() == 1 && !record.plain {
                 record.cue_bytes += pcm.len();
             } else {
                 if record.stream.is_empty() {
@@ -741,6 +752,10 @@ mod tests {
     impl Harness {
         fn samples(&self) -> Vec<i16> {
             samples(&self.record.lock().unwrap().stream)
+        }
+
+        fn plain(&self) {
+            self.record.lock().unwrap().plain = true;
         }
 
         fn wait_playing(&self) {
@@ -1382,6 +1397,176 @@ mod tests {
                 .iter()
                 .all(|s| (s - 8_000).abs() <= 1)
         );
+    }
+
+    fn replaceable() -> (SocketAddr, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (hold, release) = mpsc::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            read_request(&mut first);
+            let _ = first.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = first.write_all(&header(48_000, 1, None));
+            let _ = first.write_all(&pcm(8000));
+            let (mut second, _) = listener.accept().unwrap();
+            read_request(&mut second);
+            let _ = second.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = second.write_all(&header(8_000, 2, None));
+            let _ = second.write_all(&pcm(400));
+            drop(second);
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        (addr, hold, server)
+    }
+
+    #[test]
+    fn plain_media_plays_without_a_cue() {
+        let audio = pcm(9600);
+        let script = wav(audio.clone());
+        let h = harness(script.addr);
+        h.plain();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 4800);
+        assert_eq!(report.cue, Duration::ZERO);
+        assert!(report.response.unwrap() <= report.first_block.unwrap());
+        let record = h.record.lock().unwrap();
+        assert_eq!(record.formats, [CUE_FORMAT]);
+        assert_eq!(record.stream, audio);
+        assert!(record.largest_block <= BLOCK_BYTES);
+        let request = script.handle.join().unwrap().unwrap();
+        assert!(request.starts_with("GET /announce/x.wav?token=t HTTP/1.1"));
+    }
+
+    #[test]
+    fn plain_media_meets_the_refusals_of_an_announcement() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let h = harness(addr);
+        for bad in [
+            format!("http://{addr}/elsewhere/x.wav"),
+            format!("http://127.0.0.1:{}/announce/x.wav", addr.port() + 1),
+            format!("http://{addr}/announce/../x.wav"),
+            "https://example.com/announce/x.wav".to_string(),
+        ] {
+            assert_eq!(
+                h.player.play(&bad, Order::now()),
+                Err("source not approved".into())
+            );
+        }
+        h.listening.store(true, Ordering::SeqCst);
+        assert_eq!(
+            h.player.play(&url(addr), Order::now()),
+            Err("the voice input is open".into())
+        );
+        h.listening.store(false, Ordering::SeqCst);
+        let held: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| h.player.worker().unwrap())
+            .collect();
+        assert_eq!(
+            h.player.play(&url(addr), Order::now()),
+            Err("busy with earlier announcements".into())
+        );
+        drop(held);
+        thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_err());
+        assert!(!h.output.playing());
+        assert!(h.record.lock().unwrap().formats.is_empty());
+        assert!(h.player.shared.lock().last.is_none());
+
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: /announce/y.wav\r\n\r\n");
+        });
+        let h = harness(script.addr);
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(
+            settle(&h.player).outcome,
+            Outcome::Failed("redirect refused".into())
+        );
+        assert!(h.record.lock().unwrap().formats.is_empty());
+    }
+
+    #[test]
+    fn plain_media_follows_the_volume_the_stop_and_the_voice_input() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(h.wait_for(2400)[..2400], [10_000; 2400]);
+        h.output.set_percent(50, "test");
+        let count = h.samples().len();
+        let lowered = h.wait_for(count + 4800);
+        assert!(lowered[lowered.len() - 960..].iter().all(|s| *s == 5_000));
+        h.output.set_muted(true, "test");
+        let count = h.samples().len();
+        let muted = h.wait_for(count + 4800);
+        assert!(muted[muted.len() - 960..].iter().all(|s| *s == 0));
+        assert!(h.output.playing());
+        h.player.stop();
+        assert!(!h.output.playing());
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(h.player.playing());
+        h.player.interrupt();
+        assert!(!h.output.playing() && !h.player.playing());
+        assert_eq!(settle(&h.player).outcome, Outcome::Interrupted);
+        assert_eq!(h.record.lock().unwrap().discards, 1);
+        drop(hold);
+    }
+
+    #[test]
+    fn plain_media_and_announcements_replace_each_other() {
+        let (addr, hold, server) = replaceable();
+        let h = harness(addr);
+        h.plain();
+        h.player.play(&url(addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.announce(&url(addr), Order::now()).unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 100);
+        drop(hold);
+        server.join().unwrap();
+
+        let (addr, hold, server) = replaceable();
+        let h = harness(addr);
+        h.player.announce(&url(addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.play(&url(addr), Order::now()).unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 100);
+        assert_eq!(report.cue, Duration::ZERO);
+        drop(hold);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_spoken_response_replaces_plain_media() {
+        let (addr, hold, server) = replaceable();
+        let h = harness(addr);
+        h.plain();
+        h.player.play(&url(addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        let spoken = ticket();
+        h.player
+            .speak(&[&url(addr)], Order::now(), spoken.completion())
+            .unwrap();
+        assert!(played(&spoken));
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 100);
+        drop(hold);
+        server.join().unwrap();
     }
 
     #[test]
