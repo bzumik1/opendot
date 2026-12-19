@@ -1072,4 +1072,242 @@ mod tests {
         while step(&mut microphones) == State::Open {}
         assert_eq!(source.read(&mut frame), Supply::Lost);
     }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    mod ul9 {
+        use super::*;
+        use micprobe::{decimate::Decimator, frame::UL9_CHANNELS};
+        use voice_input::{FRAME_BYTES as SLOT_BYTES, pcm, simulation::sample};
+
+        pub const FRAMES: usize = 96_000;
+        pub const BYTES: usize = FRAMES * SLOT_BYTES;
+        pub const FACTOR: usize = UL9_RATE as usize / SAMPLE_RATE;
+        pub const SENT: usize = 31;
+        pub const STEP: u64 = 480;
+        const PERIODS: [usize; 8] = [1024, 1, 1500, 37, 960, 4800, 7, 480];
+        const TONES: [u32; UL9_CHANNELS] = [440, 610, 870, 1130, 1490, 1970];
+
+        pub fn source() -> Vec<u8> {
+            (0..FRAMES)
+                .flat_map(|frame| {
+                    (0..UL9_CHANNELS).map(move |channel| {
+                        let time = frame as f64 / f64::from(UL9_RATE);
+                        let turn = std::f64::consts::TAU * time;
+                        let tone = (turn * f64::from(TONES[channel])).sin();
+                        let swell = 0.6 + 0.4 * (turn * 3.0).sin();
+                        let noise = sample(frame as u64, channel, false) / 16;
+                        (tone * swell * f64::from(1 << 29)) as i32 + noise
+                    })
+                })
+                .flat_map(i32::to_le_bytes)
+                .collect()
+        }
+
+        pub fn decimated(bytes: &[u8], channel: usize) -> Vec<i16> {
+            let input: Vec<f64> = bytes
+                .as_chunks::<SLOT_BYTES>()
+                .0
+                .iter()
+                .map(|frame| {
+                    let value = i32::from_le_bytes(frame.as_chunks::<4>().0[channel]);
+                    f64::from(value) / 2_147_483_648.0
+                })
+                .collect();
+            let mut output = Vec::new();
+            Decimator::to_voice(UL9_RATE)
+                .unwrap()
+                .process(&input, &mut output);
+            output.into_iter().map(|value| pcm(value as f32)).collect()
+        }
+
+        pub fn frames(samples: &[i16]) -> Vec<Vec<u8>> {
+            samples
+                .as_chunks::<FRAME_SAMPLES>()
+                .0
+                .iter()
+                .map(|frame| frame.iter().flat_map(|s| s.to_le_bytes()).collect())
+                .collect()
+        }
+
+        pub fn step_by(capture: &mut Capture, frames: u64) -> State {
+            let (block, captured) = capture.microphones.block_of(frames);
+            set(capture, captured.mono_ns);
+            capture.deliver(&Period::new(block).0, captured)
+        }
+
+        pub fn open_aligned(capture: &mut Capture) {
+            let limit = capture.microphones.frame() + 20 * HOLD;
+            while step_by(capture, STEP) != State::Open {
+                assert!(capture.microphones.frame() < limit);
+            }
+        }
+
+        fn set(capture: &Capture, now: u64) {
+            capture
+                .stepped
+                .as_ref()
+                .unwrap()
+                .store(now, Ordering::SeqCst);
+        }
+
+        pub fn deliver(capture: &mut Capture, bytes: &[u8]) -> State {
+            let frames = bytes.len().div_ceil(SLOT_BYTES) as u64;
+            capture.microphones.lose_frames(frames);
+            let mono_ns = capture
+                .microphones
+                .timebase()
+                .ns(capture.microphones.frame());
+            set(capture, mono_ns);
+            let captured = Captured {
+                mono_ns,
+                uncertainty_ns: 0,
+            };
+            capture.deliver(bytes, captured)
+        }
+
+        pub fn replay(capture: &mut Capture, mut bytes: &[u8]) -> usize {
+            let mut periods = 0;
+            for size in PERIODS.into_iter().cycle() {
+                if bytes.is_empty() {
+                    break;
+                }
+                let (period, rest) = bytes.split_at(bytes.len().min(size * SLOT_BYTES));
+                assert_eq!(deliver(capture, period), State::Open, "period {periods}");
+                bytes = rest;
+                periods += 1;
+            }
+            periods
+        }
+
+        pub fn skipped(capture: &Capture) -> usize {
+            let first = PERIODS[0];
+            let timebase = capture.microphones.timebase();
+            let now = capture.microphones.frame();
+            let since = timebase.ns(now + first as u64) - timebase.ns(now);
+            first / FACTOR + capture.tap.skipped_samples_since(since)
+        }
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_periods() {
+        let source = ul9::source();
+        assert_eq!(source.len(), ul9::BYTES);
+        let references: Vec<_> = (0..6).map(|c| ul9::decimated(&source, c)).collect();
+        for (channel, reference) in references.iter().enumerate() {
+            assert_eq!(reference.len(), ul9::FRAMES / ul9::FACTOR);
+            assert!(!references[..channel].contains(reference), "{channel}");
+        }
+        let reference = &references[0];
+
+        let returned = crate::encrypted_loop::ul9_roundtrip(&source);
+        assert_eq!(returned.len(), source.len());
+        let differs = source.iter().zip(&returned).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "first differing byte");
+
+        let Built {
+            voice, mut capture, ..
+        } = build(stepped(), &options(None)).unwrap();
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let mut client = connect(start(config));
+        subscribe_client(&mut client, 4);
+
+        ul9::open_aligned(&mut capture);
+        let skipped = ul9::skipped(&capture);
+        let offset = skipped - capture.input.reference_offset();
+        let wanted = ul9::frames(&reference[offset..]);
+        assert_eq!(wanted.len(), ul9::SENT);
+        let mut synthetic = Synthetic::new(ul9::SENT as u32);
+        let mut frame = [0; FRAME_BYTES];
+        while synthetic.read(&mut frame) == Supply::Frame {
+            assert!(!wanted.iter().any(|wanted| wanted == &frame));
+        }
+        let quietest = wanted.iter().map(|f| peak(&decoded(f))).min().unwrap();
+        assert!(quietest > 1000, "{quietest}");
+
+        let total = ul9::SENT * FRAME_SAMPLES;
+        voice.start(ul9::SENT as u32).unwrap();
+        let periods = ul9::replay(&mut capture, &returned);
+        let mut queued = ul9::FRAMES / ul9::FACTOR - skipped;
+        while queued < total {
+            assert_eq!(ul9::step_by(&mut capture, ul9::STEP), State::Open);
+            queued += ul9::STEP as usize / ul9::FACTOR;
+        }
+        assert_eq!(capture.tap.dropped(), 0);
+        accept(&mut client);
+        for (number, wanted) in wanted.iter().enumerate() {
+            let received = audio(&client.expect(AUDIO)).unwrap();
+            assert!(received == *wanted, "audio frame {number} differs");
+        }
+        assert_eq!(client.expect(AUDIO), [0x10, 1]);
+        end_run(&mut client);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.status().sent as usize, ul9::SENT);
+        assert_eq!(capture.tap.dropped(), (queued - total) as u64);
+        expect_silence(&mut client);
+
+        let mut aborted = Vec::new();
+        for fault in ["cut frame", "gap"] {
+            ul9::open_aligned(&mut capture);
+            assert_eq!(ul9::skipped(&capture), skipped, "{fault}");
+            let dropped = capture.tap.dropped();
+            voice.start(MAX_FRAMES).unwrap();
+            let run = voice.status().run;
+            let (before, after) = returned.split_at(returned.len() / 4 * 3);
+            ul9::replay(&mut capture, before);
+            let queued = before.len() / voice_input::FRAME_BYTES / ul9::FACTOR - skipped;
+            accept(&mut client);
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                received.push(audio(&client.expect(AUDIO)).unwrap());
+            }
+            let period = &after[..ul9::STEP as usize * voice_input::FRAME_BYTES];
+            let state = if fault == "gap" {
+                capture.microphones.lose_frames(LOST_FRAMES);
+                ul9::deliver(&mut capture, period)
+            } else {
+                ul9::deliver(&mut capture, &period[..period.len() - 1])
+            };
+            let reason = if fault == "gap" {
+                Reason::Gate(Closed::Unsynced)
+            } else {
+                Reason::Malformed
+            };
+            assert_eq!(state, State::Closed(reason), "{fault}");
+            assert_eq!(voice.status().mute, Mute::Unknown, "{fault}");
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                match kind {
+                    AUDIO => received.push(audio(&payload).expect("an abort has no end marker")),
+                    RUN_REQUEST => {
+                        assert!(payload.is_empty(), "{fault}");
+                        break;
+                    }
+                    other => panic!("{fault}: {other}"),
+                }
+            }
+            assert!(wanted.starts_with(&received), "{fault}");
+            let status = voice.status();
+            assert_eq!(
+                (status.run, status.sent as usize),
+                (run, received.len()),
+                "{fault}"
+            );
+            let lost = queued - received.len() * FRAME_SAMPLES;
+            assert!(lost > 0, "{fault}");
+            assert_eq!(capture.tap.dropped() - dropped, lost as u64, "{fault}");
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+            assert_eq!(voice.start(1), Err(Refused::MuteUnknown), "{fault}");
+            aborted.push(received.len());
+        }
+        println!(
+            "encrypted ul9 verified frames={} periods={periods} sent={} samples={total} offset={offset} quietest_peak={quietest} aborted_after={aborted:?}",
+            ul9::FRAMES,
+            ul9::SENT,
+        );
+    }
 }
