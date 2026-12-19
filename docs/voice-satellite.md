@@ -279,6 +279,22 @@ The check compares each 48 kHz mono sample at the simulated output at full volum
 
 On 2026-12-19 with Core 2026.12.2, both clock modes passed 130 checks each. Each local acknowledgement contained 76,487 samples and the remote reply contained 38,316. Replacing the spoken samples with equal-length silence in the test TTS failed the sample comparison for the remote lamp.
 
+### Wake phrase in a spoken reply
+
+Use the same agent and five clips as above. These modes turn on the local light, turn on the remote lamp and then turn off the local light.
+
+```sh
+for mode in wake-light-feedback:stepped wake-light-feedback; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
+done
+```
+
+For the remote lamp the test TTS inserts two seconds of silence, “Okay Nabu” and another two seconds of silence before the prepared response. Each 16 kHz sample of the phrase appears three times at 48 kHz. Once the output has played the phrase, the test takes every third sample from the capture and requires an exact match with the clip preloaded in the agent. It then plays that clip into the open simulated microphone while the reply continues.
+
+The microphone must advance through the entire phrase and the gate's retention interval before the response ends. Even a detection that the agent refuses counts as a failure. The test checks for extra capture starts, requests, transcripts and Assist runs through two seconds after playback. The next fresh wake phrase must still start the local off command. This tests a delayed copy at full volume. The software sink and microphone have no acoustic coupling.
+
+On 2026-12-19 both clock modes passed 145 checks each with Core 2026.12.2. The count includes microphone status polls and can vary with timing. A control build omitted the responding, playing and quiet checks in `Voice::listening` only. It detected the replayed phrase, then refused the request in `Voice::wake`. The test failed on that detection.
+
 ### A stalled connection with Home Assistant
 
 ```sh

@@ -63,6 +63,34 @@ def recognize(audio):
     return text if best >= 0.8 and best - other > 0.15 else None
 
 
+async def challenge(place):
+    agent = place.agent
+    begin = await place.playing("feedback", samples=2 * answers.RATE + len(word) // 2 * 3)
+    start = begin + 4 * answers.RATE
+    played = await place.player.capture.aread(start, start + 3 * len(word))
+    check(played[::3].tobytes() == word, "feedback: captured phrase matches the microphone clip")
+    await wired.until_open(agent)
+    mark = agent.mark()
+    await agent.command(f"say {len(clips)}")
+    first, end = await wired.logged(agent, mark, r"input: speaking from frame (\d+) to frame (\d+)")
+    check(end - first == len(word) // 2 * wired.chain.FACTOR, "feedback: full phrase scheduled")
+    target = end + wired.chain.retained(wired.chain.ASSUMED_LATENCY_MS)
+    async with asyncio.timeout(5):
+        while True:
+            status = agent.mark()
+            await agent.command("status")
+            [frame] = await wired.logged(agent, status, r"input: \d+ blocks of .* at frame (\d+)$")
+            if frame >= target:
+                break
+            await asyncio.sleep(min((target - frame) / wired.chain.RATE, 0.5))
+    check(not agent.since(mark, "input: closed") and not agent.since(mark, "input: rearming"),
+          "feedback: the microphone gate stays open throughout the challenge")
+    say(f"feedback frames {first}..{end}, retained through {target}, observed {frame}")
+    check(place.player.capture.size < begin + len(replies[REPLY]) and place.satellite.state == "responding",
+          "feedback: playback spans the word and microphone retention")
+    return mark
+
+
 def no_reply(place, label):
     check(not place.heard() and place.player.capture.size == place.size, f"{label}: no playback")
     check(len(answers.reports) == place.count, f"{label}: no finished message")
@@ -132,6 +160,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             await agent.wait_for(mark, 'wake: heard "Okay Nabu"')
             [started] = await wired.logged(agent, mark, r"input: started at frame (\d+)")
             await agent.wait_for(mark, " event run-end")
+            if args.feedback and text == REMOTE:
+                overlap = await challenge(place)
             await core.until(lambda: satellite.state == "idle", "satellite returns to idle")
             fresh = core.new_runs(hass, runs)
             check(len(fresh) == 1, "one Assist run")
@@ -172,6 +202,14 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                 check(satellite.states == answers.WHOLE, f"{text}: one complete satellite cycle")
                 check(len(place.heard()) == 1, f"{text}: one reply")
                 await place.exact(array.array("h", replies[phrase] if distant else chime), text)
+                if args.feedback and distant:
+                    await asyncio.sleep(2)
+                    check(not any(agent.since(overlap, token) for token in ("wake: heard", "input: started", " requested")),
+                          "feedback: no detection, capture or request during or after the reply")
+                    check(len(calls) == previous + 1 and len(core.new_runs(hass, runs)) == 1,
+                          "feedback: no extra transcription or pipeline")
+                    check(lamp.states == [STATE_ON] and remote.states == [STATE_ON],
+                          "feedback: both exposed lamps stay on")
         if args.answers:
             check(answers.reports == [True, True, True], "only successful commands report playback")
             check(remote.states == [STATE_ON], "the remote lamp turns on once")
@@ -192,7 +230,9 @@ if __name__ == "__main__":
     parser.add_argument("recordings", type=pathlib.Path)
     parser.add_argument("--source", choices=wired.CLOCKS, default="simulated-ul9")
     parser.add_argument("--answers", action="store_true")
+    parser.add_argument("--feedback", action="store_true")
     args = parser.parse_args()
+    args.answers = args.answers or args.feedback
     word = (args.recordings / "word.pcm").read_bytes()
     commands = {f"lights {name}": (args.recordings / f"{name}.pcm").read_bytes() for name in ("on", "off")}
     core.Agent.source = args.source
@@ -209,6 +249,10 @@ if __name__ == "__main__":
         ], timeout=10)
         if any(len(clip) % 2 or not any(clip) for clip in (chime, replies[REPLY])) or chime == replies[REPLY]:
             parser.error("expected a distinct non-silent S16_LE reply")
+        if args.feedback:
+            commands = {"lights on": commands["lights on"], REMOTE: commands[REMOTE], "lights off": commands["lights off"]}
+            phrase = np.frombuffer(word, dtype="<i2").repeat(3).tobytes()
+            replies[REPLY] = bytes(4 * answers.RATE) + phrase + bytes(4 * answers.RATE) + replies[REPLY]
         capture = answers.audio.Capture("/tmp/light-output")
         core.Agent.options += [
             "--output", "simulated", "--announce-capture", str(capture.path),
@@ -217,6 +261,8 @@ if __name__ == "__main__":
     on = commands["lights on"]
     unknown = np.frombuffer(on, dtype="<i2")[::-1].tobytes()
     clips = [on, *(word + bytes(2 * PAUSE) + audio for audio in (unknown, *commands.values()))]
+    if args.feedback:
+        clips.append(word)
     for i, audio in enumerate(clips):
         path = pathlib.Path(f"/tmp/light-{i}.pcm")
         path.write_bytes(audio)
