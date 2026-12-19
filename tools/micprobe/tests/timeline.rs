@@ -1,6 +1,6 @@
 mod common;
 
-use common::{at, at_rate, chunks};
+use common::{at, at_rate, chunks, open_at};
 use micprobe::frame::{Capture, FULL_SCALE, Layout, Sku};
 use micprobe::ident::Verdict;
 use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy};
@@ -14,6 +14,11 @@ const MS: usize = 96;
 
 fn tlv() -> Layout {
     Layout::ul9(Sku::Tlv320adc5140)
+}
+
+struct Released {
+    samples: Vec<usize>,
+    open_at_press: bool,
 }
 
 #[derive(Clone)]
@@ -48,7 +53,7 @@ impl Run {
         (self.muted.0..self.muted.1).contains(&wall)
     }
 
-    fn released(&self, mut delay: impl FnMut(usize) -> usize) -> Vec<usize> {
+    fn released(&self, mut delay: impl FnMut(usize) -> usize) -> Released {
         let mut gate = Gate::new(Policy::for_rate(self.rate), vec![0]);
         let mut pending: Vec<(usize, TimedReading)> = (self.phase..self.frames)
             .step_by(self.poll)
@@ -66,6 +71,7 @@ impl Run {
             .collect();
         let mut queue = ReadingQueue::new(64);
         let mut out = Vec::new();
+        let mut walls = Vec::new();
         let mut wall = 0;
         while wall < self.frames {
             let mut block = Vec::new();
@@ -77,6 +83,7 @@ impl Run {
                     xrun |= reported;
                 }
                 block.push(wall as i32 + 1);
+                walls.push(wall);
                 wall += 1;
             }
             if xrun {
@@ -110,11 +117,19 @@ impl Run {
                     .map(|&v| v as usize - 1),
             );
         }
-        out
+        let press = walls.partition_point(|&w| w < self.muted.0);
+        Released {
+            samples: out,
+            open_at_press: press < walls.len() && open_at(gate.events(), press as u64),
+        }
     }
 
-    fn leaked(&self, released: &[usize]) -> usize {
-        released.iter().filter(|&&s| self.is_muted(s)).count()
+    fn leaked(&self, released: &Released) -> usize {
+        released
+            .samples
+            .iter()
+            .filter(|&&s| self.is_muted(s))
+            .count()
     }
 }
 
@@ -156,8 +171,8 @@ fn r1_acquisition_stamps_release_nothing_captured_after_the_press() {
                     "poll {poll_ms} delay {delay_ms} phase {phase}"
                 );
                 assert_eq!(
-                    !released.is_empty(),
-                    must_release,
+                    (!released.samples.is_empty(), released.open_at_press),
+                    (must_release, must_release),
                     "poll {poll_ms} delay {delay_ms} phase {phase}"
                 );
             }
@@ -167,15 +182,21 @@ fn r1_acquisition_stamps_release_nothing_captured_after_the_press() {
 
 #[test]
 fn r1_a_queue_that_slows_down_around_the_press_does_not_leak() {
-    for delay_ms in [5, 10, 20, 40] {
-        for phase in 0..99 {
-            let run = Run {
-                phase: phase * MS,
-                ..Run::new(99)
-            };
-            let released = run.released(|t| if t < 1_100 * MS { 0 } else { delay_ms * MS });
-            assert!(released.len() > 100 * MS, "{}", released.len());
-            assert_eq!(run.leaked(&released), 0, "delay {delay_ms} phase {phase}");
+    for (slow_from, stays_open) in [(1_100, false), (1_200, true)] {
+        for delay_ms in [5, 10, 20, 40] {
+            for phase in 0..99 {
+                let run = Run {
+                    phase: phase * MS,
+                    ..Run::new(99)
+                };
+                let released = run.released(|t| if t < slow_from * MS { 0 } else { delay_ms * MS });
+                assert!(released.samples.len() > 100 * MS);
+                assert_eq!(run.leaked(&released), 0, "delay {delay_ms} phase {phase}");
+                assert_eq!(
+                    released.open_at_press, stays_open,
+                    "slow from {slow_from} delay {delay_ms} phase {phase}"
+                );
+            }
         }
     }
 }
@@ -184,25 +205,37 @@ fn r1_a_queue_that_slows_down_around_the_press_does_not_leak() {
 fn r1_random_timing_backlog_and_lost_frames_do_not_leak() {
     let mut rng = Rng::new(28);
     let mut below = |n: usize| ((rng.uniform() + 1.0) / 2.0 * n as f64) as usize;
-    let mut total = 0;
-    for case in 0..150 {
+    let (mut releasing, mut just_opened, mut closed) = (0, 0, 0);
+    for case in 0..900 {
         let press = 900 * MS + below(400 * MS);
         let loss = press - 120 * MS + below(240 * MS);
         let run = Run {
-            poll: 1 + below(99 * MS),
+            poll: 1 + below(if case % 2 == 0 { 99 } else { 25 } * MS),
             phase: below(50 * MS),
             latency: below(70 * MS + 1),
             backlog: below(60 * MS),
             muted: (press, press + 100 * MS + below(300 * MS)),
-            losses: vec![(loss, 1 + below(30 * MS), below(2) == 0)],
+            losses: match case % 3 {
+                0 => vec![],
+                1 => vec![(loss, 1 + below(5 * MS), false)],
+                _ => vec![(loss, 1 + below(30 * MS), below(2) == 0)],
+            },
             ..Run::new(99)
         };
         let jitter = 1 + below(40 * MS);
         let released = run.released(|_| below(jitter));
-        total += released.len();
         assert_eq!(run.leaked(&released), 0, "case {case}");
+        match (
+            released.open_at_press,
+            released.samples.iter().any(|&s| s < press),
+        ) {
+            (true, true) => releasing += 1,
+            (true, false) => just_opened += 1,
+            (false, _) => closed += 1,
+        }
     }
-    assert!(total > 0);
+    println!("releasing {releasing}, just opened {just_opened}, closed {closed}");
+    assert!(releasing >= 300, "{releasing} {just_opened} {closed}");
 }
 
 #[test]
@@ -221,7 +254,7 @@ fn r1_no_leak_at_44100() {
                 ..Run::new(50)
             };
             let released = run.released(|_| delay);
-            assert!(!released.is_empty());
+            assert!(released.open_at_press && !released.samples.is_empty());
             assert_eq!(run.leaked(&released), 0, "delay {delay} phase {phase}");
         }
     }

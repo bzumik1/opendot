@@ -1,6 +1,6 @@
 mod common;
 
-use common::{anchor_after, at, chunks, step};
+use common::{anchor_after, at, chunks, open_at, step};
 use micprobe::dropout::{SlotEvent, ZeroKind};
 use micprobe::frame::{Capture, FULL_SCALE, Layout, Sku};
 use micprobe::ident::Verdict;
@@ -77,7 +77,7 @@ fn leak_run(
     latency: usize,
     toggles: &[usize],
     frames: usize,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let truth = |i: usize| toggles.iter().filter(|&&t| t <= i).count() % 2 == 1;
     let mut g = Gate::new(p, vec![0]);
     let mut leaked = 0;
@@ -100,24 +100,29 @@ fn leak_run(
             }
         }
     }
-    (leaked, released)
+    let caught_open = toggles
+        .iter()
+        .step_by(2)
+        .filter(|&&press| press < frames && open_at(g.events(), press as u64))
+        .count();
+    (leaked, released, caught_open)
 }
 
 #[test]
 fn p1_retention_covers_reading_age_and_switch_latency() {
     let p = Policy::for_rate(96_000);
     assert_eq!(p.retention(), p.max_reading_age + p.assumed_switch_latency);
-    let (leaked, _) = leak_run(p, 18_240, 0, &[182_401], 3 * 96_000);
-    assert_eq!(leaked, 0);
+    let (leaked, _, caught_open) = leak_run(p, 18_240, 0, &[182_401], 3 * 96_000);
+    assert_eq!((leaked, caught_open), (0, 0));
     let worst_poll = p.max_reading_age - 3;
-    let (leaked, released) = leak_run(
+    let (leaked, released, caught_open) = leak_run(
         p,
         worst_poll,
         p.assumed_switch_latency,
         &[96_000 + 1, 150_000, 200_000 + 3],
         3 * 96_000,
     );
-    assert_eq!(leaked, 0);
+    assert_eq!((leaked, caught_open), (0, 2));
     assert!(released > 0);
 }
 
@@ -125,30 +130,39 @@ fn p1_retention_covers_reading_age_and_switch_latency() {
 fn p1_random_polls_and_latencies_within_the_assumption_never_leak() {
     let p = Policy::for_rate(96_000);
     let mut rng = Rng::new(2024);
-    for _ in 0..12 {
+    let mut presses_while_open = 0;
+    for _ in 0..24 {
         let poll = 1 + ((rng.uniform() + 1.0) / 2.0 * (p.max_reading_age - 1) as f64) as usize;
         let latency = ((rng.uniform() + 1.0) / 2.0 * p.assumed_switch_latency as f64) as usize;
         let mut toggles = Vec::new();
         let mut t = 0usize;
         while t < 4 * 96_000 {
-            t += 2_000 + ((rng.uniform() + 1.0) * 40_000.0) as usize;
+            let shortest = if toggles.len() % 2 == 1 {
+                poll + 1
+            } else {
+                2_000
+            };
+            t += shortest + ((rng.uniform() + 1.0) * 40_000.0) as usize;
             toggles.push(t);
         }
-        let (leaked, _) = leak_run(p, poll, latency, &toggles, 4 * 96_000);
+        let (leaked, _, caught_open) = leak_run(p, poll, latency, &toggles, 4 * 96_000);
         assert_eq!(leaked, 0, "poll {poll} latency {latency}");
+        presses_while_open += caught_open;
     }
+    assert!(presses_while_open >= 30, "{presses_while_open}");
 }
 
 #[test]
 fn p1_latency_beyond_the_assumption_is_outside_the_guarantee() {
     let p = Policy::for_rate(96_000);
-    let (leaked, _) = leak_run(
+    let (leaked, _, caught_open) = leak_run(
         p,
         p.max_reading_age - 3,
         p.assumed_switch_latency + 9_600,
         &[150_001],
         3 * 96_000,
     );
+    assert_eq!(caught_open, 1);
     assert!(leaked > 0);
 }
 

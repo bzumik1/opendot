@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use micprobe::frame::Capture;
-use micprobe::mute::{Gate, MuteReading};
+use micprobe::mute::{Event, Gate, MuteReading};
 use micprobe::timeline::{Anchor, TimedReading};
 
 pub fn sine(rate: u32, hz: f64, rms_dbfs: f64, frames: usize) -> Vec<f64> {
@@ -20,6 +20,18 @@ pub fn chunks(cap: &Capture, size: usize) -> Vec<Vec<Vec<i32>>> {
         f = end;
     }
     out
+}
+
+pub fn open_at(events: &[Event], frame: u64) -> bool {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match *e {
+            Event::Opened { frame: f } if f < frame => Some(true),
+            Event::Closed { frame: f, .. } if f < frame => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 pub fn at(frame: usize, reading: MuteReading) -> TimedReading {

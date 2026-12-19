@@ -52,6 +52,18 @@ impl Polarity {
             Polarity::SetMeansUnmuted => "set-is-unmuted",
         }
     }
+
+    pub fn reading(self, raw: bool) -> MuteReading {
+        match (self, raw) {
+            (Polarity::Unverified, _) => MuteReading::Unknown,
+            (Polarity::SetMeansMuted, true) | (Polarity::SetMeansUnmuted, false) => {
+                MuteReading::Muted
+            }
+            (Polarity::SetMeansMuted, false) | (Polarity::SetMeansUnmuted, true) => {
+                MuteReading::Unmuted
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +76,16 @@ pub enum Status {
     CapabilityFailed(io::ErrorKind),
     QueryFailed(io::ErrorKind),
     ShortBitmap,
+    ClockFailed(io::ErrorKind),
+    ReadFailed(io::ErrorKind),
+    PartialRead,
+    EventsLost,
+    EventFlood,
+    BadSequence,
+    BadTimestamp,
+    StateMismatch,
+    Verifying,
+    Changed,
 }
 
 impl Status {
@@ -77,6 +99,16 @@ impl Status {
             Status::CapabilityFailed(k) => format!("capability-failed:{k:?}"),
             Status::QueryFailed(k) => format!("query-failed:{k:?}"),
             Status::ShortBitmap => "short-bitmap".to_string(),
+            Status::ClockFailed(k) => format!("clock-failed:{k:?}"),
+            Status::ReadFailed(k) => format!("read-failed:{k:?}"),
+            Status::PartialRead => "partial-read".to_string(),
+            Status::EventsLost => "events-lost".to_string(),
+            Status::EventFlood => "event-flood".to_string(),
+            Status::BadSequence => "bad-sequence".to_string(),
+            Status::BadTimestamp => "bad-timestamp".to_string(),
+            Status::StateMismatch => "state-mismatch".to_string(),
+            Status::Verifying => "verifying".to_string(),
+            Status::Changed => "changed".to_string(),
         }
     }
 }
@@ -108,6 +140,32 @@ pub trait SwitchDevice {
 pub trait Opener {
     type Device: SwitchDevice;
     fn open(&mut self) -> io::Result<Self::Device>;
+}
+
+pub(crate) fn verify_mute_switch(dev: &mut impl SwitchDevice) -> Result<(), Status> {
+    let mut buf = [0u8; BITMAP_BYTES];
+    let n = dev
+        .event_types(&mut buf)
+        .map_err(|e| Status::CapabilityFailed(e.kind()))?;
+    if bit(&buf[..n.min(BITMAP_BYTES)], EV_SW) != Some(true) {
+        return Err(Status::NoSwitchEvents);
+    }
+    let mut buf = [0u8; BITMAP_BYTES];
+    let n = dev
+        .switch_codes(&mut buf)
+        .map_err(|e| Status::CapabilityFailed(e.kind()))?;
+    if bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE) != Some(true) {
+        return Err(Status::NoMuteSwitch);
+    }
+    Ok(())
+}
+
+pub(crate) fn query_mute_switch(dev: &mut impl SwitchDevice) -> Result<bool, Status> {
+    let mut buf = [0u8; BITMAP_BYTES];
+    let n = dev
+        .switch_state(&mut buf)
+        .map_err(|e| Status::QueryFailed(e.kind()))?;
+    bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE).ok_or(Status::ShortBitmap)
 }
 
 pub struct MuteSensor<O: Opener> {
@@ -149,20 +207,7 @@ impl<O: Opener> MuteSensor<O> {
             .open()
             .map_err(|e| Status::OpenFailed(e.kind()))?;
         self.opens += 1;
-        let mut buf = [0u8; BITMAP_BYTES];
-        let n = dev
-            .event_types(&mut buf)
-            .map_err(|e| Status::CapabilityFailed(e.kind()))?;
-        if bit(&buf[..n.min(BITMAP_BYTES)], EV_SW) != Some(true) {
-            return Err(Status::NoSwitchEvents);
-        }
-        let mut buf = [0u8; BITMAP_BYTES];
-        let n = dev
-            .switch_codes(&mut buf)
-            .map_err(|e| Status::CapabilityFailed(e.kind()))?;
-        if bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE) != Some(true) {
-            return Err(Status::NoMuteSwitch);
-        }
+        verify_mute_switch(&mut dev)?;
         self.name = dev.name().ok();
         self.device = Some(dev);
         Ok(())
@@ -186,31 +231,21 @@ impl<O: Opener> MuteSensor<O> {
         let Some(dev) = self.device.as_mut() else {
             return Sample::unknown(Status::NoMuteSwitch);
         };
-        let mut buf = [0u8; BITMAP_BYTES];
-        let raw = match dev.switch_state(&mut buf) {
-            Ok(n) => bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE),
-            Err(e) => {
+        let raw = match query_mute_switch(dev) {
+            Ok(raw) => raw,
+            Err(status) => {
                 self.device = None;
                 self.failures += 1;
-                return Sample::unknown(Status::QueryFailed(e.kind()));
+                return Sample::unknown(status);
             }
         };
-        let Some(raw) = raw else {
-            self.device = None;
-            self.failures += 1;
-            return Sample::unknown(Status::ShortBitmap);
-        };
-        let (reading, status) = match (self.polarity, raw) {
-            (Polarity::Unverified, _) => (MuteReading::Unknown, Status::PolarityUnverified),
-            (Polarity::SetMeansMuted, true) | (Polarity::SetMeansUnmuted, false) => {
-                (MuteReading::Muted, Status::Ok)
-            }
-            (Polarity::SetMeansMuted, false) | (Polarity::SetMeansUnmuted, true) => {
-                (MuteReading::Unmuted, Status::Ok)
-            }
+        let status = if self.polarity == Polarity::Unverified {
+            Status::PolarityUnverified
+        } else {
+            Status::Ok
         };
         Sample {
-            reading,
+            reading: self.polarity.reading(raw),
             raw: Some(raw),
             status,
         }
@@ -268,8 +303,8 @@ pub mod linux {
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::FileTypeExt;
-    use std::path::PathBuf;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
 
     #[cfg(target_env = "musl")]
     type Request = c_int;
@@ -285,6 +320,30 @@ pub mod linux {
     }
 
     impl Evdev {
+        pub(crate) fn open(path: &Path, flags: c_int) -> io::Result<Evdev> {
+            let file = File::options().read(true).custom_flags(flags).open(path)?;
+            if !file.metadata()?.file_type().is_char_device() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a character device",
+                ));
+            }
+            Ok(Evdev { file })
+        }
+
+        pub(crate) fn file(&self) -> &File {
+            &self.file
+        }
+
+        pub(crate) fn set_int(&mut self, request: u64, value: c_int) -> io::Result<()> {
+            let r = unsafe { ioctl(self.file.as_raw_fd(), request as Request, &raw const value) };
+            if r < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
         fn query(&mut self, request: u64, buf: &mut [u8]) -> io::Result<usize> {
             let r = unsafe {
                 ioctl(
@@ -330,14 +389,7 @@ pub mod linux {
         type Device = Evdev;
 
         fn open(&mut self) -> io::Result<Evdev> {
-            let file = File::open(&self.path)?;
-            if !file.metadata()?.file_type().is_char_device() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a character device",
-                ));
-            }
-            Ok(Evdev { file })
+            Evdev::open(&self.path, 0)
         }
     }
 }

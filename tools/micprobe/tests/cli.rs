@@ -129,6 +129,32 @@ fn mute_needs_an_explicit_input_and_valid_options() {
     let (ok, _, err) = mute(&["--input", "/x", "--samples", "0"]);
     assert!(!ok);
     assert!(err.contains("--samples"));
+    let (ok, _, err) = mute(&["--input", "/x", "--source", "maybe"]);
+    assert!(!ok);
+    assert!(err.contains("unknown source"));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn mute_events_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
+    let (ok, _, err) = mute(&["--source", "events"]);
+    assert!(!ok);
+    assert!(err.contains("explicit --input"));
+    for (input, status) in [
+        ("/nonexistent/event9", "open-failed:NotFound"),
+        ("/dev/null", "capability-failed"),
+    ] {
+        let (ok, out, _) = mute(&["--source", "events", "--input", input]);
+        assert!(ok);
+        assert!(
+            out.contains(&format!("readings=[Unknown] raw=none status={status}")),
+            "{out}"
+        );
+        assert!(out.contains("failures=1"), "{out}");
+    }
 }
 
 #[cfg(target_os = "linux")]

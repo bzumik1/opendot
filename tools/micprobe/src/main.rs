@@ -11,8 +11,9 @@ const USAGE: &str = "usage:
       reads raw S32_LE, 6 channels, 96 kHz from stdin, keeps it in memory only and prints statistics
   micprobe synth [--sku ...] [--scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic] [--seconds S]
       writes a synthetic raw S32_LE capture to stdout
-  micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--samples N] [--interval-ms M]
-      Linux only: reads SW_MUTE_DEVICE with EVIOCGSW from that input, read-only; opens no PCM";
+  micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--source poll|events] [--samples N] [--interval-ms M]
+      Linux only: reads SW_MUTE_DEVICE from that input, read-only; opens no PCM
+      poll asks for the state with EVIOCGSW; events also drains the input's event queue (x86_64 and aarch64)";
 
 struct Args {
     sku: Sku,
@@ -25,6 +26,7 @@ struct Args {
     polarity: Polarity,
     samples: u32,
     interval_ms: u64,
+    events: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -39,6 +41,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         polarity: Polarity::Unverified,
         samples: 1,
         interval_ms: 100,
+        events: false,
     };
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -58,6 +61,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--polarity" => {
                 a.polarity =
                     Polarity::parse(&value).ok_or_else(|| format!("unknown polarity {value}"))?
+            }
+            "--source" => {
+                a.events = match value.as_str() {
+                    "poll" => false,
+                    "events" => true,
+                    _ => return Err(format!("unknown source {value}")),
+                }
             }
             "--samples" => a.samples = value.parse().map_err(|_| "bad --samples")?,
             "--interval-ms" => a.interval_ms = value.parse().map_err(|_| "bad --interval-ms")?,
@@ -128,6 +138,7 @@ fn run() -> Result<(), Failure> {
                 .write_all(&render(&scene).capture.to_s32le())
                 .map_err(|e| e.to_string())?)
         }
+        "mute" if args.events => Ok(mute_events(&args)?),
         "mute" => Ok(mute(&args)?),
         _ => Err(USAGE.into()),
     }
@@ -164,6 +175,61 @@ fn mute(args: &Args) -> Result<(), String> {
 fn mute(args: &Args) -> Result<(), String> {
     let _ = (&args.input, args.polarity, args.samples, args.interval_ms);
     Err("mute reads evdev and needs Linux".to_string())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn mute_events(args: &Args) -> Result<(), String> {
+    use micprobe::mute_events::{MuteEvents, linux};
+    let input = args
+        .input
+        .as_ref()
+        .ok_or("mute needs an explicit --input /dev/input/eventN")?;
+    linux::monotonic_ns().map_err(|e| e.to_string())?;
+    let opener = linux::EvdevPairOpener { path: input.into() };
+    let mut sensor = MuteEvents::new(opener, args.polarity);
+    println!(
+        "input={input} polarity={} source=events",
+        args.polarity.name()
+    );
+    for n in 0..args.samples {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
+        }
+        let mut clock = Ok(0);
+        let p = sensor.poll(|| {
+            clock = linux::monotonic_ns();
+            *clock.as_ref().unwrap_or(&0)
+        });
+        let now = clock.map_err(|e| e.to_string())?;
+        for e in &p.edges {
+            println!(
+                "edge sample={n} raw={} age_us={}",
+                u8::from(e.raw),
+                now.saturating_sub(e.at_ns) / 1_000
+            );
+        }
+        println!(
+            "sample={n} readings={:?} raw={} status={} name={}",
+            p.readings.iter().map(|r| r.reading).collect::<Vec<_>>(),
+            p.raw
+                .map_or("none".to_string(), |r| u8::from(r).to_string()),
+            p.status.name(),
+            sensor.device_name().unwrap_or("none")
+        );
+    }
+    println!("opens={} failures={}", sensor.opens(), sensor.failures());
+    Ok(())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn mute_events(_: &Args) -> Result<(), String> {
+    Err("mute --source events reads evdev and needs Linux on x86_64 or aarch64".to_string())
 }
 
 fn main() -> ExitCode {
