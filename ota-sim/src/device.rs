@@ -644,15 +644,27 @@ impl Device {
             return Err("approval-drops-the-running-build".into());
         }
         let other = self.boot.slot.other();
-        let bootable = Snapshot::load(&mut self.store)
-            .newest()
-            .is_none_or(|r| r.is_bootable(other));
-        if bootable
-            && let Ok(pair) = self.volumes.read_back(other)
-            && held.builds.holds(&pair)
-            && !offered.builds.holds(&pair)
-        {
-            return Err("approval-drops-the-retained-build".into());
+        let snapshot = Snapshot::load(&mut self.store);
+        let removes_build = held
+            .builds
+            .iter()
+            .any(|b| !offered.builds.holds(&b.package));
+        if removes_build {
+            if !snapshot.consistent() {
+                return Err("approval-retained-unknown".into());
+            }
+            if snapshot.newest().is_none_or(|r| r.is_bootable(other)) {
+                let pair = self
+                    .volumes
+                    .read_back(other)
+                    .map_err(|_| "approval-retained-unknown")?;
+                if !held.builds.holds(&pair) {
+                    return Err("approval-retained-unknown".into());
+                }
+                if !offered.builds.holds(&pair) {
+                    return Err("approval-drops-the-retained-build".into());
+                }
+            }
         }
         transfer.reached("approval-checked");
         let new = files::stage(&path, list).map_err(not_stored)?;

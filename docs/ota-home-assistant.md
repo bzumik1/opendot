@@ -103,6 +103,7 @@ The controller reads the list from `approved` in its state directory and passes 
 | Its sequence is not lower than that of the stored list | `approval-older` |
 | With the same sequence it is the same file | `approval-conflicts` |
 | It still has the running build | `approval-drops-the-running-build` |
+| Before dropping any previously approved package, both record copies agree and any bootable alternate pair is readable and recognized | `approval-retained-unknown` |
 | It still has the build in the other slot, if a rollback could start it | `approval-drops-the-retained-build` |
 | It could be written | `approval-not-stored` |
 

@@ -793,6 +793,25 @@ fn one_transfer_and_one_process_at_a_time_hold_a_device() {
 }
 
 #[test]
+fn an_unreadable_retained_pair_cannot_lose_its_approval() {
+    let b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    let held = b.held("one");
+    let next = b.list(2, &["1.1", "1.2"]);
+    for part in Part::ALL {
+        let path = b.dir.join("one/volumes").join(part.volume(Slot::A));
+        let hidden = path.with_extension("hidden");
+        fs::rename(&path, &hidden).unwrap();
+        let reply = b.offer(&next);
+        fs::rename(&hidden, &path).unwrap();
+        assert_eq!(reply.as_deref(), Some("refused approval-retained-unknown"));
+        assert_eq!(b.held("one"), held);
+    }
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
+}
+
+#[test]
 fn a_damaged_retained_build_is_not_rolled_back_to() {
     let b = Bench::new(&["one"]);
     assert_eq!(b.install("one", "1.1"), None);
