@@ -1,3 +1,6 @@
+#[path = "ul9_status.rs"]
+mod status;
+
 use super::require_guest;
 use std::{
     ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
@@ -41,12 +44,16 @@ unsafe extern "C" {
     fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
 }
 
-struct Reader(*mut c_void);
+struct Reader {
+    pcm: *mut c_void,
+    monitor: status::Monitor,
+    failed: Option<i32>,
+}
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { snd_pcm_close(self.0) };
+        if !self.pcm.is_null() {
+            unsafe { snd_pcm_close(self.pcm) };
         }
     }
 }
@@ -64,12 +71,17 @@ impl Reader {
             let path = format!("/proc/asound/card0/{sub}/sub0/status");
             assert_eq!(fs::read_to_string(path).unwrap().trim(), "closed");
         }
+        let monitor = status::Monitor::new();
         let mut handle = ptr::null_mut();
         assert_eq!(
             unsafe { snd_pcm_open(&raw mut handle, c"hw:0,1,0".as_ptr(), CAPTURE, NONBLOCK) },
             0
         );
-        let reader = Self(handle);
+        let reader = Self {
+            pcm: handle,
+            monitor,
+            failed: None,
+        };
         assert_eq!(unsafe { snd_pcm_type(handle) }, 0);
         assert_eq!(
             unsafe { snd_pcm_set_params(handle, S32_LE, INTERLEAVED, 6, 96000, 0, 80000) },
@@ -86,6 +98,7 @@ impl Reader {
         ] {
             assert!(params.lines().any(|line| line == field), "{params}");
         }
+        status::configure(handle);
         assert_eq!(unsafe { snd_pcm_start(handle) }, 0);
         reader
     }
@@ -93,39 +106,63 @@ impl Reader {
     fn period(&mut self, bytes: &mut [u8]) -> Result<(), i32> {
         assert_eq!(bytes.len(), BYTES);
         bytes.fill(0);
-        let ready = unsafe { snd_pcm_wait(self.0, 500) };
+        if let Some(code) = self.failed {
+            return Err(code);
+        }
+        let result = self.read_period(bytes);
+        if let Err(code) = result {
+            self.failed = Some(code);
+            bytes.fill(0);
+        }
+        result
+    }
+
+    fn read_period(&mut self, bytes: &mut [u8]) -> Result<(), i32> {
+        let ready = unsafe { snd_pcm_wait(self.pcm, 500) };
         if ready != 1 {
             return Err(ready);
         }
-        let read = unsafe { snd_pcm_readi(self.0, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) };
+        self.monitor.check(self.pcm)?;
+        let read = unsafe { snd_pcm_readi(self.pcm, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) };
         if read != PERIOD as c_long {
-            bytes.fill(0);
             return Err(read as i32);
         }
         Ok(())
     }
 
     fn close(mut self) {
-        let handle = std::mem::replace(&mut self.0, ptr::null_mut());
+        let handle = std::mem::replace(&mut self.pcm, ptr::null_mut());
         let stopped = unsafe { snd_pcm_drop(handle) };
         let closed = unsafe { snd_pcm_close(handle) };
         assert_eq!((stopped, closed), (0, 0));
+        self.monitor.report();
     }
 }
 
 pub(crate) fn roundtrip(source: &[u8]) -> Vec<u8> {
     let mut clip = Vec::with_capacity(source.len());
-    stream(source, false, |part| clip.extend_from_slice(part.unwrap())).unwrap();
+    stream(source, None, |part| clip.extend_from_slice(part.unwrap())).unwrap();
     clip
 }
 
-pub(crate) fn overrun(source: &[u8], deliver: impl FnMut(Result<&[u8], i32>)) -> Result<(), i32> {
-    stream(source, true, deliver)
+fn skip_period(reader: &Reader, bytes: &mut [u8]) {
+    assert_eq!(bytes.len(), BYTES);
+    assert_eq!(unsafe { snd_pcm_wait(reader.pcm, 500) }, 1);
+    assert_eq!(
+        unsafe { snd_pcm_readi(reader.pcm, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) },
+        PERIOD as c_long
+    );
 }
 
-fn stream(
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Interruption {
+    Overrun,
+    Missed,
+}
+
+pub(crate) fn stream(
     source: &[u8],
-    stall: bool,
+    interruption: Option<Interruption>,
     mut deliver: impl FnMut(Result<&[u8], i32>),
 ) -> Result<(), i32> {
     assert_eq!(source.len(), 96000 * FRAME);
@@ -197,14 +234,17 @@ fn stream(
                     assert!(*frame == [0; FRAME]);
                 }
             }
-            if stall
+            if interruption.is_some()
                 && offset.is_some_and(|first| frames >= first + 2 * PERIOD + source.len() / FRAME)
             {
                 break;
             }
         }
-        let result = if stall {
-            thread::sleep(Duration::from_millis(160));
+        let result = if let Some(action) = interruption {
+            match action {
+                Interruption::Overrun => thread::sleep(Duration::from_millis(160)),
+                Interruption::Missed => skip_period(&reader, &mut buffer),
+            }
             buffer.fill(0x55);
             let result = reader
                 .period(&mut buffer)
@@ -252,4 +292,35 @@ fn six_channel_order() {
         .collect();
     let captured = super::ul9_roundtrip(&bytes);
     assert!(captured == bytes);
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn delayed_capture() {
+    let mut reader = Reader::open();
+    let mut bytes = vec![0; BYTES];
+    reader.period(&mut bytes).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    for _ in 0..5 {
+        reader.period(&mut bytes).unwrap();
+    }
+    assert!(reader.monitor.peak >= 2 * PERIOD as u64);
+    assert_eq!(reader.monitor.count, 6);
+    reader.close();
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn missed_period() {
+    let mut reader = Reader::open();
+    let mut bytes = vec![0; BYTES];
+    reader.period(&mut bytes).unwrap();
+    skip_period(&reader, &mut bytes);
+    for _ in 0..2 {
+        bytes.fill(0x55);
+        assert_eq!(reader.period(&mut bytes), Err(-libc::ESTALE));
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+    assert_eq!(reader.monitor.count, 1);
+    reader.close();
 }

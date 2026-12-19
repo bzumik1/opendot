@@ -269,16 +269,21 @@ The opt-in agent tests use a virtual ALSA card and generated audio. The guest ha
 
 The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, waits up to 500 ms per period and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
 
+Before each read the lab checks the ALSA running state and reads the monotonic trigger and status times. It compares elapsed time with the sum of frames already read and frames available, divided by 96000. This counts queued frames even when the reader falls behind. Status age, absolute timing error and the change in timing error each have a 5 ms limit. The reader clears the destination on failure and refuses subsequent reads. This check measures PCM continuity. It cannot establish when an ADC sampled the audio. The gate still receives simulated capture timestamps.
+
 | Test | Evidence |
 | --- | --- |
+| `delayed_capture` | After a 50 ms delay the reader catches up with at least two periods queued. Six reads succeed. |
+| `missed_period` | A separate read consumes one period outside the tracker. The next two calls return ESTALE and clear the buffer. |
+| `encrypted_ul9_missed_period` | After the payload, a separate read consumes one period while the voice session is streaming. The next check detects the jump. The test passes the fault to the input, verifies the client received only a matching prefix without an end marker and checks that unknown mute blocks a restart. |
 | `six_channel_order` | All 2304000 bytes of a one-second counter pattern agree, including low bits and slot order. |
 | `capture_overrun` | A 300 ms pause produces EPIPE. The failed read returns a cleared buffer. |
 | `encrypted_ul9_overrun` | The agent processes blocks during capture. A separate client receives audio and answers pings. A 160 ms pause after the payload produces EPIPE while the session is streaming. The test passes the fault to the same capture handler as the console xrun. The input closes, the run aborts without an end marker and the next start is refused with unknown mute state. All received frames match the separately decimated first channel. |
 | `encrypted_ul9_periods` | A one-second capture of six distinct signals is replayed through 86 uneven periods. The client receives 31 full frames and an end marker. The 15872 samples match the first channel after the 120-sample offset. Eight samples remain short of another frame. Separate replays with a cut frame and a 4800-frame gap abort the run and discard queued audio. |
 
-Three boots passed all four tests. Both PCM substreams were closed after each test. In the overrun case the agent had sent 19 frames by the last payload block and the client received 20 before the abort. An earlier test allowed the client to time out first. The current test checks the phase immediately before handling the error. The replay uses the same decimator implementation for the reference and the pipeline. The separate Python comparison above checks the filter independently.
+Three boots passed all seven tests. Both missed-period checks detected a timing step on each boot. The largest absolute timing error among accepted observations was 3791904 ns. Both PCM substreams were closed after each test. In the overrun case the agent had sent 19 or 20 frames by the last payload block and the client received 20 before the abort. An earlier test allowed the client to time out first. The current test checks the phase immediately before handling the error. The replay uses the same decimator implementation for the reference and the pipeline. The separate Python comparison above checks the filter independently.
 
-The test executable SHA-256 was `48410bff748d8e7d4ac4657c0c1df2634a1548b77d1f97df53437bf5dbcd2963`. The [diagnostic player kernel](player-loop.md) was `c387ac529ff20a9f57f6db7d6a0414869b452e56c2bf952a462755e5fbf97cbd`. Missing and duplicate UL9 opt-ins both failed before opening capture.
+The test executable SHA-256 was `3dd22dd6b9995226cac156ab2100d0a57b0667027fd66086e822396b5f396fa7`. The [diagnostic player kernel](player-loop.md) was `c387ac529ff20a9f57f6db7d6a0414869b452e56c2bf952a462755e5fbf97cbd`. Missing and duplicate UL9 opt-ins both failed before opening capture.
 
 ### Replay in the disposable guest
 
@@ -295,8 +300,10 @@ Copy the reported test executable to the disposable guest as `/test-agent`. Insi
 
 ```sh
 set -eu
-for t in encrypted_loop::ul9::capture_overrun encrypted_loop::ul9::six_channel_order \
-    voice_input::tests::encrypted_ul9_overrun voice_input::tests::encrypted_ul9_periods
+for t in encrypted_loop::ul9::delayed_capture encrypted_loop::ul9::missed_period \
+    encrypted_loop::ul9::capture_overrun encrypted_loop::ul9::six_channel_order \
+    voice_input::tests::encrypted_ul9_overrun voice_input::tests::encrypted_ul9_missed_period \
+    voice_input::tests::encrypted_ul9_periods
 do
     /test-agent --exact "$t" --ignored --nocapture --test-threads=1 >/tmp/report 2>&1 || { cat /tmp/report; exit 1; }
     cat /tmp/report

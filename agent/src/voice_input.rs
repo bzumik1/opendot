@@ -672,6 +672,23 @@ mod tests {
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_overrun() {
+        interrupted_ul9(crate::encrypted_loop::Interruption::Overrun);
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_missed_period() {
+        interrupted_ul9(crate::encrypted_loop::Interruption::Missed);
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    fn interrupted_ul9(action: crate::encrypted_loop::Interruption) {
+        use crate::encrypted_loop::Interruption;
+        let (code, reason) = match action {
+            Interruption::Overrun => (-libc::EPIPE, Closed::Xrun),
+            Interruption::Missed => (-libc::ESTALE, Closed::Fault),
+        };
         let Built {
             voice, mut capture, ..
         } = build(stepped(), &options(None)).unwrap();
@@ -690,7 +707,9 @@ mod tests {
             loop {
                 let (kind, payload) = client.receive().unwrap();
                 match kind {
-                    AUDIO => received.push(audio(&payload).expect("an overrun has no end marker")),
+                    AUDIO => {
+                        received.push(audio(&payload).expect("an aborted run has no end marker"))
+                    }
                     RUN_REQUEST => {
                         assert!(payload.is_empty());
                         break;
@@ -701,25 +720,31 @@ mod tests {
             (client, received)
         });
         let mut live = 0;
-        let result = crate::encrypted_loop::ul9_overrun(&source, |period| match period {
-            Ok(part) => {
-                assert_eq!(ul9::deliver(&mut capture, part), State::Open);
-                live = voice.status().sent;
-            }
-            Err(error) => {
-                let before = voice.status();
-                capture.xrun();
-                assert_eq!(error, -libc::EPIPE);
-                assert_eq!(before.phase, "streaming");
-                assert_eq!(before.mute, Mute::Off);
-            }
-        });
-        assert_eq!(result, Err(-libc::EPIPE));
+        let result =
+            crate::encrypted_loop::ul9_stream(&source, Some(action), |period| match period {
+                Ok(part) => {
+                    assert_eq!(ul9::deliver(&mut capture, part), State::Open);
+                    live = voice.status().sent;
+                }
+                Err(error) => {
+                    let before = voice.status();
+                    if error == -libc::EPIPE {
+                        capture.xrun();
+                    } else {
+                        let state = capture.input.fault();
+                        if let Some(listener) = &mut capture.listener {
+                            listener.clear();
+                        }
+                        capture.seen = capture.follow(capture.seen, state);
+                    }
+                    assert_eq!(error, code);
+                    assert_eq!(before.phase, "streaming");
+                    assert_eq!(before.mute, Mute::Off);
+                }
+            });
+        assert_eq!(result, Err(code));
         assert!(live >= 10, "only {live} frames sent during capture");
-        assert_eq!(
-            capture.input.state(),
-            State::Closed(Reason::Gate(Closed::Xrun))
-        );
+        assert_eq!(capture.input.state(), State::Closed(Reason::Gate(reason)));
         assert_eq!(voice.status().mute, Mute::Unknown);
         let (mut client, frames) = peer.join().unwrap();
         let received = frames.len();
@@ -733,7 +758,7 @@ mod tests {
         wait_phase(&voice, "idle");
         assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
         assert!(capture.tap.start(1).is_none());
-        println!("UL9 overrun closed input live={live} received={received}");
+        println!("UL9 {action:?} closed input live={live} received={received}");
     }
 
     #[test]
