@@ -4,7 +4,7 @@ set -eu
 image=sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
 
 if [ $# -lt 2 ] || [ $# -gt 3 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
-	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR [checks|rounds|all]" >&2
+	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR [checks|outages|rounds|all]" >&2
 	exit 2
 fi
 controller=$(realpath "$1")
