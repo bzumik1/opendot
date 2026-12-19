@@ -17,7 +17,10 @@ use std::{
 pub const LIST_ENTITIES_RESPONSE: u32 = 63;
 pub const STATE_RESPONSE: u32 = 64;
 pub const COMMAND_REQUEST: u32 = 65;
+pub const LIST_PROBLEM_RESPONSE: u32 = 12;
+pub const PROBLEM_STATE_RESPONSE: u32 = 21;
 pub const OBJECT_ID: &str = "announcer";
+pub const PROBLEM_OBJECT_ID: &str = "output_problem";
 pub const STEP: u8 = 5;
 
 const FEATURE_VOLUME_SET: u64 = 1 << 2;
@@ -38,6 +41,7 @@ const COMMAND_MUTE: u64 = 3;
 const COMMAND_UNMUTE: u64 = 4;
 const COMMAND_VOLUME_UP: u64 = 6;
 const COMMAND_VOLUME_DOWN: u64 = 7;
+const CATEGORY_DIAGNOSTIC: u64 = 2;
 const FIRST_PERCENT: u8 = 50;
 const PREFIX: &str = "output";
 const COMMANDS: &str =
@@ -91,6 +95,7 @@ struct Inner {
     revision: u64,
     playing: bool,
     reports: u64,
+    failed: bool,
     next_id: u64,
     listeners: Vec<(u64, UnixStream)>,
 }
@@ -113,6 +118,7 @@ impl Default for Output {
                 revision: 0,
                 playing: false,
                 reports: 0,
+                failed: false,
                 next_id: 0,
                 listeners: Vec::new(),
             }),
@@ -124,6 +130,10 @@ impl Default for Output {
 impl Inner {
     fn report(&mut self) {
         self.reports += 1;
+        self.wake();
+    }
+
+    fn wake(&self) {
         for (_, waker) in &self.listeners {
             let _ = (&*waker).write(&[0]);
         }
@@ -185,6 +195,15 @@ impl Output {
         }
     }
 
+    #[cfg(any(test, feature = "announce"))]
+    pub fn fail(&self) {
+        let mut inner = self.lock();
+        if !inner.failed {
+            inner.failed = true;
+            inner.wake();
+        }
+    }
+
     #[cfg(all(test, feature = "announce"))]
     pub fn playing(&self) -> bool {
         self.lock().playing
@@ -206,6 +225,7 @@ impl Output {
             clock: None,
             subscribed: false,
             reported: None,
+            problem_reported: None,
         })
     }
 }
@@ -320,12 +340,23 @@ pub struct Link<'a> {
     pub clock: Option<Arc<Clock>>,
     subscribed: bool,
     reported: Option<u64>,
+    problem_reported: Option<bool>,
 }
 
 impl Link<'_> {
     pub fn subscribe(&mut self) {
         self.subscribed = true;
         self.reported = None;
+        self.problem_reported = None;
+    }
+
+    pub fn pending_problem(&self) -> Option<bool> {
+        let failed = self.output.lock().failed;
+        (self.subscribed && self.problem_reported != Some(failed)).then_some(failed)
+    }
+
+    pub fn problem_reported(&mut self, failed: bool) {
+        self.problem_reported = Some(failed);
     }
 
     pub fn pending(&self) -> Option<(u64, Report)> {
@@ -432,6 +463,23 @@ pub fn state(key: u32, Report { level, playing }: Report) -> Vec<u8> {
         .into_bytes()
 }
 
+pub fn problem_entity(key: u32) -> Vec<u8> {
+    Message::default()
+        .string(1, PROBLEM_OBJECT_ID)
+        .fixed32(2, key)
+        .string(3, "Output problem")
+        .string(5, "problem")
+        .uint(9, CATEGORY_DIAGNOSTIC)
+        .into_bytes()
+}
+
+pub fn problem_state(key: u32, failed: bool) -> Vec<u8> {
+    Message::default()
+        .fixed32(1, key)
+        .bool(2, failed)
+        .into_bytes()
+}
+
 fn command(output: &Arc<Output>, words: &[&str]) {
     let by = "the console";
     match *words {
@@ -477,9 +525,9 @@ mod tests {
     use super::*;
     use crate::api::{
         fnv1_hash,
-        tests::{KEY, NoiseClient, noise_config, start},
+        tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
     };
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, sync::atomic::AtomicUsize};
 
     const HELLO: u16 = 1;
     const PING: u16 = 7;
@@ -541,6 +589,32 @@ mod tests {
         kinds.sort();
         assert_eq!(kinds[0].0, UPTIME);
         assert_eq!(kinds[1], (STATE_RESPONSE, state(key(), expected)));
+        client
+    }
+
+    fn serve_player() -> (Arc<Output>, SocketAddr, Arc<AtomicUsize>) {
+        let output = Arc::new(Output::default());
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::new(Calls::default()));
+        let (addr, clients) = start_counted(config);
+        (output, addr, clients)
+    }
+
+    fn problem(failed: bool) -> (u32, Vec<u8>) {
+        let state = problem_state(fnv1_hash(PROBLEM_OBJECT_ID), failed);
+        (PROBLEM_STATE_RESPONSE, state)
+    }
+
+    fn subscribed_player(addr: SocketAddr, failed: bool) -> NoiseClient {
+        let mut client = connect(addr);
+        client.send(SUBSCRIBE, &[]);
+        client.expect(UPTIME);
+        assert_eq!(client.receive().unwrap(), problem(failed));
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state(key(), level(50, false))
+        );
         client
     }
 
@@ -848,13 +922,96 @@ mod tests {
     }
 
     #[test]
+    fn the_problem_messages_are_those_of_esphome() {
+        assert_eq!(problem_state(0x0403_0201, false), [0x0d, 1, 2, 3, 4]);
+        assert_eq!(
+            problem_state(0x0403_0201, true),
+            [0x0d, 1, 2, 3, 4, 0x10, 1]
+        );
+        let entity = problem_entity(0x0403_0201);
+        let fields: Result<Vec<_>, _> = Fields::new(&entity).collect();
+        assert_eq!(
+            fields.unwrap(),
+            [
+                (1, Value::Bytes(b"output_problem")),
+                (2, Value::Fixed32(0x0403_0201)),
+                (3, Value::Bytes(b"Output problem")),
+                (5, Value::Bytes(b"problem")),
+                (9, Value::Varint(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_problem_is_listed_once_next_to_a_player() {
+        let (_, addr, _) = serve_player();
+        let mut client = connect(addr);
+        client.send(LIST, &[]);
+        client.expect(SENSOR);
+        assert_eq!(client.expect(LIST_ENTITIES_RESPONSE), entity(key(), true));
+        assert_eq!(
+            client.expect(LIST_PROBLEM_RESPONSE),
+            problem_entity(fnv1_hash(PROBLEM_OBJECT_ID))
+        );
+        client.expect(DONE);
+    }
+
+    #[test]
+    fn an_output_without_a_player_never_reports_a_problem() {
+        let (output, addr) = serve();
+        let mut client = subscribed(addr, level(50, false));
+        output.fail();
+        sync(&mut client);
+        output.set_percent(20, "test");
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state(key(), level(20, false))
+        );
+        sync(&mut client);
+        let mut client = subscribed(addr, level(20, false));
+        sync(&mut client);
+    }
+
+    #[test]
+    fn a_failure_reaches_every_subscriber_once_and_stays() {
+        let (output, addr, slots) = serve_player();
+        let mut clients: Vec<_> = (0..3).map(|_| subscribed_player(addr, false)).collect();
+        let mut silent = connect(addr);
+        output.fail();
+        for client in &mut clients {
+            assert_eq!(client.receive().unwrap(), problem(true));
+        }
+        output.fail();
+        for client in clients.iter_mut().chain([&mut silent]) {
+            sync(client);
+        }
+        output.set_percent(20, "test");
+        for client in &mut clients {
+            assert_eq!(
+                client.expect(STATE_RESPONSE),
+                state(key(), level(20, false))
+            );
+            sync(client);
+        }
+        output.set_percent(50, "test");
+        drop((clients, silent));
+        wait_for_free_slots(&slots);
+        let mut client = subscribed_player(addr, true);
+        client.send(SUBSCRIBE, &[]);
+        client.expect(UPTIME);
+        assert_eq!(client.receive().unwrap(), problem(true));
+        client.expect(STATE_RESPONSE);
+        sync(&mut client);
+    }
+
+    #[test]
     fn announcements_and_stop_reach_the_player() {
         let calls = Arc::new(Calls::default());
         let output = Arc::new(Output::default());
         let mut config = noise_config();
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&calls) as Arc<dyn Playback>);
-        let mut client = subscribed(start(config), level(50, false));
+        let mut client = subscribed_player(start(config), false);
         let idle = state(key(), level(50, false));
         let encoded_by_aioesphomeapi = [
             13, 122, 76, 220, 29, 48, 1, 58, 36, 104, 116, 116, 112, 58, 47, 47, 49, 50, 55, 46,
