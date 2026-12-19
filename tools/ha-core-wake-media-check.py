@@ -220,7 +220,7 @@ async def scenario(arguments, spoken, hass, binary, key_file, key, wrong_key):
         paths = []
         for name, data in spoken.items():
             path = directory / f"{name}.pcm"
-            path.write_bytes(data)
+            await asyncio.to_thread(path.write_bytes, data)
             paths += ["--simulated-speech", str(path)]
         core.Agent.source = arguments.source
         core.Agent.options = [
