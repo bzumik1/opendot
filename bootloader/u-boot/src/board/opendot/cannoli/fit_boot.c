@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/libfdt.h>
 #include <linux/string.h>
+#include <u-boot/sha256.h>
 
 #include "fit_boot.h"
 #include "opendot_fit.h"
@@ -34,12 +35,14 @@ struct od_fit_choice {
 	struct od_fit_part fdt;
 	struct od_fit_part ramdisk;
 	u64 image_size;
+	ulong total;
 };
 
 static struct od_fit_choice od_choice;
 static ulong od_choice_addr;
 static ulong od_choice_size;
 static bool od_choice_booting;
+static u8 od_choice_sha256[SHA256_SUM_LEN];
 
 static bool od_fit_key_required(void)
 {
@@ -80,6 +83,22 @@ static bool od_fit_in_ram(u64 from, u64 to)
 {
 	return od_range_inside(from, to - from, gd->ram_base,
 			       (u64)gd->ram_base + gd->ram_size);
+}
+
+static int od_fit_embedded(const void *fit)
+{
+	int images = fdt_path_offset(fit, FIT_IMAGES_PATH);
+	int node;
+
+	if (images < 0)
+		return -ENOEXEC;
+
+	fdt_for_each_subnode(node, fit, images)
+		if (fdt_getprop(fit, node, FIT_DATA_OFFSET_PROP, NULL) ||
+		    fdt_getprop(fit, node, FIT_DATA_POSITION_PROP, NULL))
+			return -ENODATA;
+
+	return 0;
 }
 
 static int od_fit_part(const void *fit, ulong size, int conf, const char *prop,
@@ -246,6 +265,12 @@ static int od_fit_inspect(const void *fit, ulong size, bool verify,
 
 	if (fit_check_format(fit, size))
 		return -ENOEXEC;
+	choice->total = fdt_totalsize(fit);
+	if (choice->total > size)
+		return -ENOEXEC;
+	err = od_fit_embedded(fit);
+	if (err)
+		return err;
 
 	conf = fit_conf_get_node(fit, NULL);
 	if (conf < 0)
@@ -261,11 +286,11 @@ static int od_fit_inspect(const void *fit, ulong size, bool verify,
 	if (fdt_getprop(fit, conf, FIT_LOADABLE_PROP, NULL))
 		return -EPROTONOSUPPORT;
 
-	err = od_fit_kernel(fit, size, conf, verify, choice);
+	err = od_fit_kernel(fit, choice->total, conf, verify, choice);
 	if (!err)
-		err = od_fit_fdt(fit, size, conf, verify, choice);
+		err = od_fit_fdt(fit, choice->total, conf, verify, choice);
 	if (!err)
-		err = od_fit_ramdisk(fit, size, conf, verify, choice);
+		err = od_fit_ramdisk(fit, choice->total, conf, verify, choice);
 
 	return err;
 }
@@ -282,6 +307,7 @@ static bool od_fit_same(const struct od_fit_choice *a,
 {
 	return !strcmp(a->conf, b->conf) &&
 	       a->key_required == b->key_required &&
+	       a->total == b->total &&
 	       od_fit_part_same(&a->kernel, &b->kernel) &&
 	       od_fit_part_same(&a->fdt, &b->fdt) &&
 	       od_fit_part_same(&a->ramdisk, &b->ramdisk);
@@ -369,6 +395,11 @@ int od_fit_confirm(const void *blob)
 	return 0;
 }
 
+const u8 *od_fit_booting_sha256(void)
+{
+	return od_choice_booting ? od_choice_sha256 : NULL;
+}
+
 static int od_fit_pin_env(void)
 {
 	static const struct {
@@ -411,11 +442,14 @@ static int od_fit_boot(void)
 
 	fit = map_sysmem(od_choice_addr, od_choice_size);
 	err = od_fit_inspect(fit, od_choice_size, false, &now);
+	if (!err && !od_fit_same(&now, &od_choice))
+		err = -ESTALE;
+	if (!err)
+		sha256_csum_wd(fit, od_choice.total, od_choice_sha256,
+			       CHUNKSZ_SHA256);
 	unmap_sysmem(fit);
 	if (err)
 		return err;
-	if (!od_fit_same(&now, &od_choice))
-		return -ESTALE;
 
 	err = od_bootm_arg(arg, sizeof(arg), od_choice_addr, od_choice.conf);
 	if (err)

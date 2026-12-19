@@ -41,10 +41,10 @@ At boot:
 
 Before this change E9 verified the configuration `default` named, and `bootm ${loadaddr}` then looked `default` up again. Nothing tied the two lookups together. `default` is outside the signature, so a change between them that named another signed configuration would have passed both checks. Now the choice is made once and carried through (`fit_boot.c`, `opendot_fit.c`):
 
-1. **Read.** `od_load_slot()` reads the volume's whole `used_bytes`, or nothing: more than `OD_BOOT_MAX` (`0xd0b000`) is `-EFBIG`, more than the volume holds `-EINVAL`, none `-ENODATA`. It used to cut a longer volume to `OD_BOOT_MAX` silently. `boot_a` and `boot_b` are dynamic volumes of 53 LEBs, exactly `OD_BOOT_MAX`, so `used_bytes` is the whole volume and the padding after the FIT is normal. A FIT cut short, or with external data past the end of the read, is refused.
-2. **Select.** `od_fit_select()` resolves `default` once, verifies that configuration and records its name, its image nodes, addresses and lengths. The name may hold only letters, digits, `-`, `_` and `.`, at most 63, and must lead back to the same node.
-3. **Hand over.** `bootcmd` is the constant `opendot_boot; reset`. `opendot_boot` takes no argument. It inspects the FIT again without hashing and stops with `-ESTALE` if anything differs from the record. Then it calls `bootm_run()` with `<address>#<name>`. No text from the FIT passes through the shell or the environment. `verify`, `skip_board_fixup`, `fdt_high` and `initrd_high` are first set to the values the check assumed.
-4. **Confirm.** `ft_board_setup()`, the last board code before the jump, calls `od_fit_confirm()`. It compares what `bootm` really loaded (configuration name, kernel, fdt and ramdisk nodes, load and entry addresses, end of the kernel, `verify`) with the record. A difference fails the fixup, and U-Boot resets.
+1. **Read.** `od_load_slot()` reads the volume's whole `used_bytes`, or nothing: more than `OD_BOOT_MAX` (`0xd0b000`) is `-EFBIG`, more than the volume holds `-EINVAL`, none `-ENODATA`. It used to cut a longer volume to `OD_BOOT_MAX` silently. `boot_a` and `boot_b` are dynamic volumes of 53 LEBs, exactly `OD_BOOT_MAX`, so `used_bytes` is the whole volume and the padding after the FIT is normal. A FIT cut short is refused.
+2. **Select.** `od_fit_select()` resolves `default` once, verifies that configuration and records its name, its image nodes, addresses and lengths. The name may hold only letters, digits, `-`, `_` and `.`, at most 63, and must lead back to the same node. A FIT that keeps the data of any image outside its own `fdt_totalsize` (`data-offset`, `data-position`) is refused with `-ENODATA`, whether the configuration uses that image or not, because the hash of step 3 would not cover it.
+3. **Hand over.** `bootcmd` is the constant `opendot_boot; reset`. `opendot_boot` takes no argument. It inspects the FIT again without hashing and stops with `-ESTALE` if anything differs from the record. It takes the SHA-256 of the first `fdt_totalsize` bytes of the copy in RAM ([section 1.2](#12-the-identity-of-the-fit-that-boots)). Then it calls `bootm_run()` with `<address>#<name>`. No text from the FIT passes through the shell or the environment. `verify`, `skip_board_fixup`, `fdt_high` and `initrd_high` are first set to the values the check assumed.
+4. **Confirm.** `ft_board_setup()`, the last board code before the jump, calls `od_fit_confirm()`. It compares what `bootm` really loaded (configuration name, kernel, fdt and ramdisk nodes, load and entry addresses, end of the kernel, `verify`) with the record. A difference fails the fixup, and U-Boot resets. Only after it does `/chosen` get `opendot,fit-sha256`.
 
 **Addresses and sizes** are compared with what U-Boot will use, not only with the signature. `gate_memory` checks the constants against the memory map of every build:
 
@@ -92,6 +92,20 @@ Only the last one proves that a kernel started. It does not prove a healthy syst
 - No source shows how OpenDot's U-Boot could read the revision or the case of the unit. [Section 6](mainline-uboot.md#6-factory-calibration-idme_nand) leaves the board ID to Linux.
 
 OpenDot's U-Boot therefore does not guess the hardware. It boots what `default` names. With one DTB for all names the result is the same; before a FIT carries different DTBs, the choice by hardware needs its own measured source.
+
+### 1.2 The identity of the FIT that boots
+
+`/chosen/opendot,fit-sha256` holds 32 raw bytes: the SHA-256 of the FIT this boot runs. Linux needs it to commit a trial; `bootctl` refuses a boot without it.
+
+- **What is hashed:** the first `fdt_totalsize` bytes at `0x48200000`: the whole FIT with its signatures, and none of the `0xFF` padding of the 53-LEB volume. For a FIT as `sign-fit.sh` writes it, that is `sha256sum` of the file. Nothing is read from NAND again.
+- **When:** once, in `opendot_boot`, after E9 and the second inspection and as the last reading of the FIT before `bootm`. `bootm` then verifies the signature and the hashes over the same bytes. After a fallback the bytes are those of the slot that took over; a slot that failed to load is never hashed.
+- **Who may write it:** `ft_board_setup()`, only while `opendot_boot` runs `bootm` and a slot was loaded by `board_late_init()`. It first deletes any value the DTB brings, on every path. A `bootm` typed by hand, a FIT sent over USB and the diagnostic builds therefore hand over no identity.
+- **Failure:** if the deletion or the write fails, the fixup fails, `bootm` does not start the kernel and the `; reset` of `bootcmd` runs. The attempt counts as an abnormal end (E6).
+- **What it is not:** a proof that the FIT is genuine. It is a measurement; only the signature says who made the FIT. The development build measures unsigned FITs too.
+
+**Cost.** `u-boot.bin` grows from 358,024 to 358,032 B (limit 921,600): 412 B of code, nearly all of it inside the alignment padding `.text_rest` already had. The RAM builds grow by 8 to 4,104 B, the most in `ram-bringup` (257,664 to 261,768 B), again through alignment; they only got the deletion (and, with UBI, the same `fit_boot.c`).
+
+**Watchdog.** `sha256_csum_wd()` hashes 64 KiB at a time and calls `schedule()` after each chunk; the disassembly of the main build shows the call, and `CONFIG_WATCHDOG=y` with 15,000 ms. A single chunk would have to take 15 s, so anything above about 4.4 KB/s is safe, and a FIT of 13,676,544 B has 209 chunks. That is arithmetic and code reading. **Not shown:** the time on the Cortex-A53 (software SHA-256, no ARMv8 crypto instructions), so how much longer a boot takes, and that the feed reaches the MT8519 watchdog there. The sandbox has no such watchdog, and its speed says nothing. The hash adds one pass over the FIT to the passes E9 and `bootm` already make over the kernel.
 
 ## 2. Build
 
@@ -222,8 +236,8 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with the board's own `fit_boot.c` and `opendot_fit.c`, the arm64 `booti_setup()`, 1.5 GiB of RAM so that the real addresses exist, and a small test command in place of `od_load_slot()`. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FIT, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_select()` and of `bootm`.
 - **From the selection to the handoff** the sandbox runs `od_fit_select`, then the first command of the real `OD_BOOTCMD`, through the real `bootm` up to the point where U-Boot would jump. No kernel runs, and `opendot_boot` must report exactly that. Two configurations with different kernels and DTBs show which one was loaded. The cases:
-  - production and development, `conf-b` as `default`, external data, ramdisk, gzip, a full 53-LEB volume, a hostile environment, `conf-a#conf-b` as `default`;
-  - refused in E9: a volume one byte too long, a cut FIT, every wrong address, size, type, compression or header above, unhashed images, bad names;
+  - production and development, `conf-b` as `default`, ramdisk, gzip, a full 53-LEB volume, a hostile environment, `conf-a#conf-b` as `default`;
+  - refused in E9: a volume one byte too long, a cut FIT, external data (by offset, at a fixed position, or of an unused image), every wrong address, size, type, compression or header above, unhashed images, bad names;
   - verified and then stopped: `default`, an address or the kernel data changed in RAM after E9, and each compared field of `bootm`'s state changed before the confirmation.
 - **Packages.** The build needs only `bootloader/u-boot/Containerfile`, which has `openssl` since this work. The sandbox part of the test needs more than that Containerfile has: `swig`, `python3-dev`, `python3-setuptools`, `uuid-dev`, `libgnutls28-dev` (and `efitools` for `sandbox_defconfig`'s EFI capsule key, and `pkg-config`). CI installs them in `bootloader.yml`; the local runs used a scratch container with them added.
 - **Local runs** (2026-12-18 and 19, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3, the same throwaway key each time):
@@ -233,6 +247,7 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
   - repeated clean builds gave byte-identical `u-boot.bin` (`ca32e53b…`) and `u-boot-signed.bin` (`3595e65d…`).
 - **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
 - **This change** (2026-12-19, home server, x86-64 container, one CPU, a new throwaway key): `build-bootloader.sh` passed every gate, the host test of `opendot_fit.c` 320 of 320, `test-fit-signatures.sh` 102 of 102. The figures above are of the code before it, so `u-boot.bin` is no longer `ca32e53b…`. CI has not run on it.
+- **The identity** ([section 1.2](#12-the-identity-of-the-fit-that-boots); 2026-12-19, same machine and container, a new throwaway key): `build-bootloader.sh` passed every gate, `test-fit-signatures.sh` 103 of 103, `test-load-slot.sh` 181 of 181 ([section 6.2](#62-od_load_slot-on-modelled-nand)). CI has not run on it.
 - **`od_load_slot()`** with its UBI reads runs in the sandbox on modelled NAND ([section 6.2](#62-od_load_slot-on-modelled-nand)).
 - **Not verified:** `od_load_slot()` on the real NAND driver; the confirmation on the target, where a failed fixup must end in a reset; the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
 
@@ -349,7 +364,19 @@ Every check also requires no write or erase after the attach, and no byte change
 
 Also: an EIO that ends within UBI's four attempts loads; a missing volume, an unsigned FIT and a foreign key are refused. `board_late_init()` then runs with boot records for A and B, trials, and corrupt, unreadable, half-updated and oversized slots. The test checks the slot, the reason, the `OD_STATE` written, `bootargs`, the configuration `bootm` loads and `/chosen`.
 
-**Result: the loader is right, and nothing in it changed.** 53 × 258,048 = 13,676,544 = `OD_BOOT_MAX`, so the capacity of a dynamic 53-LEB volume passes the size check exactly at the limit. A dynamic volume of 54 LEBs is refused whatever FIT it holds; that geometry is not supported, and the limit stays.
+**The identity ([section 1.2](#12-the-identity-of-the-fit-that-boots)).** The test saves the DTB `bootm` would hand to Linux and compares `opendot,fit-sha256` with `sha256sum` of the FIT file on the host. The DTB is read from `fdtaddr` after `bootm`, because `bootm` may move it and fix up only the moved copy. It also requires that the property occurs once, that the file is `fdt_totalsize` long, and that the value is not the hash of the padded volume. Cases:
+- every boot of the `board_late_init()` part, so both slots, trials and every fallback;
+- one system image in `system_a` and `system_b`, with FITs that differ everywhere, only in the kernel, or only in the DTB: four FITs, four identities;
+- a FIT of exactly 13,676,544 B, with no padding;
+- a DTB that brings a value of 32 or of 40 bytes: replaced;
+- a FIT with external data: refused in E9, and the other slot boots with its own identity;
+- boot A, boot B, a manual `bootm`, boot B again in one session: A, B, nothing, B;
+- a manual `bootm` and a RAM boot of a DTB that brings a value, and a RAM boot after a slot boot that returned: no property;
+- the write fails (injected into libfdt): no handoff to Linux.
+
+`OPENDOT_RUNNING_SYSTEM` adds the reader's side. It names a build of `bootloader/u-boot/tests/running_system.rs` against the `bootctl` crate (as an example of the crate: `cargo build --example running_system`). The test writes the saved `/chosen` out as the files Linux would show, adds a boot id and a stage 1 file, and `RunningSystem::read_from()` must return the slot, the reason, the host's SHA-256 and the system identity, or refuse a manual `bootm` with `NoFitIdentity`. The crate is not on this branch, so CI skips this part and says so.
+
+**Result for the NAND reads: the loader is right, and nothing in it changed.** 53 × 258,048 = 13,676,544 = `OD_BOOT_MAX`, so the capacity of a dynamic 53-LEB volume passes the size check exactly at the limit. A dynamic volume of 54 LEBs is refused whatever FIT it holds; that geometry is not supported, and the limit stays.
 
 The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but hold no node, hash or signature.
 
@@ -357,7 +384,9 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 - `OPENDOT_LINUX_FIT`: a real Linux FIT signed with the test key, such as `linux-fit-test/signed.itb` of section 6.1.
 - `OPENDOT_DEPLOYED_FIT`: the development FIT of #22 deployed on the bench, 5,697,536 B, SHA-256 `0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`, checked before use. It is unsigned, so it runs with the development DTB. It is not the 15-configuration FIT of section 6.1, and one says nothing about the other. Without it the test prints `UNVERIFIED`.
 
-**Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand: **unverified**.
+**Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand in that run.
+
+**Local run with the identity** (same day and machine, a new throwaway key): 181 of 181, none skipped, with the deployed #22 FIT, the 15-configuration #22 FIT signed anew (11,361,294 B) and the reader built from `bootctl` at `660c9fb`. Both real FITs booted from both slots, and the reader returned the host's SHA-256 each time, `0279cfc3…` for the deployed one. The system image and the stage 1 file are stand-ins of the test.
 
 **Check of the test itself** (same day, the same commands on deliberately broken copies of the loader, the 93 runs without the real FIT):
 - `>=` instead of `>` at `OD_BOOT_MAX`: 56 runs change; every dynamic 53-LEB volume is refused.

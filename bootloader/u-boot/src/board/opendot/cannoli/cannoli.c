@@ -20,6 +20,7 @@
 #include <linux/libfdt.h>
 #include <linux/string.h>
 #include <u-boot/schedule.h>
+#include <u-boot/sha256.h>
 #if IS_ENABLED(CONFIG_MTD_UBI)
 #include <mtd.h>
 #include <ubi_uboot.h>
@@ -45,6 +46,7 @@
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
 #define OD_FIT_ENV "od_fit"
+#define OD_FIT_SHA256_PROP "opendot,fit-sha256"
 #define OD_BOOTCMD "opendot_boot; reset"
 #define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
@@ -483,6 +485,23 @@ static int od_fdt_entry(void *blob)
 	return err;
 }
 
+static int od_fdt_drop_fit_sha256(void *blob)
+{
+	int node = fdt_path_offset(blob, "/chosen");
+	int err;
+
+	if (node == -FDT_ERR_NOTFOUND)
+		return 0;
+	if (node < 0)
+		return node;
+
+	do {
+		err = fdt_delprop(blob, node, OD_FIT_SHA256_PROP);
+	} while (!err);
+
+	return err == -FDT_ERR_NOTFOUND ? 0 : err;
+}
+
 static int od_fdt_chosen(void *blob)
 {
 	char slot[2] = { od_slot_letter(od_boot.slot), '\0' };
@@ -508,6 +527,11 @@ static int od_fdt_chosen(void *blob)
 	if (!err)
 		err = fdt_setprop_string(blob, node, "opendot,uboot",
 					 PLAIN_VERSION);
+#if IS_ENABLED(CONFIG_MTD_UBI)
+	if (!err && od_fit_booting_sha256())
+		err = fdt_setprop(blob, node, OD_FIT_SHA256_PROP,
+				  od_fit_booting_sha256(), SHA256_SUM_LEN);
+#endif
 
 	return err;
 }
@@ -518,6 +542,9 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 			       IS_ENABLED(OD_DIAG);
 	int err;
 
+	err = od_fdt_drop_fit_sha256(blob);
+	if (err)
+		return err;
 #if IS_ENABLED(CONFIG_MTD_UBI)
 	err = od_fit_confirm(blob);
 	if (err)

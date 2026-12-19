@@ -5,6 +5,7 @@ usage() {
 	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME" >&2
 	echo "OUT_DIR is the output of tools/build-bootloader.sh; KEY_DIR holds the throwaway KEY_NAME.key and KEY_NAME.crt." >&2
 	echo "OPENDOT_LINUX_FIT names a real Linux FIT signed with that key, OPENDOT_DEPLOYED_FIT the deployed development FIT of #22." >&2
+	echo "OPENDOT_RUNNING_SYSTEM names bootloader/u-boot/tests/running_system.rs built against the bootctl crate that reads /chosen." >&2
 	exit 2
 }
 
@@ -16,6 +17,7 @@ name=$3
 jobs=${OPENDOT_JOBS:-$(nproc)}
 linux_fit=${OPENDOT_LINUX_FIT:-}
 deployed_fit=${OPENDOT_DEPLOYED_FIT:-}
+running_system=${OPENDOT_RUNNING_SYSTEM:-}
 tools=$out/work/main-a/tools
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 tests=$repo/bootloader/u-boot/tests/sandbox
@@ -61,6 +63,7 @@ done
 for f in "$linux_fit" "$deployed_fit"; do
 	[ -z "$f" ] || [ -f "$f" ] || fail "$f is missing"
 done
+[ -z "$running_system" ] || [ -x "$running_system" ] || fail "$running_system is not executable"
 
 t=$out/load-slot-test
 [ ! -e "$t" ] || fail "$t exists, remove it first"
@@ -234,11 +237,33 @@ size_of() {
 	wc -c <"$1" | tr -d ' '
 }
 
+variant() {
+	sed "s/\"a\.Image\"/\"$2.Image\"/; s/\"a\.dtb\"/\"$3.dtb\"/" "$t/a.its" >"$t/$1.its"
+	v_name=$1
+	shift 3
+	(cd "$t" && "$tools/mkimage" "$@" -f "$v_name.its" "$v_name.unsigned.itb" >"$v_name.log" 2>&1) || fail "mkimage $v_name failed: $(cat "$t/$v_name.log")"
+	"$repo/tools/sign-fit.sh" "$tools" "$keydir" "$name" "$t/$v_name.unsigned.itb" "$t/$v_name.itb" >>"$t/$v_name.log" 2>&1 || fail "signing $v_name failed: $(tail -5 "$t/$v_name.log")"
+}
+
 make_fit a SLOT-A 2000000
 make_fit b SLOT-B 2300000
 make_fit foreign FOREIGN 2000000 "$keys/foreign"
 make_fit try MAXIMUM 13000000
 make_fit max MAXIMUM $((13000000 + MAX - $(size_of "$t/try.itb")))
+variant other-kernel b a
+variant other-dtb a b
+for len in 32 40; do
+	python3 -I -c '
+import sys
+print("/dts-v1/;\n/ {\n\tcompatible = \"amazon,cannoli\";\n\tmodel = \"OpenDot STALE\";\n\tchosen {\n\t\topendot,fit-sha256 = [" + "5a" * int(sys.argv[1]) + "];\n\t};\n};")
+' $len | dtc -q -I dts -O dtb -o "$t/stale$len.dtb" -
+	variant stale$len a stale$len
+done
+(cd "$t" && "$tools/mkimage" -E -f a.its external.itb >external.log 2>&1) || fail "mkimage external failed: $(cat "$t/external.log")"
+python3 -I -c '
+import sys
+open(sys.argv[1], "wb").write(bytes((i * 13 + i // 4096) & 0xff for i in range(2097152)))
+' "$t/system.sqfs"
 size_a=$(size_of "$t/a.itb")
 if [ "$(size_of "$t/max.itb")" -eq $MAX ]; then
 	ok "a signed FIT of exactly $MAX B, the limit, is made"
@@ -414,17 +439,93 @@ head -c $((MAX - 1)) "$t/max.itb" >"$t/max.cut1.itb"
 slot "$(geometry 53 53 static)$(put boot_a "$t/max.cut1.itb" $A)" a
 check "static, 53 LEBs: a limit-sized FIT 1 B short is refused" "SLOT=-" "used=$((MAX - 1))"
 
+kept() {
+	echo "save hostfs - \${fdtaddr} $t/runs/$((run_no + 1)).$1.dtb 10000"
+}
+
+handed() {
+	echo "$t/runs/$run_no.$1.dtb"
+}
+
+sha_of() {
+	sha256sum "$1" | cut -c1-64
+}
+
+padded_sha() {
+	python3 -I -c '
+import hashlib, sys
+data = open(sys.argv[1], "rb").read()
+print(hashlib.sha256(data.ljust(int(sys.argv[2]), b"\xff")).hexdigest())
+' "$1" $MAX
+}
+
+identity() {
+	what=$1
+	dtb=$2
+	fit=$3
+	want=$(sha_of "$fit")
+	size=$(size_of "$fit")
+	total=$(python3 -I -c 'import struct, sys; print(struct.unpack(">I", open(sys.argv[1], "rb").read(8)[4:])[0])' "$fit")
+	got=$(fdtget -t bx "$dtb" /chosen opendot,fit-sha256 2>&1 | tr ' ' '\n' | sed 's/^.$/0&/' | tr -d '\n')
+	count=$(fdtget -p "$dtb" /chosen 2>/dev/null | grep -cx opendot,fit-sha256) || true
+	if [ "$got" = "$want" ] && [ "$count" = 1 ] && [ "$total" = "$size" ] &&
+		{ [ "$size" = $MAX ] || [ "$got" != "$(padded_sha "$fit")" ]; }; then
+		ok "$what: /chosen/opendot,fit-sha256 is the host's SHA-256 of the $size B of ${fit##*/}"
+	else
+		not_ok "$what: /chosen/opendot,fit-sha256 is the host's SHA-256 of ${fit##*/}" "got $got
+want $want
+properties $count, file $size B, fdt_totalsize $total B"
+	fi
+}
+
+no_identity() {
+	if fdtget -p "$2" /chosen >"$t/props" 2>&1 && grep -qx u-boot,version "$t/props" && ! grep -q fit-sha256 "$t/props"; then
+		ok "$1: /chosen has no opendot,fit-sha256"
+	else
+		not_ok "$1: /chosen has no opendot,fit-sha256" "$(cat "$t/props")"
+	fi
+}
+
+linux_reads() {
+	[ -n "$running_system" ] || return 0
+	d=$t/runs/$run_no.linux
+	rm -rf "${d:?}"
+	mkdir -p "$d/chosen"
+	for p in $(fdtget -p "$2" /chosen); do
+		fdtget -t r "$2" /chosen "$p" | head -c -1 >"$d/chosen/$p"
+	done
+	cat /proc/sys/kernel/random/uuid >"$d/boot_id"
+	printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes %s\nsha256 %s\n' "$(cat "$d/boot_id")" "$3" \
+		"$(size_of "$t/system.sqfs")" "$(sha_of "$t/system.sqfs")" >"$d/stage1"
+	got=$("$running_system" "$d/chosen" "$d/boot_id" "$d/stage1" 2>&1) || true
+	case $4 in
+	refused*) want=$4 ;;
+	*)
+		trial=false
+		[ "$4" != trial ] || trial=true
+		want="slot $3 reason $4 trial $trial fit $(sha_of "$5") bytes $(size_of "$t/system.sqfs") system $(sha_of "$t/system.sqfs")"
+		;;
+	esac
+	if [ "$got" = "$want" ]; then
+		ok "$1: bootctl reads: $got"
+	else
+		not_ok "$1: bootctl reads: $want" "$got"
+	fi
+}
+
 late() {
-	run prod "$2 od_nand seal && od_late $1; printenv bootcmd bootargs; opendot_boot; fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason"
+	run prod "$2 od_nand seal && od_late $1; printenv bootcmd bootargs; opendot_boot; $(kept boot); fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason"
 }
 
 booted() {
 	up=$(echo "$1" | tr ab AB)
 	check "$4" "LATE=0" "REG=$3" "bootcmd=opendot_boot; reset" "bootargs=androidboot.slot_suffix=_$1" "OpenDot: bootm loaded verified conf-$1" "model = \"OpenDot SLOT-$up\"" "opendot,slot = \"$1\"" "opendot,boot-reason = \"$2\""
+	identity "$4" "$(handed boot)" "$t/$1.itb"
+	linux_reads "$4" "$(handed boot)" "$1" "$2" "$t/$1.itb"
 }
 
 stopped() {
-	check "$1" "LATE=0" "OpenDot: action 4 " "OpenDot: kernel not started: -2" "!androidboot.slot_suffix" "!bootm loaded verified"
+	check "$1" "LATE=0" "OpenDot: action 4 " "OpenDot: kernel not started: -2" "!androidboot.slot_suffix" "!bootm loaded verified" "!opendot,fit-sha256"
 }
 
 echo "# board_late_init(): the slot, the fallback and the boot of what was loaded"
@@ -466,21 +567,79 @@ booted a no-record 0000a200 "no record: A boots"
 late 0 "$g $bad_a"
 stopped "no record, A corrupt: nothing boots, though B is good"
 
-padded_sha() {
-	python3 -I -c '
-import hashlib, sys
-data = open(sys.argv[1], "rb").read()
-print(hashlib.sha256(data.ljust(int(sys.argv[2]), b"\xff")).hexdigest())
-' "$1" $MAX
-}
+echo "# /chosen/opendot,fit-sha256: the FIT that boots, or nothing"
+distinct=$(for f in a b other-kernel other-dtb; do sha_of "$t/$f.itb"; done | sort -u | wc -l | tr -d ' ')
+if [ "$distinct" = 4 ]; then
+	ok "four signed FITs, two of which differ from a.itb only in the kernel or the DTB, have four SHA-256"
+else
+	not_ok "four signed FITs have four SHA-256" "$distinct"
+fi
+systems="$(put system_a "$t/system.sqfs" $A)$(put system_b "$t/system.sqfs" $A)"
+for pair in "a b" "a other-kernel" "a other-dtb"; do
+	fa=${pair% *}
+	fb=${pair#* }
+	g="$empty$systems$(put boot_a "$t/$fa.itb" $A)$(put boot_b "$t/$fb.itb" $B)"
+	for s in a b; do
+		image=$t/$fa.itb
+		[ $s = a ] || image=$t/$fb.itb
+		late 0 "$g$(record rec-$s)"
+		w="one system image in both slots, $fa.itb in boot_a, $fb.itb in boot_b, record $s"
+		check "$w: boot_$s boots" "LATE=0" "OpenDot: load boot_$s: 0" "bootm loaded verified" "opendot,slot = \"$s\""
+		identity "$w" "$(handed boot)" "$image"
+		linux_reads "$w" "$(handed boot)" $s normal "$image"
+	done
+done
+late 0 "$empty$(put boot_a "$t/max.itb" $A)$(put boot_b "$t/b.itb" $B)$(record rec-a)"
+check "a FIT of $MAX B, without any padding: boots" "OpenDot: bootm loaded verified conf-max"
+identity "a FIT of $MAX B, without any padding" "$(handed boot)" "$t/max.itb"
+for len in 32 40; do
+	[ "$(fdtget -t bx "$t/stale$len.dtb" /chosen opendot,fit-sha256 | wc -w | tr -d ' ')" = $len ] || fail "stale$len.dtb has no stale value"
+	late 0 "$empty$(put boot_a "$t/stale$len.itb" $A)$(record rec-a)"
+	check "a DTB that brings a $len B opendot,fit-sha256: boots" "OpenDot: bootm loaded verified conf-a"
+	identity "a DTB that brings a $len B opendot,fit-sha256" "$(handed boot)" "$t/stale$len.itb"
+done
+slot "$empty$(put boot_a "$t/external.itb" $A)" a
+check "a FIT with external data is refused" "SLOT=-61"
+late 0 "$empty$(put boot_a "$t/external.itb" $A)$(put boot_b "$t/b.itb" $B)$(record rec-a)"
+booted b fallback 0000b400 "record A, A with external data: B boots"
+
+g="$empty$(put boot_a "$t/a.itb" $A)$(put boot_b "$t/b.itb" $B)$(record rec-a)"
+run prod "$g od_nand seal && od_late 0; opendot_boot; $(kept first); od_slot b; opendot_boot; $(kept second); bootm 48200000; $(kept manual); opendot_boot; $(kept again)"
+check "four boots in one U-Boot session, with a manual bootm third" "SLOT=0" "OpenDot: bootm loaded verified conf-a" "OpenDot: bootm loaded verified conf-b"
+identity "opendot_boot of boot_a" "$(handed first)" "$t/a.itb"
+identity "then od_load_slot() and opendot_boot of boot_b" "$(handed second)" "$t/b.itb"
+no_identity "then a manual bootm of the same FIT" "$(handed manual)"
+linux_reads "then a manual bootm of the same FIT" "$(handed manual)" a "refused NoFitIdentity"
+identity "then opendot_boot again" "$(handed again)" "$t/b.itb"
+
+run prod "$empty$(put boot_a "$t/stale32.itb" $A)$(record rec-a) od_nand seal && od_late 0; bootm 48200000; $(kept manual)"
+check "a manual bootm of a FIT whose DTB brings a value" "LATE=0" "Transferring control to Linux"
+no_identity "a manual bootm of a FIT whose DTB brings a value" "$(handed manual)"
+
+run prod "load hostfs - 50000000 $t/stale32.itb && bootm 50000000; $(kept ram)"
+if grep -q "Transferring control to Linux" "$log"; then
+	ok "a RAM boot without a slot reaches the handoff"
+else
+	not_ok "a RAM boot without a slot reaches the handoff" "$(tail -12 "$log")"
+fi
+no_identity "a RAM boot of a FIT whose DTB brings a value" "$(handed ram)"
+
+run prod "$g od_nand seal && od_late 0; opendot_boot; load hostfs - 50000000 $t/b.itb && bootm 50000000; $(kept ram)"
+check "a RAM boot after a slot boot that returned" "OpenDot: bootm loaded verified conf-a" "Transferring control to Linux"
+no_identity "a RAM boot after a slot boot that returned" "$(handed ram)"
+
+run prod "$g od_nand seal && od_late 0; setenv od_test_setprop_fail opendot,fit-sha256; opendot_boot; echo RETURNED=\$?"
+check "the property cannot be written: the boot stops before the handoff" "OpenDot: bootm loaded verified conf-a" "board-specific fdt fixup failed: FDT_ERR_NOSPACE" "OpenDot: kernel not started: " "RETURNED=1" "!Transferring control"
 
 real() {
 	conf=$(fdtget -t s "$2" /configurations default)
 	sum=$(padded_sha "$2")
 	echo "# $(sha256sum "$2" | cut -c1-64) $(size_of "$2") B, padded to $MAX B $sum"
 	for s in a b; do
-		run "$3" "$empty$(put boot_$s "$2" $A)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot"
+		run "$3" "$empty$(put boot_$s "$2" $A)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; $(kept boot)"
 		check "$1: boot_$s loads it from 53 dynamic LEBs, padded as on the host, and bootm loads $conf" "LATE=0" "OpenDot: load boot_$s: 0" "$sum" "OpenDot: bootm loaded verified $conf"
+		identity "$1, boot_$s" "$(handed boot)" "$2"
+		linux_reads "$1, boot_$s" "$(handed boot)" $s normal "$2"
 	done
 }
 
@@ -498,6 +657,11 @@ elif [ "$(size_of "$deployed_fit")" = $DEPLOYED_SIZE ] && [ "$(sha256sum "$deplo
 	real "the deployed development FIT of #22" "$deployed_fit" dev
 else
 	not_ok "OPENDOT_DEPLOYED_FIT is the deployed development FIT of #22" "$(sha256sum "$deployed_fit") $(size_of "$deployed_fit") B"
+fi
+
+if [ -z "$running_system" ]; then
+	skipped=$((skipped + 1))
+	echo "skip - the bootctl crate reads the handed DTBs: OPENDOT_RUNNING_SYSTEM is not set, UNVERIFIED here"
 fi
 
 echo "# $passed passed, $failed failed, $skipped skipped"

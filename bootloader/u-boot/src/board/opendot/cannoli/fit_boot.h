@@ -8,5 +8,6 @@
 void od_fit_forget(void);
 int od_fit_select(ulong addr, ulong size);
 int od_fit_confirm(const void *blob);
+const u8 *od_fit_booting_sha256(void);
 
 #endif
