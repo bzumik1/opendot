@@ -6,6 +6,7 @@ pub const COPIES: usize = 2;
 pub enum IoError {
     Read,
     Write,
+    ReadOnly,
     PowerLost,
 }
 
@@ -14,6 +15,7 @@ impl fmt::Display for IoError {
         match self {
             IoError::Read => write!(f, "read error"),
             IoError::Write => write!(f, "write error"),
+            IoError::ReadOnly => write!(f, "volume switched to read-only"),
             IoError::PowerLost => write!(f, "power lost"),
         }
     }

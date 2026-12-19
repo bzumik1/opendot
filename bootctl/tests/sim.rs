@@ -1,172 +1,20 @@
 mod common;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use bootctl::chosen::BootReason;
 use bootctl::mem::Fault;
-use bootctl::record::{self, BuildId, LEB_SIZE};
+use bootctl::record::{self, LEB_SIZE};
 use bootctl::slot::Slot;
-use bootctl::snapshot::Snapshot;
 use bootctl::txn::{self, RepairReport};
 use bootctl::uboot::{self, Key};
-use common::{Content, Device, build, confirmation, evidence, record};
+use common::updater::{Interrupted, NEWER_THAN_BOOT, Outcome, assert_final, drive, idx, plan};
+use common::{Content, Device, build, evidence, record};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interruption {
     PowerCut,
     Crash,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
-    Updated,
-    TrialFailed,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Plan {
-    new: BuildId,
-    healthy: bool,
-    cut_in_image: bool,
-    retry_failed_trial: bool,
-}
-
-#[derive(Debug)]
-struct Interrupted;
-
-const MAX_STEPS: u32 = 60;
-
-fn idx(slot: Slot) -> usize {
-    usize::from(slot.index())
-}
-
-static NEWER_THAN_BOOT: AtomicU64 = AtomicU64::new(0);
-
-fn tally_newer_than_boot() {
-    NEWER_THAN_BOOT.fetch_add(1, Ordering::Relaxed);
-}
-
-fn lost(dev: &Device) -> Result<(), Interrupted> {
-    if dev.store.powered {
-        Ok(())
-    } else {
-        Err(Interrupted)
-    }
-}
-
-fn drive(dev: &mut Device, plan: &mut Plan) -> Result<Outcome, Interrupted> {
-    for _ in 0..MAX_STEPS {
-        let boot = dev.boot.expect("running");
-        let repaired = txn::repair(&mut dev.store, boot.record_seq);
-        lost(dev)?;
-        if repaired.is_err() {
-            continue;
-        }
-        if matches!(dev.running_content(), Content::Image { healthy: true, .. }) {
-            dev.clear_fail_count();
-        }
-        let rec = dev.newest().expect("valid record after repair");
-        let running = boot.slot;
-
-        if boot.trial {
-            assert_eq!(boot.reason, BootReason::Trial, "sim never presses Vol+");
-            if rec.active == running {
-                dev.reboot_orderly();
-                dev.boot(Key::None);
-                continue;
-            }
-            let healthy = matches!(dev.running_content(), Content::Image { healthy: true, .. });
-            if !healthy {
-                dev.crash();
-                dev.boot(Key::None);
-                continue;
-            }
-            let c = confirmation(dev);
-            let id = common::boot_id(dev.boots);
-            let running_build = dev.running_build();
-            let r = txn::commit_trial(&mut dev.store, &boot, &id, &c, running_build, 1);
-            lost(dev)?;
-            if r.is_ok() {
-                dev.reboot_orderly();
-                dev.boot(Key::None);
-            }
-            continue;
-        }
-
-        if rec.active != running {
-            assert!(
-                bootctl::seq::is_newer(rec.seq, boot.record_seq),
-                "running slot is not the committed one, and U-Boot booted the newest record: {boot:?} {rec:?}"
-            );
-            let lease = txn::begin_update(&mut dev.store, &boot, running.other());
-            assert!(matches!(
-                lease,
-                Err(txn::TxnError::Refused(
-                    txn::Refusal::NotRunningCommitted { .. }
-                ))
-            ));
-            tally_newer_than_boot();
-            dev.reboot_orderly();
-            dev.boot(Key::None);
-            continue;
-        }
-        let y = running.other();
-        if dev.running_build() == plan.new {
-            return Ok(Outcome::Updated);
-        }
-        let y_ready = rec.is_bootable(y)
-            && rec.build_id[idx(y)] == plan.new
-            && dev.slots[idx(y)]
-                == (Content::Image {
-                    build: plan.new,
-                    healthy: plan.healthy,
-                });
-        if boot.reason == BootReason::TrialFailed
-            && rec.build_id[idx(y)] == plan.new
-            && !plan.retry_failed_trial
-        {
-            if rec.is_bootable(y) {
-                let r = txn::begin_update(&mut dev.store, &boot, y);
-                lost(dev)?;
-                if r.is_err() {
-                    continue;
-                }
-            }
-            return Ok(Outcome::TrialFailed);
-        }
-        if y_ready {
-            dev.reboot_try(y);
-            dev.boot(Key::None);
-            continue;
-        }
-        let lease = match txn::begin_update(&mut dev.store, &boot, y) {
-            Ok(l) => l,
-            Err(_) => {
-                lost(dev)?;
-                continue;
-            }
-        };
-        dev.slots[idx(y)] = Content::Partial;
-        dev.check_w1();
-        if plan.cut_in_image {
-            plan.cut_in_image = false;
-            dev.store.powered = false;
-            return Err(Interrupted);
-        }
-        dev.slots[idx(y)] = Content::Image {
-            build: plan.new,
-            healthy: plan.healthy,
-        };
-        let r = txn::mark_installed(&mut dev.store, &boot, lease, &evidence(plan.new));
-        lost(dev)?;
-        dev.check_w1();
-        dev.check_committed_image();
-        if r.is_ok() {
-            dev.reboot_try(y);
-            dev.boot(Key::None);
-        }
-    }
-    panic!("no progress after {MAX_STEPS} steps: {:?}", dev.boot);
 }
 
 fn fresh(seq: u32, active: Slot) -> Device {
@@ -186,26 +34,6 @@ fn fresh(seq: u32, active: Slot) -> Device {
     );
     dev.boot(Key::None);
     dev
-}
-
-fn plan(healthy: bool) -> Plan {
-    Plan {
-        new: build(9),
-        healthy,
-        cut_in_image: false,
-        retry_failed_trial: false,
-    }
-}
-
-fn assert_final(dev: &mut Device, new: BuildId) {
-    dev.store.clear_faults();
-    let snap = Snapshot::load(&mut dev.store);
-    assert!(snap.consistent(), "copies differ at the end: {:?}", snap);
-    let rec = *snap.newest().unwrap();
-    assert_eq!(rec.active, dev.running());
-    assert_eq!(dev.running_build(), new);
-    assert_eq!(rec.build_id[idx(rec.active)], new);
-    assert!(!dev.boot.unwrap().trial);
 }
 
 fn ops_of_clean_run(seq: u32, active: Slot) -> u64 {
@@ -418,12 +246,13 @@ fn crash_after_commit_before_reboot_boots_the_new_slot() {
         healthy: true,
     };
     txn::mark_installed(&mut dev.store, &boot, lease, &evidence(build(9))).unwrap();
-    dev.reboot_try(Slot::B);
+    let request = txn::authorize_trial(&mut dev.store, &boot, Slot::B, build(9)).unwrap();
+    dev.reboot_try(&request);
     let d = dev.boot(Key::None);
     assert!(d.trial);
     let trial = dev.boot.unwrap();
     let id = common::boot_id(dev.boots);
-    let c = confirmation(&dev);
+    let c = dev.proof();
     txn::commit_trial(&mut dev.store, &trial, &id, &c, build(9), 1).unwrap();
     dev.crash();
     let d = dev.boot(Key::None);
@@ -445,7 +274,7 @@ fn torn_or_corrupt_copy_at_rest_is_repaired_without_changing_the_record() {
             assert_eq!(d.slot, Slot::B);
             assert_eq!(d.seq, 11);
             assert_eq!(
-                txn::repair(&mut dev.store, d.seq).unwrap(),
+                txn::repair(&mut dev.store, &dev.boot.unwrap()).unwrap(),
                 RepairReport::Repaired { lnum, seq: 11 }
             );
             assert_eq!(dev.newest().unwrap(), before);
@@ -464,7 +293,7 @@ fn stale_older_copy_is_brought_forward() {
     let d = dev.boot(Key::None);
     assert_eq!(d.slot, Slot::A);
     assert_eq!(
-        txn::repair(&mut dev.store, d.seq).unwrap(),
+        txn::repair(&mut dev.store, &dev.boot.unwrap()).unwrap(),
         RepairReport::Repaired {
             lnum: 1,
             seq: 0xffff_fffe
@@ -538,7 +367,7 @@ fn interrupted_adopt_running_leaves_old_or_new() {
     let id = common::boot_id(clean.boots);
     let approval = txn::OperatorApproval { boot_id: id };
     let start = clean.store.ops();
-    let c = confirmation(&clean);
+    let c = clean.proof();
     txn::adopt_running(&mut clean.store, &boot, &id, &approval, &c, build(2), 0).unwrap();
     let n = clean.store.ops() - start;
     let mut effective = 0;
@@ -547,7 +376,7 @@ fn interrupted_adopt_running_leaves_old_or_new() {
             let (mut dev, boot) = fallback_device();
             let base = dev.store.ops();
             dev.store.inject(base + at, fault);
-            let c = confirmation(&dev);
+            let c = dev.proof();
             let r = txn::adopt_running(&mut dev.store, &boot, &id, &approval, &c, build(2), 0);
             if dev.store.fired > 0 {
                 effective += 1;
@@ -567,7 +396,7 @@ fn interrupted_adopt_running_leaves_old_or_new() {
                 }
             }
             let after = dev.boot.unwrap();
-            txn::repair(&mut dev.store, after.record_seq).unwrap();
+            txn::repair(&mut dev.store, &after).unwrap();
             assert_eq!(dev.store.lebs[0], dev.store.lebs[1]);
         }
     }
@@ -594,7 +423,7 @@ fn interrupted_recreate_leaves_no_record_or_the_new_one() {
         record_seq: 0,
     };
     let id = common::boot_id(7);
-    let c = txn::Confirmation { boot_id: id };
+    let c = common::proof(&no_record, &id, build(1));
     let start = clean.store.ops();
     txn::recreate(&mut clean.store, &no_record, &id, &c, build(1), 0).unwrap();
     let n = clean.store.ops() - start;
@@ -618,7 +447,7 @@ fn interrupted_recreate_leaves_no_record_or_the_new_one() {
                     assert_eq!(rec.seq, 1);
                     assert_eq!(rec.active, Slot::A);
                     assert!(!rec.is_bootable(Slot::B));
-                    txn::repair(&mut dev.store, 0).unwrap();
+                    txn::repair(&mut dev.store, &no_record).unwrap();
                 }
             }
             assert_eq!(dev.store.lebs[0], dev.store.lebs[1]);

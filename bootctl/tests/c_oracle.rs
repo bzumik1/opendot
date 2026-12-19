@@ -1,7 +1,6 @@
-use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod common;
+
+use common::oracle::{fmt_decision, hex, run_oracle};
 
 use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::crc::crc32;
@@ -24,47 +23,6 @@ impl Lcg {
     fn byte(&mut self) -> u8 {
         self.next() as u8
     }
-}
-
-fn uboot_board_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../bootloader/u-boot/src/board/opendot/cannoli")
-}
-
-fn build_oracle() -> PathBuf {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("od_oracle");
-    let board = uboot_board_dir();
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let status = Command::new(cc)
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(&board)
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/driver.c"))
-        .arg(board.join("opendot_ab.c"))
-        .arg("-o")
-        .arg(&out)
-        .status()
-        .expect("a host C compiler (cc or $CC) is required for the U-Boot oracle");
-    assert!(status.success(), "compiling the U-Boot oracle failed");
-    out
-}
-
-fn run_oracle(input: &str) -> Vec<String> {
-    let bin = build_oracle();
-    let mut child = Command::new(bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("oracle runs");
-    let mut stdin = child.stdin.take().unwrap();
-    let data = input.to_owned();
-    let writer = std::thread::spawn(move || stdin.write_all(data.as_bytes()).unwrap());
-    let out = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    assert!(out.status.success());
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect()
 }
 
 fn compare(name: &str, inputs: &[String], expected: &[String]) {
@@ -90,49 +48,6 @@ fn compare(name: &str, inputs: &[String], expected: &[String]) {
         mismatches.join("\n")
     );
     eprintln!("{name}: {} vectors identical in C and Rust", inputs.len());
-}
-
-fn hex(buf: &[u8]) -> String {
-    let mut s = String::with_capacity(buf.len() * 2);
-    for b in buf {
-        write!(s, "{b:02x}").unwrap();
-    }
-    s
-}
-
-fn action_index(a: Action) -> u8 {
-    match a {
-        Action::Diagnostics => 0,
-        Action::Manual => 1,
-        Action::BothFailing => 2,
-        Action::Boot => 3,
-        Action::Stop => 4,
-    }
-}
-
-fn reason_index(r: Reason) -> usize {
-    match r {
-        Reason::Boot(b) => BootReason::ALL.iter().position(|x| *x == b).unwrap(),
-        Reason::Diagnostics => 10,
-    }
-}
-
-fn fmt_decision(d: &Decision) -> String {
-    format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {}",
-        action_index(d.action),
-        reason_index(d.reason),
-        d.slot.index(),
-        d.committed.index(),
-        u8::from(d.trial),
-        u8::from(d.record_valid),
-        d.flags,
-        d.tried,
-        d.state,
-        d.fail_count,
-        d.seq,
-        d.reg
-    )
 }
 
 fn rust_parse_line(buf: &[u8]) -> String {

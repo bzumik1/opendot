@@ -21,6 +21,14 @@ pub enum ImageCheck {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthCheck {
+    BootCompleted,
+    Network,
+    Sshd,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Unreadable,
     NoValidRecord,
@@ -34,12 +42,16 @@ pub enum Refusal {
     TargetIsRunning,
     RecordChangedSinceBoot { at_boot: u32, now: u32 },
     RecordOlderThanBoot { at_boot: u32, now: u32 },
+    RecordContradictsBoot { running: Slot, committed: Slot },
     RecordChangedSinceLease,
     TargetNotBootable,
     NoBuildId,
     BuildMismatch,
     Image(ImageCheck),
+    HealthFromAnotherBoot,
+    Unhealthy(HealthCheck),
     ConfirmationFromAnotherBoot,
+    ConfirmationForAnotherSystem,
     ApprovalFromAnotherBoot,
     AlreadyCommitted,
     NotSlotA,
@@ -132,9 +144,102 @@ impl ImageEvidence {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrialRequest {
+    slot: Slot,
+    seq: u32,
+    build_id: BuildId,
+}
+
+impl TrialRequest {
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    pub fn build_id(&self) -> BuildId {
+        self.build_id
+    }
+
+    pub fn reboot_argument(&self) -> &'static str {
+        match self.slot {
+            Slot::A => "try-a",
+            Slot::B => "try-b",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Confirmation {
+pub struct BootIdentity {
     pub boot_id: BootId,
+    pub slot: Slot,
+    pub record_seq: u32,
+    pub build_id: BuildId,
+}
+
+impl BootIdentity {
+    pub fn new(boot: &BootInfo, boot_id: &BootId, build_id: BuildId) -> BootIdentity {
+        BootIdentity {
+            boot_id: *boot_id,
+            slot: boot.slot,
+            record_seq: boot.record_seq,
+            build_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalHealth {
+    pub boot_id: BootId,
+    pub boot_completed: bool,
+    pub network: bool,
+    pub sshd: bool,
+    pub agent: bool,
+}
+
+impl LocalHealth {
+    fn check(&self, boot_id: &BootId) -> Result<(), Refusal> {
+        if self.boot_id != *boot_id {
+            return Err(Refusal::HealthFromAnotherBoot);
+        }
+        for (ok, check) in [
+            (self.boot_completed, HealthCheck::BootCompleted),
+            (self.network, HealthCheck::Network),
+            (self.sshd, HealthCheck::Sshd),
+            (self.agent, HealthCheck::Agent),
+        ] {
+            if !ok {
+                return Err(Refusal::Unhealthy(check));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteConfirmation {
+    pub seen: BootIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub health: LocalHealth,
+    pub remote: RemoteConfirmation,
+}
+
+impl Proof {
+    fn check(&self, running: &BootIdentity) -> Result<(), Refusal> {
+        if self.remote.seen.boot_id != running.boot_id {
+            return Err(Refusal::ConfirmationFromAnotherBoot);
+        }
+        if self.remote.seen != *running {
+            return Err(Refusal::ConfirmationForAnotherSystem);
+        }
+        self.health.check(&running.boot_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,7 +388,7 @@ fn require_running_committed(boot: &BootInfo, rec: &Record) -> Result<(), Refusa
             committed: rec.active,
         });
     }
-    Ok(())
+    require_agrees_with_boot(boot, rec)
 }
 
 fn require_build(rec: &Record, slot: Slot, running: BuildId) -> Result<(), Refusal> {
@@ -297,19 +402,37 @@ fn require_build(rec: &Record, slot: Slot, running: BuildId) -> Result<(), Refus
     Ok(())
 }
 
-pub fn repair(store: &mut dyn RecordStore, boot_seq: u32) -> Result<RepairReport, TxnError> {
+fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal> {
+    if boot.record_seq != 0 && seq::is_newer(boot.record_seq, rec.seq) {
+        return Err(Refusal::RecordOlderThanBoot {
+            at_boot: boot.record_seq,
+            now: rec.seq,
+        });
+    }
+    let booted_active = matches!(
+        boot.reason,
+        BootReason::Normal
+            | BootReason::TrialFailed
+            | BootReason::TrialLoadFailed
+            | BootReason::FallbackLoadFailed
+            | BootReason::Manual
+    );
+    if booted_active && rec.seq == boot.record_seq && rec.active != boot.slot {
+        return Err(Refusal::RecordContradictsBoot {
+            running: boot.slot,
+            committed: rec.active,
+        });
+    }
+    Ok(())
+}
+
+pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairReport, TxnError> {
     let snap = loaded(store)?;
     let chosen = snap.chosen().ok_or(Refusal::NoValidRecord)?;
     let Copy::Valid { record, raw } = &snap.copies[chosen] else {
         return Err(Refusal::NoValidRecord.into());
     };
-    if boot_seq != 0 && seq::is_newer(boot_seq, record.seq) {
-        return Err(Refusal::RecordOlderThanBoot {
-            at_boot: boot_seq,
-            now: record.seq,
-        }
-        .into());
-    }
+    require_agrees_with_boot(boot, record)?;
     let Some(stale) = snap.stale() else {
         return Ok(RepairReport::Consistent { seq: record.seq });
     };
@@ -370,20 +493,41 @@ pub fn mark_installed(
     Ok(next)
 }
 
+pub fn authorize_trial(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    target: Slot,
+    build_id: BuildId,
+) -> Result<TrialRequest, TxnError> {
+    require_committed_boot(boot)?;
+    if target == boot.slot {
+        return Err(Refusal::TargetIsRunning.into());
+    }
+    let (_, rec) = writable(store)?;
+    require_running_committed(boot, &rec)?;
+    if !rec.is_bootable(target) {
+        return Err(Refusal::TargetNotBootable.into());
+    }
+    require_build(&rec, target, build_id)?;
+    Ok(TrialRequest {
+        slot: target,
+        seq: rec.seq,
+        build_id,
+    })
+}
+
 pub fn commit_trial(
     store: &mut dyn RecordStore,
     boot: &BootInfo,
     boot_id: &BootId,
-    confirmation: &Confirmation,
+    proof: &Proof,
     running_build: BuildId,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     if !boot.trial || boot.reason != BootReason::Trial {
         return Err(Refusal::NotAnUpdateTrial.into());
     }
-    if confirmation.boot_id != *boot_id {
-        return Err(Refusal::ConfirmationFromAnotherBoot.into());
-    }
+    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
     let (snap, rec) = writable(store)?;
     let running = boot.slot;
     if rec.active == running {
@@ -413,7 +557,7 @@ pub fn adopt_running(
     boot: &BootInfo,
     boot_id: &BootId,
     approval: &OperatorApproval,
-    confirmation: &Confirmation,
+    proof: &Proof,
     running_build: BuildId,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
@@ -426,9 +570,7 @@ pub fn adopt_running(
     if approval.boot_id != *boot_id {
         return Err(Refusal::ApprovalFromAnotherBoot.into());
     }
-    if confirmation.boot_id != *boot_id {
-        return Err(Refusal::ConfirmationFromAnotherBoot.into());
-    }
+    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
     let (snap, rec) = writable(store)?;
     let running = boot.slot;
     if rec.active == running {
@@ -457,7 +599,7 @@ pub fn recreate(
     store: &mut dyn RecordStore,
     boot: &BootInfo,
     boot_id: &BootId,
-    confirmation: &Confirmation,
+    proof: &Proof,
     running_build: BuildId,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
@@ -470,9 +612,7 @@ pub fn recreate(
     if boot.slot != Slot::A {
         return Err(Refusal::NotSlotA.into());
     }
-    if confirmation.boot_id != *boot_id {
-        return Err(Refusal::ConfirmationFromAnotherBoot.into());
-    }
+    proof.check(&BootIdentity::new(boot, boot_id, running_build))?;
     if running_build == NO_BUILD_ID {
         return Err(Refusal::NoBuildId.into());
     }

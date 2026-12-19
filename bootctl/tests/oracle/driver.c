@@ -92,6 +92,47 @@ static void run_select(const char *args)
 	printf("%d %u\n", chosen, chosen < 0 ? 0 : out.seq);
 }
 
+static void run_boot(const char *args)
+{
+	char hex[2][2 * OD_RECORD_LENGTH + 1];
+	struct od_record copies[2];
+	bool valid[2] = { false, false };
+	struct od_inputs in = { 0 };
+	struct od_decision d;
+	uint8_t buf[OD_RECORD_LENGTH];
+	unsigned int el, reg, key, loads;
+	int i, n, chosen;
+
+	if (sscanf(args, "%u %x %u %u %128s %128s", &el, &reg, &key, &loads,
+		   hex[0], hex[1]) != 6) {
+		printf("E\n");
+		return;
+	}
+	for (i = 0; i < 2; i++) {
+		if (hex[i][0] == '-')
+			continue;
+		n = hex_bytes(hex[i], buf, sizeof(buf));
+		if (n != OD_RECORD_LENGTH) {
+			printf("E\n");
+			return;
+		}
+		valid[i] = od_record_parse(buf, sizeof(buf), &copies[i]);
+	}
+	in.el = el;
+	in.reg = reg;
+	in.key = (enum od_key)key;
+	chosen = od_record_select(valid[0], &copies[0], valid[1], &copies[1],
+				  &in.record);
+	in.record_valid = chosen >= 0;
+
+	od_decide(&in, &d);
+	while (d.action != OD_ACTION_STOP && !(loads & (1U << d.slot)))
+		od_load_failed(&d);
+	printf("%d ", chosen);
+	print_decision(&d);
+	printf("\n");
+}
+
 static void run_crc(const char *args)
 {
 	uint8_t buf[4096];
@@ -113,6 +154,9 @@ int main(void)
 		case 'D':
 			run_decide(line + 2);
 			break;
+		case 'B':
+			run_boot(line + 2);
+			break;
 		case 'P':
 			run_parse(line + 2);
 			break;
@@ -128,6 +172,8 @@ int main(void)
 		default:
 			printf("E\n");
 		}
+		if (line[0] == 'B')
+			fflush(stdout);
 	}
 
 	return 0;

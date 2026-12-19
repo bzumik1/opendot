@@ -2,6 +2,7 @@
 
 pub mod chosen;
 pub mod crc;
+pub mod file;
 pub mod mem;
 pub mod record;
 pub mod seq;
@@ -17,6 +18,6 @@ pub use slot::Slot;
 pub use snapshot::{Copy, Snapshot};
 pub use store::{IoError, RecordStore};
 pub use txn::{
-    BootView, CommitReport, Confirmation, ImageEvidence, InactiveSlotLease, OperatorApproval,
-    Refusal, RepairReport, TxnError,
+    BootIdentity, BootView, CommitReport, ImageEvidence, InactiveSlotLease, LocalHealth,
+    OperatorApproval, Proof, Refusal, RemoteConfirmation, RepairReport, TrialRequest, TxnError,
 };

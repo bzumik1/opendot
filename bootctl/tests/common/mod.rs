@@ -1,11 +1,18 @@
 #![allow(dead_code)]
 
+pub mod oracle;
+pub mod updater;
+
 use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::mem::MemStore;
 use bootctl::record::{self, BuildId, FLAG_FALLBACK_ALLOWED, Record};
 use bootctl::seq;
 use bootctl::slot::Slot;
-use bootctl::txn::{BootId, Confirmation, ImageEvidence, Sha256};
+use bootctl::store::RecordStore;
+use bootctl::txn::{
+    BootId, BootIdentity, ImageEvidence, LocalHealth, Proof, RemoteConfirmation, Sha256,
+    TrialRequest,
+};
 use bootctl::uboot::{self, Action, Decision, Inputs, Key, RawRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,9 +21,44 @@ pub enum Content {
     Partial,
 }
 
+pub trait SimStore: RecordStore {
+    fn raw(&self, lnum: usize) -> Vec<u8>;
+    fn powered(&self) -> bool;
+    fn ops(&self) -> u64;
+    fn cut_power(&mut self);
+    fn restart(&mut self);
+
+    fn needs_restart(&self) -> bool {
+        false
+    }
+}
+
+impl SimStore for MemStore {
+    fn raw(&self, lnum: usize) -> Vec<u8> {
+        self.lebs[lnum].clone()
+    }
+
+    fn powered(&self) -> bool {
+        self.powered
+    }
+
+    fn ops(&self) -> u64 {
+        MemStore::ops(self)
+    }
+
+    fn cut_power(&mut self) {
+        self.powered = false;
+    }
+
+    fn restart(&mut self) {
+        self.power_on();
+        self.clear_faults();
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct Device {
-    pub store: MemStore,
+pub struct Device<S = MemStore> {
+    pub store: S,
     pub reg: u32,
     pub slots: [Content; 2],
     pub boots: u32,
@@ -52,9 +94,18 @@ pub fn boot_id(n: u32) -> BootId {
     id
 }
 
-pub fn confirmation(dev: &Device) -> Confirmation {
-    Confirmation {
-        boot_id: boot_id(dev.boots),
+pub fn proof(boot: &BootInfo, id: &BootId, build: BuildId) -> Proof {
+    Proof {
+        health: LocalHealth {
+            boot_id: *id,
+            boot_completed: true,
+            network: true,
+            sshd: true,
+            agent: true,
+        },
+        remote: RemoteConfirmation {
+            seen: BootIdentity::new(boot, id, build),
+        },
     }
 }
 
@@ -82,8 +133,14 @@ pub fn info(slot: Slot, reason: BootReason, seq: u32) -> BootInfo {
 impl Device {
     pub fn new(rec: &Record, slots: [Content; 2]) -> Device {
         let enc = rec.encode().unwrap();
+        Device::with_store(MemStore::with_copies(enc.clone(), enc), slots)
+    }
+}
+
+impl<S: SimStore> Device<S> {
+    pub fn with_store(store: S, slots: [Content; 2]) -> Device<S> {
         Device {
-            store: MemStore::with_copies(enc.clone(), enc),
+            store,
             reg: 0,
             slots,
             boots: 0,
@@ -96,7 +153,7 @@ impl Device {
         if self.uboot_unreadable == Some(lnum) {
             return None;
         }
-        record::parse(&self.store.lebs[lnum][..64]).ok()
+        record::parse(&self.store.raw(lnum)[..64]).ok()
     }
 
     pub fn uboot_record(&self) -> (bool, RawRecord) {
@@ -120,17 +177,15 @@ impl Device {
     }
 
     pub fn newest(&self) -> Option<Record> {
-        let p0 = record::parse(&self.store.lebs[0]).ok();
-        let p1 = record::parse(&self.store.lebs[1]).ok();
+        let p0 = record::parse(&self.store.raw(0)).ok();
+        let p1 = record::parse(&self.store.raw(1)).ok();
         seq::select(p0.map(|r| r.seq), p1.map(|r| r.seq))
             .map(|i| if i == 0 { p0.unwrap() } else { p1.unwrap() })
     }
 
     pub fn valid_copies(&self) -> Vec<Record> {
-        self.store
-            .lebs
-            .iter()
-            .filter_map(|l| record::parse(l).ok())
+        (0..2)
+            .filter_map(|l| record::parse(&self.store.raw(l)).ok())
             .collect()
     }
 
@@ -172,7 +227,7 @@ impl Device {
         assert!(
             record_valid,
             "no valid record copy left: {:?}",
-            self.store.lebs.each_ref().map(|l| &l[..16])
+            [0, 1].map(|l| self.store.raw(l)[..16].to_vec())
         );
         let input = Inputs {
             el: 2,
@@ -195,11 +250,29 @@ impl Device {
             matches!(slots[usize::from(s.index())], Content::Image { .. })
         });
         assert_ne!(d.action, Action::Stop, "U-Boot stopped: {d:?}");
-        self.reg = d.reg;
+        let c = self.c_boot(key);
+        assert_eq!(
+            c.decision,
+            oracle::fmt_decision(&d),
+            "the U-Boot C code and the model boot differently from the stored copies"
+        );
+        self.reg = c.reg;
         self.boots += 1;
         self.uboot_unreadable = None;
         self.boot = d.boot_info();
         d
+    }
+
+    pub fn c_boot(&self, key: Key) -> oracle::CBoot {
+        let raw = [0, 1].map(|l| self.store.raw(l));
+        let copies = [0, 1].map(|l| (self.uboot_unreadable != Some(l)).then(|| &raw[l][..64]));
+        let loads = self.slots.map(|s| matches!(s, Content::Image { .. }));
+        oracle::c_boot(self.reg, key, copies, loads)
+    }
+
+    pub fn proof(&self) -> Proof {
+        let boot = self.boot.unwrap();
+        proof(&boot, &boot_id(self.boots), self.running_build())
     }
 
     pub fn running(&self) -> Slot {
@@ -218,22 +291,20 @@ impl Device {
     }
 
     pub fn power_cut(&mut self) {
-        self.store.power_on();
-        self.store.clear_faults();
+        self.store.restart();
         self.reg = 0;
     }
 
     pub fn crash(&mut self) {
-        self.store.power_on();
-        self.store.clear_faults();
+        self.store.restart();
     }
 
     pub fn reboot_orderly(&mut self) {
         self.reg = (self.reg & !0xff00) | (u32::from(uboot::STATE_ORDERLY) << 8);
     }
 
-    pub fn reboot_try(&mut self, slot: Slot) {
-        let st = uboot::state(slot, uboot::Kind::TrialRequest);
+    pub fn reboot_try(&mut self, request: &TrialRequest) {
+        let st = uboot::state(request.slot(), uboot::Kind::TrialRequest);
         self.reg = (self.reg & !0xff00) | (u32::from(st) << 8);
     }
 
