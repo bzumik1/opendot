@@ -6,15 +6,15 @@ image=sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
 mode=${3:-all}
 if [ $# -lt 2 ] || [ $# -gt 5 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
 	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR [checks|outages|rounds|all]" >&2
-	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR real APPROVED_DIR TEST_PACKAGE_DIR" >&2
+	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR real APPROVALS_DIR TEST_PACKAGE_DIR" >&2
 	exit 2
 fi
 controller=$(realpath "$1")
 simulator=$(realpath "$2")
 if [ "$mode" = real ]; then
-	approved=$(realpath "${4:?the directory made by approve-package.sh}")
+	approvals=$(realpath "${4:?the directory made by make-ota-test-approvals.sh}")
 	refused=$(realpath "${5:?the directory made by make-ota-test-package.sh}")/refused
-	set -- --mount "type=bind,src=$approved,dst=/approved,readonly" \
+	set -- --mount "type=bind,src=$approvals,dst=/approvals,readonly" \
 		--mount "type=bind,src=$refused,dst=/refused,readonly"
 else
 	set --
