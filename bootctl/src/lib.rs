@@ -12,6 +12,7 @@ pub mod seq;
 pub mod slot;
 pub mod snapshot;
 pub mod store;
+pub mod supervisor;
 pub mod txn;
 pub mod uboot;
 
@@ -23,6 +24,7 @@ pub use record::{ParseError, Record, RecordError};
 pub use slot::Slot;
 pub use snapshot::{Copy, Snapshot};
 pub use store::{IoError, RecordStore};
+pub use supervisor::{Keepalive, SupervisorCheck, SupervisorError, SupervisorReport};
 pub use txn::{
     BootView, CommitReport, ImageEvidence, InactiveSlotLease, LocalHealth, OperatorApproval, Proof,
     Refusal, RepairReport, TrialRequest, TxnError,

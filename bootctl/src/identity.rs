@@ -234,7 +234,7 @@ fn read_text(path: &Path) -> Result<String, IdentityError> {
     })
 }
 
-fn lines<const N: usize>(text: &str) -> Option<[&str; N]> {
+pub(crate) fn lines<const N: usize>(text: &str) -> Option<[&str; N]> {
     text.strip_suffix('\n')?
         .split('\n')
         .collect::<Vec<_>>()
@@ -267,7 +267,7 @@ fn parse_boot_id(text: &str) -> Option<BootId> {
     parse_uuid(text.strip_suffix('\n').unwrap_or(text))
 }
 
-fn parse_uuid(text: &str) -> Option<BootId> {
+pub(crate) fn parse_uuid(text: &str) -> Option<BootId> {
     let groups: Vec<&str> = text.split('-').collect();
     if groups.iter().map(|g| g.len()).ne([8, 4, 4, 4, 12]) {
         return None;

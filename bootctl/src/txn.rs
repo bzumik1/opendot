@@ -10,6 +10,7 @@ use crate::seq;
 use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
 use crate::store::{IoError, RecordStore};
+use crate::supervisor::{SupervisorCheck, SupervisorReport};
 
 const NO_BUILD_ID: BuildId = [0; 8];
 
@@ -24,8 +25,6 @@ pub enum ImageCheck {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthCheck {
     BootCompleted,
-    Network,
-    Sshd,
     Agent,
 }
 
@@ -51,6 +50,7 @@ pub enum Refusal {
     Image(ImageCheck),
     HealthFromAnotherBoot,
     Unhealthy(HealthCheck),
+    Supervisor(SupervisorCheck),
     ConfirmationFromAnotherBoot,
     ConfirmationForAnotherSystem,
     ConfirmationExpired,
@@ -86,6 +86,12 @@ pub enum TxnError {
 impl TxnError {
     pub fn outcome_uncertain(&self) -> bool {
         !matches!(self, TxnError::Refused(_))
+    }
+}
+
+impl From<SupervisorCheck> for Refusal {
+    fn from(c: SupervisorCheck) -> Self {
+        Refusal::Supervisor(c)
     }
 }
 
@@ -172,22 +178,19 @@ impl TrialRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalHealth {
-    pub boot_id: BootId,
+    pub supervisor: SupervisorReport,
     pub boot_completed: bool,
-    pub network: bool,
-    pub sshd: bool,
     pub agent: bool,
 }
 
 impl LocalHealth {
-    fn check(&self, boot_id: &BootId) -> Result<(), Refusal> {
-        if self.boot_id != *boot_id {
+    fn check(&self, running: &RunningSystem, now: Instant) -> Result<(), Refusal> {
+        if self.supervisor.boot_id() != running.boot_id() {
             return Err(Refusal::HealthFromAnotherBoot);
         }
+        self.supervisor.check_health(running, now)?;
         for (ok, check) in [
             (self.boot_completed, HealthCheck::BootCompleted),
-            (self.network, HealthCheck::Network),
-            (self.sshd, HealthCheck::Sshd),
             (self.agent, HealthCheck::Agent),
         ] {
             if !ok {
@@ -216,7 +219,7 @@ impl Proof {
         if self.remote.expired(now) {
             return Err(Refusal::ConfirmationExpired);
         }
-        self.health.check(running.boot_id())
+        self.health.check(running, now)
     }
 }
 
@@ -507,6 +510,11 @@ pub fn commit_trial(
         return Err(Refusal::NotAnUpdateTrial.into());
     }
     proof.check(running, now)?;
+    proof
+        .health
+        .supervisor
+        .check_trial()
+        .map_err(Refusal::from)?;
     let (snap, rec) = writable(store)?;
     let slot = boot.slot;
     if rec.active == slot {

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod board;
 pub mod oracle;
 pub mod updater;
 
@@ -14,6 +15,7 @@ use bootctl::seq;
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
+use bootctl::supervisor::SupervisorReport;
 use bootctl::txn::{
     self, CommitReport, ImageEvidence, LocalHealth, OperatorApproval, Proof, TrialRequest, TxnError,
 };
@@ -186,24 +188,43 @@ pub fn confirm_by_hand(key: &SigningKey, signed_statement: &[u8]) -> [u8; 64] {
     key.sign(&message).to_bytes()
 }
 
-pub fn health(id: &BootId) -> LocalHealth {
+pub fn supervisor_text(running: &RunningSystem) -> String {
+    let boot = running.boot();
+    format!(
+        "format 1\nboot-id {}\nslot {}\ntrial {}\nchecked 200.00\nalive 1\nnetwork 1\nfeed 1\n\
+         keepalive ok\nkeepalive-failures 0\nfed 200.01\ndeadline 300\nconfirmed {}\nexpired 0\nend\n",
+        uuid(running.boot_id()),
+        boot.slot,
+        u8::from(boot.trial),
+        if boot.trial { "26.10" } else { "never" }
+    )
+}
+
+pub fn health_from(supervisor: &str) -> LocalHealth {
     LocalHealth {
-        boot_id: *id,
+        supervisor: SupervisorReport::from_parts(supervisor, "201.00 1.00\n", far_future())
+            .unwrap(),
         boot_completed: true,
-        network: true,
-        sshd: true,
         agent: true,
     }
 }
 
+pub fn health(running: &RunningSystem) -> LocalHealth {
+    health_from(&supervisor_text(running))
+}
+
+fn far_future() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
 pub fn proof_of(running: &RunningSystem) -> Proof {
-    let now = Instant::now() + Duration::from_secs(3600);
+    let now = far_future();
     let mut confirmer = Confirmer::new(device_key(1), controller_key().verifying_key());
     let record = Snapshot::load(&mut MemStore::erased());
     let statement = confirmer.statement(running, &record, [7; 32], now).unwrap();
     let confirmation = confirm_by_hand(&controller_key(), &statement);
     Proof {
-        health: health(running.boot_id()),
+        health: health(running),
         remote: confirmer.accept(&confirmation, now).unwrap(),
     }
 }

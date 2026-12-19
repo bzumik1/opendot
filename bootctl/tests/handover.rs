@@ -307,7 +307,7 @@ impl Unit {
 
 fn proof(running: &RunningSystem, remote: RemoteConfirmation) -> Proof {
     Proof {
-        health: health(running.boot_id()),
+        health: health(running),
         remote,
     }
 }

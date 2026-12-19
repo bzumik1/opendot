@@ -46,12 +46,22 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 **Why `authorize_trial` exists.** U-Boot boots a requested trial slot without looking at its `BOOTABLE` flag, so a `reboot try-Y` after W1 would start a partial image. Only Linux can prevent that: the updater reboots into a trial only with a `TrialRequest`. A plain `reboot try-Y` by hand bypasses this.
 
 **`Proof`: health and remote reach of the right trial.** `commit_trial`, `adopt_running` and `recreate` take the `RunningSystem`, the current time and a `Proof` of two parts:
-- `LocalHealth`: this boot's `boot_id`, and boot completed, network, sshd and agent all up (`HealthFromAnotherBoot`, `Unhealthy`). It is a plain value, as good as its caller;
+- `LocalHealth`: the supervisor's report (below), plus boot completed and agent up (`Unhealthy`). The last two are plain values, as good as their caller;
 - `RemoteConfirmation`: opaque, not copyable, and made only by `Confirmer::accept` from a valid signature of the controller. `boot_id` must match (`ConfirmationFromAnotherBoot`), every other item too (`ConfirmationForAnotherSystem`), and it must not be older than 60 s (`ConfirmationExpired`).
 
 `OperatorApproval` is still a plain value that names a boot.
 
-**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it: the marker commits nothing, and a signed confirmation or a commit does not set it. An updater needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
+**`SupervisorReport`: what `opendot-watchdogd` really did.** The supervisor writes `/run/opendot/supervisor` after every check (format in [section 5.5](mainline-uboot.md)), and `SupervisorReport::read` reads it; `read_from` and `from_parts` take other files or texts, for the tests. The fields are private and there is no default, so a missing report is an error (`NoReport`) and not a healthy value. A file that is cut short, has a line too many, is not a regular file or contradicts itself (`keepalive ok` without a feed in that check, a confirmation in an expired trial) does not parse.
+
+All three operations need the report of this boot (`HealthFromAnotherBoot`) and refuse with `Refusal::Supervisor` unless:
+- the slot and the trial flag are those of the running system (`Slot`, `Trial`);
+- the check is at most 15 s old, three check intervals, counted on from the read to the moment of the commit (`Stale`). The age comes from `/proc/uptime`, which counts on the same clock as the report;
+- the board is alive and the network is up in that check (`NotAlive`, `NoNetwork`). The supervisor feeds through its tolerance, so feeding alone says nothing about health;
+- the driver accepted the keepalive of that check (`NotFeeding`, `KeepaliveFailed`).
+
+`commit_trial` also needs that no keepalive failed since the supervisor started (`KeepaliveFailedEarlier`), that the trial has not expired, that the supervisor's deadline is the one this crate knows, and that `R` was latched before 300 s (`Deadline`, `Expired`, `NotConfirmed`, `ConfirmedTooLate`). One failed keepalive therefore costs the trial, which is the safe side: the update can be tried again.
+
+**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 
 **After a failed trial** the updater calls `begin_update` again, which clears the failed slot's `BOOTABLE`, so a later fallback cannot land on an image that failed its trial (WallView holds a failed version for the same reason).
 
@@ -297,6 +307,8 @@ cargo test -p opendot-bootctl
 
 They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 85 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
+`tests/supervisor.rs` compiles the real `opendot-watchdogd.c` with the host's C compiler and runs it as its usual two processes. `tests/supervisor/shim.c` replaces the clock, the sleep, the watchdog, the interface ioctls and `reboot` at link time, and the paths `/proc`, `/sys` and `/dev` lead to a directory in `/dev/shm`, which must be a tmpfs. The reports it writes go through `SupervisorReport::read_from` into the real `commit_trial` and `adopt_running`. Covered are the exact deadline, slow checks, failed keepalives, the grace and the tolerance, a router outage, a stuck, killed or blocked report writer, closed standard descriptors, a wrong or missing boot identity, and every refusal. It runs no kernel driver.
+
 ## Simulation is not a power-cut test
 
 Issue #21 asks for "200 power cuts during commit with zero unbootable outcomes". **None of the 200 has been done, and no number above counts towards them.** The thousands of runs here and the 200 cuts answer different questions:
@@ -327,7 +339,7 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 - **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6) is merged and tested on one build in the sandbox. Still missing are the same export from the device and FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
 - **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
 - **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
-- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
+- **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. No process calls `SupervisorReport::read` for a commit yet. `boot_completed` and `agent` in `LocalHealth`, and `OperatorApproval` for an operator action, are still plain values that any caller can build. The report is a file: every daemon runs as root, so an image under trial could forge it, like `R`; only the signed confirmation comes from outside. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.
 - **Records without build ids:** the records written by the flasher on the test unit carry no build ids that match an image, so `commit_trial` and `adopt_running` refuse on them; the first Linux-written records come from `recreate` or a flasher record with build ids.
 - **A copy U-Boot reads but Linux cannot:** when the newest copy (the one U-Boot booted with) keeps failing to read in Linux, `repair` refuses on every boot (`RecordOlderThanBoot`), so nothing is written and no update can start until that copy reads again. Safe, but there is no automatic way forward; it needs the real backend's error handling and a report to Home Assistant.
 - **Locking:** one writer only. `FileStore` holds a lock for its lifetime; the real backend and the updater need the same (WallView's `wallview-state` holds a `flock` for every write).
