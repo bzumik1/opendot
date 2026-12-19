@@ -141,9 +141,9 @@ class Bench:
         self.completed += 1
         check(self.intents[before:] == ["HassGetCurrentTime"], f"{label}: Home Assistant handles exactly one intent")
 
-    async def without_intent(self, hass, agent, satellite, call, mark, label):
+    async def without_intent(self, hass, agent, satellite, call, mark, number, label):
         before = len(self.intents)
-        await self.cut(hass, agent, satellite, call, mark, label)
+        await self.cut(hass, agent, satellite, call, mark, number, label)
         check(len(self.intents) == before, f"{label}: no intent")
 
     def lost_run(self, before, label):
@@ -306,7 +306,7 @@ async def restarted(bench, make_agent):
     say("-- the agent is killed during a run and starts with both reads hung")
     label = "agent killed"
     mark = len(bench.watch.history)
-    call, started = await voice.begin(bench.hass, bench.agent, label)
+    call, started, _ = await voice.begin(bench.hass, bench.agent, label)
     intents = len(bench.intents)
     await bench.agent.kill()
     await bench.watch.until(GONE, SLACK, f"{label}: the sensors are unavailable")

@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 import pathlib
 import unittest
@@ -97,6 +98,39 @@ class Rejects(unittest.TestCase):
     def test_reasons_can_be_narrowed(self):
         self.assertIsNone(find(RUN + [LOST], reasons=("muted",)))
         self.assertEqual(find(RUN + [MUTED], reasons=("muted",)), MUTED)
+
+
+class Consumers(unittest.TestCase):
+    HERE = pathlib.Path(__file__).parent
+
+    def tree(self, name):
+        return ast.parse((self.HERE / name).read_text())
+
+    def function(self, tree, name):
+        return next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
+
+    def arguments(self, function):
+        return [argument.arg for argument in function.args.args if argument.arg != "self"]
+
+    def test_the_intent_wrapper_takes_what_the_cut_takes(self):
+        cut = self.function(self.tree("ha-core-input-check.py"), "cut")
+        wrapper = self.function(self.tree("ha-core-voice-sensors-check.py"), "without_intent")
+        self.assertEqual(self.arguments(wrapper), self.arguments(cut))
+
+    def test_the_intent_wrapper_passes_every_argument_on(self):
+        wrapper = self.function(self.tree("ha-core-voice-sensors-check.py"), "without_intent")
+        calls = [node for node in ast.walk(wrapper) if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.cut"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([ast.unparse(argument) for argument in calls[0].args], self.arguments(wrapper))
+
+    def test_every_begin_unpacks_what_it_returns(self):
+        begin = self.function(self.tree("ha-core-input-check.py"), "begin")
+        returned = [node.value for node in ast.walk(begin) if isinstance(node, ast.Return)]
+        self.assertEqual([len(value.elts) for value in returned], [3])
+        for name in ("ha-core-input-check.py", "ha-core-voice-sensors-check.py"):
+            for node in ast.walk(self.tree(name)):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Await) and ast.unparse(node.value.value.func).endswith("begin") and ast.unparse(node.value.value.func) in ("begin", "voice.begin"):
+                    self.assertEqual(len(node.targets[0].elts), 3, ast.unparse(node))
 
 
 if __name__ == "__main__":
