@@ -559,7 +559,10 @@ fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::{
+        panic::{self, AssertUnwindSafe},
+        sync::{Barrier, atomic::AtomicU64},
+    };
 
     pub(crate) fn identity() -> Identity {
         Identity::new(None, Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap()
@@ -667,8 +670,12 @@ pub(crate) mod tests {
     }
 
     fn wait_for_free_slots(clients: &AtomicUsize) {
+        wait_for_clients(clients, 0);
+    }
+
+    fn wait_for_clients(clients: &AtomicUsize, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while clients.load(Ordering::SeqCst) != 0 {
+        while clients.load(Ordering::SeqCst) != count {
             assert!(Instant::now() < deadline, "client slots are still held");
             thread::sleep(Duration::from_millis(1));
         }
@@ -875,6 +882,26 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn handshake(&mut self, key: &str) -> Result<Vec<u8>, Vec<u8>> {
+            let (mut initiator, bytes) = Self::opening(key);
+            self.stream.write_all(&bytes).unwrap();
+            let hello = self.frame().expect("server hello");
+            let reply = self.frame().expect("handshake reply");
+            if reply[0] != 0x00 {
+                return Err(reply);
+            }
+            let mut message = [0u8; 128];
+            initiator.read_message(&reply[1..], &mut message).unwrap();
+            self.transport = Some(initiator.into_transport_mode().unwrap());
+            Ok(hello)
+        }
+
+        fn is_refused(addr: SocketAddr) -> bool {
+            let mut client = Self::connect(addr);
+            let _ = client.stream.write_all(&Self::opening(KEY).1);
+            client.frame().is_none()
+        }
+
+        fn opening(key: &str) -> (snow::HandshakeState, Vec<u8>) {
             let mut initiator =
                 snow::Builder::new("Noise_NNpsk0_25519_ChaChaPoly_SHA256".parse().unwrap())
                     .psk(0, &decode_key(key))
@@ -889,15 +916,7 @@ pub(crate) mod tests {
             bytes.extend_from_slice(&((length + 1) as u16).to_be_bytes());
             bytes.push(0x00);
             bytes.extend_from_slice(&message[..length]);
-            self.stream.write_all(&bytes).unwrap();
-            let hello = self.frame().expect("server hello");
-            let reply = self.frame().expect("handshake reply");
-            if reply[0] != 0x00 {
-                return Err(reply);
-            }
-            initiator.read_message(&reply[1..], &mut message).unwrap();
-            self.transport = Some(initiator.into_transport_mode().unwrap());
-            Ok(hello)
+            (initiator, bytes)
         }
 
         pub(crate) fn send(&mut self, kind: u16, payload: &[u8]) {
@@ -995,8 +1014,7 @@ pub(crate) mod tests {
             .collect();
         let mut clients: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
         assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
-        let mut extra = NoiseClient::connect(addr);
-        assert!(extra.frame().is_none());
+        assert!(NoiseClient::is_refused(addr));
         for client in &mut clients {
             client.send(PING_REQUEST as u16, &[]);
             client.expect(PING_RESPONSE);
@@ -1004,6 +1022,69 @@ pub(crate) mod tests {
         drop(clients);
         wait_for_free_slots(&slots);
         NoiseClient::connect(addr).session();
+    }
+
+    #[test]
+    fn fifth_client_is_refused_until_a_slot_is_free() {
+        let mut config = noise_config();
+        let never = Duration::from_secs(3600);
+        config.state_interval = never;
+        config.keepalive = never;
+        config.idle_timeout = never;
+        config.hello_timeout = never;
+        config.handshake_timeout = never;
+        let (addr, slots) = start_counted(config);
+
+        let active = Arc::new(Barrier::new(MAX_CLIENTS + 1));
+        let workers: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| {
+                let active = Arc::clone(&active);
+                thread::spawn(move || {
+                    let mut client = NoiseClient::connect(addr);
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| client.session()));
+                    active.wait();
+                    result.map(|()| client)
+                })
+            })
+            .collect();
+        active.wait();
+        let mut clients: Vec<_> = workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap()
+                    .expect("one of the first clients has no session")
+            })
+            .collect();
+
+        for polite in [true, false] {
+            assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
+            assert!(
+                NoiseClient::is_refused(addr),
+                "the server answered client {}",
+                MAX_CLIENTS + 1
+            );
+            assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
+            for client in &mut clients {
+                client.send(PING_REQUEST as u16, &[]);
+                client.expect(PING_RESPONSE);
+            }
+
+            let mut leaving = clients.remove(0);
+            if polite {
+                leaving.send(DISCONNECT_REQUEST as u16, &[]);
+                leaving.expect(DISCONNECT_RESPONSE);
+                assert!(leaving.frame().is_none());
+            }
+            drop(leaving);
+            wait_for_clients(&slots, MAX_CLIENTS - 1);
+            let mut next = NoiseClient::connect(addr);
+            next.session();
+            clients.push(next);
+        }
+        assert!(NoiseClient::is_refused(addr));
+        drop(clients);
+        wait_for_free_slots(&slots);
     }
 
     #[test]
