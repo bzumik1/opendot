@@ -47,7 +47,7 @@ check() {
         *) test_name=health::local_agent_health ;;
     esac
     OPENDOT_EXPECT="$2" /test-device --ignored --exact "$test_name" --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
-    grep -E 'LAB (health|trial|recovery)' /tmp/test
+    grep -E 'LAB (health|trial|recovery|controller)' /tmp/test
     grep -q '1 passed' /tmp/test
     if [ "$ubi" = 1 ]; then
         case "$2" in

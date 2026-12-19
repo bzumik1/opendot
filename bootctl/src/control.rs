@@ -399,6 +399,12 @@ impl Controller {
                 if *statement.running.build() != order.build {
                     return Err(ControlError::Mismatch(Item::Build));
                 }
+                if statement.standing != Standing::Committed {
+                    return Ok(Reply::Undecided);
+                }
+                if boot.reason == BootReason::BothFailing {
+                    return Err(ControlError::Mismatch(Item::BootReason));
+                }
                 Ok(Reply::Committed)
             }
             Outcome::Failed | Outcome::RetryAllowed => Ok(Reply::Failed),
@@ -437,6 +443,14 @@ impl Controller {
             Standing::Undecided => return Ok(Reply::Undecided),
             Standing::OtherSlot => {}
             Standing::Committed => {
+                let expected = match boot.reason {
+                    BootReason::Trial => order.seq,
+                    BootReason::Normal => crate::seq::next(order.seq),
+                    _ => return Err(ControlError::Mismatch(Item::BootReason)),
+                };
+                if boot.record_seq != expected {
+                    return Err(ControlError::Mismatch(Item::Seq));
+                }
                 self.ledger.set(index, Outcome::Committed)?;
                 return Ok(Reply::Committed);
             }

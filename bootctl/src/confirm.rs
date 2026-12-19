@@ -42,12 +42,22 @@ impl Standing {
         Standing::Undecided,
     ];
 
-    fn of(record: &Snapshot, running: Slot) -> Standing {
-        match record.newest() {
-            Some(r) if record.consistent() && r.active == running => Standing::Committed,
-            Some(_) if record.consistent() => Standing::OtherSlot,
-            _ => Standing::Undecided,
+    fn of(record: &Snapshot, running: &RunningSystem) -> Standing {
+        let Some(current) = record.newest().filter(|_| record.consistent()) else {
+            return Standing::Undecided;
+        };
+        let slot = running.boot().slot;
+        if current.active != slot {
+            return Standing::OtherSlot;
         }
+        let build = current.build_id[usize::from(slot.index())];
+        if build == [0; 8]
+            || build != running.build().system.build_id()
+            || !current.is_bootable(slot)
+        {
+            return Standing::Undecided;
+        }
+        Standing::Committed
     }
 }
 
@@ -220,7 +230,7 @@ impl Confirmer {
             device: self.device.verifying_key().to_bytes(),
             controller_nonce,
             device_nonce: fresh_nonce()?,
-            standing: Standing::of(record, running.boot().slot),
+            standing: Standing::of(record, running),
             running: *running,
         };
         let raw = statement.encode();

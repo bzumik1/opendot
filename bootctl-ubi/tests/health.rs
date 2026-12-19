@@ -116,6 +116,9 @@ fn interrupt(link: &mut health::Watched) {
 
     let marker = Path::new("/tmp/board/between-copies");
     assert!(!marker.exists());
+    let sent = Path::new(writer::REQUEST_SENT);
+    assert!(!sent.exists());
+    let mut answered = false;
     let mut child = std::process::Command::new("/proc/self/exe")
         .args([
             "--ignored",
@@ -137,12 +140,16 @@ fn interrupt(link: &mut health::Watched) {
             child.wait().unwrap();
             panic!("writer did not reach the second change");
         }
-        link.round_now().unwrap();
+        if !answered && sent.is_file() {
+            link.round_now().unwrap();
+            answered = true;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     let busy = matches!(UbiStore::open(), Err(UbiError::Busy));
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(answered);
     assert!(busy, "another writer could open the volume");
     link.round_now().unwrap();
     assert!(
@@ -172,6 +179,7 @@ fn interrupted_trial() {
     let mut store = prepare(&initial);
     store.close();
     let mut link = health::Watched::start(&running, DeviceLink::default());
+    health::remote::begin(&running);
     interrupt(&mut link);
     nand::wait_for("the first copy's old block", || nand::status("log") >= 4);
     assert_flash_changes(1);
@@ -180,6 +188,7 @@ fn interrupted_trial() {
     let divergent = checkpoint(&mut store, 1);
     assert_eq!(divergent, [initial, new.clone()]);
     selection::verify(&divergent, &running, true);
+    health::remote::check(&running, &mut store, bootctl::Reply::Undecided);
     assert_eq!(
         settle_trial(&mut store, &running, &mut link),
         Err(TxnError::Refused(Refusal::RecordsDiverge))
@@ -214,6 +223,7 @@ fn interrupted_trial() {
         let report = settle_trial(&mut store, &running, &mut link).unwrap();
         report.settled.unwrap();
         assert_eq!(report.record, expected);
+        health::remote::check(&running, &mut store, bootctl::Reply::Committed);
         link.check_deadline(true, 0);
         selection::verify(&repaired, &running, true);
     } else {

@@ -104,7 +104,9 @@ aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
     bootctl/tests/oracle/driver.c "$board/opendot_ab.c" -o "$ROOT/oracle"
 ```
 
-For each trial slot the guest pauses the agent after the first supervisor request and before the reply. The final encrypted probe must fail with both record copies unchanged. The daemon exchanges messages over its Unix socket. The test advances the simulated board clock in five-second steps after the exchange and compares the daemon's report with watchdog keepalive calls.
+**Controller in the guest.** The guest starts with a synthetic trial already running. It creates one order using a fixture for the previous boot ID and the running build as the target. For every exchange a controller thread opens the ledger and sends a fresh challenge over loopback TCP. The device reads both records from the test store and signs its statement. The test reopens the ledger after the reply. A request to confirm must produce a valid signature while leaving the order open. A final report must close that same order only after both records agree. The controller and device use test keys. This checks neither issuance of the order before a reboot nor reachability from a different machine.
+
+Before each agent stall case the guest obtains a valid confirmation for a different boot ID with the same build, slot and sequence. The commit must refuse it before asking the supervisor and without writing either copy. The guest then obtains a fresh confirmation for its own boot. For each trial slot the guest pauses the agent after the first supervisor request and before the reply. The final encrypted probe must fail with both record copies unchanged. The daemon exchanges messages over its Unix socket. The test advances the simulated board clock in five-second steps after the exchange and compares the daemon's report with watchdog keepalive calls.
 
 | Scenario | Expected result |
 |---|---|
@@ -112,7 +114,7 @@ For each trial slot the guest pauses the agent after the first supervisor reques
 | Agent resumes before retry | Two record writes and a successful settlement. Feeding continues through 930 s. U-Boot selects the new slot on both watchdog and orderly resets. |
 | First `committed` message lost after both writes | Repair finds consistent copies and a second settlement succeeds without another write. The same feed and slot checks apply. |
 
-In this configuration the C selection code reads the resulting in-memory records. The test models the warm reset register, assumes both slots load and uses synthetic reachability and remote confirmation. It does not reboot the guest, exercise physical watchdog hardware, write NAND or verify FIT signatures. These cases count as zero hardware trials and zero power cuts. Both agent profiles passed all six trial cases in ARM64 QEMU. Delaying expiry by five seconds in a scratch daemon failed the 900 s assertion. A scratch build omitting the final local probe incorrectly committed the trial and failed the earlier guest check.
+In this configuration the C selection code reads the resulting in-memory records. The test models the warm reset register, assumes both slots load and uses a synthetic reachability marker with a loopback controller. It does not reboot the guest, exercise physical watchdog hardware, write NAND or verify FIT signatures. These cases count as zero hardware trials and zero power cuts. Both agent profiles passed all six trial cases in ARM64 QEMU. Delaying expiry by five seconds in a scratch daemon failed the 900 s assertion. A scratch build omitting the final local probe incorrectly committed the trial and failed the earlier guest check.
 
 **Repeat on synthetic NAND.** The `health` integration test in `bootctl-ubi` runs the same six cases against Linux UBI and four more with a separate writer process. It uses a separate initramfs and the lab's loopback kernel. Use an empty absolute output directory, the kernel from `build-kernel-net.sh` with its matching configuration, the Buildroot target tree and a staged ARM64 agent. The builder copies only the BusyBox binary and two libraries from that tree. It takes the service scripts from the overlay and generates no persistent keys. It requires the ARM64 musl Rust target, cached crates, jq and the ARM64 GNU C cross compiler.
 
@@ -124,7 +126,7 @@ LAB_LOG=health.log LAB_TIMEOUT=420 sh bootctl-ubi/lab/run-net.sh health
 
 Run `health` alone. Each case formats the synthetic device, seeds two copies in the first two logical eraseblocks of `cache` and clears the operation log. In the six agent stall cases the first failed probe must leave the log empty. A successful retry must change each copy exactly once. Each change produces a volume identifier header, a 4096-byte data write, an erase and an erase counter header. Recovery of a lost settlement must add no operations. The test compares the live records with the bytes read after detaching and reattaching UBI, then feeds those bytes to the U-Boot C selection code. It checks all 124,803 other data pages per case and detaches the device. A scratch build that rewrote an identical copy after the failed probe was caught by the extra header write even though the bytes still matched.
 
-**Interruption between the two copies.** For each trial slot a child process obtains fresh local and remote proof and starts `commit_trial`. It writes copy 1 and verifies its readback. At the call to change copy 0 the child signals the parent and waits. The parent checks that another writer cannot open the volume, kills the child with SIGKILL and waits for it to exit. It reopens the volume, checks the NAND log and reattaches UBI. Copy 0 must still have sequence 2 and copy 1 must have sequence 3. The C selection code already picks the new slot on a simulated watchdog reset. The supervisor has a stricter requirement. `settle_trial` must refuse with `RecordsDiverge` and leave both copies untouched.
+**Interruption between the two copies.** For each trial slot a child process obtains fresh local and remote proof and starts `commit_trial`. The child signals the parent only after sending its live health request. The parent then samples the clock and runs a supervisor round. This keeps the simulated check time from preceding the request. The child writes copy 1 and verifies its readback. At the call to change copy 0 the child signals the parent and waits. The parent checks that another writer cannot open the volume, kills the child with SIGKILL and waits for it to exit. It reopens the volume, checks the NAND log and reattaches UBI. Copy 0 must still have sequence 2 and copy 1 must have sequence 3. The C selection code already picks the new slot on a simulated watchdog reset. The supervisor has a stricter requirement. `settle_trial` must refuse with `RecordsDiverge` and leave both copies untouched.
 
 | Case | Expected result |
 |---|---|
@@ -135,7 +137,7 @@ For both trial slots and both recovery cases, the guest also injects four read f
 
 A scratch build allowing settlement from the newest readable copy alone failed the premature settlement check. Another scratch build rewrote the current copy during repair and failed the two-write limit. The interruption targets a process after a complete, verified write. It does not simulate loss of power during a NAND operation.
 
-Both the default and HTTPS agents passed all ten cases on synthetic NAND. The kernel, UBI implementation, agent and watchdog policy run in QEMU. The storage medium, watchdog device, network conditions, boot identity and remote approval are simulated. No firmware is installed, and this test contributes zero physical power cuts.
+Both the default and HTTPS agents passed all ten cases on synthetic NAND. The kernel, UBI implementation, agent and watchdog policy run in QEMU. The storage medium, watchdog device, network conditions and boot identity are simulated. The guest controller sees `Undecided` after a writer dies between copies. Only the repaired and settled case then reports `Committed` to that controller. No firmware is installed, and this test contributes zero physical power cuts.
 
 **Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s, up to 900 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 
@@ -177,7 +179,7 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 - The confirmation names every item because it signs all of them, and the device parses nothing from the network: it checks one signature against the statement it holds in memory.
 - A statement is valid for 60 s on the monotonic clock, for one confirmation. A new query replaces it. A wrong signature does not consume it, so garbage cannot block a real confirmation; a flood of queries can, which costs the trial and never commits it.
 - It is held only in the updater's memory. A restarted updater has no pending statement, and a restarted device has another `boot_id`.
-- `standing` says what the two copies of the record say about the running slot: `Committed` (1) only when both copies were read, are valid and identical and name it; `OtherSlot` (0) when both are identical and name the other slot; `Undecided` (2) for everything else, such as one unreadable copy or two different ones. Any other value does not parse. It is information for the controller, not a condition for anything on the device.
+- `standing` says what the two copies of the record say about the running slot: `Committed` (1) only when both copies were read, are valid and identical, name it and hold its nonzero system build ID; `OtherSlot` (0) when both are identical and name the other slot; `Undecided` (2) for everything else, such as one unreadable copy or two different ones. Any other value does not parse. It is information for the controller, not a condition for anything on the device.
 - The transport needs no secrecy or integrity of its own.
 
 ## The controller and failed builds
@@ -189,13 +191,15 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 | The device reports | Answer |
 |---|---|
 | the ordered slot, `seq` and build, reason `trial`, a new `boot_id` | the confirmation |
-| the ordered slot and build after a new `boot_id`, standing `Committed` | `Committed`, attempt closed |
+| the ordered slot and build after a new `boot_id`, standing `Committed`, either the ordered trial with its original sequence or a normal boot with the next sequence (including wrap) | `Committed`, attempt closed |
 | the ordered slot and build, or the old slot, after a new `boot_id`, standing `Undecided` | `Undecided`: no confirmation, the attempt stays open |
 | the old slot while both copies name the ordered one, reason other than `fallback` and `both-failing` | `CommittedNotRunning`: the attempt stays open, and an orderly reboot boots the committed slot |
 | the ordered slot and build, but another `seq` or reason | refused, the attempt stays open |
 | still the boot it started from | `NotYet` |
 | another boot on the old slot while both copies name the old slot, or a `fallback` or `both-failing` boot there with a decided record, or another build in the ordered slot (a wrong FIT and system pair) | `Failed`, attempt closed |
 | after `Committed`: `fallback` or `both-failing` on the other slot | the build counts as failed after all |
+
+After the ledger records success, a fresh report for the same slot and build must still show that both copies agree on that slot and its build ID. Otherwise the controller answers `Undecided` and preserves the historical outcome. It refuses a `both-failing` boot of that slot. The signed sequence comes from the boot handoff. The statement does not carry the current raw record or its sequence. The guest checks the exact successor bytes independently after reattachment.
 
 **An unclear commit.** The commit writes one copy, checks it, writes the other and reads both again. Whoever did not get its answer knows nothing, so neither side concludes anything from the silence, and neither repeats the commit or the trial. The next signed statement decides:
 

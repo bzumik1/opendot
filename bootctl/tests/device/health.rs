@@ -1,3 +1,6 @@
+#[path = "remote.rs"]
+pub(crate) mod remote;
+
 use crate::{checkpoint, common, finish, prepare, selection};
 use bootctl::supervisor::Moment;
 use bootctl::{SupervisorCheck, SupervisorLink, SupervisorReport};
@@ -190,13 +193,33 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
 
     let slot = running.boot().slot;
     let initial = selection::initial(&running);
+    let mut successor = bootctl::record::parse(&initial).unwrap();
+    successor.seq = 3;
+    successor.active = slot;
     let mut store = prepare(&initial);
     let mut link = Watched::start(&running, device);
+    remote::begin(&running);
+    let previous = common::running_as(running.boot(), &common::boot_id(11), running.build());
+    assert_ne!(previous.boot_id(), running.boot_id());
+    let stale = Proof {
+        remote: remote::confirm(&previous, &mut store),
+        health: link.device.health(&running).unwrap(),
+    };
+    assert_eq!(
+        commit_trial(&mut store, &running, &stale, &mut link, 0),
+        Err(TxnError::Refused(Refusal::ConfirmationFromAnotherBoot))
+    );
+    assert_eq!(link.checks, 0);
+    assert_eq!(
+        checkpoint(&mut store, 0),
+        [initial.clone(), initial.clone()]
+    );
+    println!("LAB controller previous_boot=refused writes=0");
     let attempt = |store: &mut dyn bootctl::store::RecordStore, link: &mut Watched| {
         let health = link.device.health(&running).unwrap();
         let proof = Proof {
             health,
-            remote: common::remote_at(&running, Instant::now()),
+            remote: remote::confirm(&running, store),
         };
         commit_trial(store, &running, &proof, link, 0)
     };
@@ -235,7 +258,9 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
     } else {
         done.settled.unwrap();
     }
+    remote::check(&running, &mut store, bootctl::Reply::Committed);
     link.check_deadline(true, 2);
+    assert_eq!(done.record, successor);
     assert_eq!(done.record.active, slot);
     assert_eq!(
         done.record.build_id[usize::from(slot.index())],

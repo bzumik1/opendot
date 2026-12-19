@@ -600,9 +600,26 @@ fn the_controller_confirms_only_the_ordered_trial() {
     type Want<'a> = &'a dyn Fn(&Result<Reply, ControlError>) -> bool;
     let failed: Want = &|r| matches!(r, Ok(Reply::Failed));
     let confirm: Want = &|r| matches!(r, Ok(Reply::Confirm(_)));
-    let cases: [(&str, Slot, BootReason, u32, u32, BuildIdentity, Want); 11] = [
+    let cases: [(&str, Slot, BootReason, u32, u32, BuildIdentity, Want); 12] = [
         ("good", Slot::B, BootReason::Trial, 6, 2, good, confirm),
-        ("slot", Slot::A, BootReason::Trial, 6, 2, good, failed),
+        (
+            "slot",
+            Slot::A,
+            BootReason::Trial,
+            6,
+            2,
+            identity(build(1)),
+            failed,
+        ),
+        (
+            "slot and record disagree",
+            Slot::A,
+            BootReason::Trial,
+            6,
+            2,
+            good,
+            &|r| matches!(r, Ok(Reply::Undecided)),
+        ),
         ("older seq", Slot::B, BootReason::Trial, 5, 2, good, &|r| {
             mismatch(r, Item::Seq)
         }),
@@ -1313,5 +1330,78 @@ fn a_copy_that_cannot_be_read_is_never_a_verdict() {
             answered(&mut unit, &mut control),
             Reply::Committed
         ));
+    }
+}
+
+#[test]
+fn committed_requires_the_ordered_transition_and_current_agreement() {
+    for slot in Slot::ALL {
+        for seq in [6, 0xffff_fffe] {
+            let dir = scratch("ordered-successor");
+            let mut control = controller(&dir);
+            let order = Order {
+                device: device_key(1).verifying_key().to_bytes(),
+                from_boot: boot_id(1),
+                slot,
+                seq,
+                build: identity(build(9)),
+            };
+            control.begin(&order).unwrap();
+            let next = bootctl::seq::next(seq);
+            let new = record(next, slot, [build(9); 2]).encode().unwrap();
+            let old = record(seq, slot.other(), [build(9); 2]).encode().unwrap();
+            let report = |control: &mut Controller, reason, at, a: &Vec<u8>, b: &Vec<u8>| {
+                let running = running_as(&info(slot, reason, at), &boot_id(2), &order.build);
+                let snap = Snapshot::load(&mut MemStore::with_copies(a.clone(), b.clone()));
+                let now = Instant::now();
+                let nonce = control.query(&order.device, now).unwrap();
+                let statement = confirmer(&device_key(1))
+                    .statement(&running, &snap, nonce, now)
+                    .unwrap();
+                control.receive(&order.device, &statement, now)
+            };
+            for build_id in [[0; 8], build(8)] {
+                let wrong = record(next, slot, [build_id; 2]).encode().unwrap();
+                assert_eq!(
+                    report(&mut control, BootReason::Normal, next, &wrong, &wrong).unwrap(),
+                    Reply::Undecided
+                );
+                assert_eq!(last(&control), Outcome::Started);
+            }
+            for (reason, at, item) in [
+                (BootReason::Trial, next, Item::Seq),
+                (BootReason::Normal, seq, Item::Seq),
+                (BootReason::Normal, bootctl::seq::next(next), Item::Seq),
+                (BootReason::BothFailing, next, Item::BootReason),
+                (BootReason::Key, seq, Item::BootReason),
+            ] {
+                let result = report(&mut control, reason, at, &new, &new);
+                assert!(
+                    matches!(result, Err(ControlError::Mismatch(i)) if i == item),
+                    "{reason:?} {at}: {result:?}"
+                );
+                assert_eq!(last(&control), Outcome::Started);
+            }
+            assert_eq!(
+                report(&mut control, BootReason::Normal, next, &new, &new).unwrap(),
+                Reply::Committed
+            );
+            let mut control = reopened(&dir, control);
+            for (a, b) in [(&new, &old), (&old, &old)] {
+                assert_eq!(
+                    report(&mut control, BootReason::Normal, next, a, b).unwrap(),
+                    Reply::Undecided
+                );
+            }
+            assert!(matches!(
+                report(&mut control, BootReason::BothFailing, next, &new, &new),
+                Err(ControlError::Mismatch(Item::BootReason))
+            ));
+            assert_eq!(last(&control), Outcome::Committed);
+            assert_eq!(
+                report(&mut control, BootReason::Normal, next, &new, &new).unwrap(),
+                Reply::Committed
+            );
+        }
     }
 }

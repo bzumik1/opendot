@@ -3,12 +3,45 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bootctl::store::{IoError, RecordStore};
+use bootctl::supervisor::Moment;
+use bootctl::txn::{CommitLink, HealthCheck};
 use bootctl::txn::{Proof, commit_trial};
-use bootctl::{DeviceLink, RunningSystem};
+use bootctl::{DeviceLink, RunningSystem, SupervisorCheck, SupervisorLink};
 use bootctl_ubi::UbiStore;
 
 const BETWEEN_COPIES: &str = "/tmp/board/between-copies";
 const KILL_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) const REQUEST_SENT: &str = "/tmp/board/writer-request";
+
+struct WriterLink(DeviceLink);
+
+impl SupervisorLink for WriterLink {
+    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
+        self.0.now()
+    }
+
+    fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+        assert!(request.starts_with("check "));
+        self.0.ask(request)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(REQUEST_SENT)
+            .unwrap();
+        Ok(())
+    }
+
+    fn answer(&mut self, timeout: Duration) -> Result<String, SupervisorCheck> {
+        self.0.answer(timeout)
+    }
+}
+
+impl CommitLink for WriterLink {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck> {
+        self.0.check_local(running)
+    }
+}
 
 struct Interrupted {
     store: UbiStore,
@@ -73,8 +106,8 @@ fn interrupted_writer() {
     let mut link = DeviceLink::default();
     let proof = Proof {
         health: link.health(&running).unwrap(),
-        remote: crate::common::remote_at(&running, Instant::now()),
+        remote: crate::health::remote::confirm(&running, &mut store),
     };
-    let outcome = commit_trial(&mut store, &running, &proof, &mut link, 0);
+    let outcome = commit_trial(&mut store, &running, &proof, &mut WriterLink(link), 0);
     panic!("the writer was not interrupted: {outcome:?}");
 }
