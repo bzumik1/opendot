@@ -1,3 +1,9 @@
+use crate::output::Order;
+#[cfg(feature = "announce-https")]
+use crate::{
+    https_source::{Fault, Identity, Pin, Site, Stream, Trust},
+    session_time::Missing,
+};
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
@@ -13,16 +19,22 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 256;
 const READ_SLICE: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const PLAIN: &str = "http://";
+
+#[derive(Debug, Clone)]
 pub struct Origin {
+    scheme: &'static str,
     addr: SocketAddr,
     host: String,
     prefix: String,
+    #[cfg(feature = "announce-https")]
+    identity: Option<Identity>,
 }
 
 impl Origin {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let (addr, host, path) = split_url(text)
+        let (host, path, addr) = split_url(text, PLAIN)
+            .and_then(|(host, path)| Some((host, path, literal(host)?)))
             .ok_or("the announcement source must be http://LOOPBACK-IP:PORT/PATH/")?;
         if !addr.ip().is_loopback() {
             return Err("the announcement source must be a loopback address".into());
@@ -31,9 +43,24 @@ impl Origin {
             return Err("the announcement source path must be plain and end with /".into());
         }
         Ok(Self {
+            scheme: PLAIN,
             addr,
             host: host.to_string(),
             prefix: path.to_string(),
+            #[cfg(feature = "announce-https")]
+            identity: None,
+        })
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn secure(site: &Site, pins: &[Pin], trust: &Arc<Trust>) -> Result<Self, String> {
+        let (addr, identity) = site.locate(pins, trust)?;
+        Ok(Self {
+            scheme: "https://",
+            addr,
+            host: site.authority().to_string(),
+            prefix: site.prefix().to_string(),
+            identity: Some(identity),
         })
     }
 
@@ -41,10 +68,9 @@ impl Origin {
         if url.len() > MAX_URL_BYTES || url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
             return Err(Refusal::NotApproved);
         }
-        let (addr, host, target) = split_url(url).ok_or(Refusal::NotApproved)?;
+        let (host, target) = split_url(url, self.scheme).ok_or(Refusal::NotApproved)?;
         let path = target.split(['?', '#']).next().unwrap_or_default();
-        if addr != self.addr
-            || host != self.host
+        if host != self.host
             || target.contains('#')
             || !path.starts_with(&self.prefix)
             || !clean_path(path)
@@ -58,18 +84,22 @@ impl Origin {
         self.addr
     }
 
+    pub fn secured(&self) -> bool {
+        self.scheme != PLAIN
+    }
+
     pub fn host(&self) -> &str {
         &self.host
     }
 }
 
-fn split_url(text: &str) -> Option<(SocketAddr, &str, &str)> {
-    let rest = text.strip_prefix("http://")?;
-    let slash = rest.find('/')?;
-    let (host, path) = rest.split_at(slash);
-    if host.contains('@') {
-        return None;
-    }
+pub fn split_url<'a>(text: &'a str, scheme: &str) -> Option<(&'a str, &'a str)> {
+    let rest = text.strip_prefix(scheme)?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    (!host.contains('@')).then_some((host, path))
+}
+
+fn literal(host: &str) -> Option<SocketAddr> {
     let (ip, port) = if let Some(inner) = host.strip_prefix('[') {
         let (ip, port) = inner.split_once("]:")?;
         (ip, port)
@@ -81,10 +111,10 @@ fn split_url(text: &str) -> Option<(SocketAddr, &str, &str)> {
         return None;
     }
     let port: u16 = port.parse().ok()?;
-    Some((SocketAddr::new(ip, port), host, path))
+    Some(SocketAddr::new(ip, port))
 }
 
-fn clean_path(path: &str) -> bool {
+pub fn clean_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     path.starts_with('/')
         && !path.contains('\\')
@@ -111,6 +141,8 @@ pub enum Refusal {
     Status(u16),
     Cancelled,
     Io,
+    #[cfg(feature = "announce-https")]
+    Tls(Fault),
 }
 
 impl Refusal {
@@ -125,6 +157,8 @@ impl Refusal {
             Self::Status(code) => format!("HTTP status {code}"),
             Self::Cancelled => "cancelled".into(),
             Self::Io => "connection failed".into(),
+            #[cfg(feature = "announce-https")]
+            Self::Tls(fault) => fault.describe().into(),
         }
     }
 
@@ -154,6 +188,8 @@ fn refusal(kind: Refusal) -> io::Error {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub connect: Duration,
+    #[cfg(feature = "announce-https")]
+    pub handshake: Duration,
     pub response: Duration,
     pub stall: Duration,
 }
@@ -162,14 +198,68 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(3),
+            #[cfg(feature = "announce-https")]
+            handshake: Duration::from_secs(5),
             response: Duration::from_secs(10),
             stall: Duration::from_secs(5),
         }
     }
 }
 
+enum Transport {
+    Plain(TcpStream),
+    #[cfg(feature = "announce-https")]
+    Tls(Box<Stream>),
+}
+
+impl Transport {
+    fn open(
+        origin: &Origin,
+        limits: Limits,
+        cancel: &AtomicBool,
+        order: &Order,
+    ) -> Result<Self, Refusal> {
+        #[cfg(feature = "announce-https")]
+        if let Some(identity) = &origin.identity {
+            let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
+            let sample = clock.sample(cancel).map_err(|missing| match missing {
+                Missing::Cancelled => Refusal::Cancelled,
+                Missing::Unanswered => Fault::NoTime.into(),
+                Missing::Invalid => Fault::BadTime.into(),
+            })?;
+            let stream = Stream::open(origin.addr(), identity, sample, limits, cancel)?;
+            return Ok(Self::Tls(Box::new(stream)));
+        }
+        let _ = (cancel, order);
+        let stream = TcpStream::connect_timeout(&origin.addr(), limits.connect)
+            .map_err(|_| Refusal::Connect)?;
+        stream
+            .set_nodelay(true)
+            .and_then(|()| stream.set_read_timeout(Some(READ_SLICE)))
+            .and_then(|()| stream.set_write_timeout(Some(limits.connect)))
+            .map_err(|_| Refusal::Io)?;
+        Ok(Self::Plain(stream))
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.write_all(bytes),
+            #[cfg(feature = "announce-https")]
+            Self::Tls(stream) => stream.write_all(bytes),
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(out),
+            #[cfg(feature = "announce-https")]
+            Self::Tls(stream) => stream.read(out),
+        }
+    }
+}
+
 struct Wire {
-    stream: TcpStream,
+    stream: Transport,
     cancel: Arc<AtomicBool>,
     stall: Duration,
     deadline: Option<Instant>,
@@ -319,23 +409,19 @@ pub fn fetch(
     target: &str,
     limits: Limits,
     cancel: Arc<AtomicBool>,
+    order: &Order,
 ) -> Result<Body, Refusal> {
-    let started = Instant::now();
-    let stream =
-        TcpStream::connect_timeout(&origin.addr(), limits.connect).map_err(|_| Refusal::Connect)?;
-    stream.set_nodelay(true).map_err(|_| Refusal::Io)?;
-    stream
-        .set_read_timeout(Some(READ_SLICE))
-        .map_err(|_| Refusal::Io)?;
-    stream
-        .set_write_timeout(Some(limits.connect))
-        .map_err(|_| Refusal::Io)?;
+    let mut started = Instant::now();
+    let mut stream = Transport::open(origin, limits, &cancel, order)?;
+    if origin.secured() {
+        started = Instant::now();
+    }
     let request = format!(
         "GET {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: opendot-agent/{}\r\nAccept: audio/wav, audio/x-wav\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         origin.host(),
         env!("CARGO_PKG_VERSION")
     );
-    (&stream)
+    stream
         .write_all(request.as_bytes())
         .map_err(|_| Refusal::Io)?;
     let mut wire = Wire {
@@ -467,6 +553,8 @@ pub mod tests {
     pub fn quick() -> Limits {
         Limits {
             connect: Duration::from_secs(1),
+            #[cfg(feature = "announce-https")]
+            handshake: Duration::from_millis(400),
             response: Duration::from_millis(400),
             stall: Duration::from_millis(300),
         }
@@ -478,6 +566,7 @@ pub mod tests {
             "/announce/a.wav",
             limits,
             Arc::new(AtomicBool::new(false)),
+            &Order::now(),
         )?;
         let mut out = Vec::new();
         body.read_to_end(&mut out)
@@ -679,6 +768,7 @@ pub mod tests {
             "/announce/a.wav",
             limits,
             Arc::clone(&cancel),
+            &Order::now(),
         )
         .unwrap();
         let mut four = [0u8; 4];

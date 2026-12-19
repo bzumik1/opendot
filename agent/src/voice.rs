@@ -1,4 +1,11 @@
 use crate::proto::{Fields, FrameError, Message, Value};
+#[cfg(feature = "announce-https")]
+use crate::session_time::Clock;
+#[cfg(feature = "announce")]
+use crate::{
+    output::Order,
+    speech::{Speaker, Ticket},
+};
 use std::{
     fmt,
     io::{self, BufRead, ErrorKind, Read, Write},
@@ -17,12 +24,16 @@ pub const RUN_RESPONSE: u32 = 91;
 pub const EVENT_RESPONSE: u32 = 92;
 pub const AUDIO: u32 = 106;
 pub const RESPONSE_FINISHED: u32 = 120;
+#[cfg(feature = "announce")]
+pub const ANNOUNCE_REQUEST: u32 = 119;
 pub const CONFIGURATION_REQUEST: u32 = 121;
 pub const CONFIGURATION_RESPONSE: u32 = 122;
 
 const FEATURE_VOICE_ASSISTANT: u64 = 1;
 const FEATURE_API_AUDIO: u64 = 4;
-pub const FEATURES: u64 = FEATURE_VOICE_ASSISTANT | FEATURE_API_AUDIO;
+#[cfg(feature = "announce")]
+const FEATURE_ANNOUNCE: u64 = 16;
+const FEATURES: u64 = FEATURE_VOICE_ASSISTANT | FEATURE_API_AUDIO;
 
 const SUBSCRIBE_API_AUDIO: u64 = 1 | 4;
 const REQUEST_USE_VAD: u64 = 1;
@@ -240,6 +251,13 @@ struct Probe {
     answered: bool,
 }
 
+#[cfg(feature = "announce")]
+struct Speech {
+    id: u64,
+    announcement: bool,
+    ticket: Arc<Ticket>,
+}
+
 struct Inner {
     next_id: u64,
     mute: Mute,
@@ -252,6 +270,8 @@ struct Inner {
     phase: Phase,
     source: Option<Box<dyn AudioSource>>,
     responding: bool,
+    #[cfg(feature = "announce")]
+    speech: Option<Speech>,
     unanswered: bool,
     ended: bool,
     probe: Option<Probe>,
@@ -303,6 +323,39 @@ impl Inner {
         if self.phase != Phase::Idle {
             self.settle(Phase::Idle, why);
         }
+    }
+
+    #[cfg(feature = "announce")]
+    fn played(&self) -> Option<bool> {
+        self.speech
+            .as_ref()
+            .map_or(Some(false), |speech| speech.ticket.played())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn played(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    #[cfg(feature = "announce")]
+    fn announcing(&self) -> bool {
+        self.speech
+            .as_ref()
+            .is_some_and(|speech| speech.announcement)
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn announcing(&self) -> bool {
+        false
+    }
+
+    fn due(&self) -> Option<bool> {
+        let settled = match self.phase {
+            Phase::Idle | Phase::Starting { .. } => true,
+            Phase::Draining { .. } => self.announcing(),
+            _ => false,
+        };
+        self.played().filter(|_| self.responding && settled)
     }
 
     fn wake(&self) {
@@ -393,7 +446,7 @@ pub struct Voice {
     inner: Mutex<Inner>,
     observer: OnceLock<Observer>,
     #[cfg(feature = "announce")]
-    on_start: OnceLock<Observer>,
+    speaker: OnceLock<Arc<dyn Speaker>>,
     closing: OnceLock<Instant>,
     released: Condvar,
 }
@@ -426,6 +479,8 @@ impl Voice {
                 phase: Phase::Idle,
                 source: None,
                 responding: false,
+                #[cfg(feature = "announce")]
+                speech: None,
                 unanswered: false,
                 ended: false,
                 probe: None,
@@ -434,15 +489,96 @@ impl Voice {
             }),
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
-            on_start: OnceLock::new(),
+            speaker: OnceLock::new(),
             closing: OnceLock::new(),
             released: Condvar::new(),
         }
     }
 
     #[cfg(feature = "announce")]
-    pub fn on_start(&self, hook: impl Fn() + Send + Sync + 'static) -> bool {
-        self.on_start.set(Box::new(hook)).is_ok()
+    pub fn set_speaker(&self, speaker: Arc<dyn Speaker>) -> bool {
+        self.speaker.set(speaker).is_ok()
+    }
+
+    #[cfg(feature = "announce")]
+    fn answer(&self, id: u64, payload: &[u8], order: Order) -> io::Result<()> {
+        let mut inner = self.lock();
+        let expected = matches!(inner.phase, Phase::AwaitingEnd { .. })
+            && !inner.unanswered
+            && self.closing().is_none();
+        if !inner.owned_by(id) || !expected {
+            return Ok(());
+        }
+        let (Some(speaker), Some(owner)) = (self.speaker.get(), &inner.owner) else {
+            return Ok(());
+        };
+        let Some(url) = answer_url(payload)? else {
+            eprintln!("voice: the answer has no audio");
+            return Ok(());
+        };
+        let ticket = Ticket::new(Arc::clone(&owner.waker));
+        match speaker.speak(&[url], order, ticket.completion()) {
+            Ok(id) => {
+                inner.responding = true;
+                inner.speech = Some(Speech {
+                    id,
+                    announcement: false,
+                    ticket,
+                });
+                eprintln!("voice: run {} answer playing", inner.run);
+            }
+            Err(reason) => eprintln!("voice: the answer is not played, {reason}"),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "announce")]
+    fn announce(&self, id: u64, payload: &[u8], order: Order) -> io::Result<Reply> {
+        let (urls, conversation) = announcement(payload)?;
+        let Some(speaker) = self.speaker.get() else {
+            return Ok(None);
+        };
+        let mut inner = self.lock();
+        let Some(owner) = inner.owner.as_ref().filter(|owner| owner.id == id) else {
+            return Ok(Some((RESPONSE_FINISHED, Vec::new())));
+        };
+        let ticket = Ticket::new(Arc::clone(&owner.waker));
+        let done = ticket.completion();
+        self.cut(&mut inner, "an announcement came");
+        let spoken = if self.closing().is_some() {
+            Err("the agent stops".into())
+        } else if conversation {
+            Err("a conversation after it is not supported".into())
+        } else if urls.is_empty() {
+            Err("it has no audio".into())
+        } else {
+            speaker.speak(&urls, order, done)
+        };
+        let id = match spoken {
+            Ok(id) => {
+                eprintln!("voice: announcement playing");
+                id
+            }
+            Err(reason) => {
+                eprintln!("voice: the announcement is not played, {reason}");
+                self.hush(&inner);
+                0
+            }
+        };
+        inner.responding = true;
+        inner.speech = Some(Speech {
+            id,
+            announcement: true,
+            ticket,
+        });
+        Ok(None)
+    }
+
+    #[cfg(feature = "announce")]
+    fn hush(&self, inner: &Inner) {
+        if let (Some(speaker), Some(speech)) = (self.speaker.get(), &inner.speech) {
+            speaker.hush(speech.id);
+        }
     }
 
     #[cfg(feature = "announce")]
@@ -455,6 +591,14 @@ impl Voice {
 
     fn guard(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn features(&self) -> u64 {
+        #[cfg(feature = "announce")]
+        if self.speaker.get().is_some() {
+            return FEATURES | FEATURE_ANNOUNCE;
+        }
+        FEATURES
     }
 
     fn lock(&self) -> Locked<'_> {
@@ -476,6 +620,8 @@ impl Voice {
             .get_or_init(|| Instant::now() + self.timing.close);
         let mut inner = self.lock();
         inner.close();
+        #[cfg(feature = "announce")]
+        self.hush(&inner);
         inner.wake();
     }
 
@@ -566,8 +712,8 @@ impl Voice {
             deadline: Instant::now() + self.timing.response,
         };
         #[cfg(feature = "announce")]
-        if let Some(hook) = self.on_start.get() {
-            hook();
+        if let Some(speaker) = self.speaker.get() {
+            speaker.interrupt();
         }
         inner.wake();
         Ok(())
@@ -576,6 +722,8 @@ impl Voice {
     pub fn stop(&self) {
         let mut inner = self.lock();
         self.cut(&mut inner, "stopped");
+        #[cfg(feature = "announce")]
+        self.hush(&inner);
         inner.wake();
     }
 
@@ -629,6 +777,8 @@ impl Voice {
             voice: self,
             id: inner.next_id,
             wake,
+            #[cfg(feature = "announce-https")]
+            clock: None,
             waker: Arc::new(waker),
         })
     }
@@ -643,6 +793,11 @@ impl Voice {
         }
         inner.drop_run(why);
         inner.responding = false;
+        #[cfg(feature = "announce")]
+        {
+            self.hush(&inner);
+            inner.speech = None;
+        }
         inner.probe = None;
         eprintln!("voice: client gone, {why}");
         let waiting = inner.waiting.take();
@@ -770,6 +925,10 @@ impl Voice {
             }
             _ => {}
         }
+        #[cfg(feature = "announce")]
+        if kind == EVENT_ERROR {
+            self.hush(&inner);
+        }
     }
 
     pub fn step(&self, id: u64, outlet: &mut dyn Outlet) -> io::Result<Wait> {
@@ -828,16 +987,26 @@ impl Voice {
     fn advance(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
         loop {
             let now = Instant::now();
-            if inner.responding
-                && matches!(inner.phase, Phase::Idle | Phase::Starting { .. })
+            if let Some(played) = inner.due()
                 && outlet.writable()?
             {
-                outlet.send(RESPONSE_FINISHED, &[])?;
+                let what = if inner.announcing() {
+                    "announcement"
+                } else {
+                    "answer"
+                };
+                let finished = Message::default().bool(1, played);
+                outlet.send(RESPONSE_FINISHED, &finished.into_bytes())?;
                 inner.responding = false;
-                eprintln!("voice: answer reported as not played");
+                #[cfg(feature = "announce")]
+                {
+                    inner.speech = None;
+                }
+                let played = if played { "played" } else { "not played" };
+                eprintln!("voice: {what} reported as {played}");
             }
             match inner.phase {
-                Phase::Idle if inner.responding => {
+                Phase::Idle if inner.due().is_some() => {
                     return Ok(Wait::writable(now + self.timing.drain));
                 }
                 Phase::Idle => return Ok(Wait::default()),
@@ -845,6 +1014,9 @@ impl Voice {
                     inner.settle(Phase::Idle, "the request could not be sent");
                 }
                 Phase::Starting { deadline } => {
+                    if inner.responding && inner.due().is_none() {
+                        return Ok(Wait::until(deadline));
+                    }
                     if inner.responding || !outlet.writable()? {
                         return Ok(Wait::writable(deadline));
                     }
@@ -942,6 +1114,9 @@ impl Voice {
                     }
                     inner.settle(Phase::Idle, "no end after the stop");
                 }
+                Phase::Draining { deadline, .. } if inner.due().is_some() => {
+                    return Ok(Wait::writable(deadline));
+                }
                 Phase::Draining { deadline, .. } => return Ok(Wait::until(deadline)),
             }
         }
@@ -957,10 +1132,21 @@ pub struct Link<'a> {
     pub voice: &'a Voice,
     pub id: u64,
     pub wake: UnixStream,
+    #[cfg(feature = "announce-https")]
+    pub clock: Option<Arc<Clock>>,
     waker: Arc<UnixStream>,
 }
 
 impl Link<'_> {
+    #[cfg(feature = "announce")]
+    fn order(&self) -> Order {
+        Order {
+            #[cfg(feature = "announce-https")]
+            clock: self.clock.clone(),
+            ..Order::now()
+        }
+    }
+
     pub fn receive(&self, kind: u32, payload: &[u8]) -> io::Result<Reply> {
         match kind {
             SUBSCRIBE_REQUEST => {
@@ -986,12 +1172,18 @@ impl Link<'_> {
             EVENT_RESPONSE => {
                 let [event] = numbers(payload, [1])?;
                 self.voice.event(self.id, event);
+                #[cfg(feature = "announce")]
+                if event == EVENT_TTS_END {
+                    self.voice.answer(self.id, payload, self.order())?;
+                }
                 Ok(None)
             }
             PING_RESPONSE => {
                 self.voice.pong(self.id);
                 Ok(None)
             }
+            #[cfg(feature = "announce")]
+            ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
             _ => Ok(None),
         }
@@ -1016,6 +1208,46 @@ fn numbers<const N: usize>(payload: &[u8], wanted: [u32; N]) -> io::Result<[u64;
         }
     }
     Ok(found)
+}
+
+#[cfg(feature = "announce")]
+fn answer_url(payload: &[u8]) -> io::Result<Option<&str>> {
+    let mut url = None;
+    for field in Fields::new(payload) {
+        let (2, Value::Bytes(data)) = field.map_err(malformed)? else {
+            continue;
+        };
+        let (mut name, mut value): (&[u8], &[u8]) = (&[], &[]);
+        for field in Fields::new(data) {
+            match field.map_err(malformed)? {
+                (1, Value::Bytes(bytes)) => name = bytes,
+                (2, Value::Bytes(bytes)) => value = bytes,
+                _ => {}
+            }
+        }
+        if name == b"url" {
+            url = std::str::from_utf8(value)
+                .ok()
+                .filter(|url| !url.is_empty());
+        }
+    }
+    Ok(url)
+}
+
+#[cfg(feature = "announce")]
+fn announcement(payload: &[u8]) -> io::Result<(Vec<&str>, bool)> {
+    let (mut media, mut before, mut conversation) = ("", "", false);
+    for field in Fields::new(payload) {
+        match field.map_err(malformed)? {
+            (1, Value::Bytes(url)) => media = std::str::from_utf8(url).unwrap_or_default(),
+            (3, Value::Bytes(url)) => before = std::str::from_utf8(url).unwrap_or_default(),
+            (4, Value::Varint(start)) => conversation = start != 0,
+            _ => {}
+        }
+    }
+    let urls = [before, media];
+    let urls = urls.into_iter().filter(|url| !url.is_empty()).collect();
+    Ok((urls, conversation))
 }
 
 fn malformed(error: FrameError) -> io::Error {
@@ -2414,5 +2646,383 @@ mod tests {
         check_closed(&voice, asked, PROMPT);
         thread::sleep(Duration::from_millis(50));
         assert!(!voice.status().subscribed);
+    }
+
+    #[cfg(feature = "announce")]
+    mod answers {
+        use super::*;
+        use crate::speech::Completion;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
+
+        #[derive(Default)]
+        struct Fake {
+            calls: Mutex<Vec<String>>,
+            done: Mutex<Option<Completion>>,
+            refuse: Mutex<bool>,
+            ids: AtomicU64,
+        }
+
+        impl Fake {
+            fn finish(&self, played: bool) {
+                self.done.lock().unwrap().take().unwrap().finish(played);
+            }
+
+            fn calls(&self) -> Vec<String> {
+                mem::take(&mut self.calls.lock().unwrap())
+            }
+        }
+
+        impl Speaker for Fake {
+            fn speak(&self, urls: &[&str], _: Order, done: Completion) -> Result<u64, String> {
+                self.calls.lock().unwrap().push(urls.join(" "));
+                if *self.refuse.lock().unwrap() {
+                    return Err("refused".into());
+                }
+                *self.done.lock().unwrap() = Some(done);
+                Ok(self.ids.fetch_add(1, Ordering::SeqCst))
+            }
+
+            fn hush(&self, id: u64) {
+                self.calls.lock().unwrap().push(format!("hush {id}"));
+            }
+
+            fn interrupt(&self) {
+                self.calls.lock().unwrap().push("interrupt".into());
+            }
+        }
+
+        fn speaking() -> (Arc<Voice>, Arc<Fake>, SocketAddr, NoiseClient) {
+            let (voice, addr, client) = ready(timing());
+            let fake = Arc::new(Fake::default());
+            assert!(voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
+            assert!(!voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
+            (voice, fake, addr, client)
+        }
+
+        fn tts_end(client: &mut NoiseClient, name: &str, value: &[u8]) {
+            let data = Message::default().string(1, name).bytes(2, value);
+            let event = Message::default()
+                .uint(1, EVENT_TTS_END)
+                .bytes(2, &data.into_bytes());
+            client.send(EVENT_RESPONSE as u16, &event.into_bytes());
+        }
+
+        fn asked(voice: &Voice, client: &mut NoiseClient) {
+            voice.start(1).unwrap();
+            accept(client);
+            client.expect(AUDIO);
+            client.expect(AUDIO);
+            event(client, EVENT_TTS_START);
+        }
+
+        fn answered(voice: &Voice, client: &mut NoiseClient) {
+            asked(voice, client);
+            tts_end(client, "url", URL.as_bytes());
+            event(client, EVENT_RUN_END);
+            wait_phase(voice, "idle");
+        }
+
+        #[test]
+        fn an_answer_is_reported_played_when_the_sound_has_ended() {
+            let (voice, fake, _, mut client) = speaking();
+            for early in [false, true] {
+                asked(&voice, &mut client);
+                tts_end(&mut client, "url", URL.as_bytes());
+                expect_silence(&mut client);
+                assert_eq!(fake.calls(), ["interrupt", URL]);
+                if early {
+                    fake.finish(true);
+                    expect_silence(&mut client);
+                }
+                event(&mut client, EVENT_RUN_END);
+                if !early {
+                    expect_silence(&mut client);
+                    fake.finish(true);
+                }
+                assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                expect_silence(&mut client);
+            }
+        }
+
+        #[test]
+        fn an_answer_that_fails_is_reported_not_played() {
+            let (voice, fake, _, mut client) = speaking();
+            answered(&voice, &mut client);
+            expect_silence(&mut client);
+            fake.finish(false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            answered(&voice, &mut client);
+            drop(fake.done.lock().unwrap().take());
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            for (name, value) in [("text", URL.as_bytes()), ("url", b""), ("url", b"\xff")] {
+                fake.calls();
+                asked(&voice, &mut client);
+                tts_end(&mut client, name, value);
+                event(&mut client, EVENT_RUN_END);
+                assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                assert_eq!(fake.calls(), ["interrupt"]);
+            }
+            *fake.refuse.lock().unwrap() = true;
+            answered(&voice, &mut client);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn stop_ends_the_answer_and_the_microphone_mute_does_not() {
+            let (voice, fake, _, mut client) = speaking();
+            answered(&voice, &mut client);
+            fake.calls();
+            voice.set_mute(Mute::On);
+            expect_silence(&mut client);
+            assert!(fake.calls().is_empty());
+            voice.stop();
+            assert_eq!(fake.calls(), ["hush 0"]);
+            expect_silence(&mut client);
+            fake.finish(false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            voice.stop();
+            assert!(fake.calls().is_empty());
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_new_run_waits_until_the_answer_is_silent() {
+            let (voice, fake, _, mut client) = speaking();
+            answered(&voice, &mut client);
+            fake.calls();
+            voice.start(1).unwrap();
+            assert_eq!(fake.calls(), ["interrupt"]);
+            expect_silence(&mut client);
+            fake.finish(false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            accept(&mut client);
+            client.expect(AUDIO);
+            client.expect(AUDIO);
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_late_answer_of_a_stopped_run_is_not_played() {
+            let (voice, fake, _, mut client) = speaking();
+            asked(&voice, &mut client);
+            wait_phase(&voice, "awaiting the end");
+            sync(&mut client);
+            voice.stop();
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            fake.calls();
+            tts_end(&mut client, "url", URL.as_bytes());
+            expect_silence(&mut client);
+            event(&mut client, EVENT_RUN_END);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            tts_end(&mut client, "url", URL.as_bytes());
+            voice.start(1).unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request());
+            tts_end(&mut client, "url", URL.as_bytes());
+            expect_silence(&mut client);
+            assert_eq!(fake.calls(), ["interrupt"]);
+        }
+
+        #[test]
+        fn an_error_ends_the_answer() {
+            let (voice, fake, _, mut client) = speaking();
+            asked(&voice, &mut client);
+            tts_end(&mut client, "url", URL.as_bytes());
+            event(&mut client, EVENT_ERROR);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            assert_eq!(fake.calls(), ["interrupt", URL, "hush 0"]);
+            fake.finish(false);
+            event(&mut client, EVENT_RUN_END);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_lost_client_ends_the_answer_and_the_next_one_hears_nothing_of_it() {
+            let (voice, fake, addr, mut client) = speaking();
+            answered(&voice, &mut client);
+            expect_silence(&mut client);
+            fake.calls();
+            drop(client);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while voice.status().subscribed {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(fake.calls(), ["hush 0"]);
+            let mut client = connect(addr);
+            subscribe(&mut client, 4);
+            fake.finish(true);
+            expect_silence(&mut client);
+            answered(&voice, &mut client);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_malformed_answer_closes_the_connection() {
+            let (voice, fake, _, mut client) = speaking();
+            asked(&voice, &mut client);
+            fake.calls();
+            let event = Message::default()
+                .uint(1, EVENT_TTS_END)
+                .bytes(2, &[0x0a, 0x7f]);
+            client.send(EVENT_RESPONSE as u16, &event.into_bytes());
+            wait_phase(&voice, "idle");
+            assert!(fake.calls().is_empty());
+        }
+
+        fn announce(client: &mut NoiseClient, media: &str, before: &str, conversation: bool) {
+            let request = Message::default()
+                .string(1, media)
+                .string(2, "secret words")
+                .string(3, before)
+                .bool(4, conversation);
+            client.send(ANNOUNCE_REQUEST as u16, &request.into_bytes());
+        }
+
+        fn last_report(client: &mut NoiseClient) {
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            expect_close(client);
+        }
+
+        #[test]
+        fn closing_ends_the_answer_and_reports_it_once() {
+            let (voice, fake, _, mut client) = speaking();
+            answered(&voice, &mut client);
+            expect_silence(&mut client);
+            fake.calls();
+            let asked = Instant::now();
+            voice.close();
+            assert_eq!(fake.calls(), ["hush 0"]);
+            fake.finish(false);
+            last_report(&mut client);
+            check_closed(&voice, asked, PROMPT);
+        }
+
+        #[test]
+        fn an_answer_that_comes_while_closing_is_not_played() {
+            let (voice, fake, _, mut client) = speaking();
+            asked(&voice, &mut client);
+            sync(&mut client);
+            fake.calls();
+            let asked = Instant::now();
+            voice.close();
+            tts_end(&mut client, "url", URL.as_bytes());
+            event(&mut client, EVENT_RUN_END);
+            last_report(&mut client);
+            assert!(fake.calls().is_empty());
+            check_closed(&voice, asked, PROMPT);
+        }
+
+        #[test]
+        fn closing_ends_the_announcement_and_refuses_the_next_one() {
+            let (voice, fake, _, mut client) = speaking();
+            announce(&mut client, URL, "", false);
+            sync(&mut client);
+            assert_eq!(fake.calls(), [URL]);
+            let asked = Instant::now();
+            voice.close();
+            assert_eq!(fake.calls(), ["hush 0"]);
+            announce(&mut client, URL, "", false);
+            last_report(&mut client);
+            assert!(!fake.calls().contains(&URL.into()));
+            check_closed(&voice, asked, PROMPT);
+        }
+
+        #[test]
+        fn announcements_are_offered_only_with_an_output() {
+            let (voice, _, mut client) = ready(timing());
+            assert_eq!(voice.features(), 5);
+            announce(&mut client, URL, "", false);
+            expect_silence(&mut client);
+            let (voice, _, _, mut client) = speaking();
+            assert_eq!(voice.features(), 21);
+            client.send(DEVICE_INFO, &[]);
+            let info = client.expect(10);
+            assert!(Fields::new(&info).any(|f| matches!(f, Ok((17, Value::Varint(21))))));
+        }
+
+        #[test]
+        fn an_announcement_is_reported_once() {
+            let (voice, fake, _, mut client) = speaking();
+            announce(&mut client, URL, "", false);
+            expect_silence(&mut client);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            announce(&mut client, URL, "http://127.0.0.1:8123/before", false);
+            sync(&mut client);
+            fake.finish(false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            let both = format!("http://127.0.0.1:8123/before {URL}");
+            assert_eq!(fake.calls(), [URL, &both]);
+            announce(&mut client, URL, "", true);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            announce(&mut client, "", "", false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            assert!(fake.calls().is_empty());
+            *fake.refuse.lock().unwrap() = true;
+            announce(&mut client, URL, "", false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            expect_silence(&mut client);
+            assert_eq!(voice.status().phase, "idle");
+        }
+
+        #[test]
+        fn an_announcement_takes_the_report_of_the_answer_it_replaces() {
+            let (voice, fake, _, mut client) = speaking();
+            answered(&voice, &mut client);
+            let answer = fake.done.lock().unwrap().take().unwrap();
+            announce(&mut client, URL, "", false);
+            sync(&mut client);
+            answer.finish(false);
+            expect_silence(&mut client);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn an_announcement_ends_an_open_run_and_a_new_run_ends_the_announcement() {
+            let (voice, fake, _, mut client) = speaking();
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            client.expect(AUDIO);
+            announce(&mut client, URL, "", false);
+            while let (kind, _) = client.receive().unwrap()
+                && kind != RUN_REQUEST
+            {
+                assert_eq!(kind, AUDIO);
+            }
+            assert!(!voice.listening());
+            assert!(voice.lock().source.is_none());
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            assert_eq!(voice.status().phase, "draining");
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            announce(&mut client, URL, "", false);
+            sync(&mut client);
+            voice.start(1).unwrap();
+            expect_silence(&mut client);
+            fake.finish(false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            accept(&mut client);
+        }
+
+        #[test]
+        fn only_the_subscribed_client_can_announce() {
+            let (_, fake, addr, _client) = speaking();
+            let mut other = connect(addr);
+            announce(&mut other, URL, "", false);
+            assert!(other.expect(RESPONSE_FINISHED).is_empty());
+            assert!(fake.calls().is_empty());
+        }
     }
 }

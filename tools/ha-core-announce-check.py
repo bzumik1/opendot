@@ -181,7 +181,10 @@ async def conflict(hass, agent, satellite, player):
     mark, size = agent.mark(), player.capture.size
     await core.full_run(hass, agent, satellite, core.FRAMES, "whole Assist run")
     await core.quiet(hass, agent, "after the whole run")
-    check(not agent.since(mark, "announce:") and player.capture.size == size, "the answer of the run is not played by itself")
+    refused = agent.since(mark, "the answer is not played, source not approved")
+    reported = agent.since(mark, "voice: answer reported as not played")
+    check(len(refused) == len(reported) == 1, "the answer of the run is refused, its source is not approved, and reported once")
+    check(player.capture.size == size, "the answer of the run is not played")
     await whole(agent, player, lambda: player.speak("tone 440 1"), 70, False, "the speech after the run")
 
 

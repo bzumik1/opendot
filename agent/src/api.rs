@@ -1,5 +1,7 @@
 #[cfg(feature = "simulated-output")]
 use crate::output::{self, Output};
+#[cfg(feature = "announce-https")]
+use crate::session_time::{self, Clock};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
@@ -263,6 +265,19 @@ impl Drop for ClientSlot {
     }
 }
 
+#[cfg(feature = "announce-https")]
+struct Timekeeper {
+    clock: Arc<Clock>,
+    wake: UnixStream,
+}
+
+#[cfg(feature = "announce-https")]
+impl Drop for Timekeeper {
+    fn drop(&mut self) {
+        self.clock.close();
+    }
+}
+
 enum Flow {
     Continue,
     Close(&'static str),
@@ -297,6 +312,8 @@ struct Connection<'a> {
     output: Option<output::Link<'a>>,
     stream: TcpStream,
     outbox: Outbox,
+    #[cfg(feature = "announce-https")]
+    time: Option<Timekeeper>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -317,6 +334,8 @@ impl<'a> Connection<'a> {
             output: None,
             stream,
             outbox: Outbox::default(),
+            #[cfg(feature = "announce-https")]
+            time: None,
             config,
             noise: config
                 .encryption
@@ -357,6 +376,8 @@ impl<'a> Connection<'a> {
         if let Some(output) = self.config.output.as_deref() {
             self.output = Some(output.attach()?);
         }
+        #[cfg(feature = "announce-https")]
+        self.keep_time()?;
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
@@ -402,6 +423,8 @@ impl<'a> Connection<'a> {
             if let Some(due) = self.report_sensors(now)? {
                 wait = wait.min(due - now);
             }
+            #[cfg(feature = "announce-https")]
+            self.ask_time()?;
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
             let mut step = match voice {
                 Some((voice, id)) => voice.step(id, self)?,
@@ -464,6 +487,8 @@ impl<'a> Connection<'a> {
         let voice = self.voice.iter().map(|link| &link.wake);
         #[cfg(feature = "simulated-output")]
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
+        #[cfg(feature = "announce-https")]
+        let voice = voice.chain(self.time.iter().map(|time| &time.wake));
         voice
     }
 
@@ -478,6 +503,31 @@ impl<'a> Connection<'a> {
             }
         }
         Ok(self.sensors.as_mut().and_then(|link| link.next_look(now)))
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn keep_time(&mut self) -> io::Result<()> {
+        if self.noise.is_none() || self.config.player.is_none() {
+            return Ok(());
+        }
+        let (clock, wake) = Clock::pair(session_time::PATIENCE)?;
+        let clock = Arc::new(clock);
+        if let Some(link) = &mut self.voice {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        if let Some(link) = &mut self.output {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        self.time = Some(Timekeeper { clock, wake });
+        Ok(())
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn ask_time(&mut self) -> io::Result<()> {
+        if self.time.as_ref().is_some_and(|t| t.clock.take_request()) {
+            self.send(session_time::REQUEST, &[])?;
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "simulated-output"))]
@@ -574,7 +624,8 @@ impl<'a> Connection<'a> {
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
             PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
             DEVICE_INFO_REQUEST => {
-                let response = device_info(&self.config.identity, self.voice.is_some());
+                let features = self.voice.as_ref().map_or(0, |link| link.voice.features());
+                let response = device_info(&self.config.identity, features);
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
             LIST_ENTITIES_REQUEST => {
@@ -607,6 +658,12 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
+                }
+            }
+            #[cfg(feature = "announce-https")]
+            session_time::RESPONSE => {
+                if let Some(time) = &self.time {
+                    time.clock.receive(&frame.payload);
                 }
             }
             kind => {
@@ -757,7 +814,7 @@ pub(crate) fn fnv1_hash(text: &str) -> u32 {
     })
 }
 
-fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
+fn device_info(identity: &Identity, voice_features: u64) -> Vec<u8> {
     Message::default()
         .string(2, &identity.name)
         .string(3, &identity.mac.to_string())
@@ -766,7 +823,7 @@ fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
         .string(9, env!("CARGO_PKG_VERSION"))
         .string(12, MANUFACTURER)
         .string(13, &identity.name)
-        .uint(17, if voice { voice::FEATURES } else { 0 })
+        .uint(17, voice_features)
         .into_bytes()
 }
 
@@ -1216,7 +1273,7 @@ pub(crate) mod tests {
             self.send(DEVICE_INFO_REQUEST as u16, &[]);
             assert_eq!(
                 self.expect(DEVICE_INFO_RESPONSE),
-                device_info(&identity(), false)
+                device_info(&identity(), 0)
             );
             self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
             assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));

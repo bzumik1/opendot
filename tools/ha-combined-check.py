@@ -46,6 +46,8 @@ GATED = {
     "--output": "simulated",
     "--announce-source": "http://127.0.0.1:1/announce/",
     "--announce-capture": "/nonexistent/capture",
+    "--announce-ca": "/nonexistent/ca.pem",
+    "--announce-address": "ha.example=127.0.0.1",
 }
 SERVICE_OPTIONS = {"--interface", "--listen", "--encryption-key-file", "--mdns"}
 
@@ -260,6 +262,31 @@ async def stop_in_both(session):
     await session.close()
 
 
+async def stop_in_answer(session):
+    agent, assist, media = session.agent, session.assist, session.media
+    label = "SIGTERM during a spoken answer"
+    say(f"-- {label}")
+    await panels.begin(agent, assist)
+    assist.event("VOICE_ASSISTANT_STT_VAD_END")
+    await panels.silent(agent, assist, "end of speech")
+    since = len(LOG)
+    assist.event("VOICE_ASSISTANT_TTS_END", {"url": media.url("endless")})
+    await session.until(lambda: session.playing and agent.capture.size > audio.RATE, f"{label}: the answer reaches the software output")
+    check(any("answer playing" in line for line in LOG[since:]) and not assist.finished, f"{label}: the answer plays and is not reported yet")
+    mark, requests, count = len(LOG), len(media.requests), len(assist.frames)
+    ending = asyncio.create_task(session.end(signal.SIGTERM))
+    await session.until(lambda: any("announce: ended (stopped)" in line for line in LOG[mark:]), f"{label}: the answer is stopped, not finished")
+    size = agent.capture.size
+    with contextlib.suppress(APIConnectionError):
+        assist.event("VOICE_ASSISTANT_TTS_END", {"url": media.url("short")})
+        assist.event("VOICE_ASSISTANT_RUN_END")
+    session.ended(label, await ending, mark)
+    check(agent.capture.size == size and len(media.requests) == requests, f"{label}: nothing plays and nothing new is fetched")
+    check(assist.finished == [False], f"{label}: the client hears once that the answer was not played")
+    check(len(assist.frames) == count, f"{label}: no audio from the microphone side")
+    await session.close()
+
+
 async def combination(bench, source):
     say(f"== everything at once, {source}")
     session = await bench.session(source)
@@ -276,7 +303,7 @@ async def combination(bench, source):
         await session.ready()
         bench.media.closed.clear()
         await stop_in_announcement(session, numbers)
-    for scenario in (stop_in_run, stop_in_both):
+    for scenario in (stop_in_run, stop_in_both, stop_in_answer):
         session = await bench.session(source)
         await session.ready()
         await scenario(session)

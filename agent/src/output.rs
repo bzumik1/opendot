@@ -1,3 +1,5 @@
+#[cfg(feature = "announce-https")]
+use crate::session_time::Clock;
 use crate::{
     Console,
     console::Split,
@@ -60,8 +62,26 @@ pub struct Report {
     pub playing: bool,
 }
 
+#[derive(Clone)]
+pub struct Order {
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    pub received: Instant,
+    #[cfg(feature = "announce-https")]
+    pub clock: Option<Arc<Clock>>,
+}
+
+impl Order {
+    pub fn now() -> Self {
+        Self {
+            received: Instant::now(),
+            #[cfg(feature = "announce-https")]
+            clock: None,
+        }
+    }
+}
+
 pub trait Playback: Send + Sync {
-    fn announce(&self, url: &str, received: Instant) -> Result<(), String>;
+    fn announce(&self, url: &str, order: Order) -> Result<(), String>;
     fn stop(&self);
 }
 
@@ -181,6 +201,8 @@ impl Output {
             output: self,
             id,
             wake,
+            #[cfg(feature = "announce-https")]
+            clock: None,
             subscribed: false,
             reported: None,
         })
@@ -296,6 +318,8 @@ pub struct Link<'a> {
     output: &'a Output,
     id: u64,
     pub wake: UnixStream,
+    #[cfg(feature = "announce-https")]
+    pub clock: Option<Arc<Clock>>,
     subscribed: bool,
     reported: Option<u64>,
 }
@@ -325,7 +349,11 @@ impl Link<'_> {
         payload: &[u8],
         player: Option<&dyn Playback>,
     ) -> io::Result<()> {
-        let received = Instant::now();
+        let order = Order {
+            #[cfg(feature = "announce-https")]
+            clock: self.clock.clone(),
+            ..Order::now()
+        };
         let request = Request::parse(payload).map_err(|e| {
             io::Error::new(
                 ErrorKind::InvalidData,
@@ -336,7 +364,7 @@ impl Link<'_> {
             eprintln!("output: command for another entity ignored");
             return Ok(());
         }
-        if let Err(refused) = self.perform(&request, player, received) {
+        if let Err(refused) = self.perform(&request, player, order) {
             eprintln!("output: refused, {refused}");
         }
         self.reported = None;
@@ -347,12 +375,12 @@ impl Link<'_> {
         &self,
         request: &Request,
         player: Option<&dyn Playback>,
-        received: Instant,
+        order: Order,
     ) -> Result<(), Refused> {
         request.check(player.is_some())?;
         if let (Some(player), Some(url)) = (player, &request.media) {
             let url = std::str::from_utf8(url).map_err(|_| Refused::Url)?;
-            return player.announce(url, received).map_err(Refused::Player);
+            return player.announce(url, order).map_err(Refused::Player);
         }
         if let (Some(player), Some(COMMAND_STOP)) = (player, request.command) {
             player.stop();
@@ -749,7 +777,7 @@ mod tests {
     struct Calls(Mutex<Vec<String>>);
 
     impl Playback for Calls {
-        fn announce(&self, url: &str, _: Instant) -> Result<(), String> {
+        fn announce(&self, url: &str, _: Order) -> Result<(), String> {
             self.0.lock().unwrap().push(url.into());
             if url.ends_with("busy") {
                 return Err("busy".into());
