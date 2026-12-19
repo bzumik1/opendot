@@ -240,9 +240,14 @@ struct Shared {
     sink: Mutex<Attenuated<Device>>,
     state: Mutex<State>,
     workers: AtomicUsize,
+    unhealthy: AtomicBool,
 }
 
 impl Shared {
+    fn healthy(&self) -> bool {
+        !self.unhealthy.load(Ordering::SeqCst)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -316,6 +321,7 @@ impl Player {
                 output,
                 state: Mutex::new(State::default()),
                 workers: AtomicUsize::new(0),
+                unhealthy: AtomicBool::new(false),
             }),
         }
     }
@@ -334,6 +340,14 @@ impl Player {
             }
         }
         Err(refusal.describe())
+    }
+
+    fn refuse_broken(&self) -> Result<(), String> {
+        if self.shared.healthy() {
+            Ok(())
+        } else {
+            Err(output_failed())
+        }
     }
 
     fn worker(&self) -> Result<Worker, String> {
@@ -400,6 +414,7 @@ impl Player {
 
 impl Player {
     fn begin(&self, url: &str, order: Order, cue: bool) -> Result<(), String> {
+        self.refuse_broken()?;
         let target = self.admit(url)?;
         let worker = self.worker()?;
         let job = self.replace().ok_or(STOPPING)?;
@@ -434,6 +449,7 @@ impl Playback for Player {
 
 impl Speaker for Player {
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String> {
+        self.refuse_broken()?;
         let targets = urls
             .iter()
             .map(|url| self.admit(url))
@@ -471,6 +487,10 @@ impl Speaker for Player {
     fn quiet(&self) -> bool {
         self.shared.workers.load(Ordering::SeqCst) == 0
     }
+
+    fn healthy(&self) -> bool {
+        self.shared.healthy()
+    }
 }
 
 struct Target {
@@ -490,7 +510,7 @@ type Opened = (Decoder<Body>, Vec<u8>);
 
 impl Task {
     fn run(&self, shared: &Shared) -> Report {
-        let mut report = Report {
+        let report = Report {
             cue: Duration::ZERO,
             response: None,
             first_block: None,
@@ -500,6 +520,26 @@ impl Task {
             outcome: Outcome::Finished,
         };
         let mut sink = shared.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        let report = self.run_locked(shared, &mut sink, report);
+        if !sink.healthy() {
+            shared.unhealthy.store(true, Ordering::SeqCst);
+        }
+        report
+    }
+
+    fn run_locked(
+        &self,
+        shared: &Shared,
+        sink: &mut Attenuated<Device>,
+        mut report: Report,
+    ) -> Report {
+        if !shared.healthy() || !sink.healthy() {
+            report.outcome = match self.job.why.get() {
+                Some(why) if self.job.cancelled() => why.clone(),
+                _ => Outcome::Failed(output_failed()),
+            };
+            return report;
+        }
         let mut pending = false;
         let mut result = self.play(shared, &mut *sink, &mut report, &mut pending);
         let drained = !pending || sink.drain(&self.job.cancel);
@@ -2297,5 +2337,228 @@ mod tests {
         assert_eq!(log.count("drain"), 1);
         assert_eq!(log.count("discard"), 0);
         drop(finish);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        Never,
+        Write,
+        Discard,
+    }
+
+    struct Brittle {
+        log: Arc<Log>,
+        fault: Fault,
+        broken: bool,
+        gate: Arc<Gate>,
+    }
+
+    impl Brittle {
+        fn new(log: &Arc<Log>, fault: Fault, gate: &Arc<Gate>) -> Box<Self> {
+            Box::new(Self {
+                log: Arc::clone(log),
+                fault,
+                broken: false,
+                gate: Arc::clone(gate),
+            })
+        }
+    }
+
+    impl Sink for Brittle {
+        fn begin(&mut self, _: Format) {
+            self.log.push("begin");
+        }
+
+        fn write(&mut self, _: &[u8], cancel: &AtomicBool) -> bool {
+            self.log.push("write");
+            if self.fault == Fault::Write {
+                self.broken = true;
+                return false;
+            }
+            !cancel.load(Ordering::SeqCst)
+        }
+
+        fn drain(&mut self, cancel: &AtomicBool) -> bool {
+            self.log.push("drain");
+            !cancel.load(Ordering::SeqCst)
+        }
+
+        fn discard(&mut self) {
+            self.log.push("discard");
+            if self.fault == Fault::Discard {
+                self.broken = true;
+            }
+            self.gate.enter();
+        }
+
+        fn healthy(&self) -> bool {
+            !self.broken
+        }
+    }
+
+    fn idle_origin() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    fn unvisited(listener: &TcpListener) -> bool {
+        listener.set_nonblocking(true).unwrap();
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    fn refuses_everything(player: &Player, addr: SocketAddr) {
+        let before = player.generation();
+        let source = url(addr);
+        for _ in 0..2 {
+            assert_eq!(player.play(&source, Order::now()), Err(output_failed()));
+            assert_eq!(player.announce(&source, Order::now()), Err(output_failed()));
+            let refused = ticket();
+            assert_eq!(
+                player.speak(&[&source], Order::now(), refused.completion()),
+                Err(output_failed())
+            );
+            assert!(!played(&refused));
+        }
+        assert_eq!(player.generation(), before);
+        assert!(player.quiet() && !player.playing());
+        assert!(!player.healthy());
+    }
+
+    #[test]
+    fn a_queued_replacement_fetches_nothing_when_the_output_fails_under_the_worker_it_replaced() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        let (first, hold) = held(constant(10_000, 48_000));
+        let (idle, away) = idle_origin();
+        let player = logged_player(
+            &[first.addr, away],
+            Brittle::new(&log, Fault::Discard, &gate),
+        );
+        assert!(player.healthy());
+        player.play(&url(first.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        let queued = ticket();
+        player
+            .speak(&[&url(away)], Order::now(), queued.completion())
+            .unwrap();
+        gate.wait_entered(1);
+        assert_eq!(player.shared.workers.load(Ordering::SeqCst), 2);
+        assert!(!player.quiet());
+        gate.release();
+        wait_quiet(&player);
+        assert!(!player.healthy());
+        assert!(!played(&queued));
+        let report = settle(&player);
+        assert_eq!(report.outcome, Outcome::Failed(output_failed()));
+        assert_eq!(report.frames, 0);
+        assert_eq!(log.count("begin"), 1);
+        assert_eq!(log.count("discard"), 1);
+        assert!(unvisited(&idle));
+        refuses_everything(&player, first.addr);
+        assert!(unvisited(&idle));
+        drop(hold);
+    }
+
+    #[test]
+    fn a_queued_replacement_runs_when_the_output_stays_healthy() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        let (first, hold) = held(constant(10_000, 48_000));
+        let second = wav(pcm(960));
+        let player = logged_player(
+            &[first.addr, second.addr],
+            Brittle::new(&log, Fault::Never, &gate),
+        );
+        player.play(&url(first.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        let queued = ticket();
+        player
+            .speak(&[&url(second.addr)], Order::now(), queued.completion())
+            .unwrap();
+        gate.wait_entered(1);
+        assert!(player.healthy());
+        gate.release();
+        assert!(played(&queued));
+        let report = settle(&player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 480);
+        assert_eq!(log.count("begin"), 2);
+        assert!(player.healthy());
+        assert!(second.handle.join().unwrap().is_some());
+        drop(hold);
+    }
+
+    #[test]
+    fn a_stop_or_an_interrupt_with_a_working_halt_leaves_the_player_healthy() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let (stopped, hold_stopped) = held(constant(10_000, 48_000));
+        let (interrupted, hold_interrupted) = held(constant(10_000, 48_000));
+        let next = wav(pcm(960));
+        let player = logged_player(
+            &[stopped.addr, interrupted.addr, next.addr],
+            Brittle::new(&log, Fault::Never, &gate),
+        );
+        player.play(&url(stopped.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        player.stop();
+        wait_quiet(&player);
+        assert!(player.healthy());
+        assert_eq!(settle(&player).outcome, Outcome::Stopped);
+        let writes = log.count("write");
+        player.play(&url(interrupted.addr), Order::now()).unwrap();
+        log.wait_for("write", writes + 1);
+        player.interrupt();
+        wait_quiet(&player);
+        assert!(player.healthy());
+        assert_eq!(settle(&player).outcome, Outcome::Interrupted);
+        let ticket = ticket();
+        player
+            .speak(&[&url(next.addr)], Order::now(), ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        assert!(player.healthy());
+        assert_eq!(log.count("discard"), 2);
+        drop((hold_stopped, hold_interrupted));
+    }
+
+    #[test]
+    fn a_failed_halt_after_a_stop_makes_the_player_refuse_everything() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        let (first, hold) = held(constant(10_000, 48_000));
+        let player = logged_player(&[first.addr], Brittle::new(&log, Fault::Discard, &gate));
+        player.play(&url(first.addr), Order::now()).unwrap();
+        log.wait_for("write", 1);
+        player.stop();
+        gate.wait_entered(1);
+        assert!(!player.quiet());
+        gate.release();
+        wait_quiet(&player);
+        assert!(!player.healthy());
+        assert_eq!(settle(&player).outcome, Outcome::Stopped);
+        refuses_everything(&player, first.addr);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_failed_write_makes_the_player_unhealthy_before_it_goes_quiet() {
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let source = wav(pcm(4800));
+        let player = logged_player(&[source.addr], Brittle::new(&log, Fault::Write, &gate));
+        let ticket = ticket();
+        player
+            .speak(&[&url(source.addr)], Order::now(), ticket.completion())
+            .unwrap();
+        wait_quiet(&player);
+        assert!(!player.healthy());
+        assert!(!played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Failed(output_failed()));
+        refuses_everything(&player, source.addr);
     }
 }

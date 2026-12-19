@@ -158,6 +158,7 @@ pub enum Refused {
     #[cfg(feature = "simulated-peripherals")]
     Signalling,
     Stopping,
+    OutputFailed,
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     Outdated,
 }
@@ -174,6 +175,7 @@ impl fmt::Display for Refused {
             #[cfg(feature = "simulated-peripherals")]
             Self::Signalling => f.write_str("the signalling is not verified"),
             Self::Stopping => f.write_str("the agent stops"),
+            Self::OutputFailed => f.write_str("the output failed"),
             Self::Outdated => f.write_str("the conditions changed since it was heard"),
         }
     }
@@ -818,6 +820,16 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
+    fn healthy(&self) -> bool {
+        self.speaker.get().is_none_or(|speaker| speaker.healthy())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn healthy(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "announce")]
     pub fn input_open(&self) -> bool {
         self.lock().reserved()
     }
@@ -939,7 +951,8 @@ impl Voice {
             && !inner.responding
             && self.closing().is_none()
             && !self.playing()
-            && self.quiet();
+            && self.quiet()
+            && self.healthy();
         ready.then_some(inner.epoch.wrapping_add(generation))
     }
 
@@ -950,6 +963,7 @@ impl Voice {
             || inner.responding
             || self.playing()
             || !self.quiet()
+            || !self.healthy()
             || inner.epoch.wrapping_add(self.generation()) != epoch
         {
             return Err(Refused::Outdated);
@@ -960,6 +974,9 @@ impl Voice {
     fn admit(&self, inner: &Inner, frames: u32) -> Result<(), Refused> {
         if self.closing().is_some() {
             return Err(Refused::Stopping);
+        }
+        if !self.healthy() {
+            return Err(Refused::OutputFailed);
         }
         match inner.mute() {
             Mute::Unknown => return Err(Refused::MuteUnknown),
@@ -1007,6 +1024,9 @@ impl Voice {
                 inner.wake();
                 return Ok(());
             }
+        }
+        if !self.healthy() {
+            return Err(Refused::OutputFailed);
         }
         let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
         inner.enter(phrase);
@@ -1466,6 +1486,9 @@ impl Voice {
                     return Ok(Wait::writable(now + self.timing.drain));
                 }
                 Phase::Idle => return Ok(Wait::default()),
+                Phase::Quieting { .. } if !self.healthy() => {
+                    inner.settle(Phase::Idle, "the output failed");
+                }
                 Phase::Quieting { deadline, .. } if now >= deadline => {
                     inner.settle(Phase::Idle, "the playback did not release the output");
                 }
@@ -3804,6 +3827,7 @@ pub(crate) mod tests {
         struct Fake {
             playing: AtomicBool,
             busy: AtomicBool,
+            broken: AtomicBool,
             calls: Mutex<Vec<String>>,
             done: Mutex<Option<Completion>>,
             refuse: Mutex<bool>,
@@ -3848,6 +3872,10 @@ pub(crate) mod tests {
 
             fn quiet(&self) -> bool {
                 !self.busy.load(Ordering::SeqCst)
+            }
+
+            fn healthy(&self) -> bool {
+                !self.broken.load(Ordering::SeqCst)
             }
         }
 
@@ -4326,6 +4354,96 @@ pub(crate) mod tests {
             assert_eq!(c.fake.calls(), ["interrupt"]);
             accept(&mut c.client);
             assert_eq!(audio(&c.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+        }
+
+        #[test]
+        fn a_manual_start_is_refused_while_the_output_is_unhealthy() {
+            let mut c = counted(timing(), true);
+            c.fake.broken.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                assert_eq!(c.voice.start(1), Err(Refused::OutputFailed));
+                assert_eq!(c.voice.start(MAX_FRAMES), Err(Refused::OutputFailed));
+            }
+            c.fake.busy.store(true, Ordering::SeqCst);
+            assert_eq!(c.voice.start(1), Err(Refused::OutputFailed));
+            c.fake.busy.store(false, Ordering::SeqCst);
+            assert!(c.fake.calls().is_empty());
+            assert_eq!(c.voice.status().run, 0);
+            assert_eq!(c.voice.status().phase, "idle");
+            c.quiet_for_a_while();
+            assert!(!c.voice.input_open());
+            c.fake.broken.store(false, Ordering::SeqCst);
+            c.voice.start(1).unwrap();
+            assert_eq!(c.opened(), 1);
+            accept(&mut c.client);
+            assert_eq!(audio(&c.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+        }
+
+        #[test]
+        fn a_waiting_start_settles_at_once_when_the_output_fails() {
+            let mut c = busy(timing());
+            assert_eq!(c.voice.status().phase, "starting");
+            assert!(c.voice.input_open());
+            let failed = Instant::now();
+            c.fake.broken.store(true, Ordering::SeqCst);
+            wait_phase(&c.voice, "idle");
+            assert!(failed.elapsed() < Duration::from_secs(1));
+            assert!(!c.voice.input_open());
+            c.ends_idle_without_a_source();
+            assert_eq!(c.voice.start(1), Err(Refused::OutputFailed));
+            assert_eq!(c.opened(), 0);
+        }
+
+        #[test]
+        fn a_waiting_start_does_not_open_the_input_when_the_output_fails_as_the_playback_ends() {
+            let mut c = busy(timing());
+            assert_eq!(c.voice.status().phase, "starting");
+            c.fake.broken.store(true, Ordering::SeqCst);
+            c.fake.busy.store(false, Ordering::SeqCst);
+            c.ends_idle_without_a_source();
+            assert_eq!(c.voice.status().run, 1);
+            assert_eq!(c.voice.start(1), Err(Refused::OutputFailed));
+            assert_eq!(c.opened(), 0);
+            expect_silence(&mut c.client);
+        }
+
+        #[test]
+        fn a_waiting_start_with_a_working_output_still_opens_the_input() {
+            let mut c = busy(timing());
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(c.voice.status().phase, "starting");
+            assert_eq!(c.opened(), 0);
+            c.fake.busy.store(false, Ordering::SeqCst);
+            accept(&mut c.client);
+            assert_eq!(c.opened(), 1);
+            assert_eq!(audio(&c.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+        }
+
+        #[test]
+        fn an_unhealthy_output_invalidates_what_the_wake_word_heard() {
+            let (voice, fake, _, _client) = speaking();
+            let heard = voice.listening().unwrap();
+            fake.broken.store(true, Ordering::SeqCst);
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            assert_eq!(voice.status().phase, "idle");
+            assert_eq!(voice.status().run, 0);
+            assert!(!fake.calls().contains(&"interrupt".into()));
+            fake.broken.store(false, Ordering::SeqCst);
+            assert_eq!(voice.listening(), Some(heard));
+            assert_eq!(voice.wake(heard, "okay nabu"), Ok(()));
+            assert_eq!(voice.status().run, 1);
+        }
+
+        #[test]
+        fn a_working_output_leaves_the_manual_start_and_the_wake_word_alone() {
+            let (voice, fake, _, mut client) = speaking();
+            let heard = voice.listening().unwrap();
+            assert!(fake.healthy());
+            assert_eq!(voice.start(1), Ok(()));
+            accept(&mut client);
+            assert_eq!(audio(&client.expect(AUDIO)).unwrap(), expected(1)[0]);
+            assert!(voice.wake(heard, "okay nabu").is_err());
         }
 
         #[test]
