@@ -1461,7 +1461,10 @@ impl Voice {
                         );
                         continue;
                     }
-                    inner.settle(Phase::Idle, "no end after the stop");
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "no start or end of the accepted run after the stop",
+                    ));
                 }
                 Phase::Retiring { deadline } if now >= deadline => {
                     return Err(io::Error::new(
@@ -1931,6 +1934,7 @@ mod tests {
             quick.silence = Duration::from_secs(10);
             let (voice, addr, _) = stalling(long, quick);
             let mut client = stall(&voice, addr);
+            event(&mut client, EVENT_RUN_START);
             if let Some(act) = act {
                 wait_full(&voice);
                 let asked = Instant::now();
@@ -2011,6 +2015,7 @@ mod tests {
         }
         assert!(client.expect(RUN_REQUEST).is_empty());
         sync(&mut client);
+        event(&mut client, EVENT_RUN_END);
         wait_phase(&voice, "idle");
         full_run(&voice, &mut client, 5);
     }
@@ -2259,6 +2264,116 @@ mod tests {
     }
 
     #[test]
+    fn an_accepted_run_without_start_or_end_retires_the_connection() {
+        type Act = fn(&Voice);
+        let cases: [(bool, Act); 3] = [
+            (true, Voice::stop),
+            (false, Voice::stop),
+            (false, |voice| voice.set_mute(Mute::On)),
+        ];
+        for (before_response, act) in cases {
+            let mut quick = timing();
+            quick.drain = Duration::from_millis(100);
+            quick.end = Duration::from_secs(30);
+            let (voice, addr, mut client) = ready(quick);
+            voice.start(MAX_FRAMES).unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+            if !before_response {
+                client.send(RUN_RESPONSE as u16, &[]);
+                client.expect(AUDIO);
+            }
+            let asked = Instant::now();
+            act(&voice);
+            while client.receive().unwrap().0 == AUDIO {}
+            if before_response {
+                answer(&mut client, 0, false);
+                assert!(client.expect(RUN_REQUEST).is_empty());
+            }
+            assert!(client.receive().is_none());
+            assert!(
+                asked.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                asked.elapsed()
+            );
+            wait_phase(&voice, "idle");
+            assert!(!voice.status().subscribed);
+            voice.set_mute(Mute::Off);
+            assert_eq!(voice.start(1), Err(Refused::NoClient));
+            let mut next = connect(addr);
+            subscribe(&mut next, 4);
+            full_run(&voice, &mut next, 5);
+        }
+    }
+
+    #[test]
+    fn a_start_inside_the_drain_keeps_the_run_waiting_for_its_end() {
+        let mut quick = timing();
+        quick.drain = Duration::from_millis(300);
+        quick.end = Duration::from_secs(30);
+        let (voice, _, mut client) = ready(quick);
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        voice.stop();
+        while client.receive().unwrap().0 == AUDIO {}
+        sync(&mut client);
+        event(&mut client, EVENT_RUN_START);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(voice.lock().phase, Phase::Retiring { .. }) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(voice.start(1), Err(Refused::Busy));
+        expect_silence(&mut client);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        full_run(&voice, &mut client, 5);
+    }
+
+    #[test]
+    fn a_refused_run_after_the_stop_keeps_the_connection() {
+        let mut quick = timing();
+        quick.drain = Duration::from_millis(100);
+        let (voice, _, mut client) = ready(quick);
+        voice.start(MAX_FRAMES).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        voice.stop();
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        answer(&mut client, 0, true);
+        wait_phase(&voice, "idle");
+        thread::sleep(Duration::from_millis(300));
+        expect_silence(&mut client);
+        assert!(voice.status().subscribed);
+        full_run(&voice, &mut client, 5);
+    }
+
+    #[test]
+    fn closing_while_retiring_does_not_wait_for_the_end() {
+        let mut quick = timing();
+        quick.drain = Duration::from_millis(100);
+        quick.end = Duration::from_secs(30);
+        quick.close = Duration::from_secs(30);
+        let (voice, _, mut client) = ready(quick);
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        event(&mut client, EVENT_RUN_START);
+        voice.stop();
+        while client.receive().unwrap().0 == AUDIO {}
+        sync(&mut client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(voice.lock().phase, Phase::Retiring { .. }) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        voice.close();
+        expect_close(&mut client);
+        check_closed(&voice, asked, PROMPT);
+    }
+
+    #[test]
     fn stop_before_the_response_sends_no_audio() {
         let (voice, _, mut client) = ready(timing());
         voice.start(10).unwrap();
@@ -2478,9 +2593,12 @@ mod tests {
         client.expect(AUDIO);
         assert_eq!(client.expect(AUDIO), [0x10, 1]);
         assert!(client.expect(RUN_REQUEST).is_empty());
-        sync(&mut client);
+        assert!(client.receive().is_none());
         wait_phase(&voice, "idle");
-        expect_silence(&mut client);
+        assert!(!voice.status().subscribed);
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        full_run(&voice, &mut client, 5);
     }
 
     #[test]
