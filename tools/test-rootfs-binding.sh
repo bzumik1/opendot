@@ -264,8 +264,41 @@ poke() {
 	printf X | dd of="$T/nand/data0_$1" bs=1 seek="$2" conv=notrunc 2> /dev/null
 }
 
+identity_tests() {
+	[ -d "$WORK/base" ] || base_tree
+	if [ ! -d "${IDENTITY_RUNS:-}" ]; then
+		echo "IDENTITY_RUNS is not a directory" >&2
+		exit 2
+	fi
+	for run in "$IDENTITY_RUNS"/*; do
+		name=${run##*/}
+		slot=$(tr -d '\000' < "$run/chosen/opendot,slot")
+		case "$slot" in
+		a) vol=4 ;;
+		b) vol=5 ;;
+		*)
+			result 1 "run $name has a slot"
+			continue
+			;;
+		esac
+		run_tree
+		boots "the /chosen of run $name" $vol
+		cat "$T/newroot/etc/opendot/running-system" > "$run/running-system"
+		run_tree
+		cat "$WORK/other.sqfs" > "$T/nand/data0_$vol"
+		refuses "another system under the /chosen of run $name" "does not match"
+	done
+}
+
+run_tree() {
+	case_tree "$slot" 0
+	rm "${CHOSEN:?}"/*
+	cp "$run/chosen/"* "$CHOSEN/"
+	cat "$run/boot-id" > "$T/proc/sys/kernel/random/boot_id"
+}
+
 init_tests() {
-	base_tree
+	[ -d "$WORK/base" ] || base_tree
 	case_tree a 0; boots "committed slot a" 4
 	case_tree a 1; boots "trial slot a" 4
 	case_tree b 0; boots "committed slot b" 5
@@ -488,8 +521,9 @@ for part in $PARTS; do
 	case "$part" in
 	init) init_tests ;;
 	build) build_tests ;;
+	identity) identity_tests ;;
 	*)
-		echo "usage: $0 [init] [build]" >&2
+		echo "usage: $0 [init] [build] [identity]" >&2
 		exit 2
 		;;
 	esac

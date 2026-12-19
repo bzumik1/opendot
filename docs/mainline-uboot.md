@@ -1439,11 +1439,11 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
   - `opendot,trial = <0|1>`, `opendot,fail-count = <fc>`, `opendot,record-seq = <seq>`;
   - `opendot,uboot = "<version>"`;
   - `opendot,el = <EL>` and `opendot,cntfrq = <Hz>`, the exception level U-Boot ran at and its `CNTFRQ_EL0` (section 3.11; also in `phase3-ram-linux`).
-  - **Required, not implemented:** `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs. Linux cannot commit a trial without it ([`bootctl`](bootctl.md), "Identity of the running system"). The contract:
+  - **Required, implemented only on the boot-selection branch (`63a902e`), not here:** `opendot,fit-sha256 = [32 bytes]`, the SHA-256 of the FIT this boot runs. Linux cannot commit a trial without it ([`bootctl`](bootctl.md), "Identity of the running system"). The contract:
     - 32 raw bytes over the first `fdt_totalsize(fit)` bytes of the copy in RAM that was checked and is booted, taken after E9 accepted it and before `bootm` changes anything; never a second read of `boot_X`;
     - the FIT keeps all its data inside `fdt_totalsize`; U-Boot refuses one with external data, because the hash would not cover it;
     - the hash is of the whole FIT, so the configuration that boots must be the one that was verified;
-    - U-Boot writes the property on every NAND boot, replaces one the DTB brings, and stops that boot attempt when it cannot compute or write it. `post-image.sh` should also refuse a DTB with any `opendot,*` property in `/chosen`;
+    - U-Boot writes the property on every NAND boot, replaces one the DTB brings, and stops that boot attempt when it cannot compute or write it. `post-image.sh` refuses a DTB with any `opendot,*` property in `/chosen` (`check-chosen.sh`, [Buildroot](buildroot.md));
     - the RAM and diagnostic paths never set it;
     - it is a measurement. That the FIT is genuine follows only from its signature (PR #24).
 - Watchdog settings such as `nowayout` are kernel config, never boot arguments.

@@ -62,7 +62,7 @@ Three sources, each naming something the others cannot:
 | Source | Item | Why it can be believed |
 |---|---|---|
 | U-Boot, `/chosen` | slot, boot reason, trial, fail count, record `seq` | U-Boot decided them; the DTB is only a carrier |
-| U-Boot, `/chosen/opendot,fit-sha256` | SHA-256 of the FIT, so of kernel, initramfs and DTB together | U-Boot hashes what it boots. **Does not exist yet**, see below |
+| U-Boot, `/chosen/opendot,fit-sha256` | SHA-256 of the FIT, so of kernel, initramfs and DTB together | U-Boot hashes what it boots. **Not in this branch yet**, see below |
 | stage 1, `/etc/opendot/running-system` | length and SHA-256 of the SquashFS | stage 1 hashed the volume against the manifest inside its own kernel before the mount ([Buildroot](buildroot.md), "System binding") |
 | kernel | `boot_id` | random for each boot |
 
@@ -72,7 +72,7 @@ Three sources, each naming something the others cannot:
 
 **No circular dependency.** SquashFS, then its manifest in the initramfs, then the `Image`, then the FIT, then the FIT's hash. No step needs a later one: the FIT hash is in none of the files, it is measured at boot and listed beside the FIT in the update. That is also why stage 1 cannot supply it: a kernel cannot contain the hash of the FIT that contains it.
 
-**What U-Boot must hand over.** `opendot,fit-sha256` is specified in `docs/mainline-uboot.md` section 5.6; no U-Boot code sets it. Until then `RunningSystem::read` ends in `NoFitIdentity` on every device, and `commit_trial`, `adopt_running` and `recreate` cannot be called. That is intended: nothing commits without proof. `repair`, `begin_update`, `mark_installed` and `authorize_trial` need only `BootInfo`.
+**What U-Boot must hand over.** `opendot,fit-sha256` is specified in `docs/mainline-uboot.md` section 5.6. The boot-selection branch sets it (`63a902e`, run in the U-Boot sandbox, see "Real U-Boot and stage 1 output"); no U-Boot on a device does. Until then `RunningSystem::read` ends in `NoFitIdentity` on every device, and `commit_trial`, `adopt_running` and `recreate` cannot be called. That is intended: nothing commits without proof. `repair`, `begin_update`, `mark_installed` and `authorize_trial` need only `BootInfo`.
 
 **What it does not prove.** Root on the running system can write the stage 1 file and lie to the updater. The identity is measured by verified code (U-Boot, stage 1) but reported by the system under trial, and the device key lies in storage that the same system can read; there is no hardware root of trust and no attestation. So it catches a mix-up, a wrong pair, a stale or foreign answer, not a malicious image: keeping those out is the job of the FIT signature (PR #24), without which whoever writes `boot_X` also chooses the manifest.
 
@@ -191,6 +191,66 @@ The fault set, each injected at one store operation: a power cut before a change
 
 The stage 1 file in `tests/data/running-system` is compared with what the real `/init` writes by `tools/test-rootfs-binding.sh`, and parsed here, so the two sides cannot drift apart.
 
+### Real U-Boot and stage 1 output
+
+`tests/handover.rs` takes its boots from `tests/data/handover-63a902e-f9d9bca.txt` instead of making them up. `tools/build-identity.sh` writes that text file from builds kept on the development server, and without arguments compares the two. For each of 15 exported boots it takes the `/chosen` that the U-Boot sandbox of `63a902e` handed to Linux, runs the real stage 1 `/init` on it with the SquashFS and manifest of the `f9d9bca` pair, and keeps the file `/init` wrote. It also checks that `/init` refuses another system under each `/chosen`, that the `Image` and the SquashFS are a pair, and that each `fit-sha256` is the SHA-256 of one of the FIT files.
+
+| Scenario | Result |
+|---|---|
+| trial (run 84), commit, next boot (78) | confirmed once, committed; the records match the exports' `rec-a` and `rec-b` in `seq`, active slot, flags and `max_fail`; the second use of the statement, the confirmation and the proof is refused |
+| fallback after the commit (80) | the build counts as failed and cannot be ordered again; A is adopted only with a recovery confirmation and an operator's approval |
+| trial FIT that does not load (85) | failed, nothing written, a new update can start |
+| the ordered build in B as a fallback (79, 89) | not confirmed, and not committed even if a faulty controller confirms it |
+| another FIT, another SquashFS hash or length in the trial; another FIT in the committed slot (97, 99, 111) | not confirmed, not committed, or reported as another build |
+| stage 1 file of another boot or slot | no identity |
+| `fit-sha256` missing (105, a manual boot in the sandbox), any other property or the stage 1 file missing | no identity |
+
+**This is not evidence of one build.** Each part is real, the combination is modelled:
+
+| Input | Origin |
+|---|---|
+| `/chosen`, FIT hashes, `rec-a`, `rec-b` | real: sandbox built from the sources of `63a902e` (its version string says `-dirty`). It is not the device binary |
+| the FITs in most runs | synthetic kernel and DTB. `linux-signed.itb` (110, 111) has the real DTB `5a002bbf`, but another `Image` than `f9d9bca`, and was exported only as a normal boot |
+| stage 1 | the real `/init` of `5611c1d` in `bwrap`, with UBI, the mounts and the watchdog stubbed. The `Image` of `f9d9bca` carries an **older `/init`** (`828ac403`, from `cffb993`) that writes no `running-system` |
+| SquashFS and manifest | real, `f9d9bca`; used for both slots, so only the FIT tells the builds apart |
+| `boot_id`, the record before the update and the boot that installs, build ids, health, keys, link | modelled |
+| one property changed or removed in an export, another FIT hash put into the trial export, another SquashFS identity | modelled from real values |
+| `trial-failed`, `both-failing` | not exported; covered only with made-up input in `trial.rs` and the simulations |
+
+The file says `one-build yes` for a run only when the FIT's `kernel-1` and `fdt-1` are the pair's `Image` and DTB and the `/init` in that `Image` is the one in the repository. Today that is 0 of 15, and a test fails if the file ever claims more than its hashes show. CI has none of the inputs, so it runs only the Rust side. After a change to stage 1 the file has to be compared again by hand.
+
+```
+tools/build-identity.sh
+tools/build-identity.sh write
+```
+
+The first compares the inputs with the committed file, the second replaces it. The script needs `fdtget`, `cpio`, `zstd`, `busybox` and `bwrap`, only reads the inputs, and takes their paths from `PAIR`, `EXPORT`, `LINUX_FIT`, `RUNS` and `FIXTURE`.
+
+#### What a new export must contain
+
+One build needs two new things: a kernel bound to its SquashFS that carries the current stage 1, and a U-Boot run over FITs made of that kernel.
+
+1. **Pair** (`PAIR`): `cannoli-612-Image`, `System.map`, `initramfs.cpio.zst`, `mt8519-amazon-cannoli-ro.dtb`, `system-cannoli-base.sqfs`, `system-cannoli-base.manifest`, all from one build of a clean commit that contains `5611c1d`, with slot policy `uboot`. If the root file system has not changed, relinking the kernel with the new initramfs is enough.
+2. **FITs** (`EXPORT/*.itb`): `a.itb` and `b.itb` with that `Image` as `kernel-1` and that DTB as `fdt-1`, uncompressed, data inside the FIT. They may differ only in the signature's timestamp, but their SHA-256 must differ. Signed with a temporary key whose public half is in the sandbox's control DTB; the key is deleted after the run and never exported.
+3. **Records**: `EXPORT/rec-a` (active A) and `EXPORT/rec-b` (the same after B is committed, `seq` one higher), at least the 64 bytes U-Boot read, both slots bootable, with the start of the SquashFS SHA-256 as build id of both slots.
+4. **U-Boot**: built from a clean commit, so that `opendot,uboot` has no `-dirty`. The commit and the SHA-256 of the binary go beside the export.
+5. **Boots** (`EXPORT/runs/NAME.dtb`): the raw DTB at the address Linux gets it, saved after the last fixup and without any extraction from a log, with the command and log of the run. Needed, as slot, reason, `seq` of `rec-a` = n:
+
+| Boot | Slot, reason, `seq` |
+|---|---|
+| before the update | a, `normal`, n |
+| trial | b, `trial`, n |
+| after the commit | b, `normal`, n+1 |
+| trial that reset | a, `trial-failed`, n |
+| trial that did not load | a, `trial-load-failed`, n |
+| late fallback | a, `fallback`, n+1 |
+| the ordered build as a fallback | b, `fallback`, n |
+| manual boot | any, without `fit-sha256` |
+
+6. **Acceptance**: `RUNS="NAME ..." EXPORT=... PAIR=... LINUX_FIT=.../b.itb FIXTURE=NEW tools/build-identity.sh write` reports every boot with a FIT hash as one build. The constants at the top of `handover.rs`, its `seq` numbers and its test of the count then change with the file.
+
+Even then it is the sandbox, not the device: the NAND, the real `bootm` and the kernel that reads this `/chosen` still need the USB test unit.
+
 **Do the tests notice a defect?** Nineteen deliberate defects in `identity`, `confirm`, `control` and the checks of `Proof` were each caught by `trial.rs` or `txn.rs`: expiry, single use, nonces, separate contexts and each comparison left out in turn, and the ledger's refusal removed. For the record and the file backend, nine deliberate defects were tried in a copy, and each failed at least one test: U-Boot's C choosing the other copy on a tie, the write order reversed, only one copy written, readback and verification removed, commit without `Proof`, the read-only state forgotten, W1's write skipped, a reserved `seq` at the wrap, and the rest of the LEB filled with zeros. This was done by hand and is not part of the test run.
 
 `tests/txn.rs` covers each refusal: wrong boot reason, repair of an unreadable copy and its refusal below the booted `seq`, trial boot, target = running, running ≠ committed, unreadable or divergent copies, each failed image check, a lease overtaken by another write, a trial of a slot that is not `BOOTABLE` or holds another build, health or a confirmation from another boot, slot, record or build, each failed health check, an approval from another boot, a record that contradicts the boot, a mismatched or missing build id, a key trial, a record changed since boot, the write order, a commit across the `seq` wrap that U-Boot then picks, and `recreate` only on readable invalid copies.
@@ -203,7 +263,7 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 73 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 84 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 ## Simulation is not a power-cut test
 
@@ -232,7 +292,7 @@ Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can 
 ## Open dependencies
 
 - **Real backend:** a `RecordStore` on `/dev/ubi0_N` for `cache` (`UBI_IOCEBCH` with `{lnum, 4096, dtype}`, one 4096-byte `write()`, readback by `read()`; never `bytes` 0, which is not atomic in UBI; a read-only UBI after a write error reported as `IoError::ReadOnly`), its own review, and `cache` attached read-write, which today's read-only UBI (`docs/buildroot.md`) does not allow. The claim of `cache` (Q3) is still open.
-- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
+- **FIT identity from U-Boot:** `opendot,fit-sha256` (section 5.6) merged from the boot-selection branch, and an export of one build ("What a new export must contain"), with FIT signatures (PR #24) so that it means more than "this is what was in the volume". Without it no commit is possible.
 - **Evidence of the installed pair:** `ImageEvidence.fit_system` is the system manifest in the initramfs of the FIT that was written. `check-binding.sh` extracts it at build time; the updater needs its own way, or a signed release manifest that lists FIT hash, length and SquashFS hash.
 - **Keys:** where the device key and the controller's public key live, how a device is enrolled, and how either key is replaced. Nothing creates or stores a key yet.
 - **Transport and callers:** nothing carries the three messages yet, no process runs `Confirmer` or `Controller`, and where the controller runs (Home Assistant, another server) is not decided. `LocalHealth` stands for the supervisor's checks and `OperatorApproval` for an operator action; any caller can still build both. `allow_retry`, `abandon` and `confirm_recovery` need an operator's interface. The remote side also sets `R` (section 5.5) separately.

@@ -50,11 +50,11 @@ jobs:
       - run: |
           set -e
           stage1=buildroot/board/cannoli/stage1
-          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh; do
+          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh; do
             sh -n "$f"
             busybox ash -n "$f"
           done
-          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh
+          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh
           sudo sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
   check-chosen:
