@@ -123,6 +123,8 @@ The repeated runs found two races of their own, both hidden on an idle machine:
 - the simulated input logged `input: open` before it unmuted the voice, so a `start` sent on that line could be refused. It now logs after the change. With 30 ms added between the two, the old order fails 3 of 3 runs and the new one passes 3 of 3;
 - the check could send `start` before the agent had read the client's subscription. It now waits for the agent to report the client. With the subscription delayed by 1.5 s, the old check fails 3 of 3 runs and the new one passes 3 of 3.
 
+A third one was found by reading the check, not by a failed run. It waited for the log line with the gate profile and then expected the line with the clock to be there already, although the agent writes it next and another thread reads it. It now waits for that line too. With the clock line held back by 1 s, the old check fails 3 of 3 runs and the new one passes 3 of 3; a wrong clock still fails it. `ha-core-input-check.py` always waited.
+
 Old (297abf4) and new in turns on the same CPU, at nice 19, Python 3.11.2, on a host shared with other builds:
 
 | Check | Runs each | Old: runs with foreign bytes | Old: failed | New: runs with foreign bytes | New: failed |
