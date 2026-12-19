@@ -31,7 +31,7 @@ When a pass is due, both record copies must be valid and byte-identical. Both sl
 
 ### Restart behaviour
 
-The caller provides a private, stable directory and time on a common scale across restarts. Each checkpoint is 44 bytes with a version, timestamps and CRC-32. The scheduler writes a temporary file, syncs it, replaces the previous file and syncs the directory. It saves the attempt before opening FITs. An interrupted or failed pass leaves an hour before retry. A successful pass leaves seven days. A failed final directory sync can return an error after the new file is visible. Invalid state or time earlier than the last saved event stops the scan. A missing file starts a new schedule.
+The caller provides a private, stable directory and time on a common scale across restarts. The original checkpoint is 44 bytes with a version, timestamps and CRC-32. The scheduler writes a temporary file, syncs it, replaces the previous file and syncs the directory. It saves the attempt before opening FITs. An interrupted or failed pass leaves an hour before retry. A successful pass leaves seven days. A failed final directory sync can return an error after the new file is visible. Invalid state or time earlier than the last saved event stops the scan. A missing file starts a new schedule.
 
 The schedule does not authenticate approvals. The caller must enforce trust and supply the intended directory on every poll. The checksum detects accidental damage. Production still needs reliable time, a persistent state location, service coordination, reporting and approval of writable storage. The guest uses tmpfs. The tests demonstrate recovery from process death within one boot, without establishing persistence across power loss.
 
@@ -71,7 +71,7 @@ The ARM64 test executable ran under QEMU user emulation with only loopback avail
 
 Separate host and ARM64 tests rejected plaintext, a zero epoch, a closed connection and a sample from another boot. A fresh encrypted response after a simulated restart placed the next poll one second before the weekly deadline. The scheduler ran the scan after exactly one more second.
 
-The client library answered automatically. This does not establish that the client clock is trustworthy. The test did not run Home Assistant Core, reboot the kernel, read either FIT or access NAND. The agent depends on the UBI library only for tests. Neither ARM64 release profile includes that library or enables maintenance. Selecting a trusted source, handling clock jumps and enabling a service remain open.
+The client library answered automatically. This does not establish that the client clock is trustworthy. The test did not run Home Assistant Core, reboot the kernel, read either FIT or access NAND. The agent depends on the UBI library only for tests. Neither ARM64 release profile includes that library or enables maintenance. Selecting a trusted source across boots and enabling a service remain open.
 
 ### Replay on a Linux host
 
@@ -86,6 +86,27 @@ python -I tools/ha-maintenance-time-check.py "$time_test"
 ```
 
 For ARM64 add `--target aarch64-unknown-linux-musl` to the Cargo command with the image cross compiler configured and pass `--runner qemu-aarch64` to the Python script.
+
+## Encrypted time and FIT verification in one guest
+
+The optional `clock` group runs a separate ARM64 agent test process for each time exchange. Linux exposes only virtual loopback. The guest brings that interface up after checking the synthetic machine and network. A Rust Noise client subscribes to states and answers the agent's request with a simulated UTC value. The guest checks the child result, boot ID, uptime and UTC before passing the sample to `maintenance::poll`. Both the boot IDs and the passage of time are simulated. The Python client check above exercises the same agent executable separately.
+
+The UBI scheduler now writes a 72-byte `ODSCRUB2` checkpoint. It adds the current boot ID and uptime to the last attempt or success. The CRC covers the added fields. The generic `poll_saved` API still writes the 44-byte format and refuses to replace a boot-aware checkpoint. The UBI path accepts the older file and upgrades it only on a due attempt. Older binaries reject the new length.
+
+When the saved boot ID matches, the deadline uses elapsed uptime since the saved event. A fast client clock cannot advance the scan or put the next checkpoint far in the future. A missing or invalid sample, a projected UTC before the saved event, or a decrease in uptime stops the poll. The hourly retry uses the same rule. After a boot ID change the scheduler relies on UTC until it saves an attempt on that boot. A skipped poll leaves the file untouched. A plausible wrong first sample, a forward jump across boots and drift of the boot clock still require a trusted time policy.
+
+Three runs passed, including one after `scrub` in the same VM. Each ran with A selected and then with B selected following a confirmed trial. Four due polls verified both full FIT hashes. The guest rejected two missing answers after disconnect, two zero epochs and one stale boot sample. On each slot a jump of 100 weeks after one second did not trigger a scan. The same fast sample was still early one second before the deadline. The exact deadline ran once and a correct subsequent sample was accepted. The clean reads left the simulated flash unchanged. With the previous scheduler at `35ab740` the guest detected an unexpected FIT open and failed.
+
+The host and emulated ARM64 each passed 28 scheduler and library tests, including migration on a failed scan, damage to the extended record and retry timing. The guest init SHA-256 was `3c56d93c495f38f3bd67faaf5d8e174dae00b6ec76362b97cc3fa6c5d28fe2c5`. The stripped agent test SHA-256 was `689ecc32a1bbab4357f6f30403fb86263d5ee77c6a96bd4a60ae4d55ea937060`.
+
+For replay prepare the pair inputs as below. Configure the AArch64 musl C compiler, archiver and sysroot for ring as in the HTTPS image build. The clock build includes the pair guest build. The default groups remain unchanged.
+
+```sh
+set -eu
+sh bootctl-ubi/lab/build-clock-guest.sh
+LAB_LOG=clock.log sh bootctl-ubi/lab/run-net.sh clock
+LAB_LOG=clock-scrub.log sh bootctl-ubi/lab/run-net.sh clock,scrub
+```
 
 ## Replay
 

@@ -1,3 +1,5 @@
+#[path = "clock.rs"]
+mod clock;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Seek;
@@ -27,7 +29,7 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 10] = [
+pub const GROUPS: [Group; 11] = [
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
@@ -38,9 +40,10 @@ pub const GROUPS: [Group; 10] = [
     ("points", points),
     ("rounds", rounds),
     ("scrub", scrub),
+    ("clock", clock::run),
 ];
 
-pub const ONLY_BY_NAME: [&str; 2] = ["rounds", "scrub"];
+pub const ONLY_BY_NAME: [&str; 3] = ["rounds", "scrub", "clock"];
 const INSTALLS: u32 = 50;
 const FLIPS: u32 = 20;
 

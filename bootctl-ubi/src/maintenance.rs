@@ -111,7 +111,7 @@ pub fn poll<R: Read>(
         other => io::Error::other(other),
     })?;
     let held = &mut store;
-    poll_prepared(dir, now, move || {
+    poll_prepared(dir, now, Some((*running.boot_id(), uptime)), move || {
         let before = Snapshot::load(held);
         if !eligible(&before, running.boot(), running.build(), &fits) {
             return Err(io::Error::new(
