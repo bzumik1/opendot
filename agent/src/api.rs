@@ -479,7 +479,8 @@ impl<'a> Connection<'a> {
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
             PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
             DEVICE_INFO_REQUEST => {
-                let response = device_info(&self.config.identity, self.voice.is_some());
+                let features = self.voice.as_ref().map_or(0, |link| link.voice.features());
+                let response = device_info(&self.config.identity, features);
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
             LIST_ENTITIES_REQUEST => {
@@ -594,7 +595,7 @@ pub(crate) fn fnv1_hash(text: &str) -> u32 {
     })
 }
 
-fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
+fn device_info(identity: &Identity, voice_features: u64) -> Vec<u8> {
     Message::default()
         .string(2, &identity.name)
         .string(3, &identity.mac.to_string())
@@ -603,7 +604,7 @@ fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
         .string(9, env!("CARGO_PKG_VERSION"))
         .string(12, MANUFACTURER)
         .string(13, &identity.name)
-        .uint(17, if voice { voice::FEATURES } else { 0 })
+        .uint(17, voice_features)
         .into_bytes()
 }
 
@@ -1033,7 +1034,7 @@ pub(crate) mod tests {
             self.send(DEVICE_INFO_REQUEST as u16, &[]);
             assert_eq!(
                 self.expect(DEVICE_INFO_RESPONSE),
-                device_info(&identity(), false)
+                device_info(&identity(), 0)
             );
             self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
             assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));

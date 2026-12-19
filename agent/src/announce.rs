@@ -1302,4 +1302,31 @@ mod tests {
         assert!(!played(&second));
         drop(hold);
     }
+
+    #[test]
+    fn speech_plays_its_sources_in_order() {
+        let (before, after) = (wav(pcm(960)), wav(pcm(4800)));
+        let path = std::env::temp_dir().join(format!("opendot-order-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let player = Player::new(
+            vec![origin(before.addr), origin(after.addr)],
+            quick(),
+            Box::new(Capture::create(SoftwareSink::default(), &path).unwrap()),
+            output,
+            Box::new(|| false),
+        );
+        let ticket = ticket();
+        let urls = [&*url(before.addr), &*url(after.addr)];
+        player
+            .speak(&urls, Instant::now(), ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        let captured = std::fs::read(&path).unwrap();
+        assert_eq!(captured, [pcm(960), pcm(4800)].concat());
+        std::fs::remove_file(&path).unwrap();
+        let report = settle(&player);
+        assert_eq!(report.frames, 480 + 2400);
+    }
 }
