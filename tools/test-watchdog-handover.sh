@@ -329,7 +329,7 @@ handover_tests() {
 	handover_tree
 	handover_run
 	first=$H/out/first
-	[ "$(wc -l < "$first")" = 15 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
+	[ "$(wc -l < "$first")" = 17 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
 		grep -qx "boot-id $(cat "$H/out/boot-id")" "$first" && grep -qx 'end' "$first"
 	handed_over $? "after switch_root the supervisor reports this boot to the new /run"
 	grep -qx 'feed 1' "$first" && grep -qx 'alive 0' "$first" && grep -qx 'keepalive failed' "$first" &&

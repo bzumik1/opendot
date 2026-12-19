@@ -246,11 +246,13 @@ fn the_confirmation_comes_after_the_last_read_and_before_the_first_change() {
             .run(&proof, |_| {}, || scene.round(Round::at(10_500)))
             .unwrap();
         assert_eq!(scene.log.borrow()[..4], ["read", "read", "ask", "change"]);
-        assert_eq!(
-            scene.log.borrow().iter().filter(|e| **e == "ask").count(),
-            1
-        );
-        assert_eq!(scene.board.borrow().keepalives(), fed + 1, "{kind:?}");
+        let asks = if kind == Kind::Commit { 2 } else { 1 };
+        let log = scene.log.borrow().clone();
+        assert_eq!(log.iter().filter(|e| **e == "ask").count(), asks);
+        if kind == Kind::Commit {
+            assert_eq!(log[log.len() - 3..], ["read", "read", "ask"]);
+        }
+        assert_eq!(scene.board.borrow().keepalives(), fed + asks, "{kind:?}");
     }
 }
 
@@ -636,7 +638,7 @@ fn only_an_exact_request_with_a_return_address_is_answered() {
     }
     let last = format!("check {}", "1e".repeat(32));
     let reply = answered(&[&good, &last, "noise"]).unwrap();
-    assert!(reply.starts_with(&format!("reply {}\nformat 1\n", "1e".repeat(32))));
+    assert!(reply.starts_with(&format!("reply {}\nformat 2\n", "1e".repeat(32))));
     assert!(reply.ends_with("end\n"));
     assert_eq!(answered(&[]), None);
 

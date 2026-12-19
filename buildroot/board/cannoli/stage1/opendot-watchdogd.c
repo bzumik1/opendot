@@ -29,6 +29,7 @@ enum {
 	GRACE_SECONDS = 180,
 	TOLERANCE_SECONDS = 60,
 	TRIAL_DEADLINE_SECONDS = 300,
+	COMMIT_DEADLINE_SECONDS = 900,
 	CLEAR_AFTER_SECONDS = 600,
 	NET_LOST_SECONDS = 3600,
 	CHECK_SECONDS = 5,
@@ -44,7 +45,7 @@ enum {
 enum keepalive { KEEPALIVE_NONE, KEEPALIVE_OK, KEEPALIVE_FAILED };
 
 struct report {
-	long long checked, fed, confirmed;
+	long long checked, fed, confirmed, committed;
 	unsigned int failures;
 	enum keepalive keepalive;
 	bool alive, network, feed, expired;
@@ -53,10 +54,11 @@ struct report {
 struct boot {
 	char id[BOOT_ID_LENGTH + 1];
 	char slot;
-	bool trial;
+	bool trial, must_commit;
 };
 
 struct request {
+	bool found, committed;
 	char nonce[NONCE_LENGTH + 1];
 	struct sockaddr_un from;
 	socklen_t from_length;
@@ -66,11 +68,13 @@ static const char *const IFACE = "wlan0";
 static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/opendot,fail-count";
 static const char *const TRIAL_PATH = "firmware/devicetree/base/chosen/opendot,trial";
 static const char *const SLOT_PATH = "firmware/devicetree/base/chosen/opendot,slot";
+static const char *const REASON_PATH = "firmware/devicetree/base/chosen/opendot,boot-reason";
 static const char *const CONFIRM_PATH = "1/root/run/opendot/reachable";
 static const char *const BOOT_ID_PATH = "sys/kernel/random/boot_id";
 static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
 static const char REQUEST_SOCKET[] = "opendot/supervisor";
 static const char CHECK_REQUEST[] = "check ";
+static const char COMMITTED_REQUEST[] = "committed ";
 static int kmsg = -1;
 
 __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
@@ -259,6 +263,19 @@ static bool read_chosen_u32(int sys, const char *path, uint32_t *value)
 	return true;
 }
 
+static bool key_trial(int sys)
+{
+	char reason[sizeof("key") + 1];
+	ssize_t n;
+	int fd = openat(sys, REASON_PATH, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return false;
+	n = read(fd, reason, sizeof(reason));
+	close(fd);
+	return n == sizeof("key") && memcmp(reason, "key", sizeof("key")) == 0;
+}
+
 static bool skip_driver_entry(const char *name)
 {
 	static const char *const skip[] = { ".", "..", "bind", "unbind", "uevent", "module" };
@@ -368,15 +385,19 @@ static const char *moment(char *text, size_t size, long long centis)
 static int format_report(char *text, size_t size, const struct boot *boot, const struct report *r)
 {
 	static const char *const results[] = { "none", "ok", "failed" };
-	char checked[32], fed[32], confirmed_at[32];
+	char checked[32], fed[32], confirmed_at[32], committed_at[32], commit_deadline[16] = "none";
 	int n;
 
+	if (boot->must_commit)
+		snprintf(commit_deadline, sizeof(commit_deadline), "%d", COMMIT_DEADLINE_SECONDS);
 	n = snprintf(text, size,
-		     "format 1\nboot-id %s\nslot %c\ntrial %d\nchecked %s\nalive %d\nnetwork %d\nfeed %d\n"
-		     "keepalive %s\nkeepalive-failures %u\nfed %s\ndeadline %d\nconfirmed %s\nexpired %d\nend\n",
+		     "format 2\nboot-id %s\nslot %c\ntrial %d\nchecked %s\nalive %d\nnetwork %d\nfeed %d\n"
+		     "keepalive %s\nkeepalive-failures %u\nfed %s\ndeadline %d\nconfirmed %s\n"
+		     "commit-deadline %s\ncommitted %s\nexpired %d\nend\n",
 		     boot->id, boot->slot, boot->trial, moment(checked, sizeof(checked), r->checked), r->alive,
 		     r->network, r->feed, results[r->keepalive], r->failures, moment(fed, sizeof(fed), r->fed),
-		     TRIAL_DEADLINE_SECONDS, moment(confirmed_at, sizeof(confirmed_at), r->confirmed), r->expired);
+		     TRIAL_DEADLINE_SECONDS, moment(confirmed_at, sizeof(confirmed_at), r->confirmed),
+		     commit_deadline, moment(committed_at, sizeof(committed_at), r->committed), r->expired);
 	return n < 0 || (size_t)n >= size ? -1 : n;
 }
 
@@ -444,35 +465,38 @@ static int listen_for_requests(void)
 	return fd;
 }
 
-static bool read_nonce(const char *text, size_t length, char *nonce)
+static bool read_nonce(const char *text, size_t length, const char *request, char *nonce)
 {
-	const size_t prefix = sizeof(CHECK_REQUEST) - 1;
+	const size_t prefix = strlen(request);
 
-	if (length != prefix + NONCE_LENGTH || memcmp(text, CHECK_REQUEST, prefix) != 0)
+	if (length != prefix + NONCE_LENGTH || memcmp(text, request, prefix) != 0)
 		return false;
 	memcpy(nonce, text + prefix, NONCE_LENGTH);
 	nonce[NONCE_LENGTH] = '\0';
 	return strspn(nonce, "0123456789abcdef") == NONCE_LENGTH;
 }
 
-static bool take_request(int requests, struct request *request)
+static struct request take_requests(int requests)
 {
-	bool found = false;
+	struct request last = { 0 };
 
 	for (int i = 0; requests >= 0 && i < REQUESTS_PER_CHECK; i++) {
-		struct request next = { .from_length = sizeof(next.from) };
+		struct request next = { .found = true, .committed = last.committed, .from_length = sizeof(next.from) };
 		char text[128];
 		ssize_t n = recvfrom(requests, text, sizeof(text), MSG_DONTWAIT, (struct sockaddr *)&next.from,
 				     &next.from_length);
 
 		if (n < 0)
 			break;
-		if (next.from_length <= offsetof(struct sockaddr_un, sun_path) || !read_nonce(text, (size_t)n, next.nonce))
+		if (next.from_length <= offsetof(struct sockaddr_un, sun_path))
 			continue;
-		*request = next;
-		found = true;
+		if (read_nonce(text, (size_t)n, COMMITTED_REQUEST, next.nonce))
+			next.committed = true;
+		else if (!read_nonce(text, (size_t)n, CHECK_REQUEST, next.nonce))
+			continue;
+		last = next;
 	}
-	return found;
+	return last;
 }
 
 static void answer(int requests, const struct request *request, const struct boot *boot, const struct report *r)
@@ -578,7 +602,7 @@ int main(void)
 	const char *last = "";
 	long last_alive = 0, net_since = -1, net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
-	struct report report = { .fed = -1, .confirmed = -1 };
+	struct report report = { .fed = -1, .confirmed = -1, .committed = -1 };
 	struct boot boot = { 0 };
 	bool trial, trial_valid, identified, net_seen = false;
 	bool clear_pending, clear_failed = false;
@@ -613,6 +637,7 @@ int main(void)
 	keep_alive(wdt, &report);
 	identified = trial_valid && identify_boot(proc, sys, &boot);
 	boot.trial = trial;
+	boot.must_commit = trial_valid && trial && !key_trial(sys);
 
 	pid = fork();
 	if (pid < 0) {
@@ -637,6 +662,8 @@ int main(void)
 		say("trial boot: needs a remote confirmation within %d s", TRIAL_DEADLINE_SECONDS);
 	else
 		say("committed boot");
+	if (boot.must_commit)
+		say("this trial ends at %d s unless it is committed", COMMIT_DEADLINE_SECONDS);
 	if (identified) {
 		requests = listen_for_requests();
 		if (requests < 0)
@@ -647,8 +674,7 @@ int main(void)
 		say("no supervisor report in this boot, so nothing can be committed");
 
 	for (;;) {
-		struct request request;
-		bool asked = take_request(requests, &request);
+		struct request request = take_requests(requests);
 		long long checked = uptime_centis();
 		long now = (long)(checked / 100);
 		const char *problem = alive(proc);
@@ -667,6 +693,16 @@ int main(void)
 			} else if (seen) {
 				report.confirmed = at;
 				say("confirmed at %lld s", at / 100);
+			}
+		}
+		if (boot.must_commit && report.confirmed >= 0 && report.committed < 0 && !report.expired) {
+			long long at = uptime_centis();
+
+			if (request.committed) {
+				report.committed = at;
+				say("committed at %lld s", at / 100);
+			} else if (at >= COMMIT_DEADLINE_SECONDS * 100LL) {
+				report.expired = true;
 			}
 		}
 		if (net) {
@@ -695,7 +731,8 @@ int main(void)
 
 		if (report.expired) {
 			feed = false;
-			state = "trial not confirmed by 300 s, not feeding";
+			state = report.confirmed < 0 ? "trial not confirmed by 300 s, not feeding" :
+						       "trial not committed by 900 s, not feeding";
 		} else if (now < GRACE_SECONDS) {
 			feed = true;
 			state = problem ? "starting" : "alive";
@@ -726,7 +763,7 @@ int main(void)
 			close(reports);
 			reports = -1;
 		}
-		if (asked)
+		if (request.found)
 			answer(requests, &request, &boot, &report);
 		if (feed && net_lost_since >= 0 && now - net_lost_since >= NET_LOST_SECONDS) {
 			say("network lost for %d s, rebooting once", NET_LOST_SECONDS);

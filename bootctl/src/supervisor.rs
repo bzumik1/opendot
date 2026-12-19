@@ -11,6 +11,8 @@ use crate::slot::Slot;
 pub const SUPERVISOR_FILE: &str = "/run/opendot/supervisor";
 pub const UPTIME_FILE: &str = "/proc/uptime";
 pub const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
+pub const COMMIT_DEADLINE: Duration = Duration::from_secs(900);
+pub const COMMIT_RESERVE: Duration = Duration::from_secs(60);
 pub const MAX_REPORT_AGE: Duration = Duration::from_secs(15);
 pub const LIVE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -51,6 +53,8 @@ pub enum SupervisorCheck {
     Expired,
     NotConfirmed,
     ConfirmedTooLate,
+    TooLittleTime,
+    NotSettled,
     NoClock,
     ClockWentBack,
     NoRandomness,
@@ -108,6 +112,8 @@ pub struct SupervisorReport {
     fed: Option<Duration>,
     deadline: Duration,
     confirmed: Option<Duration>,
+    commit_deadline: Option<Duration>,
+    committed: Option<Duration>,
     expired: bool,
     age: Duration,
     read_at: Instant,
@@ -129,7 +135,10 @@ impl SupervisorReport {
         read_at: Instant,
     ) -> Result<SupervisorReport, SupervisorError> {
         let mut report = parse(report, read_at).ok_or(SupervisorError::Malformed)?;
-        if report.fed > Some(uptime) || report.confirmed > Some(uptime) {
+        if [report.fed, report.confirmed, report.committed]
+            .iter()
+            .any(|t| *t > Some(uptime))
+        {
             return Err(SupervisorError::FromTheFuture);
         }
         report.age = uptime
@@ -192,8 +201,23 @@ impl SupervisorReport {
         self.confirmed
     }
 
+    pub fn commit_deadline(&self) -> Option<Duration> {
+        self.commit_deadline
+    }
+
+    pub fn committed(&self) -> Option<Duration> {
+        self.committed
+    }
+
     pub fn expired(&self) -> bool {
         self.expired
+    }
+
+    fn age_at(&self, now: Instant) -> Result<Duration, SupervisorCheck> {
+        let since = now
+            .checked_duration_since(self.read_at)
+            .ok_or(SupervisorCheck::ClockWentBack)?;
+        Ok(self.age + since)
     }
 
     pub(crate) fn check_health(
@@ -203,10 +227,7 @@ impl SupervisorReport {
     ) -> Result<(), SupervisorCheck> {
         use SupervisorCheck as C;
         let boot = running.boot();
-        let age = self.age
-            + now
-                .checked_duration_since(self.read_at)
-                .ok_or(C::ClockWentBack)?;
+        let age = self.age_at(now)?;
         refuse_unless(self.slot == boot.slot, C::Slot)?;
         refuse_unless(self.trial == boot.trial, C::Trial)?;
         refuse_unless(age <= MAX_REPORT_AGE, C::Stale)?;
@@ -219,23 +240,42 @@ impl SupervisorReport {
         }
     }
 
-    pub(crate) fn check_trial(&self) -> Result<(), SupervisorCheck> {
+    pub(crate) fn check_trial(&self, now: Instant) -> Result<(), SupervisorCheck> {
         use SupervisorCheck as C;
         refuse_unless(self.keepalive_failures == 0, C::KeepaliveFailedEarlier)?;
         refuse_unless(self.deadline == TRIAL_DEADLINE, C::Deadline)?;
+        refuse_unless(self.commit_deadline == Some(COMMIT_DEADLINE), C::Deadline)?;
         refuse_unless(!self.expired, C::Expired)?;
         let confirmed = self.confirmed.ok_or(C::NotConfirmed)?;
-        refuse_unless(confirmed < TRIAL_DEADLINE, C::ConfirmedTooLate)
+        refuse_unless(confirmed < TRIAL_DEADLINE, C::ConfirmedTooLate)?;
+        let uptime = self.checked + self.age_at(now)?;
+        refuse_unless(uptime + COMMIT_RESERVE <= COMMIT_DEADLINE, C::TooLittleTime)
     }
 }
 
 pub(crate) fn live_report(
     link: &mut dyn SupervisorLink,
 ) -> Result<(SupervisorReport, Moment), SupervisorCheck> {
+    exchange(link, "check")
+}
+
+pub(crate) fn settle(
+    link: &mut dyn SupervisorLink,
+    boot_id: &BootId,
+) -> Result<(), SupervisorCheck> {
+    let (report, _) = exchange(link, "committed")?;
+    let settled = report.boot_id == *boot_id && report.committed.is_some();
+    refuse_unless(settled, SupervisorCheck::NotSettled)
+}
+
+fn exchange(
+    link: &mut dyn SupervisorLink,
+    request: &str,
+) -> Result<(SupervisorReport, Moment), SupervisorCheck> {
     use SupervisorCheck as C;
     let nonce = hex(&fresh_nonce().map_err(|_| C::NoRandomness)?);
     let sent = link.now()?;
-    link.ask(&format!("check {nonce}"))?;
+    link.ask(&format!("{request} {nonce}"))?;
     let reply = link.answer(LIVE_TIMEOUT)?;
     let now = link.now()?;
     refuse_unless(now.elapsed_since(&sent)? <= LIVE_TIMEOUT, C::LateReply)?;
@@ -323,10 +363,12 @@ fn parse(text: &str, read_at: Instant) -> Option<SupervisorReport> {
         fed,
         deadline,
         confirmed,
+        commit_deadline,
+        committed,
         expired,
         end,
     ] = lines(text)?;
-    if format != "format 1" || end != "end" {
+    if format != "format 2" || end != "end" {
         return None;
     }
     let report = SupervisorReport {
@@ -351,6 +393,13 @@ fn parse(text: &str, read_at: Instant) -> Option<SupervisorReport> {
         confirmed: confirmed
             .strip_prefix("confirmed ")
             .and_then(moment_or_never)?,
+        commit_deadline: match commit_deadline.strip_prefix("commit-deadline ")? {
+            "none" => None,
+            seconds => Some(Duration::from_secs(number(seconds, 5)?)),
+        },
+        committed: committed
+            .strip_prefix("committed ")
+            .and_then(moment_or_never)?,
         expired: expired.strip_prefix("expired ").and_then(flag)?,
         age: Duration::ZERO,
         read_at,
@@ -366,6 +415,9 @@ fn consistent(r: &SupervisorReport) -> bool {
         && (!accepted || fed_now)
         && (r.keepalive != Keepalive::Failed || r.keepalive_failures > 0)
         && (r.alive || !r.network)
-        && !(r.expired && (r.feed || r.confirmed.is_some()))
-        && (r.trial || (!r.expired && r.confirmed.is_none()))
+        && !(r.expired && (r.feed || r.committed.is_some()))
+        && !(r.expired && r.confirmed.is_some() && r.commit_deadline.is_none())
+        && (r.trial || (!r.expired && r.confirmed.is_none() && r.commit_deadline.is_none()))
+        && (r.committed.is_none() || (r.commit_deadline.is_some() && r.committed >= r.confirmed))
+        && (r.committed.is_none() || r.confirmed.is_some())
 }

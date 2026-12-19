@@ -192,12 +192,18 @@ pub fn confirm_by_hand(key: &SigningKey, signed_statement: &[u8]) -> [u8; 64] {
 pub fn supervisor_text(running: &RunningSystem) -> String {
     let boot = running.boot();
     format!(
-        "format 1\nboot-id {}\nslot {}\ntrial {}\nchecked 200.00\nalive 1\nnetwork 1\nfeed 1\n\
-         keepalive ok\nkeepalive-failures 0\nfed 200.01\ndeadline 300\nconfirmed {}\nexpired 0\nend\n",
+        "format 2\nboot-id {}\nslot {}\ntrial {}\nchecked 200.00\nalive 1\nnetwork 1\nfeed 1\n\
+         keepalive ok\nkeepalive-failures 0\nfed 200.01\ndeadline 300\nconfirmed {}\n\
+         commit-deadline {}\ncommitted never\nexpired 0\nend\n",
         uuid(running.boot_id()),
         boot.slot,
         u8::from(boot.trial),
-        if boot.trial { "26.10" } else { "never" }
+        if boot.trial { "26.10" } else { "never" },
+        if boot.reason == BootReason::Trial {
+            "900"
+        } else {
+            "none"
+        }
     )
 }
 
@@ -251,8 +257,12 @@ impl SupervisorLink for HealthyLink {
 
     fn answer(&mut self, _timeout: Duration) -> Result<String, SupervisorCheck> {
         let request = self.asked.as_ref().ok_or(SupervisorCheck::NoReply)?;
-        let (_, nonce) = request.split_once(' ').unwrap();
-        Ok(format!("reply {nonce}\n{}", self.text))
+        let (kind, nonce) = request.split_once(' ').unwrap();
+        let text = match kind {
+            "committed" => self.text.replace("committed never", "committed 201.00"),
+            _ => self.text.clone(),
+        };
+        Ok(format!("reply {nonce}\n{text}"))
     }
 }
 

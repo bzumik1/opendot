@@ -10,7 +10,9 @@ use crate::seq;
 use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
 use crate::store::{IoError, RecordStore};
-use crate::supervisor::{Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report};
+use crate::supervisor::{
+    Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
+};
 
 const NO_BUILD_ID: BuildId = [0; 8];
 
@@ -56,6 +58,7 @@ pub enum Refusal {
     ConfirmationExpired,
     ApprovalFromAnotherBoot,
     AlreadyCommitted,
+    NotCommitted,
     NotSlotA,
     Record(RecordError),
 }
@@ -203,7 +206,7 @@ impl LocalHealth {
             }
         }
         if running.boot().trial {
-            supervisor.check_trial()?;
+            supervisor.check_trial(now)?;
         }
         Ok(())
     }
@@ -262,6 +265,7 @@ pub struct OperatorApproval {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitReport {
     pub record: Record,
+    pub settled: Result<(), SupervisorCheck>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,7 +580,37 @@ pub fn commit_trial(
     write_confirmed(store, &snap, &next, || {
         proof.check_live(running, link, &began)
     })?;
-    Ok(CommitReport { record: next })
+    Ok(CommitReport {
+        record: next,
+        settled: settle(link, running.boot_id()),
+    })
+}
+
+pub fn settle_trial(
+    store: &mut dyn RecordStore,
+    running: &RunningSystem,
+    link: &mut dyn SupervisorLink,
+) -> Result<CommitReport, TxnError> {
+    let boot = running.boot();
+    if !boot.trial || boot.reason != BootReason::Trial {
+        return Err(Refusal::NotAnUpdateTrial.into());
+    }
+    let (_, rec) = writable(store)?;
+    if rec.active != boot.slot {
+        return Err(Refusal::NotCommitted.into());
+    }
+    if rec.seq != seq::next(boot.record_seq) {
+        return Err(Refusal::RecordChangedSinceBoot {
+            at_boot: boot.record_seq,
+            now: rec.seq,
+        }
+        .into());
+    }
+    require_build(&rec, boot.slot, running.build().system.build_id())?;
+    Ok(CommitReport {
+        record: rec,
+        settled: settle(link, running.boot_id()),
+    })
 }
 
 pub fn adopt_running(
@@ -622,7 +656,10 @@ pub fn adopt_running(
     write_confirmed(store, &snap, &next, || {
         proof.check_live(running, link, &began)
     })?;
-    Ok(CommitReport { record: next })
+    Ok(CommitReport {
+        record: next,
+        settled: Ok(()),
+    })
 }
 
 pub fn recreate(
@@ -664,5 +701,8 @@ pub fn recreate(
     write_confirmed(store, &snap, &rec, || {
         proof.check_live(running, link, &began)
     })?;
-    Ok(CommitReport { record: rec })
+    Ok(CommitReport {
+        record: rec,
+        settled: Ok(()),
+    })
 }

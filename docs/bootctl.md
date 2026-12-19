@@ -51,7 +51,7 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 
 `OperatorApproval` is still a plain value that names a boot.
 
-**`SupervisorReport`: what `opendot-watchdogd` really did.** The supervisor writes `/run/opendot/supervisor` after every check (format in [section 5.5](mainline-uboot.md)), and `SupervisorReport::read` reads it; `read_from` and `from_parts` take other files or texts, for the tests. The fields are private and there is no default, so a missing report is an error (`NoReport`) and not a healthy value. A file that is cut short, has a line too many, is not a regular file or contradicts itself (`keepalive ok` without a feed in that check, a confirmation in an expired trial) does not parse.
+**`SupervisorReport`: what `opendot-watchdogd` really did.** The supervisor writes `/run/opendot/supervisor` after every check (format in [section 5.5](mainline-uboot.md)), and `SupervisorReport::read` reads it; `read_from` and `from_parts` take other files or texts, for the tests. The fields are private and there is no default, so a missing report is an error (`NoReport`) and not a healthy value. A file that is cut short, has a line too many, is not a regular file or contradicts itself (`keepalive ok` without a feed in that check, a feed in an expired trial, a commit before its confirmation) does not parse.
 
 All three operations need a report of this boot (`HealthFromAnotherBoot`) and refuse with `Refusal::Supervisor` unless:
 - the slot and the trial flag are those of the running system (`Slot`, `Trial`);
@@ -59,7 +59,7 @@ All three operations need a report of this boot (`HealthFromAnotherBoot`) and re
 - the board is alive and the network is up in that check (`NotAlive`, `NoNetwork`). The supervisor feeds through its tolerance, so feeding alone says nothing about health;
 - the driver accepted the keepalive of that check (`NotFeeding`, `KeepaliveFailed`).
 
-`commit_trial` also needs that no keepalive failed since the supervisor started (`KeepaliveFailedEarlier`), that the trial has not expired, that the supervisor's 300 s deadline is the one this crate knows, and that `R` was latched before 300 s (`Deadline`, `Expired`, `NotConfirmed`, `ConfirmedTooLate`). One failed keepalive therefore costs the trial, which is the safe side: the update can be tried again.
+`commit_trial` also needs that no keepalive failed since the supervisor started (`KeepaliveFailedEarlier`), that the trial has not expired, that the supervisor's deadlines of 300 s and 900 s are the ones this crate knows, and that `R` was latched before 300 s (`Deadline`, `Expired`, `NotConfirmed`, `ConfirmedTooLate`). From 840 s of uptime on it refuses with `TooLittleTime`, also when the reads were slow: `COMMIT_RESERVE` = 60 s stay for the two copies before the supervisor ends an uncommitted trial. One failed keepalive therefore costs the trial, which is the safe side: the update can be tried again.
 
 **The file alone does not allow a commit.** A report is true for the moment of its check only. When the writer dies and the next keepalive fails, the file still shows the last healthy check, and no age limit closes that gap. So the file is only the first, cheap refusal, and each of the three operations asks the supervisor itself before it writes:
 
@@ -68,15 +68,20 @@ All three operations need a report of this boot (`HealthFromAnotherBoot`) and re
 3. A new random nonce goes to the supervisor as `check <nonce>` ([section 5.5](mainline-uboot.md)). It answers at its next regular check, after the keepalive of that check, with the nonce and the result. The question never causes a check or a keepalive.
 4. The answer is refused when it takes more than `LIVE_TIMEOUT` = 8 s, one 5 s interval and 3 s for the check (`NoReply`, `LateReply`), when it carries another nonce or a check that began before the question (`OldReply`), or when it does not parse (`MalformedReply`). Without a supervisor there is nothing to ask (`Unreachable`).
 5. The answer passes every check of the list above, and the signed confirmation is checked again with all the time since step 1 added.
-6. The first copy is changed. Nothing is asked after that: an interrupted write is finished by `repair`, as before.
+6. The first copy is changed. Nothing is asked until both copies are written: an interrupted write is finished by `repair`, as before.
+7. `commit_trial` only: when both copies are read back and equal, `committed <nonce>` goes the same way and lifts the supervisor's 900 s deadline.
 
 Time is measured on `CLOCK_BOOTTIME` (`/proc/uptime`) and on `CLOCK_MONOTONIC`, and the larger difference counts, so time in which only one of them ran is not lost. A clock that goes back, or a start before the report was read, is refused (`ClockWentBack`).
 
 **What this guarantees:** when the first change starts, the driver accepted a keepalive after the last read of the record and at most 8 s before the last check, every health rule held in that same check, and the signed confirmation was less than 60 s old, counted from its acceptance. With the 30 s hardware timeout in force, at least 22 s of it were left at the last check. **What it does not:** a failure after that check, a delay of this process between the check and the write, or a write that takes longer than the watchdog leaves; those end as a power cut does, with one whole copy. Any root process could take the socket's name once the supervisor is dead, or keep the supervisor busy with other questions; the second only denies the commit. `boot_completed` and `agent` are not read again.
 
+**After the commit.** `CommitReport::settled` says whether the supervisor took the message of step 7. An error there does not undo or doubt the commit: the record is on the flash, and at 900 s the board resets into the committed slot. `adopt_running` and `recreate` run in boots without the deadline, send nothing and return `Ok`. An uncertain write (`outcome_uncertain`) never sends the message.
+
+`settle_trial` sends it again, for an updater that died after the commit or got no answer. It writes nothing, and needs a trial boot whose record, in two equal copies, is the direct successor of the one at boot and names the running slot and build (`NotCommitted`, `RecordChangedSinceBoot`, `BuildMismatch`). After a crash between the copies `repair` comes first (`RecordsDiverge`). An updater that starts in a trial boot therefore calls `repair`, then `settle_trial`, and only on `NotCommitted` goes on with the trial. It must not take a failed or missing answer as a failed build before the next boot has shown which slot is committed.
+
 `SupervisorSocket` is the real link. `SupervisorLink` is a trait, so the tests and a simulator can supply their own clock and answers.
 
-**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
+**Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s, up to 900 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 
 **After a failed trial** the updater calls `begin_update` again, which clears the failed slot's `BOOTABLE`, so a later fallback cannot land on an image that failed its trial (WallView holds a failed version for the same reason).
 
@@ -320,11 +325,13 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 129 tests take about 6.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 141 tests take about 6.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 `tests/supervisor.rs` compiles the real `opendot-watchdogd.c` with the host's C compiler and runs it as its usual two processes. `tests/supervisor/shim.c` replaces the clock, the sleep, the watchdog, the interface ioctls and `reboot` at link time, and the paths `/proc`, `/sys` and `/dev` lead to a directory in `/dev/shm`, which must be a tmpfs. The reports it writes go through `SupervisorReport::read_from` into the real `commit_trial` and `adopt_running`. Covered are the exact deadline, slow checks, failed keepalives, the grace and the tolerance, a router outage, a stuck, killed or blocked report writer, closed standard descriptors, a wrong or missing boot identity, and every refusal. It runs no kernel driver.
 
 `tests/live.rs` uses the same board with the real socket and puts checks of the supervisor between the reads of a slow store and into the wait for the answer, for all three operations: a healthy report at 100 s with a dead writer and a failed keepalive at 105 s, reads of 20 s to 300 s, time that only one clock counts, a supervisor that dies before or after the question, old, cut and changed answers, and a flood of questions that must neither feed a sick board nor hold up a healthy one. Each refusal must leave the store as it was.
+
+`tests/bound.rs` covers the 900 s deadline with the real supervisor, the real commit code and the U-Boot decision in C. With a check every 5 s up to 8000 s of simulated time, a confirmed trial without a signature, with one failed keepalive, with a dead writer or without an access point is fed last at 895 s, and U-Boot returns to the old slot. It also covers the exact limits, boots without the deadline, a lost and a late message, an outage after the commit, and an updater that dies before, in, between and after the two copies, with and without a restart in the same boot: one of the two systems always boots, and never a second trial.
 
 `tests/faults.rs` makes calls of the supervisor fail: `open` of `/dev/null`, `dup2`, `fork`, `pipe`, `fcntl`, `fdopen`, both timeout ioctls, a short read of the boot identity, a process without free descriptors (a real `RLIMIT_NOFILE`) and a report that no longer fits its tmpfs (a short write, then `ENOSPC`). The watchdog must still be fed by the same rules, no descriptor may leak, and nothing may commit on the old report.
 

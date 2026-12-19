@@ -593,6 +593,8 @@ fn every_mismatch_with_the_running_trial_is_refused() {
     for (from, to, want) in [
         ("slot b", "slot a", C::Slot),
         ("deadline 300", "deadline 301", C::Deadline),
+        ("commit-deadline 900", "commit-deadline 901", C::Deadline),
+        ("commit-deadline 900", "commit-deadline none", C::Deadline),
         ("confirmed 26.10", "confirmed never", C::NotConfirmed),
         ("confirmed 26.10", "confirmed 300.00", C::ConfirmedTooLate),
         ("network 1", "network 0", C::NoNetwork),
@@ -653,7 +655,7 @@ fn an_incomplete_or_contradictory_report_does_not_parse() {
         }
     }
     for (from, to) in [
-        ("format 1", "format 2"),
+        ("format 2", "format 1"),
         ("slot b", "slot c"),
         ("trial 1", "trial 2"),
         ("trial 1", "trial 0"),
@@ -672,6 +674,10 @@ fn an_incomplete_or_contradictory_report_does_not_parse() {
         ("checked 200.00", "checked never"),
         ("deadline 300", "deadline 300.00"),
         ("expired 0", "expired 1"),
+        ("commit-deadline 900", "commit-deadline never"),
+        ("commit-deadline 900", "commit-deadline 900.00"),
+        ("committed never", "committed none"),
+        ("committed never", "committed 26.09"),
         ("end\n", "end\r\n"),
     ] {
         assert!(
