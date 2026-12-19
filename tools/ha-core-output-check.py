@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import concurrent.futures
 import importlib.util
 import math
 import pathlib
@@ -301,8 +302,14 @@ if __name__ == "__main__":
     parser.add_argument("--source", choices=[f"simulated-{chip}" for chip in CHIPS], required=True)
     arguments = parser.parse_args()
     core.ENTITIES.update((PLAYER, *DIAGNOSTICS))
-    with tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm") as history:
+    history = tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm")
+    try:
         core.Agent.options = (
-            "--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history
+            "--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history.name
         )
         core.run(arguments.agent, scenario)
+    finally:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(history.cleanup).result()
+        if pathlib.Path(history.name).exists():
+            raise SystemExit("FAIL: the history directory was not removed")

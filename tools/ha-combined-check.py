@@ -71,7 +71,7 @@ class Agent(panels.Agent):
             "--mdns", api.loopback_interface(),
             "--mdns-listen", f"127.0.0.1:{bench.port + 1}",
         ]
-        voice.Agent.__init__(self, bench.binary, bench.port, bench.key_file, panels.SOURCES[source], options)
+        voice.Agent.__init__(self, bench.binary, bench.port, bench.key_file, panels.SOURCES[source], *options)
 
 
 class Bench:
@@ -323,7 +323,7 @@ def refused(binary, *options):
 
 
 async def surface(bench, binary, options):
-    agent = voice.Agent(binary, bench.port, bench.key_file, source=None, options=options)
+    agent = voice.Agent(binary, bench.port, bench.key_file, None, *options)
     try:
         await agent.wait_for("serving")
         client = await voice.connect(bench.port, bench.key)
