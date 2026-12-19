@@ -11,7 +11,9 @@ Home Assistant starts an update or a rollback and shows its state. A separate co
 | `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
 | `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
-| `tools/approve-handover.sh` | Makes the manifest of approved builds and the store of their files from a handover run |
+| `tools/approve-package.sh` | Verifies the signatures and the FIT to SquashFS binding of a package, and only then makes the manifest of approved builds and the store of their files |
+| `tools/handover-tools.sh` | The commit, image ID and hashes of the tools that the two scripts around it use |
+| `tools/make-ota-test-package.sh`, `tools/test-approve-package.sh` | A test package signed with throwaway keys, and the packages that approval must refuse |
 | `tools/ha-ota-check.sh`, `.py` | The test with real Home Assistant Core |
 
 ## Decision: update entity plus services
@@ -65,16 +67,42 @@ Any failure answers `refused WHY` and leaves the target not bootable. Both sides
 
 The device refuses a `volumes` directory that is a link or lies in `/dev`, `/sys` or `/proc`.
 
+### Before a build is approved
+
+`tools/approve-package.sh` is the only place where signatures are checked. It runs where the list of approved builds is made, not in the controller and not on the device.
+
+**Trusted input.** Everything else, all of `PACKAGE_DIR` included, is untrusted.
+
+| Input | Where it comes from |
+|---|---|
+| The certificate `KEY_NAME.crt` with the public key | An argument. Refused if it lies in the package |
+| The expected SHA-256 of its modulus | A separate argument. The operator must know it from somewhere other than the package or the place of the certificate; the script cannot check that |
+| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from commit `6ef409b` pinned in `tools/handover-tools.sh`, so a changed working tree has no effect |
+| `fit_check_sign`, `fdt_add_pubkey` (U-Boot) | A directory; their SHA-256 is pinned in the same file |
+| The container image with `dtc`, OpenSSL and `dumpimage` | Its local ID, pinned in the same file, without a network |
+
+**What it checks**, on its own copy of the package:
+
+1. The certificate has the expected fingerprint and holds an RSA-4096 key with the exponent 65537 (the fingerprint covers only the modulus). `fdt_add_pubkey` puts it into an empty device tree as the only key, with `required = "conf"`.
+2. The package holds exactly the six files of each version, no links, and `SHA256SUMS` lists exactly these. The sums find damage; they are no proof of origin.
+3. U-Boot's `fit_check_sign` verifies every configuration, not only the default one. The exit code is not enough: the output must name that configuration, `sha256,rsa4096` and the key, and report both content hashes (kernel and DTB).
+4. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
+5. The manifest, the lengths, the commit in `ORIGIN`, and that no two versions have the same FIT.
+
+The list and the store appear together under the new name, by one rename, after the last check. A refusal leaves nothing behind.
+
+**What the device does.** Before `begin_update` it compares the lengths and hashes of the offered build with its own `approved`. It verifies no RSA signature and does not unpack the FIT. So it relies on `approved` having been made by this script and delivered unchanged; that delivery is the second trusted input, and it is simulated here by writing the file when the device is created.
+
 ### What is modelled
 
 | Real here | Modelled |
 |---|---|
-| The FITs and the SquashFS of handover run `cb0f02df5336`, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
+| Two kernels and two different SquashFS files built by the handover tools of commit `6ef409b`, in FITs signed with a throwaway test key, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
 | Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The device trusts only its `approved` |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
-| `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature of the FIT is **not** checked by the controller or the device |
+| `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
 | | stage1, the kernel and the health of the booted system. The images never run; `good`, `unhealthy` or `crashing` is set per build in `behaviours` |
-| | The binding of a FIT to its system on the device. It comes from `approved`; the device does not unpack the FIT to read it |
+| | The binding of a FIT to its system on the device. It comes from `approved`, where it was checked against the initramfs; the device does not unpack the FIT to read it. On an Echo stage1 checks it at boot, which does not run here |
 
 ## Approval is not evidence
 
@@ -156,14 +184,16 @@ bin=$PWD/target/x86_64-unknown-linux-gnu/release
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim all
 ```
 
-The real files need a handover run (`export/`, `pair/` and `src-export/`) and the local image with `dumpimage` and zstd, whose ID is in the script:
+The real files need a clone with commit `6ef409b`, the two U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
 
 ```
-tools/approve-handover.sh HANDOVER_RUN_DIR local/approved
-tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approved
+tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
+tools/test-approve-package.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR
+tools/approve-package.sh local/two-systems/package local/two-systems/trust/opendot-ota-test.crt MODULUS_SHA256 HANDOVER_REPO UBOOT_TOOLS_DIR local/approved
+tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approved local/two-systems
 ```
 
-`approve-handover.sh` checks that the export, the pair and the source are of one clean commit, checks both `SHA256SUMS`, compares the kernel in each FIT with the one of the pair, runs that commit's `check-system-binding.py` on it with the SquashFS, and checks the lengths. It does not check the RSA signatures.
+`make-ota-test-package.sh` creates its keys in a tmpfs of a container without a network. They disappear with it and are never printed; the output keeps only the certificate and its fingerprint, in `trust/` beside `package/`. The script fails if it finds a private key in the output. `refused/` holds three FITs that must never be approved: signed with a foreign key of the same name, unsigned, and validly signed but meant for the other system.
 
 The last argument is otherwise `checks` (states and errors), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
 
@@ -190,12 +220,15 @@ One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assis
 - The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
 - 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
 
-The run `real` on the same day, with the files of handover run `cb0f02df5336` (two FITs of 11,295,758 B and one SquashFS of 6,606,848 B): 221 checks passed.
+`test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, and 26 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, and another `fit_check_sign`.
 
-- Installs and rollbacks into both slots. After each, the target holds the approved bytes, and the files of the active slot have the same hashes and modification times as before.
+The run `real` on the same day, with that package (two FITs of 11,361,354 B, systems of 6,520,832 B for 1.0 and 6,606,848 B for 1.1): 250 checks passed.
+
+- The foreign, the unsigned and the mispaired FIT, put into the controller's registry and store as if it had been taken over, requested from Home Assistant while 1.0 and while 1.1 runs. The device answers `not-approved` each time; its boot records, both slots and the ledger stay unchanged, so `begin_update` did not run. The device refuses them because they are not on its list, not because it saw the signature.
+- Installs and rollbacks into both slots, 1.0 to 1.1 and back, each with the other SquashFS. After each, the target holds the approved bytes, and the files of the active slot have the same hashes and modification times as before.
 - For each direction, the device and the controller killed with `SIGKILL` at five points: before the system, 3,000,000 B into it, before the FIT, 5,000,000 B into it, and before the readback. Each ends in `transfer_unknown`, with the active pair unchanged, nothing sent again and no trial.
 - A lost request and a lost answer, one byte changed while writing either part, a trial without its confirmation, and two FITs swapped in the controller.
-- Peak resident memory at the end of the run: 1,524 kB for the controller and 1,596 kB for the device.
+- Peak resident memory at the end of the run: 1,668 kB for the controller and 1,512 kB for the device.
 
 The Rust tests repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
 
@@ -206,8 +239,8 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 ## Remaining limitations
 
 - **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design.
-- **Signature of the FIT.** Both FITs of the handover run are signed with a throwaway key whose public part was not kept, so the signatures cannot be checked again. The only evidence is the log of that run, made with a U-Boot sandbox and not the board.
-- **One system for two builds.** Both FITs belong to the same SquashFS. The boot record names a build by its system only, so it cannot tell these two apart; the FIT's hash in the signed statement and in the full readback does. No signed pair with a second system was available, so "the wrong system for this FIT" is tested with synthetic builds.
+- **Signature of the FIT.** The device trusts its list. Whoever can write `approved` on the device, or run the approval with another certificate, can approve anything. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
+- **One system for two builds.** The boot record names a build by its system only, so it cannot tell apart two builds that share a SquashFS; the FIT's hash in the signed statement and in the full readback does. The approval does not refuse such a pair of builds. The `real` run now uses two systems, so it no longer covers this case with real files.
 - **Time limit of the answer.** The answer to a transfer, including the readback, must come within the link timeout (30 s). Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
 - **Old state.** The formats of the registry and the journal changed to version 2. Version 1 is refused and not converted; no device uses it.
 - **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing, no signed release manifest, no way to add an approved build to a device that is already set up and no replacement of a key.
