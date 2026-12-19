@@ -4,6 +4,7 @@ pub mod decimate;
 pub mod dropout;
 pub mod evdev;
 pub mod frame;
+pub mod hardware;
 pub mod ident;
 pub mod level;
 pub mod mute;

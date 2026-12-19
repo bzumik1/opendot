@@ -20,14 +20,14 @@ fn proven(polarity: Polarity, bound_ms: u32) -> Evidence {
     }
 }
 
-struct Live {
+struct Confirmed {
     gate: Gate,
     k: usize,
 }
 
-impl Live {
-    fn new(policy: Policy) -> Live {
-        Live {
+impl Confirmed {
+    fn new(policy: Policy) -> Confirmed {
+        Confirmed {
             gate: Gate::new(policy, vec![0]),
             k: 0,
         }
@@ -46,7 +46,7 @@ impl Live {
         self.gate.anchor(end);
         self.gate.observe(at(f, MuteReading::Unmuted));
         if let Some((taken, reading)) = hardware {
-            self.gate.confirm_hardware(at(taken, reading));
+            self.gate.confirm_simulated(at(taken, reading));
         }
         let mut block = vec![vec![7; BLOCK]];
         self.gate.process(&mut block);
@@ -58,9 +58,9 @@ impl Live {
         self.block(Some((self.frame(), MuteReading::Unmuted)))
     }
 
-    fn open() -> Live {
-        let policy = Policy::live(RATE, proven(Polarity::SetMeansMuted, 120));
-        let mut live = Live::new(policy);
+    fn open() -> Confirmed {
+        let policy = Policy::simulated(RATE, proven(Polarity::SetMeansMuted, 120));
+        let mut live = Confirmed::new(policy);
         for _ in 0..60 {
             live.confirmed();
         }
@@ -77,27 +77,31 @@ fn the_live_profile_without_full_evidence_never_opens() {
         proven(Polarity::SetMeansUnmuted, 0),
         proven(Polarity::Unverified, 120),
     ] {
-        let policy = Policy::live(RATE, evidence);
-        assert_eq!(policy.switch_latency(), None);
-        let mut live = Live::new(policy);
-        for _ in 0..300 {
-            assert!(live.confirmed().iter().all(|&v| v == 0));
-            assert_eq!(live.gate.state(), Err(Closed::Unproven), "{evidence:?}");
+        for policy in [
+            Policy::live(RATE, evidence),
+            Policy::simulated(RATE, evidence),
+        ] {
+            assert_eq!(policy.switch_latency(), None);
+            let mut live = Confirmed::new(policy);
+            for _ in 0..300 {
+                assert!(live.confirmed().iter().all(|&v| v == 0));
+                assert_eq!(live.gate.state(), Err(Closed::Unproven), "{evidence:?}");
+            }
+            assert_eq!(live.gate.open_frames(), 0);
+            assert!(live.gate.events().is_empty());
         }
-        assert_eq!(live.gate.open_frames(), 0);
-        assert!(live.gate.events().is_empty());
     }
 }
 
 #[test]
-fn the_live_profile_opens_only_with_evidence_and_hardware_confirmations() {
-    let live = Live::open();
+fn the_live_rules_open_only_with_evidence_and_hardware_confirmations() {
+    let live = Confirmed::open();
     let hold = live.gate.policy().open_hold + ROUNDING;
     assert_eq!(live.gate.events(), [Event::Opened { frame: hold as u64 }]);
 
     let policy = live.gate.policy();
-    assert_eq!(policy.profile.name(), "live");
-    let mut cache_only = Live::new(policy);
+    assert_eq!(policy.profile.name(), "simulated");
+    let mut cache_only = Confirmed::new(policy);
     for _ in 0..300 {
         assert!(cache_only.block(None).iter().all(|&v| v == 0));
         assert_eq!(cache_only.gate.state(), Err(Closed::HardwareUnconfirmed));
@@ -118,7 +122,7 @@ fn a_hardware_reading_that_is_not_a_fresh_unmuted_closes_at_once_and_restarts_th
         (|_| 0, Muted, Closed::Muted),
     ];
     for (k, (taken, reading, reason)) in cases.into_iter().enumerate() {
-        let mut live = Live::open();
+        let mut live = Confirmed::open();
         let f = live.frame();
         assert!(
             live.block(Some((taken(f), reading)))
@@ -148,7 +152,7 @@ fn a_hardware_reading_that_is_not_a_fresh_unmuted_closes_at_once_and_restarts_th
 
 #[test]
 fn hardware_confirmations_that_stop_close_within_the_reading_age() {
-    let mut live = Live::open();
+    let mut live = Confirmed::open();
     let last = live.frame() - BLOCK;
     while live.gate.is_open() {
         live.block(None);
@@ -166,7 +170,7 @@ fn hardware_confirmations_that_stop_close_within_the_reading_age() {
 
 #[test]
 fn a_hardware_mute_closes_the_synthetic_profile_too() {
-    let mut live = Live::new(Policy::synthetic(RATE));
+    let mut live = Confirmed::new(Policy::synthetic(RATE));
     for _ in 0..60 {
         live.block(None);
     }
@@ -177,7 +181,7 @@ fn a_hardware_mute_closes_the_synthetic_profile_too() {
 
 #[test]
 fn an_xrun_forgets_the_hardware_confirmation() {
-    let mut live = Live::open();
+    let mut live = Confirmed::open();
     live.gate.xrun();
     live.block(None);
     live.block(None);
@@ -210,8 +214,10 @@ fn the_reference_offset_follows_the_configured_retention() {
     assert_eq!(seen[5..], [2_721, 3_201, 3_281, 5_602, 6_931]);
 
     let live = Policy::live(RATE, proven(Polarity::SetMeansMuted, 120));
+    let simulated = Policy::simulated(RATE, proven(Polarity::SetMeansMuted, 120));
     let synthetic = Policy::synthetic_with_latency(RATE, 120);
     assert_eq!(live.retention(), synthetic.retention());
+    assert_eq!(live.retention(), simulated.retention());
     assert_eq!(
         synthetic.profile,
         Profile::Synthetic { latency_ms: 120 },

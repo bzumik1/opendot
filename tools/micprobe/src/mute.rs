@@ -1,4 +1,5 @@
 use crate::frame::VOICE_RATE;
+use crate::hardware::HardwareReading;
 use crate::mute_sensor::Polarity;
 use crate::timeline::{Anchor, AudioClock, FrameSpan, TimedReading};
 use std::collections::VecDeque;
@@ -103,6 +104,7 @@ impl Evidence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Live(Evidence),
+    Simulated(Evidence),
     Synthetic { latency_ms: u32 },
 }
 
@@ -110,23 +112,23 @@ impl Profile {
     pub fn name(self) -> &'static str {
         match self {
             Profile::Live(_) => "live",
+            Profile::Simulated(_) => "simulated",
             Profile::Synthetic { .. } => "synthetic",
         }
     }
 
     pub fn latency_ms(self) -> Option<u32> {
         match self {
-            Profile::Live(Evidence {
-                polarity: Polarity::Unverified,
-                ..
-            }) => None,
-            Profile::Live(e) => e.latency_bound_ms.map(NonZeroU32::get),
+            Profile::Live(e) | Profile::Simulated(e) => match e.polarity {
+                Polarity::Unverified => None,
+                _ => e.latency_bound_ms.map(NonZeroU32::get),
+            },
             Profile::Synthetic { latency_ms } => Some(latency_ms),
         }
     }
 
     pub fn needs_hardware(self) -> bool {
-        matches!(self, Profile::Live(_))
+        matches!(self, Profile::Live(_) | Profile::Simulated(_))
     }
 }
 
@@ -164,6 +166,10 @@ impl Policy {
 
     pub fn live(rate: u32, evidence: Evidence) -> Policy {
         Policy::new(rate, Profile::Live(evidence))
+    }
+
+    pub fn simulated(rate: u32, evidence: Evidence) -> Policy {
+        Policy::new(rate, Profile::Simulated(evidence))
     }
 
     pub fn synthetic(rate: u32) -> Policy {
@@ -301,7 +307,20 @@ impl Gate {
         }
     }
 
-    pub fn confirm_hardware(&mut self, timed: TimedReading) {
+    pub fn confirm_hardware(&mut self, reading: HardwareReading) {
+        self.confirm(reading.timed());
+    }
+
+    pub fn confirm_simulated(&mut self, timed: TimedReading) {
+        if matches!(self.policy.profile, Profile::Live(_)) {
+            self.hardware = Err(Closed::HardwareUnconfirmed);
+            self.shut(Closed::HardwareUnconfirmed);
+            return;
+        }
+        self.confirm(timed);
+    }
+
+    fn confirm(&mut self, timed: TimedReading) {
         let confirmed = match timed.reading {
             MuteReading::Muted => Err(Closed::Muted),
             MuteReading::Unknown => Err(Closed::HardwareUnconfirmed),
@@ -309,6 +328,7 @@ impl Gate {
                 .place(timed.taken_ns, self.last_hardware_ns)
                 .and_then(|span| self.young(span).map(|()| span)),
         };
+        let gap = confirmed.is_ok_and(|span| self.hardware_gap(span));
         if self.plausible(timed.taken_ns) {
             self.last_hardware_ns = self.last_hardware_ns.max(Some(timed.taken_ns));
         }
@@ -318,8 +338,25 @@ impl Gate {
             at: span.earliest,
         });
         if let Err(reason) = confirmed {
-            self.refuse(reason);
+            self.shut(reason);
+        } else if gap {
+            self.shut(Closed::HardwareUnconfirmed);
         }
+    }
+
+    fn hardware_gap(&self, span: FrameSpan) -> bool {
+        self.policy.profile.needs_hardware()
+            && self
+                .hardware
+                .is_ok_and(|h| span.latest - h.at >= self.policy.max_reading_age as i128)
+    }
+
+    fn shut(&mut self, reason: Closed) {
+        if self.open {
+            self.close(reason);
+        }
+        self.refuse(reason);
+        self.state = Err(reason);
     }
 
     fn place(&self, taken_ns: u64, last_ns: Option<u64>) -> Result<FrameSpan, Closed> {
@@ -583,6 +620,76 @@ impl Gate {
                 self.open_frames += 1;
             }
             self.frame += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 96_000;
+    const BLOCK: u64 = 960;
+
+    fn unmuted(frame: u64) -> TimedReading {
+        TimedReading {
+            reading: MuteReading::Unmuted,
+            taken_ns: Anchor::nominal(frame, RATE).mono_ns,
+        }
+    }
+
+    fn block(gate: &mut Gate, hardware: Option<u64>) {
+        let f = gate.frames();
+        gate.anchor(Anchor::nominal(f + BLOCK, RATE));
+        if let Some(taken) = hardware {
+            gate.confirm_hardware(HardwareReading::for_gate_tests(unmuted(taken)));
+        }
+        gate.observe(unmuted(f));
+        gate.process(&mut [vec![7; BLOCK as usize]]);
+    }
+
+    fn live() -> Gate {
+        let evidence = Evidence {
+            polarity: Polarity::SetMeansMuted,
+            latency_bound_ms: NonZeroU32::new(120),
+        };
+        let mut gate = Gate::new(Policy::live(RATE, evidence), vec![0]);
+        for _ in 0..60 {
+            let f = gate.frames();
+            block(&mut gate, Some(f));
+        }
+        assert!(gate.is_open());
+        gate
+    }
+
+    #[test]
+    fn the_live_profile_opens_with_hardware_readings_and_closes_on_a_simulated_one() {
+        let mut gate = live();
+        let f = gate.frames();
+        gate.anchor(Anchor::nominal(f + BLOCK, RATE));
+        gate.confirm_simulated(unmuted(f));
+        assert!(!gate.is_open());
+        assert_eq!(gate.state(), Err(Closed::HardwareUnconfirmed));
+        for _ in 0..60 {
+            let f = gate.frames();
+            block(&mut gate, None);
+            gate.confirm_simulated(unmuted(f));
+            assert!(!gate.is_open());
+        }
+    }
+
+    #[test]
+    fn a_gap_between_hardware_readings_closes_the_live_profile_from_100_ms() {
+        for (ms, open) in [(99, true), (100, false), (101, false)] {
+            let mut gate = live();
+            let last = gate.frames() - BLOCK;
+            for _ in 0..8 {
+                block(&mut gate, None);
+            }
+            assert!(gate.is_open());
+            gate.anchor(Anchor::nominal(gate.frames() + BLOCK, RATE));
+            gate.confirm_hardware(HardwareReading::for_gate_tests(unmuted(last + ms * 96)));
+            assert_eq!(gate.is_open(), open, "{ms} ms");
         }
     }
 }

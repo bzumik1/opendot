@@ -771,7 +771,7 @@ impl Trial {
                 pipe.observe(r);
             }
             for r in confirmations {
-                pipe.confirm_hardware(r);
+                pipe.confirm_simulated(r);
             }
             let channel: Vec<i32> = (first..first + BLOCK)
                 .map(|i| match (self.loud, self.muted(i)) {
@@ -919,8 +919,8 @@ fn limit_a_lost_transfer_hides_the_whole_press_from_the_cache() {
     }
 }
 
-fn live(bound_ms: u32) -> Policy {
-    Policy::live(
+fn simulated(bound_ms: u32) -> Policy {
+    Policy::simulated(
         96_000,
         Evidence {
             polarity: Polarity::SetMeansMuted,
@@ -930,13 +930,13 @@ fn live(bound_ms: u32) -> Policy {
 }
 
 #[test]
-fn the_live_profile_closes_when_the_hardware_disagrees_with_a_lost_event() {
+fn the_live_rules_close_when_the_hardware_disagrees_with_a_lost_event() {
     for cpld in [true, false] {
         let trial = Trial {
             hardware: true,
             lose_cpld_status: cpld,
             lose_line_read: !cpld,
-            ..Trial::new(live(110), CLEAN)
+            ..Trial::new(simulated(110), CLEAN)
         };
         let o = trial.run();
         assert!(o.before > 100 * FRAMES_PER_MS && o.after > 100 * FRAMES_PER_MS);
@@ -950,16 +950,16 @@ fn the_live_profile_closes_when_the_hardware_disagrees_with_a_lost_event() {
 }
 
 #[test]
-fn the_live_profile_stays_closed_without_proof_and_closes_when_it_stops() {
+fn the_live_rules_stay_closed_without_proof_and_close_when_it_stops() {
     let none = Trial {
         hardware: true,
-        ..Trial::new(Policy::live(96_000, Evidence::NONE), CLEAN)
+        ..Trial::new(Policy::simulated(96_000, Evidence::NONE), CLEAN)
     }
     .run();
     assert!(none.wide.iter().all(|&v| v == 0.0));
     assert_eq!(none.state, Some(Closed::Unproven));
 
-    let cache_only = Trial::new(live(110), CLEAN).run();
+    let cache_only = Trial::new(simulated(110), CLEAN).run();
     assert!(cache_only.wide.iter().all(|&v| v == 0.0));
     assert_eq!(cache_only.state, Some(Closed::HardwareUnconfirmed));
 
@@ -967,7 +967,7 @@ fn the_live_profile_stays_closed_without_proof_and_closes_when_it_stops() {
         hardware: true,
         hardware_until_ms: PRESS_MS - 10,
         lose_cpld_status: true,
-        ..Trial::new(live(110), CLEAN)
+        ..Trial::new(simulated(110), CLEAN)
     }
     .run();
     assert!(stops.open_at_press && stops.before > 0);

@@ -1,5 +1,5 @@
 kernel 6.12.120 driver-sha256 56ab153976083759c5ef3dc43757c7cb30d9e3bfb64d1d467d81ada780dbba48
-micprobe-src-sha256 e99a51934c073a884fc30b7e9fd1a442df8e6554792467029ae6bd8ef331eea0
+micprobe-src-sha256 a58c6eefabbbe3b434c577386dcb4cfbf58a3ed4d6b3e69e831f0f5ff853b077
 test-src-sha256 832005d859e6a1094e5d8918a5ee28216d2f8b6cdaf2cf567cb9de1d50a26fa2
 ok isolation: network or sound present: [], host file system: false
 ok attribute[cpld45575]: mode=400 uid=0 writable=false

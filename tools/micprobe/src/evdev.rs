@@ -100,7 +100,7 @@ impl<S: Syscalls + Clone> Opener for EvdevOpener<S> {
     type Device = Evdev<S>;
 
     fn open(&mut self) -> io::Result<Evdev<S>> {
-        Evdev::open(self.sys.clone(), &self.path, 0)
+        Evdev::open(self.sys.clone(), &self.path, O_NONBLOCK)
     }
 }
 
