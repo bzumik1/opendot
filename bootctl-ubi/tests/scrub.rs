@@ -1,9 +1,9 @@
 use bootctl_ubi::scrub::{BOOT_BYTES, WEEK, Weekly, poll_saved, read_pair};
 use std::fs;
-use std::io::{self, Cursor, ErrorKind, Read};
-use std::os::unix::fs::symlink;
+use std::io::{self, BufRead, BufReader, Cursor, ErrorKind, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[test]
@@ -216,13 +216,7 @@ fn a_saved_failure_keeps_the_last_success_and_retries_after_an_hour() {
     assert!(!dir.scans(due + HOUR * 2));
 }
 
-#[test]
-fn a_process_that_dies_in_the_scan_leaves_its_attempt() {
-    if let Some(dir) = std::env::var_os(DEATH_DIR) {
-        let _ = poll_saved(Path::new(&dir), START, || std::process::exit(42));
-        panic!("the scan did not run");
-    }
-    let dir = Dir::new("death");
+fn child(test: &str, dir: &Dir) -> Command {
     let exe = std::env::current_exe().unwrap();
     let mut command = if let Some(runner) = std::env::var_os("OPENDOT_SCRUB_TEST_RUNNER") {
         let mut command = Command::new(runner);
@@ -231,12 +225,18 @@ fn a_process_that_dies_in_the_scan_leaves_its_attempt() {
     } else {
         Command::new(exe)
     };
-    let child = command
-        .args([
-            "--exact",
-            "a_process_that_dies_in_the_scan_leaves_its_attempt",
-        ])
-        .env(DEATH_DIR, &dir.0)
+    command.args(["--exact", test]).env(DEATH_DIR, &dir.0);
+    command
+}
+
+#[test]
+fn a_process_that_dies_in_the_scan_leaves_its_attempt() {
+    if let Some(dir) = std::env::var_os(DEATH_DIR) {
+        let _ = poll_saved(Path::new(&dir), START, || std::process::exit(42));
+        panic!("the scan did not run");
+    }
+    let dir = Dir::new("death");
+    let child = child("a_process_that_dies_in_the_scan_leaves_its_attempt", &dir)
         .output()
         .unwrap();
     assert_eq!(child.status.code(), Some(42), "{child:?}");
@@ -354,4 +354,128 @@ fn an_unsaved_success_fails_and_leaves_the_attempt() {
     fs::remove_dir(dir.staged()).unwrap();
     assert!(!dir.scans(START + HOUR - Duration::from_nanos(1)));
     assert!(dir.scans(START + HOUR));
+}
+
+#[test]
+fn a_competing_poll_is_refused_before_the_state_is_touched() {
+    let dir = Dir::new("competing");
+    let attempt = state([0; 3], [1, 1234, 567]);
+    let scanned = poll_saved(&dir.0, START, || {
+        assert_eq!(fs::read(dir.state()).unwrap(), attempt);
+        fs::write(dir.state(), b"broken").unwrap();
+        fs::write(dir.staged(), b"torn").unwrap();
+        for now in [Duration::ZERO, START, START + WEEK] {
+            assert_eq!(dir.refuses(now).kind(), ErrorKind::WouldBlock);
+        }
+        assert_eq!(fs::read(dir.state()).unwrap(), b"broken");
+        assert_eq!(fs::read(dir.staged()).unwrap(), b"torn");
+        Ok(())
+    });
+    assert!(scanned.unwrap());
+    assert_eq!(
+        fs::read(dir.state()).unwrap(),
+        state([1, 1234, 567], [0; 3])
+    );
+    assert!(dir.scans(START + WEEK));
+}
+
+#[test]
+fn another_process_excludes_polls_until_it_exits() {
+    if let Some(dir) = std::env::var_os(DEATH_DIR) {
+        let _ = poll_saved(Path::new(&dir), START, || {
+            let mut out = io::stdout();
+            out.write_all(b"\nscanning\n")?;
+            out.flush()?;
+            io::stdin().read_to_end(&mut Vec::new())?;
+            std::process::exit(42)
+        });
+        panic!("the scan did not run");
+    }
+    let dir = Dir::new("process");
+    let mut child = child("another_process_excludes_polls_until_it_exits", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap() == "scanning"));
+    let attempt = state([0; 3], [1, 1234, 567]);
+    assert_eq!(dir.refuses(START + HOUR).kind(), ErrorKind::WouldBlock);
+    assert_eq!(fs::read(dir.state()).unwrap(), attempt);
+    drop(child.stdin.take());
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+    assert_eq!(fs::read(dir.state()).unwrap(), attempt);
+    assert!(dir.scans(START + HOUR));
+}
+
+#[test]
+fn a_renamed_directory_keeps_its_state_and_lock_and_its_replacement_stays_untouched() {
+    for fails in [false, true] {
+        let dir = Dir::new("renamed");
+        let path = dir.0.join("inner");
+        let moved = Dir(dir.0.join("moved"));
+        fs::create_dir(&path).unwrap();
+        let result = poll_saved(&path, START, || {
+            fs::rename(&path, &moved.0)?;
+            fs::create_dir(&path)?;
+            fs::write(path.join("weekly"), b"replacement")?;
+            fs::write(path.join("weekly.new"), b"replacement")?;
+            assert_eq!(moved.refuses(START + HOUR).kind(), ErrorKind::WouldBlock);
+            let replaced = poll_saved(&path, START, || panic!("scanned")).unwrap_err();
+            assert_eq!(replaced.kind(), ErrorKind::InvalidData);
+            if fails {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(())
+        });
+        let start = [1, 1234, 567];
+        let (expected, due) = if fails {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+            (state([0; 3], start), START + HOUR)
+        } else {
+            assert!(result.unwrap());
+            (state(start, [0; 3]), START + WEEK)
+        };
+        assert_eq!(fs::read(moved.state()).unwrap(), expected);
+        let mode = fs::metadata(moved.state()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!moved.staged().exists());
+        for name in ["weekly", "weekly.new"] {
+            assert_eq!(fs::read(path.join(name)).unwrap(), b"replacement");
+        }
+        assert!(!moved.scans(due - Duration::from_nanos(1)));
+        assert!(moved.scans(due));
+    }
+}
+
+#[test]
+fn a_directory_removed_during_the_scan_fails_without_touching_its_replacement() {
+    let dir = Dir::new("removed");
+    let path = dir.0.join("inner");
+    fs::create_dir(&path).unwrap();
+    let err = poll_saved(&path, START, || {
+        fs::remove_dir_all(&path)?;
+        fs::create_dir(&path)
+    });
+    assert_eq!(err.unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+}
+
+#[test]
+fn dangling_links_refuse_the_scan_and_never_create_their_target() {
+    let dir = Dir::new("dangling");
+    let target = dir.0.join("target");
+    for (link, errno) in [(dir.state(), Some(libc::ELOOP)), (dir.staged(), None)] {
+        symlink(&target, &link).unwrap();
+        let err = dir.refuses(START);
+        assert_eq!(err.raw_os_error(), errno);
+        if errno.is_none() {
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
+        fs::remove_file(link).unwrap();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+    assert!(dir.scans(START));
 }

@@ -1,14 +1,18 @@
 use super::Weekly;
 use bootctl::crc::crc32;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::CStr;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const MAGIC: &[u8; 8] = b"ODSCRUB1";
 const STATE_BYTES: usize = 44;
 const BODY_BYTES: usize = STATE_BYTES - 4;
+const STATE: &CStr = c"weekly";
+const STAGED: &CStr = c"weekly.new";
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
@@ -58,10 +62,21 @@ fn decode(bytes: &[u8; STATE_BYTES]) -> io::Result<Weekly> {
     Ok(state)
 }
 
+fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result)
+}
+
 struct Saved {
     dir: File,
-    path: PathBuf,
-    staged: PathBuf,
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        let _ = self.dir.unlock();
+    }
 }
 
 impl Saved {
@@ -70,19 +85,34 @@ impl Saved {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
-        Ok(Self {
-            dir,
-            path: path.join("weekly"),
-            staged: path.join("weekly.new"),
-        })
+        dir.try_lock()?;
+        Ok(Self { dir })
+    }
+
+    fn open_at(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        loop {
+            let opened =
+                check(unsafe { libc::openat(self.dir.as_raw_fd(), name.as_ptr(), flags, mode) });
+            match opened {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                opened => return opened.map(|fd| unsafe { File::from_raw_fd(fd) }),
+            }
+        }
+    }
+
+    fn remove_staged(&self) -> io::Result<()> {
+        check(unsafe { libc::unlinkat(self.dir.as_raw_fd(), STAGED.as_ptr(), 0) }).map(drop)
+    }
+
+    fn publish_staged(&self) -> io::Result<()> {
+        let dir = self.dir.as_raw_fd();
+        check(unsafe { libc::renameat(dir, STAGED.as_ptr(), dir, STATE.as_ptr()) }).map(drop)
     }
 
     fn load(&self) -> io::Result<Weekly> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
+        let file = match self.open_at(STATE, libc::O_RDONLY | libc::O_NONBLOCK) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Weekly::default()),
             file => file?,
         };
@@ -101,20 +131,19 @@ impl Saved {
     }
 
     fn save(&self, state: &Weekly) -> io::Result<()> {
-        match fs::symlink_metadata(&self.staged) {
+        match self
+            .open_at(STAGED, libc::O_PATH)
+            .and_then(|file| file.metadata())
+        {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-            Ok(meta) if meta.is_file() && meta.nlink() == 1 => fs::remove_file(&self.staged)?,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => self.remove_staged()?,
             Ok(_) => return Err(invalid("staged maintenance state is not a plain file")),
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.staged)?;
+        let mut file = self.open_at(STAGED, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
         file.write_all(&encode(state))?;
         file.sync_all()?;
-        fs::rename(&self.staged, &self.path)?;
+        self.publish_staged()?;
         self.dir.sync_all()
     }
 }
