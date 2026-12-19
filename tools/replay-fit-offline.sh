@@ -5,7 +5,7 @@ usage() {
 	echo "usage: $0 CACHE WORK [CPU]" >&2
 	echo "CACHE is the local input cache (docs/fit-signatures.md, section 6.1), WORK a new directory outside the repository." >&2
 	echo "Builds U-Boot from the commit checked out here and runs all FIT tests on one CPU without network, with a throwaway key on a private tmpfs." >&2
-	echo "OPENDOT_DEPLOYED_FIT, OPENDOT_OTHER_SYSTEM and OPENDOT_IMAGE_TRIO are passed on to tools/test-load-slot.sh." >&2
+	echo "OPENDOT_DEPLOYED_FIT, OPENDOT_OTHER_SYSTEM, OPENDOT_IMAGE_TRIO and OPENDOT_RUNNING_SYSTEM are passed on to tools/test-load-slot.sh." >&2
 	exit 2
 }
 
@@ -23,7 +23,8 @@ cpu=${3:-0}
 deployed=${OPENDOT_DEPLOYED_FIT:-}
 other=${OPENDOT_OTHER_SYSTEM:-}
 image_trio=${OPENDOT_IMAGE_TRIO:-}
-for f in "$deployed" "$other"; do
+running=${OPENDOT_RUNNING_SYSTEM:-}
+for f in "$deployed" "$other" "$running"; do
 	case $f in
 	'') ;;
 	/*) [ -f "$f" ] || fail "$f is not a file" ;;
@@ -95,6 +96,7 @@ set --
 [ -z "$deployed" ] || set -- "$@" -v "$deployed:/extra/deployed.itb:ro" -e OPENDOT_DEPLOYED_FIT=/extra/deployed.itb
 [ -z "$other" ] || set -- "$@" -v "$other:/extra/other.sqfs:ro" -e OPENDOT_OTHER_SYSTEM=/extra/other.sqfs
 [ -z "$image_trio" ] || set -- "$@" -v "$image_trio:/extra/trio:ro" -e OPENDOT_IMAGE_TRIO=/extra/trio
+[ -z "$running" ] || set -- "$@" -v "$running:/extra/running_system:ro" -e OPENDOT_RUNNING_SYSTEM=/extra/running_system
 docker run --rm --name "$container" --network none --ulimit core=1 --tmpfs /private:rw,exec,nosuid,nodev,mode=0700,size=512m \
 	-v "$work/src:/src:ro" -v "$work/out:/out" -v "$work/log:/log" -v "$cache:/cache:ro" -v "$work/run.sh:/run.sh:ro" "$@" \
 	"$IMAGE" nice -n 19 taskset -c "$cpu" sh /run.sh >"$work/log/replay.log" 2>&1 && rc=0 || rc=$?

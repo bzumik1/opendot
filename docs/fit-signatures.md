@@ -554,6 +554,8 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 4. With the FIT in both slots and one of them damaged, the other one boots, with the reason `fallback`.
 5. Unsigned, the same FIT is refused by the production DTB.
 
+**For the test of `bootctl`.** For each trio the test leaves `load-slot-test/trio/NAME/handoff/`: the signed FIT, the DTB `bootm` would hand to Linux from each slot (`boot_a.dtb`, `boot_b.dtb`, cut to their `totalsize`), and `handoff.txt` with the length and SHA-256 of the FIT, the system, the kernel and the DTBs. `opendot,fit-sha256` in both DTBs must be the hash of that FIT, and with `OPENDOT_RUNNING_SYSTEM` the reader gets the trio's real system as the stage 1 identity. No key is in there. The FIT is signed with the throwaway key, so no production loader takes it, and the DTBs carry the sandbox's values where U-Boot asks the hardware (memory, exception level, `CNTFRQ_EL0`).
+
 **The system is checked when signing, not when booting.** The same run puts a wrong system next to the right FIT and requires that U-Boot boots all the same and reads exactly as much flash as with the right one: U-Boot never reads `system_X`. The refusal belongs to stage 1 in the kernel (section 3.1.1), which this test does not run.
 
 **The loader's limit is above the package's.** `sign-fit.sh` signs nothing over 12,697,600 B, while the loader takes up to 13,676,544 B. The FIT of exactly 13,676,544 B is therefore signed by `mkimage` directly, and the test also requires `sign-fit.sh` to refuse it.
@@ -589,7 +591,7 @@ Core dumps of the sandbox are off, with a limit of 1 and not 0, for the reason i
 ### 6.4 All of it offline
 
 ```
-OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs OPENDOT_IMAGE_TRIO=/path/f9d9bca tools/replay-fit-offline.sh CACHE WORK [CPU]
+OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs OPENDOT_IMAGE_TRIO=/path/f9d9bca OPENDOT_RUNNING_SYSTEM=/path/running_system tools/replay-fit-offline.sh CACHE WORK [CPU]
 ```
 
 It clones the commit that is checked out, builds U-Boot from the sources in the cache and runs `test-sandbox-run.sh`, `test-fit-signatures.sh`, `test-sign-key.sh`, `test-cannoli-fit.sh` with `BOUND_DIR`, `test-linux-fit-signatures.sh` and `test-load-slot.sh` with all its optional inputs. The container has no network, one CPU and `nice` 19. The throwaway key is made on a tmpfs of the container and goes with it. WORK must be new and outside the repository; the logs are in `WORK/log`. The variables are optional.

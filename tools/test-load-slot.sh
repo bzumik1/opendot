@@ -609,22 +609,23 @@ no_identity() {
 
 linux_reads() {
 	[ -n "$running_system" ] || return 0
-	d=$t/runs/$run_no.linux
-	rm -rf "${d:?}"
-	mkdir -p "$d/chosen"
+	linux=$t/runs/$run_no.linux
+	linux_system=${6:-$t/system.sqfs}
+	rm -rf "${linux:?}"
+	mkdir -p "$linux/chosen"
 	for p in $(fdtget -p "$2" /chosen); do
-		fdtget -t r "$2" /chosen "$p" | head -c -1 >"$d/chosen/$p"
+		fdtget -t r "$2" /chosen "$p" | head -c -1 >"$linux/chosen/$p"
 	done
-	cat /proc/sys/kernel/random/uuid >"$d/boot_id"
-	printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes %s\nsha256 %s\n' "$(cat "$d/boot_id")" "$3" \
-		"$(size_of "$t/system.sqfs")" "$(sha_of "$t/system.sqfs")" >"$d/stage1"
-	got=$("$running_system" "$d/chosen" "$d/boot_id" "$d/stage1" 2>&1) || true
+	cat /proc/sys/kernel/random/uuid >"$linux/boot_id"
+	printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes %s\nsha256 %s\n' "$(cat "$linux/boot_id")" "$3" \
+		"$(size_of "$linux_system")" "$(sha_of "$linux_system")" >"$linux/stage1"
+	got=$("$running_system" "$linux/chosen" "$linux/boot_id" "$linux/stage1" 2>&1) || true
 	case $4 in
 	refused*) want=$4 ;;
 	*)
 		trial=false
 		[ "$4" != trial ] || trial=true
-		want="slot $3 reason $4 trial $trial fit $(sha_of "$5") bytes $(size_of "$t/system.sqfs") system $(sha_of "$t/system.sqfs")"
+		want="slot $3 reason $4 trial $trial fit $(sha_of "$5") bytes $(size_of "$linux_system") system $(sha_of "$linux_system")"
 		;;
 	esac
 	if [ "$got" = "$want" ]; then
@@ -801,6 +802,30 @@ unpaired() {
 	rm -f "$t/trio/refused.itb"
 }
 
+hand_off() {
+	h=$d/handoff
+	if [ ! -d "$h" ]; then
+		mkdir "$h"
+		cp "$fit" "$h/signed.itb"
+		{
+			echo "model U-Boot sandbox with the board's loader, not the board"
+			echo "signature throwaway test key"
+			for f in "fit $fit" "system $good" "kernel $d/cannoli-612-Image" "dtb $d/mt8519-amazon-cannoli-ro.dtb"; do
+				echo "${f%% *} bytes $(size_of "${f#* }") sha256 $(sha_of "${f#* }")"
+			done
+		} >"$h/handoff.txt"
+	fi
+	python3 -I -c '
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+magic, size = struct.unpack(">2I", data[:8])
+assert magic == 0xD00DFEED and size <= len(data)
+open(sys.argv[2], "wb").write(data[:size])
+' "$1" "$h/boot_$2.dtb"
+	echo "boot_$2 reason normal dtb bytes $(size_of "$h/boot_$2.dtb") sha256 $(sha_of "$h/boot_$2.dtb")" >>"$h/handoff.txt"
+	(cd "$h" && sha256sum signed.itb boot_*.dtb handoff.txt >SHA256SUMS)
+}
+
 trio() {
 	trio=$1
 	pack_trio "$2" "$3"
@@ -849,7 +874,7 @@ with open(sys.argv[1], "r+b") as f:
 		slot "$empty$(put boot_$s "$fit" $A)" $s
 		check "$trio: od_load_slot() takes boot_$s, dynamic, used_bytes $MAX" "SLOT=0" "VOLUME boot_$s dynamic lebs=53 leb=$LEB used=$MAX marker=0 corrupted=0" "(key required)"
 		for system in "$good" "$wrong"; do
-			run prod "$empty$(put boot_$s "$fit" $A)$(put system_$s "$system" $S)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; hash sha256 40200000 $(printf '%x' "$kernel"); fdt addr 46000000; fdt print / compatible; fdt print /chosen opendot,slot; echo FINISHED=yes"
+			run prod "$empty$(put boot_$s "$fit" $A)$(put system_$s "$system" $S)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; $(kept boot); hash sha256 40200000 $(printf '%x' "$kernel"); fdt addr 46000000; fdt print / compatible; fdt print /chosen opendot,slot; echo FINISHED=yes"
 			if [ "$system" = "$good" ]; then
 				what="$trio: boot_$s and its system_$s, bootm loads $DEFAULT, the kernel and the DTB byte for byte up to the jump"
 				reads=$(grep '^NAND reads=' "$log")
@@ -857,6 +882,11 @@ with open(sys.argv[1], "r+b") as f:
 				what="limit: a wrong system_$s does not stop U-Boot, which reads exactly as much NAND as with the right one"
 			fi
 			check "$what" "LATE=0" "OpenDot: load boot_$s: 0" "$sum" "(key required)" "OpenDot: bootm loaded verified $DEFAULT" "$kernel_sum" 'compatible = "amazon,cannoli", "mediatek,mt8519"' "opendot,slot = \"$s\"" "${reads:-no NAND line}"
+			if [ "$system" = "$good" ]; then
+				identity "$trio, boot_$s" "$(handed boot)" "$fit"
+				linux_reads "$trio, boot_$s" "$(handed boot)" $s normal "$fit" "$good"
+				hand_off "$(handed boot)" $s
+			fi
 		done
 	done
 	g="$empty$(put boot_a "$fit" $A)$(put boot_b "$fit" $A)"
