@@ -11,7 +11,7 @@ use bootctl::identity::BootId;
 
 use super::{chosen, uuid};
 
-const WRAPPED: [&str; 9] = [
+const WRAPPED: [&str; 15] = [
     "open",
     "ioctl",
     "fstatat",
@@ -21,6 +21,12 @@ const WRAPPED: [&str; 9] = [
     "sync",
     "reboot",
     "bind",
+    "dup2",
+    "pipe",
+    "fcntl",
+    "fdopen",
+    "read",
+    "write",
 ];
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -32,6 +38,7 @@ pub struct Round {
     pub keepalive_errno: i32,
     pub delay_alive: u64,
     pub delay_confirm: u64,
+    pub faults: &'static str,
 }
 
 impl Round {
@@ -43,18 +50,20 @@ impl Round {
             keepalive_errno: 0,
             delay_alive: 0,
             delay_confirm: 0,
+            faults: "-",
         }
     }
 
     fn line(&self) -> String {
         format!(
-            "{} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {}\n",
             self.at,
             self.link,
             u8::from(self.address),
             self.keepalive_errno,
             self.delay_alive,
-            self.delay_confirm
+            self.delay_confirm,
+            self.faults
         )
     }
 }
@@ -120,6 +129,14 @@ impl Board {
         Board::boot(dir, boot, id, first, |_| {}, closed)
     }
 
+    pub fn start_refused(dir: &Path, boot: &BootInfo, first: Round, closed: &str) -> String {
+        let mut child = Board::spawn(dir, boot, &super::boot_id(1), first, |_| {}, closed);
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        let log = fs::read_to_string(dir.join("kmsg")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        log
+    }
+
     fn boot(
         dir: &Path,
         boot: &BootInfo,
@@ -128,6 +145,32 @@ impl Board {
         change: impl FnOnce(&Path),
         closed: &str,
     ) -> Board {
+        let mut parent = Board::spawn(dir, boot, id, first, change, closed);
+        let commands = parent.stdin.take();
+        let rounds = BufReader::new(parent.stdout.take().unwrap());
+        assert!(
+            parent.wait().unwrap().success(),
+            "{}",
+            fs::read_to_string(dir.join("kmsg")).unwrap()
+        );
+        let mut board = Board {
+            dir: dir.to_owned(),
+            parent,
+            commands,
+            rounds,
+        };
+        board.finish_round();
+        board
+    }
+
+    fn spawn(
+        dir: &Path,
+        boot: &BootInfo,
+        id: &BootId,
+        first: Round,
+        change: impl FnOnce(&Path),
+        closed: &str,
+    ) -> Child {
         let _ = fs::remove_dir_all(dir);
         let chosen_dir = dir.join("sys/firmware/devicetree/base/chosen");
         for sub in [
@@ -163,7 +206,7 @@ impl Board {
             fs::write(dir.join(name), text).unwrap();
         }
         change(dir);
-        let mut parent = Command::new(supervisor())
+        Command::new(supervisor())
             .env("OD_BOARD", dir)
             .env("OD_START", first.line())
             .env("OD_CLOSED", closed)
@@ -171,22 +214,7 @@ impl Board {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
-        let commands = parent.stdin.take();
-        let rounds = BufReader::new(parent.stdout.take().unwrap());
-        assert!(
-            parent.wait().unwrap().success(),
-            "{}",
-            fs::read_to_string(dir.join("kmsg")).unwrap()
-        );
-        let mut board = Board {
-            dir: dir.to_owned(),
-            parent,
-            commands,
-            rounds,
-        };
-        board.finish_round();
-        board
+            .unwrap()
     }
 
     fn finish_round(&mut self) {
@@ -275,13 +303,31 @@ impl Board {
         [supervisor, reporter]
     }
 
-    pub fn holds_watchdog(&self, pid: &str) -> usize {
-        fs::read_dir(format!("/proc/{pid}/fd"))
+    pub fn supervisor(&self) -> String {
+        let parent = format!("fork {} ", self.parent.id());
+        self.events()
+            .iter()
+            .find_map(|e| e.strip_prefix(&parent).map(str::to_owned))
             .unwrap()
-            .filter(|fd| {
-                let fd = fd.as_ref().unwrap().path();
-                fs::read_link(fd).is_ok_and(|target| target == self.path("watchdog"))
+    }
+
+    pub fn descriptors(&self, pid: &str) -> Vec<(u32, PathBuf)> {
+        let mut all: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .map(|fd| {
+                let fd = fd.unwrap();
+                let number = fd.file_name().to_str().unwrap().parse().unwrap();
+                (number, fs::read_link(fd.path()).unwrap())
             })
+            .collect();
+        all.sort();
+        all
+    }
+
+    pub fn holds_watchdog(&self, pid: &str) -> usize {
+        self.descriptors(pid)
+            .iter()
+            .filter(|(_, target)| *target == self.path("watchdog"))
             .count()
     }
 

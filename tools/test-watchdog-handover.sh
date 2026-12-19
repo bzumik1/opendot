@@ -240,7 +240,7 @@ supervises() {
 	timeout 20 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" \
 		--bind "$WORK/watchdog" /dev/watchdog --bind "$WORK/kmsg" /dev/kmsg \
 		sh -c "\"\$1\" $2 || exit 1; sleep 2; ls -l /proc/[0-9]*/fd" sh "$WORK/watchdogd" > "$WORK/out" 2>&1
-	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout ' "$WORK/kmsg"
+	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout unknown, ' "$WORK/kmsg"
 	status=$?
 	result "$status" "the supervisor keeps the watchdog open and logs when started $1"
 	[ "$status" = 0 ] || cat "$WORK/out" "$WORK/kmsg"

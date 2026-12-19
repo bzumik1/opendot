@@ -125,8 +125,14 @@ static bool has_ipv4(void)
 static FILE *open_proc(int proc, const char *path)
 {
 	int fd = openat(proc, path, O_RDONLY | O_CLOEXEC);
+	FILE *f;
 
-	return fd < 0 ? NULL : fdopen(fd, "r");
+	if (fd < 0)
+		return NULL;
+	f = fdopen(fd, "r");
+	if (!f)
+		close(fd);
+	return f;
 }
 
 static bool has_default_route(int proc)
@@ -510,6 +516,49 @@ static int start_reporter(int wdt, int proc, int requests, const struct boot *bo
 	return queue[1];
 }
 
+static bool fill_standard_fds(void)
+{
+	int fd;
+
+	do {
+		fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	} while (fd >= 0 && fd <= STDERR_FILENO);
+	if (fd >= 0)
+		close(fd);
+	for (fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
+		if (fcntl(fd, F_GETFD) < 0)
+			return false;
+	return true;
+}
+
+static void leave_console(void)
+{
+	int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+	int error = null < 0 ? errno : 0;
+
+	for (int fd = STDIN_FILENO; null >= 0 && fd <= STDERR_FILENO; fd++)
+		if (dup2(null, fd) < 0)
+			error = errno;
+	if (null >= 0)
+		close(null);
+	if (error)
+		say("a standard descriptor still points where it did at the start: errno %d", error);
+}
+
+static void set_timeout(int wdt)
+{
+	int timeout = TIMEOUT_SECONDS;
+
+	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) == 0)
+		say("timeout %d s", timeout);
+	else if (ioctl(wdt, WDIOC_GETTIMEOUT, &timeout) == 0)
+		say("timeout %d s, the driver refused to set %d s", timeout, TIMEOUT_SECONDS);
+	else
+		say("timeout unknown, the driver neither set %d s nor told its own: errno %d", TIMEOUT_SECONDS, errno);
+}
+
 static bool keep_alive(int wdt, struct report *report)
 {
 	if (ioctl(wdt, WDIOC_KEEPALIVE, 0) == 0) {
@@ -525,8 +574,7 @@ static bool keep_alive(int wdt, struct report *report)
 
 int main(void)
 {
-	int timeout = TIMEOUT_SECONDS;
-	int wdt, proc, sys, null, reports = -1, requests = -1;
+	int wdt, proc, sys, reports = -1, requests = -1;
 	const char *last = "";
 	long last_alive = 0, net_since = -1, net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
@@ -534,14 +582,14 @@ int main(void)
 	struct boot boot = { 0 };
 	bool trial, trial_valid, identified, net_seen = false;
 	bool clear_pending, clear_failed = false;
+	bool filled = fill_standard_fds();
 	pid_t pid;
 
-	do
-		null = open("/dev/null", O_RDWR | O_CLOEXEC);
-	while (null >= 0 && null <= STDERR_FILENO);
-	if (null >= 0)
-		close(null);
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	if (!filled) {
+		say("cannot fill the standard descriptors");
+		return 1;
+	}
 	wdt = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
 	if (wdt < 0) {
 		say("cannot open /dev/watchdog");
@@ -561,8 +609,7 @@ int main(void)
 	trial = !trial_valid || trial_cell != 0;
 	if (!trial_valid && sys >= 0 && faccessat(sys, SLOT_PATH, F_OK, 0) == 0)
 		say("WARNING: /chosen has opendot,slot but no valid opendot,trial; treating this boot as a trial");
-	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) != 0)
-		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
+	set_timeout(wdt);
 	keep_alive(wdt, &report);
 	identified = trial_valid && identify_boot(proc, sys, &boot);
 	boot.trial = trial;
@@ -581,17 +628,11 @@ int main(void)
 	signal(SIGINT, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);
-	null = open("/dev/null", O_RDWR | O_CLOEXEC);
-	if (null >= 0) {
-		dup2(null, STDIN_FILENO);
-		dup2(null, STDOUT_FILENO);
-		dup2(null, STDERR_FILENO);
-		close(null);
-	}
+	leave_console();
 	if (chdir("/") != 0)
 		say("cannot change to /");
-	say("timeout %d s; fed for %d s after boot, then while wlan0 exists, wpa_supplicant and udhcpc run and port 22 "
-	    "listens, with %d s of tolerance", timeout, GRACE_SECONDS, TOLERANCE_SECONDS);
+	say("fed for %d s after boot, then while wlan0 exists, wpa_supplicant and udhcpc run and port 22 listens, with "
+	    "%d s of tolerance", GRACE_SECONDS, TOLERANCE_SECONDS);
 	if (trial)
 		say("trial boot: needs a remote confirmation within %d s", TRIAL_DEADLINE_SECONDS);
 	else

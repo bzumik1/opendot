@@ -320,11 +320,13 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 119 tests take about 6.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 129 tests take about 6.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 `tests/supervisor.rs` compiles the real `opendot-watchdogd.c` with the host's C compiler and runs it as its usual two processes. `tests/supervisor/shim.c` replaces the clock, the sleep, the watchdog, the interface ioctls and `reboot` at link time, and the paths `/proc`, `/sys` and `/dev` lead to a directory in `/dev/shm`, which must be a tmpfs. The reports it writes go through `SupervisorReport::read_from` into the real `commit_trial` and `adopt_running`. Covered are the exact deadline, slow checks, failed keepalives, the grace and the tolerance, a router outage, a stuck, killed or blocked report writer, closed standard descriptors, a wrong or missing boot identity, and every refusal. It runs no kernel driver.
 
 `tests/live.rs` uses the same board with the real socket and puts checks of the supervisor between the reads of a slow store and into the wait for the answer, for all three operations: a healthy report at 100 s with a dead writer and a failed keepalive at 105 s, reads of 20 s to 300 s, time that only one clock counts, a supervisor that dies before or after the question, old, cut and changed answers, and a flood of questions that must neither feed a sick board nor hold up a healthy one. Each refusal must leave the store as it was.
+
+`tests/faults.rs` makes calls of the supervisor fail: `open` of `/dev/null`, `dup2`, `fork`, `pipe`, `fcntl`, `fdopen`, both timeout ioctls, a short read of the boot identity, a process without free descriptors (a real `RLIMIT_NOFILE`) and a report that no longer fits its tmpfs (a short write, then `ENOSPC`). The watchdog must still be fed by the same rules, no descriptor may leak, and nothing may commit on the old report.
 
 ## Simulation is not a power-cut test
 
