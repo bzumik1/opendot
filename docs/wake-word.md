@@ -110,6 +110,46 @@ At −18 dBFS in similar white noise, several voices were missed in most of 40 a
 
 It passed 4 times on x86-64 and 3 times with the aarch64 build under QEMU, 74 checks each, with recordings at −6 dBFS. The run started 453–529 ms after the end of the word.
 
+### From the word to the first audio
+
+`tools/ha-wake-latency-check.py` speaks the word and a command behind it, either without a pause (*joined*) or after 0.5 s (*paused*), lets the client accept the run after 0, 0.3 or 0.8 s, and finds the first audio the client gets to the exact capture frame. Debug builds on one CPU of a busy x86-64 host, nice 19, the host's clock, median (least–most) in ms:
+
+| | Before, 29 runs, joined | Now, 30 runs, half of them joined |
+|---|---|---|
+| End of the word → decision | 478 (461–531) | 490 (448–525) |
+| Decision → request at the client | 0 | 0 |
+| Decision → accepted by the client | its own delay | its own delay |
+| Decision → ready to speak | no signal | 4 (0–17) |
+| Decision → first PCM at the client, accepted at once or after 0.3 s | 387–412 | 392–405 |
+| the same, accepted after 0.8 s | 801–807 | 804–806 |
+| Captured after the decision and lost | 10.1 (1.1–16.2) | 6.0 (5.4–7.0) |
+| **Lost after the end of the word, in all** | **489 (468–546)** | **496 (454–531)** |
+
+**The loss as a whole has not become shorter.** Only the part after the decision has, from up to 16 ms to about 6 ms: 5 ms of deliberate margin for the error of the timestamps, and the time the detector computes. The rest differs between the columns only by chance. What has changed is that the audio after the decision is now kept to the frame whatever the client's delay, up to about 1.35 s, and that the ring says when it begins.
+
+Almost all of the loss comes before the decision: 350 ms of retention, which the detector waits for like everyone else, and 100–180 ms of the detector's own window and its mean over five results. **A decision for Jakub:** at the decision the last 350 ms are still held back by the gate and would be released a moment later. Sending them would give back most of the loss, but they were captured before the decision, and so before any sign that OpenDot listens. They are deliberately dropped.
+
+In practice a command that follows without a pause loses its first half second. After a pause of 0.5 s at most about 30 ms are lost, often nothing.
+
+**The detector can also miss the word itself.** Without a pause it missed 16 of 45 words in the series before and 0 of 15 in the one after, although the detector is the same; with a pause 0 of 15. The scores of the words it heard were 247–253 with a cutoff of 247, so small differences of the noise decide, and none of these numbers is a rate to rely on. This loss is not in the table, which only has runs that started.
+
+The second part of the check uses the input's stepped clock and both simulated LED chips, with the word and a command, and compares every sample:
+
+- no run holds anything from before its start; 483–492 frames (5.0–5.1 ms) after it are missing, for both recordings and all three delays;
+- `stop`, a press, a pulse, an xrun, a gap, a clock fault, lost events, an unplugged switch or a lost client 0, 0.15 and 0.6 s after the decision, while the client has not answered: the client gets no audio, then or with its late answer, and the ring goes dark. A stall is checked the same way on the host's clock;
+- the same if the ring cannot show that it is ready, or if the client answers only after 2 s and the queue overflows;
+- after each of these, the next run holds nothing older than its own start;
+- **the word during an abort:** while an aborted run waits for the client, the word starts nothing, also three times in a row, nothing is captured, and nothing starts once the run has ended. If the client never answered the run, the agent closes the connection after 2 s; the word starts nothing on the new connection either.
+
+With Home Assistant Core 2026.12.2 in a network without a route out, `tools/ha-core-wake-check.py` lets the word start Home Assistant's own pipeline and locates the audio **in what the test STT received**:
+
+| | Runs | Decision → first PCM at the STT | Lost after the word |
+|---|---|---|---|
+| `simulated-ul9`, joined / paused | 6 / 6 | 396 (392–409) / 394 (392–397) | 489 (463–500) / 477 (463–496) |
+| `simulated-ul9:stepped`, joined / paused | 3 / 3 | 395 (395–400) / 400 (397–403) | 469 (450–489) / 490 (475–495) |
+
+A press right after the word gives the STT no audio, and the next run is whole. There is no such measurement of the old version with Home Assistant. The checks with Home Assistant are not part of CI.
+
 ### Memory and speed
 
 | x86-64 host | |
@@ -128,7 +168,7 @@ These are numbers of the host. **QEMU says that the AArch64 code computes the sa
 ## Limits
 
 - **Synthetic speech only.** No person, room, distance, echo or Echo microphone was involved. The rates above compare models and catch regressions; they do not predict how well it works in a kitchen.
-- **Words right after the wake word are lost.** The run starts about 0.5 s after the end of the word, because of the 350 ms retention and the detector's window, and only audio captured after that is sent. Say the phrase, wait for the run, then speak. Nothing signals the start yet.
+- **Words right after the wake word are lost**, about half a second of them, see [above](#from-the-word-to-the-first-audio). Say the phrase, wait for the ring, then speak.
 - **Deaf for about 1.5 s** after every reset, at first after opening, after a run and after an interruption: the retention is skipped, then the detector needs one second.
 - While an answer is spoken it does not listen, and there is no echo cancellation. Barge-in is not possible.
 - The gate's drop of the retention applies to the listener as well. The policy is the simulated 250 ms profile, not a measured one.
@@ -146,6 +186,11 @@ OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test -p wake-word -- --inclu
 python -I tools/wake-word-reference.py target/release/examples/trace local/wake-word
 python -I tools/wake-word-speech.py target/release/examples/score local/wake-word --model okay_nabu --require 0.8
 python -I tools/ha-wake-word-check.py target/release/opendot-agent local/wake-word/okay_nabu.tflite
+cargo build --release -p opendot-agent --all-features
+python -I tools/ha-wake-latency-check.py target/release/opendot-agent local/wake-word/okay_nabu.tflite --repeat 10
+python -I tools/wake-word-recordings.py local/wake-word/speech
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent wake local/wake-word/okay_nabu.tflite local/wake-word/speech
 ```
 
-The speech tools need espeak-ng, flite and sox. The comparison with the reference needs `pymicro-features`, `ai-edge-litert` and numpy; the last line needs `aioesphomeapi`. Add `--runner qemu-aarch64` for an aarch64 build.
+The speech tools need espeak-ng, flite and sox. The comparison with the reference needs `pymicro-features`, `ai-edge-litert` and numpy; the two `ha-wake-*` checks need `aioesphomeapi`, the last line Docker and the Home Assistant image. Add `--runner qemu-aarch64` for an aarch64 build.

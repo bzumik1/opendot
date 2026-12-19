@@ -52,7 +52,7 @@ jobs:
           sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
           export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
           cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake
-          cargo build --locked -p opendot-agent --features simulated-voice-input
+          cargo build --locked -p opendot-agent --all-features
           pip install aioesphomeapi==46.35.1
       - name: Output and end of the checks
         run: python -I tools/check_run_test.py
@@ -69,6 +69,8 @@ jobs:
         run: python -I tools/wake-word-speech.py target/release/examples/score local/wake-word --model okay_nabu --require 0.8
       - name: Wake word, whole chain
         run: python -I tools/ha-wake-word-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
+      - name: From the wake word to the first audio, and everything that can come between
+        run: python -I tools/ha-wake-latency-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
       - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
         run: |
           pip install aioesphomeapi==46.30.0
