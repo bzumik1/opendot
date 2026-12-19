@@ -129,7 +129,7 @@ Nothing here applies to `echo1`.
 - verified FIT and `system_*` pairs: each signed FIT matches the rootfs of its slot;
 - the record invariant W1 ([section 5.3](mainline-uboot.md#53-the-slot-record-in-cache)), readback of every write, then trial and commit;
 - the production control DTB as built, with the fingerprint of the real release key;
-- the final 15-configuration FIT of #9, signed; E9 checks only its `default`;
+- the final 15-configuration FIT, built by CI from merged sources and signed with the release key (section 6.1 tests real payloads with a throwaway key only); E9 checks only its `default`;
 - both slots booting under the signed U-Boot, and the recovery path proven.
 
 ## 6. Verified, and not
@@ -172,12 +172,85 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
   - a rebuild without a key into the same `OUT_DIR` left no `production/` and no signed file, and gave the same `SHA256SUMS`;
   - repeated clean builds gave byte-identical `u-boot.bin` (`ca32e53b…`) and `u-boot-signed.bin` (`3595e65d…`).
 - **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
-- **Not verified:** the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); the real Linux FIT of #9 (the test uses a 1 MiB stand-in kernel with the same layout); the signing of the 15-configuration FIT. The configuration gate reads `.config` and the linked strings; it does not run the target code.
+- **Not verified:** the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
 
 **Limits.**
 - BL2 checks nothing OpenDot controls ([Q2b](mainline-uboot.md#8-open-questions)), so there is no chain of trust below U-Boot: anyone with root on Linux can write `uboot_a`. Signatures protect the update path from unsigned, damaged or foreign images, not a device someone already controls.
 - At a U-Boot prompt (MANUAL mode, or the UART) `setenv verify n` turns off `bootm`'s check, and `md`/`mw` reach memory. E9 stays on, but someone with UART access does not need it.
 - No anti-rollback: an older image signed with the same key still boots.
+
+### 6.1 The real Linux FIT with 15 configurations
+
+`tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR` runs after `test-fit-signatures.sh` on the same `OUT_DIR` with the same throwaway key. It uses the production control DTB (`production/u-boot-signed.dtb`), the host tools and the sandbox of that run, and the Linux kernels and DTBs that CI built.
+
+**Inputs.** The artifact `opendot-cannoli` of three `image.yml` runs, unpacked as `pr9/`, `pr14/` and `pr22/`. The script pins the SHA-256 of every file it uses and stops on any other.
+
+| Directory | Run | Built from | File | SHA-256 |
+|---|---|---|---|---|
+| `pr9/` | 50259665153 | #9 `b5a6c70` merged into `844b6e4` | `cannoli-612-Image` | `10f9066864381209878b6219d2a71f1501682a7b74e0e1f22d79def2c5e48326` |
+| | | | `mt8519-amazon-cannoli-ro.dtb` | `60bde479ff52892aa3c961eb74e905e9e89a875f3100da975e224c84e68002e3` |
+| | | | `cannoli-612-unsigned.itb` | `e6850cc5e65b84e55ce301de68a5aa3cea2db92d053eaaf66fb8f6cd60fece28` |
+| `pr14/` | 50306517235 | #14 `1d9ab18` merged into `33b930a` | `cannoli-612-Image` | `2eb566c14f820da5af808a0933bfbb0f6b77d88f6cd23300cb90b040ee8ea9fb` |
+| | | | `mt8519-amazon-cannoli-ro.dtb` | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
+| `pr22/` | 50412696503 | #22 `8810a57` merged into `a4838b5` | `cannoli-612-Image` | `9e5c6cf3a06b5dcc62f0482c169a2570f2e5850997d562665779661b91c402d0` |
+| | | | `mt8519-amazon-cannoli-ro.dtb` | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
+
+```
+gh run download 50259665153 -n opendot-cannoli -D inputs/pr9
+gh run download 50306517235 -n opendot-cannoli -D inputs/pr14
+gh run download 50412696503 -n opendot-cannoli -D inputs/pr22
+git fetch origin pull/9/head
+PYTHON=venv/bin/python tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR opendot-test inputs
+```
+
+GitHub keeps these artifacts for 14 days. After that the test needs a saved copy, or new runs and new pins; that is why CI only lints the script. `PYTHON` needs `pylibfdt` (used: 1.7.2.post2) for #9's checker.
+
+The packaging (`build-fit.sh`, `cannoli-612.its`, `check_boot_a.py` and its tests) comes from #9 at `b5a6c709caf2dcee6bd4cb65a33048623afe14a3` through `git show`, because #9 is not merged.
+
+**What is real, composed or synthetic.**
+- **Real:** the FIT that #9's CI built, signed as it is.
+- **Composed by the test from real parts:** the main FIT, the payload of #22 (#14's A/B code plus #22) in the packaging of #9, with the timestamp of #9's CI FIT. No CI run has built this combination.
+- **Synthetic:** the throwaway keys; the edits that make the bad cases; and the two FITs padded with zeros to test the size limit, named `synthetic-*`.
+- No production value is made up: there is no release key, so none is used or imitated.
+
+**Checked for each of the 15 configurations, one by one:**
+
+| Case | Host: `fit_check_sign -c` | Sandbox |
+|---|---|---|
+| references `kernel-1` and `fdt-1`; one `signature-1` with the right algorithm, key name and images | yes | |
+| signed main FIT | accept, key checked | `bootm start ADDR#conf` accepts, key checked; `od_fit_check()` 0 with it as `default` |
+| signed CI FIT of #9 | accept, key checked | `od_fit_check()` 0 (its own default only) |
+| unsigned | reject (development DTB: accept) | `bootm` rejects |
+| foreign key of the same name | reject | `bootm` rejects |
+| real kernel of #14 instead of #22's, hash left | reject | `bootm` rejects |
+| the same, hash recomputed | reject | `bootm` rejects |
+| real DTB of #9, hash recomputed | reject | `bootm` rejects |
+| its own signature removed | reject, the other 14 accept | as `default`: `-EPERM`, `bootm` rejects |
+| the signature of another configuration | reject | |
+
+Three controls show that the edits themselves are not the cause: the same DTB or the same signature written back by the same edit is still accepted, and the recomputed FITs pass the development DTB.
+
+**Also checked:**
+- **Origin:** packing #9's payload again with `mkimage` 2026.10 gives #9's CI FIT byte for byte. `dumpimage` takes #22's `Image` and DTB out of the signed FIT unchanged. #9's `check_boot_a.py` accepts both unsigned FITs, and its tests pass. The checker does not accept signed FITs.
+- **Default:** it is `cannoli-pvt-aluminum`, and `bootm` without a name uses it. A missing default, or one that names no configuration, is rejected (`-ENOENT`).
+- **Reproducibility:** packing and signing twice gives identical bytes, and signing adds only the 15 signature nodes.
+
+**Limits measured:**
+
+| | Size | Limit | Spare |
+|---|---|---|---|
+| signed main FIT, `boot_a` limit of #9 | 11,361,294 B | 12,697,600 B | 1,336,306 B |
+| signed main FIT, `OD_BOOT_MAX` | 11,361,294 B | 13,676,544 B | 2,315,250 B |
+| unpacked kernel (`image_size`) | 11,730,944 B | 47,972,352 B | 36,241,408 B |
+| DTB | 24,009 B | 8,388,608 B | 8,364,599 B |
+
+**Findings.**
+- Signing adds 17,006 B, and `build-fit.sh` checks the size before signing. `sign-fit.sh` checks no size, so a FIT just under the limit can pass the build and exceed it once signed: the synthetic FIT of exactly 12,697,600 B becomes 12,714,606 B. Today's FITs are far from it; the check belongs after signing too.
+- `default` is not covered by the signature. Moving it to another validly signed configuration is accepted. It is harmless while all 15 name the same kernel and DTB; it would matter if they ever differ.
+
+**Local run** (2026-12-19, home server, x86-64 container, two cores, a new throwaway key): `test-fit-signatures.sh` 48 of 48, `test-linux-fit-signatures.sh` 246 of 246, `u-boot.bin` again `ca32e53b…`. As a check of the test itself, the same run with DTBs that carry no key failed 168 of 246, and swapped inputs were refused.
+
+**Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` matches the FIT; the exact kernel that will come from merging #9 and #22.
 
 ## 7. Taken from WallView, and what differs
 
