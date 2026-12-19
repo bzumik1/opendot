@@ -233,7 +233,8 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
   - repeated clean builds gave byte-identical `u-boot.bin` (`ca32e53b…`) and `u-boot-signed.bin` (`3595e65d…`).
 - **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
 - **This change** (2026-12-19, home server, x86-64 container, one CPU, a new throwaway key): `build-bootloader.sh` passed every gate, the host test of `opendot_fit.c` 320 of 320, `test-fit-signatures.sh` 102 of 102. The figures above are of the code before it, so `u-boot.bin` is no longer `ca32e53b…`. CI has not run on it.
-- **Not verified:** `od_load_slot()` itself, with its UBI reads, is compiled but run by no test (its size rule is tested on the host); the confirmation on the target, where a failed fixup must end in a reset; the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
+- **`od_load_slot()`** with its UBI reads runs in the sandbox on modelled NAND ([section 6.2](#62-od_load_slot-on-modelled-nand)).
+- **Not verified:** `od_load_slot()` on the real NAND driver; the confirmation on the target, where a failed fixup must end in a reset; the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
 
 **Limits.**
 - BL2 checks nothing OpenDot controls ([Q2b](mainline-uboot.md#8-open-questions)), so there is no chain of trust below U-Boot: anyone with root on Linux can write `uboot_a`. Signatures protect the update path from unsigned, damaged or foreign images, not a device someone already controls.
@@ -311,9 +312,59 @@ Three controls show that the edits themselves are not the cause: the same DTB or
 
 **Local run** (2026-12-19, home server, x86-64 container, two cores, a new throwaway key): `test-fit-signatures.sh` 48 of 48, `test-linux-fit-signatures.sh` 246 of 246, `u-boot.bin` again `ca32e53b…`. As a check of the test itself, the same run with DTBs that carry no key failed 168 of 246, and swapped inputs were refused. That run was before E9 and `bootm` shared one selection.
 
-**Since then** the script runs `od_fit_select()` and `opendot_boot`. It has not run on the real inputs again. A copy with other pins ran on stand-in kernels and DTBs (random data behind a valid `Image` header) in #9's real packaging: 246 of 246. This tests the script and the 15 names, not the real kernels.
+**Since then** the script runs `od_fit_select()` and `opendot_boot`. At `39edda2` it ran on the real inputs again (2026-12-19, home server, one CPU, a new throwaway key): 246 of 246. Before that a copy with other pins ran on stand-in kernels and DTBs (random data behind a valid `Image` header) in #9's real packaging: 246 of 246. This tests the script and the 15 names, not the real kernels.
 
 **Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` matches the FIT; the exact kernel that will come from merging #9 and #22.
+
+### 6.2 `od_load_slot()` on modelled NAND
+
+`tools/test-load-slot.sh OUT_DIR KEY_DIR KEY_NAME` runs after a build, with the same throwaway key (CI: `bootloader.yml`). It answers whether the loader takes a valid FIT from a dynamic volume, where `used_bytes` is the capacity and not the FIT's length, and what it does with damaged volumes.
+
+**What runs.** A U-Boot sandbox linked with the board's unchanged `cannoli.c`, `opendot_ab.c`, `opendot_fit.c` and `fit_boot.c`, and the UBI of the pinned U-Boot (both compared with the bootloader build). `od_ubi_attach()`, `od_load_slot()` and `board_late_init()` are the real ones; the test holds no copy of their logic.
+
+**What is modelled** (`bootloader/u-boot/tests/sandbox/opendot_load_slot_test.c`):
+- The NAND chip: 512 MiB in RAM, 256 KiB blocks, 4 KiB pages. The partitions come from the board's own DTS, read-only, through `add_mtd_partitions_of()`.
+- The contents: the pinned UBI itself formats the chip with the 17 volumes of the bench unit, `boot_a` and `boot_b` of 53 LEBs, and 2,048-byte sub-pages as Linux had. Then the chip is made read-only with no sub-pages, as `mtk-snand` is, and the loader attaches it again: 2027 blocks, all reserved, read-only mode.
+- The faults: errors by flash page, returned as the MTD read callback may return them. The driver always reports an error with a short read, so "a short read called a success" is a fault the real driver does not have.
+- `NONRST_REG2`, the exception level (EL1) and the telemetry. `CONFIG_IO_TRACE` is off, because it would lead `readl()` past the modelled register.
+
+Every check also requires no write or erase after the attach, and no byte changed in the 64 KiB before and after the load window.
+
+| Case | dynamic, `used_bytes` = capacity | static, `used_bytes` = length |
+|---|---|---|
+| valid FIT | 0 | 0 |
+| never written | `-ENOEXEC` | `-ENODATA`, nothing read |
+| update interrupted (`upd_marker`) | `-EBADF`, nothing loaded | `-ENODATA`, nothing read |
+| flipped kernel byte | `-EBADMSG` | `-EBADMSG` |
+| lost VID header | refused | refused |
+| lasting EIO in the first, a middle or the last LEB | `-EIO` | `-EIO` |
+| uncorrectable ECC error | `-EBADMSG` | `-EBADMSG` |
+| short read with an error | `-EIO` | `-EIO` |
+| short read called a success | `-EBADMSG`, from the FIT hash | `-EBADMSG` |
+| corrected bitflips | 0 | 0 |
+| FIT cut at a LEB boundary, or without the last 4 B of its content | refused | refused |
+| FIT without the last 4 B of `mkimage`'s zero padding | 0 | refused |
+| FIT of exactly 13,676,544 B in 53 LEBs | 0 | 0 |
+| 54 LEBs | `-EFBIG`, nothing read | 0 with 13,676,544 B used, `-EFBIG` with 1 B more |
+
+Also: an EIO that ends within UBI's four attempts loads; a missing volume, an unsigned FIT and a foreign key are refused. `board_late_init()` then runs with boot records for A and B, trials, and corrupt, unreadable, half-updated and oversized slots. The test checks the slot, the reason, the `OD_STATE` written, `bootargs`, the configuration `bootm` loads and `/chosen`.
+
+**Result: the loader is right, and nothing in it changed.** 53 × 258,048 = 13,676,544 = `OD_BOOT_MAX`, so the capacity of a dynamic 53-LEB volume passes the size check exactly at the limit. A dynamic volume of 54 LEBs is refused whatever FIT it holds; that geometry is not supported, and the limit stays.
+
+The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but hold no node, hash or signature.
+
+**Real and substitute data.** The cases above use substitute FITs: a generated kernel behind a valid `Image` header and a two-property DTB. Two optional inputs add real ones, each on both slots, with the SHA-256 of the whole loaded window compared with the file padded by `0xFF` on the host:
+- `OPENDOT_LINUX_FIT`: a real Linux FIT signed with the test key, such as `linux-fit-test/signed.itb` of section 6.1.
+- `OPENDOT_DEPLOYED_FIT`: the development FIT of #22 deployed on the bench, 5,697,536 B, SHA-256 `0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`, checked before use. It is unsigned, so it runs with the development DTB. It is not the 15-configuration FIT of section 6.1, and one says nothing about the other. Without it the test prints `UNVERIFIED`.
+
+**Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand: **unverified**.
+
+**Check of the test itself** (same day, the same commands on deliberately broken copies of the loader, the 93 runs without the real FIT):
+- `>=` instead of `>` at `OD_BOOT_MAX`: 56 runs change; every dynamic 53-LEB volume is refused.
+- No limit at all: 3 runs change, all with a volume over the limit; the loader writes past the window.
+- The result of `ubi_leb_read()` ignored: 13 runs change, all on dynamic volumes. On a static volume UBI checks every LEB when it is opened, so a read error there never reaches the loop.
+
+**Not shown:** the real `mtk-snand` driver, its timing and its ECC; bad blocks; a kernel that runs.
 
 ## 7. Taken from WallView, and what differs
 
