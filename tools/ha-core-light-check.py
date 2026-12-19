@@ -102,6 +102,42 @@ def no_reply(place, label):
     check(len(answers.reports) == place.count, f"{label}: no finished message")
 
 
+async def interrupt(hass, agent, satellite, lamp):
+    calls = hass.data["opendot_test"]
+    mark, runs, count = agent.mark(), core.pipeline_runs(hass), len(calls)
+    await agent.command("say 3")
+    [first] = await wired.logged(agent, mark, r"input: speaking from frame (\d+)")
+    await agent.wait_for(mark, 'wake: heard "Okay Nabu"')
+    [number] = await wired.logged(agent, mark, r"voice: run (\d+) requested")
+    [started] = await wired.logged(agent, mark, r"input: started at frame (\d+)")
+    await core.until(lambda: len(calls) == count + 1 and len(calls[-1].audio) >= 12 * core.FRAME_BYTES,
+                     "wake gap: audio reaches STT before the interruption")
+    call = calls[-1]
+    fault = agent.mark()
+    await agent.command("status")
+    await agent.command("gap")
+    [boundary] = await wired.logged(agent, fault, r"input: \d+ blocks of .* at frame (\d+)")
+    [closed] = await wired.logged(agent, fault, r"input: closed at frame (\d+), unsynced,")
+    check(started <= boundary <= closed, "wake gap: capture precedes loss of sync")
+    await wired.cut(hass, agent, satellite, call, fault, number, "wake gap")
+    clip = clips[2]
+    content = wired.Content()
+    content.microphones.say(first, struct.unpack(f"<{len(clip)//2}h", clip))
+    _, newest = await content.locate(bytes(call.audio), started, "wake gap")
+    speech = first + (len(word) // 2 + PAUSE) * wired.chain.FACTOR
+    end = first + len(clip) // 2 * wired.chain.FACTOR
+    check(speech <= newest[-1] < end, "wake gap: STT receives part of the command")
+    check(newest[-1] < boundary, "wake gap: all received samples precede the interruption")
+    [opened] = await wired.logged(agent, fault, r"input: open at frame (\d+)")
+    check(opened - closed >= wired.chain.HOLD, "wake gap: full hold before reopening")
+    await core.quiet(hass, agent, "wake gap")
+    fresh = core.new_runs(hass, runs)
+    check(len(fresh) == 1 and "intent-start" not in core.event_names(fresh[0]) and not lamp.states,
+          "wake gap: interrupted lights on produces no intent or light change")
+    check(len(calls) == count + 1 and not agent.since(fault, "wake: heard") and not agent.since(fault, " requested"),
+          "wake gap: no additional wake or run on recovery")
+
+
 async def scenario(hass, binary, key_file, key, wrong_key, external=None):
     port = core.free_port() if external is None else external.port
     observer = core.Satellite
@@ -152,6 +188,8 @@ async def scenario(hass, binary, key_file, key, wrong_key, external=None):
         check(not lamp.states, "the lamp stays off without a wake phrase")
         if args.answers:
             no_reply(place, "no wake phrase")
+        if external is None and args.gap:
+            await interrupt(hass, agent, satellite, lamp)
         for number, text in enumerate((None, *commands), 2):
             await wired.until_open(agent)
             await asyncio.sleep(2)
@@ -235,6 +273,7 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("recordings", type=pathlib.Path)
     parser.add_argument("--source", choices=wired.CLOCKS, default="simulated-ul9")
+    parser.add_argument("--gap", action="store_true")
     parser.add_argument("--answers", action="store_true")
     parser.add_argument("--feedback", action="store_true")
     args = parser.parse_args()

@@ -256,6 +256,18 @@ for mode in wake-light:stepped wake-light; do
 done
 ```
 
+### Losing capture during a wake command
+
+Use the same agent, model and clips as above.
+
+```sh
+for mode in wake-light-gap:stepped wake-light-gap; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
+done
+```
+
+The detector starts Assist on “Okay Nabu, lights on”. After the speech engine has at least twelve audio frames, the simulator inserts a gap. The gate must close as unsynced and the stream must abort. The test reconstructs the received samples from microphone zero and checks that they include part of the command and stop before the last position reported before the gap. It requires cancellation without a transcript, intent or lamp change. After the full gate hold and two seconds of silence the usual reversed command, lights on and lights off must still work as expected. This covers the simulated capture path and the test speech engine. It does not measure physical microphone recovery or cancellation after a production speech engine has already returned a transcript.
+
 ### What the satellite plays after controlling a light
 
 Build the same static x86-64 agent with both `simulated-voice-input` and `announce`. Keep the three clips above and add two more. The test STT now matches three commands. The test TTS accepts only “Turned on the light” and returns the prepared speech as a WAV file.
