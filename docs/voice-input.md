@@ -99,7 +99,15 @@ What the agent's tests show on the same path (`agent/src/voice_input.rs`, steppe
 - loud speech queued for a session that nobody has read yet is dropped, the session reads `Lost` with nothing, and the session of the next run, after the input has opened again, contains no sample near the level of that speech;
 - with `OPENDOT_WAKE_WORD_MODEL` set (`cargo test -p opendot-agent --features simulated-voice-input a_malformed_period_clears -- --ignored`), a listener that has been hearing is cleared by the bad period, and hears again after the input has opened. The default suite does not run this part, because the pinned models are not in the repository. Without the clearing in the capture the test fails.
 
-A run in the `streaming` phase and the real delivery of a period to the client are not part of these tests; the run is stopped by the same abort, which the voice tests cover.
+A second test (`a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for_the_next`) runs the same four periods against the real agent voice state behind the Noise API server, with a local Noise test client subscribed, the capture driven step by step with the same delivery step:
+
+- the run is `streaming` and the client has received whole frames that are not the synthetic frames and have the level of the simulated microphone noise, with loud speech queued behind them in the tap;
+- the bad period closes the input as `malformed`; the voice state is at once `aborting` or `draining`, the mute state is unknown, and the tap has dropped at least ten frames of queued audio;
+- the client gets exactly the frames the voice had sent when the bad period arrived, none of them loud, then the empty run request that aborts the run, then nothing more (a ping is answered with nothing in between);
+- after the client's `run-end` the voice is idle; a `start` is refused as `the mute state is unknown` after the run ended and at every step until the gate opens, which takes at least 250 ms of audio; the mute state turns off only when the input is open;
+- the next run of 12 frames, started after the gate opened, delivers 12 whole frames and the end marker, all at the noise level, none from the dropped queue.
+
+The test paces the client's reads against the voice's real clock (a frame every 32 ms, one second of lag allowed), and the tap holds one second of audio, so the amounts of stepped audio in it are chosen to stay under both. Under heavy load that pacing can fail the test, not pass it falsely. With the bad period's mute change removed from the capture the test fails, and with the tap's drop of its queue removed it fails. Removing the capture's call to `captured()` does not make it fail, because the mute change aborts the run first. The ignored wake word test is unchanged. The test does not use the console, a build option or any other path to inject a period.
 
 What this does **not** show, and what is a hardware gap:
 

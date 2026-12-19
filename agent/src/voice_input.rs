@@ -559,8 +559,15 @@ fn console(
 mod tests {
     use super::*;
     use crate::{
+        api::tests::{noise_config, start},
         proto::Message,
-        voice::{Refused, SUBSCRIBE_REQUEST},
+        voice::{
+            AUDIO, MAX_FRAMES, RUN_REQUEST, Refused, SUBSCRIBE_REQUEST, Synthetic,
+            tests::{
+                accept, audio, connect, end_run, expect_silence, subscribe as subscribe_client,
+                wait_phase,
+            },
+        },
     };
     use std::{env, path::PathBuf};
     use voice_input::{MAX_PERIOD_BYTES, MAX_PERIOD_FRAMES, Read as Pulled, Session};
@@ -758,6 +765,127 @@ mod tests {
             }
             assert!(next.len() > 8000, "{how}: {}", next.len());
             assert!(peak(&next) < loud / 2, "{how}: {} {loud}", peak(&next));
+        }
+    }
+
+    fn decoded(frame: &[u8]) -> Vec<i16> {
+        frame
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for_the_next() {
+        let speech: Arc<[i16]> = (0..4000)
+            .map(|i| if i / 20 % 2 == 0 { LOUD } else { -LOUD })
+            .collect();
+        let mut synthetic = Synthetic::new(8);
+        let mut synthetic_frame = [0u8; FRAME_BYTES];
+        let mut synthetic_frames = Vec::new();
+        while synthetic.read(&mut synthetic_frame) == Supply::Frame {
+            synthetic_frames.push(synthetic_frame.to_vec());
+        }
+        for how in KINDS {
+            let Built {
+                voice, mut capture, ..
+            } = build(stepped(), &options(None)).unwrap();
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe_client(&mut client, 4);
+            open(&mut capture);
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+            voice.start(MAX_FRAMES).unwrap();
+            let run = voice.status().run;
+            accept(&mut client);
+            steps(&mut capture, 600 * FRAMES_PER_MS);
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let frame = audio(&client.expect(AUDIO)).unwrap();
+                assert_eq!(frame.len(), FRAME_BYTES, "{how}");
+                assert!(!synthetic_frames.contains(&frame), "{how}");
+                received.push(frame);
+            }
+            let quiet = received.iter().map(|f| peak(&decoded(f))).max().unwrap();
+            assert!(quiet > 0 && quiet < LOUD / 4, "{how}: {quiet}");
+            assert_eq!(voice.status().phase, "streaming", "{how}");
+            assert_eq!(capture.tap.dropped(), 0, "{how}");
+
+            capture.microphones.say(Arc::clone(&speech));
+            steps(&mut capture, 500 * FRAMES_PER_MS);
+            assert_eq!(voice.status().phase, "streaming", "{how}");
+            assert_eq!(
+                malformed(&mut capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+            let status = voice.status();
+            assert!(matches!(status.phase, "aborting" | "draining"), "{how}");
+            assert_eq!(status.run, run, "{how}");
+            assert_eq!(status.mute, Mute::Unknown, "{how}");
+            let sent = status.sent as usize;
+            assert!(sent >= received.len(), "{how}: {sent}");
+            let stale = capture.tap.dropped();
+            assert!(stale >= 10 * FRAME_SAMPLES as u64, "{how}: {stale}");
+
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                match kind {
+                    AUDIO => received.push(audio(&payload).unwrap()),
+                    RUN_REQUEST => {
+                        assert!(payload.is_empty(), "{how}");
+                        break;
+                    }
+                    other => panic!("{how}: {other}"),
+                }
+            }
+            assert_eq!(received.len(), sent, "{how}");
+            assert_eq!(voice.status().sent as usize, sent, "{how}");
+            for frame in &received {
+                let heard = peak(&decoded(frame));
+                assert!(heard > 0 && heard < LOUD / 4, "{how}: {heard}");
+            }
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
+            assert_eq!(voice.start(MAX_FRAMES), Err(Refused::MuteUnknown), "{how}");
+            assert!(capture.tap.start(1).is_none(), "{how}");
+
+            let from = capture.microphones.frame();
+            loop {
+                let state = step(&mut capture);
+                if state == State::Open {
+                    break;
+                }
+                assert_eq!(voice.status().mute, Mute::Unknown, "{how}: {state:?}");
+                assert_eq!(voice.start(1), Err(Refused::MuteUnknown), "{how}");
+                assert!(capture.microphones.frame() < from + 20 * HOLD, "{how}");
+            }
+            assert!(capture.microphones.frame() - from >= HOLD, "{how}");
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+
+            voice.start(12).unwrap();
+            assert_eq!(voice.status().run, run.wrapping_add(1), "{how}");
+            accept(&mut client);
+            steps(&mut capture, 800 * FRAMES_PER_MS);
+            let mut next = Vec::new();
+            for _ in 0..12 {
+                next.push(audio(&client.expect(AUDIO)).unwrap());
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1], "{how}");
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            for frame in &next {
+                let heard = peak(&decoded(frame));
+                assert!(heard > 0 && heard < LOUD / 4, "{how}: {heard}");
+                assert!(!synthetic_frames.contains(frame), "{how}");
+            }
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
         }
     }
 

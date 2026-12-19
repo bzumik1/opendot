@@ -1702,7 +1702,7 @@ pub fn console(voice: &Voice, input: &mut dyn BufRead) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::{
         Config, Server,
@@ -1750,7 +1750,7 @@ mod tests {
         (voice, start(config))
     }
 
-    fn connect(addr: SocketAddr) -> NoiseClient {
+    pub(crate) fn connect(addr: SocketAddr) -> NoiseClient {
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
         client.send(HELLO, &[]);
@@ -1758,13 +1758,13 @@ mod tests {
         client
     }
 
-    fn subscribe(client: &mut NoiseClient, flags: u64) {
+    pub(crate) fn subscribe(client: &mut NoiseClient, flags: u64) {
         let request = Message::default().bool(1, true).uint(2, flags);
         client.send(SUBSCRIBE_REQUEST as u16, &request.into_bytes());
         sync(client);
     }
 
-    fn sync(client: &mut NoiseClient) {
+    pub(crate) fn sync(client: &mut NoiseClient) {
         client.send(PING, &[]);
         client.expect(PONG);
     }
@@ -1779,7 +1779,11 @@ mod tests {
         client.send(EVENT_RESPONSE as u16, &event.into_bytes());
     }
 
-    fn accept(client: &mut NoiseClient) {
+    pub(crate) fn end_run(client: &mut NoiseClient) {
+        event(client, EVENT_RUN_END);
+    }
+
+    pub(crate) fn accept(client: &mut NoiseClient) {
         assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         client.send(RUN_RESPONSE as u16, &[]);
     }
@@ -1792,7 +1796,7 @@ mod tests {
         (voice, addr, client)
     }
 
-    fn audio(payload: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn audio(payload: &[u8]) -> Option<Vec<u8>> {
         let mut data = None;
         for field in Fields::new(payload) {
             match field.unwrap() {
@@ -1814,7 +1818,7 @@ mod tests {
         all
     }
 
-    fn wait_phase(voice: &Voice, phase: &str) {
+    pub(crate) fn wait_phase(voice: &Voice, phase: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while voice.status().phase != phase {
             assert!(Instant::now() < deadline, "{} != {phase}", voice.status());
@@ -1834,7 +1838,7 @@ mod tests {
         wait_phase(voice, "idle");
     }
 
-    fn expect_silence(client: &mut NoiseClient) {
+    pub(crate) fn expect_silence(client: &mut NoiseClient) {
         thread::sleep(Duration::from_millis(100));
         sync(client);
     }
