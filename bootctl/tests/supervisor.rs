@@ -489,6 +489,48 @@ fn closed_standard_descriptors_cost_neither_the_feeding_nor_the_report() {
 }
 
 #[test]
+fn a_committed_boot_that_stays_offline_does_not_repeat_the_outage_reboot() {
+    let boot = info(Slot::A, BootReason::Normal, SEQ);
+    let offline = |at| Round {
+        address: false,
+        ..Round::at(at)
+    };
+    let mut board = Board::start(&shm("offline"), &boot, &boot_id(2), offline(1000));
+    for at in [18_000, 361_000, 721_000, 8_640_000] {
+        board.round(offline(at));
+        let report = report_of(&board, at);
+        assert!(report.alive() && report.feed() && !report.network());
+        assert_eq!(report.keepalive(), Keepalive::Accepted);
+    }
+    assert!(!board.events().iter().any(|e| e.starts_with("reboot")));
+}
+
+#[test]
+fn a_restored_network_starts_a_fresh_hour_on_the_next_loss() {
+    let boot = info(Slot::A, BootReason::Normal, SEQ);
+    let mut board = Board::start(&shm("restored"), &boot, &boot_id(1), Round::at(1000));
+    let down = |at| Round {
+        address: false,
+        ..Round::at(at)
+    };
+    board.round(down(1500));
+    board.round(down(360_000));
+    assert!(!report_of(&board, 360_000).network());
+    board.round(Round::at(360_500));
+    assert!(report_of(&board, 360_500).network());
+    board.round(down(361_000));
+    board.round(down(361_500));
+    board.round(down(720_999));
+    assert!(!board.events().iter().any(|e| e.starts_with("reboot")));
+    board.round(down(721_000));
+    let events = board.events();
+    assert_eq!(
+        events[events.len() - 2..],
+        ["sync", "reboot 721000 0x1234567"]
+    );
+}
+
+#[test]
 fn a_router_outage_still_ends_in_one_orderly_reboot_after_an_hour() {
     for (name, errno) in [("outage", 0), ("outage-unfed", 5)] {
         let boot = info(Slot::A, BootReason::Normal, SEQ);
