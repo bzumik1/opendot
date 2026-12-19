@@ -351,7 +351,8 @@ async def profile(agent, assumed, clock):
     name, shown, retention, offset, ppm, proof = await agent.logged(
         r"input: gate profile=(\w+) latency_ms=(\d+) retention_frames=(\d+) reference_offset=(\d+) max_rate_error_ppm=(\d+) proof=(\w+)", 0
     )
-    check(f"input: clock={clock}\n" in LOG, f"the input runs on the {clock} clock")
+    [running] = await agent.logged(r"input: clock=(\w+)", 0)
+    check(running == clock, f"the input runs on the {clock} clock")
     check((name, proof) == ("synthetic", "none"), f"the profile is {name}, proof {proof}")
     check((shown, retention, ppm) == (assumed, retained(assumed), RATE_ERROR_PPM), f"the retention of {retention} frames follows the {assumed} ms profile")
     check(offset * FACTOR == retention, f"the reference offset of {offset} samples follows the retention")

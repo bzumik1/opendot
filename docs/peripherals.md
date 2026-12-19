@@ -32,11 +32,12 @@ Nothing is found by its number, which depends on the probe order.
 |---|---|---|
 | Ring | class names of one chip | a missing or extra module, both chips at once, modules of different controllers, another driver behind the name, a colour missing or twice in `multi_index`, `max_brightness` other than 255, an active LED trigger |
 | Light sensor | IIO `name` = `tsl2540` | none or two, gain or integration time outside what the driver offers, name or settings changed during the reading |
-| Temperature | thermal zone `type` = `cpu-thermal` | none or two |
+| Temperature | thermal zone `type` = `cpu-thermal` | none or two, a value outside −20 to 150 °C, type changed during the reading |
 | Buttons and switch | `phys` = `gpio-keys/input0`, host bus, keys 113, 114, 115, 138 and switch 14 | none or two; after the open, a node whose device number, name, `phys`, ID or capabilities differ from sysfs |
 
 ## Interface for the agent
 
+- `opendot-agent serve --sensors` sends `thermal::read` and `light::read` to Home Assistant ([home-assistant.md](home-assistant.md#sensors)).
 - `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
 - `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
 - `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The only `Leds` in the crate is `simulate::SimulatedLeds`.
@@ -74,6 +75,7 @@ The first matching row wins.
 
 ## What sysfs does not tell
 
+- `auxadc_thermal` accepts −20 to 150 °C from a sensor and replaces anything else with −274 °C, but the read of `temp` still succeeds. `thermal::read` refuses values outside that range. The zone is the hottest of the six sensors, so a single bad sensor is not visible.
 - The LP50xx and IS31FL3246 writes run later in a work queue. A write to sysfs succeeds even when the I²C transfer fails; only the kernel log has the error.
 - `brightness` of the LP5036 is the value kept by the LED core, not a reading of the chip. For the IS31FL3246 it is read from the chip, and a failed read silently gives the old value.
 - `multi_intensity` is not checked against 255 by the kernel ([upstream.md](upstream.md)), so the library never offers a larger value.

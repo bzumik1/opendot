@@ -8,7 +8,7 @@ publish = false
 simulated-voice-input = ["dep:micprobe", "dep:voice-input"]
 simulated-output = []
 announce = ["simulated-output"]
-simulated-peripherals = ["dep:opendot-peripherals", "simulated-output"]
+simulated-peripherals = ["simulated-output"]
 
 [dependencies]
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
@@ -16,4 +16,4 @@ libc = { version = "0.2.191", default-features = false }
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", features = ["simulation"], optional = true }
-opendot-peripherals = { path = "../peripherals", optional = true }
+opendot-peripherals = { path = "../peripherals" }

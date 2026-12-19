@@ -496,7 +496,8 @@ def run(binary, scenario=scenario):
     loop = runner.create_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(main(binary, *prepared, scenario))
+        with check_run.plain_exit():
+            loop.run_until_complete(main(binary, *prepared, scenario))
     finally:
         check_run.stop_all()
     check_run.finish(f"PASS: {checks} checks")

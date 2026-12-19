@@ -22,7 +22,7 @@ audio and opens no microphone or speaker
 ([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
 by default feeds it from the microphone pipeline with simulated frames
 ([docs/voice-input.md](docs/voice-input.md)), and another adds simulated buttons,
-mute switch and LED ring ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third
+mute switch, LED ring and output volume ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third
 plays Home Assistant's announcements to a software output that makes no sound
 ([docs/announcements.md](docs/announcements.md)).
 

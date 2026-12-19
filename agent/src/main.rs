@@ -13,6 +13,7 @@ mod panel;
 #[cfg(feature = "simulated-output")]
 mod pcm;
 mod proto;
+mod sensors;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
@@ -30,7 +31,7 @@ use std::{
     sync::Arc,
 };
 
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]";
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic] [--sensors SYSFS]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -139,6 +140,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mac = None;
     let mut key_file = None;
     let mut voice = None;
+    let mut sensors = None;
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
     #[cfg(feature = "simulated-output")]
@@ -160,6 +162,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             "--voice" => voice = Some((voice_source(&value)?, value)),
+            "--sensors" => sensors = Some(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
             "--peripherals" => {
                 peripherals = Some(panel::profile(&value).ok_or(format!(
@@ -221,6 +224,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
         let capture = announce_capture.as_deref();
         config.player = Some(announcer(source, capture, output, config.voice.clone())?);
+    }
+    if let Some(root) = sensors {
+        config.sensors = Some(sensors::Sensors::start(root, sensors::TIMING)?);
     }
     let mode = if config.encryption.is_some() {
         "Noise encryption"

@@ -1,10 +1,10 @@
-# Buttons, mute and LED ring of the voice satellite, simulated
+# Buttons, mute, LED ring and output volume of the voice satellite, simulated
 
-With the feature `simulated-peripherals` the agent connects the crate `peripherals/` ([peripherals.md](peripherals.md)) to its Assist satellite ([voice-satellite.md](voice-satellite.md)). **The buttons, the switch, the volume and the LED ring are simulated. No build opens a microphone, an input device or an LED, and no result below says anything about the Echo's hardware.**
+With the feature `simulated-peripherals` the agent connects the crate `peripherals/` ([peripherals.md](peripherals.md)) to its Assist satellite ([voice-satellite.md](voice-satellite.md)). The feature `simulated-output`, which it includes, adds an output volume and mute that Home Assistant and the panel share. **The buttons, the switch, the LED ring and the output are simulated. No build opens a microphone, a sound output, an input device or an LED, and no result below says anything about the Echo's hardware.**
 
 ```sh
 cargo build --locked -p opendot-agent --features simulated-peripherals
-opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --peripherals simulated-lp5036:20:set-is-muted
+opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --peripherals simulated-lp5036:20:set-is-muted --output simulated
 ```
 
 | `--peripherals` (feature build only) | Meaning |
@@ -13,7 +13,12 @@ opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --periphera
 | `simulated-is31fl3246:CEILING` | the same with the other LED controller |
 | `...:set-is-muted`, `...:set-is-unmuted` | an assumed polarity for the simulation; neither is known to be the real one |
 
-- Nothing is on by default: without `--peripherals` there is no panel, and the default build refuses the option.
+| `--output` (feature `simulated-output`) | Meaning |
+|---|---|
+| `simulated` | a `media_player` entity for the volume and mute of a software output; it needs `--encryption-key-file`, and neither `--voice` nor `--peripherals` |
+
+- Nothing is on by default: without `--peripherals` there is no panel, without `--output` no media player, and the default build refuses both options. The Buildroot image builds the agent without features.
+- With `--peripherals` but without `--output` the buttons change a volume that only the panel knows.
 - `CEILING` (1–255) has no default, because no safe LED value is known. The numbers in the tests are arbitrary.
 - The option needs a simulated `--voice` source. There is no value for a real device, a path or a live input.
 
@@ -27,26 +32,61 @@ The panel takes these lines on stdin; all other lines go to the voice console as
 | `unplug`, `plug` | the input device goes away and comes back |
 | `fail MODULE TIMES` | failing LED writes |
 | `take MODULE`, `give MODULE` | somebody else uses an LED module |
-| `status` | prints ring, volume, switch, mute and phase |
+| `output-mute on`, `off`, `toggle` | a way to mute the output at the panel; no gesture for it is decided |
+| `status` | prints ring, output volume and mute, switch, microphone mute, phase and whether the signalling works |
+
+With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output status` and `output measure` work on the console without a panel too.
 
 ## How it is connected
 
 - **The real transitions, not a copy.** `Voice` has one observer, called whenever its lock is released after the mute state or the phase changed. Every transition of the satellite goes through that lock: start, answer, abort, disconnection, gate and switch. The panel then reads `Voice::status` and shows it.
 - **The strictest mute wins.** The satellite keeps the state of the microphone gate and of the switch apart. A run needs both to be `off`; `on` or `unknown` from either ends the run. Neither can overrule the other.
 - **A short mute is not merged away.** A counter (`closings`) rises each time the mute state leaves `off`. If it changed, the ring is released first, even when the state is `off` again by the time the panel looks.
-- **Buttons.** Action starts a run, or stops the one in progress. Volume changes a simulated volume by 5 %, which starts at 50 % and is shown for 2 s; no real volume and no Home Assistant entity changes. The mute button only logs: the switch decides. A press that arrives together with lost events is ignored.
+- **Buttons.** Action starts a run, or stops the one in progress. Volume changes the output volume below by 5 %. The mute button only logs: the switch decides. A press that arrives together with lost events is ignored.
 
 ### What wins on the ring
 
 1. Mute `on` or `unknown`, or a phase the panel does not know: the ring is released at once. OpenDot draws no mute light, so the hardware's own indication, whatever it is, has the LEDs.
 2. A run that is starting, requested or streaming.
-3. The volume.
+3. The output volume, for 2 s after any change of it or of the output mute, whoever made it. A muted output shows as 0 %.
 4. Waiting for the end of the answer.
 5. Otherwise the ring is released.
 
 Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. A ring whose modules somebody else uses is refused and left alone.
 
+### When the ring fails: provisional
+
+**This is a provisional decision for the simulation.** Whether a real satellite should go on listening when it cannot show it is open and the owner's to decide.
+
+- A module that cannot be written, or that somebody else uses, is a **fault**. The run is aborted, audio that was not handed to the socket is dropped, and no run starts, whoever asks: `refused, the signalling is faulty`.
+- The fault ends when the panel has written and read back every module and released them again, which it tries every 100 ms. A run never starts by itself then; it takes a new request.
+- A fault is not a mute: the microphone's mute state, the output and the media player stay as they are.
+- A release because of a mute is normal and no fault. If that release fails, it is one. While the microphone is muted only the release is repeated and nothing is lit, so the fault ends only after the unmute.
+
+A fault is found only at a write. During a run that shows nothing new, a ring that breaks goes unnoticed until the next change, and the frames sent until then cannot be recalled. The read-back is the state of the simulated LED, not light.
+
 "At once" means: before any other state is shown, as soon as the panel thread runs. Audio stops earlier, in the same locked step that changes the mute state.
+
+## Output volume and mute
+
+One `Output` in the agent holds the volume in percent and the mute. The API, the panel and the console change it; nothing keeps a copy.
+
+- **Entity.** One `media_player`, object id `announcer`, key FNV-1 of it, messages 63, 64 and 65. It advertises volume, mute and volume steps (4, 8 and 1024), no pause, no playback, no announcement and no format, and its state is always *idle*. A later player has to extend this entity, not add a second one.
+- **Reports.** Every change gives the state a new revision and wakes every connection, which sends the present state if it has not sent this revision. A slow client may miss steps in between, never the last one. A new subscription gets the state at once. Field 3 of message 64 is the real volume.
+- **Refused as a whole**, with the log line `output: refused, ...` and the unchanged state sent back: a volume that is not a number from 0 to 1, a command other than mute, unmute, volume up and down, and any media or announcement. The log never holds the URL. A command for another key or device is ignored. A malformed message closes the connection.
+- **The microphone is separate.** `Output` has no access to `Voice`. Unmuting the output, from anywhere, changes neither the gate nor the switch, and starts no run.
+- **The volume buttons do not unmute** the output.
+
+### The software output
+
+`Attenuated` wraps any `Sink` with `begin(Format)`, `write(pcm, cancel) -> bool` and `drain(cancel) -> bool` for 16-bit little-endian PCM, mono or stereo, and follows the shared state:
+
+- The gain is linear and never above 1, so nothing is amplified; results are cut to the 16-bit range.
+- A volume change ramps over 20 ms, equally for both channels.
+- Mute is immediate: from the next piece of 5 ms on every sample is 0, without a ramp. Unmuting ramps up from 0.
+- A frame split across two writes is put together; an unsupported format is refused before it reaches the sink.
+
+Nothing plays through it yet. `output measure` sends a full-scale square wave through it into a sink that only counts, and prints the extremes.
 
 ## No live input
 
@@ -74,7 +114,9 @@ A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 1
 | Test | Covers |
 |---|---|
 | `cargo test -p opendot-agent --features simulated-peripherals` | panel, strictest mute, observer, refused options |
-| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, a ring in use, disconnection, a late answer, restart of the agent, unverified polarity, refused live inputs |
+| `cargo test -p opendot-agent --features simulated-output` | shared state, messages, reports to several connections, amplitude, saturation, ramp and mute of the PCM |
+| `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, a disabled entry, a killed and restarted agent |
+| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, unverified polarity, refused live inputs |
 
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
@@ -82,7 +124,23 @@ cargo build --locked -p opendot-agent --features simulated-peripherals
 python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
 
-Results on 2026-12-19 on an x86-64 host without network, one CPU, aioesphomeapi 46.35.1, one run each:
+With the output volume, on 2026-12-19, without network, one shared and busy CPU core (load 10 to 22), aioesphomeapi 46.35.1:
+
+| Check | Build | Result |
+|---|---|---|
+| `cargo test -p opendot-agent`, default, `simulated-voice-input`, `simulated-output`, `simulated-peripherals`, all features | x86-64 debug | PASS |
+| `ha-peripherals-check.py` | x86-64 debug | PASS, 744 checks, three times after the repair of the check below |
+| `ha-peripherals-check.py`, without the default-build part | aarch64 release, QEMU user mode | PASS, 736 checks |
+| `ha-core-check.sh` with `simulated-lp5036` and `simulated-is31fl3246` | x86-64 musl | PASS, 130 checks each |
+| `ha-core-check.sh`, synthetic, `simulated-ul9:stepped`, `simulated-ul9` | x86-64 musl | PASS, 169, 305 and 305 checks |
+| `ha-api-check.py`, `ha-voice-check.py` | x86-64 debug, aarch64 and armv7 release under QEMU | PASS, 88 and 131 checks |
+| `ha-voice-input-check.py`, both parts | x86-64 debug, aarch64 release under QEMU | PASS, 465 and 71 checks |
+
+Two of these runs failed first. `ha-peripherals-check.py` looked for a log line before its own thread had read it; the check now waits for a later line. `ha-voice-check.py` on aarch64 failed once because the starved Python client did not answer in time and the agent rightly ended the run; no limit was changed, and it passed twice afterwards.
+
+Four deliberate faults were each caught by `ha-peripherals-check.py`: a volume always reported as 1.0, an output unmute that opens the microphone, a fault of the ring that does not abort the run, and a change reported to the first client only.
+
+Before the output volume was added, on 2026-12-19 on an x86-64 host without network, one CPU, aioesphomeapi 46.35.1, one run each:
 
 | Check | Build | Result |
 |---|---|---|
@@ -106,10 +164,17 @@ Each of these needs a bench unit with a USB way back, the Echo lock and a review
 4. **One switch.** In the simulation the gate and the panel have separate switches. On the hardware both must follow the same device, each with its own evdev client and queue.
 5. **The input loop.** The panel reads when a simulated event is pending. A real one has to wait on the descriptor.
 6. **The microphone:** a source of `HardwareReading`s that is latched or fast enough for the press that must not be missed, and everything in [mic.md](mic.md).
-7. **Decisions:** whether a run may go on when the ring cannot be shown (today it does), and a real volume with its Home Assistant entity.
+7. **Decisions:** whether a run may go on when the ring cannot be shown (the simulation aborts it, provisionally), and a gesture for the output mute.
+8. **The output:**
+   - The volume is linear; ears are not. A curve has to be chosen with the real amplifier and speaker, with a limit that protects them.
+   - The state is not saved: every start begins at 50 %, not muted.
+   - Audio that a real sink already holds in its buffer plays on after a mute. The sink has to drop it or keep the buffer short.
+   - A mute and unmute within one 5 ms piece may leave no trace in the sound.
+   - `Sink` follows the interface of the player that is not merged here; it has to be checked against it, `begin` without a result included.
+   - Volume is kept in whole percent, so a client that sets 0.333 is told 0.33.
 
 Simulated peripherals must never be combined with a real microphone: a simulated switch would then be the only thing that says "unmuted". The option refuses any source that is not simulated, and that has to stay so when a real source is added.
 
 ## Origin of the parts
 
-Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`.
+Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`. The Python checks' common end and micprobe's test runner come from a later merge of the voice input branch, `1c536a8d26391723bf9f3e55cf0fa54dc5838dd3`.

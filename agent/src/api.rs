@@ -3,6 +3,7 @@ use crate::output::{self, Output};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
+    sensors::{self, Sensors},
     voice::{self, Outlet, Voice, Wait},
 };
 use std::{
@@ -44,8 +45,9 @@ const LIST_ENTITIES_DONE_RESPONSE: u32 = 19;
 const SUBSCRIBE_STATES_REQUEST: u32 = 20;
 const SENSOR_STATE_RESPONSE: u32 = 25;
 
+pub(crate) const STATE_CLASS_MEASUREMENT: u64 = 1;
 const STATE_CLASS_TOTAL_INCREASING: u64 = 2;
-const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
+pub(crate) const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
 const UPTIME_OBJECT_ID: &str = "uptime";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +135,7 @@ pub struct Config {
     pub handshake_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
+    pub sensors: Option<Arc<Sensors>>,
     #[cfg(feature = "simulated-output")]
     pub output: Option<Arc<Output>>,
     #[cfg(feature = "simulated-output")]
@@ -151,6 +154,7 @@ impl Config {
             handshake_timeout: Duration::from_secs(5),
             encryption: None,
             voice: None,
+            sensors: None,
             #[cfg(feature = "simulated-output")]
             output: None,
             #[cfg(feature = "simulated-output")]
@@ -262,6 +266,7 @@ struct Connection<'a> {
     buffer: Vec<u8>,
     greeted: bool,
     next_state: Option<Instant>,
+    sensors: Option<sensors::Link<'a>>,
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
@@ -283,6 +288,7 @@ impl<'a> Connection<'a> {
             buffer: Vec::new(),
             greeted: false,
             next_state: None,
+            sensors: config.sensors.as_deref().map(Sensors::attach),
             accepted,
             last_received: accepted,
             ping_sent: false,
@@ -344,6 +350,9 @@ impl<'a> Connection<'a> {
                 }
                 wait = wait.min(due - now);
             }
+            if let Some(due) = self.report_sensors(now)? {
+                wait = wait.min(due - now);
+            }
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
             let mut step = match voice {
                 Some((voice, id)) => voice.step(id, &mut self)?,
@@ -385,6 +394,19 @@ impl<'a> Connection<'a> {
         #[cfg(feature = "simulated-output")]
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         voice
+    }
+
+    fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        while let Some((index, value)) = self.sensors.as_mut().and_then(|link| link.pending(now)) {
+            if !self.writable()? {
+                break;
+            }
+            self.send(SENSOR_STATE_RESPONSE, &sensors::state(index, value))?;
+            if let Some(link) = &mut self.sensors {
+                link.reported(index, value);
+            }
+        }
+        Ok(self.sensors.as_mut().and_then(|link| link.next_look(now)))
     }
 
     #[cfg(not(feature = "simulated-output"))]
@@ -484,6 +506,11 @@ impl<'a> Connection<'a> {
             }
             LIST_ENTITIES_REQUEST => {
                 self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                if self.sensors.is_some() {
+                    for entity in sensors::entities() {
+                        self.send(LIST_ENTITIES_SENSOR_RESPONSE, &entity)?;
+                    }
+                }
                 #[cfg(feature = "simulated-output")]
                 if self.output.is_some() {
                     let plays = self.config.player.is_some();
@@ -494,6 +521,9 @@ impl<'a> Connection<'a> {
             }
             SUBSCRIBE_STATES_REQUEST => {
                 self.next_state = Some(Instant::now());
+                if let Some(link) = &mut self.sensors {
+                    link.subscribe();
+                }
                 #[cfg(feature = "simulated-output")]
                 if let Some(link) = &mut self.output {
                     link.subscribe();
