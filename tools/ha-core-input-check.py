@@ -18,6 +18,7 @@ def load(name):
 core = load("ha-core-check")
 chain = load("ha-voice-input-check")
 check = chain.check = core.check
+say = core.say
 CLOCKS = {"simulated-ul9": "real", "simulated-ul9:stepped": "stepped"}
 
 
@@ -106,7 +107,7 @@ async def press(hass, agent, satellite, content, latency):
     samples, newest = await content.locate(bytes(call.audio), started, label)
     late = sum(frame >= pressed for frame in newest)
     distance = chain.milliseconds(newest[-1] - pressed)
-    print(f"   {label}: {len(samples)} samples at the STT, {late} captured after the press, the newest {distance:+.1f} ms from it")
+    say(f"   {label}: {len(samples)} samples at the STT, {late} captured after the press, the newest {distance:+.1f} ms from it")
     if latency <= chain.ASSUMED_LATENCY_MS:
         check(not late, f"{label}: the STT has nothing captured after the press")
     else:

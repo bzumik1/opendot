@@ -339,6 +339,14 @@ with `CLOCK_MONOTONIC` before and after the transfer, or the transfer's own erro
 
 `cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 208 tests on Linux, 10 of which run only there, all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
+The 10 tests in `tests/cli.rs` start the built `micprobe` as a process. Cargo's own runner setting covers only the test binaries, so these tests take theirs from `MICPROBE_TEST_RUNNER`: a program that gets the path of `micprobe` as its first argument. Unset, they start `micprobe` directly. Nothing is skipped in either case, and a runner that does not run `micprobe` fails all 10. For aarch64 on an x86-64 host, without `binfmt_misc`:
+
+```sh
+cd tools/micprobe
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 MICPROBE_TEST_RUNNER=qemu-aarch64 \
+  cargo test --locked --target aarch64-unknown-linux-musl
+```
+
 | Area | What is checked |
 |---|---|
 | Layout, parsing, levels | UL9 roles and routes for both SKUs, the AK5704's reversed routes; `S32_LE` round trip and trailing bytes; RMS of a full-scale sine (−3.01 dB), zero, clipping, the low byte |
@@ -396,7 +404,7 @@ The simulator sorts every transfer by the kernel function that asked for it (the
 
 ### CI
 
-`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself, `.cargo/config.toml`, `buildroot/patches/linux/` or echo64's GPIO driver change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run), then `uml/check.sh`: lints of the simulated-CPLD test, and that the driver patches and the mutants still apply. The User Mode Linux run itself is not in CI. Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, and a check that the binary is a static aarch64 ELF.
+`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself, `.cargo/config.toml`, `buildroot/patches/linux/` or echo64's GPIO driver change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run), then `uml/check.sh`: lints of the simulated-CPLD test, and that the driver patches and the mutants still apply. The User Mode Linux run itself is not in CI. Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, a check that the binary is a static aarch64 ELF, and all 208 tests under `qemu-aarch64`.
 
 ## Proposed tests, not implemented
 
