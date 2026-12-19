@@ -49,7 +49,7 @@ fn encrypted_media_reaches_loopback() {
         digest(&pcm),
         "7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb"
     );
-    let (clip, offset, trailing) = capture(&pcm, |_, _| {});
+    let (clip, offset, trailing) = capture(&pcm, |_, _, _| {});
     assert_eq!(
         digest(&clip),
         "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
@@ -68,7 +68,7 @@ fn require_guest() {
 
 fn capture(
     pcm: &[u8],
-    playing: impl FnOnce(&mut crate::api::tests::NoiseClient, &AtomicU64),
+    playing: impl FnOnce(&mut crate::api::tests::NoiseClient, &AtomicU64, &Mutex<Report>),
 ) -> (Vec<u8>, usize, usize) {
     require_guest();
     let frames = Arc::new(AtomicU64::default());
@@ -94,7 +94,7 @@ fn capture(
             "-r",
             "96000",
             "--period-size=960",
-            "--buffer-size=7680",
+            "--buffer-size=30720",
             "-d",
             "3",
         ])
@@ -116,7 +116,7 @@ fn capture(
     }
     thread::sleep(Duration::from_millis(80));
     crate::output::tests::encrypted_playback(Box::new(sink), pcm, |client| {
-        playing(client, &frames)
+        playing(client, &frames, &report)
     });
     assert_eq!(Arc::strong_count(&errno), 1);
     assert_eq!(
@@ -166,14 +166,19 @@ fn encrypted_live_levels() {
     let pcm = 12000i16.to_le_bytes().repeat(48000);
     let mut before = (0, 0);
     let mut after = (0, 0);
-    let (clip, _, _) = capture(&pcm, |client, frames| {
+    let (clip, _, _) = capture(&pcm, |client, frames, report| {
         let deadline = Instant::now() + Duration::from_secs(3);
         for (at, percent, muted) in [(19200, 25, false), (43200, 25, true), (67200, 100, false)] {
             while frames.load(Ordering::SeqCst) < at {
+                assert_eq!(*report.lock().unwrap(), Report::default());
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(1));
             }
             if muted {
+                let params =
+                    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/hw_params").unwrap();
+                let buffer = format!("buffer_size: {}", loopback::BUFFER);
+                assert!(params.lines().any(|line| line.trim() == buffer), "{params}");
                 before = position();
             }
             crate::output::tests::set_live(client, percent, muted);
@@ -213,7 +218,8 @@ fn encrypted_live_levels() {
     }
     assert!(before.0 <= after.0 && before.1 <= after.1);
     println!(
-        "live levels verified frames=96000 hw={} app={} ack_hw={} ack_app={} silence={silence} resume={resume} lag={}",
+        "live levels verified frames=96000 buffer={} hw={} app={} ack_hw={} ack_app={} silence={silence} resume={resume} lag={}",
+        loopback::BUFFER,
         before.0,
         before.1,
         after.0,

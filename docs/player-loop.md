@@ -142,7 +142,7 @@ The encrypted client starts at full volume and waits for at least 19200, 43200 a
 
 Immediately before sending mute, the test reads the playback substream status in procfs. The hardware pointer counts consumed frames and the application pointer counts frames supplied to ALSA. Both are sampled again after the reply. The first zero in the aligned recording marks the start of silence. Subtract the initial hardware pointer from that frame number and divide by 96 for milliseconds. This estimate includes client and server scheduling and the virtual driver's 4 ms clock granularity. The reply acknowledges a control state while samples can still be queued.
 
-For the comparison, rebuild the same test from separate temporary source copies with only `BUFFER` in `tools/loopback-pcm.rs` changed to 3840 or 1920 frames. This also changes the playback start and stop thresholds. Keep the 960-frame period and the recorder's 7680-frame buffer in all three runs.
+To reproduce the earlier measurements at `2a1b289`, rebuild the same test from separate temporary source copies and independent Cargo target directories with only `BUFFER` in `tools/loopback-pcm.rs` changed to 3840 or 1920 frames. This also changes the playback start and stop thresholds. Keep the 960-frame period and the recorder's 7680-frame buffer in all three runs.
 
 | Playback buffer | Completed captures | Before command to silence, range | Median | After reply to silence |
 | --- | ---: | ---: | ---: | ---: |
@@ -154,4 +154,26 @@ The 20 ms run failed after 0.12 s of audio, before the first level change. Five 
 
 The 80 ms build also passed five byte-exact tone captures. Without the guest marker, the live test refused before opening the PCM. Host checks passed with the default features (124), announcements (324), all features (433 plus three opt-in tests) and the separate player lab (26).
 
-The lab default remains 80 ms. The shorter successful run warrants testing under load. This sample gives no guarantee of underrun tolerance, acoustic latency or mute safety on the physical board.
+The lab default remains 80 ms. This sample gives no guarantee of underrun tolerance, acoustic latency or mute safety on the physical board.
+
+### CPU load in the virtual guest
+
+Use one virtual CPU and the same isolated guest. Copy `tools/player-loop/live-load.sh` to `/live-load.sh`. Provide a writable temporary directory and the BusyBox commands `cat`, `grep`, `ls`, `mktemp`, `rm`, `sed`, `sleep` and `tr` on PATH. The following commands run only inside that guest.
+
+```sh
+sh /live-load.sh 0 2
+sh /live-load.sh 1 10
+```
+
+The first argument selects zero or one busy loop. The second selects 1 to 30 trials. Each trial must run exactly one test, report a measurement and close the PCM substreams. Check both the final status and the pass count. The host workflow runs `sh tools/player-loop/test-live-load.sh` with fake inputs only.
+
+In an initial loaded series with the original 7680-frame recording buffer, the 80 ms playback test passed 9 of 10 times. On the fourth trial playback finished but the recorder reported a fatal overrun. The 40 ms playback test passed all ten trials. To keep capture scheduling from obscuring playback faults, the new recorder buffer holds 30720 frames (320 ms). Its period is unchanged. Overruns remain fatal. A playback fault now fails the frame wait directly.
+
+Use separate `CARGO_TARGET_DIR` values for the two source trees. An intermediate build reused the same executable for both settings. Those runs were excluded. The test now compares the kernel's playback buffer size with the compiled value before sending mute. Require `buffer=7680` or `buffer=3840` as appropriate in every successful measurement.
+
+| Loaded playback buffer | Passed | Before mute to silence | Median | After reply to silence |
+| --- | ---: | ---: | ---: | ---: |
+| 7680 frames | 10/10 | 76.77–80.77 ms | 76.77 ms | 72.77–80.77 ms |
+| 3840 frames | 10/10 | 32.77–44.77 ms | 36.77 ms | 28.77–40.77 ms |
+
+Both final series used one busy loop on one virtual CPU. Every successful capture reported the expected playback buffer and both channels passed the level checks. The default build also passed two idle trials and the byte-exact tone check. The runner refused a guest without the marker. A 40 ms queue can still take more than 40 ms to go silent because the producer can submit more audio between the first pointer read and application of mute. The result supports further evaluation of that queue. It does not establish a safe physical setting.
