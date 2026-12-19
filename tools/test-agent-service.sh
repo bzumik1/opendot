@@ -200,13 +200,28 @@ printf '%s' "$1" | sed -e "s#/sys/class/net/wlan0/address#$FAKE_DIR/address#" -e
 exec sh "$FAKE_DIR/remote.sh"
 SSH
 chmod 755 "$WORK/ram-ssh"
-printf '#!/bin/sh\necho "$1" >> "%s/service"\n' "$WORK" > "$WORK/S60opendot-agent"
+cat > "$WORK/S60opendot-agent" <<'SERVICE'
+#!/bin/sh
+echo "$*" >> "$FAKE_DIR/service"
+[ ! -e "$FAKE_DIR/fail-$1" ]
+SERVICE
 chmod 755 "$WORK/S60opendot-agent"
 echo 02:00:00:00:00:01 > "$WORK/address"
 printf 'rootfs / rootfs rw 0 0\noverlay / overlay rw,lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work 0 0\ntmpfs /run tmpfs rw 0 0\n' > "$WORK/mounts"
-check 'OPENDOT_SSH=$WORK/ram-ssh "$KEYTOOL" install-ram "$key_dir/echo.key" root@echo.invalid > /dev/null' "install-ram puts the key into the RAM overlay"
+check 'OPENDOT_SSH=$WORK/ram-ssh "$KEYTOOL" install-ram "$key_dir/echo.key" root@echo.invalid > "$WORK/ram.out" 2>&1' "install-ram puts the key into the RAM overlay"
 check 'cmp -s "$key_dir/echo.key" "$WORK/ram/etc/opendot/api.key" && [ -n "$(find "$WORK/ram/etc/opendot/api.key" -perm 600)" ]' "the RAM copy is the key with mode 600"
-check '[ "$(cat "$WORK/service")" = restart ]' "install-ram restarts the agent service"
+check '[ "$(tr "\n" , < "$WORK/service")" = "restart,check encrypted," ]' "install-ram restarts the agent service and checks that it serves with the key"
+check 'grep -q ^stored "$WORK/ram.out" && grep -q ^activated "$WORK/ram.out" && ! grep -q "NOT ACTIVATED" "$WORK/ram.out"' "install-ram reports the key as stored and activated"
+for step in restart check; do
+	rm -rf "$WORK/ram" "$WORK/service"
+	: > "$WORK/fail-$step"
+	OPENDOT_SSH=$WORK/ram-ssh "$KEYTOOL" install-ram "$key_dir/echo.key" root@echo.invalid > "$WORK/ram.out" 2> "$WORK/ram.err"
+	status=$?
+	rm -f "$WORK/fail-$step"
+	check '[ "$status" -ne 0 ]' "install-ram fails when the service fails to $step ($status)"
+	check 'cmp -s "$key_dir/echo.key" "$WORK/ram/etc/opendot/api.key" && grep -q ^stored "$WORK/ram.out" && ! grep -q -e ^activated -e installed "$WORK/ram.out" && grep -q "^NOT ACTIVATED" "$WORK/ram.err"' "it then says that the key is stored and not activated ($step)"
+	check '! grep -q -F "$("$KEYTOOL" show "$key_dir/echo.key")" "$WORK/ram.out" "$WORK/ram.err"' "it does not print the key ($step)"
+done
 check '! grep -q "$("$KEYTOOL" show "$key_dir/echo.key")" "$WORK/remote.sh"' "the key is not part of the RAM install command"
 rm -rf "$WORK/ram" "$WORK/service"
 printf '/dev/ubiblock0_1 / squashfs ro 0 0\n' > "$WORK/mounts"

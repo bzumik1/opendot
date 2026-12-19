@@ -111,8 +111,11 @@ rm -f \"\$d/api.key.new\"
 cat > \"\$d/api.key.new\"
 chmod 600 \"\$d/api.key.new\"
 mv -f \"\$d/api.key.new\" \"\$d/api.key\"
-/etc/init.d/S60opendot-agent restart
-echo \"installed \$d/api.key in RAM until the next start\""
+s=/etc/init.d/S60opendot-agent
+echo \"stored \$d/api.key in RAM until the next start of the Echo\"
+\$s restart || { echo \"NOT ACTIVATED: the key is stored, but the agent service did not restart. An agent that still runs keeps its old key, or none. Run '\$s restart' and then '\$s check encrypted'\" >&2; exit 4; }
+\$s check encrypted || { echo \"NOT ACTIVATED: the key is stored and the service restarted, but no agent serves with the key. The supervisor keeps trying; see /var/log/messages, then run '\$s check encrypted'\" >&2; exit 5; }
+echo \"activated: the agent serves with \$d/api.key\""
 	$SSH "$host" "$remote" < "$file"
 }
 

@@ -57,9 +57,30 @@ stop() {
 	echo "OK"
 }
 
+check() {
+	printf "Checking opendot-agent: "
+	tries=0
+	until mode=$("$SUPERVISE" ready); do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 50 ]; then
+			echo "FAIL (no agent is serving; see /var/log/messages)"
+			return 1
+		fi
+		sleep 0.1
+	done
+	case "$mode" in
+	encrypted) echo "OK, encrypted on the network" ;;
+	*)
+		echo "OK, without a key on loopback only"
+		[ "${1:-}" != encrypted ]
+		;;
+	esac
+}
+
 case "$1" in
 start) lock; start ;;
 stop) lock; stop ;;
 restart | reload) lock; stop && start ;;
-*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1 ;;
+check) check "${2:-}" ;;
+*) echo "Usage: $0 {start|stop|restart|reload|check [encrypted]}"; exit 1 ;;
 esac

@@ -90,6 +90,23 @@ show_status() {
 	[ ! -e "$STOPFILE" ] || return 3
 }
 
+listens() {
+	inodes=$(awk -v port="$(printf ':%04X' "$PORT")" '$4 == "0A" && substr($2, 9) == port { print $10 }' /proc/net/tcp)
+	for inode in $inodes; do
+		! ls -l "/proc/$1/fd" 2> /dev/null | grep -Fq "socket:[$inode]" || return 0
+	done
+	return 1
+}
+
+show_ready() {
+	show_status && is_child_of "$running_child" "$pid" && is_agent "$running_child" && listens "$running_child" || return 1
+	if arguments "$running_child" | grep -Fxq -- --encryption-key-file; then
+		echo "encrypted"
+	else
+		echo "loopback"
+	fi
+}
+
 finish() {
 	if [ "$(cat "$PIDFILE" 2> /dev/null)" = "$$" ]; then
 		rm -f "$PIDFILE" "$CHILDFILE" "$STOPFILE"
@@ -128,7 +145,8 @@ case "${1:-}" in
 "") ;;
 stop) stop_supervisor; exit ;;
 status) show_status; exit ;;
-*) echo "usage: $0 [stop|status]" >&2; exit 2 ;;
+ready) show_ready; exit ;;
+*) echo "usage: $0 [stop|status|ready]" >&2; exit 2 ;;
 esac
 
 read_pids
