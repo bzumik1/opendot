@@ -1,6 +1,15 @@
 #!/bin/sh
 set -eu
 . "$(dirname "$0")/net-out.sh"
+if [ "$#" -gt 1 ]; then
+	echo "pass one comma-separated group list" >&2
+	exit 2
+fi
+if [ "$#" -eq 1 ]; then
+	case "$1" in
+	''|,*|*,|*,,*|*[!a-z,]*) echo "invalid group list" >&2; exit 2 ;;
+	esac
+fi
 image=${LAB_QEMU_IMAGE:-sha256:90330e94263f7f3ff9f2ebbf8d4df58430cc487bdd18fb0305890ec03692e43e}
 name=${LAB_NAME:-ubilab-net-guest}
 kernel=${LAB_NET_IMAGE:-$work/kernel/out/arch/arm64/boot/Image}
@@ -10,6 +19,9 @@ log=$work/${LAB_LOG:-serial-net.txt}
 sh "$(dirname "$0")/check-net-config.sh" "$config"
 [ ! -e "$log" ] || { echo "$log exists; set LAB_LOG" >&2; exit 1; }
 groups=${1:+lab.groups=$1}
+raw=$(mktemp "$work/.serial.XXXXXXXX")
+trap 'rm -f "$raw"' EXIT
+result=0
 docker run --rm --name "$name" --pull=never --network=none --cpus 1 --memory 1800m \
 	--read-only --tmpfs /run:size=128m --cap-drop ALL --security-opt no-new-privileges --user 0 \
 	-v "$work/${LAB_ROOT:-root-pair}:/root-ro:ro" -v "$kernel:/Image:ro" \
@@ -20,7 +32,26 @@ docker run --rm --name "$name" --pull=never --network=none --cpus 1 --memory 180
 		-nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
 		-kernel /Image -initrd /run/initrd \
 		-append "console=ttyAMA0 loglevel=${LAB_LOGLEVEL:-3} panic=0 mem=256M synthnand.phys=0x60000000 OPENDOT_ORACLE=/oracle $GROUPS_ARG"
-' < /dev/null | tr -d '\r' > "$log"
+' < /dev/null >"$raw" || result=$?
+tr -d '\r' <"$raw" >"$log"
 tail -n 3 "$log"
+[ "$result" -eq 0 ] || exit "$result"
 grep -qx 'LAB PASSED' "$log"
-! grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"
+if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
+	exit 1
+fi
+if [ "$#" -eq 1 ]; then
+	awk -v groups="$1" '
+		BEGIN { n = split(groups, requested, ",") }
+		$1 == "LAB" && $3 == "ok" { seen[$2]++ }
+		END {
+			for (i = 1; i <= n; i++) {
+				group = requested[i]
+				if (seen[group] != 1) {
+					print "missing or repeated result for " group > "/dev/stderr"
+					exit 1
+				}
+				delete seen[group]
+			}
+		}' "$log"
+fi

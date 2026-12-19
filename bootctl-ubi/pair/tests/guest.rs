@@ -13,11 +13,11 @@ mod faults;
 mod groups;
 #[path = "guest/lab.rs"]
 mod lab;
-#[path = "guest/net.rs"]
-mod net;
 #[path = "../../tests/guest/nand.rs"]
 #[allow(dead_code)]
 mod nand;
+#[path = "guest/net.rs"]
+mod net;
 #[path = "guest/resets.rs"]
 mod resets;
 #[path = "guest/spec.rs"]
@@ -86,11 +86,25 @@ fn provide_oracle() {
 }
 
 fn wanted() -> Option<Vec<String>> {
-    fs::read_to_string("/proc/cmdline")
-        .unwrap()
+    let line = fs::read_to_string("/proc/cmdline").unwrap();
+    let mut args = line
         .split_whitespace()
-        .find_map(|w| w.strip_prefix("lab.groups="))
-        .map(|list| list.split(',').map(str::to_owned).collect())
+        .filter_map(|w| w.strip_prefix("lab.groups="));
+    let list = args.next()?;
+    assert!(args.next().is_none(), "multiple group lists");
+    let mut selected = Vec::new();
+    for name in list.split(',') {
+        assert!(
+            name == "reset" || groups::GROUPS.iter().any(|(group, _)| *group == name),
+            "unknown group {name:?}"
+        );
+        assert!(
+            !selected.iter().any(|group| group == name),
+            "duplicate group {name}"
+        );
+        selected.push(name.to_owned());
+    }
+    Some(selected)
 }
 
 fn run() {

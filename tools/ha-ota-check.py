@@ -1243,6 +1243,7 @@ async def real_rounds(home):
     await lab.carry(second)
     start = time.monotonic()
     first_attempts, first_committed = len(await lab.attempts()), await lab.committed()
+    first_trials = len(await lab.trials("one"))
     installs = rollbacks = 0
     slots = []
 
@@ -1254,7 +1255,8 @@ async def real_rounds(home):
         await home.call(service, **data)
         home.runs(expected)
         attributes = home.state().attributes
-        rewritten = await lab.written(target) != stamps[target]
+        written = await lab.written(target)
+        changed = [new != old for new, old in zip(written, stamps[target], strict=True)]
         facts = {
             "slot": attributes["slot"] == target,
             "operation": attributes["last_operation"] == service,
@@ -1262,7 +1264,7 @@ async def real_rounds(home):
             "target files": await lab.pair(target) == pairs[expected],
             "previous files": await lab.pair(slot) == pairs[current],
             "previous slot not written": await lab.written(slot) == stamps[slot],
-            "target written only by an install": rewritten == (service == "install"),
+            "target written only by an install": changed == [service == "install"] * 2,
             "one attempt": len(await lab.attempts()) == attempts + 1,
             "one commit": await lab.committed() == committed + 1,
             "approval": await lab.held() == second,
@@ -1286,10 +1288,27 @@ async def real_rounds(home):
     check(len(await lab.attempts()) - first_attempts == total and await lab.committed() - first_committed == total,
           f"{total} attempts, all committed")
     check(len(slots) == total and all(one != other for one, other in zip(slots, slots[1:])), "the slots alternated")
+    trials = (await lab.trials("one"))[first_trials:]
+    check(len(trials) == total and all(line.endswith(" committed yes") for line in trials),
+          f"{total} supervised trials ended committed")
     for name in ("controller", "one"):
         check(await lab.running(name), f"{name} ran to the end")
         peak = await lab.resident_kb(name)
-        check(peak < MAX_RESIDENT_KB, f"{name} never held a file in memory: peak {peak} kB")
+        check(peak < MAX_RESIDENT_KB, f"{name} peak resident memory {peak} kB is below {MAX_RESIDENT_KB} kB")
+    before = await lab.untouched()
+    boots = await lab.boots("one")
+    await lab.kill("controller")
+    await home.until(lambda: home.state().state == "unavailable", "the controller has stopped")
+    await lab.kill("one")
+    await lab.start("one")
+    await lab.start("controller")
+    await home.until(lambda: home.state().state != "unavailable" and home.state().attributes["reachable"],
+                     "the restarted controller reaches the restarted device")
+    home.runs(current)
+    check(home.state().attributes["slot"] == slot and await lab.boots("one") == boots + 1,
+          "one fresh boot retained the final slot")
+    check(await lab.untouched() == before and (await lab.trials("one"))[first_trials:] == trials,
+          "both restarts preserved the approval, records, slots and ledger without another trial")
     print(f"note: {time.monotonic() - start:.0f} s; simulated devices over files, not a hardware test of #21", flush=True)
 
 

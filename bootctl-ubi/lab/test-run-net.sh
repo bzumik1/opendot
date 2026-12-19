@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+lab=$(cd "$(dirname "$0")" && pwd)
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+mkdir "$dir/root-pair"
+printf 'init\n' >"$dir/root-pair/init"
+printf 'kernel\n' >"$dir/Image"
+grep -v '^CONFIG_LOCALVERSION=' "$lab/kernel.config" >"$dir/config"
+cat "$lab/kernel-net.config" >>"$dir/config"
+export LAB_NET_OUT=$dir LAB_NET_IMAGE=$dir/Image LAB_NET_CONFIG=$dir/config
+export PATH="$dir:$PATH"
+cat >"$dir/docker" <<'STUB'
+#!/bin/sh
+printf '%b' "$TRANSCRIPT"
+exit "$RESULT"
+STUB
+chmod +x "$dir/docker"
+run() {
+	expected=$1
+	export LAB_LOG=$2.log RESULT=$3 TRANSCRIPT=$4
+	shift 4
+	if sh "$lab/run-net.sh" "$@" >"$dir/result" 2>&1; then
+		got=pass
+	else
+		got=fail
+	fi
+	if [ "$got" != "$expected" ]; then
+		cat "$dir/result" >&2
+		echo "unexpected $got for $LAB_LOG" >&2
+		exit 1
+	fi
+}
+pass='LAB PASSED\r\n'
+ok='LAB rounds ok installs=50\r\n'
+run pass single 0 "$ok$pass" rounds
+grep -qx 'LAB rounds ok installs=50' "$dir/single.log"
+run pass multi 0 "LAB watch ok installs=4\n$ok$pass" rounds,watch
+run fail stale 0 "$pass" rounds
+run fail incomplete 0 "$ok$pass" watch,rounds
+run fail repeated 0 "$ok$ok$pass" rounds
+run fail duplicate 0 "$ok$pass" rounds,rounds
+run fail empty 0 "$ok$pass" rounds,
+run fail extra 0 "$ok$pass" rounds watch
+run fail panic 0 "Kernel panic\n$ok$pass" rounds
+run fail missing 0 "$ok" rounds
+run fail timeout 124 "$ok$pass" rounds
+grep -qx 'LAB PASSED' "$dir/timeout.log"
+echo "pair runner checks passed"
