@@ -17,6 +17,7 @@ def load(name):
 
 core = load("ha-core-check")
 chain = load("ha-voice-input-check")
+aborts = load("abort_line")
 check = chain.check = core.check
 say = core.say
 CLOCKS = {"simulated-ul9": "real", "simulated-ul9:stepped": "stepped"}
@@ -80,14 +81,19 @@ async def begin(hass, agent, label):
     check(" idle" in await agent.command("status"), f"{label}: the agent has no run")
     mark = agent.mark()
     call = await core.streaming(hass, agent, label)
+    [number] = await logged(agent, mark, r"voice: run (\d+) requested")
     [started] = await logged(agent, mark, r"input: started at frame (\d+)")
-    return call, started
+    return call, started, number
 
 
-async def cut(hass, agent, satellite, call, mark, label):
-    line = await agent.wait_for(mark, "aborting, muted")
+async def cut(hass, agent, satellite, call, mark, number, label):
+    await core.until(
+        lambda: aborts.abort_line(agent.lines, mark, number),
+        f"agent reports 'run {number} aborting' for {' or '.join(repr(reason) for reason in aborts.CUT_REASONS)}",
+    )
+    line = aborts.abort_line(agent.lines, mark, number)
     await core.until(lambda: call.outcome != "listening", f"{label}: the STT call ends")
-    sent = int(line.split(" frames sent")[0].split(", ")[-1]) * core.FRAME_BYTES
+    sent = aborts.frames_sent(line) * core.FRAME_BYTES
     check(call.outcome != "finished", f"{label}: the STT gives no transcript ({call.outcome})")
     check(0 < len(call.audio) <= sent < core.LONG * core.FRAME_BYTES, f"{label}: the STT has {len(call.audio)} of {sent} bytes sent before the cut")
     await core.until(lambda: satellite.state == "idle", f"{label}: the satellite is idle")
@@ -96,13 +102,13 @@ async def cut(hass, agent, satellite, call, mark, label):
 
 async def press(hass, agent, satellite, content, latency, while_muted=None):
     label = f"mute reported after {latency} ms"
-    call, started = await begin(hass, agent, label)
+    call, started, number = await begin(hass, agent, label)
     mark = agent.mark()
     await agent.command(f"press {latency}")
     pressed, _ = await logged(agent, mark, r"pressed at frame (\d+), reported at frame (\d+)")
     _, reason = await logged(agent, mark, r"input: closed at frame (\d+), (\S+),")
     check(reason == "muted", f"{label}: the press closes the gate")
-    await cut(hass, agent, satellite, call, mark, label)
+    await cut(hass, agent, satellite, call, mark, number, label)
     content.microphones.presses.append((pressed, chain.OPEN))
     samples, newest = await content.locate(bytes(call.audio), started, label)
     late = sum(frame >= pressed for frame in newest)
@@ -132,12 +138,12 @@ async def press(hass, agent, satellite, content, latency, while_muted=None):
 
 async def doubt(hass, agent, satellite, content, command, reasons):
     label = f"simulated {command}"
-    call, started = await begin(hass, agent, label)
+    call, started, number = await begin(hass, agent, label)
     mark = agent.mark()
     await agent.command(command)
     closed, reason = await logged(agent, mark, r"input: closed at frame (\d+), (\S+),")
     check(reason in reasons, f"{label}: the gate closes, {reason}")
-    await cut(hass, agent, satellite, call, mark, label)
+    await cut(hass, agent, satellite, call, mark, number, label)
     await content.locate(bytes(call.audio), started, label)
     [opened] = await logged(agent, mark, r"input: open at frame (\d+)")
     check(opened - closed >= chain.HOLD, f"{label}: open again {chain.milliseconds(opened - closed):.0f} ms later")
@@ -148,7 +154,7 @@ async def doubt(hass, agent, satellite, content, command, reasons):
 
 async def reconnect(hass, agent, satellite, content, entry, while_disabled=None):
     label = "entry disabled"
-    call, started = await begin(hass, agent, label)
+    call, started, _ = await begin(hass, agent, label)
     mark = agent.mark()
     await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
     await agent.wait_for(mark, "voice: client gone")
