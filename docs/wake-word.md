@@ -233,3 +233,18 @@ tools/ha-core-bench-rehearse.sh target/aarch64-unknown-linux-musl/release/opendo
 For a separately authorized [supervised board trial](bench-supervise.md#temporary-wake-detector-check), the lab operator uses `tools/ha-core-live-sensors.sh local/light-clips` with the same private relay as the [live sensor check](home-assistant.md#live-readings-on-the-former-usb-bench). The first stdin line is the disposable Noise key. Subsequent lines are the agent's startup, input, voice and wake events. The operator handles the four `BENCH say N` lines and checks idle status and frame progress separately. The lab side neither launches nor stops the physical agent. Without the directory argument the script still runs the sensor check.
 
 On 20 December 2026 the HP rehearsal passed 88 checks using the ARM64 agent from 783b5fd. The direct light scenario passed 79 checks. All three Assist streams matched 32,000 samples each from the independently reconstructed microphone channel. The reversed command produced no intent. The exposed light in the satellite's room switched on and off once. Replacing the first clip with the third triggered an unwanted activation and failed the test. Replacing the wake phrase in the second clip with equal-length silence failed the detection check. No board, physical sound, production Home Assistant or SSH forwarding was involved in the HP rehearsal. Its timings describe emulation only.
+
+### Recorded speech on the former USB bench
+
+On 20 December 2026 the [supervised board run](https://github.com/bzumik1/opendot/issues/1#issuecomment-7876511174) used the agent from 783b5fd and the supervisor from 268bba6 with the [pinned hashes](bench-supervise.md#temporary-wake-detector-check). Detection and simulated UL9 capture ran on the Echo. Isolated Home Assistant Core 2026.12.2 on the HP host used a test speech recognizer and virtual lights. A relay connection logged a broken pipe during setup. The subsequent subscription and all 88 checks passed.
+
+| Recorded input | Detector score out of 255 | Capture start after phrase | Result |
+|---|---:|---:|---|
+| Lights on alone | No trigger | — | No run |
+| Okay Nabu and reversed command | 250 | 495 ms | No intent |
+| Okay Nabu and lights on | 248 | 526 ms | Local lamp on |
+| Okay Nabu and lights off | 249 | 476 ms | Local lamp off |
+
+Subtract the first clip frame and the 70,200 source frames of the phrase from the logged capture start, then divide by 96 frames per millisecond. These times describe the input timeline. They exclude transport and intent processing. The 750 ms pause left at least 224 ms before the command began. Do not extrapolate to joined speech. All three streams matched the independently reconstructed channel zero for 32,000 samples each. Neither the other room nor the private light changed.
+
+The last status reported 5,643 blocks and at most 8 ms lateness. Peak sampled SoC temperature was 33.934 °C. The agent exited cleanly on TERM. The temporary files, device lock and test integration entry were removed. The boot ID and service PIDs checked before and after matched. This run exercised neither the physical microphones and switch nor playback, acoustic echo or room noise.
