@@ -138,6 +138,15 @@ where
     }
 
     pub fn block(&mut self, block: &[Vec<i32>], captured: Captured) -> State {
+        self.block_with(block, captured, |_| {})
+    }
+
+    pub fn block_with(
+        &mut self,
+        block: &[Vec<i32>],
+        captured: Captured,
+        released: impl FnOnce(&[f32]),
+    ) -> State {
         if let Some(rearm) = self.shared.take_rearm() {
             self.pipeline.fault();
             self.rearming = rearm == Rearm::SessionEnded;
@@ -161,10 +170,10 @@ where
         }
         let output = self.pipeline.process(block);
         let gate = self.pipeline.gate();
-        let released = gate.is_open() && gate.closures() == closures;
+        let open = gate.is_open() && gate.closures() == closures;
         match gate.state() {
             Ok(()) if poll.status != Status::Ok => self.doubt(Reason::Switch(poll.status)),
-            Ok(()) if !released => self.doubt(Reason::Gate(Closed::Fault)),
+            Ok(()) if !open => self.doubt(Reason::Gate(Closed::Fault)),
             Ok(()) => {
                 let end_ns = captured.mono_ns.saturating_sub(captured.uncertainty_ns);
                 let samples = &output.voice_mics[self.microphone];
@@ -172,6 +181,7 @@ where
                     Pushed::Open => {
                         self.rearming = false;
                         self.state = State::Open;
+                        released(samples);
                         self.state
                     }
                     Pushed::Rearm => {

@@ -26,6 +26,8 @@ const SYN_DROPPED: u16 = 3;
 const PRESSED: i32 = 0x6000_0000;
 const REFERENCE: i32 = -0x6000_0000;
 const UNWIRED: i32 = 0x3333_3300;
+const SPEECH_FACTOR: u64 = 6;
+const SPEECH_SCALE: i32 = 1 << 16;
 
 pub fn policy(latency_ms: u32) -> Policy {
     Policy::synthetic_with_latency(UL9_RATE, latency_ms)
@@ -250,6 +252,7 @@ pub struct Microphones {
     random: u64,
     presses: Vec<(u64, u64)>,
     clock_error_ns: u64,
+    speech: Option<(u64, Arc<[i16]>)>,
 }
 
 impl Microphones {
@@ -264,6 +267,7 @@ impl Microphones {
             random: seed | 1,
             presses: Vec::new(),
             clock_error_ns: 0,
+            speech: None,
         }
     }
 
@@ -322,6 +326,27 @@ impl Microphones {
         self.frame += frames;
     }
 
+    pub fn say(&mut self, speech: Arc<[i16]>) -> (u64, u64) {
+        let end = self.frame + speech.len() as u64 * SPEECH_FACTOR;
+        self.speech = Some((self.frame, speech));
+        (self.frame, end)
+    }
+
+    fn spoken(&self, frame: u64) -> i32 {
+        let Some((start, speech)) = &self.speech else {
+            return 0;
+        };
+        let Some(at) = frame.checked_sub(*start) else {
+            return 0;
+        };
+        let value = |index: u64| {
+            let sample = speech.get(index as usize).copied().unwrap_or(0);
+            i32::from(sample) * (SPEECH_SCALE / SPEECH_FACTOR as i32)
+        };
+        let (index, part) = (at / SPEECH_FACTOR, (at % SPEECH_FACTOR) as i32);
+        value(index) * (SPEECH_FACTOR as i32 - part) + value(index + 1) * part
+    }
+
     pub fn mistime(&mut self, ns: u64) {
         self.clock_error_ns = ns;
     }
@@ -338,7 +363,10 @@ impl Microphones {
             .map(|channel| {
                 range
                     .clone()
-                    .map(|frame| sample(frame, channel, self.pressed(frame)))
+                    .map(|frame| {
+                        let spoken = if channel < 3 { self.spoken(frame) } else { 0 };
+                        sample(frame, channel, self.pressed(frame)).saturating_add(spoken)
+                    })
                     .collect()
             })
             .collect();
