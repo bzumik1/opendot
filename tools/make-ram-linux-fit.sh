@@ -165,6 +165,19 @@ log() {
 
 log up
 [ -c /dev/pmsg0 ] && echo "opendot-ramtest: up" > /dev/pmsg0
+
+feed() {
+	log "watchdog open, fed every 5 s"
+	while printf . >&3; do
+		sleep 5
+	done
+}
+
+(
+	[ -c /dev/watchdog ] && feed 3> /dev/watchdog
+	log "watchdog not fed from here, the board resets soon"
+) &
+feeder=$!
 EOF
 
 if [ "$deadman" -gt 0 ]; then
@@ -173,9 +186,14 @@ if [ "$deadman" -gt 0 ]; then
 	sleep $deadman
 	[ -e /keepalive ] && exit 0
 	log "deadman reset"
+	kill \$feeder
 	echo b > /proc/sysrq-trigger
 ) &
 log "deadman $deadman s, run ': > /keepalive' to stay"
+EOF
+else
+	cat >>"$tmp/init" <<'EOF'
+log "no deadman, the watchdog is fed until a reset"
 EOF
 fi
 

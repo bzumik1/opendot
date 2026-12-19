@@ -6,8 +6,20 @@ config BR2_PACKAGE_OPENDOT_STAGE1
 	select BR2_PACKAGE_MTD_UBIBLOCK
 	select BR2_PACKAGE_OPENDOT_MT7663_FIRMWARE
 	select BR2_PACKAGE_WIRELESS_REGDB
+	select BR2_TARGET_ROOTFS_SQUASHFS
 	help
 	  The stage-1 initramfs built into the kernel Image: it attaches
-	  UBI read-only, mounts system_a with a RAM overlay, copies the
-	  Wi-Fi and SSH settings from userdata read-only and starts the
-	  health-gated watchdog supervisor.
+	  UBI read-only, checks system_<slot> against the length and
+	  SHA-256 built into this kernel, mounts it with a RAM overlay,
+	  copies the Wi-Fi and SSH settings from userdata read-only and
+	  starts the health-gated watchdog supervisor.
+
+config BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER
+	bool "development build for the stock loader"
+	depends on BR2_PACKAGE_OPENDOT_STAGE1
+	help
+	  Start system_a when /chosen has no opendot,* property at all,
+	  as under Amazon's loader on echo1. Without this option stage 1
+	  resets unless OpenDot's U-Boot names the slot. The length and
+	  SHA-256 of the system are checked either way. Never sign a
+	  kernel built with this option for a production slot.
