@@ -348,7 +348,7 @@ It checks the build outputs too:
 
 CI then rebuilds without a key into the same `OUT_DIR` and requires that no `production/` and no signed file remain, and that `SHA256SUMS` is unchanged.
 
-`tools/test-cannoli-fit.sh OUT_DIR KEY_DIR KEY_NAME [BOUND_DIR]` runs after it on the same `OUT_DIR` (CI: `bootloader.yml`). It tests `sign-fit.sh` and the production profile with a synthetic kernel, DTB and system, so it needs no CI artifact. 226 cases, and 6 more with `BOUND_DIR`:
+`tools/test-cannoli-fit.sh OUT_DIR KEY_DIR KEY_NAME [BOUND_DIR]` runs after it on the same `OUT_DIR` (CI: `bootloader.yml`). It tests `sign-fit.sh` and the production profile with a synthetic kernel, DTB and system, so it needs no CI artifact. 233 cases, and 6 more with `BOUND_DIR`:
 - **The limit**, the same number in `sign-fit.sh`, `check-cannoli-fit.sh` and `post-image.sh`. FIT sizes of this layout move in steps of 4 B:
 
   | Input | Signed | Result |
@@ -386,6 +386,7 @@ As a check of the test itself, nine deliberately broken copies of the scripts we
 - **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
 - **This change** (2026-12-19, home server, x86-64 container, one CPU, a new throwaway key): `build-bootloader.sh` passed every gate, the host test of `opendot_fit.c` 320 of 320, `test-fit-signatures.sh` 102 of 102. The figures above are of the code before it, so `u-boot.bin` is no longer `ca32e53b…`. CI has not run on it.
 - **The identity** ([section 1.2](#12-the-identity-of-the-fit-that-boots); 2026-12-19, same machine and container, a new throwaway key): `build-bootloader.sh` passed every gate, `test-fit-signatures.sh` 103 of 103, `test-load-slot.sh` 181 of 181 ([section 6.2](#62-od_load_slot-on-modelled-nand)). CI has not run on it.
+- **All of it together** (2026-12-19, same machine, a new throwaway key): the merged loader, one build, every test of section 6.4; results [there](#64-all-of-it-offline). `u-boot.bin` is 358,032 B, `9132df432559e3fcd729679d109ad6d10a1e68f3d94de85d26b937d84d228aa7`. CI has not run on it.
 - **`od_load_slot()`** with its UBI reads runs in the sandbox on modelled NAND ([section 6.2](#62-od_load_slot-on-modelled-nand)).
 - **Not verified:** `od_load_slot()` on the real NAND driver; the confirmation on the target, where a failed fixup must end in a reset; the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
 
@@ -595,6 +596,33 @@ OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs OPENDO
 ```
 
 It clones the commit that is checked out, builds U-Boot from the sources in the cache and runs `test-sandbox-run.sh`, `test-fit-signatures.sh`, `test-sign-key.sh`, `test-cannoli-fit.sh` with `BOUND_DIR`, `test-linux-fit-signatures.sh` and `test-load-slot.sh` with all its optional inputs. The container has no network, one CPU and `nice` 19. The throwaway key is made on a tmpfs of the container and goes with it. WORK must be new and outside the repository; the logs are in `WORK/log`. The variables are optional.
+
+**Results** (2026-12-19, home server, x86-64 container, one CPU, no network, a new throwaway key per run):
+
+| Test | `690cab0`, before section 6.3 | `04ece92` |
+|---|---|---|
+| `test-sandbox-run.sh` | did not exist | 39 of 39 |
+| `test-fit-signatures.sh` | 102 of 102 | 115 of 115 |
+| `test-sign-key.sh` | not in the run | 143 of 143 |
+| `test-cannoli-fit.sh` with `BOUND_DIR` | 211 passed, 22 failed | 239 of 239 |
+| `test-linux-fit-signatures.sh` | stopped after 226 passed, 2 failed | 261 of 261 |
+| `test-load-slot.sh` | not reached | 246 passed, 1 failed |
+
+The failure at `04ece92` was the test's own: it expected one load of a slot in a case that loads two. `7f03a1a` corrects only that check, and only `test-load-slot.sh` ran again, on the same build with a 15-configuration FIT signed anew: 247 of 247, none skipped. So no single run of the whole script has passed from start to end.
+
+The signed trios, in 53 dynamic LEBs of 258,048 B:
+
+| Trio | Signed FIT | Left to 12,697,600 B (package) | Left to 13,676,544 B (loader) |
+|---|---|---|---|
+| `uboot` build | 11,361,294 B | 1,336,306 B | 2,315,250 B |
+| `f9d9bca` | 11,295,758 B | 1,401,842 B | 2,380,786 B |
+
+Both boot from `boot_a` and from `boot_b` up to the jump, each signer's refusal of a wrong system holds, and the reader returns the FIT's SHA-256 and the system's.
+
+The deployed #22 FIT (`0279cfc3…`), three separate statements:
+- development DTB: it boots from both slots in the sandbox, up to the jump, with its own SHA-256 in `/chosen`;
+- production DTB: refused in both slots, because it is unsigned, and nothing boots;
+- hardware: not measured here.
 
 ## 7. Taken from WallView, and what differs
 
