@@ -44,7 +44,7 @@ pub mod speech;
 #[path = "../../../agent/src/wav.rs"]
 pub mod wav;
 
-use alsa::{AlsaSink, Fault, Pcm, Report, Reported};
+use alsa::{AlsaSink, Fault, Pcm, Report, Reported, State};
 use announce::Player;
 use http_source::{Limits, Origin};
 use loopback::{BUFFER, CANCEL, Device};
@@ -71,6 +71,8 @@ pub const MIN_BYTES: usize = 48_000;
 pub const MAX_BYTES: usize = 288_000;
 const CHUNK: usize = 16_384;
 const STOP_AFTER: u64 = 9_600;
+const EIO: i32 = 5;
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 const INPUT_LIMIT: Duration = Duration::from_secs(10);
 const ACCEPT_LIMIT: Duration = Duration::from_secs(5);
 const SERVER_IO: Duration = Duration::from_secs(5);
@@ -87,6 +89,7 @@ const MALFORMED: [u8; 64] = [0x55; 64];
 pub enum Mode {
     Play,
     Stop,
+    HaltFault,
     Malformed,
     Truncated,
     CueDelay,
@@ -98,6 +101,7 @@ impl Mode {
         match name {
             "play" => Some(Self::Play),
             "stop" => Some(Self::Stop),
+            "halt-fault" => Some(Self::HaltFault),
             "malformed" => Some(Self::Malformed),
             "truncated" => Some(Self::Truncated),
             "cue-delay" => Some(Self::CueDelay),
@@ -110,6 +114,7 @@ impl Mode {
         match self {
             Self::Play => "play",
             Self::Stop => "stop",
+            Self::HaltFault => "halt-fault",
             Self::Malformed => "malformed",
             Self::Truncated => "truncated",
             Self::CueDelay => "cue-delay",
@@ -232,6 +237,63 @@ impl<S: Sink> Sink for Probe<S> {
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
+}
+
+struct Inject<P> {
+    inner: P,
+    armed: bool,
+    injected: Arc<AtomicU64>,
+}
+
+impl<P: Pcm> Pcm for Inject<P> {
+    fn prepare(&mut self) -> Result<(), i32> {
+        self.inner.prepare()
+    }
+
+    fn write(&mut self, pcm: &[u8]) -> Result<usize, i32> {
+        self.inner.write(pcm)
+    }
+
+    fn wait(&mut self, limit: Duration) -> Result<bool, i32> {
+        self.inner.wait(limit)
+    }
+
+    fn queued(&mut self) -> Result<u64, i32> {
+        self.inner.queued()
+    }
+
+    fn state(&mut self) -> State {
+        self.inner.state()
+    }
+
+    fn drain(&mut self) -> Result<(), i32> {
+        self.inner.drain()
+    }
+
+    fn halt(&mut self) -> Result<(), i32> {
+        self.inner.halt()?;
+        if self.armed && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn now(&mut self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&mut self, span: Duration) {
+        self.inner.sleep(span);
+    }
+}
+
+#[derive(Default)]
+struct HaltProbe {
+    injected: u64,
+    healthy_quiet: Option<bool>,
+    refused: Option<String>,
+    healthy_after: Option<bool>,
+    shutdown: Duration,
 }
 
 #[derive(Default)]
@@ -438,8 +500,15 @@ fn exchange(
     sent
 }
 
-fn answer(listener: TcpListener, replies: &[Reply], later: Duration, done: &AtomicBool) -> Served {
+fn answer(
+    listener: TcpListener,
+    replies: &[Reply],
+    later: Duration,
+    done: &AtomicBool,
+    watch: bool,
+) -> Served {
     let mut served = Served::default();
+    let mut complete = true;
     for (index, reply) in replies.iter().enumerate() {
         let limit = if index == 0 {
             ACCEPT_LIMIT
@@ -447,10 +516,19 @@ fn answer(listener: TcpListener, replies: &[Reply], later: Duration, done: &Atom
             ACCEPT_LIMIT + later
         };
         if !exchange(&listener, reply, limit, done, &mut served) {
-            return served;
+            complete = false;
+            break;
         }
     }
-    served.complete = true;
+    served.complete = complete;
+    if watch {
+        while !done.load(Ordering::SeqCst) {
+            if listener.accept().is_ok() {
+                served.requests += 1;
+            }
+            thread::sleep(TICK);
+        }
+    }
     served
 }
 
@@ -477,9 +555,10 @@ fn serve(
         })
         .collect();
     let later = audio_time(pcm.len());
+    let watch = mode == Mode::HaltFault;
     let handle = thread::Builder::new()
         .name("lab-server".into())
-        .spawn(move || answer(listener, &replies, later, &done))
+        .spawn(move || answer(listener, &replies, later, &done, watch))
         .map_err(|error| format!("cannot start the lab server: {error}"))?;
     Ok((addr, handle))
 }
@@ -522,10 +601,27 @@ struct Observed {
     segments: Vec<u64>,
     ticket: Option<bool>,
     woken: bool,
+    halt_probe: HaltProbe,
 }
 
 impl Observed {
     fn counts(&self) -> String {
+        let mut text = self.base_counts();
+        if self.mode == Mode::HaltFault {
+            let probe = &self.halt_probe;
+            text.push_str(&format!(
+                " injected={} healthy_at_quiet={:?} refused={:?} healthy_after={:?} shutdown_ms={}",
+                probe.injected,
+                probe.healthy_quiet,
+                probe.refused,
+                probe.healthy_after,
+                probe.shutdown.as_millis(),
+            ));
+        }
+        text
+    }
+
+    fn base_counts(&self) -> String {
         format!(
             "mode={} bytes_in={} frames_in={} frames_out={} begins={} drains={} drain_failures={} discards={} write_failures={} stopped_at={:?} served_bytes={} fault={:?} halt={:?} errno={:?} requests={} segments={:?} ticket={:?}",
             self.mode.name(),
@@ -558,9 +654,14 @@ impl Observed {
         let input = (self.bytes / 2) as u64;
         expect(!self.cancelled, "cancelled by a signal");
         expect(!self.timed_out, "the run timed out");
-        expect(self.closed, "the player did not close cleanly");
+        let halt_fault = self.mode == Mode::HaltFault;
+        if halt_fault {
+            expect(!self.closed, "the player reported a clean close");
+        } else {
+            expect(self.closed, "the player did not close cleanly");
+            expect(self.report.halt.is_none(), "the halt failed");
+        }
         expect(self.released, "the PCM was not released");
-        expect(self.report.halt.is_none(), "the halt failed");
         expect(self.errno.is_none(), "an ALSA call failed");
         expect(
             self.served.requests == self.mode.requests(),
@@ -595,6 +696,39 @@ impl Observed {
                     "too few frames before the stop",
                 );
                 expect(self.frames_out < 2 * input, "the stream ran to its end");
+            }
+            Mode::HaltFault => {
+                let probe = &self.halt_probe;
+                expect(self.stopped.is_some(), "the stop never fired");
+                expect(probe.injected == 1, "the halt fault was not injected once");
+                expect(self.report.halt == Some(EIO), "the halt did not report EIO");
+                expect(
+                    matches!(self.report.fault, Some(Fault::Cancelled | Fault::Halt(EIO))),
+                    "the sink reported an unexpected fault",
+                );
+                expect(self.begins == 1, "the stream did not begin once");
+                expect(self.discards >= 1, "the audio was not discarded");
+                expect(
+                    self.frames_out >= STOP_AFTER,
+                    "too few frames before the stop",
+                );
+                expect(self.frames_out < 2 * input, "the stream ran to its end");
+                expect(
+                    probe.healthy_quiet == Some(false),
+                    "the player was healthy once quiet",
+                );
+                expect(
+                    probe.refused.as_deref() == Some("the output failed"),
+                    "a further play was not refused as a failed output",
+                );
+                expect(
+                    probe.healthy_after == Some(false),
+                    "the player recovered after the failure",
+                );
+                expect(
+                    probe.shutdown < SHUTDOWN_LIMIT,
+                    "the shutdown was not bounded",
+                );
             }
             Mode::Malformed => {
                 expect(self.report.fault.is_none(), "the sink reported a fault");
@@ -694,8 +828,13 @@ pub fn session<P: Pcm + Send + 'static>(
     let released = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let (addr, server) = serve(mode, input, Arc::clone(&done))?;
+    let injected = Arc::new(AtomicU64::new(0));
     let source = match open(Arc::clone(&frames), Arc::clone(&errno)) {
-        Ok(pcm) => pcm,
+        Ok(pcm) => Inject {
+            inner: pcm,
+            armed: mode == Mode::HaltFault,
+            injected: Arc::clone(&injected),
+        },
         Err(error) => {
             done.store(true, Ordering::SeqCst);
             let _ = server.join();
@@ -737,6 +876,7 @@ pub fn session<P: Pcm + Send + 'static>(
         _ => player.play(&url, Order::now()),
     };
     let (mut stopped, mut timed_out, mut cancelled) = (None, false, false);
+    let mut probe = HaltProbe::default();
     if started.is_ok() {
         let end = Instant::now() + mode.budget(audio_time(input.len())) + RUN_SLACK;
         while !player.quiet() {
@@ -751,15 +891,25 @@ pub fn session<P: Pcm + Send + 'static>(
                 break;
             }
             let out = frames.load(Ordering::SeqCst);
-            if mode == Mode::Stop && stopped.is_none() && out >= STOP_AFTER {
+            if matches!(mode, Mode::Stop | Mode::HaltFault)
+                && stopped.is_none()
+                && out >= STOP_AFTER
+            {
                 stopped = Some(out);
                 player.stop();
             }
             thread::sleep(TICK);
         }
     }
+    if mode == Mode::HaltFault && started.is_ok() {
+        probe.healthy_quiet = Some(player.healthy());
+        probe.refused = player.play(&url, Order::now()).err();
+        probe.healthy_after = Some(player.healthy());
+    }
+    let shutdown_start = Instant::now();
     player.close();
-    let closed = player.wait_closed(Instant::now() + QUIET_LIMIT);
+    let closed = player.wait_closed(shutdown_start + QUIET_LIMIT);
+    probe.shutdown = shutdown_start.elapsed();
     drop(player);
     let released = until(RELEASE_LIMIT, || released.load(Ordering::SeqCst));
     if mode == Mode::PairDelay {
@@ -768,6 +918,7 @@ pub fn session<P: Pcm + Send + 'static>(
     let woken = wake.read(&mut [0u8; 8]).is_ok_and(|count| count == 1);
     done.store(true, Ordering::SeqCst);
     let served = server.join().unwrap_or_default();
+    probe.injected = injected.load(Ordering::SeqCst);
     started.map_err(|error| format!("the player refused the source: {error}"))?;
     let observed = Observed {
         mode,
@@ -790,6 +941,7 @@ pub fn session<P: Pcm + Send + 'static>(
         segments: stats.segments(),
         ticket: ticket.played(),
         woken,
+        halt_probe: probe,
     };
     let faults = observed.faults();
     if faults.is_empty() {

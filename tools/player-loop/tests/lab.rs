@@ -25,6 +25,8 @@ struct Fake {
     state: State,
     base: Instant,
     fail_after: Option<u64>,
+    halt_error: Option<i32>,
+    halts: Arc<AtomicU64>,
 }
 
 impl Pcm for Fake {
@@ -66,6 +68,10 @@ impl Pcm for Fake {
     }
 
     fn halt(&mut self) -> Result<(), i32> {
+        self.halts.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = self.halt_error {
+            return Err(code);
+        }
         self.state = State::Setup;
         Ok(())
     }
@@ -85,7 +91,14 @@ fn tone(seconds: usize) -> Vec<u8> {
         .collect()
 }
 
-fn run_fake(mode: Mode, seconds: usize, fail_after: Option<u64>) -> Result<String, String> {
+fn run_halting(
+    mode: Mode,
+    seconds: usize,
+    fail_after: Option<u64>,
+    halt_error: Option<i32>,
+    halts: &Arc<AtomicU64>,
+) -> Result<String, String> {
+    let halts = Arc::clone(halts);
     session(mode, &tone(seconds), |frames, errno| {
         Ok(Fake {
             frames,
@@ -93,8 +106,14 @@ fn run_fake(mode: Mode, seconds: usize, fail_after: Option<u64>) -> Result<Strin
             state: State::Setup,
             base: Instant::now(),
             fail_after,
+            halt_error,
+            halts,
         })
     })
+}
+
+fn run_fake(mode: Mode, seconds: usize, fail_after: Option<u64>) -> Result<String, String> {
+    run_halting(mode, seconds, fail_after, None, &Arc::default())
 }
 
 #[test]
@@ -318,4 +337,68 @@ fn opening_the_device_checks_the_loopback_identity_first() {
     assert_eq!(error, "ALSA_CONFIG_PATH is set");
     assert_eq!(*errno.lock().unwrap(), None);
     println!("guard refused: {error}");
+}
+
+#[test]
+fn a_halt_fault_is_the_only_halt_failure_that_succeeds() {
+    let halts = Arc::new(AtomicU64::new(0));
+    let counts = run_halting(Mode::HaltFault, 2, None, None, &halts).unwrap();
+    assert!(counts.contains("mode=halt-fault"), "{counts}");
+    assert!(counts.contains("halt=Some(5)"), "{counts}");
+    assert!(counts.contains("errno=None"), "{counts}");
+    assert!(counts.contains("requests=1"), "{counts}");
+    assert!(counts.contains("begins=1"), "{counts}");
+    assert!(counts.contains("injected=1"), "{counts}");
+    assert!(counts.contains("healthy_at_quiet=Some(false)"), "{counts}");
+    assert!(
+        counts.contains("refused=Some(\"the output failed\")"),
+        "{counts}"
+    );
+    assert!(counts.contains("healthy_after=Some(false)"), "{counts}");
+    assert_eq!(halts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_halt_that_really_fails_is_not_the_expected_halt_fault() {
+    let halts = Arc::new(AtomicU64::new(0));
+    let error = run_halting(Mode::HaltFault, 2, None, Some(5), &halts).unwrap_err();
+    assert!(
+        error.contains("the halt fault was not injected once"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_device_error_is_never_the_expected_halt_fault() {
+    let error = run_fake(Mode::HaltFault, 1, Some(2_000)).unwrap_err();
+    assert!(error.contains("errno=Some(5)"), "{error}");
+}
+
+#[test]
+fn the_other_modes_still_fail_on_a_halt_error() {
+    for mode in [Mode::Stop, Mode::Play] {
+        let halts = Arc::new(AtomicU64::new(0));
+        let result = run_halting(mode, 2, Some(20_000), Some(5), &halts);
+        let error = result.unwrap_err();
+        assert!(error.contains("the halt failed"), "{error}");
+    }
+}
+
+#[test]
+fn the_other_modes_never_inject_a_halt_fault() {
+    for mode in [Mode::Play, Mode::Stop, Mode::Truncated, Mode::Malformed] {
+        let halts = Arc::new(AtomicU64::new(0));
+        let counts = run_halting(mode, 2, None, None, &halts).unwrap();
+        assert!(counts.contains("halt=None"), "{counts}");
+        assert!(!counts.contains("injected="), "{counts}");
+    }
+}
+
+#[test]
+fn the_halt_fault_mode_has_a_fixed_name() {
+    assert_eq!(Mode::HaltFault.name(), "halt-fault");
+    assert_eq!(Mode::parse("halt-fault"), Some(Mode::HaltFault));
+    for name in ["halt_fault", "halt", "halt-fault ", "Halt-Fault"] {
+        assert_eq!(Mode::parse(name), None, "{name}");
+    }
 }
