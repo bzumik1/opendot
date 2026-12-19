@@ -89,6 +89,9 @@ done
 
 REAL_SQFS=$PAIR/system-cannoli-base.sqfs REAL_MANIFEST=$PAIR/system-cannoli-base.manifest IDENTITY_RUNS=$WORK/runs \
 	sh "$ROOT/tools/test-rootfs-binding.sh" identity >&2 || fail "stage1 did not behave as expected"
+for run in $RUNS; do
+	[ -s "$WORK/runs/$run/running-system" ] || fail "the stage1 of this build left no running-system for $run"
+done
 
 {
 	echo "stage1-init $init"

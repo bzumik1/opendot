@@ -1,0 +1,259 @@
+stage1-init d69a1bf6fbc9c2367bce3a25e7aea3e31e77006acdd066081caf810e3837148c
+pair-init d69a1bf6fbc9c2367bce3a25e7aea3e31e77006acdd066081caf810e3837148c
+pair-image 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+pair-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+pair-manifest format 1
+pair-manifest slot-policy uboot
+pair-manifest bytes 6606848
+pair-manifest sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+rec-a 4f4442520100400005000000000703000000000000000000ea0dd9a8afd3a9c2ea0dd9a8afd3a9c20000000000000000000000000000000000000000b07973ff
+rec-b 4f4442520100400006000000010703000000000000000000ea0dd9a8afd3a9c2ea0dd9a8afd3a9c200000000000000000000000000000000000000007b919778
+
+run normal-a
+handed-dtb 0ea686740520bfc2dcad3ec64c8c015c6f4213f2f492eabab468c91ecca4624f
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 6e6f726d616c00
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id cf23bbe1-0ed5-95bc-a89b-5fc2dc64eb68
+running-system format 1
+running-system boot-id cf23bbe1-0ed5-95bc-a89b-5fc2dc64eb68
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run trial-b
+handed-dtb a4a432e01a22433203aa6b480b838b93fc2718d136e9229b2021a660eb8baa0a
+fit b.itb 11295758 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000001
+chosen opendot,boot-reason 747269616c00
+chosen opendot,slot 6200
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 6227bd97-e975-6b54-ea74-da3c846df7a4
+running-system format 1
+running-system boot-id 6227bd97-e975-6b54-ea74-da3c846df7a4
+running-system slot b
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run normal-b
+handed-dtb 9417d57e2241551418a8e93dc389d5eb0303c567eb247c3b74b54e60a8e97cb6
+fit b.itb 11295758 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000006
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 6e6f726d616c00
+chosen opendot,slot 6200
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id ae1a2849-bf34-4a1d-ad66-318f3aa109a0
+running-system format 1
+running-system boot-id ae1a2849-bf34-4a1d-ad66-318f3aa109a0
+running-system slot b
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run trial-failed-a
+handed-dtb fe5d90c909b43747b08e53fb5c6ac5f61b6415183fe590a8712a9b7546711683
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 747269616c2d6661696c656400
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 0bee4f8d-1364-bd7b-d405-55a0ddd0a591
+running-system format 1
+running-system boot-id 0bee4f8d-1364-bd7b-d405-55a0ddd0a591
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run trial-load-failed-a
+handed-dtb 58930f302aeb9fa44e821b673a38e2dec095d43ddde5b2417ffa04720d41d973
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 747269616c2d6c6f61642d6661696c656400
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 354e88b9-7c97-c2b9-4f50-ee804e0b4d7e
+running-system format 1
+running-system boot-id 354e88b9-7c97-c2b9-4f50-ee804e0b4d7e
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run fallback-a
+handed-dtb 341d6b399ef6b88bc8915e314302d4098e4cc378df7124420623f7373d467c8e
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000006
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 66616c6c6261636b00
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id a43632fd-5e25-057f-f9c3-355b3dc32485
+running-system format 1
+running-system boot-id a43632fd-5e25-057f-f9c3-355b3dc32485
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run fallback-b
+handed-dtb 51844c7239cde087129a300580deaa0a0ba9fbb4dc7a7a4182851a4a3a32268a
+fit b.itb 11295758 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 66616c6c6261636b00
+chosen opendot,slot 6200
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id ad10f93d-1c3b-52b5-7645-8c7c76d1776e
+running-system format 1
+running-system boot-id ad10f93d-1c3b-52b5-7645-8c7c76d1776e
+running-system slot b
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run manual-a
+handed-dtb a5bc6b75995690c94fd5b010f99921c44d4475795595afd630d54abf5514261e
+one-build no
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 6e6f726d616c00
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id ff32bef4-6635-6e5b-2426-7a266934fb70
+running-system format 1
+running-system boot-id ff32bef4-6635-6e5b-2426-7a266934fb70
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run fallback-b-after-failures
+handed-dtb 93440eca682102b0cada3944ebce9b5b2a497160a4d450ea645dde9c71ca19d7
+fit b.itb 11295758 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000005
+chosen opendot,fail-count 00000003
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 66616c6c6261636b00
+chosen opendot,slot 6200
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 2b09affd-2b53-53c7-c02e-aaa03491dca4
+running-system format 1
+running-system boot-id 2b09affd-2b53-53c7-c02e-aaa03491dca4
+running-system slot b
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run no-record-a
+handed-dtb 9ad9a97c3f4960d56f2aae622062bcb46728d96ac161eaae5017fb9f7044d1ea
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000000
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 6e6f2d7265636f726400
+chosen opendot,slot 6100
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 07748042-9519-0bde-eb87-6f35a60d2214
+running-system format 1
+running-system boot-id 07748042-9519-0bde-eb87-6f35a60d2214
+running-system slot a
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb
+
+run replaced-b
+handed-dtb a860ffca5f5163e49a27e48b60fb2b6b3cb524248e9bdb53200f1f14a925dd9b
+fit a.itb 11295758 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+fit-kernel 11251720 2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f
+fit-dtb 24009 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+one-build yes
+chosen opendot,fit-sha256 f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647
+chosen opendot,uboot 323032362e31302d30303030312d6766313131613632633666393200
+chosen opendot,record-seq 00000006
+chosen opendot,fail-count 00000000
+chosen opendot,trial 00000000
+chosen opendot,boot-reason 6e6f726d616c00
+chosen opendot,slot 6200
+chosen opendot,cntfrq 00c65d40
+chosen opendot,el 00000001
+boot-id 57ddbd5e-cad4-3b0e-027c-b2e55031afb5
+running-system format 1
+running-system boot-id 57ddbd5e-cad4-3b0e-027c-b2e55031afb5
+running-system slot b
+running-system slot-policy uboot
+running-system bytes 6606848
+running-system sha256 ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb

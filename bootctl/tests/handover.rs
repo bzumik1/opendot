@@ -19,18 +19,32 @@ use common::{
     boot_id, confirm_by_hand, controller_key, device_key, health, hex, info, record as slot_record,
 };
 
-const FIXTURE: &str = include_str!("data/handover-63a902e-f9d9bca.txt");
+const FIXTURE: &str = include_str!("data/handover.txt");
 
-const NORMAL_A: &str = "77.boot";
-const NORMAL_B: &str = "78.boot";
-const FALLBACK_B: &str = "79.boot";
-const FALLBACK_A: &str = "80.boot";
-const TRIAL_B: &str = "84.boot";
-const TRIAL_NOT_LOADED_A: &str = "85.boot";
-const FALLBACK_B_AFTER_FAILURES: &str = "89.boot";
-const NO_RECORD_A: &str = "92.boot";
-const OTHER_FITS: [&str; 3] = ["97.boot", "99.boot", "111.boot"];
-const MANUAL: &str = "105.manual";
+const NORMAL_A: &str = "normal-a";
+const TRIAL_B: &str = "trial-b";
+const NORMAL_B: &str = "normal-b";
+const TRIAL_FAILED_A: &str = "trial-failed-a";
+const TRIAL_NOT_LOADED_A: &str = "trial-load-failed-a";
+const FALLBACK_A: &str = "fallback-a";
+const FALLBACK_B: &str = "fallback-b";
+const MANUAL: &str = "manual-a";
+const FALLBACK_B_AFTER_FAILURES: &str = "fallback-b-after-failures";
+const NO_RECORD_A: &str = "no-record-a";
+const REPLACED_B: &str = "replaced-b";
+const RUNS: [&str; 11] = [
+    NORMAL_A,
+    TRIAL_B,
+    NORMAL_B,
+    TRIAL_FAILED_A,
+    TRIAL_NOT_LOADED_A,
+    FALLBACK_A,
+    FALLBACK_B,
+    MANUAL,
+    FALLBACK_B_AFTER_FAILURES,
+    NO_RECORD_A,
+    REPLACED_B,
+];
 
 const FIT: &str = "opendot,fit-sha256";
 
@@ -310,25 +324,43 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 #[test]
-fn the_fixture_does_not_claim_to_be_one_build() {
+fn the_fixture_is_one_build_with_two_fits() {
     let inputs = inputs();
-    let same_stage1 = value(inputs, "stage1-init") == value(inputs, "pair-init");
-    assert!(!same_stage1);
-    let mut kernels = 0;
-    let mut dtbs = 0;
+    assert_eq!(value(inputs, "stage1-init"), value(inputs, "pair-init"));
+    assert_eq!(
+        runs().map(|r| value(r, "run")).collect::<Vec<_>>(),
+        RUNS.to_vec()
+    );
     for run in runs() {
-        let kernel = values(run, "fit-kernel") == [value(inputs, "pair-image")];
-        let dtb = values(run, "fit-dtb") == [value(inputs, "pair-dtb")];
-        kernels += u32::from(kernel);
-        dtbs += u32::from(dtb);
-        let one = if kernel && dtb && same_stage1 {
-            "yes"
-        } else {
-            "no"
-        };
-        assert_eq!(value(run, "one-build"), one);
+        if value(run, "run") == MANUAL {
+            assert!(values(run, "fit").is_empty());
+            assert_eq!(value(run, "one-build"), "no");
+            continue;
+        }
+        assert_eq!(value(run, "fit-kernel"), value(inputs, "pair-image"));
+        assert_eq!(value(run, "fit-dtb"), value(inputs, "pair-dtb"));
+        assert_eq!(value(run, "one-build"), "yes");
     }
-    assert_eq!((kernels, dtbs), (0, 2));
+    let (a, b) = (fit_of(NORMAL_A), fit_of(TRIAL_B));
+    assert_ne!(a, b);
+    for (run, fit) in [
+        (NORMAL_B, b),
+        (TRIAL_FAILED_A, a),
+        (TRIAL_NOT_LOADED_A, a),
+        (FALLBACK_A, a),
+        (FALLBACK_B, b),
+        (FALLBACK_B_AFTER_FAILURES, b),
+        (NO_RECORD_A, a),
+        (REPLACED_B, a),
+    ] {
+        assert_eq!(fit_of(run), fit, "{run}");
+    }
+    let build = system().build_id();
+    for name in ["rec-a", "rec-b"] {
+        let rec = exported_record(name);
+        assert_eq!(rec.build_id, [build; 2]);
+        assert!(rec.is_bootable(Slot::A) && rec.is_bootable(Slot::B));
+    }
 }
 
 #[test]
@@ -351,7 +383,7 @@ fn every_export_with_a_fit_hash_gives_the_identity_of_that_fit() {
         assert_eq!(running.build().system, system());
         seen += 1;
     }
-    assert_eq!(seen, 14);
+    assert_eq!(seen, RUNS.len() - 1);
 }
 
 #[test]
@@ -369,6 +401,8 @@ fn the_exports_are_the_boots_the_scenarios_take_them_for() {
         (FALLBACK_B, boot(Slot::B, BootReason::Fallback, 0, 5)),
         (FALLBACK_A, boot(Slot::A, BootReason::Fallback, 0, 6)),
         (TRIAL_B, boot(Slot::B, BootReason::Trial, 0, 5)),
+        (TRIAL_FAILED_A, boot(Slot::A, BootReason::TrialFailed, 0, 5)),
+        (REPLACED_B, boot(Slot::B, BootReason::Normal, 0, 6)),
         (
             TRIAL_NOT_LOADED_A,
             boot(Slot::A, BootReason::TrialLoadFailed, 0, 5),
@@ -390,8 +424,20 @@ fn a_trial_is_confirmed_once_and_committed() {
     let now = Instant::now();
     let same_boot_decision = |ours: Record, theirs: Record| {
         assert_eq!(
-            (ours.seq, ours.active, ours.flags, ours.max_fail),
-            (theirs.seq, theirs.active, theirs.flags, theirs.max_fail)
+            (
+                ours.seq,
+                ours.active,
+                ours.flags,
+                ours.max_fail,
+                ours.build_id
+            ),
+            (
+                theirs.seq,
+                theirs.active,
+                theirs.flags,
+                theirs.max_fail,
+                theirs.build_id
+            )
         );
     };
     same_boot_decision(unit.record(), exported_record("rec-a"));
@@ -486,21 +532,47 @@ fn a_fallback_after_the_commit_fails_the_build_and_is_adopted_by_hand() {
 }
 
 #[test]
-fn a_trial_that_did_not_load_commits_nothing() {
-    let mut unit = Unit::installed("not-loaded");
-    let before = unit.state();
-    let now = Instant::now();
-    let running = unit.boots(TRIAL_NOT_LOADED_A);
-    assert!(matches!(unit.report(&running, now), Ok(Reply::Failed)));
-    assert_eq!(unit.outcome(), Outcome::Failed);
-    let remote = unit.confirmed_by_a_faulty_controller(&running, now);
-    assert_eq!(
-        refused(unit.commit(&running, &proof(&running, remote), now)),
-        Refusal::NotAnUpdateTrial
-    );
-    assert_eq!(unit.state(), before);
-    let lease = txn::begin_update(&mut unit.store, running.boot(), Slot::B).unwrap();
-    assert_eq!(lease.slot(), Slot::B);
+fn a_trial_that_reset_or_did_not_load_commits_nothing() {
+    for run in [TRIAL_FAILED_A, TRIAL_NOT_LOADED_A] {
+        let mut unit = Unit::installed(run);
+        let before = unit.state();
+        let now = Instant::now();
+        let running = unit.boots(run);
+        assert_eq!(*running.build(), build_of(NORMAL_A));
+        assert!(matches!(unit.report(&running, now), Ok(Reply::Failed)));
+        assert_eq!(unit.outcome(), Outcome::Failed);
+        let remote = unit.confirmed_by_a_faulty_controller(&running, now);
+        assert_eq!(
+            refused(unit.commit(&running, &proof(&running, remote), now)),
+            Refusal::NotAnUpdateTrial
+        );
+        assert_eq!(unit.state(), before);
+        let order = unit.order;
+        assert!(matches!(
+            unit.control.begin(&order),
+            Err(ControlError::BuildFailed)
+        ));
+        let lease = txn::begin_update(&mut unit.store, running.boot(), Slot::B).unwrap();
+        assert_eq!(lease.slot(), Slot::B);
+    }
+}
+
+#[test]
+fn a_confirmation_of_the_trial_is_worth_nothing_after_its_reset() {
+    for run in [TRIAL_FAILED_A, FALLBACK_B, REPLACED_B] {
+        let mut unit = Unit::installed("reset");
+        let before = unit.state();
+        let now = Instant::now();
+        let trial = unit.boots(TRIAL_B);
+        let remote = unit.confirmed(&trial, now);
+        let running = unit.boots(run);
+        let proof = proof(&running, remote);
+        assert_eq!(
+            refused(unit.commit(&running, &proof, now)),
+            Refusal::NotAnUpdateTrial
+        );
+        assert_eq!(unit.state(), before);
+    }
 }
 
 #[test]
@@ -527,10 +599,11 @@ fn the_right_build_in_a_fallback_is_not_a_trial() {
 #[test]
 fn another_fit_or_system_in_the_trial_is_not_confirmed() {
     let trial = Boot::of(TRIAL_B);
-    let mut swaps: Vec<Boot> = OTHER_FITS
+    let mut one_bit = fit_of(TRIAL_B);
+    one_bit[31] ^= 1;
+    let mut swaps: Vec<Boot> = [fit_of(NORMAL_A), one_bit]
         .into_iter()
-        .chain([NORMAL_A])
-        .map(|run| trial.clone().with(FIT, &fit_of(run)))
+        .map(|fit| trial.clone().with(FIT, &fit))
         .collect();
     swaps.push(trial.clone().with_system(&other_system()));
     swaps.push(trial.clone().with_system(&SystemId {
@@ -557,17 +630,15 @@ fn another_fit_or_system_in_the_trial_is_not_confirmed() {
 
 #[test]
 fn another_fit_in_the_committed_slot_is_noticed() {
-    for run in OTHER_FITS {
-        let mut unit = Unit::committed("replaced");
-        let now = Instant::now();
-        let running = unit.boots(run);
-        assert_eq!(running.boot(), &info(Slot::B, BootReason::Normal, 6));
-        assert_eq!(running.build().system, unit.order.build.system);
-        assert!(matches!(
-            unit.report(&running, now),
-            Err(ControlError::Mismatch(Item::Build))
-        ));
-    }
+    let mut unit = Unit::committed("replaced");
+    let now = Instant::now();
+    let running = unit.boots(REPLACED_B);
+    assert_eq!(running.boot(), &info(Slot::B, BootReason::Normal, 6));
+    assert_eq!(running.build().system, unit.order.build.system);
+    assert!(matches!(
+        unit.report(&running, now),
+        Err(ControlError::Mismatch(Item::Build))
+    ));
 }
 
 #[test]
