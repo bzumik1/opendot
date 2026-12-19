@@ -120,6 +120,7 @@ case "$*" in
 	mkdir -p /mnt/data/techo5-linux
 	echo network > /mnt/data/techo5-linux/wpa_supplicant.conf
 	echo key > /mnt/data/techo5-linux/authorized_keys
+	[ ! -e /nand/at_userdata ] || . /nand/at_userdata
 	;;
 "--move "*)
 	[ ! -e "/nand/stuck${2}" ] || exit 1
@@ -345,6 +346,58 @@ run_tree() {
 	cat "$run/boot-id" > "$T/proc/sys/kernel/random/boot_id"
 }
 
+API_MARK=opendot-synthetic-fixture-not-a-secret
+
+api_key_case() {
+	case_tree "$1" 1
+	printf '%s\n\000\377 tail, no newline' "$API_MARK" > "$T/nand/api.fixture"
+	printf '%s\n' "$3" > "$T/nand/at_userdata"
+	[ "$1" = a ] && vol=4 || vol=5
+	boots "$2" "$vol"
+}
+
+api_key_imported() {
+	got=$T/newroot/etc/opendot/api.key
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$T/nand/api.fixture" && [ "$(stat -c %a "$got")" = 600 ]
+	verdict $? "stage 1 imports the API key byte for byte with mode 600, $1"
+	orig=$T/mnt/data/opendot/api.key
+	[ -f "$orig" ] && [ ! -L "$orig" ] && cmp -s "$orig" "$T/nand/api.fixture"
+	verdict $? "the original API key in userdata is unchanged, $1"
+	! grep -qF "$API_MARK" "$T/log" "$T/events" "$T/out"
+	verdict $? "no API key contents reach the log, the events or the output, $1"
+}
+
+api_key_skipped() {
+	[ ! -e "$T/newroot/etc/opendot/api.key" ] && [ ! -L "$T/newroot/etc/opendot/api.key" ]
+	verdict $? "no API key is imported: $1"
+	! grep -qF "$API_MARK" "$T/log" "$T/events" "$T/out"
+	verdict $? "no API key contents reach the log, the events or the output: $1"
+}
+
+api_key_tests() {
+	put='mkdir -p /mnt/data/opendot; cat /nand/api.fixture > /mnt/data/opendot/api.key'
+	for slot in a b; do
+		api_key_case "$slot" "slot $slot with an API key in userdata" "$put; chmod 644 /mnt/data/opendot/api.key"
+		api_key_imported "slot $slot, source mode 644"
+		api_key_case "$slot" "slot $slot with a private API key in userdata" "$put; chmod 600 /mnt/data/opendot/api.key"
+		api_key_imported "slot $slot, source mode 600"
+	done
+	api_key_case b "no API key folder" ":"
+	api_key_skipped "no folder"
+	api_key_case b "no API key file" "mkdir -p /mnt/data/opendot"
+	api_key_skipped "no file"
+	api_key_case b "an empty API key" "mkdir -p /mnt/data/opendot; : > /mnt/data/opendot/api.key"
+	api_key_skipped "empty file"
+	api_key_case b "an API key that is a link" "mkdir -p /mnt/data/opendot; cat /nand/api.fixture > /mnt/data/opendot/real.key; ln -s real.key /mnt/data/opendot/api.key"
+	api_key_skipped "file is a link"
+	api_key_case b "an API key that is a dangling link" "mkdir -p /mnt/data/opendot; ln -s nowhere /mnt/data/opendot/api.key"
+	api_key_skipped "file is a dangling link"
+	api_key_case b "an API key folder that is a link" "mkdir -p /mnt/data/elsewhere; cat /nand/api.fixture > /mnt/data/elsewhere/api.key; ln -s elsewhere /mnt/data/opendot"
+	api_key_skipped "folder is a link"
+	api_key_case b "an API key folder that is a dangling link" "ln -s nowhere /mnt/data/opendot"
+	api_key_skipped "folder is a dangling link"
+}
+
 init_tests() {
 	[ -d "$WORK/base" ] || base_tree
 	case_tree a 0; boots "committed slot a" 4
@@ -366,6 +419,8 @@ init_tests() {
 	case_tree b 1; echo short > "$T/proc/sys/kernel/random/boot_id"; boots "a malformed boot_id" 5; unpublished "a malformed boot_id"
 	case_tree b 1; rm "${CHOSEN:?}/bootargs"; boots "slot b without bootargs" 5
 	case_tree b 1; cat "$WORK/other.sqfs" > "$T/nand/data0_4"; boots "slot b while system_a holds another system" 5
+
+	api_key_tests
 
 	for trial in 0 1; do
 		case_tree b $trial; rm "${CHOSEN:?}/opendot,slot"; refuses "missing slot, trial=$trial" "no /chosen/opendot,slot"
