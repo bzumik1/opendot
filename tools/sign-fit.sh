@@ -7,6 +7,7 @@ usage() {
 	echo "--profile also holds the FIT to the production profile, with the kernel IMAGE and DTB it must carry" >&2
 	echo "and the SquashFS that IMAGE must be bound to, all checked before the key is read;" >&2
 	echo "a key named opendot-release-* signs nothing without it." >&2
+	echo "The decrypted key exists only in memory (Linux memfd, Python 3); where that is not possible nothing is signed." >&2
 	echo "PASS_FILE names a file with the key's passphrase; without it openssl asks." >&2
 	exit 2
 }
@@ -106,14 +107,6 @@ if [ -n "$profile" ]; then
 		fail "$in with $profile_image, $profile_dtb and $profile_system does not fit the profile $profile"
 fi
 
-mkdir "$tmp/keys"
-"$OPENSSL" pkey -in "$keydir/$name.key" ${PASS_FILE:+-passin "file:$PASS_FILE"} -out "$tmp/keys/$name.key"
-"$OPENSSL" pkey -in "$tmp/keys/$name.key" -noout -text | head -1 | grep -q '(4096 bit' ||
-	fail "$keydir/$name.key is not an RSA-4096 key"
-cp "$keydir/$name.crt" "$tmp/keys/$name.crt"
-[ "$("$OPENSSL" pkey -in "$tmp/keys/$name.key" -pubout)" = "$("$OPENSSL" x509 -in "$tmp/keys/$name.crt" -noout -pubkey)" ] ||
-	fail "$name.key and $name.crt do not match"
-
 timestamp=$(fdtget -t u "$fit" / timestamp) || fail "$in has no /timestamp"
 configs=$(fdtget -l "$fit" /configurations) || fail "$in has no /configurations"
 [ -n "$configs" ] || fail "$in has no configuration"
@@ -167,11 +160,10 @@ for conf in $configs; do
 	fdtput -t s "$fit" "$node" sign-images $sign
 done
 
-SOURCE_DATE_EPOCH=$timestamp "$tools/mkimage" -F -k "$tmp/keys" "$fit" >"$tmp/mkimage.log" 2>&1 || {
-	cat "$tmp/mkimage.log" >&2
-	fail "mkimage could not sign $in"
-}
-rm -f "$tmp/keys/$name.key"
+mkdir "$tmp/keys"
+cp "$keydir/$name.crt" "$tmp/keys/$name.crt"
+SOURCE_DATE_EPOCH=$timestamp python3 -I "$repo/tools/sign-with-key.py" "$$" "$OPENSSL" "$tools/mkimage" \
+	"$keydir/$name.key" "$tmp/keys/$name.crt" "$fit" "$tmp/mkimage.log" || exit $?
 bytes=$(wc -c <"$fit" | tr -d ' ')
 [ "$bytes" -le "$MAX_BOOT_A_BYTES" ] ||
 	fail "the signed FIT is $bytes B, over the $MAX_BOOT_A_BYTES B the vendor loader reads from boot_a; $out is not written"

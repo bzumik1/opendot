@@ -81,9 +81,9 @@ tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-a
 
 - `--profile cannoli-612` also holds the FIT to the production profile ([section 3.1](#31-the-production-profile-cannoli-612)), before and after signing. `--image` and `--dtb` name the kernel and DTB it must carry, and `--system` the SquashFS that goes into `system_X` with it. All four files are copied first and checked as copies, and all of it must hold before the key is even read. Without the profile the script signs any FIT that passes the rules below, as the tests need, and says so in its output. A key named `opendot-release-*` signs only with the profile. That rule goes by the name, so it stops a mistake, not someone who renames the key.
 
-- It decrypts the key into a private temporary directory (`umask 077`, removed on exit; mkimage cannot read an encrypted key itself, since it passes the key path as the passphrase), reads the passphrase from `PASS_FILE` or asks.
+- It decrypts the key only into memory, for the time of the signing ([section 3.2](#32-the-decrypted-key)), and reads the passphrase from `PASS_FILE` or asks. The FIT's structure is checked before that, so a FIT that is refused for its form never causes the key to be read.
 - It refuses an output that exists, a FIT that is already signed, a configuration name with `@` (U-Boot refuses them), a configuration without a kernel or with any property other than `description`, `kernel`, `fdt`, `ramdisk` and `loadables`, an image without a SHA-256 hash, a key that is not RSA-4096 and a key that does not match its certificate.
-- It adds `signature-1` (`sha256,rsa4096`, `key-name-hint`, `sign-images` = the configuration's image properties) to every configuration, so every configuration verifies with `fit_check_sign` (all 15 in #9's FIT), although at boot E9 and `bootm` check only the `default` one; then `mkimage -F -k` signs.
+- It adds `signature-1` (`sha256,rsa4096`, `key-name-hint`, `sign-images` = the configuration's image properties) to every configuration, so every configuration verifies with `fit_check_sign` (all 15 in #9's FIT), although at boot E9 and `bootm` check only the `default` one; then `mkimage -F -G` signs.
 - The signature timestamp is the FIT's own `/timestamp` (from `SOURCE_DATE_EPOCH` when #9 built it), and PKCS#1 v1.5 is deterministic, so the same FIT and key always give the same bytes.
 - **Size.** In every mode the signed file itself must be at most 12,697,600 B, the most the stock 8349 loader reads from `boot_a` (#9, `docs/boot-a-check.md`). Signing adds about 17 KB, so `build-fit.sh`'s check of the unsigned file is not enough. The size is measured on the private copy right after `mkimage`, before any output exists.
 - **Input.** It is only read: the script signs a private copy. The `in` line of the report is the SHA-256 of that copy, so of the bytes that were signed.
@@ -93,7 +93,7 @@ tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-a
   3. `ln` gives it the name OUT. That is atomic, and it fails if OUT has appeared meanwhile. Then the temporary name is removed and the directory synced.
 
   On any failure, and on HUP, INT, PIPE and TERM, the temporary files are removed and the exit status is not 0. If only the last sync of the directory fails, OUT is complete and the script still exits with an error. OUT has mode 0600.
-- **What that does not cover.** SIGKILL or a power cut can leave `.sign-fit.*` next to OUT and, worse, the temporary directory with the decrypted key in `TMPDIR`: look for `sign-fit.*` there after such an end. OUT must be on a filesystem with hard links; elsewhere publishing fails and writes nothing.
+- **What that does not cover.** SIGKILL or a power cut can leave `.sign-fit.*` next to OUT and the temporary directory `sign-fit.*` in `TMPDIR`. They hold copies of the FIT, the kernel, the DTB, the system and the certificate, and no key (section 3.2); delete them. OUT must be on a filesystem with hard links; elsewhere publishing fails and writes nothing.
 - Before writing the output it checks every configuration with `fit_check_sign` against a DTB holding only the public key, and requires the `sha256,rsa4096:<name>+` line in its output.
 
 ### 3.1 The production profile cannoli-612
@@ -172,6 +172,31 @@ Limits:
 
 Release flow (taken from WallView, below): CI builds the unsigned FIT and the system, and Jakub signs exactly that FIT on the Mac, checking the SHA-256 of both against the CI run first, with that run's kernel, DTB and SquashFS as `--image`, `--dtb` and `--system`. The signature says who released an image, not what CI built. Running a FIT on any unit is a separate, approved step outside this work (section 5).
 
+### 3.2 The decrypted key
+
+`mkimage` cannot read an encrypted key itself, since it passes the key path as the passphrase. Up to `4581e2b`, `sign-fit.sh` therefore wrote the decrypted key to a file in `TMPDIR`, and SIGKILL or a power cut left it there. Now `tools/sign-with-key.py` (Python 3, no other package) holds it:
+
+1. It makes an anonymous file in memory (`memfd_create`, mode 0600). Such a file has no name in any file system, and the kernel frees it when the last descriptor is closed, however the process ended.
+2. `openssl pkey` writes the decrypted key straight into it. The helper never reads it.
+3. `openssl` checks from it that the key is RSA-4096 and belongs to the certificate. `mkimage -F -G /proc/<helper>/fd/<n>` signs; it opens that path once per configuration.
+4. The helper ends, and the memory with it. The size limit, the signatures and the profile are checked after that, without the key.
+
+`openssl` while it decrypts and the helper are the only processes with a lasting descriptor. `mkimage` runs `sh -c cp ...`; neither that nor any other child of it inherits the key. The helper is killed with `sign-fit.sh`, and `openssl` and `mkimage` with the helper (`PR_SET_PDEATHSIG`). HUP, INT and TERM take effect after the running `openssl` or `mkimage` ends, as before.
+
+**No fallback.** If any of this is missing, the script refuses before it reads the key and writes nothing: another system than Linux, no `memfd_create` (Linux before 3.17, Python before 3.8, a seccomp filter), no `/proc`, or core dumps that cannot be stopped (below). On the Mac, sign inside the Linux build container.
+
+**What this covers, and what not:**
+
+- **Files:** neither the decrypted key nor the passphrase is written to a file, an argument, the environment or the log. The path of the key, `PASS_FILE` and `/proc/<pid>/fd/<n>` are visible as arguments.
+- **Swap is not covered.** The pages of the anonymous file and the heaps of `openssl` and `mkimage` can be swapped out, and stay readable in the swap area after the processes end; hibernation writes them too. Locking the anonymous file would not help the heaps, so the script does not pretend to. Sign on a machine without swap or with encrypted swap. Where Docker can limit memory, `docker run --memory 2g --memory-swap 2g` gives the container no swap; the swap of the host under a virtual machine is a separate matter.
+- **Core dumps** of the helper, `openssl` and `mkimage` are off: their core limit is 1, soft and hard. It must be 1 and not 0, because Linux ignores 0 when `core_pattern` is a pipe (`systemd-coredump`, `apport`) and treats 1 as "no dump" (`fs/coredump.c`); for a core file 1 is too small to write any. A `core_pattern` with a socket (`@`, Linux 6.16) knows no limit, so the script refuses. It also refuses a pipe together with a hard limit of 0, which cannot be raised to 1; start the container with `--ulimit core=1`. Root can change `core_pattern` during the signing, and a kernel crash dump (kdump) or a snapshot of a virtual machine holds all memory.
+- **The same user and root** can read the key while it is in use, through `/proc/<pid>/fd`, `/proc/<pid>/mem` or a debugger. This is protection against leftovers, not against an attacker on the signing machine.
+- **Freed memory** is not overwritten by the script. The kernel clears pages before it gives them to another process, but until then they are in RAM.
+- **The death signal** reaches `mkimage` and `openssl` only, not what they started. Their children hold no key.
+- **The key file itself and `PASS_FILE`** are the caller's. A key stored unencrypted is in a file already.
+
+**The other scripts.** `build-bootloader.sh`, `check-uboot-fit-signature.sh` and `check-cannoli-fit.sh` use only the certificate. `fit-key.sh new` encrypts in `openssl` before it writes. Only `--temporary` writes an unencrypted key, for tests: the test scripts remove theirs on exit, but SIGKILL leaves those throwaway keys in `TMPDIR`.
+
 ## 4. Keys
 
 | Key | Where | Purpose |
@@ -183,7 +208,7 @@ Release flow (taken from WallView, below): CI builds the unsigned FIT and the sy
 - Generate: `tools/fit-key.sh new ~/OpenDot/local/fit-keys opendot-release-1` (asks for the passphrase, or `PASS_FILE`). It writes `NAME.key` (0400) and `NAME.crt`, refuses to overwrite, refuses a directory inside the repository, and prints the modulus fingerprint. The certificate's validity dates mean nothing to U-Boot, which uses only the raw public key.
 - Record the fingerprint here when the first release key is made. Release key fingerprints: none yet.
 - No release key on GitHub, in CI or in any Echo backup. Every agent writes to GitHub as `bzumik1`, so a repository secret would protect nothing against an agent session.
-- The key is used only for `sign-fit.sh`. Its decrypted copy lives only in `sign-fit.sh`'s temporary directory.
+- The key is used only for `sign-fit.sh`. Its decrypted copy lives only in memory while `mkimage` signs (section 3.2).
 
 ## 5. Deployment is out of scope
 
@@ -270,6 +295,8 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 - **The input cache** of section 6.1: what `verify` and `fetch` refuse, on a small manifest of its own.
 
 As a check of the test itself, nine deliberately broken copies of the scripts were run through it on 2026-12-19: no size check after signing, the limit one byte too low, `cp` instead of `ln`, the old signal handling, no profile check after signing, no comparison of the copy, and no check of the default, of the kernel reference and of the payloads. It failed on every one. So it did on four broken copies of the binding check: the binding checked only after signing, `stock-loader` accepted, a second archive ignored, and the digest not compared.
+
+`tools/test-sign-key.sh OUT_DIR` (CI too) tests section 3.2 with keys it makes itself, and needs only the host tools of the build. It requires that an encrypted key signs and gives the bytes of `mkimage -k` with a key file; that a wrong passphrase, another certificate, RSA-2048, a failing or killed `mkimage` and each missing condition of section 3.2 are refused; and it sends SIGKILL to the script, the helper or its child after the decryption, before `mkimage` signs and after it signed. Each time it looks at who holds the key, the arguments, the environments and the core limits before the kill, and afterwards for processes, descriptors, files and output that are left. Once `mkimage` leaves a child of its own running; the key must be gone all the same. Missing conditions are simulated inside Python. It does not test swap, and it provokes no core dump.
 
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
