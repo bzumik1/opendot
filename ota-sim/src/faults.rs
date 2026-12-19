@@ -10,6 +10,7 @@ pub enum Stage {
     Boot,
     Repair,
     Commit,
+    Settle,
     Statement,
     Begin,
     Mark,
@@ -21,10 +22,40 @@ impl Stage {
             Stage::Boot => "boot",
             Stage::Repair => "repair",
             Stage::Commit => "commit",
+            Stage::Settle => "settle",
             Stage::Statement => "statement",
             Stage::Begin => "begin",
             Stage::Mark => "mark",
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Loss {
+    Nothing,
+    Request,
+    Reply,
+}
+
+pub fn loss(path: &Path, op: &str) -> Loss {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Loss::Nothing;
+    };
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    let [kind, on, count] = fields[..] else {
+        return Loss::Nothing;
+    };
+    let count: u32 = count.parse().unwrap_or(0);
+    if count == 0 || (on != op && on != "any") {
+        return Loss::Nothing;
+    }
+    if fs::write(path, format!("{kind} {on} {}", count - 1)).is_err() {
+        return Loss::Nothing;
+    }
+    match kind {
+        "lose-request" => Loss::Request,
+        "lose-reply" => Loss::Reply,
+        _ => Loss::Nothing,
     }
 }
 

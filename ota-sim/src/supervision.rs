@@ -5,9 +5,14 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bootctl::supervisor::{SupervisorError, SupervisorReport};
+use bootctl::SupervisorSocket;
+use bootctl::identity::hex;
+use bootctl::supervisor::{
+    Moment, SupervisorCheck, SupervisorError, SupervisorLink, SupervisorReport,
+};
 
-use crate::conditions::Conditions;
+use crate::conditions::{self, Conditions};
+use crate::faults::{Loss, loss};
 
 const ROUND: u64 = 500;
 const HARDWARE_TIMEOUT: u64 = 3000;
@@ -15,6 +20,7 @@ const REPORT_PATIENCE: Duration = Duration::from_secs(1);
 const CHOSEN: &str = "sys/firmware/devicetree/base/chosen";
 const BOOT_ID: &str = "proc/sys/kernel/random/boot_id";
 const STATE: &str = "proc/1/root/run/opendot";
+const PAUSE: Duration = Duration::from_millis(2);
 
 pub struct Handover<'a> {
     pub chosen: &'a [(&'a str, Vec<u8>)],
@@ -26,16 +32,18 @@ pub struct Supervision {
     child: Child,
     commands: Option<ChildStdin>,
     rounds: BufReader<ChildStdout>,
+    socket: String,
+    epoch: Instant,
     arranged: Conditions,
     clock: u64,
     next: u64,
     moved: Instant,
-    reachable_at: Option<u64>,
+    reachable: bool,
 }
 
 fn round(at: u64, c: &Conditions) -> String {
     format!(
-        "{at} {} {} {} 0 0\n",
+        "{at} {} {} {} 0 0 -\n",
         c.link,
         u8::from(c.address),
         c.keepalive_errno
@@ -93,10 +101,14 @@ impl Supervision {
         fs::write(dir.join(BOOT_ID), format!("{}\n", handover.boot_id))?;
         arrange(dir, conditions)?;
         let clock = ROUND;
+        let mut unique = [0; 16];
+        getrandom::fill(&mut unique).map_err(|_| io::Error::other("no randomness"))?;
+        let socket = format!("opendot/sim/{}/{}", std::process::id(), hex(&unique));
         let mut child = Command::new(program)
             .env("OD_BOARD", dir)
             .env("OD_START", round(clock, conditions))
             .env("OD_CLOSED", "")
+            .env("OD_SOCKET", &socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -107,11 +119,13 @@ impl Supervision {
             child,
             commands,
             rounds: BufReader::new(rounds),
+            socket,
+            epoch: Instant::now(),
             arranged: *conditions,
             clock,
             next: clock,
             moved: Instant::now(),
-            reachable_at: None,
+            reachable: false,
         };
         if !started.child.wait()?.success() {
             return Err(io::Error::other("the supervisor did not start"));
@@ -154,11 +168,11 @@ impl Supervision {
             .reachable
             .is_some_and(|at| self.clock >= u64::from(at) * 100);
         let connected = c.link == 2 && c.address && c.sshd;
-        if self.reachable_at.is_none() && due && connected {
+        if !self.reachable && due && connected {
             let state = self.dir.join(STATE);
             fs::create_dir_all(&state)?;
             fs::write(state.join("reachable"), "")?;
-            self.reachable_at = Some(self.clock);
+            self.reachable = true;
         }
         Ok(())
     }
@@ -166,7 +180,13 @@ impl Supervision {
     pub fn advance(&mut self, c: &Conditions) -> io::Result<()> {
         let passed = self.moved.elapsed().as_millis() * u128::from(c.speed) / 10;
         self.moved = Instant::now();
-        self.clock += u64::try_from(passed).map_or(ROUND, |p| p.min(ROUND));
+        let passed = u64::try_from(passed).map_or(ROUND, |p| p.min(ROUND));
+        let most = if c.supervisor_runs {
+            self.next.max(self.clock)
+        } else {
+            u64::MAX
+        };
+        self.clock = (self.clock + passed).min(most);
         if self.arranged != *c {
             arrange(&self.dir, c)?;
             self.arranged = *c;
@@ -182,25 +202,96 @@ impl Supervision {
         self.set_uptime()
     }
 
-    pub fn ended(&self, c: &Conditions) -> io::Result<bool> {
-        let events = fs::read_to_string(self.dir.join("events"))?;
-        let fed = events
+    pub fn moment(&self) -> Moment {
+        let uptime = Duration::from_millis(self.clock * 10);
+        Moment {
+            monotonic: self.epoch + uptime,
+            uptime,
+        }
+    }
+
+    pub fn link<'a>(&'a mut self, home: &'a Path) -> Link<'a> {
+        Link {
+            socket: SupervisorSocket::named(&self.socket),
+            supervision: self,
+            home,
+            loss: Loss::Nothing,
+        }
+    }
+
+    fn fed(events: &str) -> u64 {
+        events
             .lines()
             .filter_map(|l| l.strip_prefix("keepalive ")?.strip_suffix(" 0"))
             .filter_map(|at| at.parse::<u64>().ok())
             .next_back()
-            .unwrap_or(0);
-        let reset = self.clock.saturating_sub(fed) >= HARDWARE_TIMEOUT;
+            .unwrap_or(0)
+    }
+
+    pub fn summary(&self) -> io::Result<String> {
+        let events = fs::read_to_string(self.dir.join("events"))?;
+        let fed = Supervision::fed(&events);
+        Ok(format!("uptime {} fed {}", moment(self.clock), moment(fed)))
+    }
+
+    pub fn ended(&self) -> io::Result<bool> {
+        let events = fs::read_to_string(self.dir.join("events"))?;
+        let reset = self.clock.saturating_sub(Supervision::fed(&events)) >= HARDWARE_TIMEOUT;
         let rebooted = events.lines().any(|l| l.starts_with("reboot "));
-        let late = match (self.reachable_at, c.commit_limit) {
-            (Some(at), Some(limit)) => self.clock >= at + u64::from(limit) * 100,
-            _ => false,
-        };
-        Ok(reset || rebooted || late)
+        Ok(reset || rebooted)
     }
 
     pub fn read(&self) -> Result<SupervisorReport, SupervisorError> {
-        SupervisorReport::read_from(&self.report(), &self.dir.join("proc/uptime"))
+        let path = self.report();
+        let report = fs::read_to_string(&path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => SupervisorError::NoReport,
+            _ => SupervisorError::Io(path, e),
+        })?;
+        let uptime = format!("{} 1.00", moment(self.clock));
+        SupervisorReport::from_parts(&report, &uptime, self.moment().monotonic)
+    }
+}
+
+pub struct Link<'a> {
+    supervision: &'a mut Supervision,
+    socket: SupervisorSocket,
+    home: &'a Path,
+    loss: Loss,
+}
+
+impl Link<'_> {
+    fn round(&mut self) -> Option<bool> {
+        let conditions = conditions::load(self.home).ok()?;
+        let due = self.supervision.next;
+        self.supervision.advance(&conditions).ok()?;
+        Some(self.supervision.next != due)
+    }
+}
+
+impl SupervisorLink for Link<'_> {
+    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
+        Ok(self.supervision.moment())
+    }
+
+    fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+        let kind = request.split(' ').next().unwrap_or("");
+        self.loss = loss(&self.home.join("supervisor-fault"), kind);
+        if self.loss == Loss::Request {
+            return Ok(());
+        }
+        self.socket.ask(request)
+    }
+
+    fn answer(&mut self, timeout: Duration) -> Result<String, SupervisorCheck> {
+        let end = self.supervision.moment().uptime + timeout;
+        while self.supervision.moment().uptime < end {
+            let checked = self.round().ok_or(SupervisorCheck::Unreachable)?;
+            if checked && self.loss == Loss::Nothing {
+                return self.socket.answer(REPORT_PATIENCE);
+            }
+            thread::sleep(PAUSE);
+        }
+        Err(SupervisorCheck::NoReply)
     }
 }
 

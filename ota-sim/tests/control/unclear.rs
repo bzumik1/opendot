@@ -16,7 +16,7 @@ fn note(s: &DeviceStatus, text: &str) -> bool {
 fn one_new_copy_is_neither_committed_nor_failed_nor_written_again() {
     let b = Bench::new(&["one"]);
     let kept = b.pair("one", Slot::A);
-    b.conditions("one", &[("commit-limit", "never")]);
+    b.conditions("one", &[("speed", "20")]);
     b.record_faults("one", "commit 9 4 write-fails\n");
     let r = begin(&b);
     b.wait("one", "undecided", |s| note(s, "commit_undecided"));
@@ -29,8 +29,12 @@ fn one_new_copy_is_neither_committed_nor_failed_nor_written_again() {
     assert_eq!(b.service().progress(&r), Some(Progress::Open));
     assert_eq!(b.outcomes(), [Outcome::Started]);
     assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 1);
-    b.conditions("one", &[("commit-limit", "1")]);
+    b.conditions("one", &[("speed", "500")]);
     assert_eq!(b.finish(&r), None);
+    assert_eq!(
+        b.trials("one"),
+        ["boot 2 uptime 925.00 fed 895.00 committed no"]
+    );
     b.runs("one", "1.1");
     assert_eq!(b.named("one"), [Some(Slot::B); 2]);
     assert_eq!(b.record_faults_left("one"), "commit 8 4 write-fails\n");
@@ -84,6 +88,7 @@ fn a_power_cut_at_any_step_of_the_commit_is_decided_by_both_copies() {
 #[test]
 fn both_new_copies_without_an_answer_are_found_by_reading_not_by_repeating() {
     for (fault, lost) in [
+        ("commit 9 3 read-fails\n", false),
         ("commit 9 4 write-fails-landed\n", false),
         ("commit 9 6 read-fails\n", false),
         ("commit 9 7 read-corrupt\n", false),

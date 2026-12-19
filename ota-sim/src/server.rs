@@ -11,40 +11,12 @@ use otactl::approved::Package;
 use otactl::link::{READY, next_line, read_line};
 
 use crate::device::{Device, Failure, PowerLost, Transfer, Uncertain};
+use crate::faults::{Loss, loss};
 use crate::volumes::Part;
 
 const MALFORMED: &str = "malformed";
 const PATIENCE: Duration = Duration::from_secs(5);
 const SLICE: Duration = Duration::from_millis(20);
-
-#[derive(Clone, Copy, PartialEq)]
-enum Loss {
-    Nothing,
-    Request,
-    Reply,
-}
-
-fn loss(path: &Path, op: &str) -> Loss {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Loss::Nothing;
-    };
-    let fields: Vec<&str> = text.split_whitespace().collect();
-    let [kind, on, count] = fields[..] else {
-        return Loss::Nothing;
-    };
-    let count: u32 = count.parse().unwrap_or(0);
-    if count == 0 || (on != op && on != "any") {
-        return Loss::Nothing;
-    }
-    if fs::write(path, format!("{kind} {on} {}", count - 1)).is_err() {
-        return Loss::Nothing;
-    }
-    match kind {
-        "lose-request" => Loss::Request,
-        "lose-reply" => Loss::Reply,
-        _ => Loss::Nothing,
-    }
-}
 
 fn build(fit: &str, bytes: &str, sha256: &str) -> Result<BuildIdentity, Failure> {
     Ok(BuildIdentity {

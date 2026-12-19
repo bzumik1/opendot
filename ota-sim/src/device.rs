@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -147,6 +147,7 @@ pub struct Device {
     commit_tried: bool,
     committed: bool,
     supervision: Option<Supervision>,
+    time: (Instant, Instant),
 }
 
 fn approved(dir: &Path) -> Result<Approved, Failure> {
@@ -301,6 +302,7 @@ impl Device {
             commit_tried: false,
             committed: false,
             supervision: None,
+            time: (Instant::now(), Instant::now()),
         };
         device.clear_boards()?;
         device.booted(boot, reg)?;
@@ -376,7 +378,55 @@ impl Device {
         Ok(result)
     }
 
+    fn now(&self) -> Instant {
+        let (simulated, real) = self.time;
+        self.supervision
+            .as_ref()
+            .map_or_else(|| simulated + real.elapsed(), |s| s.moment().monotonic)
+    }
+
+    fn release(&mut self) -> Result<(), Failure> {
+        self.time = (self.now(), Instant::now());
+        if let Some(supervision) = self.supervision.take() {
+            let committed = if self.committed { "yes" } else { "no" };
+            writeln!(
+                fs::File::options()
+                    .create(true)
+                    .append(true)
+                    .open(self.dir.join("trials"))?,
+                "boot {} {} committed {committed}",
+                self.boots,
+                supervision.summary()?
+            )?;
+        }
+        Ok(())
+    }
+
     fn settle(&mut self) -> Result<(), Failure> {
+        self.repair()?;
+        if self.committed {
+            self.settle_trial()?;
+        }
+        Ok(())
+    }
+
+    fn settle_trial(&mut self) -> Result<(), Failure> {
+        let running = self.running()?;
+        let home = self.dir.clone();
+        let Some(mut supervision) = self.supervision.take() else {
+            return Ok(());
+        };
+        let result = self.on_record(Stage::Settle, |store, _| {
+            txn::settle_trial(store, &running, &mut supervision.link(&home))
+        })?;
+        self.supervision = Some(supervision);
+        if result.is_ok_and(|done| done.settled.is_ok()) {
+            self.release()?;
+        }
+        Ok(())
+    }
+
+    fn repair(&mut self) -> Result<(), Failure> {
         if self.settled || self.repair_failed {
             return Ok(());
         }
@@ -386,9 +436,6 @@ impl Device {
                 let snap = Snapshot::load(&mut self.store);
                 self.committed =
                     snap.consistent() && snap.newest().is_some_and(|r| r.active == self.boot.slot);
-                if self.committed {
-                    self.supervision = None;
-                }
             }
             Err(e) => self.repair_failed = e.outcome_uncertain(),
         }
@@ -396,7 +443,7 @@ impl Device {
     }
 
     fn restart(&mut self) -> Result<(), Failure> {
-        self.supervision = None;
+        self.release()?;
         let (boot, reg) = choose(&self.dir, &self.volumes, &mut self.store, self.reg)?;
         self.booted(boot, reg)
     }
@@ -464,8 +511,11 @@ impl Device {
         };
         let conditions = conditions::load(&self.dir)?;
         supervision.advance(&conditions)?;
-        if supervision.ended(&conditions)? {
-            self.restart()?;
+        if supervision.ended()? {
+            return self.restart();
+        }
+        if self.committed {
+            self.settle()?;
         }
         Ok(())
     }
@@ -478,43 +528,46 @@ impl Device {
             .map_err(|e| refused(&e))?;
         Ok(self
             .confirmer
-            .statement(&running, &snap, nonce, Instant::now())
+            .statement(&running, &snap, nonce, self.now())
             .map_err(|e| format!("{e:?}"))?
             .to_vec())
     }
 
     pub fn confirm(&mut self, confirmation: &[u8]) -> Result<(), Failure> {
         self.settle()?;
+        let now = self.now();
         let remote = self
             .confirmer
-            .accept(confirmation, Instant::now())
+            .accept(confirmation, now)
             .map_err(|e| format!("{e:?}"))?;
         if self.commit_tried {
             return Err("commit-already-tried".into());
         }
         let conditions = conditions::load(&self.dir)?;
         let good = behaviour(&self.dir, &self.build)? == Behaviour::Good;
+        let running = self.running()?;
+        let home = self.dir.clone();
+        let supervision = self.supervision.as_ref().ok_or("no-supervisor")?;
+        let uptime = supervision.moment().uptime.as_secs();
         let proof = Proof {
             health: LocalHealth {
-                supervisor: self
-                    .supervision
-                    .as_ref()
-                    .ok_or("no-supervisor")?
-                    .read()
-                    .map_err(|e| plain(&format!("{e:?}")))?,
+                supervisor: supervision.read().map_err(|e| plain(&format!("{e:?}")))?,
                 boot_completed: conditions.boot_completed,
-                agent: conditions.agent && good,
+                agent: good && conditions.agent.is_some_and(|at| uptime >= u64::from(at)),
             },
             remote,
         };
-        let running = self.running()?;
+        let mut supervision = self.supervision.take().ok_or("no-supervisor")?;
         let result = self.on_record(Stage::Commit, |store, _| {
-            txn::commit_trial(store, &running, &proof, Instant::now(), 0)
+            txn::commit_trial(store, &running, &proof, &mut supervision.link(&home), 0)
         })?;
+        self.supervision = Some(supervision);
         self.commit_tried = !matches!(result, Err(TxnError::Refused(_)));
-        result.map_err(|e| told(&e))?;
+        let done = result.map_err(|e| told(&e))?;
         self.committed = true;
-        self.supervision = None;
+        if done.settled.is_ok() {
+            self.release()?;
+        }
         Ok(())
     }
 

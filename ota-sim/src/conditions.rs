@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULTS: [(&str, &str); 12] = [
+pub const DEFAULTS: [(&str, &str); 11] = [
     ("link", "up"),
     ("address", "yes"),
     ("wpa_supplicant", "yes"),
@@ -12,7 +12,6 @@ pub const DEFAULTS: [(&str, &str); 12] = [
     ("reachable", "20"),
     ("boot-completed", "yes"),
     ("agent", "yes"),
-    ("commit-limit", "120"),
     ("speed", "100"),
 ];
 
@@ -27,8 +26,7 @@ pub struct Conditions {
     pub supervisor_runs: bool,
     pub reachable: Option<u32>,
     pub boot_completed: bool,
-    pub agent: bool,
-    pub commit_limit: Option<u32>,
+    pub agent: Option<u32>,
     pub speed: u32,
 }
 
@@ -75,7 +73,6 @@ fn parse(text: &str) -> Option<Conditions> {
         reachable,
         boot_completed,
         agent,
-        commit_limit,
         speed,
     ] = values;
     Some(Conditions {
@@ -96,8 +93,10 @@ fn parse(text: &str) -> Option<Conditions> {
         },
         reachable: seconds(reachable)?,
         boot_completed: yes(boot_completed)?,
-        agent: yes(agent)?,
-        commit_limit: seconds(commit_limit)?,
+        agent: match yes(agent) {
+            Some(up) => up.then_some(0),
+            None => Some(agent.parse().ok()?),
+        },
         speed: speed.parse().ok().filter(|s| (1..=1000).contains(s))?,
     })
 }
@@ -143,6 +142,7 @@ mod tests {
             ("link up", "link maybe"),
             ("agent yes\n", ""),
             ("agent yes", "agent yes\nagent no"),
+            ("agent yes", "agent never"),
             ("speed 100", "speed 0"),
             ("speed 100\n", "speed 100\nmore 1\n"),
             ("reachable 20", "reachable"),
@@ -152,5 +152,9 @@ mod tests {
         }
         let never = good.replace("reachable 20", "reachable never");
         assert_eq!(parse(&never).unwrap().reachable, None);
+        for (value, agent) in [("yes", Some(0)), ("no", None), ("845", Some(845))] {
+            let read = parse(&good.replace("agent yes", &format!("agent {value}")));
+            assert_eq!(read.unwrap().agent, agent);
+        }
     }
 }

@@ -700,8 +700,11 @@ fn commit_needs_health_and_remote_reach_of_this_trial() {
         (
             |h| {
                 let trial = info(Slot::B, BootReason::Trial, 5);
-                h.supervisor =
-                    common::health(&running_as(&trial, &id(2), &identity(build(9)))).supervisor;
+                h.supervisor = common::health(
+                    &running_as(&trial, &id(2), &identity(build(9))),
+                    common::epoch(),
+                )
+                .supervisor;
             },
             Refusal::HealthFromAnotherBoot,
         ),
@@ -744,7 +747,7 @@ fn commit_needs_health_and_remote_reach_of_this_trial() {
         (trial, another_length),
     ] {
         let mut p = proof_of(&running_as(&seen, &id(1), &build_seen));
-        p.health = common::health(&running_as(&trial, &id(1), &good));
+        p.health = common::health(&running_as(&trial, &id(1), &good), common::epoch());
         assert_eq!(
             refused(common::commit_trial(
                 &mut s,

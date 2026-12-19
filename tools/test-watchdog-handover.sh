@@ -240,7 +240,7 @@ supervises() {
 	timeout 20 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" \
 		--bind "$WORK/watchdog" /dev/watchdog --bind "$WORK/kmsg" /dev/kmsg \
 		sh -c "\"\$1\" $2 || exit 1; sleep 2; ls -l /proc/[0-9]*/fd" sh "$WORK/watchdogd" > "$WORK/out" 2>&1
-	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout ' "$WORK/kmsg"
+	grep -q ' -> /dev/watchdog$' "$WORK/out" && grep -q '^opendot-watchdogd: timeout unknown, ' "$WORK/kmsg"
 	status=$?
 	result "$status" "the supervisor keeps the watchdog open and logs when started $1"
 	[ "$status" = 0 ] || cat "$WORK/out" "$WORK/kmsg"
@@ -329,7 +329,7 @@ handover_tests() {
 	handover_tree
 	handover_run
 	first=$H/out/first
-	[ "$(wc -l < "$first")" = 15 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
+	[ "$(wc -l < "$first")" = 17 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
 		grep -qx "boot-id $(cat "$H/out/boot-id")" "$first" && grep -qx 'end' "$first"
 	handed_over $? "after switch_root the supervisor reports this boot to the new /run"
 	grep -qx 'feed 1' "$first" && grep -qx 'alive 0' "$first" && grep -qx 'keepalive failed' "$first" &&

@@ -1,4 +1,5 @@
 mod health;
+mod settle;
 mod unclear;
 
 use std::env;
@@ -178,6 +179,28 @@ impl Bench {
 
     fn record_faults_left(&self, name: &str) -> String {
         fs::read_to_string(self.dir.join(name).join("record-faults")).unwrap()
+    }
+
+    fn trials(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.dir.join(name).join("trials"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn uptime(&self) -> Option<f64> {
+        let board = fs::read_dir(&self.boards).unwrap().next()?.unwrap().path();
+        let text = fs::read_to_string(board.join("proc/uptime")).ok()?;
+        text.split(' ').next()?.parse().ok()
+    }
+
+    fn until_uptime(&self, seconds: f64) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.uptime().is_none_or(|at| at < seconds) {
+            assert!(Instant::now() < end, "{:?}", self.status("one"));
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn boots(&self, name: &str) -> u32 {

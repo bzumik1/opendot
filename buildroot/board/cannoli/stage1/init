@@ -205,7 +205,7 @@ publish_identity 2> /dev/kmsg || {
 	log "the identity of $SYSTEM_VOLUME was not published, this boot cannot be confirmed"
 }
 
-mount --move /proc "$NEWROOT/proc"
-mount --move /sys "$NEWROOT/sys"
-mount --move /dev "$NEWROOT/dev"
+for moved in proc sys dev; do
+	mount --move "/$moved" "$NEWROOT/$moved" || fail "/$moved did not move to the new root"
+done
 exec switch_root "$NEWROOT" /sbin/init

@@ -121,6 +121,16 @@ case "$*" in
 	echo network > /mnt/data/techo5-linux/wpa_supplicant.conf
 	echo key > /mnt/data/techo5-linux/authorized_keys
 	;;
+"--move "*)
+	[ ! -e "/nand/stuck${2}" ] || exit 1
+	[ "$2" != /proc ] || [ ! -e /nand/stuck ] || {
+		mkdir /proc.moved
+		mv /proc/* /proc.moved
+	}
+	;;
+"-t proc proc /proc")
+	[ ! -e /proc.moved ] || [ -e /nand/no_proc ] || : > /proc/sysrq-trigger
+	;;
 esac
 exit 0
 S
@@ -235,6 +245,44 @@ refuses() {
 stopped() {
 	[ "$code" = 1 ] && ! grep -qE 'squashfs|overlay|ubifs|switch_root|reboot' "$T/events" &&
 		grep -q watchdog "$T/events" && grep -qF "$1" "$T/log" && grep -q "ending init to panic the kernel" "$T/log"
+}
+
+stuck() {
+	case_tree b "$2"
+	mkdir "$T/nand/stuck"
+	: > "$T/nand/stuck/$1"
+	: > "$T/nand/feeder"
+}
+
+refuses_move() {
+	run
+	[ "$code" = 1 ] && [ "$(cat "$T/proc/sysrq-trigger" 2> /dev/null)" = b ] &&
+		! grep -qE 'switch_root|reboot' "$T/events" && [ "$(grep -c '^mount --move ' "$T/events")" = "$2" ] &&
+		grep -qF "/$1 did not move to the new root; resetting" "$T/log" &&
+		grep -q "ending init to panic the kernel" "$T/log"
+	verdict $? "refuses to start the system when /$1 does not move, $3"
+	fed=$(wc -l < "$T/feeds")
+	sleep 1
+	[ "$fed" = "$(wc -l < "$T/feeds")" ]
+	verdict $? "nothing feeds the watchdog after the end of /init, $3"
+}
+
+real_move() {
+	mkdir -p "$WORK/move"
+	cat > "$WORK/move/init" <<'S'
+#!/bin/sh
+/bin/busybox mount --move /proc /missing 2> /dev/null && exit 2
+[ -e /proc/self/stat ] || exit 3
+/bin/busybox mount --move /proc /newroot || exit 4
+[ -e /newroot/self/stat ] && [ ! -e /proc/self/stat ] || exit 5
+/bin/busybox mount -t proc proc /proc && [ -e /proc/self/stat ] || exit 6
+S
+	timeout 20 bwrap --unshare-all --as-pid-1 --die-with-parent --uid 0 --gid 0 --cap-add ALL --bind "$BASE" / \
+		--proc /proc --ro-bind "$WORK/move/init" /init --clearenv /bin/sh /init > "$WORK/move/out" 2>&1
+	code=$?
+	[ "$code" = 0 ]
+	result $? "BusyBox reports a move that fails, and /proc mounts again after a move"
+	[ "$code" = 0 ] || { echo "exit $code"; cat "$WORK/move/out"; }
 }
 
 refuses_late() {
@@ -384,6 +432,18 @@ init_tests() {
 	case_tree b 1; echo "rm -r $late" > "$T/nand/after_hash"
 	refuses_late "a volume that is gone after the hash" "unfinished update"
 
+	for trial in 0 1; do
+		stuck proc $trial; refuses_move proc 1 "trial=$trial"
+		stuck sys $trial; refuses_move sys 2 "trial=$trial"
+		stuck dev $trial; refuses_move dev 3 "trial=$trial"
+	done
+	stuck sys 1; : > "$T/nand/no_proc"; refuses_move sys 2 "and /proc does not mount again"
+	case_tree b 1; boots "slot b, moving /proc, /sys and /dev" 5
+	[ "$(grep '^mount --move ' "$T/events")" = "mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev" ]
+	verdict $? "moves /proc, /sys and /dev in this order"
+	real_move
 	case_tree b 1; : > "$T/nand/no_watchdog"; refuses "a supervisor that does not start" "supervisor did not start"
 	case_tree b 1; rm "$T/proc/sysrq-trigger"; mkdir "$T/proc/sysrq-trigger"; echo 1 > "$VOL/corrupted"; : > "$T/nand/feeder"; run
 	stopped "marked corrupted"

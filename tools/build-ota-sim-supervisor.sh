@@ -6,7 +6,8 @@ out=$1
 shift
 root=$(cd "$(dirname "$0")/.." && pwd)
 wrap=
-for f in open ioctl fstatat clock_gettime fork sleep sync reboot; do
+for f in open ioctl fstatat clock_gettime fork sleep sync reboot \
+	bind dup2 pipe fcntl fdopen read write; do
 	wrap="$wrap -Wl,--wrap=$f"
 done
 exec "${CC:-cc}" -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE $wrap "$@" \
