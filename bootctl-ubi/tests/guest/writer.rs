@@ -1,0 +1,80 @@
+use std::fs::OpenOptions;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bootctl::store::{IoError, RecordStore};
+use bootctl::txn::{Proof, commit_trial};
+use bootctl::{DeviceLink, RunningSystem};
+use bootctl_ubi::UbiStore;
+
+const BETWEEN_COPIES: &str = "/tmp/board/between-copies";
+const KILL_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Interrupted {
+    store: UbiStore,
+    written: Option<Vec<u8>>,
+    verified: bool,
+}
+
+impl Interrupted {
+    fn wait_for_kill(&self) -> ! {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(BETWEEN_COPIES)
+            .unwrap();
+        let deadline = Instant::now() + KILL_TIMEOUT;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the writer was not killed between the copies");
+    }
+}
+
+impl RecordStore for Interrupted {
+    fn read(&mut self, lnum: usize) -> Result<Vec<u8>, IoError> {
+        let data = self.store.read(lnum)?;
+        if lnum == 1 && self.written.is_some() {
+            assert_eq!(self.written.as_ref(), Some(&data), "copy 1 readback");
+            self.verified = true;
+        }
+        Ok(data)
+    }
+
+    fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
+        if let Some(written) = &self.written {
+            assert_eq!(lnum, 0, "the second write must go to copy 0");
+            assert!(self.verified, "copy 1 was not read back");
+            assert!(written == data, "the copies must get the same record");
+            self.wait_for_kill();
+        }
+        assert_eq!(lnum, 1, "the first write must go to copy 1");
+        self.store.change(lnum, data)?;
+        self.written = Some(data.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated synthetic guest and a parent that kills it"]
+fn interrupted_writer() {
+    crate::require_synthetic_guest();
+    let expected = std::env::var("OPENDOT_EXPECT").unwrap();
+    assert!(
+        matches!(expected.as_str(), "split" | "unsettled"),
+        "unknown expected result {expected}"
+    );
+    let running = RunningSystem::read().unwrap();
+    let mut store = Interrupted {
+        store: UbiStore::open().unwrap(),
+        written: None,
+        verified: false,
+    };
+    let mut link = DeviceLink::default();
+    let proof = Proof {
+        health: link.health(&running).unwrap(),
+        remote: crate::common::remote_at(&running, Instant::now()),
+    };
+    let outcome = commit_trial(&mut store, &running, &proof, &mut link, 0);
+    panic!("the writer was not interrupted: {outcome:?}");
+}
