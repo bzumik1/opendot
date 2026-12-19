@@ -1,11 +1,18 @@
 # Home Assistant: the ESPHome native API
 
-`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) as a device, the way an ESPHome node does, so Home Assistant's ESPHome integration can adopt an Echo without a custom integration. This is the first slice from the roadmap (#21, "Rust agent speaks the ESPHome native API to Home Assistant"): identity, one diagnostic sensor and reconnection. The voice satellite exists as an opt-in protocol slice with synthetic audio only ([voice-satellite.md](voice-satellite.md)). Media, LEDs and buttons come later.
+`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) so Home Assistant can use its ESPHome integration. The image service provides device identity and uptime. The agent can also report sensors from sysfs when explicitly configured. The [voice satellite](voice-satellite.md), [media player](announcements.md) and [panel](voice-peripherals.md) have separate simulation modes. See [recovery limits](recovery-limits.md) for what has run on hardware.
+
+To see the options compiled into a particular binary, use one of these commands.
 
 ```sh
-opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]
-                    [--mdns IFACE [--mdns-listen ADDR]] [--voice synthetic] [--sensors SYSFS]
+opendot-agent --help
+opendot-agent status --help
+opendot-agent serve --help
 ```
+
+Each command accepts `-h` in place of `--help`. Help alone writes to standard output and exits successfully before service setup. An option value that happens to be `--help` still goes through normal validation. A missing or unknown command prints usage on standard error and exits with code 2.
+
+These are the default build's service options.
 
 | Option | Default | Meaning |
 |---|---|---|
