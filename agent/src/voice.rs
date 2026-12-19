@@ -12,6 +12,7 @@ pub const RUN_REQUEST: u32 = 90;
 pub const RUN_RESPONSE: u32 = 91;
 pub const EVENT_RESPONSE: u32 = 92;
 pub const AUDIO: u32 = 106;
+pub const RESPONSE_FINISHED: u32 = 120;
 pub const CONFIGURATION_REQUEST: u32 = 121;
 pub const CONFIGURATION_RESPONSE: u32 = 122;
 
@@ -186,6 +187,7 @@ struct Inner {
     orphan: Option<u64>,
     phase: Phase,
     source: Option<Box<dyn AudioSource>>,
+    responding: bool,
     run: u32,
     sent: u32,
 }
@@ -281,6 +283,7 @@ impl Voice {
                 orphan: None,
                 phase: Phase::Idle,
                 source: None,
+                responding: false,
                 run: 0,
                 sent: 0,
             }),
@@ -364,6 +367,7 @@ impl Voice {
         }
         if inner.owned_by(id) {
             inner.drop_run(why);
+            inner.responding = false;
             inner.owner = None;
             eprintln!("voice: client gone, {why}");
         }
@@ -378,6 +382,7 @@ impl Voice {
             inner.orphan = inner.owner.as_ref().map(|owner| owner.id);
         }
         inner.drop_run("another client took over");
+        inner.responding = false;
         inner.wake();
         inner.owner = Some(Owner {
             id,
@@ -418,6 +423,9 @@ impl Voice {
             return;
         }
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
+        if kind == EVENT_TTS_START {
+            inner.responding = true;
+        }
         match (kind, inner.phase) {
             (EVENT_RUN_END, _) => inner.settle(Phase::Idle, "ended by the client"),
             (EVENT_ERROR, _) => inner.abort("the client reported an error", self.timing.drain),
@@ -447,13 +455,24 @@ impl Voice {
         }
         loop {
             let now = Instant::now();
+            if inner.responding
+                && matches!(inner.phase, Phase::Idle | Phase::Starting { .. })
+                && outlet.writable()?
+            {
+                outlet.send(RESPONSE_FINISHED, &[])?;
+                inner.responding = false;
+                eprintln!("voice: answer reported as not played");
+            }
             match inner.phase {
+                Phase::Idle if inner.responding => {
+                    return Ok(Wait::writable(now + self.timing.drain));
+                }
                 Phase::Idle => return Ok(Wait::default()),
                 Phase::Starting { deadline } if now >= deadline => {
                     inner.settle(Phase::Idle, "the request could not be sent");
                 }
                 Phase::Starting { deadline } => {
-                    if !outlet.writable()? {
+                    if inner.responding || !outlet.writable()? {
                         return Ok(Wait::writable(deadline));
                     }
                     outlet.send(RUN_REQUEST, &run_request())?;
@@ -944,6 +963,61 @@ mod tests {
         assert!(client.expect(RUN_REQUEST).is_empty());
         expect_silence(&mut client);
         assert_eq!(voice.status().sent, 0);
+    }
+
+    #[test]
+    fn a_spoken_answer_is_reported_finished_once() {
+        let (voice, _, mut client) = ready(timing());
+        voice.start(2).unwrap();
+        accept(&mut client);
+        for _ in 0..3 {
+            client.expect(AUDIO);
+        }
+        event(&mut client, EVENT_TTS_START);
+        event(&mut client, EVENT_TTS_END);
+        expect_silence(&mut client);
+        event(&mut client, EVENT_RUN_END);
+        assert!(client.expect(RESPONSE_FINISHED).is_empty());
+        expect_silence(&mut client);
+        full_run(&voice, &mut client, 2);
+        expect_silence(&mut client);
+    }
+
+    #[test]
+    fn a_muted_answer_is_reported_finished_before_the_next_run() {
+        let (voice, _, mut client) = ready(timing());
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        event(&mut client, EVENT_TTS_START);
+        wait_phase(&voice, "awaiting the end");
+        voice.set_mute(Mute::On);
+        while let (kind, _) = client.receive().unwrap()
+            && kind != RUN_REQUEST
+        {
+            assert_eq!(kind, AUDIO);
+        }
+        expect_silence(&mut client);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        voice.set_mute(Mute::Off);
+        voice.start(1).unwrap();
+        assert!(client.expect(RESPONSE_FINISHED).is_empty());
+        accept(&mut client);
+    }
+
+    #[test]
+    fn a_lost_client_gets_no_late_answer_report() {
+        let (voice, addr, mut client) = ready(timing());
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        event(&mut client, EVENT_TTS_START);
+        wait_phase(&voice, "awaiting the end");
+        drop(client);
+        wait_phase(&voice, "idle");
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        expect_silence(&mut client);
+        full_run(&voice, &mut client, 2);
     }
 
     #[test]

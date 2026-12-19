@@ -88,7 +88,10 @@ class Assist:
         self.port = 0
         self.reset()
         self.unsubscribe = client.subscribe_voice_assistant(
-            handle_start=self.start, handle_stop=self.stopped, handle_audio=self.audio
+            handle_start=self.start,
+            handle_stop=self.stopped,
+            handle_audio=self.audio,
+            handle_announcement_finished=self.response_finished,
         )
 
     def reset(self):
@@ -97,6 +100,7 @@ class Assist:
         self.request = None
         self.frames = []
         self.stops = []
+        self.finished = []
 
     async def start(self, conversation_id, flags, audio_settings, wake_word_phrase):
         self.request = (conversation_id, flags, audio_settings, wake_word_phrase)
@@ -113,6 +117,9 @@ class Assist:
     async def audio(self, data, data2=None):
         assert not data2
         self.frames.append(bytes(data))
+
+    async def response_finished(self, message):
+        self.finished.append(message.success)
 
     def event(self, name, data=None):
         self.client.send_voice_assistant_event(VoiceAssistantEventType[name], data)
@@ -159,6 +166,8 @@ async def full_run(agent, assist, frames):
     assist.finish()
     await agent.idle()
     check(len(assist.frames) == frames and assist.stops == [False], "RUN_END leaves the satellite idle")
+    await assist.client.device_info()
+    check(assist.finished == [False], "the answer is reported finished once, as not played")
 
 
 async def cut_run(agent, assist, line):

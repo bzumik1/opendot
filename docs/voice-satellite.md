@@ -35,6 +35,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantResponse` | 91 | from the client | port 0: send audio over the API; `error`: refused |
 | `VoiceAssistantEventResponse` | 92 | from the client | pipeline events |
 | `VoiceAssistantAudio` | 106 | to the client | 1024 bytes: 512 samples, 16-bit little-endian; `end` true after the last frame |
+| `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer is over; `success` false, because nothing was played |
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words |
 
 `DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. `SPEAKER`, `TIMERS`, `ANNOUNCE` and `START_CONVERSATION` are not advertised because nothing plays or rings yet; `VoiceAssistantAudio`, timer and announcement messages from the client are ignored.
@@ -52,6 +53,14 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 - After an abort the agent waits up to 2 s for `RUN_END`, as ESPHome does, so the end of the old run does not end a new one. A `RUN_END` later than that, or a surplus one, ends whatever run is active then: events carry no run number, and ending a run is the safe side.
 - A response that arrives after the stop is answered with another abort, as ESPHome does.
 - `RUN_START` may come before or after the response. Unknown events and events without a run are ignored. A malformed voice message closes the connection.
+
+### The end of a spoken answer
+
+Home Assistant shows the satellite as *responding* from `TTS_START` on and leaves that state only when the device says the answer is over, with message 120; `RUN_END` is not enough. Without the message the satellite stayed in *responding* for good, so automations that wait for *idle* never went on.
+
+The agent sends message 120 once for every run that had a `TTS_START`, after the run is over and before the next one is requested. Nothing plays the answer yet, so the output ends when the run does and `success` is false: the message says "not going to play any more", not "played", and the log says `answer reported as not played`. ESPHome sends the same message with `success` true when its media player has finished. Home Assistant 2026.12.2 goes to *idle* either way and does not look at `success`. Playback (#26) has to send it at the real end of the sound, with `success` true only if it was played.
+
+If the connection is lost before the run is over, no late message follows on the next connection.
 
 ### After stop or mute
 
