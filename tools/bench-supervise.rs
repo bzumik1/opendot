@@ -106,7 +106,9 @@ fn plan() -> Result<Plan, String> {
 #[cfg(bench_test)]
 fn plan() -> Result<Plan, String> {
     let number = |name: &str, default: u64| {
-        std::env::var(name).ok().map_or(default, |value| value.parse().unwrap())
+        std::env::var(name)
+            .ok()
+            .map_or(default, |value| value.parse().unwrap())
     };
     Ok(Plan {
         program: std::env::var("BENCH_PROGRAM").unwrap(),
@@ -210,7 +212,9 @@ fn run() -> Result<u8, String> {
         if now >= next {
             match (termed, killed) {
                 (_, Some(_)) => {
-                    return Err(format!("child {pid} is not reaped after KILL, helper exits"));
+                    return Err(format!(
+                        "child {pid} is not reaped after KILL, helper exits"
+                    ));
                 }
                 (Some(_), None) => {
                     say(&format!("child {pid} is still there, KILL"));

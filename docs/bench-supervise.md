@@ -18,7 +18,7 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise
 ```
 
-Only the standard library is used. The same source gives the same file from any directory; with rustc 1.100.0 the SHA-256 is `68e6fb4f2069a4f9be844c0f6be5c9a7bad23a04e8c7020f1e9a6f25c8e280be` (458592 bytes, static, stripped). This default build starts only the agent, as above, and the opt-in builds below cannot be made by accident: they need their own `--cfg`.
+Only the standard library is used. Keep the relative source path as shown. A different path can change the binary. With rustc 1.100.0 the SHA-256 is `13455ec537db005ea679bc211e47fb70ea522583feed7a12547e94074dc5d6fe` (458592 bytes, static, stripped). This default build starts only the agent, as above, and the opt-in builds below cannot be made by accident: they need their own `--cfg`.
 
 ## Usage
 
@@ -61,7 +61,9 @@ While the helper has not reaped the child, the pid cannot belong to another proc
 
 ## Mute build
 
-`--cfg bench_mute` builds the same supervisor for the USB mute test: bounded run of a static `micprobe` for aarch64, nothing else. It takes exactly one argument and starts `./micprobe` in its working directory with fixed arguments:
+**Do not press any button or run either mute probe while the USB wires are attached.** Wait for the owner to confirm disconnection. Review access and recovery without USB before a separate trial.
+
+`--cfg bench_mute` builds the same supervisor for a future mute test. It supervises a bounded run of a static `micprobe` for aarch64, nothing else. It takes exactly one argument and starts `./micprobe` in its working directory with fixed arguments:
 
 | Argument | Command | Lifetime |
 |---|---|---|
@@ -76,7 +78,7 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise-mute
 ```
 
-With rustc 1.100.0 the SHA-256 is `db39b472283bce4924e639b4ccad90dda2a1630cc045ac7c7e74757c6dce2109` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
+With rustc 1.100.0 the SHA-256 is `36c4e56b5112cd39e6184aa3fb294920310becf1ec8fb6c49d82c7595ac7fac4` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
 
 ### Checking the log
 
@@ -98,7 +100,7 @@ It fails, and exits 1, unless all of this holds:
 
 With `--stderr`, the supervisor's stderr must be exactly its two lines (the start line with the lifetime of the mode and `child N reaped: exit status: 0`), so anything `micprobe` wrote to stderr, a TERM or a KILL fails.
 
-The check says which raw levels were seen and when they changed. It makes no claim about which level means muted: the polarity stays unverified, and so does the question whether `gpio-keys` reports each press. A `state-mismatch` in the sample of a press (the state query came just before the edge) fails the run; the run is repeated, not edited. The first open of the input can repair a lost state (see [mic.md](mic.md)), and a log without such a loss does not show that none happened.
+The check says which raw levels were seen and when they changed. It makes no claim about which level means muted: the polarity stays unverified, and so does the question whether `gpio-keys` reports each press. A `state-mismatch` in the sample of a press (the state query came just before the edge) fails the run. Keep the log and investigate before considering another run. The first open of the input can repair a lost state (see [mic.md](mic.md)), and a log without such a loss does not show that none happened.
 
 ## Limits
 
