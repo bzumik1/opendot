@@ -21,6 +21,14 @@ pub enum Read {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    Waiting,
+    Running,
+    Over,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rearm {
     SessionEnded,
     Stalled,
@@ -72,14 +80,42 @@ impl Ring {
 
 pub(crate) struct Shared {
     clock: Clock,
-    skipped_samples: usize,
+    skip: Skip,
+    retained_samples: usize,
     stall_ns: u64,
     ring: Mutex<Ring>,
 }
 
-fn skipped_samples(policy: &Policy) -> usize {
-    let frames = policy.retention() + VOICE_TAPS - 1;
-    frames.div_ceil((UL9_RATE / VOICE_RATE) as usize)
+const FACTOR: usize = (UL9_RATE / VOICE_RATE) as usize;
+
+#[derive(Clone, Copy)]
+struct Skip {
+    frames: usize,
+    clock_error: usize,
+    slowest_rate_millionths: u128,
+}
+
+impl Skip {
+    fn new(policy: &Policy) -> Skip {
+        let slowest = 1_000_000 - policy.max_rate_error_ppm.min(1_000_000);
+        Skip {
+            frames: policy.retention() + VOICE_TAPS - 1,
+            clock_error: policy.max_sync_error,
+            slowest_rate_millionths: u128::from(UL9_RATE) * u128::from(slowest),
+        }
+    }
+
+    fn delay_samples(self) -> usize {
+        self.frames.div_ceil(FACTOR)
+    }
+
+    fn samples(self, since_start_ns: u64) -> usize {
+        let since_start =
+            u128::from(since_start_ns) * self.slowest_rate_millionths / 1_000_000_000_000_000;
+        (self.frames + self.clock_error + 1)
+            .saturating_sub(usize::try_from(since_start).unwrap_or(usize::MAX))
+            .div_ceil(FACTOR)
+    }
 }
 
 fn stall_ns(policy: &Policy) -> u64 {
@@ -94,7 +130,8 @@ impl Shared {
         };
         Arc::new(Shared {
             clock,
-            skipped_samples: skipped_samples(policy),
+            skip: Skip::new(policy),
+            retained_samples: policy.retention() / FACTOR,
             stall_ns: stall_ns(policy),
             ring: Mutex::new(ring),
         })
@@ -117,6 +154,9 @@ impl Shared {
         if ring.rearm.is_some() {
             return Pushed::Rearm;
         }
+        if ring.current.is_some() && ring.stalled(now_ns, self.stall_ns) {
+            return Pushed::Rearm;
+        }
         ring.open = true;
         ring.fresh_ns = now_ns;
         let Some(mut current) = ring.current else {
@@ -124,7 +164,7 @@ impl Shared {
         };
         let Some(skip) = current.skip else {
             if captured_ns > current.started_ns {
-                current.skip = Some(self.skipped_samples);
+                current.skip = Some(self.skip.samples(captured_ns - current.started_ns));
                 ring.current = Some(current);
             }
             return Pushed::Open;
@@ -171,7 +211,7 @@ impl Tap {
     }
 
     pub fn skipped_samples(&self) -> usize {
-        self.0.skipped_samples
+        self.0.skip.delay_samples()
     }
 
     pub fn dropped(&self) -> u64 {
@@ -186,14 +226,31 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn read(&mut self, out: &mut [i16]) -> Read {
+    fn current(&self) -> Option<(MutexGuard<'_, Ring>, Current)> {
         let now_ns = (self.shared.clock)();
         let mut ring = self.shared.lock();
-        if ring.current.is_none_or(|c| c.id != self.id)
-            || ring.stalled(now_ns, self.shared.stall_ns)
-        {
-            return Read::Lost;
+        let current = ring.current.filter(|c| c.id == self.id)?;
+        (!ring.stalled(now_ns, self.shared.stall_ns)).then_some((ring, current))
+    }
+
+    pub fn capture(&self) -> Capture {
+        let Some((ring, current)) = self.current() else {
+            return Capture::Lost;
+        };
+        let Some(skip) = current.skip else {
+            return Capture::Waiting;
+        };
+        if skip.saturating_add(self.left) > ring.queue.len() + self.shared.retained_samples {
+            Capture::Running
+        } else {
+            Capture::Over
         }
+    }
+
+    pub fn read(&mut self, out: &mut [i16]) -> Read {
+        let Some((mut ring, _)) = self.current() else {
+            return Read::Lost;
+        };
         if self.left < out.len() {
             return Read::End;
         }
@@ -204,6 +261,7 @@ impl Session {
             *out = mem::take(queued);
         }
         ring.queue.drain(..out.len());
+        drop(ring);
         self.left -= out.len();
         Read::Samples
     }
@@ -235,9 +293,29 @@ mod tests {
                 max_reading_age: age,
                 ..Policy::synthetic_with_latency(UL9_RATE, latency_ms)
             };
-            assert_eq!(skipped_samples(&policy), skip);
+            assert_eq!(Skip::new(&policy).delay_samples(), skip);
             assert_eq!(stall_ns(&policy), stall);
         }
+    }
+
+    #[test]
+    fn the_rest_of_the_block_after_the_start_is_kept() {
+        let skip = Skip::new(&Policy::synthetic(UL9_RATE));
+        assert_eq!(skip.clock_error, 480);
+        for (block, error) in (1..=1500).zip((0..=480).cycle()) {
+            for ppm in [-500, 0, 500] {
+                let rate = 96_000.0 * (1.0 + f64::from(ppm) / 1e6);
+                let since_start_ns = (f64::from(block + error) / rate * 1e9) as u64;
+                let kept = skip.samples(since_start_ns) * FACTOR + block as usize;
+                let lost = kept - skip.frames;
+                assert!(
+                    (480 - error as usize..490).contains(&lost),
+                    "{block} {error}"
+                );
+            }
+        }
+        assert_eq!(skip.samples(1_000_000_000), 0);
+        assert_eq!(skip.samples(u64::MAX), 0);
     }
 
     #[test]

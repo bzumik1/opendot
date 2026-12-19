@@ -22,11 +22,11 @@ CEILING = 20
 STEP_OF_50 = 11
 STEP_OF_55 = 12
 CHIPS = {"lp5036": [CEILING, 0, CEILING], "is31fl3246": [0, CEILING, CEILING]}
-LISTENING = [0, 0, CEILING]
+READY = [0, 0, CEILING]
 SOURCES = {"synthetic": "synthetic", "ul9": "simulated-ul9:stepped"}
 POLARITY = "set-is-muted"
 STATUS = re.compile(r"panel: (lit|released), volume (\d+) %, switch (\S+), voice mute (\S+) (.+), peak (\d+)$")
-LIT = re.compile(r"panel: ring (listening|volume|waiting) ")
+LIT = re.compile(r"panel: ring (ready|volume|waiting) ")
 HARDWARE = ("/dev/input", "/dev/snd", "/dev/i2c", "/sys/")
 
 
@@ -103,8 +103,8 @@ async def begin(agent, assist, frames=5):
     await agent.until(lambda status: status.phase == "idle" and status.mute == "off")
     await agent.start_by_button()
     await assist.received(frames)
-    await agent.logged(shows("listening", LISTENING), since)
-    check(LOG[since:].count("panel: action starts a run\n") == 1, "the action button starts a run and the ring shows that it listens")
+    await agent.logged(shows("ready", READY), since)
+    check(LOG[since:].count("panel: action starts a run\n") == 1, "the action button starts a run and the ring shows that it is ready to speak")
 
 
 async def silent(agent, assist, message):

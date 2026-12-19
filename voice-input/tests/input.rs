@@ -11,8 +11,8 @@ use std::{
     },
 };
 use voice_input::{
-    CAPACITY, Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Read, Reason, Session, State, Tap,
-    pcm,
+    CAPACITY, Capture, Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Read, Reason, Session,
+    State, Tap, pcm,
     simulation::{
         LONGEST_BLOCK, Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, policy,
         sample,
@@ -23,6 +23,7 @@ const MS: u64 = 1_000_000;
 const FRAMES_PER_MS: u64 = 96;
 const HOLD: u64 = 250 * FRAMES_PER_MS;
 const LATENCY: u64 = SYNTHETIC_LATENCY_MS as u64 * FRAMES_PER_MS;
+const CLOCK_ERROR: u64 = 5 * FRAMES_PER_MS;
 const ALL: usize = usize::MAX;
 
 struct Rig {
@@ -670,8 +671,90 @@ fn a_start_inside_a_block_excludes_the_frames_before_it() {
         let mut sent = Vec::new();
         rig.stream(&mut session, 45_000, &mut sent);
         let (first, _) = newest_frames(&rig, &sent, started);
-        assert!(first - 240 >= started);
+        assert!((started + CLOCK_ERROR..started + CLOCK_ERROR + 16).contains(&(first - 240)));
     }
+}
+
+#[test]
+fn a_run_begins_at_its_start_also_when_the_clock_drifts() {
+    for (seed, ppm) in [(81, 0), (82, 400), (83, -400), (84, 450), (85, -450)] {
+        let mut rig = Rig::open(seed);
+        rig.microphones.drift(ppm);
+        rig.run(HOLD);
+        for _ in 0..8 {
+            let started = rig.microphones.frame();
+            let mut session = rig.tap.start(ALL).unwrap();
+            let mut sent = Vec::new();
+            rig.stream(&mut session, 45_000, &mut sent);
+            let (first, _) = newest_frames(&rig, &sent, started);
+            assert!(
+                (started + CLOCK_ERROR..started + CLOCK_ERROR + 16).contains(&(first - 240)),
+                "{ppm} ppm"
+            );
+            drop(session);
+            rig.until(State::Open);
+        }
+    }
+}
+
+#[test]
+fn a_session_says_when_its_audio_is_captured() {
+    const SAMPLES: usize = 8000;
+    let mut rig = Rig::open(86);
+    let mut session = rig.tap.start(SAMPLES).unwrap();
+    let started = rig.microphones.frame();
+    assert_eq!(session.capture(), Capture::Waiting);
+    rig.step();
+    assert_eq!(session.capture(), Capture::Running);
+    let mut sent = Vec::new();
+    while session.capture() == Capture::Running {
+        assert_eq!(drain(&mut session, &mut sent), Read::Pending);
+        rig.step();
+    }
+    let captured = rig.microphones.frame() - started;
+    let wanted = SAMPLES as u64 * 6;
+    assert!((wanted..wanted + CLOCK_ERROR + 240 + 16 + LONGEST_BLOCK).contains(&captured));
+    assert_eq!(session.capture(), Capture::Over);
+    assert!(sent.len() < SAMPLES);
+    assert_eq!(rig.stream(&mut session, 60_000, &mut sent), Read::End);
+    assert_eq!(sent.len(), SAMPLES);
+    assert_eq!(session.capture(), Capture::Over);
+
+    for lose in [
+        |rig: &mut Rig| {
+            rig.microphones.press(0);
+            rig.until(State::Closed(Reason::Gate(Closed::Muted)));
+        },
+        |rig: &mut Rig| {
+            rig.input.xrun();
+        },
+        |rig: &mut Rig| {
+            rig.now.fetch_add(100 * MS, Ordering::SeqCst);
+        },
+    ] {
+        let mut rig = Rig::open(87);
+        let mut session = rig.tap.start(ALL).unwrap();
+        rig.run(20_000);
+        assert_eq!(session.capture(), Capture::Running);
+        lose(&mut rig);
+        assert_eq!(session.capture(), Capture::Lost);
+        assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+    }
+}
+
+#[test]
+fn a_stall_that_ends_unread_loses_the_queue_too() {
+    let mut rig = Rig::open(88);
+    let mut session = rig.tap.start(ALL).unwrap();
+    rig.run(60_000);
+    assert_eq!(rig.tap.dropped(), 0);
+    rig.now.fetch_add(150 * MS, Ordering::SeqCst);
+    rig.step();
+    assert!(rig.input.state() != State::Open);
+    assert!(rig.tap.dropped() > 0);
+    assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
+    rig.run(HOLD / 2);
+    assert!(rig.tap.start(ALL).is_none());
 }
 
 #[test]

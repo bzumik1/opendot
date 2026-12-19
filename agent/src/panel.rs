@@ -102,7 +102,12 @@ fn parse(words: &[&str]) -> Option<Command> {
 }
 
 fn state(status: &voice::Status, volume: Option<Volume>) -> State {
-    let voice = scene::Voice::from_phase(status.phase);
+    let capture = match status.capture {
+        voice::Capture::Waiting => scene::Capture::NotYet,
+        voice::Capture::Running => scene::Capture::Running,
+        voice::Capture::Over | voice::Capture::Lost => scene::Capture::Over,
+    };
+    let voice = scene::Voice::from_phase(status.phase, capture);
     let mute = match status.mute {
         _ if voice.is_none() => Mute::Unknown,
         voice::Mute::Unknown => Mute::Unknown,
@@ -134,7 +139,7 @@ fn mute_name(mute: Mute) -> &'static str {
 
 fn scene_name(state: &State) -> &'static str {
     match (state.voice, state.volume) {
-        (scene::Voice::Listening, _) => "listening",
+        (scene::Voice::Ready, _) => "ready",
         (_, Some(_)) => "volume",
         (scene::Voice::Waiting, None) => "waiting",
         (scene::Voice::Idle, None) => "idle",
@@ -322,6 +327,7 @@ impl Panel {
             }
             Err(e) => {
                 eprintln!("panel: ring not shown, {e}");
+                self.voice.discard("the ring cannot show it");
                 self.release(now);
             }
         }
@@ -491,6 +497,7 @@ mod tests {
         voice::{EVENT_RESPONSE, Link, Outlet, RUN_RESPONSE, SUBSCRIBE_REQUEST, Timing},
     };
     use opendot_peripherals::indicator::{Change, Leds};
+    use std::sync::Mutex;
 
     const BOTH: [&str; 2] = [
         "simulated-lp5036:20:set-is-muted",
@@ -659,6 +666,85 @@ mod tests {
         }
     }
 
+    struct Scripted(Arc<Mutex<voice::Capture>>);
+
+    impl voice::AudioSource for Scripted {
+        fn read(&mut self, _: &mut [u8; voice::FRAME_BYTES]) -> voice::Supply {
+            voice::Supply::Pending
+        }
+
+        fn capture(&self) -> voice::Capture {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn waiting_for_audio(name: &str, run: impl Fn(&mut Panel, &Link, &Mutex<voice::Capture>)) {
+        let capture = Arc::new(Mutex::new(voice::Capture::Waiting));
+        let source = Arc::clone(&capture);
+        let voice = Arc::new(Voice::with_source(
+            Timing::default(),
+            Box::new(move |_| Some(Box::new(Scripted(Arc::clone(&source))))),
+        ));
+        let mut panel = Panel::new(profile(name).unwrap(), Arc::clone(&voice)).unwrap();
+        voice.set_mute(voice::Mute::Off);
+        panel.step(Instant::now());
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        act(&mut panel, "tap action");
+        voice.step(link.id, &mut Open).unwrap();
+        panel.step(Instant::now());
+        assert_eq!(voice.status().phase, "requested");
+        assert!(dark(&panel));
+        run(&mut panel, &link, &capture);
+    }
+
+    #[test]
+    fn ready_to_speak_is_shown_only_while_audio_is_captured() {
+        for (name, waiting) in BOTH.into_iter().zip([[20, 0, 20], [0, 20, 20]]) {
+            waiting_for_audio(name, |panel, link, capture| {
+                link.receive(RUN_RESPONSE, &[]).unwrap();
+                panel.step(Instant::now());
+                assert_eq!(panel.voice.status().phase, "streaming");
+                assert!(dark(panel));
+                for (now, color) in [
+                    (voice::Capture::Running, [0, 0, 20]),
+                    (voice::Capture::Over, waiting),
+                ] {
+                    *capture.lock().unwrap() = now;
+                    panel.voice.captured();
+                    panel.step(Instant::now());
+                    assert_eq!(colors(panel), vec![(255, color); 12]);
+                }
+                *capture.lock().unwrap() = voice::Capture::Lost;
+                panel.voice.captured();
+                panel.step(Instant::now());
+                assert_eq!(panel.voice.status().phase, "aborting");
+                assert!(dark(panel));
+            });
+        }
+    }
+
+    #[test]
+    fn a_ring_that_cannot_show_ready_ends_the_run() {
+        for name in BOTH {
+            for command in ["fail 5 1", "take 5"] {
+                waiting_for_audio(name, |panel, link, capture| {
+                    act(panel, command);
+                    *capture.lock().unwrap() = voice::Capture::Running;
+                    panel.voice.captured();
+                    panel.step(Instant::now());
+                    let status = panel.voice.status();
+                    assert_eq!((status.phase, status.sent), ("aborting", 0), "{command}");
+                    assert_eq!(status.capture, voice::Capture::Waiting);
+                    link.receive(RUN_RESPONSE, &[]).unwrap();
+                    panel.voice.step(link.id, &mut Open).unwrap();
+                    assert_eq!(panel.voice.status().sent, 0);
+                    assert!(colors(panel).iter().all(|m| m.1 != [0, 0, 20]));
+                });
+            }
+        }
+    }
+
     #[test]
     fn the_switch_aborts_the_run_and_releases_the_ring() {
         on_both(|panel, _| {
@@ -720,8 +806,9 @@ mod tests {
             event(link, RUN_END);
             assert_eq!(panel.voice.status().phase, "idle");
             panel.voice.start(MAX_FRAMES).unwrap();
-            panel.step(Instant::now());
             assert_eq!(panel.voice.status().phase, "starting");
+            panel.step(Instant::now());
+            assert_eq!(panel.voice.status().phase, "idle");
             panel.release(Instant::now());
             assert!(panel.retry.is_none(), "the failing write was not used up");
             assert!(dark(panel));
@@ -868,16 +955,16 @@ mod tests {
         let ring = simulate::ring(Chip::Lp5036);
         let leds = SimulatedLeds::new(&ring);
         let mut indicator = Indicator::new(ring, leds, NonZeroU8::new(20).unwrap(), Order::Unknown);
-        let listening = State {
+        let ready = State {
             mute: Mute::Off,
-            voice: scene::Voice::Listening,
+            voice: scene::Voice::Ready,
             volume: None,
         };
-        indicator.show(&listening).unwrap();
+        indicator.show(&ready).unwrap();
         indicator.leds_mut().take_writes();
         let muted = State {
             mute: Mute::Unknown,
-            ..listening
+            ..ready
         };
         indicator.show(&muted).unwrap();
         let writes = indicator.leds_mut().take_writes();

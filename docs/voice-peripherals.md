@@ -39,10 +39,14 @@ The panel takes these lines on stdin; all other lines go to the voice console as
 ### What wins on the ring
 
 1. Mute `on` or `unknown`, or a phase the panel does not know: the ring is released at once. OpenDot draws no mute light, so the hardware's own indication, whatever it is, has the LEDs.
-2. A run that is starting, requested or streaming.
+2. **Ready to speak** (blue): a run whose audio is being captured now.
 3. The volume.
-4. Waiting for the end of the answer.
-5. Otherwise the ring is released.
+4. Waiting for the end of the answer (cyan), from the moment all audio of the run is captured.
+5. Otherwise the ring is released, also while a run has started but captures nothing yet.
+
+**Ready means captured, not requested.** The state comes from the audio source, not from the run's phase: the input has passed the first sample it may keep, see [voice-input.md](voice-input.md). It does not wait for the client, because what is said until the client answers is kept for it. The ring is updated by the panel thread after the capture has begun, so the light can be late but never early.
+
+If the ring cannot show it, because a write fails or somebody else uses a module, the run is aborted (`the ring cannot show it`) and its audio dropped: OpenDot does not listen for a command without a visible sign. The same holds for an error while the ring is being released right before a new run. A run that has all its audio is not aborted by the ring.
 
 Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. A ring whose modules somebody else uses is refused and left alone.
 
@@ -106,10 +110,10 @@ Each of these needs a bench unit with a USB way back, the Echo lock and a review
 4. **One switch.** In the simulation the gate and the panel have separate switches. On the hardware both must follow the same device, each with its own evdev client and queue.
 5. **The input loop.** The panel reads when a simulated event is pending. A real one has to wait on the descriptor.
 6. **The microphone:** a source of `HardwareReading`s that is latched or fast enough for the press that must not be missed, and everything in [mic.md](mic.md).
-7. **Decisions:** whether a run may go on when the ring cannot be shown (today it does), and a real volume with its Home Assistant entity.
+7. **Decisions:** whether a run may go on when the ring cannot be shown (today it is aborted while it still needs audio), and a real volume with its Home Assistant entity.
 
 Simulated peripherals must never be combined with a real microphone: a simulated switch would then be the only thing that says "unmuted". The option refuses any source that is not simulated, and that has to stay so when a real source is added.
 
 ## Origin of the parts
 
-Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`.
+Merged on 2026-12-19 from local commits: voice input `297abf4514f0fc3e396838ef1ac11b072631b3aa`, peripherals `429f3af7b50511f2ac6fbcf9ea32ecd987693496`, microphones `c09a243e369d56980469d5a1ef399439e05740a4`. The same day the wake word (`c75f434`), the voice input fixes (`39cbec6`, `b9ca8da`, `1c536a8`) and the voice satellite (`c5a7b0c`) joined them; `ha-peripherals-check.py` passed again with the ready state, 357 checks.

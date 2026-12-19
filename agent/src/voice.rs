@@ -55,10 +55,21 @@ pub enum Supply {
     Lost,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Capture {
+    #[default]
+    Waiting,
+    Running,
+    Over,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Lost,
+}
+
 const PENDING_RETRY: Duration = Duration::from_millis(4);
 
 pub trait AudioSource: Send {
     fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply;
+    fn capture(&self) -> Capture;
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -89,6 +100,14 @@ impl AudioSource for Synthetic {
             *sample = value.to_le_bytes();
         }
         Supply::Frame
+    }
+
+    fn capture(&self) -> Capture {
+        if self.frames > 0 {
+            Capture::Running
+        } else {
+            Capture::Over
+        }
     }
 }
 
@@ -167,6 +186,8 @@ pub struct Status {
     pub closings: u64,
     pub subscribed: bool,
     pub phase: &'static str,
+    #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
+    pub capture: Capture,
     pub run: u32,
     pub sent: u32,
 }
@@ -245,6 +266,7 @@ struct Inner {
     waiting: Option<Waiting>,
     phase: Phase,
     source: Option<Box<dyn AudioSource>>,
+    capture: Capture,
     responding: bool,
     unanswered: bool,
     ended: bool,
@@ -265,6 +287,7 @@ impl Inner {
 
     fn settle(&mut self, phase: Phase, why: &str) {
         self.source = None;
+        self.capture = Capture::Waiting;
         self.phase = phase;
         eprintln!(
             "voice: run {} {}, {why}, {} frames sent",
@@ -281,6 +304,21 @@ impl Inner {
             _ => Phase::Aborting,
         };
         self.settle(phase, why);
+    }
+
+    fn follow_capture(&mut self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let capture = source.capture();
+        if capture == Capture::Lost {
+            self.abort("the input closed");
+        } else if capture != self.capture {
+            self.capture = capture;
+            if capture == Capture::Running {
+                eprintln!("voice: run {} ready to speak", self.run);
+            }
+        }
     }
 
     fn drop_run(&mut self, why: &str) {
@@ -335,15 +373,22 @@ type Reply = Option<(u32, Vec<u8>)>;
 
 type Observer = Box<dyn Fn() + Send + Sync>;
 
+type Seen = (Mute, u64, &'static str, Capture);
+
 struct Locked<'a> {
     inner: MutexGuard<'a, Inner>,
-    before: (Mute, u64, &'static str),
+    before: Seen,
     observer: Option<&'a Observer>,
 }
 
 impl Locked<'_> {
-    fn seen(inner: &Inner) -> (Mute, u64, &'static str) {
-        (inner.mute(), inner.closings, inner.phase.name())
+    fn seen(inner: &Inner) -> Seen {
+        (
+            inner.mute(),
+            inner.closings,
+            inner.phase.name(),
+            inner.capture,
+        )
     }
 }
 
@@ -405,6 +450,7 @@ impl Voice {
                 waiting: None,
                 phase: Phase::Idle,
                 source: None,
+                capture: Capture::Waiting,
                 responding: false,
                 unanswered: false,
                 ended: false,
@@ -437,6 +483,7 @@ impl Voice {
             closings: inner.closings,
             subscribed: inner.owner.is_some(),
             phase: inner.phase.name(),
+            capture: inner.capture,
             run: inner.run,
             sent: inner.sent,
         }
@@ -495,8 +542,28 @@ impl Voice {
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
+        inner.follow_capture();
         inner.wake();
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "simulated-voice-input"))]
+    pub fn captured(&self) {
+        let mut inner = self.lock();
+        let before = inner.phase.name();
+        inner.follow_capture();
+        if inner.phase.name() != before {
+            inner.wake();
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn discard(&self, why: &str) {
+        let mut inner = self.lock();
+        if inner.source.is_some() {
+            inner.abort(why);
+            inner.wake();
+        }
     }
 
     pub fn stop(&self) {
@@ -734,6 +801,7 @@ impl Voice {
     fn advance(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
         loop {
             let now = Instant::now();
+            inner.follow_capture();
             if inner.responding
                 && matches!(inner.phase, Phase::Idle | Phase::Starting { .. })
                 && outlet.writable()?
@@ -752,7 +820,7 @@ impl Voice {
                 }
                 Phase::Starting { deadline } => {
                     if inner.responding || !outlet.writable()? {
-                        return Ok(Wait::writable(deadline));
+                        return Ok(Wait::writable(deadline.min(now + self.timing.frame)));
                     }
                     outlet.send(RUN_REQUEST, &run_request(inner.phrase))?;
                     inner.unanswered = true;
@@ -768,7 +836,10 @@ impl Voice {
                 Phase::AwaitingEnd { deadline } if now >= deadline => {
                     inner.abort("no end from the client");
                 }
-                Phase::Requested { deadline } | Phase::AwaitingEnd { deadline } => {
+                Phase::Requested { deadline } => {
+                    return Ok(Wait::until(deadline.min(now + self.timing.frame)));
+                }
+                Phase::AwaitingEnd { deadline } => {
                     return Ok(Wait::until(deadline));
                 }
                 Phase::Streaming { started } => {
@@ -1945,6 +2016,108 @@ mod tests {
             frame.fill(7);
             self.0.pop().unwrap_or(Supply::End)
         }
+
+        fn capture(&self) -> Capture {
+            Capture::Running
+        }
+    }
+
+    struct Losing(Arc<Mutex<Capture>>);
+
+    impl AudioSource for Losing {
+        fn read(&mut self, _: &mut [u8; FRAME_BYTES]) -> Supply {
+            panic!("read before the response");
+        }
+
+        fn capture(&self) -> Capture {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn losing() -> (Arc<Voice>, SocketAddr, NoiseClient, Arc<Mutex<Capture>>) {
+        let capture = Arc::new(Mutex::new(Capture::Waiting));
+        let source = Arc::clone(&capture);
+        let voice = Arc::new(Voice::with_source(
+            timing(),
+            Box::new(move |_| Some(Box::new(Losing(Arc::clone(&source))))),
+        ));
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let addr = start(config);
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        voice.set_mute(Mute::Off);
+        (voice, addr, client, capture)
+    }
+
+    #[test]
+    fn an_input_lost_before_the_response_ends_the_run_by_itself() {
+        let (voice, _, mut client, capture) = losing();
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        *capture.lock().unwrap() = Capture::Lost;
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        assert!(voice.lock().source.is_none());
+        client.send(RUN_RESPONSE as u16, &[]);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        expect_silence(&mut client);
+        assert_eq!(voice.status().sent, 0);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+    }
+
+    #[test]
+    fn the_capture_is_followed_and_forgotten_with_its_run() {
+        let (voice, _, mut client, capture) = losing();
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        for seen in [Capture::Running, Capture::Over, Capture::Running] {
+            *capture.lock().unwrap() = seen;
+            voice.captured();
+            assert_eq!(voice.status().capture, seen);
+        }
+        voice.stop();
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        voice.captured();
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        client.send(RUN_RESPONSE as u16, &[]);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        *capture.lock().unwrap() = Capture::Lost;
+        voice.captured();
+        assert_ne!(voice.status().phase, "requested");
+        assert!(voice.lock().source.is_none());
+    }
+
+    #[test]
+    fn a_wake_word_starts_nothing_while_an_aborted_run_is_unanswered() {
+        let (voice, _, mut client) = ready(timing());
+        let heard = voice.listening().unwrap();
+        voice.wake(heard, "Okay Nabu").unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+        voice.stop();
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        wait_phase(&voice, "draining");
+        for _ in 0..2 {
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+            assert_eq!(voice.wake(heard + 1, "Okay Nabu"), Err(Refused::Busy));
+            assert!(voice.lock().source.is_none());
+            client.send(RUN_RESPONSE as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+        }
+        assert_eq!((voice.status().run, voice.status().sent), (1, 0));
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        expect_silence(&mut client);
+        assert_eq!(voice.status().run, 1);
+        assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
     }
 
     #[test]

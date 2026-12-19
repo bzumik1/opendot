@@ -5,7 +5,7 @@ mod tap;
 
 pub use input::{Captured, Input, MAX_LATENCY_MS, Reason, SimulatedSwitch, State};
 pub use micprobe::{mute::Policy, mute_sensor::Polarity};
-pub use tap::{CAPACITY, Read, Session, Tap, pcm};
+pub use tap::{CAPACITY, Capture, Read, Session, Tap, pcm};
 
 use std::sync::Arc;
 

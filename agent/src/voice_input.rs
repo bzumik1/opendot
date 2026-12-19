@@ -1,6 +1,9 @@
 use crate::{
     Console, Options,
-    voice::{AudioSource, FRAME_BYTES, FRAME_SAMPLES, Mute, SAMPLE_RATE, Supply, Timing, Voice},
+    voice::{
+        AudioSource, Capture as Captures, FRAME_BYTES, FRAME_SAMPLES, Mute, SAMPLE_RATE, Supply,
+        Timing, Voice,
+    },
     wake::Listener,
 };
 use micprobe::mute::Closed;
@@ -73,6 +76,15 @@ impl AudioSource for TapSource {
             voice_input::Read::Pending => Supply::Pending,
             voice_input::Read::End => Supply::End,
             voice_input::Read::Lost => Supply::Lost,
+        }
+    }
+
+    fn capture(&self) -> Captures {
+        match self.0.capture() {
+            voice_input::Capture::Waiting => Captures::Waiting,
+            voice_input::Capture::Running => Captures::Running,
+            voice_input::Capture::Over => Captures::Over,
+            voice_input::Capture::Lost => Captures::Lost,
         }
     }
 }
@@ -325,6 +337,7 @@ impl Capture {
                 eprintln!("input: started at frame {}", self.microphones.frame());
             }
             last = self.follow(last, state);
+            self.voice.captured();
         }
     }
 
