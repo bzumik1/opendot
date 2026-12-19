@@ -35,7 +35,15 @@ def rms(samples):
     return math.sqrt(sum(value * value for value in samples) / len(samples)) if len(samples) else 0.0
 
 
+def audible_end(samples):
+    end = len(samples)
+    while end and abs(samples[end - 1]) <= MUTED_PEAK:
+        end -= 1
+    return end
+
+
 def pitch(samples, rate=RATE):
+    samples = samples[: audible_end(samples)]
     times = []
     for index in range(1, len(samples)):
         before, after = samples[index - 1], samples[index]
