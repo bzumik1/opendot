@@ -1,0 +1,197 @@
+use crate::{
+    Clock, Tap,
+    tap::{Pushed, Rearm, Shared},
+};
+use micprobe::{
+    frame::{Layout, Sku, UL9_CHANNELS, UL9_RATE},
+    mute::{Closed, Policy},
+    mute_events::{EventDevice, MuteEvents},
+    mute_sensor::{Opener, Polarity, Status},
+    split::Pipeline,
+    timeline::Anchor,
+};
+use std::{fmt, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Captured {
+    pub mono_ns: u64,
+    pub uncertainty_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Gate(Closed),
+    Switch(Status),
+    Malformed,
+    Clock,
+    Overflow,
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reason::Gate(closed) => f.write_str(closed.name()),
+            Reason::Switch(status) => f.write_str(&status.name()),
+            Reason::Malformed => f.write_str("malformed-block"),
+            Reason::Clock => f.write_str("clock"),
+            Reason::Overflow => f.write_str("overflow"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Open,
+    Rearming,
+    Closed(Reason),
+}
+
+fn acceptable(policy: &Policy) -> bool {
+    let limit = Policy::for_rate(UL9_RATE);
+    policy.rate == limit.rate
+        && policy.open_hold >= limit.open_hold
+        && (1..=limit.max_reading_age).contains(&policy.max_reading_age)
+        && policy.max_reading_lead <= limit.max_reading_lead
+        && policy.max_sync_error <= limit.max_sync_error
+        && policy.assumed_switch_latency <= UL9_RATE as usize
+        && policy.suspect_zero_run <= limit.suspect_zero_run
+        && policy.nonzero_while_muted <= limit.nonzero_while_muted
+}
+
+pub struct Input<O>
+where
+    O: Opener,
+    O::Device: EventDevice,
+{
+    pipeline: Pipeline,
+    events: MuteEvents<O>,
+    clock: Clock,
+    shared: Arc<Shared>,
+    microphone: usize,
+    rearming: bool,
+    state: State,
+}
+
+impl<O> Input<O>
+where
+    O: Opener,
+    O::Device: EventDevice,
+{
+    pub fn ul9(
+        opener: O,
+        polarity: Polarity,
+        microphone: usize,
+        policy: Policy,
+        clock: Clock,
+    ) -> Option<(Input<O>, Tap)> {
+        let layout = Layout::ul9(Sku::Tlv320adc5140);
+        if microphone >= layout.mics().len() || !acceptable(&policy) {
+            return None;
+        }
+        let shared = Shared::new(&policy, Arc::clone(&clock));
+        let input = Input {
+            pipeline: Pipeline::new(&layout, policy, false)?,
+            events: MuteEvents::new(opener, polarity),
+            clock,
+            shared: Arc::clone(&shared),
+            microphone,
+            rearming: false,
+            state: State::Closed(Reason::Gate(Closed::NoReading)),
+        };
+        Some((input, Tap(shared)))
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn xrun(&mut self) -> State {
+        self.pipeline.xrun();
+        self.close(Reason::Gate(Closed::Xrun))
+    }
+
+    pub fn fault(&mut self) -> State {
+        self.doubt(Reason::Gate(Closed::Fault))
+    }
+
+    pub fn block(&mut self, block: &[Vec<i32>], captured: Captured) -> State {
+        if let Some(rearm) = self.shared.take_rearm() {
+            self.pipeline.fault();
+            self.rearming = rearm == Rearm::SessionEnded;
+        }
+        let frames = block.first().map_or(0, Vec::len);
+        if block.len() != UL9_CHANNELS || frames == 0 || block.iter().any(|c| c.len() != frames) {
+            return self.doubt(Reason::Malformed);
+        }
+        if captured.mono_ns > (self.clock)() {
+            return self.doubt(Reason::Clock);
+        }
+        let closures = self.pipeline.gate().closures();
+        self.pipeline.anchor(Anchor {
+            frame: self.pipeline.gate().frames() + frames as u64,
+            mono_ns: captured.mono_ns,
+            uncertainty_ns: captured.uncertainty_ns,
+        });
+        let poll = self.events.poll(|| (self.clock)());
+        for reading in &poll.readings {
+            self.pipeline.observe(*reading);
+        }
+        let output = self.pipeline.process(block);
+        let gate = self.pipeline.gate();
+        let released = gate.is_open() && gate.closures() == closures;
+        match gate.state() {
+            Ok(()) if poll.status != Status::Ok => self.doubt(Reason::Switch(poll.status)),
+            Ok(()) if !released => self.doubt(Reason::Gate(Closed::Fault)),
+            Ok(()) => {
+                let end_ns = captured.mono_ns.saturating_sub(captured.uncertainty_ns);
+                let samples = &output.voice_mics[self.microphone];
+                match self.shared.push(samples, end_ns, (self.clock)()) {
+                    Pushed::Open => {
+                        self.rearming = false;
+                        self.state = State::Open;
+                        self.state
+                    }
+                    Pushed::Rearm => {
+                        self.state = State::Rearming;
+                        self.state
+                    }
+                    Pushed::Overflow => self.doubt(Reason::Overflow),
+                }
+            }
+            Err(Closed::Settling) if gate.closures() != closures => {
+                self.close(Reason::Gate(Closed::Unsynced))
+            }
+            Err(Closed::Settling) if self.rearming && poll.status == Status::Ok => {
+                self.shared.close();
+                self.state = State::Rearming;
+                self.state
+            }
+            Err(Closed::Unknown) if poll.status != Status::Ok => {
+                self.close(Reason::Switch(poll.status))
+            }
+            Err(closed) => self.close(Reason::Gate(closed)),
+        }
+    }
+
+    fn doubt(&mut self, reason: Reason) -> State {
+        self.pipeline.fault();
+        self.close(reason)
+    }
+
+    fn close(&mut self, reason: Reason) -> State {
+        self.shared.close();
+        self.rearming = false;
+        self.state = State::Closed(reason);
+        self.state
+    }
+}
+
+impl<O> Drop for Input<O>
+where
+    O: Opener,
+    O::Device: EventDevice,
+{
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
