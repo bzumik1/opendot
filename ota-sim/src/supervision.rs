@@ -320,53 +320,49 @@ impl Drop for Supervision {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn the_final_probe_reads_current_conditions_and_the_running_build() {
     use bootctl::identity::SystemId;
 
-    #[test]
-    fn the_final_probe_reads_current_conditions_and_the_running_build() {
-        let home = std::env::temp_dir().join(format!("ota-probe-{}", std::process::id()));
-        fs::create_dir(&home).unwrap();
-        let build = BuildIdentity {
-            fit_sha256: [3; 32],
-            system: SystemId {
-                bytes: 4096,
-                sha256: [4; 32],
-            },
-        };
-        let probe = |at| check_local(&home, &build, at);
-        let behaviours = home.join("behaviours");
-        let set = |state: &str| {
-            fs::write(
-                &behaviours,
-                format!(
-                    "{} good\n{} {state}\n",
-                    hex(&[2; 32]),
-                    hex(&build.fit_sha256)
-                ),
-            )
-            .unwrap();
-        };
-        conditions::create(&home).unwrap();
-        set("good");
-        assert_eq!(probe(20), Ok(()));
-        conditions::change(&home, &[("boot-completed", "no")]).unwrap();
-        assert_eq!(probe(21), Err(HealthCheck::BootCompleted));
-        conditions::change(&home, &[("boot-completed", "yes"), ("agent", "25")]).unwrap();
-        assert_eq!(probe(24), Err(HealthCheck::Agent));
-        assert_eq!(probe(25), Ok(()));
-        for state in ["crashing", "unhealthy"] {
-            set(state);
-            assert_eq!(probe(26), Err(HealthCheck::Agent));
-        }
-        fs::remove_file(&behaviours).unwrap();
-        assert_eq!(probe(27), Err(HealthCheck::Unavailable));
-        set("good");
-        assert_eq!(probe(28), Ok(()));
-        fs::write(conditions::path(&home), "agent yes\n").unwrap();
-        assert_eq!(probe(29), Err(HealthCheck::Unavailable));
-        fs::remove_dir_all(home).unwrap();
+    let home = std::env::temp_dir().join(format!("ota-probe-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let build = BuildIdentity {
+        fit_sha256: [3; 32],
+        system: SystemId {
+            bytes: 4096,
+            sha256: [4; 32],
+        },
+    };
+    let probe = |at| check_local(&home, &build, at);
+    let behaviours = home.join("behaviours");
+    let set = |state: &str| {
+        fs::write(
+            &behaviours,
+            format!(
+                "{} good\n{} {state}\n",
+                hex(&[2; 32]),
+                hex(&build.fit_sha256)
+            ),
+        )
+        .unwrap();
+    };
+    conditions::create(&home).unwrap();
+    set("good");
+    assert_eq!(probe(20), Ok(()));
+    conditions::change(&home, &[("boot-completed", "no")]).unwrap();
+    assert_eq!(probe(21), Err(HealthCheck::BootCompleted));
+    conditions::change(&home, &[("boot-completed", "yes"), ("agent", "25")]).unwrap();
+    assert_eq!(probe(24), Err(HealthCheck::Agent));
+    assert_eq!(probe(25), Ok(()));
+    for state in ["crashing", "unhealthy"] {
+        set(state);
+        assert_eq!(probe(26), Err(HealthCheck::Agent));
     }
+    fs::remove_file(&behaviours).unwrap();
+    assert_eq!(probe(27), Err(HealthCheck::Unavailable));
+    set("good");
+    assert_eq!(probe(28), Ok(()));
+    fs::write(conditions::path(&home), "agent yes\n").unwrap();
+    assert_eq!(probe(29), Err(HealthCheck::Unavailable));
+    fs::remove_dir_all(home).unwrap();
 }
