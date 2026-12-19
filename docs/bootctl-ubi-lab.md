@@ -1,5 +1,7 @@
 # The UBI lab against the integrated updater
 
+The [subsequent QEMU run](ubi-current-results.md) covers the supervised pair profile and the restored OPENDOT_ORACLE support at 2be3e80. The initial results below predate that run.
+
 `bootctl-ubi/` holds the lab that runs the A/B record code on real UBI in a QEMU guest with a synthetic NAND (`lab/synthnand.c`), plus the pair guest that drives the updater of `ota-sim` over that UBI. It was imported unchanged from `t3-hp/require-bootable-trials` (632db5c) in its own commit. The second commit adapts only the transfer extraction and the pair guest to the integrated updater of `t3-hp/cannoli-integration-evidence` (09126f0). Nothing under `bootctl/`, `ota/` or `ota-sim/` is changed.
 
 ## What was adapted
