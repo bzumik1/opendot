@@ -1,0 +1,13 @@
+[package]
+name = "opendot-ota-controller"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "otactl"
+
+[dependencies]
+getrandom = { version = "0.4", default-features = false }
+opendot-bootctl = { path = "../bootctl" }

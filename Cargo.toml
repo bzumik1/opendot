@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "bootctl"]
+members = ["agent", "bootctl", "ota", "ota-sim"]
 resolver = "3"
 
 [profile.release]

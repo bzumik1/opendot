@@ -137,6 +137,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendot-ota-controller"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "opendot-bootctl",
+]
+
+[[package]]
+name = "opendot-ota-sim"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "opendot-bootctl",
+ "opendot-ota-controller",
+ "sha2",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
