@@ -71,7 +71,7 @@ pub(super) fn run() -> String {
     let fits = fit_plan([old, new]);
     let dir = Path::new("/dev/shm/network-weekly");
     fs::create_dir(dir).unwrap();
-    let state = || fs::read(dir.join("weekly")).unwrap();
+    let state = || checkpoint(dir).unwrap();
     let base = 1_800_000_000u64;
     let week = WEEK.as_secs();
     let mut previous = None;
@@ -100,41 +100,47 @@ pub(super) fn run() -> String {
                     ])
                 },
             );
-            assert_eq!(opened, due, "{result:?}");
+            assert_eq!(opened, due, "FIT open at {seconds} s: {result:?}");
             result
         };
         let request = |seconds, epoch: u64| exchange(id, seconds, &epoch.to_string()).unwrap();
-        let saved = fs::read(dir.join("weekly")).ok();
-        for bad in ["0", "disconnect"] {
-            let error = check(exchange(id, 10, bad), 10, false).unwrap_err();
+        let saved = checkpoint(dir);
+        for (seconds, bad) in [(5, "0"), (6, "disconnect")] {
+            let error = check(exchange(id, seconds, bad), seconds, false).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
         }
         let epoch = if let Some(stale) = previous {
             assert_eq!(
-                check(Some(stale), 10, false).unwrap_err().kind(),
+                check(Some(stale), 7, false).unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput
             );
+            assert_eq!(checkpoint(dir), saved);
             let deadline = base + 2 * week;
-            assert!(!check(Some(request(9, deadline - 1)), 9, false).unwrap());
+            assert!(!check(Some(request(8, deadline - 2)), 8, false).unwrap());
+            let anchored = checkpoint(dir);
+            let jumped = request(9, deadline - 1 + 100 * week);
+            assert!(!check(Some(jumped), 9, false).unwrap());
+            assert_ne!(anchored, saved);
+            assert_eq!(checkpoint(dir), anchored);
             deadline
         } else {
+            assert_eq!(checkpoint(dir), None);
             base
         };
-        assert_eq!(fs::read(dir.join("weekly")).ok(), saved);
         let start = request(10, epoch);
         assert!(check(Some(start), 10, true).unwrap());
-        let checkpoint = state();
+        let scanned = state();
         let future = request(11, epoch + 100 * week);
         assert!(!check(Some(future), 11, false).unwrap());
         assert!(!check(Some(future), 9 + week, false).unwrap());
-        assert_eq!(state(), checkpoint);
+        assert_eq!(state(), scanned);
         assert!(check(Some(future), 10 + week, true).unwrap());
-        assert_ne!(state(), checkpoint);
+        assert_ne!(state(), scanned);
         let real = request(11 + week, epoch + week + 1);
         assert!(!check(Some(real), 11 + week, false).unwrap());
         previous = Some(real);
         untouched(&before, "clock checks changed the flash");
         rig.finish();
     }
-    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1".into()
+    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1".into()
 }

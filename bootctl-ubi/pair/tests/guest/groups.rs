@@ -3,6 +3,7 @@ mod clock;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Seek;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
@@ -884,6 +885,15 @@ fn schedule_dir(slot: Slot) -> std::path::PathBuf {
     Path::new("/dev/shm").join(format!("weekly-{slot}"))
 }
 
+fn checkpoint(dir: &Path) -> Option<(u64, Vec<u8>)> {
+    let path = dir.join("weekly");
+    let inode = match fs::metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        meta => meta.unwrap().ino(),
+    };
+    Some((inode, fs::read(path).unwrap()))
+}
+
 fn fit_plan(packages: [Package; 2]) -> [Fit; 2] {
     packages.map(|p| Fit {
         build: p.identity,
@@ -999,7 +1009,7 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
             opened = true;
             open_checked()
         });
-        assert_eq!(opened, due, "{result:?}");
+        assert_eq!(opened, due, "FIT open at {uptime:?}: {result:?}");
         result
     };
     let scheduled = |at, due| check(&current, clock, at, due);
@@ -1091,34 +1101,64 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert!(!scheduled(interrupted + Duration::from_secs(3599), false).unwrap());
     let recovered = interrupted + Duration::from_secs(3600);
     assert!(scheduled(recovered, true).unwrap());
-    let state = || fs::read(dir.join("weekly")).unwrap();
-    let saved = state();
+    let saved = checkpoint(&dir).unwrap();
     let next_boot =
         crate::common::running_as(current.boot(), &stale_clock.boot_id, current.build());
-    let reboot_sample = |seconds| TimeSample {
+    let reboot_sample = |seconds, uptime| TimeSample {
         epoch_seconds: clock.epoch_seconds + seconds,
+        uptime,
         ..sample(&next_boot)
     };
-    let reboot_poll = |seconds, due| check(&next_boot, reboot_sample(seconds), Duration::ZERO, due);
+    let reboot_poll = |seconds, uptime, due| {
+        let time = reboot_sample(seconds, uptime);
+        check(&next_boot, time, uptime, due)
+    };
     let seconds = u32::try_from(recovered.as_secs()).unwrap();
+    let week = u32::try_from(WEEK.as_secs()).unwrap();
+    let due = seconds + week;
+    let first = Duration::from_secs(31);
+    let scan = first + Duration::from_secs(1);
+    let tick = Duration::from_nanos(1);
     assert_eq!(
-        reboot_poll(seconds - 1, false).unwrap_err().kind(),
+        reboot_poll(seconds - 1, first - Duration::from_secs(1), false)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::InvalidInput
     );
-    let due = seconds + u32::try_from(WEEK.as_secs()).unwrap();
-    assert!(!reboot_poll(due - 1, false).unwrap());
-    assert_eq!(state(), saved);
-    assert!(reboot_poll(due, true).unwrap());
-    assert_ne!(state(), saved);
-    assert!(!reboot_poll(due, false).unwrap());
+    let next_trial = crate::common::running_as(&trial, next_boot.boot_id(), next_boot.build());
+    let early = Some(reboot_sample(due - 1, first));
+    let refused = poll(&dir, early, first, &next_trial, fits, no_read);
+    assert_eq!(checkpoint(&dir).unwrap(), saved);
+    assert!(!reboot_poll(due - 1, first, false).unwrap());
+    let anchored = checkpoint(&dir).unwrap();
+    let jumped_at = first + Duration::from_millis(500);
+    let jumped = reboot_sample(due + 100 * week, jumped_at);
+    assert!(!check(&next_boot, jumped, jumped_at, false).unwrap());
+    assert!(!check(&next_boot, jumped, scan - tick, false).unwrap());
+    assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert_ne!(anchored, saved);
+    assert_eq!(checkpoint(&dir).unwrap(), anchored);
+    assert!(reboot_poll(due, scan, true).unwrap());
+    assert_ne!(checkpoint(&dir).unwrap(), anchored);
+    assert!(!reboot_poll(due, scan, false).unwrap());
     let mut mismatch = fits;
     mismatch[usize::from(rig.target.index())].build.fit_sha256[31] ^= 1;
-    let fresh = reboot_sample(due);
-    let error = poll(&dir, Some(fresh), WEEK, &next_boot, mismatch, open_checked).unwrap_err();
+    let fresh = reboot_sample(due, scan);
+    let failed = scan + WEEK;
+    let error = poll(
+        &dir,
+        Some(fresh),
+        failed,
+        &next_boot,
+        mismatch,
+        open_checked,
+    )
+    .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "boot payload mismatch");
-    assert!(!check(&next_boot, fresh, WEEK + Duration::from_secs(3599), false).unwrap());
-    assert!(check(&next_boot, fresh, WEEK + Duration::from_secs(3600), true).unwrap());
+    let retry = failed + Duration::from_secs(3600);
+    assert!(!check(&next_boot, fresh, retry - Duration::from_secs(1), false).unwrap());
+    assert!(check(&next_boot, fresh, retry, true).unwrap());
     untouched(&after, "the scrubbed blocks moved again");
     let dev = rig.power_on();
     assert_eq!(running(&dev), rig.target.other());
@@ -1146,7 +1186,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=4"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2"
     )
 }
 
