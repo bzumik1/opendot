@@ -7,12 +7,36 @@ LOCAL=${OPENDOT_LOCAL_DIR:-$OPENDOT/local}
 RUST_TARGET=aarch64-unknown-linux-musl
 AGENT_BUILD=$BUILD_DIR/opendot-agent
 
-cd "$OPENDOT"
-env -i HOME="$HOME" PATH="$PATH" \
+AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
+case "$AGENT_HTTPS" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_AGENT_HTTPS must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+
+set -- HOME="$HOME" PATH="$PATH" \
 	RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
 	CARGO_TARGET_DIR="$AGENT_BUILD" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}" \
-	RUSTFLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-	cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent
+	RUSTFLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+if [ "$AGENT_HTTPS" = 1 ]; then
+	for tool in aarch64-linux-gcc aarch64-linux-ar; do
+		[ -x "${HOST_DIR:-}/bin/$tool" ] || { echo "post-build: ${HOST_DIR:-HOST_DIR}/bin/$tool is missing; the HTTPS agent needs it for ring" >&2; exit 1; }
+	done
+	[ -n "${STAGING_DIR:-}" ] || { echo "post-build: STAGING_DIR is not set; the HTTPS agent needs it for ring" >&2; exit 1; }
+	set -- "$@" \
+		CC_aarch64_unknown_linux_musl="$HOST_DIR/bin/aarch64-linux-gcc" \
+		AR_aarch64_unknown_linux_musl="$HOST_DIR/bin/aarch64-linux-ar" \
+		CFLAGS_aarch64_unknown_linux_musl="--sysroot=$STAGING_DIR"
+fi
+set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent
+if [ "$AGENT_HTTPS" = 1 ]; then
+	set -- "$@" --features announce-https
+fi
+
+cd "$OPENDOT"
+env -i "$@"
 cd - > /dev/null
 install -D -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-agent" "$TARGET/usr/bin/opendot-agent"
 
@@ -33,7 +57,7 @@ if [ -L "$TARGET/etc/dropbear" ]; then
 fi
 install -d -m 0700 "$TARGET/etc/dropbear"
 
-rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local" "$TARGET/etc/opendot/api.key"
+rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local" "$TARGET/etc/opendot/api.key" "$TARGET/etc/opendot/ha-ca.pem"
 rm -rf "$TARGET/root/.ssh"
 install -d -m 0755 "$TARGET/etc/wpa_supplicant"
 sed -n 's/^BR2_TARGET_GENERIC_HOSTNAME="\(.*\)"$/\1/p' "$BR2_CONFIG" > "$TARGET/etc/hostname"

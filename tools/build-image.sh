@@ -10,7 +10,16 @@ out=${OPENDOT_OUT:-$repo/out}
 jobs=${OPENDOT_JOBS:-8}
 local_dir=${OPENDOT_LOCAL_DIR:-$repo/local}
 stock_loader=${OPENDOT_STOCK_LOADER:-0}
+agent_https=${OPENDOT_AGENT_HTTPS-0}
 targets=${*:-all}
+
+case "$agent_https" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_AGENT_HTTPS must be 0 or 1" >&2
+	exit 1
+	;;
+esac
 
 set --
 if [ -d "$local_dir" ]; then
@@ -31,6 +40,7 @@ docker run --rm \
 	-e JOBS="$jobs" \
 	-e TARGETS="$targets" \
 	-e STOCK_LOADER="$stock_loader" \
+	-e OPENDOT_AGENT_HTTPS="$agent_https" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
