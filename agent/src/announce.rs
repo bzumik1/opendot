@@ -739,11 +739,9 @@ mod tests {
             self.changed.notify_all();
             let (open, _) = self
                 .changed
-                .wait_timeout_while(
-                    self.open.lock().unwrap(),
-                    Duration::from_secs(3),
-                    |open| !*open,
-                )
+                .wait_timeout_while(self.open.lock().unwrap(), Duration::from_secs(3), |open| {
+                    !*open
+                })
                 .unwrap();
             assert!(*open, "the gate stayed closed");
         }
@@ -757,7 +755,11 @@ mod tests {
                     |entered| *entered < count,
                 )
                 .unwrap();
-            assert!(!timeout.timed_out(), "{} workers reached the gate", *entered);
+            assert!(
+                !timeout.timed_out(),
+                "{} workers reached the gate",
+                *entered
+            );
         }
 
         fn release(&self) {

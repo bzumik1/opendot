@@ -183,14 +183,30 @@ impl fmt::Display for Refused {
 enum Phase {
     Idle,
     #[cfg_attr(not(feature = "announce"), allow(dead_code))]
-    Quieting { deadline: Instant, frames: u32 },
-    Starting { deadline: Instant },
-    Requested { deadline: Instant },
-    Streaming { started: Instant },
-    AwaitingEnd { deadline: Instant },
+    Quieting {
+        deadline: Instant,
+        frames: u32,
+    },
+    Starting {
+        deadline: Instant,
+    },
+    Requested {
+        deadline: Instant,
+    },
+    Streaming {
+        started: Instant,
+    },
+    AwaitingEnd {
+        deadline: Instant,
+    },
     Aborting,
-    Draining { deadline: Instant, heard: bool },
-    Retiring { deadline: Instant },
+    Draining {
+        deadline: Instant,
+        heard: bool,
+    },
+    Retiring {
+        deadline: Instant,
+    },
 }
 
 impl Phase {
@@ -1259,7 +1275,10 @@ impl Voice {
             Phase::Draining { .. } if answered && inner.ended => {
                 inner.settle(Phase::Idle, "ended by the client");
             }
-            Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. } | Phase::Draining { .. }
+            Phase::Idle
+            | Phase::Quieting { .. }
+            | Phase::Starting { .. }
+            | Phase::Draining { .. }
                 if !error =>
             {
                 return Some((RUN_REQUEST, Vec::new()));
@@ -4315,7 +4334,10 @@ pub(crate) mod tests {
             drop(c.client);
             let started = Instant::now();
             while c.voice.status().subscribed {
-                assert!(started.elapsed() < Duration::from_secs(3), "still subscribed");
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "still subscribed"
+                );
                 thread::sleep(Duration::from_millis(1));
             }
             c.fake.busy.store(false, Ordering::SeqCst);
