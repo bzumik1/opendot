@@ -64,6 +64,8 @@ REQUEST = "sensor.one_last_request"
 ROUNDS = 50
 TRIAL_LIMIT_MS = "4000"
 APPROVED = pathlib.Path("/approved")
+REFUSED = pathlib.Path("/refused")
+UNAPPROVED = {"foreign": "1.1", "unsigned": "1.1", "mispaired": "1.0"}
 VOLUMES = {"a": ("9-system_a", "7-boot_a"), "b": ("10-system_b", "8-boot_b")}
 POINTS = ["system 0", "system 3000000", "fit 0", "fit 5000000", "readback 0"]
 MAX_RESIDENT_KB = 8192
@@ -112,7 +114,20 @@ class Lab:
         ).stdout
         if not real:
             (self.root / "builds").rename(self.state / "builds")
+        if real:
+            registry = self.with_unapproved(registry)
         (self.state / "registry").write_text(registry)
+
+    def with_unapproved(self, registry):
+        header, *lines, device = registry.splitlines()
+        systems = {line.split()[1]: line.split()[4:] for line in lines}
+        for version, system in UNAPPROVED.items():
+            fit = (REFUSED / f"{version}.itb").read_bytes()
+            digest = hashlib.sha256(fit).hexdigest()
+            (self.state / "builds" / f"{digest}.itb").write_bytes(fit)
+            lines.append(" ".join(["build", version, str(len(fit)), digest, *systems[system]]))
+            device += f",{version}"
+        return "\n".join([header, *lines, device, ""])
 
     def start(self, name):
         if name == "controller":
@@ -151,6 +166,10 @@ class Lab:
     def written(self, slot):
         stats = [(self.root / "one" / "volumes" / v).stat() for v in VOLUMES[slot]]
         return [(s.st_size, s.st_mtime_ns) for s in stats]
+
+    def records(self):
+        files = sorted(f for f in (self.root / "one" / "cache").rglob("*") if f.is_file())
+        return [(f.name, f.stat().st_mtime_ns, f.read_bytes()) for f in files]
 
     def resident_kb(self, name):
         status = pathlib.Path(f"/proc/{self.processes[name].pid}/status").read_text()
@@ -737,6 +756,8 @@ def approved_pairs():
 async def real_files(home):
     lab = home.lab
     pairs = approved_pairs()
+    check(set(pairs) == {"1.0", "1.1"} and not set(pairs["1.0"]) & set(pairs["1.1"]),
+          "the two approved builds share neither the system nor the FIT")
     check(lab.pair("a") == pairs["1.0"], "slot a starts with the approved files of 1.0")
 
     async def step(service, expected, **data):
@@ -749,7 +770,22 @@ async def real_files(home):
               f"after the {service} slot {target} holds the approved system and FIT of {expected}")
         check(lab.pair(active) == kept and lab.written(active) == stamp, f"slot {active} was not written")
 
+    async def unapproved(running):
+        records, attempts = lab.records(), lab.attempts()
+        check(bool(records), "the device has boot records")
+        both = [(lab.pair(s), lab.written(s)) for s in "ab"]
+        for version in UNAPPROVED:
+            await home.fails("job_failed", "install", version=version)
+            error = home.state().attributes["last_error"]
+            check(error == "device_refused:not-approved", f"the device does not know {version} as approved ({error})")
+            home.runs(running)
+        check(lab.records() == records and lab.attempts() == attempts
+              and [(lab.pair(s), lab.written(s)) for s in "ab"] == both,
+              "the refusals changed no boot record, no slot and started no trial")
+
+    await unapproved("1.0")
     await step("install", "1.1", version="1.1")
+    await unapproved("1.1")
     await step("rollback", "1.0")
     await step("rollback", "1.1")
     await step("install", "1.0", version="1.0")
