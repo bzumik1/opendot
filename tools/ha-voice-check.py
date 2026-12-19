@@ -7,7 +7,6 @@ import pathlib
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -22,7 +21,9 @@ from aioesphomeapi import (
 spec = importlib.util.spec_from_file_location("ha_api_check", pathlib.Path(__file__).with_name("ha-api-check.py"))
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
-check = api.check
+check_run = api.check_run
+check = check_run.check
+say = check_run.say
 pace_spec = importlib.util.spec_from_file_location("frame_pace", pathlib.Path(__file__).with_name("frame_pace.py"))
 pace = importlib.util.module_from_spec(pace_spec)
 pace_spec.loader.exec_module(pace)
@@ -44,23 +45,24 @@ def synthetic(frames):
 
 
 class Agent:
-    def __init__(self, binary, port, key_file, voice=True):
-        extra = ["--voice", "synthetic"] if voice else []
-        self.process = subprocess.Popen(
-            [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, *extra],
-            stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+    def __init__(self, binary, port, key_file, source="synthetic"):
+        extra = ["--voice", source] if source else []
         self.lines = asyncio.Queue()
         self.loop = asyncio.get_running_loop()
-        self.loop.run_in_executor(None, self.drain)
+        self.process = check_run.Process(
+            [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, *extra],
+            self.heard,
+            stdin=subprocess.PIPE,
+        )
+        self.send = self.process.send
+        self.stop = self.process.stop
 
-    def drain(self):
-        for line in self.process.stderr:
-            api.AGENT_LOG.append(line)
-            print(f"  agent: {line.rstrip()}")
-            self.loop.call_soon_threadsafe(self.lines.put_nowait, line.strip())
+    def heard(self, line):
+        api.AGENT_LOG.append(line)
+        self.loop.call_soon_threadsafe(self.lines.put_nowait, line.strip())
+
+    def close_console(self):
+        self.process.process.stdin.close()
 
     async def wait_for(self, text):
         async with asyncio.timeout(15):
@@ -71,8 +73,7 @@ class Agent:
     async def command(self, line):
         while not self.lines.empty():
             self.lines.get_nowait()
-        self.process.stdin.write(line + "\n")
-        self.process.stdin.flush()
+        self.send(line)
         async with asyncio.timeout(10):
             while True:
                 answer = await self.lines.get()
@@ -83,9 +84,6 @@ class Agent:
         async with asyncio.timeout(10):
             while " idle," not in await self.command("status"):
                 await asyncio.sleep(0.05)
-
-    def stop(self):
-        api.stop(self.process)
 
 
 class Assist:
@@ -220,8 +218,7 @@ async def events_cut_run(agent, assist, name, stops):
 
 def blocked_command(agent, line):
     mark = len(api.AGENT_LOG)
-    agent.process.stdin.write(line + "\n")
-    agent.process.stdin.flush()
+    agent.send(line)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         for answer in api.AGENT_LOG[mark:]:
@@ -399,7 +396,7 @@ async def reconnection(binary, port, key, key_file, agent, assist):
     sessions[-1].reset()
     await agent.command("start 900")
     await sessions[-1].received(5)
-    agent.process.stdin.close()
+    agent.close_console()
     await agent.wait_for("console closed")
     await client.device_info()
     count = len(sessions[-1].frames)
@@ -417,7 +414,7 @@ async def suite(binary, port, directory):
     refused_start(binary, ["--voice", "synthetic"], "without --encryption-key-file", "voice refused without encryption")
     refused_start(binary, ["--voice", "mic", "--encryption-key-file", key_file], "unknown voice source", "only the synthetic source exists")
 
-    agent = Agent(binary, port, key_file, voice=False)
+    agent = Agent(binary, port, key_file, source=None)
     await agent.wait_for("serving")
     client = await connect(port, key)
     check(features(await client.device_info(), client) == 0, "voice is off by default")
@@ -484,7 +481,7 @@ async def main():
     parser.add_argument("--runner")
     args = parser.parse_args()
     binary = [args.runner, args.binary] if args.runner else [args.binary]
-    print(f"aioesphomeapi {version('aioesphomeapi')}")
+    say(f"aioesphomeapi {version('aioesphomeapi')}")
     for name, passed in pace.self_test():
         check(passed, f"pace check: {name}")
     directory = tempfile.mkdtemp(prefix="opendot-voice-")
@@ -492,8 +489,7 @@ async def main():
         await suite(binary, args.port, directory)
     finally:
         shutil.rmtree(directory)
-    print("PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    check_run.run(main)
