@@ -36,7 +36,12 @@ fn playback_scenario_reports_layout_and_lags() {
     assert_eq!(bytes.len(), 96_000 * 6 * 4);
     let (ok, out, _) = analyze(&bytes, &["--mute", "unmuted", "--expect-frames", "96000"]);
     assert!(ok);
-    assert!(out.contains("identification=consistent"), "{out}");
+    assert!(
+        out.contains("identification=consistent converter=consistent reference=live-unproven"),
+        "{out}"
+    );
+    assert!(out.contains("reference_proof=proven ch4"), "{out}");
+    assert!(out.contains("mic_order=assumed"), "{out}");
     assert!(
         out.contains("sync ref=ch4 mic=ch0 full_rate lag=48 "),
         "{out}"
@@ -54,21 +59,40 @@ fn default_mute_reading_is_unknown_and_forwards_nothing() {
     let (ok, out, _) = analyze(&synth("idle", "0.5"), &[]);
     assert!(ok);
     assert!(out.contains("identification=unverifiable"));
+    assert!(out.contains("analysis=pre-gate"));
     assert!(out.contains("gate reading=Unknown open_frames=0 "), "{out}");
     assert!(out.contains("final=closed:unknown"), "{out}");
 }
 
 #[test]
-fn dropout_and_trailing_bytes_are_reported() {
+fn dropout_and_trailing_bytes_are_reported_and_close_the_gate() {
     let mut bytes = synth("dropout", "1");
     bytes.extend_from_slice(&[0; 7]);
-    let (ok, out, _) = analyze(&bytes, &["--sku", "ak5704"]);
-    assert!(ok);
+    let mut child = Command::new(BIN)
+        .args(["analyze", "--sku", "ak5704", "--mute", "unmuted"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(&bytes);
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3));
     assert!(
-        out.contains("dropout start=48000 len=960 at_end=false"),
-        "{out}"
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("partial frame of 7 bytes")
     );
-    assert!(out.contains("trailing_bytes=7"), "{out}");
+    assert!(
+        text.contains("zero_run kind=dropout start=48000 len=960 at_end=false"),
+        "{text}"
+    );
+    assert!(
+        text.contains("input=truncated trailing_bytes=7 gate=forced-closed"),
+        "{text}"
+    );
+    assert!(text.contains("final=closed:fault"), "{text}");
 }
 
 #[test]

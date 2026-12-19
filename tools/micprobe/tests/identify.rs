@@ -1,6 +1,6 @@
 use micprobe::frame::Layout;
 use micprobe::frame::Sku;
-use micprobe::ident::{Activity, Verdict, identify};
+use micprobe::ident::{Activity, Reference, Verdict, identify};
 use micprobe::synth::{Scene, render};
 
 fn verdict(scene: &Scene) -> (Verdict, Vec<String>) {
@@ -19,9 +19,14 @@ fn idle_capture_cannot_prove_the_reference() {
 }
 
 #[test]
-fn playback_capture_is_consistent() {
-    let (v, notes) = verdict(&Scene::playback(Sku::Tlv320adc5140, 0.5));
-    assert_eq!(v, Verdict::Consistent, "{notes:?}");
+fn playback_capture_has_consistent_slots_and_an_unproven_reference() {
+    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+        let s = Scene::playback(sku, 0.5);
+        let id = identify(&render(&s).capture, &Layout::ul9(sku));
+        assert_eq!(id.converter, Verdict::Consistent, "{:?}", id.notes);
+        assert_eq!(id.reference, Reference::LiveUnproven);
+        assert_eq!(id.verdict, Verdict::Unverifiable);
+    }
 }
 
 #[test]

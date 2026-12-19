@@ -73,7 +73,24 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn run() -> Result<(), String> {
+enum Failure {
+    Usage(String),
+    Truncated(usize),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Failure {
+        Failure::Usage(e)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(e: &str) -> Failure {
+        Failure::Usage(e.to_string())
+    }
+}
+
+fn run() -> Result<(), Failure> {
     let mut argv = std::env::args().skip(1);
     let cmd = argv.next().ok_or(USAGE)?;
     let args = parse(argv)?;
@@ -88,7 +105,7 @@ fn run() -> Result<(), String> {
                 .read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;
             if bytes.len() as u64 > limit {
-                return Err(format!("input exceeds --max-seconds {}", args.max_seconds));
+                return Err(format!("input exceeds --max-seconds {}", args.max_seconds).into());
             }
             let parsed = Capture::from_s32le(&bytes, layout.channels(), layout.rate);
             drop(bytes);
@@ -97,18 +114,22 @@ fn run() -> Result<(), String> {
                 expected_frames: args.expect_frames,
                 trailing_bytes: parsed.trailing_bytes,
             };
-            print!("{}", analyze(&parsed.capture, &layout, &opts));
+            let analysis = analyze(&parsed.capture, &layout, &opts);
+            print!("{analysis}");
+            if analysis.truncated {
+                return Err(Failure::Truncated(analysis.continuity.trailing_bytes));
+            }
             Ok(())
         }
         "synth" => {
             let scene = Scene::by_name(&args.scenario, args.sku, args.seconds)
                 .ok_or_else(|| format!("unknown scenario {}", args.scenario))?;
-            io::stdout()
+            Ok(io::stdout()
                 .write_all(&render(&scene).capture.to_s32le())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?)
         }
-        "mute" => mute(&args),
-        _ => Err(USAGE.to_string()),
+        "mute" => Ok(mute(&args)?),
+        _ => Err(USAGE.into()),
     }
 }
 
@@ -148,9 +169,15 @@ fn mute(args: &Args) -> Result<(), String> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(Failure::Usage(e)) => {
             eprintln!("micprobe: {e}");
             ExitCode::from(2)
+        }
+        Err(Failure::Truncated(n)) => {
+            eprintln!(
+                "micprobe: input ends with a partial frame of {n} bytes; the gate was forced closed"
+            );
+            ExitCode::from(3)
         }
     }
 }

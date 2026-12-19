@@ -36,6 +36,7 @@ pub enum Closed {
     Muted,
     Settling,
     SuspectCut,
+    Fault,
 }
 
 impl Closed {
@@ -47,6 +48,7 @@ impl Closed {
             Closed::Muted => "muted",
             Closed::Settling => "settling",
             Closed::SuspectCut => "suspect-cut",
+            Closed::Fault => "fault",
         }
     }
 }
@@ -72,8 +74,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub open_hold: usize,
-    pub retract: usize,
     pub max_reading_age: usize,
+    pub assumed_switch_latency: usize,
     pub suspect_zero_run: usize,
     pub nonzero_while_muted: usize,
 }
@@ -83,11 +85,15 @@ impl Policy {
         let ms = |m: u32| (rate / 1000 * m) as usize;
         Policy {
             open_hold: ms(250),
-            retract: ms(100),
-            max_reading_age: ms(200),
+            max_reading_age: ms(100),
+            assumed_switch_latency: ms(70),
             suspect_zero_run: ms(50),
             nonzero_while_muted: ms(50),
         }
+    }
+
+    pub fn retention(&self) -> usize {
+        self.max_reading_age + self.assumed_switch_latency
     }
 }
 
@@ -109,13 +115,14 @@ pub struct Gate {
     events: Vec<Event>,
     open_frames: u64,
     opened_at: u64,
+    closures: u64,
 }
 
 impl Gate {
     pub fn new(policy: Policy, mics: Vec<usize>) -> Gate {
         let delay = mics
             .iter()
-            .map(|_| VecDeque::from(vec![0; policy.retract]))
+            .map(|_| VecDeque::from(vec![0; policy.retention()]))
             .collect();
         Gate {
             policy,
@@ -134,6 +141,7 @@ impl Gate {
             events: Vec::new(),
             open_frames: 0,
             opened_at: 0,
+            closures: 0,
         }
     }
 
@@ -178,11 +186,46 @@ impl Gate {
         self.frame
     }
 
+    pub fn closures(&self) -> u64 {
+        self.closures
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    pub fn fault(&mut self) {
+        self.close(Closed::Fault);
+        self.reading = MuteReading::Unknown;
+        self.reading_at = None;
+        self.unmuted_since = None;
+        self.state = Err(Closed::Fault);
+    }
+
+    fn close(&mut self, reason: Closed) {
+        for d in &mut self.delay {
+            d.iter_mut().for_each(|v| *v = 0);
+        }
+        self.closures += 1;
+        if self.open {
+            let retracted =
+                (self.frame - self.opened_at).min(self.policy.retention() as u64) as usize;
+            self.events.push(Event::Closed {
+                frame: self.frame,
+                reason,
+                retracted,
+            });
+        }
+        self.open = false;
+    }
+
     fn decide(&mut self) -> Result<(), Closed> {
         let Some(at) = self.reading_at else {
+            self.unmuted_since = None;
             return Err(Closed::NoReading);
         };
-        if self.frame - at > self.policy.max_reading_age as u64 {
+        if self.frame - at >= self.policy.max_reading_age as u64 {
+            self.unmuted_since = None;
             return Err(Closed::Stale);
         }
         match self.reading {
@@ -228,17 +271,10 @@ impl Gate {
             }
             let state = self.decide();
             let open = state.is_ok();
-            if self.open && !open {
-                let retracted =
-                    (self.frame - self.opened_at).min(self.policy.retract as u64) as usize;
-                for d in &mut self.delay {
-                    d.iter_mut().for_each(|v| *v = 0);
-                }
-                self.events.push(Event::Closed {
-                    frame: self.frame,
-                    reason: state.unwrap_err(),
-                    retracted,
-                });
+            if let Err(reason) = state
+                && self.open
+            {
+                self.close(reason);
             } else if !self.open && open {
                 self.opened_at = self.frame;
                 self.events.push(Event::Opened { frame: self.frame });

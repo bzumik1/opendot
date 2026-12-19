@@ -92,10 +92,10 @@ fn unmuted_opens_after_the_hold_and_output_is_delayed_by_the_retract() {
         }
     );
     let first_open = p.open_hold;
-    assert!(out[0][..first_open + p.retract].iter().all(|&v| v == 0));
+    assert!(out[0][..first_open + p.retention()].iter().all(|&v| v == 0));
     assert_eq!(
-        out[0][first_open + p.retract..],
-        cap.channels[0][first_open..cap.frames() - p.retract]
+        out[0][first_open + p.retention()..],
+        cap.channels[0][first_open..cap.frames() - p.retention()]
     );
 }
 
@@ -120,10 +120,10 @@ fn mute_closes_at_once_and_retracts_what_was_in_flight() {
     assert!(g.events().contains(&Event::Closed {
         frame: mute_at as u64,
         reason: Closed::Muted,
-        retracted: p.retract
+        retracted: p.retention()
     }));
     assert!(out[0][mute_at..].iter().all(|&v| v == 0));
-    let last_released = mute_at - p.retract;
+    let last_released = mute_at - p.retention();
     assert_eq!(out[0][mute_at - 1], cap.channels[0][last_released - 1]);
     assert!(
         g.events()
@@ -163,7 +163,7 @@ fn digital_zero_while_unmuted_is_a_suspected_cut_and_needs_a_new_hold() {
     assert!(ev.contains(&Event::Closed {
         frame: suspect,
         reason: Closed::SuspectCut,
-        retracted: p.retract
+        retracted: p.retention()
     }));
     let mut reopened = ev.iter().filter_map(|e| match e {
         Event::Opened { frame } => Some(*frame),
@@ -209,10 +209,10 @@ fn random_readings_never_release_audio_captured_while_not_safely_open() {
         }
         f += n;
     }
-    assert!(released.len() > 10_000, "{}", released.len());
+    assert!(released.len() > 1_000, "{}", released.len());
     assert!(released.len() < frames / 2, "{}", released.len());
     for &(out, src) in &released {
-        assert_eq!(out - src, p.retract);
+        assert_eq!(out - src, p.retention());
         assert!(
             open[src..=out].iter().all(|&o| o),
             "released {src} across a closed gate"

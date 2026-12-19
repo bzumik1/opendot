@@ -1,5 +1,6 @@
 use crate::decimate::Decimator;
 use crate::frame::{FULL_SCALE, Layout};
+use crate::mute::{Gate, MuteReading, Policy};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
@@ -31,6 +32,10 @@ impl FrontEnd {
         })
     }
 
+    pub fn discard(&mut self) {
+        self.mic_dec.iter_mut().for_each(Decimator::reset);
+    }
+
     pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {
         let norm =
             |c: &[i32]| -> Vec<f64> { c.iter().map(|&s| f64::from(s) / FULL_SCALE).collect() };
@@ -57,6 +62,62 @@ impl FrontEnd {
                     .map(|v| v as f32)
                     .collect(),
             );
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pipeline {
+    gate: Gate,
+    front: FrontEnd,
+    closures: u64,
+    discarded_blocks: u64,
+}
+
+impl Pipeline {
+    pub fn new(layout: &Layout, policy: Policy, wideband: bool) -> Option<Pipeline> {
+        Some(Pipeline {
+            gate: Gate::new(policy, layout.mics()),
+            front: FrontEnd::new(layout, wideband)?,
+            closures: 0,
+            discarded_blocks: 0,
+        })
+    }
+
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    pub fn discarded_blocks(&self) -> u64 {
+        self.discarded_blocks
+    }
+
+    pub fn observe(&mut self, reading: MuteReading) {
+        self.gate.observe(reading);
+    }
+
+    pub fn fault(&mut self) {
+        self.gate.fault();
+        self.front.discard();
+        self.closures = self.gate.closures();
+    }
+
+    pub fn process(&mut self, block: &[Vec<i32>]) -> Output {
+        let mut gated = block.to_vec();
+        self.gate.process(&mut gated);
+        let closed_now = self.gate.closures() != self.closures;
+        self.closures = self.gate.closures();
+        if closed_now || !self.gate.is_open() {
+            self.front.discard();
+        }
+        let mut out = self.front.process(&gated);
+        if closed_now || !self.gate.is_open() {
+            self.discarded_blocks += 1;
+            for v in out.wideband.iter_mut().chain(out.voice_mics.iter_mut()) {
+                v.iter_mut().for_each(|x| *x = 0.0);
+            }
+            self.front.discard();
         }
         out
     }
