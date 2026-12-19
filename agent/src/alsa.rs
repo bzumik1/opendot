@@ -283,6 +283,10 @@ impl<P: Pcm> Sink for AlsaSink<P> {
     fn discard(&mut self) {
         self.abandon();
     }
+
+    fn healthy(&self) -> bool {
+        self.halted.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -332,6 +336,10 @@ impl<P: Pcm> Sink for Reported<P> {
     fn discard(&mut self) {
         self.sink.discard();
         self.record(true);
+    }
+
+    fn healthy(&self) -> bool {
+        self.sink.healthy()
     }
 }
 
@@ -1288,6 +1296,158 @@ mod tests {
             (fake.prepares, fake.writes, fake.drains, fake.halts),
             (prepares, writes, drains, 1)
         );
+    }
+
+    type Stack = (Box<dyn Sink>, Arc<Mutex<Report>>);
+
+    fn stack(fake: &Arc<Mutex<Fake>>) -> Stack {
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let report = Arc::new(Mutex::new(Report::default()));
+        let sink = Reported::new(
+            AlsaSink::new(Shared(Arc::clone(fake)), FORMAT, BUFFER as u32),
+            Arc::clone(&report),
+        );
+        let player = Attenuated::new(Dl2::new(sink, Arc::clone(&output)), output);
+        (Box::new(player), report)
+    }
+
+    fn captured(fake: &Arc<Mutex<Fake>>) -> Stack {
+        let (inner, report) = stack(fake);
+        let path = std::env::temp_dir().join(format!("sink-health-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let capture = crate::announce::Capture::create(inner, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        (Box::new(capture), report)
+    }
+
+    const STACKS: [fn(&Arc<Mutex<Fake>>) -> Stack; 2] = [stack, captured];
+
+    fn feed(player: &mut dyn Sink, cancel: &AtomicBool) {
+        player.begin(MONO);
+        for piece in tone().chunks(4_096).take(8) {
+            assert!(player.write(piece, cancel));
+        }
+    }
+
+    #[test]
+    fn a_fresh_sink_is_healthy_alone_and_through_every_wrapper() {
+        assert!(sink(Fake::default()).healthy());
+        for build in STACKS {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (player, _) = build(&fake);
+            assert!(player.healthy());
+        }
+    }
+
+    #[test]
+    fn a_failed_discard_halt_makes_every_wrapper_unhealthy_for_good() {
+        for build in STACKS {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (mut player, report) = build(&fake);
+            let cancel = quiet();
+            feed(&mut *player, &cancel);
+            assert!(player.healthy());
+            fake.lock().unwrap().halt_error = Some(EIO);
+            player.discard();
+            assert_eq!(fake.lock().unwrap().halts, 1);
+            assert!(!player.healthy());
+            assert_eq!(report.lock().unwrap().halt, Some(EIO));
+            fake.lock().unwrap().halt_error = None;
+            assert!(!player.healthy());
+            player.begin(MONO);
+            assert!(!player.healthy());
+            assert!(!player.write(&tone()[..4_096], &cancel));
+            assert!(!player.drain(&cancel));
+            player.discard();
+            assert!(!player.healthy());
+            assert_eq!(fake.lock().unwrap().halts, 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_halt_on_cancel_makes_the_sink_unhealthy_alone_and_in_the_chain() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fake = Fake {
+            on_write: Some((4, Arc::clone(&cancel))),
+            halt_error: Some(EIO),
+            accept: 100,
+            ..Fake::default()
+        };
+        let mut alone = sink(fake);
+        alone.begin(FORMAT);
+        assert!(alone.healthy());
+        assert!(!alone.write(&bytes(5_000, 1), &cancel));
+        assert_eq!(alone.fault(), Some(Fault::Cancelled));
+        assert!(!alone.healthy());
+        alone.pcm.halt_error = None;
+        assert!(!alone.healthy());
+
+        for build in STACKS {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (mut player, _) = build(&fake);
+            let cancel = Arc::new(AtomicBool::new(false));
+            feed(&mut *player, &cancel);
+            {
+                let mut fake = fake.lock().unwrap();
+                fake.on_write = Some((fake.writes + 2, Arc::clone(&cancel)));
+                fake.halt_error = Some(EIO);
+            }
+            assert!(!player.write(&tone()[..16_384], &cancel));
+            assert!(cancel.load(Ordering::SeqCst));
+            assert_eq!(fake.lock().unwrap().halts, 1);
+            assert!(!player.healthy());
+            fake.lock().unwrap().halt_error = None;
+            cancel.store(false, Ordering::SeqCst);
+            assert!(!player.healthy());
+        }
+    }
+
+    #[test]
+    fn a_recoverable_underrun_leaves_every_wrapper_healthy() {
+        for build in STACKS {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (mut player, report) = build(&fake);
+            let cancel = quiet();
+            feed(&mut *player, &cancel);
+            fake.lock().unwrap().advance(Duration::from_secs(1));
+            assert_eq!(fake.lock().unwrap().state, State::Xrun);
+            assert!(!player.write(&tone()[..4_096], &cancel));
+            assert!(player.healthy());
+            assert_eq!(report.lock().unwrap().fault, Some(Fault::Xrun));
+            assert_eq!(report.lock().unwrap().halt, None);
+            assert_eq!(fake.lock().unwrap().halts, 1);
+            player.discard();
+            assert!(player.healthy());
+            let written = fake.lock().unwrap().written.len();
+            feed(&mut *player, &cancel);
+            assert!(player.drain(&cancel));
+            assert!(player.healthy());
+            assert!(fake.lock().unwrap().written.len() > written);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_stream_with_a_working_halt_leaves_every_wrapper_healthy() {
+        for build in STACKS {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (mut player, report) = build(&fake);
+            let cancel = AtomicBool::new(false);
+            feed(&mut *player, &cancel);
+            cancel.store(true, Ordering::SeqCst);
+            assert!(!player.write(&tone()[..4_096], &cancel));
+            assert!(player.healthy());
+            assert_eq!(report.lock().unwrap().halt, None);
+            player.discard();
+            assert!(player.healthy());
+            assert_eq!(fake.lock().unwrap().halts, 1);
+            cancel.store(false, Ordering::SeqCst);
+            let written = fake.lock().unwrap().written.len();
+            feed(&mut *player, &cancel);
+            assert!(player.drain(&cancel));
+            assert!(player.healthy());
+            assert!(fake.lock().unwrap().written.len() > written);
+        }
     }
 
     fn reported(fake: Fake) -> (Reported<Fake>, Arc<Mutex<Report>>) {

@@ -309,6 +309,10 @@ impl<S: Sink> Sink for Dl2<S> {
         self.old = None;
         self.sink.discard();
     }
+
+    fn healthy(&self) -> bool {
+        self.sink.healthy()
+    }
 }
 
 #[cfg(test)]

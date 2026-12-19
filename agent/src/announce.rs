@@ -159,6 +159,10 @@ impl<S: Sink> Sink for Capture<S> {
     fn discard(&mut self) {
         self.sink.discard();
     }
+
+    fn healthy(&self) -> bool {
+        self.sink.healthy()
+    }
 }
 
 pub fn cue() -> &'static [u8] {

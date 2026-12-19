@@ -228,6 +228,10 @@ impl<S: Sink> Sink for Probe<S> {
         self.stats.discards.fetch_add(1, Ordering::SeqCst);
         self.sink.discard();
     }
+
+    fn healthy(&self) -> bool {
+        self.sink.healthy()
+    }
 }
 
 #[derive(Default)]

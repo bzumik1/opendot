@@ -32,6 +32,9 @@ pub trait Sink {
     fn drain(&mut self, cancel: &AtomicBool) -> bool;
     #[cfg(feature = "announce")]
     fn discard(&mut self) {}
+    fn healthy(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(feature = "announce")]
@@ -50,6 +53,10 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
 
     fn discard(&mut self) {
         (**self).discard();
+    }
+
+    fn healthy(&self) -> bool {
+        (**self).healthy()
     }
 }
 
@@ -175,6 +182,10 @@ impl<S: Sink> Sink for Attenuated<S> {
     fn discard(&mut self) {
         self.stream = None;
         self.sink.discard();
+    }
+
+    fn healthy(&self) -> bool {
+        self.sink.healthy()
     }
 }
 
