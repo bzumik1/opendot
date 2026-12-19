@@ -9,7 +9,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Adapter: `Input` (capture side), `Tap` and `Session` (voice side) | `voice-input/src/input.rs`, `tap.rs` | no |
 | Bounded adapter for one interleaved `S32_LE` period, `Input::period` | `voice-input/src/period.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
-| `--voice simulated-ul9`, feature `simulated-voice-input` | `agent/src/voice_input.rs` | no |
+| `--voice simulated-ul9`, feature `simulated-voice-input`; its capture feeds every generated period through `Input::period_with` | `agent/src/voice_input.rs` | no |
 | A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
 
@@ -43,7 +43,7 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 - **Closed by default.** Unknown or unverified polarity, a lost or failed switch, lost events, a press, a pulse, an xrun, a gap, a bad or future timestamp, a malformed block, a full queue or a stalled capture closes the input. Closing overwrites and drops the queue and ends the session for good.
 - **Opening** needs the gate's 250 ms of verified unmuted state again, and then a new explicit `start`.
 - **The end of any run** (stop, end of the audio, the client heard enough, disconnect) also empties the retention and starts a new 250 ms hold. Home Assistant's answer is not aborted by it.
-- **A listener hears only what the gate released.** `Input::block_with` hands the released samples of one block to a closure, and only when the input is open after that block. Nothing else in the agent sees audio outside a run; the only user is the wake word.
+- **A listener hears only what the gate released.** `Input::period_with` (`block_with` for planar blocks) hands the released samples of one period to a closure, and only when the input is open after that block. Nothing else in the agent sees audio outside a run; the only user is the wake word.
 - **Only audio captured after `start`, to the frame.** The retention, the filter's history and the part of the block in progress at `start` that came before it are skipped. The first sample kept has no filter input older than `start` plus 5 ms. The 5 ms are the error of a capture timestamp that the gate tolerates without noticing; without them a run could hold that much from before the start.
 - **What waits for the client is bounded.** From `start` on, released samples go into a queue of 16 000 samples (1 s) in memory, until the client has accepted the run. This is the only place where audio waits. If the queue overflows, the whole run is aborted, not shortened. The queue is overwritten and dropped with every end of a run and every reason that closes the input, and a new run begins with an empty one.
 - **A long-lived input keeps a bounded history.** `Input` limits the gate's list of events to the newest `EVENTS_KEPT` (256); `Input::events_dropped()` counts the older ones that were discarded and `Input::closures()` counts every closure whatever the list holds. The limit changes no decision of the gate: only the list is trimmed. micprobe's own `Gate` and its reports keep the complete history unless a caller sets a limit with `limit_events`.
@@ -82,6 +82,7 @@ The gate measures the sample clock against the host clock and stays closed until
 
 - **A period is whole or nothing.** An empty period, one whose length is not a multiple of 24 bytes (a cut frame or a stray byte) and one above `MAX_PERIOD_FRAMES` (4800 frames, 50 ms, `MAX_PERIOD_BYTES` = 115 200) all close the input as `malformed-block`, like a malformed planar block: the pipeline is faulted, the queue is overwritten and dropped, a running session ends, nothing is released and the gate needs its 250 ms again. The length is checked before decoding, so an oversized period allocates nothing.
 - **The scratch is not kept.** The decoded samples live in a buffer owned by the call. It is overwritten with zeros when the call ends, on every path: success, rejection and a panic of the `released` closure. `Input` holds no copy between calls, so dropping it leaves nothing to clear, and dropping it still closes the session. This covers the adapter's buffer only. micprobe's pipeline makes its own copies (the gated block and the normalised samples for the filter) and frees them without overwriting, in the planar path as well, and the caller's own byte buffer is the caller's.
+- **The simulated agent capture uses it for every period.** In `--voice simulated-ul9` (both clocks, with and without `--wake-word`) the capture thread takes each block from the generator, encodes it with micprobe's `Capture::to_s32le` into the interleaved bytes of one period and gives only those bytes to `Input::period_with`. The decision, the timing (the due time, the sleep and the stepped clock are taken from the block before it is encoded and are not changed), the released samples for the wake word, the references and the unwired slot are those of the planar path, which the voice-input tests still cover. The bytes of the period and the planar block they come from are overwritten with zeros when the period has been delivered. The console has no command that produces a bad period, there is no option for it and no fault injection in the build; the periods the generator makes are always whole.
 - **The bound is the adapter's, not the device's.** 4800 frames is a limit chosen for memory and for the gate's timing; it is not a measured period size.
 
 What the tests show, with generated fixtures only (the bytes are built by hand with `to_le_bytes`, not by micprobe's encoder):
@@ -91,6 +92,14 @@ What the tests show, with generated fixtures only (the bytes are built by hand w
 - big-endian bytes, the first two slots swapped, and the channels one after another instead of interleaved each give different audio, so the checks can see those mistakes;
 - the largest period is accepted and one frame more is closed; each of an empty period, a cut frame, a stray byte, an oversized period and a period dated in the future closes, drops the queue and the session, and holds the input closed until a new hold and a new `start`;
 - the decoded scratch is zero after the guard ends and after a panic unwinds it.
+
+What the agent's tests show on the same path (`agent/src/voice_input.rs`, stepped clock, an empty period, a cut frame, a stray byte and an oversized one in turn, each handed to the capture's own delivery step in place of the generated period):
+
+- a run that is `starting` ends at once: the run is idle, the mute state is unknown, a new `start` is refused as `the mute state is unknown`, the tap refuses a session, and the input opens again only after the gate's 250 ms, when a new `start` is a new run;
+- loud speech queued for a session that nobody has read yet is dropped, the session reads `Lost` with nothing, and the session of the next run, after the input has opened again, contains no sample near the level of that speech;
+- with `OPENDOT_WAKE_WORD_MODEL` set (`cargo test -p opendot-agent --features simulated-voice-input a_malformed_period_clears -- --ignored`), a listener that has been hearing is cleared by the bad period, and hears again after the input has opened. The default suite does not run this part, because the pinned models are not in the repository. Without the clearing in the capture the test fails.
+
+A run in the `streaming` phase and the real delivery of a period to the client are not part of these tests; the run is stopped by the same abort, which the voice tests cover.
 
 What this does **not** show, and what is a hardware gap:
 

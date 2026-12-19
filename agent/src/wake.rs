@@ -32,6 +32,11 @@ impl Listener {
         self.detector.known().phrase
     }
 
+    #[cfg(test)]
+    pub fn is_listening(&self) -> bool {
+        self.heard.is_some()
+    }
+
     pub fn clear(&mut self) {
         if self.heard.take().is_some() {
             self.detector.reset();

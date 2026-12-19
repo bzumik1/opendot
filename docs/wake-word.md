@@ -51,7 +51,7 @@ Judged from their licences, sources and documentation; none of them was tried.
 
 ## When a word starts a run
 
-`Listener` (`agent/src/wake.rs`) gets samples only from `Input::block_with`, which calls it for a block that the gate released and that the input accepted as open. A heard phrase starts a run only if **all** of this holds, from the first sample the detector saw until the start:
+`Listener` (`agent/src/wake.rs`) gets samples only from `Input::period_with` (`block_with` for planar blocks), which calls it for a period that the gate released and that the input accepted as open. A heard phrase starts a run only if **all** of this holds, from the first sample the detector saw until the start:
 
 - the mute state is verified as off;
 - a client is subscribed and it is the same one, with no second one waiting;
