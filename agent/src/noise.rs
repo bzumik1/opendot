@@ -14,7 +14,8 @@ const PROLOGUE: &[u8] = b"NoiseAPIInit\x00\x00";
 const PROTOCOL_NOISE: u8 = 0x01;
 const HANDSHAKE_OK: u8 = 0x00;
 const HANDSHAKE_REJECT: u8 = 0x01;
-const MAX_HANDSHAKE_FRAME: usize = 128;
+pub const MAX_HANDSHAKE_FRAME: usize = 128;
+const KEY_REFUSED: &str = "Handshake MAC failure";
 const TAG_LEN: usize = 16;
 const DATA_HEADER_LEN: usize = 4;
 const MAX_KEY_FILE: u64 = 256;
@@ -132,6 +133,96 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
 }
 
+pub enum BadFrame {
+    Indicator,
+    TooLarge,
+}
+
+pub fn split_frame(buffer: &mut Vec<u8>, limit: usize) -> Result<Option<Vec<u8>>, BadFrame> {
+    let Some(&first) = buffer.first() else {
+        return Ok(None);
+    };
+    if first != PREAMBLE {
+        return Err(BadFrame::Indicator);
+    }
+    if buffer.len() < 3 {
+        return Ok(None);
+    }
+    let length = usize::from(u16::from_be_bytes([buffer[1], buffer[2]]));
+    if length > limit {
+        return Err(BadFrame::TooLarge);
+    }
+    if buffer.len() < 3 + length {
+        return Ok(None);
+    }
+    let frame = buffer[3..3 + length].to_vec();
+    buffer.drain(..3 + length);
+    Ok(Some(frame))
+}
+
+pub fn server_hello(name: &str, mac: &Mac) -> Vec<u8> {
+    let mut hello = vec![PROTOCOL_NOISE];
+    hello.extend_from_slice(name.as_bytes());
+    hello.push(0);
+    hello.extend_from_slice(mac.compact().as_bytes());
+    hello.push(0);
+    hello
+}
+
+pub struct Initiator<'a> {
+    key: &'a NoiseKey,
+    handshake: Box<HandshakeState>,
+}
+
+impl<'a> Initiator<'a> {
+    pub fn new(key: &'a NoiseKey) -> io::Result<(Self, Vec<u8>)> {
+        let mut handshake = snow::Builder::new(PATTERN.parse().expect("valid Noise pattern"))
+            .psk(0, &key.0)
+            .and_then(|builder| builder.prologue(PROLOGUE))
+            .and_then(|builder| builder.build_initiator())
+            .map_err(|_| invalid("cannot start the handshake"))?;
+        let mut message = [0u8; MAX_HANDSHAKE_FRAME];
+        message[0] = HANDSHAKE_OK;
+        let written = handshake
+            .write_message(&[], &mut message[1..])
+            .map_err(|_| invalid("cannot start the handshake"))?;
+        let mut opening = encode_frame(&[]);
+        opening.extend_from_slice(&encode_frame(&message[..=written]));
+        let initiator = Self {
+            key,
+            handshake: Box::new(handshake),
+        };
+        Ok((initiator, opening))
+    }
+
+    pub fn finish(mut self, reply: &[u8]) -> io::Result<Session<'a>> {
+        let message = match reply.split_first() {
+            Some((&HANDSHAKE_OK, message)) => message,
+            Some((&HANDSHAKE_REJECT, reason)) if reason == KEY_REFUSED.as_bytes() => {
+                return Err(invalid("the server uses a different key"));
+            }
+            _ => return Err(invalid("the server refused the handshake")),
+        };
+        let mut payload = [0u8; MAX_HANDSHAKE_FRAME];
+        match self.handshake.read_message(message, &mut payload) {
+            Ok(0) => {}
+            Err(snow::Error::Decrypt) => {
+                return Err(invalid("the server did not prove that it has the key"));
+            }
+            _ => return Err(invalid("malformed handshake reply")),
+        }
+        let transport = self
+            .handshake
+            .into_transport_mode()
+            .map_err(|_| invalid("cannot finish the handshake"))?;
+        Ok(Session {
+            key: self.key,
+            hello: Vec::new(),
+            state: State::Ready(Box::new(transport)),
+        })
+    }
+}
+
 pub struct Rejected {
     pub reply: Vec<u8>,
     pub reason: &'static str,
@@ -146,14 +237,9 @@ fn handshake_reject(reason: &str, log: &'static str) -> Rejected {
 
 impl<'a> Session<'a> {
     pub fn new(key: &'a NoiseKey, name: &str, mac: &Mac) -> Self {
-        let mut hello = vec![PROTOCOL_NOISE];
-        hello.extend_from_slice(name.as_bytes());
-        hello.push(0);
-        hello.extend_from_slice(mac.compact().as_bytes());
-        hello.push(0);
         Self {
             key,
-            hello: encode_frame(&hello),
+            hello: encode_frame(&server_hello(name, mac)),
             state: State::ClientHello,
         }
     }
@@ -162,7 +248,7 @@ impl<'a> Session<'a> {
         matches!(self.state, State::Ready(_))
     }
 
-    fn limit(&self, max_payload: usize) -> usize {
+    pub fn limit(&self, max_payload: usize) -> usize {
         if self.ready() {
             max_payload + DATA_HEADER_LEN + TAG_LEN
         } else {
@@ -175,25 +261,12 @@ impl<'a> Session<'a> {
         buffer: &mut Vec<u8>,
         max_payload: usize,
     ) -> Result<Option<Vec<u8>>, Rejected> {
-        let Some(&first) = buffer.first() else {
-            return Ok(None);
-        };
-        if first != PREAMBLE {
-            return Err(self.reject("Bad indicator byte", "client did not use encryption"));
-        }
-        if buffer.len() < 3 {
-            return Ok(None);
-        }
-        let length = usize::from(u16::from_be_bytes([buffer[1], buffer[2]]));
-        if length > self.limit(max_payload) {
-            return Err(self.reject("Bad handshake packet len", "frame too large"));
-        }
-        if buffer.len() < 3 + length {
-            return Ok(None);
-        }
-        let frame = buffer[3..3 + length].to_vec();
-        buffer.drain(..3 + length);
-        Ok(Some(frame))
+        split_frame(buffer, self.limit(max_payload)).map_err(|bad| match bad {
+            BadFrame::Indicator => {
+                self.reject("Bad indicator byte", "client did not use encryption")
+            }
+            BadFrame::TooLarge => self.reject("Bad handshake packet len", "frame too large"),
+        })
     }
 
     fn reject(&self, reason: &'static str, log: &'static str) -> Rejected {
@@ -236,7 +309,7 @@ impl<'a> Session<'a> {
                 let mut scratch = [0u8; MAX_HANDSHAKE_FRAME];
                 if let Err(error) = handshake.read_message(message, &mut scratch) {
                     return Err(if error == snow::Error::Decrypt {
-                        handshake_reject("Handshake MAC failure", "wrong encryption key")
+                        handshake_reject(KEY_REFUSED, "wrong encryption key")
                     } else {
                         handshake_reject("Handshake error", "bad handshake")
                     });

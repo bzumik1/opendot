@@ -8,6 +8,7 @@ mod alsa_identity;
 #[cfg(feature = "announce")]
 mod announce;
 mod api;
+mod check;
 #[cfg(feature = "simulated-output")]
 mod console;
 #[cfg(feature = "simulated-peripherals")]
@@ -161,9 +162,15 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+const CHECK_USAGE: &str = "Usage: opendot-agent check
+Check the encrypted API of the running agent on 127.0.0.1:6053 and exit.
+Takes no options. Uses the wlan0 MAC, the default name and /etc/opendot/api.key.
+Requires the expected server identity, an encrypted hello, a ping and a clean disconnect within 1.5 s.
+Exits with 0 when all of them succeed and 1 otherwise. Never falls back to plaintext.";
+
 fn usage() -> String {
     let mut text = String::from(
-        "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n\nUse -h or --help alone or after a command.\n\nServe options in this build",
+        "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n       opendot-agent check\n\nUse -h or --help alone or after a command.\n\nServe options in this build",
     );
     for (option, meaning) in OPTIONS {
         text.push_str(&format!("\n  {option}\n      {meaning}"));
@@ -622,6 +629,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
+            if args[0] == "check" {
+                println!("{CHECK_USAGE}");
+                return ExitCode::SUCCESS;
+            }
         }
         _ => {}
     }
@@ -632,6 +643,16 @@ fn main() -> ExitCode {
             println!("{}", report(&mem, &uptime));
             ExitCode::SUCCESS
         }
+        Some("check") if args.len() == 1 => match check::run() {
+            Ok(()) => {
+                println!("the encrypted API answers");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("opendot-agent: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("serve") => match serve(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -748,11 +769,26 @@ mod tests {
         }
         let text = usage();
         assert!(text.starts_with(
-            "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n"
+            "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n       opendot-agent check\n"
         ));
         for (option, meaning) in OPTIONS {
             assert!(text.contains(&format!("\n  {option}\n      {meaning}")));
         }
+    }
+
+    #[test]
+    fn the_check_usage_matches_what_the_check_uses() {
+        let seconds = format!("within {} s", check::DEADLINE.as_secs_f32());
+        for text in [
+            api::DEFAULT_LISTEN,
+            api::DEFAULT_INTERFACE,
+            check::KEY_FILE,
+            &seconds,
+            "no options",
+        ] {
+            assert!(CHECK_USAGE.contains(text), "{text}");
+        }
+        assert!(!CHECK_USAGE.contains("--"));
     }
 
     #[test]
