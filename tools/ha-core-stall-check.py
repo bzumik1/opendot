@@ -8,7 +8,7 @@ import threading
 spec = importlib.util.spec_from_file_location("base", pathlib.Path(__file__).with_name("ha-core-check.py"))
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
-check, until, say = base.check, base.until, base.say
+check, say, until = base.check, base.say, base.until
 
 STALL_SECONDS = 6
 RECOGNITION_SECONDS = 1.5

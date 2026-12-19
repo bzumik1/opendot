@@ -9,6 +9,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Adapter: `Input` (capture side), `Tap` and `Session` (voice side) | `voice-input/src/input.rs`, `tap.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input` | `agent/src/voice_input.rs` | no |
+| A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
 
 Two sources are easy to confuse:
@@ -32,7 +33,7 @@ The default build refuses `--voice simulated-ul9`. No build has an option that r
 
 At the start the agent prints `input: gate profile=synthetic latency_ms=250 retention_frames=33612 reference_offset=5602 max_rate_error_ppm=500 proof=none`. `proof=none` is the point: nothing here is evidence about a real switch.
 
-The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `drift PPM`, `events`, `unplug` and `stall`. It has no `mute off`: only the gate can unmute.
+The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `drift PPM`, `events`, `unplug`, `stall` and `say N`, which adds recording *N* of the `--simulated-speech` options to the three microphones. It has no `mute off`: only the gate can unmute.
 
 ## Rules
 
@@ -41,7 +42,11 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 - **Closed by default.** Unknown or unverified polarity, a lost or failed switch, lost events, a press, a pulse, an xrun, a gap, a bad or future timestamp, a malformed block, a full queue or a stalled capture closes the input. Closing overwrites and drops the queue and ends the session for good.
 - **Opening** needs the gate's 250 ms of verified unmuted state again, and then a new explicit `start`.
 - **The end of any run** (stop, end of the audio, the client heard enough, disconnect) also empties the retention and starts a new 250 ms hold. Home Assistant's answer is not aborted by it.
-- **Only audio captured after `start`.** The block in progress at `start`, the retention and the filter's history are skipped.
+- **A listener hears only what the gate released.** `Input::block_with` hands the released samples of one block to a closure, and only when the input is open after that block. Nothing else in the agent sees audio outside a run; the only user is the wake word.
+- **Only audio captured after `start`, to the frame.** The retention, the filter's history and the part of the block in progress at `start` that came before it are skipped. The first sample kept has no filter input older than `start` plus 5 ms. The 5 ms are the error of a capture timestamp that the gate tolerates without noticing; without them a run could hold that much from before the start.
+- **What waits for the client is bounded.** From `start` on, released samples go into a queue of 16 000 samples (1 s) in memory, until the client has accepted the run. This is the only place where audio waits. If the queue overflows, the whole run is aborted, not shortened. The queue is overwritten and dropped with every end of a run and every reason that closes the input, and a new run begins with an empty one.
+- **`Session::capture()`** says whether the audio of the run is not yet, being or no longer captured, or lost. The log has `voice: run N ready to speak`, and the simulated ring shows it ([voice-peripherals.md](voice-peripherals.md)).
+- **A lost input ends the run at once**, also while the client has not answered yet. Before, that was noticed only with the first frame.
 
 ### The policy is given, not assumed
 
@@ -170,7 +175,7 @@ aarch64 release build under QEMU, aioesphomeapi 46.35.1, simulated time:
 | `cargo test --workspace --all-features` (78 tests) | x86-64; aarch64, QEMU | none | no failure |
 | `cargo test` (52 tests) | default, x86-64 | none | no failure |
 | `noise_session_reconnect_and_concurrency` | x86-64 | none | 0 of 200 failed |
-| micprobe `cargo test` (160 tests) | x86-64 | none | no failure |
+| micprobe `cargo test` (208 tests) | x86-64 | none | no failure |
 | the same | aarch64, QEMU | none | no failure |
 | build only | armv7 release, default | none | builds |
 
@@ -213,10 +218,10 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent simul
 
 - The switch, its latency and the capture timestamps are simulated. The real latency has to be measured before any hardware source is considered.
 - A pulse shorter than the driver's debounce produces no event and cannot be noticed.
-- The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed.
+- The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed; the start of a run leaves these 5 ms out.
 - QEMU user mode shows that the AArch64 code gives the same samples, not how fast the Echo's CPU is.
 - Audio lags by the retention: 350 ms with the 250 ms profile. A run cannot start again for at least 250 ms after the last one.
-- A client that takes more than about a second to accept a run loses it: the queue fills and the input closes.
+- A client that takes more than about 1.35 s to accept a run loses it: the queue of 1 s fills, 350 ms after the capture because of the retention, and the input closes.
 - micprobe's gate keeps a list of its events. Nothing empties it, so it grows slowly in a process that runs for a long time.
 - Which microphone to use, gain and echo cancellation are open.
 - The check with Home Assistant Core is not part of CI; its image has 3.7 GB.

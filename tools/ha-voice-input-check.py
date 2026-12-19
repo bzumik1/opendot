@@ -81,6 +81,16 @@ class Microphones:
     def __init__(self):
         self.taps = low_pass()
         self.presses = []
+        self.speech = None
+
+    def say(self, first, samples):
+        self.speech = (first, samples)
+
+    def spoken(self, frame):
+        first, samples = self.speech
+        index, part = divmod(frame - first, FACTOR)
+        near, far = (samples[i] if 0 <= i < len(samples) else 0 for i in (index, index + 1))
+        return (near * (FACTOR - part) + far * part) * (2**16 // FACTOR) / 2**31
 
     def captured(self, first, end, channel):
         offset = (0, 0, 0, 0.4, -0.75, -0.75)[channel]
@@ -89,6 +99,9 @@ class Microphones:
             for pressed, released in self.presses:
                 for frame in range(max(first, pressed), int(min(end, released))):
                     samples[frame - first] += 0.75
+            if self.speech:
+                for frame in range(max(first, self.speech[0]), end):
+                    samples[frame - first] += self.spoken(frame)
         return samples
 
     def align(self, samples, first, channel=0):

@@ -6,6 +6,10 @@ mod announce;
 mod api;
 #[cfg(feature = "simulated-output")]
 mod console;
+#[cfg(feature = "simulated-peripherals")]
+mod diagnostics;
+#[cfg(feature = "simulated-peripherals")]
+mod history;
 #[cfg(feature = "announce")]
 mod http_source;
 #[cfg(feature = "announce-https")]
@@ -28,9 +32,15 @@ mod stop;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
+#[cfg(feature = "simulated-voice-input")]
+mod wake;
 #[cfg(feature = "announce")]
 mod wav;
 
+#[cfg(feature = "simulated-peripherals")]
+use opendot_peripherals::health::Health;
+#[cfg(feature = "simulated-peripherals")]
+use std::time::Instant;
 use std::{
     env,
     ffi::OsString,
@@ -101,13 +111,22 @@ fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
     (voice, Box::new(run))
 }
 
-fn voice_source(name: &str) -> Result<(Arc<voice::Voice>, Console), String> {
-    if name == "synthetic" {
-        return Ok(synthetic_voice());
-    }
+#[derive(Default)]
+struct Options {
+    wake_word: Option<PathBuf>,
+    speech: Vec<PathBuf>,
+}
+
+fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Console), String> {
     #[cfg(feature = "simulated-voice-input")]
     if let Some(profile) = voice_input::profile(name) {
-        return voice_input::simulated(profile);
+        return voice_input::simulated(profile, options);
+    }
+    if options.wake_word.is_some() || !options.speech.is_empty() {
+        return Err("--wake-word and --simulated-speech need --voice simulated-ul9".into());
+    }
+    if name == "synthetic" {
+        return Ok(synthetic_voice());
     }
     Err(format!("unknown voice source {name:?}: use synthetic"))
 }
@@ -132,7 +151,7 @@ fn announcer(
         http_source::Limits::default(),
         sink,
         output,
-        Box::new(move || input.as_ref().is_some_and(|voice| voice.listening())),
+        Box::new(move || input.as_ref().is_some_and(|voice| voice.input_open())),
     ));
     if let Some(voice) = voice {
         let speaker = Arc::clone(&player);
@@ -199,8 +218,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mdns_interface = None;
     let mut mdns_listen = None;
     let mut sensors = None;
+    let mut options = Options::default();
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
+    #[cfg(feature = "simulated-peripherals")]
+    let mut ring_history = None;
     #[cfg(feature = "simulated-output")]
     let mut output = None;
     #[cfg(feature = "announce")]
@@ -221,8 +243,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
-            "--voice" => voice = Some((voice_source(&value)?, value)),
+            "--voice" => voice = Some(value),
             "--sensors" => sensors = Some(PathBuf::from(value)),
+            "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
+            "--simulated-speech" => options.speech.push(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
             "--peripherals" => {
                 peripherals = Some(panel::profile(&value).ok_or(format!(
@@ -230,6 +254,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                     panel::PROFILES
                 ))?);
             }
+            #[cfg(feature = "simulated-peripherals")]
+            "--ring-history" => ring_history = Some(PathBuf::from(value)),
             "--mdns" => mdns_interface = Some(value),
             "--mdns-listen" => mdns_listen = Some(value),
             #[cfg(feature = "simulated-output")]
@@ -259,6 +285,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     #[cfg(feature = "announce-https")]
     announce_sources.extend(secure.sources()?);
+    let voice = match voice.as_deref() {
+        None if options.wake_word.is_some() || !options.speech.is_empty() => {
+            return Err("--wake-word and --simulated-speech need --voice".into());
+        }
+        None => None,
+        Some(name) => Some((voice_source(name, &options)?, name)),
+    };
     let listen: SocketAddr = listen
         .parse()
         .map_err(|_| format!("invalid listen address {listen:?}"))?;
@@ -298,10 +331,26 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     #[cfg(feature = "simulated-peripherals")]
     let panel = match (peripherals, &voice) {
+        (None, _) if ring_history.is_some() => {
+            return Err("--ring-history needs --peripherals".into());
+        }
         (None, _) => None,
         (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
+            let directory = ring_history
+                .as_deref()
+                .ok_or("--peripherals needs --ring-history DIRECTORY")?;
+            let (store, history) = history::Store::open(directory)?;
             let output = output.clone().unwrap_or_default();
-            Some(panel::Panel::new(profile, Arc::clone(voice), output)?)
+            let diagnostics = Arc::new(diagnostics::Diagnostics::default());
+            config.diagnostics = Some(Arc::clone(&diagnostics));
+            Some(panel::Panel::new(
+                profile,
+                Arc::clone(voice),
+                output,
+                diagnostics,
+                Health::restore(&history, Instant::now()),
+                store,
+            )?)
         }
         (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
     };
@@ -624,6 +673,24 @@ mod tests {
                 "simulated-lp5036:20"
             ]),
             "--peripherals needs a simulated --voice"
+        );
+        let simulated = [
+            "--mac",
+            "02:00:00:00:00:01",
+            "--voice",
+            "synthetic",
+            "--peripherals",
+            "simulated-lp5036:20",
+        ];
+        assert_eq!(
+            refusal(&simulated),
+            "--peripherals needs --ring-history DIRECTORY"
+        );
+        let refused = refusal(&[&simulated[..], &["--ring-history", "/proc/self"]].concat());
+        assert!(refused.contains("--ring-history /proc/self"), "{refused}");
+        assert_eq!(
+            refusal(&["--mac", "02:00:00:00:00:01", "--ring-history", "/dev/shm"]),
+            "--ring-history needs --peripherals"
         );
     }
 }

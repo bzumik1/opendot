@@ -54,6 +54,7 @@ The voice input has priority, so that the agent never plays into a listening mic
 - a run that starts, from the console or a button, ends the announcement first (`interrupted by the voice input`);
 - while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`);
 - once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
+- the [wake word](wake-word.md) is not listened for while an announcement or an answer plays, so the agent does not hear itself; a button or the console can still interrupt.
 
 When the agent stops (SIGTERM or SIGINT, [voice-satellite.md](voice-satellite.md#stopping-the-agent)), the running announcement or spoken answer ends first (`stopped`) and every later one is refused (`the agent is stopping`, for the voice satellite `the agent stops`), also the answer of a command that is already complete. Message 120 then says not played. Otherwise an announcement would go on, or a new one start, for up to 2.75 s while the agent waits for the client to end the run. The agent does not wait for the player's thread before it exits: the software output loses nothing by it, but a real output will need that wait.
 

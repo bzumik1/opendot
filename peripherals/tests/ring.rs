@@ -3,17 +3,18 @@ mod common;
 use common::{Faulty, SyntheticLeds, Sysfs};
 use opendot_peripherals::{
     Error,
-    indicator::{Change, Indicator, Outcome},
+    indicator::{Change, Indicator, Leds, Outcome},
     ring::{self, Chip, MAX, ModuleState, Ring},
-    scene::{Mute, Order, State, Voice, Volume},
+    scene::{self, Capture, Mute, Order, State, Voice, Volume},
     simulate::{self, SimulatedLeds},
 };
 use std::num::NonZeroU8;
 
-const LISTENING: State = State {
+const READY: State = State {
     mute: Mute::Off,
-    voice: Voice::Listening,
+    voice: Voice::Ready,
     volume: None,
+    dim: false,
 };
 
 fn ceiling(value: u8) -> NonZeroU8 {
@@ -25,6 +26,7 @@ fn volume(percent: u8) -> State {
         mute: Mute::Off,
         voice: Voice::Idle,
         volume: Volume::new(percent),
+        dim: false,
     }
 }
 
@@ -71,7 +73,7 @@ fn colors_follow_multi_index_of_each_module() {
     sysfs.put("class/leds/lp5036:ledmod_7/multi_index", "blue green red");
     let ring = ring::discover(&sysfs.tree()).unwrap();
     let mut indicator = Indicator::new(ring, SyntheticLeds(&sysfs), ceiling(40), Order::Unknown);
-    assert_eq!(indicator.show(&LISTENING).unwrap(), Outcome::Shown);
+    assert_eq!(indicator.show(&READY).unwrap(), Outcome::Shown);
     let intensity = |i| sysfs.get(&format!("class/leds/lp5036:ledmod_{i}/multi_intensity"));
     assert_eq!(intensity(0), "0 0 40\n");
     assert_eq!(intensity(7), "40 0 0\n");
@@ -176,12 +178,13 @@ fn reports_a_read_error_with_its_place() {
 fn muted_or_unknown_never_touches_the_ring() {
     for (_sysfs, ring) in both() {
         for mute in [Mute::On, Mute::Unknown] {
-            for voice in [Voice::Idle, Voice::Listening, Voice::Waiting] {
+            for voice in [Voice::Idle, Voice::Ready, Voice::Waiting] {
                 let mut indicator = simulated(&ring, 255);
                 let state = State {
                     mute,
                     voice,
                     volume: Volume::new(80),
+                    dim: false,
                 };
                 assert_eq!(indicator.show(&state).unwrap(), Outcome::Released);
                 assert!(indicator.leds_mut().take_writes().is_empty());
@@ -200,11 +203,11 @@ fn mute_returns_every_module_to_its_first_state() {
             ceiling(90),
             Order::Unknown,
         );
-        indicator.show(&LISTENING).unwrap();
+        indicator.show(&READY).unwrap();
         indicator.show(&volume(30)).unwrap();
         let muted = State {
             mute: Mute::On,
-            ..LISTENING
+            ..READY
         };
         assert_eq!(indicator.show(&muted).unwrap(), Outcome::Released);
         let after = ring::discover(&sysfs.tree()).unwrap();
@@ -218,7 +221,7 @@ fn the_product_never_passes_the_ceiling() {
     for (_sysfs, ring) in both() {
         for limit in [1, 7, 100, 255] {
             let mut indicator = simulated(&ring, limit);
-            for state in [LISTENING, volume(100), volume(1), volume(0), LISTENING] {
+            for state in [READY, volume(100), volume(1), volume(0), READY] {
                 indicator.show(&state).unwrap();
             }
             indicator.release().unwrap();
@@ -231,9 +234,9 @@ fn the_product_never_passes_the_ceiling() {
 fn an_unchanged_state_writes_nothing() {
     let [(_a, ring), _] = both();
     let mut indicator = simulated(&ring, 50);
-    indicator.show(&LISTENING).unwrap();
+    indicator.show(&READY).unwrap();
     assert_eq!(indicator.leds_mut().take_writes().len(), 24);
-    indicator.show(&LISTENING).unwrap();
+    indicator.show(&READY).unwrap();
     assert!(indicator.leds_mut().take_writes().is_empty());
 }
 
@@ -246,7 +249,7 @@ fn does_not_take_a_ring_that_something_else_lights() {
         intensity: [0, 200, 0],
     };
     indicator.leds_mut().set("lp5036:ledmod_9", red);
-    assert!(matches!(indicator.show(&LISTENING), Err(Error::Busy(_))));
+    assert!(matches!(indicator.show(&READY), Err(Error::Busy(_))));
     assert!(indicator.leds_mut().take_writes().is_empty());
 }
 
@@ -254,7 +257,7 @@ fn does_not_take_a_ring_that_something_else_lights() {
 fn leaves_a_module_that_something_else_took_over() {
     let [(_a, ring), _] = both();
     let mut indicator = simulated(&ring, 50);
-    indicator.show(&LISTENING).unwrap();
+    indicator.show(&READY).unwrap();
     indicator.leds_mut().take_writes();
     let red = ModuleState {
         brightness: 255,
@@ -275,15 +278,14 @@ fn a_write_error_rolls_the_ring_back() {
         let mut indicator = simulated(&ring, 50);
         let name = ring.modules[5].name.clone();
         indicator.leds_mut().fail_writes(&name, 1);
-        match indicator.show(&LISTENING) {
+        match indicator.show(&READY) {
             Err(Error::Io(place, _)) => assert!(place.contains("ledmod_5/multi_intensity")),
             other => panic!("{other:?}"),
         }
         for module in &ring.modules {
-            use opendot_peripherals::indicator::Leds;
             assert_eq!(indicator.leds().state(&module.name).unwrap(), module.state);
         }
-        assert_eq!(indicator.show(&LISTENING).unwrap(), Outcome::Shown);
+        assert_eq!(indicator.show(&READY).unwrap(), Outcome::Shown);
     }
 }
 
@@ -291,7 +293,7 @@ fn a_write_error_rolls_the_ring_back() {
 fn a_failed_release_is_tried_again() {
     let [(_a, ring), _] = both();
     let mut indicator = simulated(&ring, 50);
-    indicator.show(&LISTENING).unwrap();
+    indicator.show(&READY).unwrap();
     indicator.leds_mut().fail_writes("lp5036:ledmod_3", 1);
     assert!(matches!(indicator.release(), Err(Error::Io(..))));
     indicator.leds_mut().take_writes();
@@ -334,12 +336,12 @@ fn volume_is_uniform_until_the_order_is_measured() {
 }
 
 #[test]
-fn listening_stays_visible_during_a_volume_change() {
+fn ready_to_speak_stays_visible_during_a_volume_change() {
     let [(_a, ring), _] = both();
     let mut indicator = simulated(&ring, 255);
     let state = State {
         volume: Volume::new(10),
-        ..LISTENING
+        ..READY
     };
     indicator.show(&state).unwrap();
     let writes = indicator.leds_mut().take_writes();
@@ -350,15 +352,24 @@ fn listening_stays_visible_during_a_volume_change() {
 fn phases_of_the_agent_map_to_voice_states() {
     for (phase, voice) in [
         ("idle", Some(Voice::Idle)),
-        ("starting", Some(Voice::Listening)),
-        ("requested", Some(Voice::Listening)),
-        ("streaming", Some(Voice::Listening)),
+        ("starting", Some(Voice::Ready)),
+        ("requested", Some(Voice::Ready)),
+        ("streaming", Some(Voice::Ready)),
         ("awaiting the end", Some(Voice::Waiting)),
         ("aborting", Some(Voice::Idle)),
         ("draining", Some(Voice::Idle)),
         ("new phase", None),
     ] {
-        assert_eq!(Voice::from_phase(phase), voice);
+        assert_eq!(Voice::from_phase(phase, Capture::Running), voice);
+        let without = |capture, shown| {
+            let expected = match voice {
+                Some(Voice::Ready) => Some(shown),
+                other => other,
+            };
+            assert_eq!(Voice::from_phase(phase, capture), expected);
+        };
+        without(Capture::NotYet, Voice::Idle);
+        without(Capture::Over, Voice::Waiting);
     }
 }
 
@@ -367,4 +378,60 @@ fn simulated_rings_match_the_discovered_ones() {
     for (_sysfs, ring) in both() {
         assert_eq!(simulate::ring(ring.chip), ring);
     }
+}
+
+#[test]
+fn a_refresh_writes_the_same_again_and_finds_a_fault() {
+    for chip in [Chip::Lp5036, Chip::Is31fl3246] {
+        let ring = simulate::ring(chip);
+        let mut indicator = simulated(&ring, 20);
+        indicator.show(&READY).unwrap();
+        let shown = indicator.leds_mut().take_writes();
+        assert!(!shown.is_empty());
+        indicator.refresh().unwrap();
+        let again = indicator.leds_mut().take_writes();
+        assert_eq!(again.len(), 2 * ring.modules.len());
+        assert!(shown.iter().all(|write| again.contains(write)));
+        indicator
+            .leds_mut()
+            .fail_writes(&ring.modules[7].name, u32::MAX);
+        assert!(matches!(indicator.refresh(), Err(Error::Io(..))));
+        indicator.leds_mut().fail_writes(&ring.modules[7].name, 0);
+        indicator.release().unwrap();
+        for module in &ring.modules {
+            assert_eq!(indicator.leds().state(&module.name).unwrap(), module.state);
+        }
+    }
+}
+
+#[test]
+fn a_refresh_finds_a_module_that_something_else_changed() {
+    let ring = simulate::ring(Chip::Lp5036);
+    let mut indicator = simulated(&ring, 20);
+    indicator.show(&READY).unwrap();
+    let red = ModuleState {
+        brightness: 255,
+        intensity: [0, 200, 0],
+    };
+    indicator.leds_mut().set("lp5036:ledmod_9", red);
+    assert!(matches!(indicator.refresh(), Err(Error::Busy(_))));
+    assert_eq!(indicator.leds().state("lp5036:ledmod_9").unwrap(), red);
+}
+
+#[test]
+fn only_waiting_is_dimmed() {
+    let dim = |state: State| State { dim: true, ..state };
+    let waiting = State {
+        voice: Voice::Waiting,
+        ..READY
+    };
+    let frame = |state| scene::frame(&state, &Order::Unknown);
+    assert_eq!(frame(dim(READY)), frame(READY));
+    assert_eq!(frame(dim(volume(40))), frame(volume(40)));
+    let (full, dimmed) = (frame(waiting).unwrap(), frame(dim(waiting)).unwrap());
+    assert_eq!((full[0].red, full[0].green, full[0].blue), (0, 255, 255));
+    assert_eq!(
+        (dimmed[0].red, dimmed[0].green, dimmed[0].blue),
+        (0, 128, 128)
+    );
 }

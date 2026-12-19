@@ -32,13 +32,13 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 |---|---|---|---|
 | `PingRequest` / `PingResponse` | 7 / 8 | both | while audio is sent: is the client still taking it? |
 | `SubscribeVoiceAssistantRequest` | 89 | from the client | the client takes voice runs, or stops taking them |
-| `VoiceAssistantRequest` | 90 | to the client | `start` true with flag `USE_VAD`, no wake word, volume multiplier 1; or empty (`start` false) to abort |
+| `VoiceAssistantRequest` | 90 | to the client | `start` true with flag `USE_VAD`, the wake word phrase if one started the run ([wake-word.md](wake-word.md), only in the simulated input's build), volume multiplier 1; or empty (`start` false) to abort |
 | `VoiceAssistantResponse` | 91 | from the client | port 0: send audio over the API; `error`: refused |
 | `VoiceAssistantEventResponse` | 92 | from the client | pipeline events |
 | `VoiceAssistantAudio` | 106 | to the client | 1024 bytes: 512 samples, 16-bit little-endian; `end` true after the last frame |
 | `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer or the announcement is over; `success` is true only if it was played to its end |
 | `VoiceAssistantAnnounceRequest` | 119 | from the client | an announcement, only with an output |
-| `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words |
+| `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from |
 
 `DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16). `SPEAKER`, `TIMERS` and `START_CONVERSATION` are never advertised; `VoiceAssistantAudio` and timer messages from the client are ignored, and so are announcements without that output.
 
@@ -145,7 +145,7 @@ In no case does a run or its audio move to another client. The run of the closed
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.
 - **`media_player`** (#26): the entity with volume and mute is described in [voice-peripherals.md](voice-peripherals.md). Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`. Playback goes over HTTP, not this connection, and reaches a software output only ([announcements.md](announcements.md)). The microphone and the output are never open together; interrupting an answer by voice needs echo cancellation and is undecided.
 - **mDNS**: nothing in the voice protocol depends on it, and no advertisement is added here. Voice support is announced only in `DeviceInfoResponse`, so a later `_esphomelib._tcp` record needs no voice field.
-- Wake word, timers and continued conversation.
+- Timers and continued conversation.
 
 ## Verification
 
@@ -199,7 +199,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-u
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
 ```
 
-The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `announcements` and `answers` run `tools/ha-core-announce-check.py` and `tools/ha-core-answer-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
+The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `wake` or `wake:stepped` with a model and recordings runs `tools/ha-core-wake-check.py` ([wake-word.md](wake-word.md)). `announcements` and `answers` run `tools/ha-core-announce-check.py` and `tools/ha-core-answer-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
 
 Isolation: a temporary Docker network made with `--internal`, with no default route and no working DNS server (both checked at the start); a read-only root file system; no capabilities; the configuration and two random keys in a `tmpfs` that disappears with the container. Nothing is published on the host. Home Assistant has no human user. `--network none` is not possible: `zeroconf` needs an interface with multicast.
 

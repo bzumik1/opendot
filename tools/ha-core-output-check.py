@@ -4,6 +4,7 @@ import importlib.util
 import math
 import pathlib
 import re
+import tempfile
 
 import probatio
 from aioesphomeapi import APIClient, MediaPlayerInfo
@@ -21,9 +22,14 @@ say = core.say
 
 CHIPS = ("lp5036", "is31fl3246")
 PLAYER = "0/media_player/Announcer"
+PROBLEM = "0/binary_sensor/Ring problem"
+CONTROL = "0/text_sensor/Voice control"
+NOTICE = "0/text_sensor/Voice notice"
+DIAGNOSTICS = (PROBLEM, CONTROL, NOTICE)
+CHECK_THE_RESULT = "The last request was cancelled, check its result"
 FEATURES = 4 | 8 | 1024
 MEDIA = "http://media.invalid/answer.wav?token=not-for-any-log"
-STATUS = re.compile(r"panel: (lit|released), volume (\d+) %, mute (on|off), switch \S+, voice mute (\S+) (.+), signalling (ok|faulty), ")
+STATUS = re.compile(r"panel: (lit|released), volume (\d+) %, mute (on|off), switch \S+, voice mute (\S+) (.+), control (\S+), ring problem (yes|no|unknown), ")
 
 
 class Player:
@@ -39,7 +45,7 @@ class Player:
 
     def level(self, state=None):
         state = state or self.hass.states.get(self.entity_id)
-        if state.state == "unavailable":
+        if state is None or state.state == "unavailable":
             return None
         return round(state.attributes["volume_level"] * 100), state.attributes["is_volume_muted"]
 
@@ -62,7 +68,8 @@ async def panel(agent, *commands):
                         "level": (int(match[2]), match[3] == "on"),
                         "mute": match[4],
                         "phase": match[5],
-                        "faulty": match[6] == "faulty",
+                        "control": match[6],
+                        "faulty": match[7] == "yes",
                     }
             await asyncio.sleep(0.005)
 
@@ -72,6 +79,28 @@ async def agreed(agent, player, percent, muted, message):
     status = await panel(agent)
     check(status["level"] == (percent, muted), f"{message}: so does the panel")
     return status
+
+
+class Diagnostics:
+    def __init__(self, hass, items):
+        self.hass = hass
+        self.ids = [next(item.entity_id for item in items if item.unique_id.endswith(name)) for name in DIAGNOSTICS]
+        check(all(item.entity_category == "diagnostic" for item in items if item.entity_id in self.ids), "the three states of the ring are diagnostics")
+        state = hass.states.get(self.ids[0])
+        check(state.attributes["device_class"] == "problem", "the ring problem is a problem sensor")
+
+    def now(self):
+        return tuple(self.hass.states.get(entity_id).state for entity_id in self.ids)
+
+    async def told(self, problem, control, notice, message):
+        expected = (problem, control, notice)
+        await core.until(lambda: self.now() == expected, f"{message}: Home Assistant shows {', '.join(expected)}")
+
+
+async def ready(agent):
+    async with asyncio.timeout(15):
+        while (await panel(agent))["control"] != "ready":
+            await asyncio.sleep(0.02)
 
 
 async def microphone(agent, mute):
@@ -178,27 +207,32 @@ async def privacy(hass, agent, satellite, player):
     await core.until(lambda: call.outcome != "listening" and satellite.state == "idle", f"{label}: stopped")
 
 
-async def broken_ring(hass, agent, satellite, player):
+async def broken_ring(hass, agent, satellite, player, told):
     label = "fault of the ring during a run"
     say(f"-- {label}")
     call = await core.streaming(hass, agent, label)
     mark = agent.mark()
-    status = await panel(agent, "take 5", "tap volume-up")
-    check(status["faulty"] and status["mute"] == "off", f"{label}: found, and it is not a mute")
+    await panel(agent, "take 5")
     line = await agent.wait_for(mark, "aborting, the signalling failed")
+    status = await panel(agent)
+    check(status["faulty"] and status["mute"] == "off", f"{label}: found without any change of the scene, and it is not a mute")
+    await told.told("on", "blocked", CHECK_THE_RESULT, label)
     await core.until(lambda: call.outcome != "listening", f"{label}: the STT call ends")
     core.check_cut(call, line, label)
     await core.until(lambda: satellite.state == "idle", f"{label}: the satellite is idle")
+    await panel(agent, "tap volume-up")
     await agreed(agent, player, 25, False, f"{label}: the output is still controlled")
     check((await agent.command("start")).startswith("voice: refused"), f"{label}: a start is refused")
     mark = agent.mark()
     await panel(agent, "give 5")
     await agent.wait_for(mark, "panel: signalling verified")
+    await told.told("off", "ready", CHECK_THE_RESULT, "after the repair")
     await core.quiet(hass, agent, f"after the {label}")
     await core.full_run(hass, agent, satellite, core.FRAMES, "new request after the repair")
+    await told.told("off", "ready", "none", "after the new request")
 
 
-async def outages(hass, agent, satellite, player, entry, make_agent):
+async def outages(hass, agent, satellite, player, told, entry, make_agent):
     say("-- outages")
     await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
     await panel(agent, "tap volume-up", "output-mute on")
@@ -208,12 +242,16 @@ async def outages(hass, agent, satellite, player, entry, make_agent):
     await agreed(agent, player, 30, True, "changed while Home Assistant was away")
     await agent.kill()
     await core.until(lambda: player.level() is None, "agent killed: the player is unavailable")
+    check(told.now() == ("unavailable",) * 3, "agent killed: so are the diagnostics")
     await player.call("volume_set", volume_level=0.9)
     check(player.level() is None, "agent killed: a volume set meanwhile shows no invented state")
     agent = make_agent()
     await agent.wait_for(0, "voice: client subscribed", 90)
     status = await agreed(agent, player, 50, False, "agent restarted")
     check(status["phase"] == "idle", "agent restarted: no run by itself")
+    await told.told("unknown", "mute_unknown", "none", "agent restarted")
+    await agent.command("mute off")
+    await told.told("off", "ready", "none", "agent restarted, both verified again")
     await player.call("volume_set", volume_level=0.7)
     await agreed(agent, player, 70, False, "after the restart")
     return agent
@@ -239,13 +277,16 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         check(state.state == "idle", "the player is idle")
         check(state.attributes["supported_features"] == FEATURES, "Home Assistant offers volume, mute and steps only")
         await agent.wait_for(0, "voice: client subscribed")
+        told = Diagnostics(hass, items)
+        await told.told("unknown", "mute_unknown", "none", "at first")
         await agent.command("mute off")
-        await microphone(agent, "off")
+        await ready(agent)
+        await told.told("off", "ready", "none", "verified")
         await both_ways(hass, agent, player)
         await refused(hass, agent, player, port, key)
         await privacy(hass, agent, satellite, player)
-        await broken_ring(hass, agent, satellite, player)
-        agent = await outages(hass, agent, satellite, player, entry, make_agent)
+        await broken_ring(hass, agent, satellite, player, told)
+        agent = await outages(hass, agent, satellite, player, told, entry, make_agent)
     finally:
         for agent in agents:
             await agent.kill()
@@ -259,6 +300,9 @@ if __name__ == "__main__":
     parser.add_argument("agent")
     parser.add_argument("--source", choices=[f"simulated-{chip}" for chip in CHIPS], required=True)
     arguments = parser.parse_args()
-    core.Agent.options = ("--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted")
-    core.ENTITIES.add(PLAYER)
-    core.run(arguments.agent, scenario)
+    core.ENTITIES.update((PLAYER, *DIAGNOSTICS))
+    with tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm") as history:
+        core.Agent.options = (
+            "--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history
+        )
+        core.run(arguments.agent, scenario)

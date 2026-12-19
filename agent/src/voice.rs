@@ -67,10 +67,24 @@ pub enum Supply {
     Lost,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Capture {
+    #[default]
+    Waiting,
+    Running,
+    Over,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Lost,
+}
+
 const PENDING_RETRY: Duration = Duration::from_millis(4);
 
 pub trait AudioSource: Send {
     fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply;
+    fn capture(&self) -> Capture;
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self);
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -102,6 +116,17 @@ impl AudioSource for Synthetic {
         }
         Supply::Frame
     }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self) {}
+
+    fn capture(&self) -> Capture {
+        if self.frames > 0 {
+            Capture::Running
+        } else {
+            Capture::Over
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +157,8 @@ pub enum Refused {
     #[cfg(feature = "simulated-peripherals")]
     Signalling,
     Stopping,
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    Outdated,
 }
 
 impl fmt::Display for Refused {
@@ -144,8 +171,9 @@ impl fmt::Display for Refused {
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
             #[cfg(feature = "simulated-peripherals")]
-            Self::Signalling => f.write_str("the signalling is faulty"),
+            Self::Signalling => f.write_str("the signalling is not verified"),
             Self::Stopping => f.write_str("the agent stops"),
+            Self::Outdated => f.write_str("the conditions changed since it was heard"),
         }
     }
 }
@@ -182,8 +210,21 @@ pub struct Status {
     pub closings: u64,
     pub subscribed: bool,
     pub phase: &'static str,
+    #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
+    pub capture: Capture,
     pub run: u32,
     pub sent: u32,
+    #[cfg(feature = "simulated-peripherals")]
+    pub ready: bool,
+    #[cfg(feature = "simulated-peripherals")]
+    pub notice: bool,
+}
+
+#[cfg(feature = "simulated-peripherals")]
+impl Status {
+    pub fn wake(&self) -> bool {
+        self.mute == Mute::Off && self.ready
+    }
 }
 
 impl fmt::Display for Status {
@@ -215,6 +256,10 @@ pub struct Timing {
     pub silence: Duration,
     pub run: Duration,
     pub close: Duration,
+    #[cfg(feature = "simulated-peripherals")]
+    pub signal: Duration,
+    #[cfg(feature = "simulated-peripherals")]
+    pub fresh: Duration,
 }
 
 impl Default for Timing {
@@ -231,6 +276,10 @@ impl Default for Timing {
             silence: Duration::from_secs(90),
             run: Duration::from_secs(32),
             close: Duration::from_millis(2500),
+            #[cfg(feature = "simulated-peripherals")]
+            signal: Duration::from_millis(500),
+            #[cfg(feature = "simulated-peripherals")]
+            fresh: Duration::from_millis(250),
         }
     }
 }
@@ -258,17 +307,29 @@ struct Speech {
     ticket: Arc<Ticket>,
 }
 
+#[cfg(feature = "simulated-peripherals")]
+struct Ring {
+    ready: bool,
+    since: Instant,
+    checked: Option<Instant>,
+}
+
 struct Inner {
     next_id: u64,
+    epoch: u64,
+    phrase: Option<&'static str>,
     mute: Mute,
     switch: Option<Mute>,
     closings: u64,
     #[cfg(feature = "simulated-peripherals")]
-    faulty: bool,
+    ring: Option<Ring>,
+    #[cfg(feature = "simulated-peripherals")]
+    notice: bool,
     owner: Option<Client>,
     waiting: Option<Waiting>,
     phase: Phase,
     source: Option<Box<dyn AudioSource>>,
+    capture: Capture,
     responding: bool,
     #[cfg(feature = "announce")]
     speech: Option<Speech>,
@@ -291,6 +352,7 @@ impl Inner {
 
     fn settle(&mut self, phase: Phase, why: &str) {
         self.source = None;
+        self.capture = Capture::Waiting;
         self.phase = phase;
         eprintln!(
             "voice: run {} {}, {why}, {} frames sent",
@@ -307,6 +369,47 @@ impl Inner {
             _ => Phase::Aborting,
         };
         self.settle(phase, why);
+        self.leave_notice();
+    }
+
+    fn follow_capture(&mut self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let capture = match source.capture() {
+            Capture::Over if self.unlit() => Capture::Running,
+            capture => capture,
+        };
+        if capture == Capture::Lost {
+            self.abort("the input closed");
+        } else if capture != self.capture {
+            self.capture = capture;
+            if capture == Capture::Running {
+                eprintln!("voice: run {} ready to speak", self.run);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn ring_ready(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn ring_ready(&self) -> bool {
+        self.ring.as_ref().is_none_or(|ring| ring.ready)
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn unlit(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn unlit(&self) -> bool {
+        self.ring
+            .as_ref()
+            .is_some_and(|ring| ring.checked.is_none())
     }
 
     fn close(&mut self) {
@@ -320,8 +423,45 @@ impl Inner {
     }
 
     fn drop_run(&mut self, why: &str) {
+        let ending = matches!(self.phase, Phase::Aborting | Phase::Draining { .. });
         if self.phase != Phase::Idle {
             self.settle(Phase::Idle, why);
+            if !ending {
+                self.leave_notice();
+            }
+        }
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn leave_notice(&self) {}
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn leave_notice(&mut self) {
+        if self.ring.is_some() && self.sent > 0 {
+            self.notice = true;
+            eprintln!(
+                "voice: run {} cancelled, Home Assistant may have acted on part of the request; check the result",
+                self.run
+            );
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn capturing(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
+        )
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn lose_ring(&mut self, why: &str) {
+        if let Some(ring) = &mut self.ring {
+            ring.ready = false;
+        }
+        self.epoch += 1;
+        if self.capturing() {
+            self.abort(why);
         }
     }
 
@@ -404,15 +544,22 @@ type Reply = Option<(u32, Vec<u8>)>;
 
 type Observer = Box<dyn Fn() + Send + Sync>;
 
+type Seen = (Mute, u64, &'static str, Capture);
+
 struct Locked<'a> {
     inner: MutexGuard<'a, Inner>,
-    before: (Mute, u64, &'static str),
+    before: Seen,
     observer: Option<&'a Observer>,
 }
 
 impl Locked<'_> {
-    fn seen(inner: &Inner) -> (Mute, u64, &'static str) {
-        (inner.mute(), inner.closings, inner.phase.name())
+    fn seen(inner: &Inner) -> Seen {
+        (
+            inner.mute(),
+            inner.closings,
+            inner.phase.name(),
+            inner.capture,
+        )
     }
 }
 
@@ -469,15 +616,20 @@ impl Voice {
             make_source,
             inner: Mutex::new(Inner {
                 next_id: 0,
+                epoch: 0,
+                phrase: None,
                 mute: Mute::Unknown,
                 switch: None,
                 closings: 0,
                 #[cfg(feature = "simulated-peripherals")]
-                faulty: false,
+                ring: None,
+                #[cfg(feature = "simulated-peripherals")]
+                notice: false,
                 owner: None,
                 waiting: None,
                 phase: Phase::Idle,
                 source: None,
+                capture: Capture::Waiting,
                 responding: false,
                 #[cfg(feature = "announce")]
                 speech: None,
@@ -544,6 +696,7 @@ impl Voice {
         };
         let ticket = Ticket::new(Arc::clone(&owner.waker));
         let done = ticket.completion();
+        inner.epoch += 1;
         self.cut(&mut inner, "an announcement came");
         let spoken = if self.closing().is_some() {
             Err("the agent stops".into())
@@ -582,7 +735,17 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    pub fn listening(&self) -> bool {
+    fn playing(&self) -> bool {
+        self.speaker.get().is_some_and(|speaker| speaker.playing())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn playing(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "announce")]
+    pub fn input_open(&self) -> bool {
         matches!(
             self.lock().phase,
             Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
@@ -676,13 +839,49 @@ impl Voice {
             closings: inner.closings,
             subscribed: inner.owner.is_some(),
             phase: inner.phase.name(),
+            capture: inner.capture,
             run: inner.run,
             sent: inner.sent,
+            #[cfg(feature = "simulated-peripherals")]
+            ready: inner.ring_ready(),
+            #[cfg(feature = "simulated-peripherals")]
+            notice: inner.notice,
         }
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        let mut inner = self.lock();
+        self.begin(self.lock(), frames, None)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn listening(&self) -> Option<u64> {
+        let inner = self.lock();
+        let ready = inner.mute() == Mute::Off
+            && inner.ring_ready()
+            && inner.owner.is_some()
+            && inner.waiting.is_none()
+            && inner.phase == Phase::Idle
+            && !inner.responding
+            && self.closing().is_none()
+            && !self.playing();
+        ready.then_some(inner.epoch)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+        let inner = self.lock();
+        if inner.epoch != epoch || inner.waiting.is_some() || inner.responding || self.playing() {
+            return Err(Refused::Outdated);
+        }
+        self.begin(inner, MAX_FRAMES, Some(phrase))
+    }
+
+    fn begin(
+        &self,
+        mut inner: Locked<'_>,
+        frames: u32,
+        phrase: Option<&'static str>,
+    ) -> Result<(), Refused> {
         if self.closing().is_some() {
             return Err(Refused::Stopping);
         }
@@ -692,7 +891,7 @@ impl Voice {
             Mute::Off => {}
         }
         #[cfg(feature = "simulated-peripherals")]
-        if inner.faulty {
+        if !inner.ring_ready() {
             return Err(Refused::Signalling);
         }
         if !(1..=MAX_FRAMES).contains(&frames) {
@@ -706,8 +905,18 @@ impl Voice {
         }
         let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
         inner.run = inner.run.wrapping_add(1);
+        inner.epoch += 1;
+        inner.phrase = phrase;
         inner.sent = 0;
         inner.source = Some(source);
+        #[cfg(feature = "simulated-peripherals")]
+        {
+            inner.notice = false;
+            if let Some(ring) = &mut inner.ring {
+                ring.since = Instant::now();
+                ring.checked = None;
+            }
+        }
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
@@ -715,8 +924,19 @@ impl Voice {
         if let Some(speaker) = self.speaker.get() {
             speaker.interrupt();
         }
+        inner.follow_capture();
         inner.wake();
         Ok(())
+    }
+
+    #[cfg(any(test, feature = "simulated-voice-input"))]
+    pub fn captured(&self) {
+        let mut inner = self.lock();
+        let before = inner.phase.name();
+        inner.follow_capture();
+        if inner.phase.name() != before {
+            inner.wake();
+        }
     }
 
     pub fn stop(&self) {
@@ -745,12 +965,92 @@ impl Voice {
     }
 
     #[cfg(feature = "simulated-peripherals")]
-    pub fn set_faulty(&self, faulty: bool) {
+    pub fn set_ring(&self, ready: bool) {
         let mut inner = self.lock();
-        inner.faulty = faulty;
-        if faulty {
-            self.cut(&mut inner, "the signalling failed");
+        let ring = inner.ring.get_or_insert_with(|| Ring {
+            ready,
+            since: Instant::now(),
+            checked: None,
+        });
+        ring.ready = ready;
+        if ready {
+            inner.epoch += 1;
+        } else {
+            inner.lose_ring("the signalling failed");
             inner.wake();
+        }
+    }
+
+    #[cfg(all(test, feature = "simulated-peripherals"))]
+    pub fn is_drained(&self) -> bool {
+        self.lock().source.is_none()
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn confirm(&self, run: u32, at: Instant) {
+        let mut inner = self.lock();
+        if inner.run != run || !inner.capturing() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(ring) = inner.ring.as_mut().filter(|ring| ring.ready) else {
+            return;
+        };
+        let first = ring.checked.is_none();
+        let since = ring.since;
+        if now >= ring.checked.unwrap_or(since) + self.timing.signal {
+            inner.lose_ring("the ring was not confirmed in time");
+        } else {
+            ring.checked = Some(at.min(now));
+            if first {
+                if let Some(source) = &mut inner.source {
+                    source.discard();
+                }
+                if let Phase::Streaming { started } = &mut inner.phase {
+                    *started = now;
+                }
+                eprintln!(
+                    "voice: run {run} blue written after {} ms, earlier audio discarded",
+                    (now - since).as_millis()
+                );
+            }
+        }
+        inner.wake();
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn watch(&self, _: &mut Inner) -> Wait {
+        Wait::default()
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn watch(&self, inner: &mut Inner) -> Wait {
+        let Some(limit) = inner
+            .ring
+            .as_ref()
+            .filter(|_| inner.capturing())
+            .map(|ring| ring.checked.unwrap_or(ring.since) + self.timing.signal)
+        else {
+            return Wait::default();
+        };
+        if Instant::now() < limit {
+            return Wait::until(limit);
+        }
+        inner.lose_ring("the ring was not confirmed in time");
+        Wait::default()
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn unconfirmed(&self, _: &Inner, _: Instant) -> Option<Instant> {
+        None
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn unconfirmed(&self, inner: &Inner, now: Instant) -> Option<Instant> {
+        let ring = inner.ring.as_ref()?;
+        match ring.checked {
+            Some(checked) if now < checked + self.timing.fresh => None,
+            checked => Some(checked.unwrap_or(ring.since) + self.timing.signal),
         }
     }
 
@@ -758,6 +1058,9 @@ impl Voice {
         let mut inner = self.lock();
         let before = inner.mute();
         change(&mut inner);
+        if inner.mute() != before {
+            inner.epoch += 1;
+        }
         if inner.mute() != Mute::Off {
             if before == Mute::Off {
                 inner.closings += 1;
@@ -800,6 +1103,7 @@ impl Voice {
         }
         inner.probe = None;
         eprintln!("voice: client gone, {why}");
+        inner.epoch += 1;
         let waiting = inner.waiting.take();
         inner.owner = waiting
             .filter(|_| self.closing().is_none())
@@ -821,6 +1125,7 @@ impl Voice {
             waker: Arc::clone(waker),
         };
         if inner.owner.is_none() {
+            inner.epoch += 1;
             inner.owner = Some(client);
             eprintln!("voice: client subscribed");
             return;
@@ -899,6 +1204,12 @@ impl Voice {
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
         if kind == EVENT_TTS_START {
             inner.responding = true;
+            #[cfg(feature = "simulated-peripherals")]
+            if inner.ring.is_some()
+                && matches!(inner.phase, Phase::Aborting | Phase::Draining { .. })
+            {
+                eprintln!("voice: run {} late answer dropped, not played", inner.run);
+            }
         }
         match (kind, inner.phase) {
             (EVENT_RUN_END, _) if !inner.unanswered => {
@@ -939,9 +1250,10 @@ impl Voice {
         if self.closing().is_some() {
             inner.close();
         }
+        let watched = self.watch(&mut inner);
         let alive = self.probe(&mut inner, outlet)?;
         let wait = self.advance(&mut inner, outlet)?;
-        Ok(wait.or(alive))
+        Ok(wait.or(alive).or(watched))
     }
 
     fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
@@ -987,6 +1299,7 @@ impl Voice {
     fn advance(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
         loop {
             let now = Instant::now();
+            inner.follow_capture();
             if let Some(played) = inner.due()
                 && outlet.writable()?
             {
@@ -1018,9 +1331,9 @@ impl Voice {
                         return Ok(Wait::until(deadline));
                     }
                     if inner.responding || !outlet.writable()? {
-                        return Ok(Wait::writable(deadline));
+                        return Ok(Wait::writable(deadline.min(now + self.timing.frame)));
                     }
-                    outlet.send(RUN_REQUEST, &run_request())?;
+                    outlet.send(RUN_REQUEST, &run_request(inner.phrase))?;
                     inner.unanswered = true;
                     inner.ended = false;
                     inner.phase = Phase::Requested {
@@ -1034,7 +1347,10 @@ impl Voice {
                 Phase::AwaitingEnd { deadline } if now >= deadline => {
                     inner.abort("no end from the client");
                 }
-                Phase::Requested { deadline } | Phase::AwaitingEnd { deadline } => {
+                Phase::Requested { deadline } => {
+                    return Ok(Wait::until(deadline.min(now + self.timing.frame)));
+                }
+                Phase::AwaitingEnd { deadline } => {
                     return Ok(Wait::until(deadline));
                 }
                 Phase::Streaming { started } => {
@@ -1050,6 +1366,9 @@ impl Voice {
                         inner.abort("the connection is too slow");
                         continue;
                     }
+                    if let Some(limit) = self.unconfirmed(inner, now) {
+                        return Ok(Wait::until(limit));
+                    }
                     if !outlet.writable()? {
                         return Ok(Wait::writable(due + self.timing.lag));
                     }
@@ -1058,21 +1377,25 @@ impl Voice {
                         .source
                         .as_mut()
                         .map_or(Supply::End, |source| source.read(&mut frame));
-                    match read {
-                        Supply::Frame => {
-                            let message = Message::default().bytes(1, &frame).into_bytes();
-                            outlet.send(AUDIO, &message)?;
-                            inner.sent += 1;
-                            return Ok(Wait::until(started + self.timing.frame * inner.sent));
-                        }
+                    let message = match read {
+                        Supply::Frame => Message::default().bytes(1, &frame).into_bytes(),
                         Supply::Pending => return Ok(Wait::until(now + PENDING_RETRY)),
                         Supply::Lost => {
                             inner.abort("the input closed");
                             continue;
                         }
-                        Supply::End => {}
+                        Supply::End => Message::default().bool(2, true).into_bytes(),
+                    };
+                    #[cfg(feature = "simulated-peripherals")]
+                    if self.unconfirmed(inner, Instant::now()).is_some() {
+                        inner.lose_ring("ring confirmation expired during input");
+                        continue;
                     }
-                    outlet.send(AUDIO, &Message::default().bool(2, true).into_bytes())?;
+                    outlet.send(AUDIO, &message)?;
+                    if matches!(read, Supply::Frame) {
+                        inner.sent += 1;
+                        return Ok(Wait::until(started + self.timing.frame * inner.sent));
+                    }
                     let deadline = now + self.timing.end;
                     inner.settle(Phase::AwaitingEnd { deadline }, "the source is empty");
                 }
@@ -1261,13 +1584,17 @@ pub fn is_stop(kind: u32, payload: &[u8]) -> bool {
     kind == RUN_REQUEST && payload.is_empty()
 }
 
-fn run_request() -> Vec<u8> {
+fn run_request(phrase: Option<&str>) -> Vec<u8> {
     let audio_settings = Message::default().float(3, 1.0).into_bytes();
-    Message::default()
+    let request = Message::default()
         .bool(1, true)
         .uint(3, REQUEST_USE_VAD)
-        .bytes(4, &audio_settings)
-        .into_bytes()
+        .bytes(4, &audio_settings);
+    match phrase {
+        Some(phrase) => request.string(5, phrase),
+        None => request,
+    }
+    .into_bytes()
 }
 
 fn event_name(kind: u64) -> &'static str {
@@ -1370,6 +1697,10 @@ mod tests {
             silence: Duration::from_secs(5),
             run: Duration::from_secs(30),
             close: Duration::from_secs(5),
+            #[cfg(feature = "simulated-peripherals")]
+            signal: Duration::from_millis(500),
+            #[cfg(feature = "simulated-peripherals")]
+            fresh: Duration::from_millis(250),
         }
     }
 
@@ -1410,7 +1741,7 @@ mod tests {
     }
 
     fn accept(client: &mut NoiseClient) {
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         client.send(RUN_RESPONSE as u16, &[]);
     }
 
@@ -1799,10 +2130,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_word_starts_one_run_under_the_conditions_it_was_heard_in() {
+        const PHRASE: &str = "Okay Nabu";
+        let (voice, addr) = serve(timing());
+        assert_eq!(voice.listening(), None);
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.listening(), None);
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        for mute in [Mute::On, Mute::Unknown] {
+            let heard = voice.listening().unwrap();
+            voice.set_mute(mute);
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+            voice.set_mute(Mute::Off);
+            assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        }
+
+        let heard = voice.listening().unwrap();
+        client.send(SUBSCRIBE_REQUEST as u16, &[]);
+        sync(&mut client);
+        assert_eq!(voice.listening(), None);
+        subscribe(&mut client, 4);
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+
+        let heard = voice.listening().unwrap();
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.wake(heard, PHRASE), Ok(()));
+        assert_eq!(voice.listening(), None);
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some(PHRASE)));
+        answer(&mut client, 0, true);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert!(voice.listening().is_some());
+
+        let heard = voice.listening().unwrap();
+        voice.start(1).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
+        assert_eq!(voice.status().run, 2);
+    }
+
+    #[test]
     fn stop_before_the_response_sends_no_audio() {
         let (voice, _, mut client) = ready(timing());
         voice.start(10).unwrap();
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         voice.stop();
         assert!(client.expect(RUN_REQUEST).is_empty());
         client.send(RUN_RESPONSE as u16, &[]);
@@ -2006,7 +2380,7 @@ mod tests {
         short.drain = Duration::from_millis(100);
         let (voice, addr, mut client) = ready(short);
         voice.start(1).unwrap();
-        assert_eq!(client.expect(RUN_REQUEST), run_request());
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         assert!(client.expect(RUN_REQUEST).is_empty());
         assert!(client.receive().is_none());
         wait_phase(&voice, "idle");
@@ -2237,6 +2611,114 @@ mod tests {
             frame.fill(7);
             self.0.pop().unwrap_or(Supply::End)
         }
+
+        #[cfg(feature = "simulated-peripherals")]
+        fn discard(&mut self) {}
+
+        fn capture(&self) -> Capture {
+            Capture::Running
+        }
+    }
+
+    struct Losing(Arc<Mutex<Capture>>);
+
+    impl AudioSource for Losing {
+        fn read(&mut self, _: &mut [u8; FRAME_BYTES]) -> Supply {
+            panic!("read before the response");
+        }
+
+        fn capture(&self) -> Capture {
+            *self.0.lock().unwrap()
+        }
+
+        #[cfg(feature = "simulated-peripherals")]
+        fn discard(&mut self) {}
+    }
+
+    fn losing() -> (Arc<Voice>, SocketAddr, NoiseClient, Arc<Mutex<Capture>>) {
+        let capture = Arc::new(Mutex::new(Capture::Waiting));
+        let source = Arc::clone(&capture);
+        let voice = Arc::new(Voice::with_source(
+            timing(),
+            Box::new(move |_| Some(Box::new(Losing(Arc::clone(&source))))),
+        ));
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let addr = start(config);
+        let mut client = connect(addr);
+        subscribe(&mut client, 4);
+        voice.set_mute(Mute::Off);
+        (voice, addr, client, capture)
+    }
+
+    #[test]
+    fn an_input_lost_before_the_response_ends_the_run_by_itself() {
+        let (voice, _, mut client, capture) = losing();
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        *capture.lock().unwrap() = Capture::Lost;
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        assert!(voice.lock().source.is_none());
+        client.send(RUN_RESPONSE as u16, &[]);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        expect_silence(&mut client);
+        assert_eq!(voice.status().sent, 0);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+    }
+
+    #[test]
+    fn the_capture_is_followed_and_forgotten_with_its_run() {
+        let (voice, _, mut client, capture) = losing();
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        for seen in [Capture::Running, Capture::Over, Capture::Running] {
+            *capture.lock().unwrap() = seen;
+            voice.captured();
+            assert_eq!(voice.status().capture, seen);
+        }
+        voice.stop();
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        voice.captured();
+        assert_eq!(voice.status().capture, Capture::Waiting);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        client.send(RUN_RESPONSE as u16, &[]);
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+
+        voice.start(10).unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(None));
+        *capture.lock().unwrap() = Capture::Lost;
+        voice.captured();
+        assert_ne!(voice.status().phase, "requested");
+        assert!(voice.lock().source.is_none());
+    }
+
+    #[test]
+    fn a_wake_word_starts_nothing_while_an_aborted_run_is_unanswered() {
+        let (voice, _, mut client) = ready(timing());
+        let heard = voice.listening().unwrap();
+        voice.wake(heard, "Okay Nabu").unwrap();
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+        voice.stop();
+        assert!(client.expect(RUN_REQUEST).is_empty());
+        wait_phase(&voice, "draining");
+        for _ in 0..2 {
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+            assert_eq!(voice.wake(heard + 1, "Okay Nabu"), Err(Refused::Busy));
+            assert!(voice.lock().source.is_none());
+            client.send(RUN_RESPONSE as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+        }
+        assert_eq!((voice.status().run, voice.status().sent), (1, 0));
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        expect_silence(&mut client);
+        assert_eq!(voice.status().run, 1);
+        assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
     }
 
     #[test]
@@ -2279,6 +2761,297 @@ mod tests {
         assert_eq!(voice.start(1), Err(Refused::InputClosed));
         assert_eq!(voice.status().run, 2);
         assert_eq!(voice.status().phase, "idle");
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    mod ring {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn with_ring(timing: Timing) -> (Arc<Voice>, SocketAddr, NoiseClient) {
+            let (voice, addr, client) = ready(timing);
+            voice.set_ring(true);
+            (voice, addr, client)
+        }
+
+        fn confirm(voice: &Voice) {
+            voice.confirm(voice.status().run, Instant::now());
+        }
+
+        fn wait_not(voice: &Voice, phase: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while voice.status().phase == phase {
+                assert!(Instant::now() < deadline, "{}", voice.status());
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[test]
+        fn a_start_needs_a_verified_ring() {
+            let (voice, _, mut client) = ready(timing());
+            voice.set_ring(false);
+            assert_eq!(voice.start(1), Err(Refused::Signalling));
+            voice.set_mute(Mute::On);
+            assert_eq!(voice.start(1), Err(Refused::Muted));
+            voice.set_mute(Mute::Unknown);
+            assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+            voice.set_ring(true);
+            assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+            voice.set_mute(Mute::Off);
+            voice.start(1).unwrap();
+            accept(&mut client);
+        }
+
+        #[test]
+        fn a_word_heard_before_a_fault_starts_nothing_after_it() {
+            let (voice, _, mut client) = with_ring(timing());
+            let heard = voice.listening().unwrap();
+            voice.set_ring(false);
+            assert_eq!(voice.listening(), None);
+            assert!(voice.wake(heard, "Okay Nabu").is_err());
+            voice.set_ring(true);
+            assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+            for mute in [Mute::Unknown, Mute::On] {
+                let heard = voice.listening().unwrap();
+                voice.set_switch(mute);
+                assert_eq!(voice.listening(), None);
+                assert!(voice.wake(heard, "Okay Nabu").is_err());
+                voice.set_switch(Mute::Off);
+                assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+            }
+            assert_eq!(voice.status().run, 0);
+            let heard = voice.listening().unwrap();
+            voice.wake(heard, "Okay Nabu").unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+            answer(&mut client, 0, false);
+            wait_phase(&voice, "streaming");
+            assert_eq!(voice.status().sent, 0);
+            confirm(&voice);
+            assert!(audio(&client.expect(AUDIO)).is_some());
+            voice.set_ring(false);
+            voice.set_ring(true);
+            assert_eq!(voice.listening(), None);
+        }
+
+        #[test]
+        fn no_frame_leaves_before_the_blue_is_written() {
+            let (voice, _, mut client) = with_ring(timing());
+            let started = Instant::now();
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            assert!(voice.status().sent == 0);
+            wait_not(&voice, "streaming");
+            assert!(started.elapsed() >= Duration::from_millis(500));
+            let status = voice.status();
+            assert_eq!(
+                (status.sent, status.ready, status.notice),
+                (0, false, false)
+            );
+            assert!(voice.lock().source.is_none());
+            assert_eq!(client.expect(RUN_REQUEST), []);
+            confirm(&voice);
+            expect_silence(&mut client);
+            assert_eq!(voice.start(1), Err(Refused::Signalling));
+        }
+
+        struct Delayed(Synthetic, bool);
+        impl AudioSource for Delayed {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                if self.1 && self.0.frames > 0 {
+                    return self.0.read(frame);
+                }
+                thread::sleep(Duration::from_millis(310));
+                self.0.read(frame)
+            }
+
+            fn discard(&mut self) {}
+
+            fn capture(&self) -> Capture {
+                Capture::Running
+            }
+        }
+
+        #[test]
+        fn delayed_read_must_not_send_after_ring_check_expires() {
+            late_check(false)
+        }
+
+        #[test]
+        fn delayed_end_must_not_send_after_ring_check_expires() {
+            late_check(true)
+        }
+
+        fn late_check(end: bool) {
+            let voice = Arc::new(Voice::with_source(
+                timing(),
+                Box::new(move |frames| Some(Box::new(Delayed(Synthetic::new(frames), end)))),
+            ));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe(&mut client, 4);
+            voice.set_mute(Mute::Off);
+            voice.set_ring(true);
+            voice.start(1).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            let checked = Instant::now();
+            confirm(&voice);
+            if end {
+                assert!(audio(&client.expect(AUDIO)).is_some());
+            }
+            let (kind, payload) = client.receive().unwrap();
+            eprintln!(
+                "received kind={kind}, bytes={} after {:?}",
+                payload.len(),
+                checked.elapsed()
+            );
+            assert_eq!(kind, RUN_REQUEST);
+            assert!(payload.is_empty());
+            wait_not(&voice, "streaming");
+            let status = voice.status();
+            eprintln!("after {:?} sent={}", checked.elapsed(), status.sent);
+            assert_eq!(status.sent, u32::from(end));
+        }
+
+        struct Discarding(Synthetic, Arc<AtomicUsize>);
+
+        impl AudioSource for Discarding {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                self.0.read(frame)
+            }
+
+            fn discard(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn capture(&self) -> Capture {
+                self.0.capture()
+            }
+        }
+
+        #[test]
+        fn the_first_confirmation_discards_the_earlier_audio_once() {
+            let discarded = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&discarded);
+            let voice = Arc::new(Voice::with_source(
+                timing(),
+                Box::new(move |frames| {
+                    Some(Box::new(Discarding(
+                        Synthetic::new(frames),
+                        Arc::clone(&count),
+                    )))
+                }),
+            ));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe(&mut client, 4);
+            voice.set_mute(Mute::Off);
+            voice.set_ring(true);
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(voice.status().sent, 0);
+            assert_eq!(discarded.load(Ordering::SeqCst), 0);
+            voice.confirm(voice.status().run + 1, Instant::now());
+            assert_eq!(discarded.load(Ordering::SeqCst), 0);
+            for _ in 0..3 {
+                confirm(&voice);
+            }
+            assert_eq!(discarded.load(Ordering::SeqCst), 1);
+            assert!(audio(&client.expect(AUDIO)).is_some());
+        }
+
+        #[test]
+        fn frames_stop_when_the_last_check_is_too_old() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            wait_phase(&voice, "streaming");
+            let checked = Instant::now();
+            confirm(&voice);
+            while checked.elapsed() < Duration::from_millis(300) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let sent = voice.status().sent;
+            assert!((1..=51).contains(&sent), "{sent}");
+            wait_not(&voice, "streaming");
+            assert!(checked.elapsed() >= Duration::from_millis(500));
+            let status = voice.status();
+            assert_eq!((status.sent, status.notice), (sent, true));
+            assert!(voice.lock().source.is_none());
+        }
+
+        #[test]
+        fn a_checked_run_is_complete() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(100).unwrap();
+            accept(&mut client);
+            for frame in expected(100) {
+                confirm(&voice);
+                assert_eq!(audio(&client.expect(AUDIO)), Some(frame));
+            }
+            confirm(&voice);
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            thread::sleep(Duration::from_millis(600));
+            wait_phase(&voice, "awaiting the end");
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            assert!(!voice.status().notice && voice.status().ready);
+        }
+
+        #[test]
+        fn a_lost_ring_ends_the_listening_for_good() {
+            let long = Timing {
+                signal: Duration::from_secs(5),
+                fresh: Duration::from_secs(5),
+                ..timing()
+            };
+            let (voice, _, mut client) = with_ring(long);
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            confirm(&voice);
+            for _ in 0..5 {
+                client.expect(AUDIO);
+            }
+            voice.set_ring(false);
+            let sent = voice.status().sent;
+            assert!(voice.lock().source.is_none());
+            while client.receive().unwrap().0 != RUN_REQUEST {}
+            voice.set_ring(true);
+            confirm(&voice);
+            event(&mut client, EVENT_TTS_START);
+            expect_silence(&mut client);
+            let status = voice.status();
+            assert_eq!((status.sent, status.notice), (sent, true));
+            event(&mut client, EVENT_RUN_END);
+            assert_eq!(client.expect(RESPONSE_FINISHED), []);
+            wait_phase(&voice, "idle");
+            assert!(voice.status().notice);
+            voice.start(1).unwrap();
+            assert!(!voice.status().notice);
+        }
+
+        #[test]
+        fn a_lost_ring_leaves_the_answer_but_mute_does_not() {
+            let (voice, _, mut client) = with_ring(timing());
+            voice.start(1).unwrap();
+            accept(&mut client);
+            confirm(&voice);
+            client.expect(AUDIO);
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            wait_phase(&voice, "awaiting the end");
+            voice.set_ring(false);
+            expect_silence(&mut client);
+            assert_eq!(voice.status().phase, "awaiting the end");
+            assert!(!voice.status().wake() && !voice.status().notice);
+            voice.set_mute(Mute::Unknown);
+            assert_eq!(client.expect(RUN_REQUEST), []);
+            assert!(voice.status().notice);
+        }
     }
 
     #[cfg(feature = "simulated-peripherals")]
@@ -2459,7 +3232,7 @@ mod tests {
         for answered in [true, false] {
             let (voice, _, mut client) = ready(timing());
             voice.start(10).unwrap();
-            assert_eq!(client.expect(RUN_REQUEST), run_request());
+            assert_eq!(client.expect(RUN_REQUEST), run_request(None));
             let asked = Instant::now();
             voice.close();
             assert!(client.expect(RUN_REQUEST).is_empty());
@@ -2652,12 +3425,13 @@ mod tests {
     mod answers {
         use super::*;
         use crate::speech::Completion;
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
 
         #[derive(Default)]
         struct Fake {
+            playing: AtomicBool,
             calls: Mutex<Vec<String>>,
             done: Mutex<Option<Completion>>,
             refuse: Mutex<bool>,
@@ -2690,6 +3464,10 @@ mod tests {
 
             fn interrupt(&self) {
                 self.calls.lock().unwrap().push("interrupt".into());
+            }
+
+            fn playing(&self) -> bool {
+                self.playing.load(Ordering::SeqCst)
             }
         }
 
@@ -2821,7 +3599,7 @@ mod tests {
             assert!(client.expect(RESPONSE_FINISHED).is_empty());
             tts_end(&mut client, "url", URL.as_bytes());
             voice.start(1).unwrap();
-            assert_eq!(client.expect(RUN_REQUEST), run_request());
+            assert_eq!(client.expect(RUN_REQUEST), run_request(None));
             tts_end(&mut client, "url", URL.as_bytes());
             expect_silence(&mut client);
             assert_eq!(fake.calls(), ["interrupt"]);
@@ -2937,6 +3715,28 @@ mod tests {
         }
 
         #[test]
+        fn the_wake_word_is_not_heard_while_something_plays_or_the_agent_stops() {
+            let (voice, fake, _, mut client) = speaking();
+            let heard = voice.listening().unwrap();
+            fake.playing.store(true, Ordering::SeqCst);
+            assert_eq!(voice.listening(), None);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            fake.playing.store(false, Ordering::SeqCst);
+            assert_eq!(voice.listening(), Some(heard));
+            announce(&mut client, URL, "", false);
+            sync(&mut client);
+            assert_eq!(voice.listening(), None);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            let heard = voice.listening().unwrap();
+            voice.close();
+            assert_eq!(voice.listening(), None);
+            assert!(voice.wake(heard, "okay nabu").is_err());
+            assert!(!fake.calls().contains(&"interrupt".into()));
+        }
+
+        #[test]
         fn announcements_are_offered_only_with_an_output() {
             let (voice, _, mut client) = ready(timing());
             assert_eq!(voice.features(), 5);
@@ -3000,7 +3800,7 @@ mod tests {
             {
                 assert_eq!(kind, AUDIO);
             }
-            assert!(!voice.listening());
+            assert!(!voice.input_open());
             assert!(voice.lock().source.is_none());
             fake.finish(true);
             assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);

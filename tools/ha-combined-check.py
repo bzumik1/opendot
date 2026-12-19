@@ -42,7 +42,10 @@ REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
 BOARD = REPOSITORY / "buildroot/board/cannoli"
 GATED = {
     "--voice": "simulated-ul9:stepped",
+    "--wake-word": "/nonexistent/model.tflite",
+    "--simulated-speech": "/nonexistent/speech.pcm",
     "--peripherals": f"simulated-{CHIP}:20",
+    "--ring-history": "/nonexistent/history",
     "--output": "simulated",
     "--announce-source": "http://127.0.0.1:1/announce/",
     "--announce-capture": "/nonexistent/capture",
@@ -60,6 +63,7 @@ class Agent(panels.Agent):
         self.capture = audio.Capture(bench.directory / f"capture-{bench.captures}")
         options = [
             "--peripherals", f"simulated-{CHIP}:{panels.CEILING}:{panels.POLARITY}",
+            "--ring-history", bench.history.name,
             "--output", "simulated",
             "--announce-source", bench.media.approved,
             "--announce-capture", str(self.capture.path),
@@ -76,6 +80,7 @@ class Bench:
         self.directory = directory
         self.media = media
         self.sysfs = sensors.Sysfs(directory)
+        self.history = panels.ring_history()
         self.captures = 0
 
     async def session(self, source):
@@ -348,7 +353,10 @@ async def defaults(bench, default_binary):
         check(await surface(bench, bench.binary, options.split()) == expected, f"{label}: turns on only itself")
     for option, value in GATED.items():
         answer = refused(default_binary, option, value)
-        check(f"unknown option {option}" in answer or "unknown voice source" in answer, f"the default build refuses {option}")
+        reasons = (f"unknown option {option}", "unknown voice source", "need --voice")
+        check(any(reason in answer for reason in reasons), f"the default build refuses {option}")
+    answer = refused(bench.binary, "--ring-history", bench.history.name)
+    check("--ring-history needs --peripherals" in answer and not os.listdir(bench.history.name), "without --peripherals nothing writes a history of the ring")
 
     supervisor = (BOARD / "rootfs-overlay/usr/sbin/opendot-agent-supervise").read_text()
     starts = re.findall(r"set -- serve (.*)", supervisor)
@@ -381,6 +389,7 @@ async def main():
         await defaults(bench, [*runner, arguments.default_build])
         for source in arguments.source or panels.SOURCES:
             await combination(bench, source)
+        check(not any(line.startswith("panel: signalling faulty") for line in LOG), "no start or stop counts as a fault of the ring")
         check(key not in "".join(LOG) and announce.TOKEN not in "".join(LOG), "neither the key nor a media address is in the agent log")
         check(not any("panicked" in line for line in LOG), "the agent never panics")
     finally:

@@ -442,6 +442,10 @@ impl Speaker for Player {
     fn interrupt(&self) {
         self.shared.end(Outcome::Interrupted);
     }
+
+    fn playing(&self) -> bool {
+        self.shared.lock().current.is_some()
+    }
 }
 
 struct Target {
@@ -1194,8 +1198,9 @@ mod tests {
         h.listening.store(false, Ordering::SeqCst);
         h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(h.player.playing());
         h.player.interrupt();
-        assert!(!h.output.playing());
+        assert!(!h.output.playing() && !h.player.playing());
         let count = h.samples().len();
         assert_eq!(settle(&h.player).outcome, Outcome::Interrupted);
         assert!(h.samples().len() <= count + 240);

@@ -9,6 +9,7 @@ pub trait Speaker: Send + Sync {
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;
     fn hush(&self, id: u64);
     fn interrupt(&self);
+    fn playing(&self) -> bool;
 }
 
 pub struct Ticket {

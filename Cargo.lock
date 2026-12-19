@@ -406,6 +406,7 @@ dependencies = [
  "rustls",
  "snow",
  "voice-input",
+ "wake-word",
 ]
 
 [[package]]
@@ -738,6 +739,13 @@ name = "voice-input"
 version = "0.1.0"
 dependencies = [
  "micprobe",
+]
+
+[[package]]
+name = "wake-word"
+version = "0.1.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]

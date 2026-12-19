@@ -5,7 +5,7 @@ use opendot_peripherals::{
     input::{self, Action, Event, InputInfo, Polarity},
     kernel::Evdev,
     light, ring,
-    scene::{Mute, Order, State, Voice, Volume},
+    scene::{Capture, Mute, Order, State, Voice, Volume},
     simulate::SimulatedLeds,
     thermal,
 };
@@ -55,7 +55,9 @@ fn options(command: &str, args: &[String]) -> Option<Options> {
                     _ => return None,
                 }
             }
-            ("simulate", "--voice") => options.state.voice = Voice::from_phase(value)?,
+            ("simulate", "--voice") => {
+                options.state.voice = Voice::from_phase(value, Capture::Running)?
+            }
             ("simulate", "--volume") => {
                 options.state.volume = Some(Volume::new(value.parse().ok()?)?);
             }

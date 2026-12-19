@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - "voice-input/**"
+      - "wake-word/**"
       - "agent/**"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
@@ -11,12 +12,14 @@ on:
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/wake-word-*"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
   pull_request:
     paths:
       - "voice-input/**"
+      - "wake-word/**"
       - "agent/**"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
@@ -25,6 +28,7 @@ on:
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/wake-word-*"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
@@ -43,11 +47,18 @@ jobs:
         with:
           python-version: "3.13"
       - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox
+          tools/wake-word-models.sh local/wake-word
           rustup component add clippy
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked -p voice-input --all-features
-          cargo test --locked -p opendot-agent --all-features -- voice
-          cargo build --locked -p opendot-agent --features simulated-voice-input
+          OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test --locked -p wake-word -- --include-ignored
+          flite -voice slt -t "okay nabu" -o word.wav
+          sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake
+          cargo build --locked -p opendot-agent --all-features
           pip install aioesphomeapi==46.35.1
       - name: Output and end of the checks
         run: python -I tools/check_run_test.py
@@ -60,6 +71,17 @@ jobs:
           cargo build --locked -p opendot-agent --target-dir target/default
           cargo build --locked -p opendot-agent --target-dir target/all --all-features
           python -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
+      - name: Wake word against the reference implementation
+        run: |
+          pip install ai-edge-litert==2.5.0 pymicro-features==2.0.2 numpy
+          cargo build --locked --release -p wake-word --examples
+          python -I tools/wake-word-reference.py target/release/examples/trace local/wake-word
+      - name: Wake word on synthesized speech
+        run: python -I tools/wake-word-speech.py target/release/examples/score local/wake-word --model okay_nabu --require 0.8
+      - name: Wake word, whole chain
+        run: python -I tools/ha-wake-word-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
+      - name: From the wake word to the first audio, and everything that can come between
+        run: python -I tools/ha-wake-latency-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
       - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
         run: |
           pip install aioesphomeapi==46.30.0
@@ -76,7 +98,8 @@ jobs:
           python-version: "3.13"
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          sudo apt-get install -y --no-install-recommends qemu-user flite sox
+          tools/wake-word-models.sh local/wake-word
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --features simulated-voice-input
           pip install aioesphomeapi==46.35.1
@@ -84,3 +107,5 @@ jobs:
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part simulated-time
       - name: Whole chain under QEMU, real time
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part real-time
+      - name: Wake word under QEMU, whole chain
+        run: python -I tools/ha-wake-word-check.py target/aarch64-unknown-linux-musl/release/opendot-agent local/wake-word/okay_nabu.tflite --runner qemu-aarch64

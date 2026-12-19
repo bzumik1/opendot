@@ -1,10 +1,16 @@
 use crate::{
-    Console,
-    voice::{AudioSource, FRAME_BYTES, FRAME_SAMPLES, Mute, Supply, Timing, Voice},
+    Console, Options,
+    voice::{
+        AudioSource, Capture as Captures, FRAME_BYTES, FRAME_SAMPLES, Mute, SAMPLE_RATE, Supply,
+        Timing, Voice,
+    },
+    wake::Listener,
 };
 use micprobe::mute::Closed;
 use std::{
-    io::{BufRead, Read},
+    fs,
+    io::{self, BufRead, Read},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,8 +23,9 @@ use voice_input::{
     Clock, Input, MAX_LATENCY_MS, Polarity, Reason, Session, State, Tap,
     simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, Timebase, policy},
 };
+use wake_word::{Detector, MAX_MODEL};
 
-const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall";
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
 const FRAMES_PER_MS: u64 = 96;
@@ -28,6 +35,7 @@ const LOST_FRAMES: u64 = 4800;
 const CLOCK_ERROR_NS: u64 = 40_000_000;
 const UNPLUGGED_NS: u64 = 400_000_000;
 const LATE_NS: u64 = 50_000_000;
+const MAX_SPEECH: usize = 60 * SAMPLE_RATE * 2;
 const STALL: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +50,7 @@ enum Action {
     Events,
     Unplug,
     Stall,
+    Say(usize),
     Report,
 }
 
@@ -52,7 +61,7 @@ enum Command {
     Simulate(Action),
 }
 
-struct TapSource(Session);
+pub struct TapSource(pub Session);
 
 impl AudioSource for TapSource {
     fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
@@ -67,6 +76,20 @@ impl AudioSource for TapSource {
             voice_input::Read::Pending => Supply::Pending,
             voice_input::Read::End => Supply::End,
             voice_input::Read::Lost => Supply::Lost,
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self) {
+        self.0.restart();
+    }
+
+    fn capture(&self) -> Captures {
+        match self.0.capture() {
+            voice_input::Capture::Waiting => Captures::Waiting,
+            voice_input::Capture::Running => Captures::Running,
+            voice_input::Capture::Over => Captures::Over,
+            voice_input::Capture::Lost => Captures::Lost,
         }
     }
 }
@@ -100,6 +123,30 @@ pub fn profile(name: &str) -> Option<Profile> {
     Some(profile)
 }
 
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let failed = |e: io::Error| format!("cannot read {}: {e}", path.display());
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut data))
+        .map_err(failed)?;
+    if data.len() > limit {
+        return Err(format!("{} is larger than {limit} bytes", path.display()));
+    }
+    Ok(data)
+}
+
+fn recording(path: &Path) -> Result<Arc<[i16]>, String> {
+    let data = read(path, MAX_SPEECH)?;
+    let (samples, rest) = data.as_chunks::<2>();
+    if samples.is_empty() || !rest.is_empty() {
+        return Err(format!("{} is not 16-bit audio", path.display()));
+    }
+    Ok(samples.iter().map(|s| i16::from_le_bytes(*s)).collect())
+}
+
 fn voice(tap: Tap) -> Voice {
     Voice::with_source(
         Timing::default(),
@@ -110,7 +157,16 @@ fn voice(tap: Tap) -> Voice {
     )
 }
 
-pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
+pub fn simulated(profile: Profile, options: &Options) -> Result<(Arc<Voice>, Console), String> {
+    let detector = match &options.wake_word {
+        Some(path) => Some(Detector::load(&read(path, MAX_MODEL)?)?),
+        None => None,
+    };
+    let speech = options
+        .speech
+        .iter()
+        .map(|path| recording(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let epoch = Instant::now();
     let real: Clock = Arc::new(move || START_NS + epoch.elapsed().as_nanos() as u64);
     let stepped = profile.stepped.then(|| Arc::new(AtomicU64::new(START_NS)));
@@ -131,13 +187,22 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
     let report = gate_report(&input);
     let clock_name = if profile.stepped { "stepped" } else { "real" };
     let voice = Arc::new(voice(tap.clone()));
+    let listener =
+        detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.skipped_samples()));
+    let listens = match &listener {
+        Some(listener) => format!("on, {:?}", listener.phrase()),
+        None => "off".into(),
+    };
     let capture = Capture {
         voice: Arc::clone(&voice),
         real,
+        clock: Arc::clone(&clock),
         stepped,
         microphones,
         input,
         tap,
+        listener,
+        speech,
         blocks: Blocks::default(),
     };
     let console_voice = Arc::clone(&voice);
@@ -145,6 +210,7 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
         eprintln!("voice: simulated UL9 input, no microphone; commands on stdin: {COMMANDS}");
         eprintln!("{report}");
         eprintln!("input: clock={clock_name}");
+        eprintln!("wake: {listens}");
         let (actions, queue) = channel();
         let started = thread::Builder::new()
             .name("capture".into())
@@ -196,10 +262,13 @@ impl Blocks {
 struct Capture {
     voice: Arc<Voice>,
     real: Clock,
+    clock: Clock,
     stepped: Option<Arc<AtomicU64>>,
     microphones: Microphones,
     input: Input<Switch>,
     tap: Tap,
+    listener: Option<Listener>,
+    speech: Vec<Arc<[i16]>>,
     blocks: Blocks,
 }
 
@@ -237,6 +306,9 @@ impl Capture {
             if xrun {
                 self.microphones.lose_frames(LOST_FRAMES);
                 let state = self.input.xrun();
+                if let Some(listener) = &mut self.listener {
+                    listener.clear();
+                }
                 last = self.follow(last, state);
             }
             let (block, captured) = self.microphones.block();
@@ -255,8 +327,22 @@ impl Capture {
                     self.microphones.frame()
                 );
             }
-            let state = self.input.block(&block, captured);
+            let (mut released, mut started) = (false, false);
+            let now_ns = (self.clock)();
+            let state = self.input.block_with(&block, captured, |samples| {
+                released = true;
+                if let Some(listener) = &mut self.listener {
+                    started = listener.hear(samples, captured.mono_ns, now_ns);
+                }
+            });
+            if !released && let Some(listener) = &mut self.listener {
+                listener.clear();
+            }
+            if started {
+                eprintln!("input: started at frame {}", self.microphones.frame());
+            }
             last = self.follow(last, state);
+            self.voice.captured();
         }
     }
 
@@ -293,6 +379,7 @@ impl Capture {
             Action::Events => self.microphones.switch().lose_events(),
             Action::Unplug => self.microphones.switch().unplug(UNPLUGGED_NS),
             Action::Stall => thread::sleep(STALL),
+            Action::Say(number) => self.say(number),
             Action::Report => eprintln!(
                 "input: {} blocks of {} to {} frames, at most {} ms late, at frame {}",
                 self.blocks.count,
@@ -310,6 +397,16 @@ impl Capture {
             "input: pressed at frame {at}, reported at frame {reported}, {} frames sent before",
             self.voice.status().sent
         );
+    }
+
+    fn say(&mut self, number: usize) {
+        let recording = number.checked_sub(1).and_then(|i| self.speech.get(i));
+        let Some(speech) = recording else {
+            eprintln!("input: no recording {number}");
+            return;
+        };
+        let (from, to) = self.microphones.say(Arc::clone(speech));
+        eprintln!("input: speaking from frame {from} to frame {to}");
     }
 
     fn release(&mut self, after: u64) {
@@ -339,6 +436,7 @@ fn parse(line: &str) -> Option<Command> {
         ["events"] => Action::Events,
         ["unplug"] => Action::Unplug,
         ["stall"] => Action::Stall,
+        ["say", number] => Action::Say(number.parse().ok()?),
         ["status"] => Action::Report,
         _ => return None,
     };
@@ -431,6 +529,9 @@ mod tests {
             "drift 2001",
             "drift",
             "start",
+            "say",
+            "say word.pcm",
+            "wake",
         ] {
             assert_eq!(parse(line), None, "{line}");
         }
@@ -442,6 +543,7 @@ mod tests {
             parse("drift -400"),
             Some(Command::Simulate(Action::Drift(-400)))
         );
+        assert_eq!(parse("say 2"), Some(Command::Simulate(Action::Say(2))));
         assert_eq!(parse("start 5"), Some(Command::Start(5)));
     }
 

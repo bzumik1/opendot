@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "peripherals", "voice-input"]
+members = ["agent", "peripherals", "voice-input", "wake-word"]
 exclude = ["tools/micprobe"]
 resolver = "3"
 
@@ -7,6 +7,9 @@ resolver = "3"
 opt-level = 2
 
 [profile.dev.package.voice-input]
+opt-level = 2
+
+[profile.dev.package.wake-word]
 opt-level = 2
 
 [profile.release]

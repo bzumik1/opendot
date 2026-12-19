@@ -1,5 +1,6 @@
 pub mod error;
 pub mod files;
+pub mod health;
 pub mod indicator;
 pub mod input;
 #[cfg(target_os = "linux")]

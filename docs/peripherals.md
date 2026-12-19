@@ -41,7 +41,7 @@ Nothing is found by its number, which depends on the probe order.
 - `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
 - `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
 - `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The only `Leds` in the crate is `simulate::SimulatedLeds`.
-- `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase`, [voice-satellite.md](voice-satellite.md)). An unknown name gives `None`.
+- `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase`, [voice-satellite.md](voice-satellite.md)) and whether the audio of the run is not yet, being or no longer captured. An unknown name gives `None`.
 - `Volume::after` gives the new volume for a button event, in steps of 5 %. Nothing sets a real volume.
 
 ### What the ring shows
@@ -51,13 +51,14 @@ The first matching row wins.
 | State | Ring |
 |---|---|
 | mute `On` or `Unknown` | released: OpenDot's colours are taken back and nothing more is written |
-| starting, requested, streaming | blue |
+| starting, requested or streaming, while the audio of the run is being captured: **ready to speak** | blue |
 | volume changed | white; the caller decides for how long |
-| awaiting the end | cyan |
-| otherwise | released |
+| awaiting the end, or all audio of the run is captured | cyan; the caller may dim it (`State::dim`) |
+| otherwise, also a run that captures nothing yet | released |
 
 - **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. How the Echo signals mute in hardware, and whether it uses these LEDs, is not known.
 - The ring is taken only when every module is dark. If a module later holds something OpenDot did not write, the state is refused with `Busy`, that module is left as it is, and the others go back to their first state. This check and the write after it are two steps, so a change between them is not seen.
+- `simulate --voice streaming` shows the ready state.
 - A write error also takes all modules back; a failed release can be repeated.
 - Colours are mapped by name through each module's own `multi_index`.
 - `--ceiling` limits brightness × intensity / 255 of each channel. The order of the writes keeps it at every step: intensity first when lighting, brightness first when going back. It is a limit of the duty cycle, not of the current. Any nonzero colour stays at least 1.
