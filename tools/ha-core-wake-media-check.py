@@ -231,7 +231,7 @@ async def scenario(arguments, spoken, hass, binary, key_file, key, wrong_key):
         await agent.wait_for(0, "serving")
         await wired.check_profile(agent, agent.source)
         entry = await core.add_device(hass, port, key, wrong_key)
-        core.ENTITIES = core.ENTITIES | {"0/media_player/Announcer"}
+        core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
         satellite, _ = await core.check_entities(hass, entry)
         await agent.wait_for(0, "voice: client subscribed")
         await wired.until_open(agent)

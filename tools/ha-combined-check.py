@@ -346,7 +346,7 @@ async def defaults(bench, default_binary):
         "--voice synthetic": ({"uptime"}, True, 0),
         f"--sensors {bench.sysfs.root}": ({"uptime", *sensors.NAMES}, False, 0),
         "--output simulated": ({"uptime", panels.OBJECT_ID}, False, 0),
-        f"--output simulated --announce-source {bench.media.approved}": ({"uptime", panels.OBJECT_ID}, False, 0),
+        f"--output simulated --announce-source {bench.media.approved}": ({"uptime", panels.OBJECT_ID, "output_problem"}, False, 0),
     }
     for options, expected in lone.items():
         label = " ".join(option for option in options.split() if not option.startswith(("/", "http")))

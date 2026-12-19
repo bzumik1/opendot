@@ -9,6 +9,7 @@ import tempfile
 import urllib.parse
 
 from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.const import EntityCategory
 from homeassistant.helpers import entity_registry
 
 
@@ -70,6 +71,45 @@ class Announcer(core.Satellite):
         )
 
 
+class Problem(core.Satellite):
+    UNIQUE_ID = "0/binary_sensor/Output problem"
+
+    def __init__(self, hass, entry, player):
+        self.player = player
+        items = [
+            item
+            for item in entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)
+            if item.domain == "binary_sensor"
+        ]
+        check(len(items) == 1, "the configured player adds exactly one binary sensor")
+        super().__init__(hass, items[0].entity_id)
+
+    def registered(self):
+        return entity_registry.async_get(self.hass).async_get(self.entity_id)
+
+    def identity(self):
+        item = self.registered()
+        check(item is not None, "the output problem is in the registry")
+        return (
+            item.id, item.entity_id, item.unique_id, item.original_name, item.entity_category,
+            item.original_device_class, item.device_id, item.disabled_by,
+        )
+
+    def verify(self, label):
+        item = self.registered()
+        check(item is not None and item.domain == "binary_sensor", f"{label}: the output problem is a binary sensor")
+        check(item.unique_id.removeprefix(core.MAC).strip("-/") == self.UNIQUE_ID, f"{label}: its unique id is the device's output problem")
+        check(item.original_name == "Output problem", f"{label}: it is named Output problem")
+        check(item.entity_id.endswith("_output_problem"), f"{label}: its object id is output_problem")
+        check(item.entity_category is EntityCategory.DIAGNOSTIC, f"{label}: it is a diagnostic")
+        check(item.original_device_class == "problem", f"{label}: it is a problem sensor")
+        check(item.disabled_by is None, f"{label}: it is enabled")
+        player = entity_registry.async_get(self.hass).async_get(self.player.entity_id)
+        check(item.device_id is not None and item.device_id == player.device_id, f"{label}: it belongs to the device of the announcer")
+        state = self.hass.states.get(self.entity_id)
+        check(state is not None and state.attributes.get("device_class") == "problem", f"{label}: Home Assistant shows the problem class")
+
+
 def speech(message):
     query = urllib.parse.urlencode({"message": message, "tts_options": json.dumps(WAV)})
     return f"media-source://tts/{TTS}?{query}"
@@ -113,6 +153,7 @@ async def whole(agent, player, start, percent, muted, label, frequency=440, cue=
     await start()
     await ended(agent, mark, "finished", label)
     await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
+    await until(lambda: player.problem.state == "off", f"{label}: the output problem is off")
     begins = await stream_start(agent, mark, label, cue)
     samples = await player.capture.aread(begins)
     expected = audio.scaled(audio.tone(RATE, 1, frequency), percent, muted)
@@ -228,7 +269,7 @@ async def conflict(hass, agent, satellite, player):
     await whole(agent, player, lambda: player.speak("tone 440 1"), 70, False, "the speech after the run")
 
 
-async def reconnection(hass, agent, player, entry):
+async def reconnection(hass, agent, player, entry, identity):
     mark = agent.mark()
     await player.speak("tone 440 8")
     start = await stream_start(agent, mark, "entry disabled")
@@ -240,6 +281,16 @@ async def reconnection(hass, agent, player, entry):
     check(round(player.attributes["volume_level"] * 100) == 70, "entry enabled again: the volume is kept")
     await ended(agent, mark, "finished", "the speech over the reconnection")
     await until(lambda: player.state == "idle", "the speech over the reconnection: idle at its end")
+    await until(lambda: player.problem.state == "off", "the speech over the reconnection: the output problem is off")
+    player.problem.verify("after the reconnection")
+    check(player.problem.identity() == identity, "after the reconnection: the same entity, with the same registry entry")
+    check(player.problem.entity_id == identity[1] and "on" not in player.problem.states, "after the reconnection: the entity id is kept and the problem never turned on")
+    registry = entity_registry.async_get(hass)
+    check(
+        [item.entity_id for item in entity_registry.async_entries_for_config_entry(registry, entry.entry_id) if item.domain == "binary_sensor"]
+        == [identity[1]],
+        "after the reconnection: still exactly one binary sensor",
+    )
     expected = audio.scaled(audio.tone(RATE, 8), 70)
     check(await player.capture.aread(start) == expected, "the speech over the reconnection: no sample is lost")
 
@@ -281,13 +332,17 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         agent = make_agent()
         await agent.wait_for(0, "serving")
         entry = await core.add_device(hass, port, key, wrong_key)
-        core.ENTITIES = core.ENTITIES | {"0/media_player/Announcer"}
+        core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
         satellite, _ = await core.check_entities(hass, entry)
         await agent.wait_for(0, "voice: client subscribed")
         items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)
         [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
         player = Announcer(hass, entity_id, audio.Capture(directory / "capture-0"))
         check(player.state == "idle", "the announcer is idle")
+        player.problem = Problem(hass, entry, player)
+        await until(lambda: player.problem.state == "off", "the output problem is off before any playback")
+        player.problem.verify("before any playback")
+        identity = player.problem.identity()
         check(player.attributes["supported_features"] & FEATURES == FEATURES, "it has the volume, the mute, play media, stop and announce")
         await core.quiet_start(hass, agent)
         await volumes(agent, player)
@@ -296,8 +351,9 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await failures(agent, player)
         check(not agent.since(0, "requested") and not core.pipeline_runs(hass), "no announcement starts an Assist run")
         await conflict(hass, agent, satellite, player)
-        await reconnection(hass, agent, player, entry)
+        await reconnection(hass, agent, player, entry, identity)
         await restart(hass, agent, player, make_agent)
+        check("on" not in player.problem.states, "the output problem never turned on")
     finally:
         for agent in agents:
             await agent.kill()

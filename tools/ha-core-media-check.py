@@ -326,7 +326,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         agent = agents[0]
         await agent.wait_for(0, "serving")
         entry = await core.add_device(hass, port, key, wrong_key)
-        core.ENTITIES = core.ENTITIES | {"0/media_player/Announcer"}
+        core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
         await core.check_entities(hass, entry)
         await agent.wait_for(0, "voice: client subscribed")
         items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)

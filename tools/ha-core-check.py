@@ -52,6 +52,7 @@ ENTITIES = {
     "wake_word",
     "wake_word_2",
 }
+PLAYER_ENTITIES = {"0/media_player/Announcer", "0/binary_sensor/Output problem"}
 CONFIGURATION = """\
 homeassistant:
   name: OpenDot test

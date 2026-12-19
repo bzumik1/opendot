@@ -298,7 +298,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         agent = make_agent(authorities["ours"])
         await agent.wait_for(0, "serving")
         entry = await core.add_device(hass, port, key, wrong_key)
-        core.ENTITIES = core.ENTITIES | {"0/media_player/Announcer"}
+        core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
         core.Satellite = answer.Satellite
         satellite, _ = await core.check_entities(hass, entry)
         await agent.wait_for(0, "voice: client subscribed")
