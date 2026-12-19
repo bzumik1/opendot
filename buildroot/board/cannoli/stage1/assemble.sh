@@ -9,7 +9,7 @@ LIST=$4
 STRIP=$5
 ROOT=$SRC/root
 
-BIN_APPLETS="sh awk cat chmod dd dirname grep mkdir mount mv rm sha256sum sleep sort tr umount usleep"
+BIN_APPLETS="sh awk cat chmod dd dirname find grep mkdir mount mv rm sha256sum sleep sort tr umount usleep"
 SBIN_APPLETS="reboot switch_root"
 DIRS="/bin /sbin /etc /etc/opendot /usr /usr/sbin /lib /lib/firmware /lib/firmware/mediatek /dev /proc /sys /run /mnt /mnt/lower /mnt/overlay /mnt/data /newroot"
 FIRMWARE="mediatek/mt7663pr2h.bin mediatek/mt7663_n9_v3.bin regulatory.db regulatory.db.p7s"
