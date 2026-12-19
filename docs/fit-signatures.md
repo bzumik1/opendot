@@ -9,14 +9,14 @@ Status (2026-12-18): implemented and verified offline only (host and sandbox tes
 | Step | Development `u-boot.bin` | Production `u-boot-signed.bin` |
 |---|---|---|
 | Control DTB | no `/signature` node | `/signature/key-<name>`: `required = "conf"`, `algo = "sha256,rsa4096"`, no `required-mode` (so "all") |
-| Design A load check, E9 (`od_fit_check()`) | default configuration, a SHA-256 hash on its kernel and fdt (and ramdisk and loadables when present), every hash verified; `fit_config_verify()` finds no key and passes | the same, and `fit_config_verify()` must verify the default configuration's signature with the required key, else the slot fails to load (`-EPERM`) |
-| `bootm` (`fit_image_load()`) | hashes | signature of the configuration (as above) and hashes, again |
+| Design A load check, E9 (`od_fit_select()`) | the configuration `default` names, a hash on its kernel, fdt and ramdisk, every hash verified, addresses and sizes ([section 1.1](#11-one-configuration-from-e9-to-bootm)); `fit_config_verify()` finds no key and passes | the same, and `fit_config_verify()` must verify that configuration's signature with the required key, else the slot fails to load (`-EPERM`); no ramdisk and no compression |
+| `bootm` (`fit_image_load()`), started by `opendot_boot` with the name E9 verified | hashes | signature of that configuration (as above) and hashes, again |
 
-- `od_fit_check()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show.
+- `od_fit_select()` calls `fit_config_verify()` on every build. Without a `/signature` node in the control DTB, U-Boot returns 0 (`boot/image-fit-sig.c`, `fit_config_verify_required_keys()`), so the development build behaves as before. Its bytes do change (the new call), so the development `u-boot.bin` of this commit is not the one the bench unit runs since Phase 4b and 6; only its behaviour is unchanged, as the development cases of the tests show.
 
 Which options make the check real, and what checks them:
 
-- Without `CONFIG_FIT_SIGNATURE` the build would **not** fail to link. `include/image.h` then defines `fit_config_verify()` as an inline that returns 0, so signatures would be silently unchecked, in `od_fit_check()` and in `bootm` alike. Without `RSA_VERIFY`, no `rsa4096` verifier would be linked.
+- Without `CONFIG_FIT_SIGNATURE` the build would **not** fail to link. `include/image.h` then defines `fit_config_verify()` as an inline that returns 0, so signatures would be silently unchecked, in `od_fit_select()` and in `bootm` alike. Without `RSA_VERIFY`, no `rsa4096` verifier would be linked.
 - `CONFIG_FIT_SIGNATURE=y` comes from `opendot_cannoli_defconfig`. `RSA` and `RSA_VERIFY` are only implied by it (`imply` in `boot/Kconfig`), so a fragment or a Kconfig change could turn them off.
 - `tools/check-uboot-fit-signature.sh` therefore checks the main build's resulting `.config` and its code, `u-boot-nodtb.bin`:
   - `FIT`, `FIT_SIGNATURE`, `RSA`, `RSA_VERIFY` and `SHA256` must be `y`;
@@ -33,9 +33,65 @@ At boot:
   - a committed slot falls back after `max_fail` abnormal ends, under the same record conditions.
 
   That path is Design A's own; this work does not change or test it.
-- E9 and `bootm` check only the FIT's `default` configuration. `sign-fit.sh` signs every configuration, but a signature on any other configuration is never checked at boot.
+- E9 checks only the configuration the FIT's `default` names, and `bootm` gets exactly that one by name ([section 1.1](#11-one-configuration-from-e9-to-bootm)). `sign-fit.sh` signs every configuration, but a signature on any other configuration is never checked at boot.
 - A configuration signature covers the configuration node and every image node it names (with their hash values and properties such as `load`), not the image data. The data is covered by the image hashes, which both checks verify. U-Boot builds the list of signed nodes from the configuration itself and ignores the FIT's `hashed-nodes`.
 - Signature algorithm: RSA-4096, PKCS#1 v1.5, SHA-256, verified in software (`RSA_SOFTWARE_EXP`). ECDSA is not an option: U-Boot verifies ECDSA FIT signatures only through a `UCLASS_ECDSA` hardware driver, and MT8519 has none.
+
+### 1.1 One configuration from E9 to bootm
+
+Before this change E9 verified the configuration `default` named, and `bootm ${loadaddr}` then looked `default` up again. Nothing tied the two lookups together. `default` is outside the signature, so a change between them that named another signed configuration would have passed both checks. Now the choice is made once and carried through (`fit_boot.c`, `opendot_fit.c`):
+
+1. **Read.** `od_load_slot()` reads the volume's whole `used_bytes`, or nothing: more than `OD_BOOT_MAX` (`0xd0b000`) is `-EFBIG`, more than the volume holds `-EINVAL`, none `-ENODATA`. It used to cut a longer volume to `OD_BOOT_MAX` silently. `boot_a` and `boot_b` are dynamic volumes of 53 LEBs, exactly `OD_BOOT_MAX`, so `used_bytes` is the whole volume and the padding after the FIT is normal. A FIT cut short, or with external data past the end of the read, is refused.
+2. **Select.** `od_fit_select()` resolves `default` once, verifies that configuration and records its name, its image nodes, addresses and lengths. The name may hold only letters, digits, `-`, `_` and `.`, at most 63, and must lead back to the same node.
+3. **Hand over.** `bootcmd` is the constant `opendot_boot; reset`. `opendot_boot` takes no argument. It inspects the FIT again without hashing and stops with `-ESTALE` if anything differs from the record. Then it calls `bootm_run()` with `<address>#<name>`. No text from the FIT passes through the shell or the environment. `verify`, `skip_board_fixup`, `fdt_high` and `initrd_high` are first set to the values the check assumed.
+4. **Confirm.** `ft_board_setup()`, the last board code before the jump, calls `od_fit_confirm()`. It compares what `bootm` really loaded (configuration name, kernel, fdt and ramdisk nodes, load and entry addresses, end of the kernel, `verify`) with the record. A difference fails the fixup, and U-Boot resets.
+
+**Addresses and sizes** are compared with what U-Boot will use, not only with the signature. `gate_memory` checks the constants against the memory map of every build:
+
+| Image | Required |
+|---|---|
+| kernel | `load` = `entry` = `0x40200000`; arm64 Linux `Image` with the magic, `text_offset` 0, a nonzero `image_size` and the flag that allows any 2 MiB base; file and `image_size` end by `0x42fc0000` |
+| fdt | `load` = `0x46000000`; a valid DTB; with `CONFIG_SYS_FDT_PAD` it ends by `0x46800000` |
+| ramdisk | `load` = `0x52000000`; ends by `0x5c000000`, below relocated U-Boot |
+| every one | the window lies in the DRAM U-Boot found; exactly one node per role |
+
+E9 uses the kernel window (for gzip) and the fdt window for these checks, so `ab-dryrun` now writes there too.
+
+**Production and development.** The difference is the control DTB: a key with `required = "conf"` makes it production.
+
+| | Development | Production |
+|---|---|---|
+| signature | not required | required |
+| ramdisk | allowed | refused (`-EPROTONOSUPPORT`) |
+| kernel compression | none, or gzip, unpacked in E9 to check its real size | none only |
+| `loadables`, other compression | refused | refused |
+
+So the FIT of #9 and the RAM FITs of `make-ram-linux-fit.sh` still pass. `loadables` used to be accepted; no OpenDot FIT has any.
+
+**On failure** Design A is unchanged:
+- A FIT refused in E9 is a failed load: the other slot is tried in the same boot under the same conditions as before.
+- A failure after E9 makes `opendot_boot` return, and `; reset` follows. `OD_STATE` still says boot in progress, so the next boot counts it. `opendot_boot` never tries another configuration or slot itself.
+- A failed fixup ends in `panic()`, which resets, because `CONFIG_PANIC_HANG` is off (checked by `gate_main`).
+
+**Verified is not started.** The messages and telemetry marks keep these apart:
+
+| Evidence | Says |
+|---|---|
+| `OpenDot: verified <name>` | E9 accepted the configuration |
+| `OpenDot: handing <address>#<name> to bootm`, mark `h` | `bootm` was called |
+| `OpenDot: bootm loaded verified <name>` | `bootm` loaded exactly that configuration |
+| mark `b` | U-Boot is about to jump |
+| `OpenDot: kernel not started: <error>`, mark `H` | `bootm` came back |
+| `/chosen/u-boot,bootconf` read in Linux | a kernel runs, and from which configuration |
+
+Only the last one proves that a kernel started. It does not prove a healthy system; that stays with the health check of Design A.
+
+**Where the configuration names come from.**
+- The stock 8349 U-Boot runs `bootm ${loadaddr}#${loadcfg}`, so the `cannoli-<revision>-<case>` names are Amazon's, and the stock U-Boot picks one through `loadcfg` (`docs/research/echo1-no-usb-neon.md` on branch `t3-jakub-macbook-pro/echo1-second-stage`, `d0e13e7`). How it computes `loadcfg` is not documented there.
+- #9's `cannoli-612.its` (`b5a6c70`) repeats the names. All 15 point to the same `kernel-1` and `fdt-1`, and `default` is `cannoli-pvt-aluminum`.
+- No source shows how OpenDot's U-Boot could read the revision or the case of the unit. [Section 6](mainline-uboot.md#6-factory-calibration-idme_nand) leaves the board ID to Linux.
+
+OpenDot's U-Boot therefore does not guess the hardware. It boots what `default` names. With one DTB for all names the result is the same; before a FIT carries different DTBs, the choice by hardware needs its own measured source.
 
 ## 2. Build
 
@@ -83,7 +139,7 @@ tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-a
 
 - It decrypts the key into a private temporary directory (`umask 077`, removed on exit; mkimage cannot read an encrypted key itself, since it passes the key path as the passphrase), reads the passphrase from `PASS_FILE` or asks.
 - It refuses an output that exists, a FIT that is already signed, a configuration name with `@` (U-Boot refuses them), a configuration without a kernel or with any property other than `description`, `kernel`, `fdt`, `ramdisk` and `loadables`, an image without a SHA-256 hash, a key that is not RSA-4096 and a key that does not match its certificate.
-- It adds `signature-1` (`sha256,rsa4096`, `key-name-hint`, `sign-images` = the configuration's image properties) to every configuration, so every configuration verifies with `fit_check_sign` (all 15 in #9's FIT), although at boot E9 and `bootm` check only the `default` one; then `mkimage -F -k` signs.
+- It adds `signature-1` (`sha256,rsa4096`, `key-name-hint`, `sign-images` = the configuration's image properties) to every configuration, so every configuration verifies with `fit_check_sign` (all 15 in #9's FIT), although at boot only the one `default` names is checked; then `mkimage -F -k` signs.
 - The signature timestamp is the FIT's own `/timestamp` (from `SOURCE_DATE_EPOCH` when #9 built it), and PKCS#1 v1.5 is deterministic, so the same FIT and key always give the same bytes.
 - **Size.** In every mode the signed file itself must be at most 12,697,600 B, the most the stock 8349 loader reads from `boot_a` (#9, `docs/boot-a-check.md`). Signing adds about 17 KB, so `build-fit.sh`'s check of the unsigned file is not enough. The size is measured on the private copy right after `mkimage`, before any output exists.
 - **Input.** It is only read: the script signs a private copy. The `in` line of the report is the SHA-256 of that copy, so of the bytes that were signed.
@@ -119,26 +175,26 @@ Unknown nodes and properties are refused. Descriptions are not compared. All 15 
 
 **It is a check of the package, not of the boot.** It does not guarantee what a device selects or runs. Each check sees things the other does not:
 
-| | Package: `check-cannoli-fit.sh` | Boot: E9, `od_fit_check()` | Boot: `bootm` without a name |
+| | Package: `check-cannoli-fit.sh` | Boot: E9, `od_fit_select()` | Boot: `bootm`, started by `opendot_boot` |
 |---|---|---|---|
 | when | on the host, before and after signing | at each boot, on the bytes read from `boot_<slot>` | right after E9, on the same copy in RAM |
 | size | 12,697,600 B | `OD_BOOT_MAX`, 13,676,544 B | none of its own |
 | configuration names and count | exactly the 15 | not checked | not checked |
-| `default` | must be `cannoli-pvt-aluminum` | whatever it names is used | whatever it names is used |
+| `default` | must be `cannoli-pvt-aluminum` | whatever it names is used | not looked up: it gets the name E9 verified |
 | the other 14 configurations | checked | ignored | ignored |
 | which kernel and DTB | byte for byte the given files | not checked: any that the signature covers | the same |
-| load and entry addresses, types | the fixed values | only as part of the signed nodes | used, as signed |
+| load and entry addresses, types | the fixed values | the fixed values of section 1.1 | used, and compared with what E9 recorded |
 | image hashes | SHA-256, of all images | of the images `default` uses | the same |
 | slot policy and system | in the kernel, against the given SquashFS | **not checked**, and nor is `system_X` | not checked |
 | signature | only its form; **not verified** | verified with the key in the control DTB (production build) | the same |
 
-`sign-fit.sh` adds the cryptographic check of all 15 configurations with `fit_check_sign`. `test-cannoli-fit.sh` shows the difference in both directions, with `od_fit_check()` as committed:
+`sign-fit.sh` adds the cryptographic check of all 15 configurations with `fit_check_sign`. `test-cannoli-fit.sh` shows the difference in both directions, with the board's own `od_fit_select()`:
 
 - `default` moved to another signed configuration: the package check refuses, E9 accepts. `default` is not covered by the signature.
 - A signed FIT with three configurations and another kernel: the package check refuses, E9 accepts.
 - A damaged signature value: the package check alone accepts, E9 refuses.
 
-So a FIT that was changed after signing, or that was signed without the profile by the same key, can still boot. Selection on the device is unchanged by this work; making E9 stricter would be a change to the boot path with its own review. Nor does a pass show that the stock loader or BL2 accepts the FIT, that the kernel boots, or that the SquashFS written to `system_X` is the one that was checked.
+So a FIT that was changed after signing, or that was signed without the profile by the same key, can still boot. The profile changes nothing on the device; making E9 hold it too would be a change to the boot path with its own review. Nor does a pass show that the stock loader or BL2 accepts the FIT, that the kernel boots, or that the SquashFS written to `system_X` is the one that was checked.
 
 #### 3.1.1 Slot policy and system binding
 
@@ -223,7 +279,7 @@ Nothing here applies to `echo1`.
 
 `tools/test-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME` runs after a build with a throwaway key (CI: `bootloader.yml`). It makes a FIT with #9's layout (`kernel-1`, `fdt-1`, SHA-256 hashes, default `cannoli-pvt-aluminum`, three configurations), signs it with `sign-fit.sh`, and derives the bad cases from it:
 
-| Case | Host: `fit_check_sign` against `u-boot-signed.dtb` | Sandbox: `od_fit_check()` | Sandbox: `bootm start` |
+| Case | Host: `fit_check_sign` against `u-boot-signed.dtb` | Sandbox: `od_fit_select()` | Sandbox: `bootm start` |
 |---|---|---|---|
 | signed with the build's key | accept | 0 | accept |
 | unsigned | reject | `-EPERM` | reject |
@@ -272,7 +328,11 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 As a check of the test itself, nine deliberately broken copies of the scripts were run through it on 2026-12-19: no size check after signing, the limit one byte too low, `cp` instead of `ln`, the old signal handling, no profile check after signing, no comparison of the copy, and no check of the default, of the kernel reference and of the payloads. It failed on every one. So it did on four broken copies of the binding check: the binding checked only after signing, `stock-loader` accepted, a second archive ignored, and the digest not compared.
 
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
-- **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
+- **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with the board's own `fit_boot.c` and `opendot_fit.c`, the arm64 `booti_setup()`, 1.5 GiB of RAM so that the real addresses exist, and a small test command in place of `od_load_slot()`. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FIT, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_select()` and of `bootm`.
+- **From the selection to the handoff** the sandbox runs `od_fit_select`, then the first command of the real `OD_BOOTCMD`, through the real `bootm` up to the point where U-Boot would jump. No kernel runs, and `opendot_boot` must report exactly that. Two configurations with different kernels and DTBs show which one was loaded. The cases:
+  - production and development, `conf-b` as `default`, external data, ramdisk, gzip, a full 53-LEB volume, a hostile environment, `conf-a#conf-b` as `default`;
+  - refused in E9: a volume one byte too long, a cut FIT, every wrong address, size, type, compression or header above, unhashed images, bad names;
+  - verified and then stopped: `default`, an address or the kernel data changed in RAM after E9, and each compared field of `bootm`'s state changed before the confirmation.
 - **Packages.** The build needs only `bootloader/u-boot/Containerfile`, which has `openssl` since this work. The sandbox part of the test needs more than that Containerfile has: `swig`, `python3-dev`, `python3-setuptools`, `uuid-dev`, `libgnutls28-dev` (and `efitools` for `sandbox_defconfig`'s EFI capsule key, and `pkg-config`). CI installs them in `bootloader.yml`; the local runs used a scratch container with them added.
 - **Local runs** (2026-12-18 and 19, Mac, Colima `aarch64` container, Ubuntu 24.04, native GCC 13.3, the same throwaway key each time):
   - the full `build-bootloader.sh` passed every gate;
@@ -280,11 +340,13 @@ As a check of the test itself, nine deliberately broken copies of the scripts we
   - a rebuild without a key into the same `OUT_DIR` left no `production/` and no signed file, and gave the same `SHA256SUMS`;
   - repeated clean builds gave byte-identical `u-boot.bin` (`ca32e53b…`) and `u-boot-signed.bin` (`3595e65d…`).
 - **CI** (`ubuntu-24.04`, x86-64, cross GCC, a new throwaway key per run) passed with 39 of 39 at `6d5bc0a` and `b8fae1e`. Its `u-boot.bin` is byte-identical to the local one (`ca32e53b…`). Its `u-boot-signed.bin` differs, as expected, because the key differs. Local and CI production builds with one and the same key have not been compared, so cross-environment reproducibility of `u-boot-signed.bin` is not shown. Within one environment it is.
-- **Not verified:** the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
+- **This change** (2026-12-19, home server, x86-64 container, one CPU, a new throwaway key): `build-bootloader.sh` passed every gate, the host test of `opendot_fit.c` 320 of 320, `test-fit-signatures.sh` 102 of 102. The figures above are of the code before it, so `u-boot.bin` is no longer `ca32e53b…`. CI has not run on it.
+- **`od_load_slot()`** with its UBI reads runs in the sandbox on modelled NAND ([section 6.2](#62-od_load_slot-on-modelled-nand)).
+- **Not verified:** `od_load_slot()` on the real NAND driver; the confirmation on the target, where a failed fixup must end in a reset; the MT8519 build on hardware (a signed `u-boot-signed.bin` has not run on any Echo); the time RSA-4096 takes on the Cortex-A53 at that stage of boot (expected milliseconds, against the 15 s watchdog); Design A's same-boot fallback triggered by a signature failure (the code path is the existing load failure path, verified on the bench unit in Phase 5a, T5a and T5b, with a FIT that failed its hash, but not with a signature failure); a real Linux FIT signed with the release key, or booted at all (section 6.1 checks real 15-configuration FITs offline; `test-fit-signatures.sh` itself uses a 1 MiB stand-in kernel). The configuration gate reads `.config` and the linked strings; it does not run the target code.
 
 **Limits.**
 - BL2 checks nothing OpenDot controls ([Q2b](mainline-uboot.md#8-open-questions)), so there is no chain of trust below U-Boot: anyone with root on Linux can write `uboot_a`. Signatures protect the update path from unsigned, damaged or foreign images, not a device someone already controls.
-- At a U-Boot prompt (MANUAL mode, or the UART) `setenv verify n` turns off `bootm`'s check, and `md`/`mw` reach memory. E9 stays on, but someone with UART access does not need it.
+- At a U-Boot prompt (MANUAL mode, or the UART) `setenv verify n` turns off the check of a `bootm` typed by hand, and `md`/`mw` reach memory. E9 stays on and `opendot_boot` turns `verify` back on, but someone with UART access does not need it.
 - No anti-rollback: an older image signed with the same key still boots.
 
 ### 6.1 The real Linux FIT with 15 configurations
@@ -330,8 +392,8 @@ The packaging (`build-fit.sh`, `cannoli-612.its`, `check_boot_a.py` and its test
 | Case | Host: `fit_check_sign -c` | Sandbox |
 |---|---|---|
 | references `kernel-1` and `fdt-1`; one `signature-1` with the right algorithm, key name and images | yes | |
-| signed main FIT | accept, key checked | `bootm start ADDR#conf` accepts, key checked; `od_fit_check()` 0 with it as `default` |
-| signed CI FIT of #9 | accept, key checked | `od_fit_check()` 0 (its own default only) |
+| signed main FIT | accept, key checked | `bootm start ADDR#conf` accepts, key checked; as `default`: `opendot_boot` hands it to `bootm` by name and `bootm` loads it |
+| signed CI FIT of #9 | accept, key checked | `od_fit_select()` 0 (its own default only) |
 | unsigned | reject (development DTB: accept) | `bootm` rejects |
 | foreign key of the same name | reject | `bootm` rejects |
 | real kernel of #14 instead of #22's, hash left | reject | `bootm` rejects |
@@ -358,14 +420,66 @@ Three controls show that the edits themselves are not the cause: the same DTB or
 
 **Findings.**
 - Signing adds 17,006 B, and `build-fit.sh` checks the size before signing, so a FIT just under the limit passes the build and would exceed it once signed: the synthetic FIT of exactly 12,697,600 B would become 12,714,606 B. `sign-fit.sh` now refuses it and writes nothing (section 3). Today's FITs are far from the limit.
-- `default` is not covered by the signature. Moving it to another validly signed configuration is accepted. It is harmless while all 15 name the same kernel and DTB; it would matter if they ever differ. `sign-fit.sh --profile` checks the default of the file it writes; nothing checks it at boot (section 3.1).
+- `default` is not covered by the signature. Moving it to another validly signed configuration before E9 is accepted; after E9 it stops the boot ([section 1.1](#11-one-configuration-from-e9-to-bootm)). It is harmless while all 15 name the same kernel and DTB; it would matter if they ever differ. `sign-fit.sh --profile` checks the default of the file it writes; nothing compares it with a fixed name at boot (section 3.1).
 
-**Local runs** (2026-12-19, home server, x86-64 container, throwaway keys, `u-boot.bin` again `ca32e53b…`):
+**Local runs** (2026-12-19, home server, x86-64 container, throwaway keys). Before E9 and `bootm` shared one selection, `u-boot.bin` again `ca32e53b…`:
 - before the production profile, on two cores: `test-fit-signatures.sh` 48 of 48, this test 246 of 246. With DTBs that carry no key 168 of the 246 failed, and swapped inputs were refused;
 - with it, from the saved inputs, on one CPU and with `--network none`: this test 250 of 250, `test-cannoli-fit.sh` 151 of 151;
 - with the system binding, the same way: this test 253 of 253, `test-cannoli-fit.sh` 232 of 232 with `BOUND_DIR`.
 
+With one selection, but without the profile: the script runs `od_fit_select()` and `opendot_boot`. At `39edda2` it ran on the real inputs (one CPU, a new throwaway key): 246 of 246. Before that a copy with other pins ran on stand-in kernels and DTBs (random data behind a valid `Image` header) in #9's real packaging: 246 of 246. That tests the script and the 15 names, not the real kernels.
+
 **Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` on a device matches the FIT; the exact kernel that will come from merging #9 and #22.
+
+### 6.2 `od_load_slot()` on modelled NAND
+
+`tools/test-load-slot.sh OUT_DIR KEY_DIR KEY_NAME` runs after a build, with the same throwaway key (CI: `bootloader.yml`). It answers whether the loader takes a valid FIT from a dynamic volume, where `used_bytes` is the capacity and not the FIT's length, and what it does with damaged volumes.
+
+**What runs.** A U-Boot sandbox linked with the board's unchanged `cannoli.c`, `opendot_ab.c`, `opendot_fit.c` and `fit_boot.c`, and the UBI of the pinned U-Boot (both compared with the bootloader build). `od_ubi_attach()`, `od_load_slot()` and `board_late_init()` are the real ones; the test holds no copy of their logic.
+
+**What is modelled** (`bootloader/u-boot/tests/sandbox/opendot_load_slot_test.c`):
+- The NAND chip: 512 MiB in RAM, 256 KiB blocks, 4 KiB pages. The partitions come from the board's own DTS, read-only, through `add_mtd_partitions_of()`.
+- The contents: the pinned UBI itself formats the chip with the 17 volumes of the bench unit, `boot_a` and `boot_b` of 53 LEBs, and 2,048-byte sub-pages as Linux had. Then the chip is made read-only with no sub-pages, as `mtk-snand` is, and the loader attaches it again: 2027 blocks, all reserved, read-only mode.
+- The faults: errors by flash page, returned as the MTD read callback may return them. The driver always reports an error with a short read, so "a short read called a success" is a fault the real driver does not have.
+- `NONRST_REG2`, the exception level (EL1) and the telemetry. `CONFIG_IO_TRACE` is off, because it would lead `readl()` past the modelled register.
+
+Every check also requires no write or erase after the attach, and no byte changed in the 64 KiB before and after the load window.
+
+| Case | dynamic, `used_bytes` = capacity | static, `used_bytes` = length |
+|---|---|---|
+| valid FIT | 0 | 0 |
+| never written | `-ENOEXEC` | `-ENODATA`, nothing read |
+| update interrupted (`upd_marker`) | `-EBADF`, nothing loaded | `-ENODATA`, nothing read |
+| flipped kernel byte | `-EBADMSG` | `-EBADMSG` |
+| lost VID header | refused | refused |
+| lasting EIO in the first, a middle or the last LEB | `-EIO` | `-EIO` |
+| uncorrectable ECC error | `-EBADMSG` | `-EBADMSG` |
+| short read with an error | `-EIO` | `-EIO` |
+| short read called a success | `-EBADMSG`, from the FIT hash | `-EBADMSG` |
+| corrected bitflips | 0 | 0 |
+| FIT cut at a LEB boundary, or without the last 4 B of its content | refused | refused |
+| FIT without the last 4 B of `mkimage`'s zero padding | 0 | refused |
+| FIT of exactly 13,676,544 B in 53 LEBs | 0 | 0 |
+| 54 LEBs | `-EFBIG`, nothing read | 0 with 13,676,544 B used, `-EFBIG` with 1 B more |
+
+Also: an EIO that ends within UBI's four attempts loads; a missing volume, an unsigned FIT and a foreign key are refused. `board_late_init()` then runs with boot records for A and B, trials, and corrupt, unreadable, half-updated and oversized slots. The test checks the slot, the reason, the `OD_STATE` written, `bootargs`, the configuration `bootm` loads and `/chosen`.
+
+**Result: the loader is right, and nothing in it changed.** 53 × 258,048 = 13,676,544 = `OD_BOOT_MAX`, so the capacity of a dynamic 53-LEB volume passes the size check exactly at the limit. A dynamic volume of 54 LEBs is refused whatever FIT it holds; that geometry is not supported, and the limit stays.
+
+The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but hold no node, hash or signature.
+
+**Real and substitute data.** The cases above use substitute FITs: a generated kernel behind a valid `Image` header and a two-property DTB. Two optional inputs add real ones, each on both slots, with the SHA-256 of the whole loaded window compared with the file padded by `0xFF` on the host:
+- `OPENDOT_LINUX_FIT`: a real Linux FIT signed with the test key, such as `linux-fit-test/signed.itb` of section 6.1.
+- `OPENDOT_DEPLOYED_FIT`: the development FIT of #22 deployed on the bench, 5,697,536 B, SHA-256 `0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`, checked before use. It is unsigned, so it runs with the development DTB. It is not the 15-configuration FIT of section 6.1, and one says nothing about the other. Without it the test prints `UNVERIFIED`.
+
+**Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand: **unverified**.
+
+**Check of the test itself** (same day, the same commands on deliberately broken copies of the loader, the 93 runs without the real FIT):
+- `>=` instead of `>` at `OD_BOOT_MAX`: 56 runs change; every dynamic 53-LEB volume is refused.
+- No limit at all: 3 runs change, all with a volume over the limit; the loader writes past the window.
+- The result of `ubi_leb_read()` ignored: 13 runs change, all on dynamic volumes. On a static volume UBI checks every LEB when it is opened, so a read error there never reaches the loop.
+
+**Not shown:** the real `mtk-snand` driver, its timing and its ECC; bad blocks; a kernel that runs.
 
 ## 7. Taken from WallView, and what differs
 
@@ -383,4 +497,4 @@ Different on NAND/UBI and U-Boot:
 - The trust anchor is the control DTB inside the U-Boot payload in `uboot_a`/`uboot_b`, not a keyring in a signed rootfs. Changing it is a U-Boot write, one of the very risky steps, and no safe way to do it exists yet (section 5).
 - U-Boot verifies a raw RSA key, not an X.509 chain: no root and signing hierarchy, no validity dates, no revocation. RSA-4096 instead of WallView's EC P-384, because U-Boot has no software ECDSA verifier.
 - The check runs in the bootloader at every boot, before Linux. A failure is a Design A slot load failure, with a same-boot fallback only under the conditions of section 1, not a refused install.
-- What is signed is a FIT in a UBI volume (`boot_a`/`boot_b`), read by `ubi_leb_read()` up to `used_bytes`; `od_fit_check()` and `fit_check_format()` work on exactly those bytes. The root filesystem in `system_a`/`system_b` is not covered by the FIT signature; protecting it (dm-verity with a root hash in the signed FIT) is future work.
+- What is signed is a FIT in a UBI volume (`boot_a`/`boot_b`), read by `ubi_leb_read()` up to `used_bytes`; `od_fit_select()` and `fit_check_format()` work on exactly those bytes. The root filesystem in `system_a`/`system_b` is not covered by the FIT signature; protecting it (dm-verity with a root hash in the signed FIT) is future work.

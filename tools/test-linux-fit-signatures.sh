@@ -24,7 +24,8 @@ prod_dtb=$out/production/u-boot-signed.dtb
 dev_dtb=$out/u-boot.dtb
 sb=$out/fit-test/sandbox
 sb_prod=$out/fit-test/sandbox-prod.dtb
-cannoli=$repo/bootloader/u-boot/src/board/opendot/cannoli/cannoli.c
+board=$repo/bootloader/u-boot/src/board/opendot/cannoli
+LOAD=48200000
 ALGO=sha256,rsa4096
 EPOCH=1781643700
 DEFAULT="cannoli-pvt-aluminum"
@@ -83,7 +84,7 @@ size() {
 	wc -c <"$1" | tr -d ' '
 }
 
-for f in "$prod_dtb" "$dev_dtb" "$sb_prod" "$keydir/$name.key" "$keydir/$name.crt" "$cannoli" "$sb/cmd/opendot_fit_test.c"; do
+for f in "$prod_dtb" "$dev_dtb" "$sb_prod" "$keydir/$name.key" "$keydir/$name.crt" "$board/opendot_fit.h" "$sb/cmd/opendot_fit_test.c"; do
 	[ -f "$f" ] || fail "$f is missing"
 done
 for x in "$tools/mkimage" "$tools/fit_check_sign" "$sb/u-boot"; do
@@ -299,39 +300,41 @@ for c in $CONFIGS; do
 	prev=$c
 done
 
-echo "# sandbox: bootm and od_fit_check() of the board code"
+echo "# sandbox: bootm, and od_fit_select() and opendot_boot of the board code; no kernel runs here"
 
-awk '/^static bool od_fit_image_hashed\(/ { p = 1 } p { print } p && /^}/ && f { exit } /^static int od_fit_check\(/ { f = 1 }' "$cannoli" >"$t/od_fit_check.c"
-if "$PYTHON" -I -c '
-import sys
-code, test = (open(p).read() for p in sys.argv[1:3])
-sys.exit(not ("fit_config_verify(fit, conf)" in code and code in test))
-' "$t/od_fit_check.c" "$sb/cmd/opendot_fit_test.c"; then
-	ok "the sandbox runs od_fit_check() as it is in cannoli.c"
-else
-	not_ok "the sandbox runs od_fit_check() as it is in cannoli.c"
-fi
+same=yes
+for f in fit_boot.c fit_boot.h opendot_fit.c opendot_fit.h; do
+	cmp -s "$board/$f" "$sb/cmd/$f" || same="$f differs"
+done
+is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
 is "the sandbox control DTB has the key of the production control DTB" \
 	"$(fdtget -t x "$prod_dtb" "/signature/key-$name" rsa,modulus) conf" \
 	"$(fdtget -t x "$sb_prod" "/signature/key-$name" rsa,modulus) $(fdtget -t s "$sb_prod" "/signature/key-$name" required)"
 
 sandbox() {
-	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - 1000000 $1; $2") >"$t/sb.log" 2>&1 || true; } 2>/dev/null
+	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - $LOAD $1; $2") >"$t/sb.raw" 2>&1 || true; } 2>/dev/null
+	sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g; s/$(printf '\r')\$//" "$t/sb.raw" >"$t/sb.log"
 }
 bootm() {
-	sandbox "$1" "if bootm start 1000000$2; then echo BOOTM=accept; else echo BOOTM=reject; fi"
-	if grep -q "Loading fdt from 0x[0-9a-f]* to 0x46000000" "$t/sb.log" && grep -q "Cannot map sandbox address 46000000" "$t/sb.log"; then
-		echo accept
-	else
-		sed -n 's/^BOOTM=\([a-z]*\).*/\1/p' "$t/sb.log"
-	fi
+	sandbox "$1" "if bootm start $LOAD$2; then echo BOOTM=accept; else echo BOOTM=reject; fi"
+	sed -n 's/^BOOTM=\([a-z]*\)$/\1/p' "$t/sb.log"
 }
 used() {
 	grep -q "Using '$1' configuration" "$t/sb.log" && grep -q "Verifying Hash Integrity \.\.\. $ALGO:$name+ OK" "$t/sb.log"
 }
 od_check() {
-	sandbox "$1" "od_fit_check 1000000 \${filesize}"
-	sed -n 's/^.*od_fit_check=\(-*[0-9]*\).*$/\1/p' "$t/sb.log"
+	sandbox "$1" "od_fit_select $LOAD \${filesize}"
+	sed -n 's/^SELECT=\(-*[0-9]*\)$/\1/p' "$t/sb.log"
+}
+handed() {
+	sandbox "$1" "od_fit_select $LOAD \${filesize}; opendot_boot"
+	grep -qx "SELECT=0" "$t/sb.log" &&
+		grep -qF "OpenDot: verified $2 (key required)" "$t/sb.log" &&
+		grep -qxF "OpenDot: handing $LOAD#$2 to bootm" "$t/sb.log" &&
+		grep -qF "Using '$2' configuration" "$t/sb.log" &&
+		grep -qxF "OpenDot: bootm loaded verified $2" "$t/sb.log" &&
+		grep -qF "LOADED conf=$2 " "$t/sb.log" &&
+		grep -qF "Transferring control to Linux (at address 40200000)" "$t/sb.log"
 }
 
 got=$(bootm "$signed" "")
@@ -340,8 +343,8 @@ if [ "$got" = accept ] && used "$DEFAULT"; then
 else
 	not_ok "bootm without a configuration name uses $DEFAULT and accepts it" "$(grep -v '^$' "$t/sb.log" | tail -12)"
 fi
-is "od_fit_check() accepts the signed FIT" 0 "$(od_check "$signed")"
-is "od_fit_check() accepts the signed CI FIT of #9" 0 "$(od_check "$t/signed9.itb")"
+is "od_fit_select() accepts the signed FIT" 0 "$(od_check "$signed")"
+is "od_fit_select() accepts the signed CI FIT of #9" 0 "$(od_check "$t/signed9.itb")"
 for c in $CONFIGS; do
 	got=$(bootm "$signed" "#$c")
 	if [ "$got" = accept ] && used "$c"; then
@@ -351,14 +354,18 @@ for c in $CONFIGS; do
 	fi
 	cp "$signed" "$t/one.itb"
 	fdtput -t s "$t/one.itb" /configurations default "$c"
-	is "$c: od_fit_check() accepts it as the default" 0 "$(od_check "$t/one.itb")"
+	if handed "$t/one.itb" "$c"; then
+		ok "$c: as the default it is verified, and bootm is handed and loads that one by name"
+	else
+		not_ok "$c: as the default it is verified, and bootm is handed and loads that one by name" "$(grep -v '^$' "$t/sb.log" | tail -20)"
+	fi
 	fdtput -r "$t/one.itb" "/configurations/$c/signature-1"
-	is "$c: od_fit_check() and bootm reject it as the default without its signature" "-1 reject" "$(od_check "$t/one.itb") $(bootm "$t/one.itb" "")"
+	is "$c: od_fit_select() and bootm reject it as the default without its signature" "-1 reject" "$(od_check "$t/one.itb") $(bootm "$t/one.itb" "")"
 	is "$c: bootm by name rejects unsigned, foreign key, kernel of #14 (hash left, recomputed) and DTB of #9" \
 		"reject reject reject reject reject" \
 		"$(bootm "$unsigned" "#$c") $(bootm "$t/foreign.itb" "#$c") $(bootm "$t/kernel14.itb" "#$c") $(bootm "$t/kernel14-rehash.itb" "#$c") $(bootm "$t/fdt9-rehash.itb" "#$c")"
 done
-is "od_fit_check() rejects unsigned, foreign key, kernel of #14 (hash left, recomputed) and DTB of #9" \
+is "od_fit_select() rejects unsigned, foreign key, kernel of #14 (hash left, recomputed) and DTB of #9" \
 	"-1 -1 -74 -1 -1" \
 	"$(od_check "$unsigned") $(od_check "$t/foreign.itb") $(od_check "$t/kernel14.itb") $(od_check "$t/kernel14-rehash.itb") $(od_check "$t/fdt9-rehash.itb")"
 cp "$signed" "$t/one.itb"
@@ -371,7 +378,7 @@ is "a FIT without a default is rejected" "-2 reject" "$(od_check "$t/one.itb") $
 echo "# limits"
 
 limit=$(sed -n 's/^if \[ "\$bytes" -gt \([0-9]*\) \]; then$/\1/p' "$pack/tools/build-fit.sh")
-boot_max=$(($(sed -n 's/^#define OD_BOOT_MAX \(0x[0-9a-f]*\)$/\1/p' "$cannoli")))
+boot_max=$(($(sed -n 's/^#define OD_BOOT_MAX \(0x[0-9a-f]*\)$/\1/p' "$board/opendot_fit.h")))
 [ "$limit" = 12697600 ] && [ "$boot_max" -gt 0 ] || fail "cannot read the limits ('$limit', '$boot_max')"
 window() {
 	sed -n "s/^$1=\(0x[0-9a-f]*\)\$/\1/p" "$repo/tools/build-bootloader.sh"

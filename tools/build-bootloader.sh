@@ -112,6 +112,10 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
 	"$bl/src/board/opendot/cannoli/opendot_ab.c"
 "$work/test_opendot_diag"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_fit" "$bl/tests/test_opendot_fit.c" \
+	"$bl/src/board/opendot/cannoli/opendot_fit.c"
+"$work/test_opendot_fit"
 
 step "fetch U-Boot $UBOOT_TAG"
 "$repo/tools/fetch-pinned-source.sh" "$out/sources" "$work/src/u-boot" "$uboot_git" \
@@ -317,7 +321,7 @@ gate_main() {
 	for s in CLK DM_I2C SYS_I2C_MTK OF_BOARD_SETUP GZIP FIT SHA256 CMD_BOOTM CMD_BOOTI; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
-	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_AUTOBOOT_STOP_STR=""' 'CONFIG_AUTOBOOT_DELAY_STR=""' 'CONFIG_SYS_BOOTM_LEN=0x8000000'; do
+	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_AUTOBOOT_STOP_STR=""' 'CONFIG_AUTOBOOT_DELAY_STR=""' 'CONFIG_SYS_BOOTM_LEN=0x8000000' 'CONFIG_SYS_BOOT_RAMDISK_HIGH=y' '# CONFIG_PANIC_HANG is not set'; do
 		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
 	done
 	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|AUTOBOOT_ENCRYPTION|AUTOBOOT_MENU_SHOW|USE_BOOTCOMMAND)=' "$ub/.config" || true)
@@ -327,13 +331,14 @@ gate_main() {
 	gate_i2c4_dtb "$ub"
 	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-main.txt"
 	grep -qx _u_boot_list_2_driver_2_mtk_i2c "$work/nm-main.txt" || fail "$ub: mtk_i2c is not linked"
-	for s in 'OpenDot: I2C4 clocks off, Vol+ released' /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,fail-count opendot,el opendot,cntfrq 'opendot-telemetry 1' 'bootm ${loadaddr}; reset'; do
+	for s in 'OpenDot: I2C4 clocks off, Vol+ released' /soc/watchdog@10007000/reboot-mode-opendot /soc/watchdog@10007000/bootstate opendot,fail-count opendot,el opendot,cntfrq 'opendot-telemetry 1' 'opendot_boot; reset' 'OpenDot: bootm loaded verified '; do
 		grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: '$s' not in u-boot.bin"
 	done
 	for s in opendot-phase1 opendot-phase2 opendot-phase3 opendot_telem; do
 		! grep -aqF "$s" "$ub/u-boot.bin" || fail "$ub: carries the USB build string '$s'"
 	done
-	echo "I2C4 with mtk_i2c and the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Vol+ behind the I2C4 clock guard, no CMD_I2C, BOOTDELAY=-2 keyed without Ctrl-C, GZIP, FIT with SHA256 and no /signature node, bootm and booti, SYS_BOOTM_LEN 0x8000000, bootcmd 'bootm \${loadaddr}; reset', RAM telemetry linked without the USB identities or opendot_telem, ft_board_setup enables reboot-mode-opendot and bootstate and writes opendot,el and opendot,cntfrq"
+	! grep -aqF 'bootm ${loadaddr}' "$ub/u-boot.bin" || fail "$ub: still carries a bootm that picks its own configuration"
+	echo "I2C4 with mtk_i2c and the univpll3_d4 stand-in at OD_I2C4_SRC_HZ ($src_hz Hz), Vol+ behind the I2C4 clock guard, no CMD_I2C, BOOTDELAY=-2 keyed without Ctrl-C, GZIP, FIT with SHA256 and no /signature node, bootm and booti, SYS_BOOTM_LEN 0x8000000, bootcmd 'opendot_boot; reset' with no bootm by \${loadaddr}, reset on panic, RAM telemetry linked without the USB identities or opendot_telem, ft_board_setup enables reboot-mode-opendot and bootstate and writes opendot,el and opendot,cntfrq"
 }
 
 gate_phase1() {
@@ -567,6 +572,12 @@ gate_telemetry() {
 	echo "telemetry record [$addr, $(hex "$end")) inside minidump@444f0000, clear of the DTB pointer at $DTB_POINTER"
 }
 
+gate_fit_constant() {
+	got=$(sed -n "s/^#define $2 \(0x[0-9a-f]*\)\$/\1/p" "$1/board/opendot/cannoli/opendot_fit.h")
+	[ -n "$got" ] && [ "$((got))" -eq "$(($3))" ] ||
+		fail "$1: $2 is '$got' in opendot_fit.h, not $(hex "$(($3))")"
+}
+
 gate_memory() {
 	ub=$1
 	dtb=$ub/u-boot.dtb
@@ -580,6 +591,15 @@ gate_memory() {
 	kernel_addr=$(env_addr "$ub" kernel_addr_r) || exit 1
 	fdt_addr=$(env_addr "$ub" fdt_addr_r) || exit 1
 	ramdisk_addr=$(env_addr "$ub" ramdisk_addr_r) || exit 1
+	gate_fit_constant "$ub" OD_KERNEL_ADDR "$kernel_addr"
+	gate_fit_constant "$ub" OD_KERNEL_END "$((kernel_addr + KERNEL_SIZE))"
+	gate_fit_constant "$ub" OD_FDT_ADDR "$fdt_addr"
+	gate_fit_constant "$ub" OD_FDT_END "$((fdt_addr + FDT_SIZE))"
+	gate_fit_constant "$ub" OD_RAMDISK_ADDR "$ramdisk_addr"
+	gate_fit_constant "$ub" OD_RAMDISK_END "$RELOC_BASE"
+	fit_max=$(sed -n 's/^#define OD_BOOT_MAX \(0x[0-9a-f]*\)$/\1/p' "$ub/board/opendot/cannoli/opendot_fit.h")
+	[ -n "$fit_max" ] && [ "$((fit_max))" -le "$((LOAD_SIZE))" ] ||
+		fail "$ub: OD_BOOT_MAX '$fit_max' is over the load window $LOAD_SIZE"
 	fb_addr=
 	if grep -q '^CONFIG_FASTBOOT_BUF_ADDR=' "$ub/.config"; then
 		fb_addr=$(config_hex "$ub" FASTBOOT_BUF_ADDR) || exit 1

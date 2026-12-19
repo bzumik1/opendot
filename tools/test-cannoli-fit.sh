@@ -20,7 +20,8 @@ prod_dtb=$out/production/u-boot-signed.dtb
 sb=$out/fit-test/sandbox
 sb_prod=$out/fit-test/sandbox-prod.dtb
 general=$out/fit-test/signed.itb
-cannoli=$repo/bootloader/u-boot/src/board/opendot/cannoli/cannoli.c
+board=$repo/bootloader/u-boot/src/board/opendot/cannoli
+fit_header=$board/opendot_fit.h
 check=$repo/tools/check-cannoli-fit.sh
 sign=$repo/tools/sign-fit.sh
 LIMIT=12697600
@@ -78,7 +79,7 @@ size() {
 	wc -c <"$1" | tr -d ' '
 }
 
-for f in "$prod_dtb" "$sb_prod" "$general" "$keydir/$name.key" "$keydir/$name.crt" "$cannoli"; do
+for f in "$prod_dtb" "$sb_prod" "$general" "$keydir/$name.key" "$keydir/$name.crt" "$fit_header"; do
 	[ -f "$f" ] || fail "$f is missing"
 done
 for x in "$tools/mkimage" "$tools/fit_check_sign" "$tools/fdt_add_pubkey" "$sb/u-boot"; do
@@ -105,11 +106,11 @@ limit_of() {
 }
 is "sign-fit.sh, check-cannoli-fit.sh and post-image.sh hold the same limit" "$LIMIT $LIMIT $LIMIT" \
 	"$(limit_of tools/sign-fit.sh MAX_BOOT_A_BYTES) $(limit_of tools/check-cannoli-fit.sh LIMIT) $(limit_of buildroot/board/cannoli/post-image.sh MAX_BOOT_A_BYTES)"
-boot_max=$(($(sed -n 's/^#define OD_BOOT_MAX \(0x[0-9a-f]*\)$/\1/p' "$cannoli")))
+boot_max=$(($(sed -n 's/^#define OD_BOOT_MAX \(0x[0-9a-f]*\)$/\1/p' "$fit_header")))
 if [ "$boot_max" -ge "$LIMIT" ]; then
-	ok "OD_BOOT_MAX of cannoli.c ($boot_max B) holds every FIT the package limit lets through"
+	ok "OD_BOOT_MAX of opendot_fit.h ($boot_max B) holds every FIT the package limit lets through"
 else
-	not_ok "OD_BOOT_MAX of cannoli.c ($boot_max B) holds every FIT the package limit lets through"
+	not_ok "OD_BOOT_MAX of opendot_fit.h ($boot_max B) holds every FIT the package limit lets through"
 fi
 
 cat >"$private/make.py" <<'EOF'
@@ -791,9 +792,14 @@ clean
 
 echo "# the package check is not the check at boot"
 
+same=yes
+for f in fit_boot.c opendot_fit.c opendot_fit.h; do
+	cmp -s "$board/$f" "$sb/cmd/$f" || same="$f differs"
+done
+is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
 od_check() {
-	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - 1000000 $1; od_fit_check 1000000 \${filesize}") >"$t/sb.log" 2>&1 || true; } 2>/dev/null
-	sed -n 's/^.*od_fit_check=\(-*[0-9]*\).*$/\1/p' "$t/sb.log"
+	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - 48200000 $1; od_fit_select 48200000 \${filesize}") >"$t/sb.log" 2>&1 || true; } 2>/dev/null
+	sed -n 's/^SELECT=\(-*[0-9]*\)$/\1/p' "$t/sb.log"
 }
 package() {
 	if "$check" --signed "$name" "$1" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1; then
@@ -802,7 +808,7 @@ package() {
 		echo reject
 	fi
 }
-is "the signed FIT: the package check and od_fit_check() accept" "accept 0" "$(package "$t/signed.itb") $(od_check "$t/signed.itb")"
+is "the signed FIT: the package check and od_fit_select() accept" "accept 0" "$(package "$t/signed.itb") $(od_check "$t/signed.itb")"
 cp "$t/signed.itb" "$bad"
 fdtput -t s "$bad" /configurations default cannoli-hvt
 is "the default moved to another signed configuration: only the package check refuses" "reject 0" "$(package "$bad") $(od_check "$bad")"
@@ -816,10 +822,10 @@ data = open(path, "rb").read()
 assert len(value) == 512 and data.count(value) == 1
 open(path, "wb").write(data.replace(value, bytes([value[0] ^ 1]) + value[1:]))
 ' "$bad"
-is "a damaged signature value: only od_fit_check() refuses" "accept -1" "$(package "$bad") $(od_check "$bad")"
+is "a damaged signature value: only od_fit_select() refuses" "accept -1" "$(package "$bad") $(od_check "$bad")"
 
 if [ -n "$bound" ]; then
-	is "od_fit_check() accepts the signed real FIT" 0 "$(od_check "$t/real.itb")"
+	is "od_fit_select() accepts the signed real FIT" 0 "$(od_check "$t/real.itb")"
 fi
 
 echo "# the pinned inputs of test-linux-fit-signatures.sh"
