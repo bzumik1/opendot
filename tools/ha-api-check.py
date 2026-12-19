@@ -4,6 +4,8 @@ import base64
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,7 @@ from aioesphomeapi import (
     SensorInfo,
     SensorState,
 )
+from zeroconf import DNSAddress, DNSIncoming, DNSPointer, DNSService, DNSText
 
 MAC = "02:00:00:00:00:01"
 COMPACT_MAC = MAC.replace(":", "")
@@ -229,10 +232,105 @@ async def noise_suite(binary, port, expect_uptime):
         finally:
             stop(agent)
         await reconnect_after_restart(binary, port, key_file, key)
+        await mdns_suite(binary, port, key_file, expect_uptime)
         log = "".join(AGENT_LOG)
         check(key not in log and wrong not in log, "neither key appears in the agent log")
     finally:
         shutil.rmtree(directory)
+
+
+def loopback_interface():
+    names = {name for _, name in socket.if_nameindex()}
+    return next(name for name in ("lo", "lo0") if name in names)
+
+
+def mdns_query(port, name, kind):
+    question = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
+    packet = struct.pack("!6H", 0x4F44, 0, 1, 0, 0, 0) + question + struct.pack("!2H", kind, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(3)
+        sock.sendto(packet, ("127.0.0.1", port))
+        data, _ = sock.recvfrom(9000)
+    incoming = DNSIncoming(data)
+    answers = incoming.answers() if callable(incoming.answers) else incoming.answers
+    return incoming, list(answers)
+
+
+def txt_properties(text):
+    properties = {}
+    at = 0
+    while at < len(text):
+        entry = text[at + 1 : at + 1 + text[at]].decode()
+        at += 1 + text[at]
+        key, _, value = entry.partition("=")
+        properties[key] = value
+    return properties
+
+
+async def mdns_suite(binary, port, key_file, expect_uptime):
+    mdns_port = port + 1
+    interface = loopback_interface()
+    unkeyed = subprocess.run(
+        [*binary, "serve", "--mac", MAC, "--mdns", interface, "--mdns-listen", f"127.0.0.1:{mdns_port}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    check(unkeyed.returncode == 1 and "needs --encryption-key-file" in unkeyed.stderr, "mDNS refused without a key")
+    exposed = subprocess.run(
+        [*binary, "serve", "--mac", MAC, "--encryption-key-file", key_file, "--mdns", interface],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    check(exposed.returncode == 1 and "only this host can reach" in exposed.stderr, "mDNS refused for a loopback-only API")
+
+    agent = subprocess.Popen(
+        [
+            *binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC, "--encryption-key-file", key_file,
+            "--mdns", interface, "--mdns-listen", f"127.0.0.1:{mdns_port}",
+        ],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        lines = []
+        while not any("serving" in line for line in lines):
+            line = await asyncio.wait_for(asyncio.to_thread(agent.stderr.readline), 10)
+            if not line:
+                break
+            lines.append(line)
+        AGENT_LOG.extend(lines)
+        check(any(f"advertising {NAME}._esphomelib._tcp.local" in line for line in lines), "mDNS advertising starts")
+        await asyncio.sleep(1.5)
+        instance = f"{NAME}._esphomelib._tcp.local."
+        incoming, answers = await asyncio.to_thread(mdns_query, mdns_port, "_esphomelib._tcp.local", 12)
+        check(incoming.id == 0x4F44 and not incoming.is_query(), "zeroconf parses the legacy unicast answer")
+        pointers = [a for a in answers if isinstance(a, DNSPointer)]
+        services = [a for a in answers if isinstance(a, DNSService)]
+        texts = [a for a in answers if isinstance(a, DNSText)]
+        addresses = [a for a in answers if isinstance(a, DNSAddress)]
+        check([p.alias for p in pointers] == [instance], "browsing returns the instance")
+        check(
+            len(services) == 1 and services[0].port == port and services[0].server == f"{NAME}.local.",
+            "SRV names the API port and host",
+        )
+        check([socket.inet_ntoa(a.address) for a in addresses] == ["127.0.0.1"], "A record carries the interface address")
+        properties = txt_properties(texts[0].text) if texts else {}
+        check(properties.get("mac") == COMPACT_MAC, "TXT mac is what Home Assistant keys the entry on")
+        check(properties.get("api_encryption") == "Noise_NNpsk0_25519_ChaChaPoly_SHA256", "TXT tells Home Assistant to ask for the key")
+        check(properties.get("friendly_name") == NAME, "TXT friendly name")
+        _, host_answers = await asyncio.to_thread(mdns_query, mdns_port, f"{NAME}.local", 1)
+        check(
+            [socket.inet_ntoa(a.address) for a in host_answers if isinstance(a, DNSAddress)] == ["127.0.0.1"],
+            "the host name resolves",
+        )
+        with open(key_file) as file:
+            key = file.read().split()[1]
+        await session(port, expect_uptime, key)
+    finally:
+        stop(agent)
 
 
 async def main():

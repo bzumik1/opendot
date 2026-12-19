@@ -21,7 +21,7 @@ const API_VERSION_MAJOR: u64 = 1;
 const API_VERSION_MINOR: u64 = 12;
 const MANUFACTURER: &str = "OpenDot";
 const MODEL: &str = "Echo Dot (5th Gen)";
-const PROJECT_NAME: &str = "opendot.agent";
+pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
 
 const HELLO_REQUEST: u32 = 1;

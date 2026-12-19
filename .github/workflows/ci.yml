@@ -16,6 +16,8 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      - name: Agent service and key tool
+        run: sh tools/test-agent-service.sh
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -61,3 +63,5 @@ jobs:
           cargo build --locked
           pip install aioesphomeapi==46.35.1
           python -I tools/ha-api-check.py target/debug/opendot-agent --expect-uptime
+      - name: Network changes in a private network namespace
+        run: sudo unshare --net python3 -I tools/sim-network-change.py target/debug/opendot-agent

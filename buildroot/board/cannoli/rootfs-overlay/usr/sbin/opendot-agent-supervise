@@ -1,0 +1,115 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+AGENT=${OPENDOT_AGENT:-/usr/bin/opendot-agent}
+KEY=${OPENDOT_API_KEY:-/etc/opendot/api.key}
+INTERFACE=${OPENDOT_INTERFACE:-wlan0}
+ADDRESS_SET=${OPENDOT_ADDRESS_SET:-/run/wifi/address-set}
+PIDFILE=${OPENDOT_PIDFILE:-/run/opendot-agent.pid}
+CHILDFILE=${OPENDOT_CHILDFILE:-/run/opendot-agent.child}
+PORT=6053
+MAX_DELAY=60
+STABLE_SECONDS=60
+
+child=
+stopping=
+
+say() {
+	echo "supervisor: $*"
+}
+
+now() {
+	if [ -r /proc/uptime ]; then
+		cut -d. -f1 /proc/uptime
+	else
+		date +%s
+	fi
+}
+
+numeric() {
+	case "$1" in
+	"" | *[!0-9]*) return 1 ;;
+	esac
+}
+
+stop_supervisor() {
+	pid=$(cat "$PIDFILE" 2> /dev/null)
+	numeric "$pid" || return 0
+	kill "$pid" 2> /dev/null
+	running_child=$(cat "$CHILDFILE" 2> /dev/null)
+	! numeric "$running_child" || kill "$running_child" 2> /dev/null
+	tries=0
+	while kill -0 "$pid" 2> /dev/null; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 50 ] || return 1
+		sleep 0.1
+	done
+}
+
+finish() {
+	if [ "$(cat "$PIDFILE" 2> /dev/null)" = "$$" ]; then
+		rm -f "$PIDFILE" "$CHILDFILE"
+	fi
+	say "stopped"
+	exit 0
+}
+
+stop_requested() {
+	stopping=1
+	[ -z "$child" ] || kill "$child" 2> /dev/null
+}
+
+run_child() {
+	[ -z "$stopping" ] || finish
+	"$@" < /dev/null &
+	child=$!
+	echo "$child" > "$CHILDFILE"
+	[ -z "$stopping" ] || kill "$child" 2> /dev/null
+	while :; do
+		wait "$child"
+		status=$?
+		kill -0 "$child" 2> /dev/null || break
+	done
+	child=
+	rm -f "$CHILDFILE"
+	[ -z "$stopping" ] || finish
+}
+
+pause() {
+	run_child sleep "$1"
+}
+
+if [ "${1:-}" = stop ]; then
+	stop_supervisor
+	exit
+fi
+
+trap stop_requested TERM INT HUP
+trap '' PIPE
+echo $$ > "$PIDFILE"
+
+if [ ! -e "$ADDRESS_SET" ]; then
+	say "waiting for S41wifi to settle the address of $INTERFACE"
+	until [ -e "$ADDRESS_SET" ]; do
+		pause 1
+	done
+fi
+
+delay=1
+while :; do
+	if [ -e "$KEY" ] || [ -L "$KEY" ]; then
+		set -- serve --interface "$INTERFACE" --listen "0.0.0.0:$PORT" --encryption-key-file "$KEY" --mdns "$INTERFACE"
+		say "starting with the key in $KEY, encrypted and reachable on the network"
+	else
+		set -- serve --interface "$INTERFACE" --listen "127.0.0.1:$PORT"
+		say "starting without a key ($KEY is missing), plaintext on loopback only"
+	fi
+	started=$(now)
+	run_child "$AGENT" "$@"
+	ran=$(($(now) - started))
+	[ "$ran" -lt "$STABLE_SECONDS" ] || delay=1
+	say "agent exited with status $status after $ran s; starting again in $delay s"
+	pause "$delay"
+	delay=$((delay * 2))
+	[ "$delay" -le "$MAX_DELAY" ] || delay=$MAX_DELAY
+done
