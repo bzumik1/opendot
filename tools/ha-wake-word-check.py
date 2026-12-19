@@ -5,38 +5,25 @@ import importlib.util
 import os
 import pathlib
 import shutil
-import subprocess
-import sys
 import tempfile
 from importlib.metadata import version
 
 spec = importlib.util.spec_from_file_location("ha_voice_input_check", pathlib.Path(__file__).with_name("ha-voice-input-check.py"))
 chain = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chain)
-voice, api, check, LOG = chain.voice, chain.api, chain.check, chain.LOG
+speech_spec = importlib.util.spec_from_file_location("recordings", pathlib.Path(__file__).with_name("wake-word-recordings.py"))
+speech = importlib.util.module_from_spec(speech_spec)
+speech_spec.loader.exec_module(speech)
+voice, api, check, say, LOG = chain.voice, chain.api, chain.check, chain.say, chain.LOG
 
 PHRASE = "Okay Nabu"
 RATE = 16000
 WARM = 1.6
 QUIET = 2.5
-SPOKEN = {
-    "word": "okay nabu",
-    "sentences": "Turn on the light in the kitchen. What is the weather going to be like tomorrow? Okay, so now we have to decide.",
-    "other": "hey jarvis",
-}
 
 
-def record(directory, voice_name):
-    recordings = {}
-    for name, text in SPOKEN.items():
-        wav, pcm = directory / f"{name}.wav", directory / f"{name}.pcm"
-        subprocess.run(["flite", "-voice", voice_name, "-o", wav, "-t", text], check=True)
-        trim = ["silence", "1", "0.01", "0.5%", "reverse", "silence", "1", "0.01", "0.5%", "reverse"]
-        subprocess.run(["sox", "-R", wav, "-r", str(RATE), "-c", "1", "-b", "16", "-t", "raw", pcm, "gain", "-n", "-6", *trim], check=True)
-        recordings[name] = pcm.read_bytes()
-    tone = ["synth", "3", "sine", "440", "synth", "3", "sine", "amod", "4", "gain", "-n", "-6"]
-    subprocess.run(["sox", "-R", "-n", "-r", str(RATE), "-c", "1", "-b", "16", "-t", "raw", directory / "tone.pcm", *tone], check=True)
-    recordings["tone"] = (directory / "tone.pcm").read_bytes()
+def record(directory):
+    recordings = {name: (directory / f"{name}.pcm").read_bytes() for name in (*speech.SPOKEN, "tone")}
     recordings["twice"] = recordings["word"] + bytes(RATE) + recordings["word"]
     paths = []
     for name, data in recordings.items():
@@ -109,7 +96,7 @@ class Bench:
 
 
 async def off(binary, port, key, key_file, paths, recordings):
-    print("-- off by default")
+    say("-- off by default")
     LOG.clear()
     agent = chain.Agent(binary, port, key_file, "simulated-ul9:stepped", *paths)
     try:
@@ -126,7 +113,7 @@ async def off(binary, port, key, key_file, paths, recordings):
 
 
 async def unverified(binary, port, key, key_file, options, recordings):
-    print("-- an unknown mute state")
+    say("-- an unknown mute state")
     LOG.clear()
     agent = chain.Agent(binary, port, key_file, "simulated-ul9:unverified:stepped", *options)
     try:
@@ -142,7 +129,7 @@ async def unverified(binary, port, key, key_file, options, recordings):
 
 
 async def interrupted(bench, command, after):
-    print(f"-- {command or 'lost client'} in the middle of the word")
+    say(f"-- {command or 'lost client'} in the middle of the word")
     await bench.ready()
     before, since = await bench.runs(), len(LOG)
     _, _, seconds = await bench.say("word")
@@ -169,7 +156,7 @@ async def listening(binary, port, key, key_file, options, recordings):
         check(f'wake: on, "{PHRASE}"\n' in LOG, "the agent names the word it listens for")
         bench = Bench(agent, port, key, recordings)
 
-        print("-- the word before any client")
+        say("-- the word before any client")
         await chain.until_open(agent)
         await asyncio.sleep(WARM)
         _, _, seconds = await bench.say("word")
@@ -177,19 +164,19 @@ async def listening(binary, port, key, key_file, options, recordings):
         await bench.connect()
         await bench.nothing(0, "a client that comes after the word gets no run")
 
-        print("-- the word")
+        say("-- the word")
         await bench.works(microphones)
         await bench.works()
 
         for name in ("sentences", "other", "tone"):
-            print(f"-- {name}")
+            say(f"-- {name}")
             await bench.ready()
             before = await bench.runs()
             _, _, seconds = await bench.say(name)
             await asyncio.sleep(seconds)
             await bench.nothing(before, "nothing starts")
 
-        print("-- the word while muted")
+        say("-- the word while muted")
         await bench.ready()
         before, since = await bench.runs(), len(LOG)
         await agent.command("press 0")
@@ -205,14 +192,14 @@ async def listening(binary, port, key, key_file, options, recordings):
         await interrupted(bench, "xrun", 1)
         await bench.works()
 
-        print("-- the word again while its run is active")
+        say("-- the word again while its run is active")
         run = await bench.activation(name="twice")
         await asyncio.sleep(bench.recordings["twice"][1])
         check(await bench.runs() == run, "the second word starts nothing during the run")
         await bench.finish()
         await bench.nothing(run, "and nothing after it")
 
-        print("-- the word during an explicit run")
+        say("-- the word during an explicit run")
         await bench.ready()
         before = await bench.runs()
         await agent.command("start 900")
@@ -224,10 +211,10 @@ async def listening(binary, port, key, key_file, options, recordings):
         await bench.nothing(before + 1, "the word starts nothing after the run")
         await bench.works()
 
-        print("-- the console closes")
+        say("-- the console closes")
         await bench.ready()
         await bench.say("word")
-        agent.process.stdin.close()
+        agent.close_console()
         await agent.wait_for("console closed")
         await asyncio.sleep(QUIET)
         check(bench.assist.request is None, "a word in progress starts nothing")
@@ -238,7 +225,7 @@ async def listening(binary, port, key, key_file, options, recordings):
 
 
 async def real_time(binary, port, key, key_file, options, recordings):
-    print("-- the clock of the host")
+    say("-- the clock of the host")
     LOG.clear()
     agent = chain.Agent(binary, port, key_file, "simulated-ul9", *options)
     try:
@@ -260,14 +247,19 @@ async def main():
     parser.add_argument("--port", type=int, default=16056)
     parser.add_argument("--runner")
     parser.add_argument("--flite-voice", default="slt")
+    parser.add_argument("--recordings", type=pathlib.Path, help="rendered before by wake-word-recordings.py")
     args = parser.parse_args()
     binary = [args.runner, args.binary] if args.runner else [args.binary]
-    print(f"aioesphomeapi {version('aioesphomeapi')}")
+    say(f"aioesphomeapi {version('aioesphomeapi')}")
     directory = pathlib.Path(tempfile.mkdtemp(prefix="opendot-wake-word-"))
     key = base64.b64encode(os.urandom(32)).decode()
     key_file = api.write_key_file(str(directory), "api.key", api.MAC, key)
     try:
-        paths, recordings = record(directory, args.flite_voice)
+        if args.recordings:
+            shutil.copytree(args.recordings, directory, dirs_exist_ok=True)
+        else:
+            speech.render(directory, args.flite_voice)
+        paths, recordings = record(directory)
         source = ["--encryption-key-file", key_file, "--voice", "simulated-ul9"]
         model = ["--wake-word", str(args.model)]
         wrong = directory / "wrong.tflite"
@@ -283,8 +275,7 @@ async def main():
         await real_time(binary, args.port, key, key_file, [*paths, *model], recordings)
     finally:
         shutil.rmtree(directory)
-    print("PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    chain.check_run.run(main)

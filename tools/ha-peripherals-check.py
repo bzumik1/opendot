@@ -6,8 +6,6 @@ import os
 import pathlib
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from importlib.metadata import version
 
@@ -15,7 +13,9 @@ spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__f
 voice = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(voice)
 api = voice.api
-check = api.check
+check_run = voice.check_run
+check = check_run.check
+say = check_run.say
 
 LOG = api.AGENT_LOG
 CEILING = 20
@@ -46,18 +46,7 @@ class Agent(voice.Agent):
         options = [chip, str(CEILING), *([polarity] if polarity else [])]
         self.since = len(LOG)
         self.source = source
-        self.process = subprocess.Popen(
-            [
-                *binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file,
-                "--voice", SOURCES[source], "--peripherals", "simulated-" + ":".join(options),
-            ],
-            stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.lines = asyncio.Queue()
-        self.loop = asyncio.get_running_loop()
-        self.loop.run_in_executor(None, self.drain)
+        super().__init__(binary, port, key_file, SOURCES[source], "--peripherals", "simulated-" + ":".join(options))
 
     async def logged(self, text, since):
         async with asyncio.timeout(15):
@@ -66,8 +55,7 @@ class Agent(voice.Agent):
 
     async def panel(self, *commands):
         since = len(LOG)
-        self.process.stdin.write("".join(f"panel {command}\n" for command in (*commands, "status")))
-        self.process.stdin.flush()
+        self.send("\n".join(f"panel {command}" for command in (*commands, "status")))
         async with asyncio.timeout(15):
             while True:
                 for line in LOG[since:]:
@@ -92,8 +80,7 @@ class Agent(voice.Agent):
 
     async def open_gate(self):
         if self.source == "synthetic":
-            self.process.stdin.write("mute off\n")
-            self.process.stdin.flush()
+            self.send("mute off")
         return await self.until(lambda status: status.mute == "off")
 
 
@@ -106,7 +93,7 @@ def shows(scene, color):
 
 
 def no_hardware(agent):
-    files = [os.readlink(entry) for entry in pathlib.Path(f"/proc/{agent.process.pid}/fd").iterdir()]
+    files = [os.readlink(entry) for entry in pathlib.Path(f"/proc/{agent.process.process.pid}/fd").iterdir()]
     check(files and not any(name.startswith(HARDWARE) for name in files), f"none of the {len(files)} open files is an input, audio, I2C or sysfs file")
 
 
@@ -137,7 +124,7 @@ async def finish(agent, assist):
 
 
 async def runs(agent, assist, chip):
-    print("-- runs and volume")
+    say("-- runs and volume")
     status = await agent.panel("tap volume-up")
     check(status.lit and status.volume == 55, "the volume button changes the simulated volume")
     check(rings(agent.since)[-1].startswith(shows("volume", [STEP_OF_55] * 3)), "the ring shows the volume")
@@ -162,7 +149,7 @@ async def runs(agent, assist, chip):
 
 
 async def closed(agent, assist, before, after, mute):
-    print(f"-- {', '.join(before)} during a stream")
+    say(f"-- {', '.join(before)} during a stream")
     await begin(agent, assist)
     await agent.panel("tap volume-up")
     since = len(LOG)
@@ -182,8 +169,7 @@ async def closed(agent, assist, before, after, mute):
     status = await agent.panel()
     check(not status.lit and not rings(since), "late events of Home Assistant and buttons do not light the ring")
     if agent.source == "synthetic":
-        agent.process.stdin.write("mute off\n")
-        agent.process.stdin.flush()
+        agent.send("mute off")
         check((await agent.panel()).mute == mute, "the console cannot override the switch")
     await finish(agent, assist)
     count = len(assist.frames)
@@ -195,7 +181,7 @@ async def closed(agent, assist, before, after, mute):
 
 
 async def pulse(agent, assist):
-    print("-- a short mute during a stream")
+    say("-- a short mute during a stream")
     await begin(agent, assist)
     since = len(LOG)
     await agent.panel("switch 1", "switch 0")
@@ -206,7 +192,7 @@ async def pulse(agent, assist):
 
 
 async def write_errors(agent, assist):
-    print("-- writes that fail while the switch mutes")
+    say("-- writes that fail while the switch mutes")
     await begin(agent, assist)
     since = len(LOG)
     await agent.panel("fail 5 4", "switch 1")
@@ -219,7 +205,7 @@ async def write_errors(agent, assist):
 
 
 async def late_response(agent, assist):
-    print("-- a client that answers late")
+    say("-- a client that answers late")
     for command, mute in (("switch 1", "on"), ("drop", "unknown"), ("tap action", "off")):
         await agent.until(lambda status: status.phase == "idle" and status.mute == "off")
         assist.reset()
@@ -242,7 +228,7 @@ async def late_response(agent, assist):
 
 
 async def disconnection(agent, assist, port, key):
-    print("-- the client disconnects")
+    say("-- the client disconnects")
     for force in (True, False):
         await begin(agent, assist)
         since = len(LOG)
@@ -254,7 +240,7 @@ async def disconnection(agent, assist, port, key):
         await assist.client.device_info()
         await asyncio.sleep(0.3)
         check(not assist.started.is_set() and not assist.frames and not rings(since), "a new client gets no run and no light")
-    print("-- the client disconnects before it answers")
+    say("-- the client disconnects before it answers")
     assist.delay = 5
     assist.reset()
     await agent.start_by_button()
@@ -289,7 +275,7 @@ def mute_wins(since):
 
 
 async def chain(binary, port, key, key_file, chip, source):
-    print(f"== {chip}, {source}")
+    say(f"== {chip}, {source}")
     started = len(LOG)
     agent = Agent(binary, port, key_file, chip, source)
     try:
@@ -309,7 +295,7 @@ async def chain(binary, port, key, key_file, chip, source):
         assist = await disconnection(agent, assist, port, key)
         mute_wins(agent.since)
 
-        print("-- the agent is killed during a run and starts again")
+        say("-- the agent is killed during a run and starts again")
         await begin(agent, assist)
         agent.stop()
         await assist.client.disconnect(force=True)
@@ -326,10 +312,10 @@ async def chain(binary, port, key, key_file, chip, source):
         check(not assist.started.is_set() and not assist.frames, "no audio by itself")
         await agent.open_gate()
 
-        print("-- the console closes during a run")
+        say("-- the console closes during a run")
         await begin(agent, assist)
         since = len(LOG)
-        agent.process.stdin.close()
+        agent.close_console()
         await agent.logged("console closed", since)
         await agent.logged("panel: ring released", since)
         await asyncio.wait_for(assist.ended.wait(), 10)
@@ -342,13 +328,13 @@ async def chain(binary, port, key, key_file, chip, source):
 
 
 async def unverified(binary, port, key, key_file, chip):
-    print(f"== {chip}, unverified polarity")
+    say(f"== {chip}, unverified polarity")
     agent = Agent(binary, port, key_file, chip, "synthetic", None)
     try:
         await agent.wait_for("panel: input open")
         assist = voice.Assist(await voice.connect(port, key))
         await assist.client.device_info()
-        agent.process.stdin.write("mute off\n")
+        agent.send("mute off")
         for switch in ("1", "0"):
             status = await agent.panel(f"switch {switch}", "tap action", "tap volume-up")
             check(status.mute == "unknown" and status.peak == 0, f"switch {switch}: the mute state stays unknown and the ring dark")
@@ -381,7 +367,7 @@ async def main():
     parser.add_argument("--default-build")
     args = parser.parse_args()
     binary = [args.runner, args.binary] if args.runner else [args.binary]
-    print(f"aioesphomeapi {version('aioesphomeapi')}")
+    say(f"aioesphomeapi {version('aioesphomeapi')}")
     directory = tempfile.mkdtemp(prefix="opendot-peripherals-")
     key = base64.b64encode(os.urandom(32)).decode()
     key_file = api.write_key_file(directory, "api.key", api.MAC, key)
@@ -400,8 +386,7 @@ async def main():
         shutil.rmtree(directory)
     log = "".join(LOG)
     check(key not in log and voice.SECRET not in log, "neither the key nor event texts are in the agent log")
-    print("PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    check_run.run(main)

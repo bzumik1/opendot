@@ -109,12 +109,13 @@ def free_port():
 class Agent:
     log = []
     source = "synthetic"
+    options = ()
 
     def __init__(self, binary, port, key_file):
         self.lines = []
         self.process = check_run.Process(
             [binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC,
-             "--encryption-key-file", key_file, "--voice", self.source],
+             "--encryption-key-file", key_file, "--voice", self.source, *self.options],
             self.heard,
             stdin=subprocess.PIPE,
         )
