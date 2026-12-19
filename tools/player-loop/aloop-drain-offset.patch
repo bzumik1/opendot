@@ -1,0 +1,23 @@
+--- a/sound/drivers/aloop.c
++++ b/sound/drivers/aloop.c
+@@ -545 +545,2 @@
+-static void clear_capture_buf(struct loopback_pcm *dpcm, unsigned int bytes)
++static void clear_capture_buf(struct loopback_pcm *dpcm, unsigned int bytes,
++			      unsigned int dst_off)
+@@ -549 +549,0 @@
+-	unsigned int dst_off = dpcm->buf_pos;
+@@ -596,0 +597 @@
++	unsigned int copied;
+@@ -614,0 +616,2 @@
++	copied = bytes;
++
+@@ -634 +637,2 @@
+-		clear_capture_buf(capt, clear_bytes);
++		clear_capture_buf(capt, clear_bytes,
++				  (capt->buf_pos + copied) % capt->pcm_buffer_size);
+@@ -697 +701 @@
+-		clear_capture_buf(dpcm_capt, count1);
++		clear_capture_buf(dpcm_capt, count1, dpcm_capt->buf_pos);
+@@ -843 +847 @@
+-		clear_capture_buf(dpcm_capt, elapsed_bytes);
++		clear_capture_buf(dpcm_capt, elapsed_bytes, dpcm_capt->buf_pos);
