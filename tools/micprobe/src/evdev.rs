@@ -1,3 +1,4 @@
+use crate::cpld_sysfs::EventNode;
 use crate::mute_events::{EVIOCSCLOCKID, EventDevice};
 use crate::mute_sensor::{
     EV_SW, Identity, Opener, SwitchDevice, eviocgbit, eviocgid, eviocgname, eviocgphys, eviocgsw,
@@ -164,6 +165,34 @@ impl<S: Syscalls + Clone> Opener for EvdevPairOpener<S> {
             return Err(io::Error::other("the input changed between two opens"));
         }
         Ok(EvdevPair { events, state })
+    }
+}
+
+pub struct BoundPairOpener<S, F> {
+    pub pair: EvdevPairOpener<S>,
+    pub input: EventNode,
+    pub bound: F,
+}
+
+impl<S, F> Opener for BoundPairOpener<S, F>
+where
+    S: Syscalls + Clone,
+    F: FnMut() -> io::Result<()>,
+{
+    type Device = EvdevPair<S>;
+
+    fn open(&mut self) -> io::Result<EvdevPair<S>> {
+        let pair = self.pair.open()?;
+        for node in [pair.events.node, pair.state.node] {
+            if EventNode::from_rdev(node.rdev) != self.input {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the path leads to another input than at the start",
+                ));
+            }
+        }
+        (self.bound)()?;
+        Ok(pair)
     }
 }
 

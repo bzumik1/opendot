@@ -1,8 +1,10 @@
 mod common;
 
 use common::open_at;
+use micprobe::cpld_sysfs::EventNode;
 use micprobe::evdev::{
-    CLOCK_MONOTONIC, EvdevPair, EvdevPairOpener, Node, O_NONBLOCK, Syscalls, request_bytes,
+    BoundPairOpener, CLOCK_MONOTONIC, EvdevPair, EvdevPairOpener, Node, O_NONBLOCK, Syscalls,
+    request_bytes,
 };
 use micprobe::frame::{FULL_SCALE, Layout, Sku};
 use micprobe::mute::{Closed, Event, Evidence, MuteReading, Policy};
@@ -10,7 +12,7 @@ use micprobe::mute_events::{EVENT_BYTES, EVIOCSCLOCKID, InputEvent, MuteEvents, 
 use micprobe::mute_sensor::{Opener, Polarity, ReadingQueue, Status};
 use micprobe::split::Pipeline;
 use micprobe::timeline::{Anchor, TimedReading};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroU32;
@@ -534,6 +536,82 @@ fn another_input_after_a_reopen_is_never_trusted() {
         sim.poll(&mut s);
         assert_eq!(kinds(&sim.poll(&mut s)), [Unmuted]);
     }
+}
+
+fn bound<F: FnMut() -> io::Result<()>>(sim: &Sim, check: F) -> MuteEvents<BoundPairOpener<Sim, F>> {
+    let opener = BoundPairOpener {
+        pair: sim.opener(),
+        input: EventNode {
+            major: 13,
+            minor: 65,
+        },
+        bound: check,
+    };
+    MuteEvents::new(opener, Polarity::Unverified)
+}
+
+const NODE_65: Input = Input {
+    rdev: 0x0d41,
+    ..GPIO_KEYS
+};
+const NODE_66: Input = Input {
+    rdev: 0x0d42,
+    ..GPIO_KEYS
+};
+
+#[test]
+fn another_node_with_the_same_identity_is_refused_by_the_direct_diagnostic() {
+    let refused = Status::OpenFailed(io::ErrorKind::InvalidData);
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_65];
+    let mut s = bound(&sim, || Ok(()));
+    let mut poll = || s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(poll().status, Status::Verifying);
+    assert_eq!(poll().status, Status::PolarityUnverified);
+    sim.edit().unplug();
+    assert!(matches!(poll().status, Status::QueryFailed(_)));
+    sim.edit().inputs = vec![NODE_66];
+    for _ in 0..3 {
+        let p = poll();
+        assert_eq!((p.status, p.raw), (refused, None));
+        assert_eq!(sim.get().live(), 0, "both descriptors are closed");
+    }
+    sim.edit().inputs = vec![NODE_65];
+    assert_eq!(poll().status, Status::Verifying);
+
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_66];
+    let mut s = bound(&sim, || Ok(()));
+    let first = s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(first.status, refused, "also at the first open");
+}
+
+#[test]
+fn the_binding_to_the_cpld_is_checked_with_both_descriptors_open_at_every_open() {
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_65];
+    let wired = Cell::new(true);
+    let checks = RefCell::new(Vec::new());
+    let mut s = bound(&sim, || {
+        checks.borrow_mut().push(sim.get().live());
+        match wired.get() {
+            true => Ok(()),
+            false => Err(io::ErrorKind::InvalidData.into()),
+        }
+    });
+    let mut poll = || s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(poll().status, Status::Verifying);
+    poll();
+    assert_eq!(*checks.borrow(), [2]);
+    sim.edit().unplug();
+    poll();
+    wired.set(false);
+    let p = poll();
+    assert_eq!(p.status, Status::OpenFailed(io::ErrorKind::InvalidData));
+    assert_eq!(p.raw, None);
+    wired.set(true);
+    assert_eq!(poll().status, Status::Verifying);
+    assert_eq!(*checks.borrow(), [2, 2, 2]);
 }
 
 #[test]

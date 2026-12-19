@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
       poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)
   micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
       diagnostic, needs a kernel with CONFIG_GPIO_AMZNCPLD_MUTE_DIAG and root: reads the mute line from the CPLD and compares it with the input's events
-      raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch or pulse, or if nothing agreed";
+      raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, or if the last sample does not agree";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -289,11 +289,12 @@ fn mute_events(_: &Args) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn mute_direct(args: &Args) -> Result<(), Failure> {
-    use micprobe::cpld::{CpldSensor, Fault};
-    use micprobe::cpld_sysfs::{EventNode, SysfsOpener, is_sysfs};
-    use micprobe::evdev::{EvdevPairOpener, Syscalls, linux::Kernel};
-    use micprobe::mute_compare::{Between, Comparator, Verdict};
+    use micprobe::cpld::CpldSensor;
+    use micprobe::cpld_sysfs::{EventNode, SysfsOpener, is_sysfs, still_bound};
+    use micprobe::evdev::{BoundPairOpener, EvdevPairOpener, Syscalls, linux::Kernel};
+    use micprobe::mute_compare::{Comparator, Tally};
     use micprobe::mute_events::MuteEvents;
+    use std::cell::RefCell;
     use std::os::unix::fs::MetadataExt;
 
     let input = args
@@ -305,22 +306,27 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
         .as_ref()
         .ok_or("--source direct needs an explicit --cpld /sys/bus/i2c/devices/N-0008")?;
     let node = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?;
-    let mut sensor = CpldSensor::new(SysfsOpener {
+    let opener = SysfsOpener {
         sys: "/sys".into(),
         device: cpld.into(),
         input: EventNode::from_rdev(node.rdev()),
         is_sysfs,
-    });
+    };
+    let known = RefCell::new(None);
     let mut events = MuteEvents::new(
-        EvdevPairOpener {
-            sys: Kernel,
-            path: input.into(),
+        BoundPairOpener {
+            pair: EvdevPairOpener {
+                sys: Kernel,
+                path: input.into(),
+            },
+            input: opener.input,
+            bound: || still_bound(&mut opener.clone(), known.borrow().as_ref()),
         },
         Polarity::Unverified,
     );
+    let mut sensor = CpldSensor::new(opener.clone());
     let mut comparator = Comparator::new();
-    let (mut reads, mut busy, mut faults) = (0, 0, 0);
-    let (mut agree, mut mismatches, mut pulses) = (0, 0, 0);
+    let mut tally = Tally::default();
     println!(
         "input={input} cpld={cpld} source=direct state=cpld-register polarity=unverified gate=not-fed"
     );
@@ -328,9 +334,10 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
         }
-        let known = sensor.identity().is_some();
+        let identified = sensor.identity().is_some();
         let direct = sensor.read(|| Kernel.monotonic_ns());
-        if !known && let Some(i) = sensor.identity() {
+        if !identified && let Some(i) = sensor.identity() {
+            known.replace(Some(i.clone()));
             println!(
                 "identity path={} model={} active_low={}",
                 i.path,
@@ -368,18 +375,22 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             found.verdict.name(),
             found.between.name()
         );
-        reads += u32::from(direct.is_ok());
-        busy += u32::from(direct == Err(Fault::Busy));
-        faults += u32::from(!matches!(direct, Ok(_) | Err(Fault::Busy)));
-        agree += u32::from(found.verdict == Verdict::Agree);
-        mismatches += u32::from(matches!(found.verdict, Verdict::Mismatch { .. }));
-        pulses += u32::from(matches!(found.between, Between::PulseSeen { .. }));
+        tally.add(&direct, &poll, &found);
     }
     println!(
-        "reads={reads} busy={busy} faults={faults} agree={agree} mismatches={mismatches} pulses_seen={pulses} opens={} absence_of_pulses=not-proven",
+        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} absence_of_pulses=not-proven",
+        tally.reads,
+        tally.busy,
+        tally.faults,
+        tally.agree,
+        tally.mismatches,
+        tally.pulses,
+        tally.stale,
+        tally.evdev_lost,
+        tally.end(),
         sensor.opens()
     );
-    if agree == 0 || faults + mismatches + pulses > 0 {
+    if !tally.passed() {
         return Err(Failure::Diagnostic);
     }
     Ok(())

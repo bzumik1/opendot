@@ -26,6 +26,7 @@ impl EventNode {
     }
 }
 
+#[derive(Clone)]
 pub struct SysfsOpener {
     pub sys: PathBuf,
     pub device: PathBuf,
@@ -54,6 +55,17 @@ impl CpldOpener for SysfsOpener {
             input: self.input,
             is_sysfs: self.is_sysfs,
         })
+    }
+}
+
+pub fn still_bound(opener: &mut impl CpldOpener, known: Option<&CpldIdentity>) -> io::Result<()> {
+    let refused = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let known = known.ok_or_else(|| refused("no identified CPLD".to_string()))?;
+    let found = opener.open().and_then(|mut d| d.identity());
+    match found {
+        Ok(found) if found == *known => Ok(()),
+        Ok(_) => Err(refused(Fault::IdentityChanged.name())),
+        Err(fault) => Err(refused(fault.name())),
     }
 }
 

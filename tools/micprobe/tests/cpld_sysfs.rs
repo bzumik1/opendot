@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use micprobe::cpld::{CpldDevice, CpldOpener, Fault, Model};
-use micprobe::cpld_sysfs::{EventNode, SysfsOpener};
+use micprobe::cpld_sysfs::{EventNode, SysfsOpener, still_bound};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -175,4 +175,37 @@ fn device_numbers_are_split_as_linux_packs_them() {
     let node = |major, minor| EventNode { major, minor };
     assert_eq!(EventNode::from_rdev(0x0d41), node(13, 65));
     assert_eq!(EventNode::from_rdev(0x10_0d00), node(13, 256));
+}
+
+#[test]
+fn the_binding_holds_only_for_the_identified_cpld_and_its_wiring() {
+    type Change = fn(&Tree);
+    let changes: [(Change, &str); 5] = [
+        (
+            |t| t.key("button@4", 5, 14, &[8, 4, 1]),
+            "not-wired-to-input",
+        ),
+        (|t| t.key("button@4", 5, 14, &[7, 4, 0]), "identity-changed"),
+        (
+            |t| t.write("devices/i2c-4/4-0008/name", b"cpld45165\n"),
+            "identity-changed",
+        ),
+        (
+            |t| fs::remove_file(t.path("dev/char/13:65")).unwrap(),
+            "identity-failed:errno-2",
+        ),
+        (
+            |t| fs::remove_file(t.path("devices/i2c-4/4-0008/mute_diag")).unwrap(),
+            "open-failed:errno-2",
+        ),
+    ];
+    for (change, why) in changes {
+        let tree = Tree::new();
+        let known = tree.opener().open().unwrap().identity().unwrap();
+        still_bound(&mut tree.opener(), Some(&known)).unwrap();
+        assert!(still_bound(&mut tree.opener(), None).is_err());
+        change(&tree);
+        let refused = still_bound(&mut tree.opener(), Some(&known)).unwrap_err();
+        assert_eq!(refused.to_string(), why);
+    }
 }

@@ -1,8 +1,9 @@
-use crate::cpld::{DirectRead, MAX_AGE_NS, MAX_SPAN_NS};
+use crate::cpld::{DirectRead, Fault, MAX_AGE_NS, MAX_SPAN_NS};
 use crate::mute_events::{Edge, Poll};
 use crate::mute_sensor::Status;
 
 pub const SETTLE_NS: u64 = 1_000_000_000;
+pub const MAX_GAP_NS: u64 = 500_000_000;
 
 const TIMESTAMP_STEP_NS: u64 = 1_000;
 
@@ -59,6 +60,14 @@ struct Difference {
     direct: bool,
     evdev: bool,
     since_ns: u64,
+    seen_ns: u64,
+}
+
+fn usable(poll: &Poll) -> Option<bool> {
+    match poll.status {
+        Status::Ok | Status::PolarityUnverified | Status::Changed => poll.raw,
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -90,15 +99,13 @@ impl Comparator {
         poll: &Poll,
         now_ns: u64,
     ) -> Comparison {
-        let evdev = match poll.status {
-            Status::Ok | Status::PolarityUnverified | Status::Changed => poll.raw,
-            _ => None,
-        };
+        let evdev = usable(poll);
         if evdev.is_some() {
             self.edges.extend(&poll.edges);
         } else {
             self.edges.clear();
         }
+        let before = self.difference.take().filter(|_| poll.edges.is_empty());
         let Some(read) = direct else {
             return Comparison {
                 verdict: Verdict::NoDirect,
@@ -107,7 +114,7 @@ impl Comparator {
         };
         Comparison {
             between: self.between(read, active_low),
-            verdict: self.verdict(read, active_low, evdev, now_ns),
+            verdict: self.verdict(read, active_low, evdev, before, now_ns),
         }
     }
 
@@ -134,6 +141,7 @@ impl Comparator {
         read: DirectRead,
         active_low: bool,
         evdev: Option<bool>,
+        before: Option<Difference>,
         now_ns: u64,
     ) -> Verdict {
         if read.age_ns(now_ns) > MAX_AGE_NS {
@@ -143,24 +151,63 @@ impl Comparator {
             return Verdict::NoEvdev;
         };
         if evdev ^ active_low == read.raw {
-            self.difference = None;
             return Verdict::Agree;
         }
-        let found = Difference {
+        let since_ns = before
+            .filter(|d| (d.direct, d.evdev) == (read.raw, evdev))
+            .filter(|d| read.begin_ns.saturating_sub(d.seen_ns) <= MAX_GAP_NS)
+            .map_or(read.end_ns, |d| d.since_ns);
+        self.difference = Some(Difference {
             direct: read.raw,
             evdev,
-            since_ns: read.end_ns,
-        };
-        let known = self
-            .difference
-            .filter(|d| (d.direct, d.evdev) == (found.direct, found.evdev))
-            .unwrap_or(found);
-        self.difference = Some(known);
-        let for_ns = read.begin_ns.saturating_sub(known.since_ns);
+            since_ns,
+            seen_ns: read.end_ns,
+        });
+        let for_ns = read.begin_ns.saturating_sub(since_ns);
         if for_ns >= SETTLE_NS {
             Verdict::Mismatch { for_ns }
         } else {
             Verdict::Settling { for_ns }
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub reads: u32,
+    pub busy: u32,
+    pub faults: u32,
+    pub agree: u32,
+    pub mismatches: u32,
+    pub pulses: u32,
+    pub stale: u32,
+    pub evdev_lost: u32,
+    end: Option<Verdict>,
+}
+
+impl Tally {
+    pub fn add(&mut self, direct: &Result<DirectRead, Fault>, poll: &Poll, found: &Comparison) {
+        let first = self.end.is_none();
+        let verifying = first && poll.status == Status::Verifying;
+        match direct {
+            Ok(_) => self.reads += 1,
+            Err(Fault::Busy) => self.busy += 1,
+            Err(_) => self.faults += 1,
+        }
+        self.evdev_lost += u32::from(usable(poll).is_none() && !verifying);
+        self.stale += u32::from(found.verdict == Verdict::StaleDirect);
+        self.agree += u32::from(found.verdict == Verdict::Agree);
+        self.mismatches += u32::from(matches!(found.verdict, Verdict::Mismatch { .. }));
+        self.pulses += u32::from(matches!(found.between, Between::PulseSeen { .. }));
+        self.end = Some(found.verdict);
+    }
+
+    pub fn end(&self) -> String {
+        self.end.map_or("none".to_string(), Verdict::name)
+    }
+
+    pub fn passed(&self) -> bool {
+        self.end == Some(Verdict::Agree)
+            && self.faults + self.mismatches + self.pulses + self.stale + self.evdev_lost == 0
     }
 }
