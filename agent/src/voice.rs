@@ -774,6 +774,16 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
+    fn generation(&self) -> u64 {
+        self.speaker.get().map_or(0, |speaker| speaker.generation())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    #[cfg(feature = "announce")]
     fn quiet(&self) -> bool {
         self.speaker.get().is_none_or(|speaker| speaker.quiet())
     }
@@ -896,6 +906,7 @@ impl Voice {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn listening(&self) -> Option<u64> {
         let inner = self.lock();
+        let generation = self.generation();
         let ready = inner.mute() == Mute::Off
             && inner.ring_ready()
             && inner.owner.is_some()
@@ -905,17 +916,17 @@ impl Voice {
             && self.closing().is_none()
             && !self.playing()
             && self.quiet();
-        ready.then_some(inner.epoch)
+        ready.then_some(inner.epoch.wrapping_add(generation))
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
         let inner = self.lock();
-        if inner.epoch != epoch
-            || inner.waiting.is_some()
+        if inner.waiting.is_some()
             || inner.responding
             || self.playing()
             || !self.quiet()
+            || inner.epoch.wrapping_add(self.generation()) != epoch
         {
             return Err(Refused::Outdated);
         }
@@ -3764,6 +3775,10 @@ pub(crate) mod tests {
                 self.calls.lock().unwrap().push("interrupt".into());
             }
 
+            fn generation(&self) -> u64 {
+                self.ids.load(Ordering::SeqCst)
+            }
+
             fn playing(&self) -> bool {
                 self.playing.load(Ordering::SeqCst)
             }
@@ -4036,6 +4051,44 @@ pub(crate) mod tests {
             assert_eq!(voice.listening(), None);
             assert!(voice.wake(heard, "okay nabu").is_err());
             assert!(!fake.calls().contains(&"interrupt".into()));
+        }
+
+        #[test]
+        fn playback_between_two_hearings_makes_the_first_one_stale() {
+            let (voice, fake, _, mut client) = speaking();
+            let heard = voice.listening().unwrap();
+            assert_eq!(voice.listening(), Some(heard));
+            fake.ids.fetch_add(1, Ordering::SeqCst);
+            assert!(!fake.playing.load(Ordering::SeqCst));
+            assert!(fake.quiet());
+            let later = voice.listening().unwrap();
+            assert!(later > heard);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            assert_eq!(voice.status().phase, "idle");
+            fake.ids.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(voice.wake(later, "okay nabu"), Err(Refused::Outdated));
+            let current = voice.listening().unwrap();
+            assert_eq!(voice.listening(), Some(current));
+            announce(&mut client, URL, "", false);
+            sync(&mut client);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            assert_eq!(voice.wake(current, "okay nabu"), Err(Refused::Outdated));
+            let current = voice.listening().unwrap();
+            assert_eq!(voice.wake(current, "okay nabu"), Ok(()));
+        }
+
+        #[test]
+        fn playback_while_the_wake_word_is_decided_is_refused() {
+            let (voice, fake, _, _client) = speaking();
+            let heard = voice.listening().unwrap();
+            fake.ids.fetch_add(1, Ordering::SeqCst);
+            fake.playing.store(true, Ordering::SeqCst);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            fake.playing.store(false, Ordering::SeqCst);
+            assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Outdated));
+            let heard = voice.listening().unwrap();
+            assert_eq!(voice.wake(heard, "okay nabu"), Ok(()));
         }
 
         #[test]

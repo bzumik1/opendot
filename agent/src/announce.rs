@@ -453,6 +453,10 @@ impl Speaker for Player {
         self.shared.end(Outcome::Interrupted);
     }
 
+    fn generation(&self) -> u64 {
+        self.shared.lock().next_id
+    }
+
     fn playing(&self) -> bool {
         self.shared.lock().current.is_some()
     }
@@ -1492,6 +1496,57 @@ mod tests {
             .unwrap();
         assert!(!played(&first));
         assert!(!played(&second));
+        drop(hold);
+    }
+
+    #[test]
+    fn the_generation_counts_accepted_playback_and_keeps_it_after_the_playback_has_ended() {
+        let script = wav(pcm(4800));
+        let h = harness(script.addr);
+        let source = url(script.addr);
+        let before = h.player.generation();
+        let elsewhere = format!("http://{}/elsewhere/x.wav", script.addr);
+        assert!(h.player.announce(&elsewhere, Order::now()).is_err());
+        assert!(h.player.play(&elsewhere, Order::now()).is_err());
+        assert!(
+            h.player
+                .speak(&[&elsewhere], Order::now(), ticket().completion())
+                .is_err()
+        );
+        assert_eq!(h.player.generation(), before);
+        let spoken = ticket();
+        h.player
+            .speak(&[&source], Order::now(), spoken.completion())
+            .unwrap();
+        assert!(played(&spoken));
+        wait_quiet(&h.player);
+        assert!(!h.player.playing() && h.player.quiet());
+        assert_eq!(h.player.generation(), before + 1);
+        h.player.play(&source, Order::now()).unwrap();
+        wait_quiet(&h.player);
+        assert!(!h.player.playing());
+        assert_eq!(h.player.generation(), before + 2);
+        h.player.announce(&source, Order::now()).unwrap();
+        wait_quiet(&h.player);
+        assert_eq!(h.player.generation(), before + 3);
+        h.player.interrupt();
+        h.player.hush(0);
+        assert_eq!(h.player.generation(), before + 3);
+    }
+
+    #[test]
+    fn a_replacing_job_is_counted_while_the_first_one_plays() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        let before = h.player.generation();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(h.player.generation(), before + 1);
+        h.player.stop();
+        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(h.player.generation(), before + 2);
         drop(hold);
     }
 
