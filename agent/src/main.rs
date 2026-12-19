@@ -708,7 +708,9 @@ mod tests {
             .map(|name| named_output(name).unwrap().1);
         assert_eq!(named, [true, false, true, false]);
         assert_eq!(
-            named_output("simulated-dl3").unwrap_err(),
+            named_output("simulated-dl3")
+                .err()
+                .expect("an unknown output is refused"),
             "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
         );
     }
