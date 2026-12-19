@@ -502,7 +502,8 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 - `OPENDOT_LINUX_FIT`: a real Linux FIT signed with the test key, such as `linux-fit-test/signed.itb` of section 6.1.
 - `OPENDOT_DEPLOYED_FIT`: the development FIT of #22 deployed on the bench, 5,697,536 B, SHA-256 `0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`, checked before use. It is unsigned, so it runs with the development DTB. It is not the 15-configuration FIT of section 6.1, and one says nothing about the other. Without it the test prints `UNVERIFIED`.
 - `OPENDOT_TRIO_INPUTS`: the local input cache of section 6.1. It adds the trio below.
-- `OPENDOT_OTHER_SYSTEM`: the SquashFS of another real build, which signing the trio must refuse.
+- `OPENDOT_OTHER_SYSTEM`: an older real SquashFS, SHA-256 `cfdd9b6941cebc821b274220ad91c9768637ddcd527f1df488c490081894a1f5`, checked before use, which signing a trio must refuse.
+- `OPENDOT_IMAGE_TRIO`: the directory with the trio of the image built from `f9d9bca`, below. It needs `OPENDOT_TRIO_INPUTS` too, for #9's packaging.
 
 **A real kernel, DTB and system through the production profile.** The trio is the `uboot` build that section 6 uses as `BOUND_DIR`; the test pins all three files:
 
@@ -511,6 +512,14 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 | `cannoli-612-Image` | 11,317,256 B | `e2c291cae9361b2ac9f47445f23a9dfb5a153d7fd070fbbcb6be15eb89805949` |
 | `mt8519-amazon-cannoli-ro.dtb` | 24,009 B | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
 | `system-cannoli-base.sqfs` | 6,520,832 B | `6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e33e5dda75947290` |
+
+`OPENDOT_IMAGE_TRIO` runs the same cases on a second trio, pinned as well. It comes from an incremental Buildroot build of the image commit `f9d9bca4aa5f37207108c46d0ae07403f552bb93`; its DTB is the one above. Nobody has booted its kernel yet.
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `cannoli-612-Image` | 11,251,720 B | `fc4a038fa9add6c7b65996720cf3707c22b10a2622694313cf8b72293052e0ba` |
+| `mt8519-amazon-cannoli-ro.dtb` | 24,009 B | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
+| `system-cannoli-base.sqfs` | 6,606,848 B | `ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb` |
 
 1. #9's `build-fit.sh` packs the kernel and the DTB, and `sign-fit.sh --profile cannoli-612 --image --dtb --system` signs. It must refuse the system with one bit changed, the system of another build and the `stock-loader` kernel, and write nothing.
 2. The signed FIT goes into `boot_a`, then into `boot_b`, 53 dynamic LEBs each, and its system into the same slot. `od_load_slot()` must take it.
@@ -551,10 +560,10 @@ Core dumps of the sandbox are off, with a limit of 1 and not 0, for the reason i
 ### 6.4 All of it offline
 
 ```
-OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs tools/replay-fit-offline.sh CACHE WORK [CPU]
+OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs OPENDOT_IMAGE_TRIO=/path/f9d9bca tools/replay-fit-offline.sh CACHE WORK [CPU]
 ```
 
-It clones the commit that is checked out, builds U-Boot from the sources in the cache and runs `test-sandbox-run.sh`, `test-fit-signatures.sh`, `test-sign-key.sh`, `test-cannoli-fit.sh` with `BOUND_DIR`, `test-linux-fit-signatures.sh` and `test-load-slot.sh` with all its optional inputs. The container has no network, one CPU and `nice` 19. The throwaway key is made on a tmpfs of the container and goes with it. WORK must be new and outside the repository; the logs are in `WORK/log`. Both variables are optional.
+It clones the commit that is checked out, builds U-Boot from the sources in the cache and runs `test-sandbox-run.sh`, `test-fit-signatures.sh`, `test-sign-key.sh`, `test-cannoli-fit.sh` with `BOUND_DIR`, `test-linux-fit-signatures.sh` and `test-load-slot.sh` with all its optional inputs. The container has no network, one CPU and `nice` 19. The throwaway key is made on a tmpfs of the container and goes with it. WORK must be new and outside the repository; the logs are in `WORK/log`. The variables are optional.
 
 ## 7. Taken from WallView, and what differs
 

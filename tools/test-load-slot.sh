@@ -7,6 +7,7 @@ usage() {
 	echo "OPENDOT_LINUX_FIT names a real Linux FIT signed with that key, OPENDOT_DEPLOYED_FIT the deployed development FIT of #22." >&2
 	echo "OPENDOT_TRIO_INPUTS names the local input cache: bound/uboot and bound/stock-loader, each the Image, DTB and SquashFS of one build," >&2
 	echo "and linux/packaging of #9. OPENDOT_OTHER_SYSTEM adds the older SquashFS cfdd9b69, which signing must refuse." >&2
+	echo "OPENDOT_IMAGE_TRIO names the directory with the Image, DTB and SquashFS of the image built from f9d9bca; it needs OPENDOT_TRIO_INPUTS too." >&2
 	exit 2
 }
 
@@ -20,6 +21,7 @@ linux_fit=${OPENDOT_LINUX_FIT:-}
 deployed_fit=${OPENDOT_DEPLOYED_FIT:-}
 inputs=${OPENDOT_TRIO_INPUTS:-}
 other_system=${OPENDOT_OTHER_SYSTEM:-}
+image_trio=${OPENDOT_IMAGE_TRIO:-}
 tools=$out/work/main-a/tools
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 tests=$repo/bootloader/u-boot/tests/sandbox
@@ -34,6 +36,9 @@ uboot/system-cannoli-base.sqfs 6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e
 stock-loader/cannoli-612-Image 78fbf54c8ec66d0a69f1b41414a046fd3e2bbfb1a6e3c2d9115d9978aab331fa
 stock-loader/mt8519-amazon-cannoli-ro.dtb 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
 stock-loader/system-cannoli-base.sqfs 6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e33e5dda75947290"
+IMAGE_TRIO="cannoli-612-Image fc4a038fa9add6c7b65996720cf3707c22b10a2622694313cf8b72293052e0ba
+mt8519-amazon-cannoli-ro.dtb 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
+system-cannoli-base.sqfs ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb"
 OTHER_SYSTEM_SHA256=cfdd9b6941cebc821b274220ad91c9768637ddcd527f1df488c490081894a1f5
 PACKAGE_MAX=12697600
 DEFAULT=cannoli-pvt-aluminum
@@ -78,8 +83,13 @@ done
 for f in "$linux_fit" "$deployed_fit" "$other_system"; do
 	[ -z "$f" ] || [ -f "$f" ] || fail "$f is missing"
 done
-[ -n "$inputs" ] || [ -z "$other_system" ] || fail "OPENDOT_OTHER_SYSTEM needs OPENDOT_TRIO_INPUTS"
+[ -n "$inputs" ] || [ -z "$other_system$image_trio" ] || fail "OPENDOT_OTHER_SYSTEM and OPENDOT_IMAGE_TRIO need OPENDOT_TRIO_INPUTS"
 [ -z "$other_system" ] || [ "$(sha256sum <"$other_system" | cut -d' ' -f1)" = $OTHER_SYSTEM_SHA256 ] || fail "$other_system is not $OTHER_SYSTEM_SHA256"
+if [ -n "$image_trio" ]; then
+	echo "$IMAGE_TRIO" | while read -r f sum; do
+		[ "$(sha256sum <"$image_trio/$f" | cut -d' ' -f1)" = "$sum" ] || fail "$image_trio/$f is not $sum"
+	done
+fi
 if [ -n "$inputs" ]; then
 	echo "$TRIO" | while read -r f sum; do
 		[ "$(sha256sum <"$inputs/bound/$f" | cut -d' ' -f1)" = "$sum" ] || fail "$inputs/bound/$f is not $sum"
@@ -712,6 +722,12 @@ if [ -n "$inputs" ]; then
 	pack_trio stock-loader "$inputs/bound/stock-loader"
 	unpaired "the stock-loader build is refused by the production profile, with its own system" "$d/system-cannoli-base.sqfs" "slot-policy stock-loader"
 	trio "the real trio" uboot "$inputs/bound/uboot"
+	if [ -n "$image_trio" ]; then
+		trio "the trio of image f9d9bca" image "$image_trio"
+	else
+		skipped=$((skipped + 1))
+		echo "skip - the trio of image f9d9bca: OPENDOT_IMAGE_TRIO is not set, UNVERIFIED here"
+	fi
 else
 	skipped=$((skipped + 1))
 	echo "skip - the real trio through the production profile: OPENDOT_TRIO_INPUTS is not set, UNVERIFIED here"
