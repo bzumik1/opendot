@@ -205,3 +205,31 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent wake 
 ```
 
 The speech tools need espeak-ng, flite and sox. The comparison with the reference needs `pymicro-features`, `ai-edge-litert` and numpy; the two `ha-wake-*` checks need `aioesphomeapi`, the last line Docker and the Home Assistant image. Add `--runner qemu-aarch64` for an aarch64 build.
+
+## Rehearsing the bench console on ARM64
+
+The HP build host can exercise the console and the Home Assistant side together before a board is available. The lab runs the static ARM64 agent under `qemu-aarch64-static` in the same disposable, network-disabled container as Home Assistant Core. ESPHome speaks Noise through loopback and a Unix socket. The operator waits for an idle agent and the previous clip's final frame before sending the next command. It accepts only `say 1` through `say 4` in order. The container uses its own temporary key, virtual lights and the test speech engines.
+
+Use the three [light recordings](voice-satellite.md#spoken-commands-and-a-virtual-light), the pinned model and the agent built with only `simulated-voice-input`. The two clip directories should contain only the synthetic test inputs. The pinned HA image must already be present. Run from the repository root on Linux with Docker and static user-mode QEMU.
+
+```sh
+set -eu
+cargo build --frozen --target aarch64-unknown-linux-musl --release -p opendot-agent --features simulated-voice-input
+python3 -IB - <<'PY'
+from pathlib import Path
+src = Path("local/light-clips")
+out = Path("local/bench-clips")
+out.mkdir(parents=True, exist_ok=True)
+word, on, off = [(src / f"{name}.pcm").read_bytes() for name in ("word", "on", "off")]
+assert all(clip and len(clip) % 2 == 0 for clip in (word, on, off))
+unknown = b"".join(on[i:i+2] for i in range(len(on)-2, -1, -2))
+prefix = word + bytes(24000)
+for name, data in zip(("one", "two", "three", "four"), (on, prefix + unknown, prefix + on, prefix + off)):
+    (out / f"{name}.pcm").write_bytes(data)
+PY
+tools/ha-core-bench-rehearse.sh target/aarch64-unknown-linux-musl/release/opendot-agent local/wake-word/okay_nabu.tflite local/bench-clips local/light-clips
+```
+
+For a separately authorized [supervised board trial](bench-supervise.md#temporary-wake-detector-check), the lab operator uses `tools/ha-core-live-sensors.sh local/light-clips` with the same private relay as the [live sensor check](home-assistant.md#live-readings-on-the-former-usb-bench). The first stdin line is the disposable Noise key. Subsequent lines are the agent's startup, input, voice and wake events. The operator handles the four `BENCH say N` lines and checks idle status and frame progress separately. The lab side neither launches nor stops the physical agent. Without the directory argument the script still runs the sensor check.
+
+On 20 December 2026 the HP rehearsal passed 88 checks using the ARM64 agent from 783b5fd. The direct light scenario passed 79 checks. All three Assist streams matched 32,000 samples each from the independently reconstructed microphone channel. The reversed command produced no intent. The exposed light in the satellite's room switched on and off once. Replacing the first clip with the third triggered an unwanted activation and failed the test. Replacing the wake phrase in the second clip with equal-length silence failed the detection check. No board, physical sound, production Home Assistant or SSH forwarding was involved in the HP rehearsal. Its timings describe emulation only.

@@ -24,6 +24,12 @@ REMOTE = "turn on other lamp"
 REPLY = "Turned on the light"
 
 
+def recordings(word, commands):
+    on = commands["lights on"]
+    unknown = np.frombuffer(on, dtype="<i2")[::-1].tobytes()
+    return [on, *(word + bytes(2 * PAUSE) + audio for audio in (unknown, *commands.values()))]
+
+
 def configuration():
     helpers = "".join(f"  {name}_power:\n    initial: false\n" for name in LAMPS)
     lights = "".join("""
@@ -96,15 +102,15 @@ def no_reply(place, label):
     check(len(answers.reports) == place.count, f"{label}: no finished message")
 
 
-async def scenario(hass, binary, key_file, key, wrong_key):
-    port = core.free_port()
+async def scenario(hass, binary, key_file, key, wrong_key, external=None):
+    port = core.free_port() if external is None else external.port
     observer = core.Satellite
     if args.answers:
         answers.watch_reports()
         hass.data["opendot_test_replies"] = replies
         core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES
         core.Satellite = answers.Satellite
-    agent = core.Agent(binary, port, str(key_file))
+    agent = core.Agent(binary, port, str(key_file)) if external is None else external
     try:
         hass.data["opendot_test_recognize"] = recognize
         await core.add_speech(hass)
@@ -258,9 +264,7 @@ if __name__ == "__main__":
             "--output", "simulated", "--announce-capture", str(capture.path),
             "--announce-source", answers.SPEECH, "--announce-source", answers.MEDIA,
         ]
-    on = commands["lights on"]
-    unknown = np.frombuffer(on, dtype="<i2")[::-1].tobytes()
-    clips = [on, *(word + bytes(2 * PAUSE) + audio for audio in (unknown, *commands.values()))]
+    clips = recordings(word, commands)
     if args.feedback:
         clips.append(word)
     for i, audio in enumerate(clips):

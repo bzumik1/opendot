@@ -4,6 +4,8 @@ import importlib.util
 import pathlib
 import sys
 
+from ha_bench_relay import to_agent
+
 
 spec = importlib.util.spec_from_file_location("sensors", pathlib.Path(__file__).with_name("ha-core-sensors-check.py"))
 sensors = importlib.util.module_from_spec(spec)
@@ -12,36 +14,8 @@ core = sensors.core
 check = core.check
 
 
-async def pump(reader, writer):
-    while data := await reader.read(16384):
-        writer.write(data)
-        await writer.drain()
-
-
-async def bridge(reader, writer):
-    other = None
-    tasks = set()
-    try:
-        async with asyncio.timeout(6):
-            while True:
-                try:
-                    upstream, other = await asyncio.open_unix_connection("/relay/agent.sock")
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    await asyncio.sleep(0.05)
-        tasks = {asyncio.create_task(pump(reader, other)), asyncio.create_task(pump(upstream, writer))}
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for task in tasks:
-            task.cancel()
-        writer.close()
-        if other:
-            other.close()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
 async def scenario(hass, binary, key_file, unused, wrong):
-    async with await asyncio.start_server(bridge, "127.0.0.1", 0) as server:
+    async with await asyncio.start_server(to_agent, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         entry = await core.add_device(hass, port, key, wrong)
         await core.until(lambda: len(sensors.registered(hass, entry)) == 4, "all sensors registered")
