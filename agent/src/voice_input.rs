@@ -694,6 +694,135 @@ mod tests {
     #[cfg(all(opendot_aloop, feature = "announce"))]
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_timed_gate() {
+        use crate::encrypted_loop::{monotonic, timed_stream};
+        const PERIOD: usize = 1920;
+        const BYTES: usize = PERIOD * voice_input::FRAME_BYTES;
+        const COUNT: usize = 52;
+        let clock = monotonic();
+        let microphones = Microphones::new(clock.clone(), SEED);
+        let (input, tap) = Input::ul9(
+            microphones.switch(),
+            POLARITY,
+            0,
+            policy(250),
+            clock.clone(),
+        )
+        .unwrap();
+        let voice = Arc::new(voice(tap.clone()));
+        let mut capture = Capture {
+            voice: voice.clone(),
+            real: clock.clone(),
+            clock,
+            stepped: None,
+            microphones,
+            seen: input.state(),
+            input,
+            tap,
+            listener: None,
+            speech: Vec::new(),
+            blocks: Blocks::default(),
+        };
+        let mut config = noise_config();
+        config.voice = Some(voice.clone());
+        let mut client = connect(start(config));
+        subscribe_client(&mut client, 4);
+        let source = ul9::source();
+        let mut raw = Vec::with_capacity(COUNT * BYTES);
+        let mut buffer = vec![0; BYTES];
+        let mut ends = Vec::with_capacity(COUNT);
+        let (peer, before, after) = timed_stream(&source, |read| {
+            for _ in 0..1100 {
+                let end = read(&mut buffer);
+                capture.microphones.lose_frames(PERIOD as u64);
+                if capture.deliver(&buffer, end) == State::Open {
+                    break;
+                }
+            }
+            assert_eq!(capture.input.state(), State::Open);
+            let before = (capture.clock)();
+            voice.start(MAX_FRAMES).unwrap();
+            let after = (capture.clock)();
+            accept(&mut client);
+            let peer = aborted_client(client);
+            for n in 1..=COUNT {
+                if n == 32 {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let end = read(&mut buffer);
+                ends.push(end.mono_ns - end.uncertainty_ns);
+                raw.extend_from_slice(&buffer);
+                capture.microphones.lose_frames(PERIOD as u64);
+                assert_eq!(capture.deliver(&buffer, end), State::Open);
+                if n <= 17 {
+                    assert_eq!(voice.status().sent, 0);
+                }
+            }
+            assert_eq!(voice.status().phase, "streaming");
+            assert!(voice.status().sent >= 10);
+            assert_eq!(capture.tap.dropped(), 0);
+            capture.act(Action::Events);
+            let end = read(&mut buffer);
+            capture.microphones.lose_frames(PERIOD as u64);
+            assert_eq!(
+                capture.deliver(&buffer, end),
+                State::Closed(Reason::Switch(micprobe::mute_sensor::Status::EventsLost))
+            );
+            assert_eq!(voice.status().mute, Mute::Unknown);
+            (peer, before, after)
+        });
+        let (mut client, frames) = peer.join().unwrap();
+        let received = frames.len();
+        assert_eq!(received, voice.status().sent as usize);
+        let dropped = capture.tap.dropped() as usize;
+        let first = source
+            .as_chunks::<{ voice_input::FRAME_BYTES }>()
+            .0
+            .iter()
+            .position(|frame| frame == &raw[..voice_input::FRAME_BYTES])
+            .unwrap();
+        assert!(
+            source
+                .iter()
+                .cycle()
+                .skip(first * voice_input::FRAME_BYTES)
+                .take(raw.len())
+                .eq(raw.iter()),
+            "raw stream discontinuity"
+        );
+        let reference = ul9::decimated(&raw, 0);
+        let offset =
+            reference.len() - received * FRAME_SAMPLES - dropped - capture.input.reference_offset();
+        let predicted = |start| {
+            let (n, &end) = ends
+                .iter()
+                .enumerate()
+                .find(|&(_, end)| *end > start)
+                .unwrap();
+            (n + 1) * PERIOD / ul9::FACTOR + capture.tap.skipped_samples_since(end - start)
+                - capture.input.reference_offset()
+        };
+        let bounds = predicted(before)..=predicted(after);
+        assert!(
+            bounds.contains(&offset),
+            "offset={offset}, bounds={bounds:?}"
+        );
+        let expected = ul9::frames(&reference[offset..]);
+        assert!(
+            expected.starts_with(&frames),
+            "wrong audio at offset {offset}"
+        );
+        expect_silence(&mut client);
+        end_run(&mut client);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+        assert!(capture.tap.start(1).is_none());
+        println!("UL9 timed Noise verified received={received} offset={offset} dropped={dropped}");
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_delayed_mute() {
         const PERIOD: usize = 1920;
         let Built {

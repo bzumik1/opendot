@@ -235,3 +235,5 @@ mod ul9;
 pub(crate) use ul9::roundtrip as ul9_roundtrip;
 #[cfg(feature = "simulated-voice-input")]
 pub(crate) use ul9::{Interruption, stream as ul9_stream};
+#[cfg(feature = "simulated-voice-input")]
+pub(crate) use ul9::{monotonic, timed_stream};

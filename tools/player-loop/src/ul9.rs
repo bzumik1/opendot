@@ -334,15 +334,9 @@ fn missed_period() {
     reader.close();
 }
 
-#[test]
-#[ignore = "only in an isolated ARM64 snd-aloop guest"]
-fn timed_gate() {
+pub(crate) fn monotonic() -> voice_input::Clock {
     use std::sync::Arc;
-    use voice_input::{
-        Clock, Input, Read, Reason, State,
-        simulation::{Microphones, POLARITY, policy},
-    };
-    let clock: Clock = Arc::new(|| {
+    Arc::new(|| {
         let mut now = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -352,7 +346,45 @@ fn timed_gate() {
             0
         );
         status::nanos(now).unwrap()
-    });
+    })
+}
+
+pub(crate) fn timed_stream<T>(
+    source: &[u8],
+    run: impl FnOnce(&mut dyn FnMut(&mut [u8]) -> voice_input::Captured) -> T,
+) -> T {
+    assert!(!source.is_empty() && source.len().is_multiple_of(BYTES));
+    let mut reader = Reader::open();
+    thread::scope(|scope| {
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let writer = scope.spawn(move || {
+            play(|pipe| {
+                for period in source.as_chunks::<BYTES>().0.iter().cycle() {
+                    if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        break;
+                    }
+                    pipe.write_all(period)?;
+                }
+                Ok(())
+            })
+        });
+        let result = run(&mut |bytes| reader.period(bytes).unwrap());
+        assert!(reader.monitor.peak >= 2 * PERIOD as u64);
+        drop(stop);
+        reader.close();
+        writer.join().unwrap();
+        result
+    })
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn timed_gate() {
+    use voice_input::{
+        Input, Read, Reason, State,
+        simulation::{Microphones, POLARITY, policy},
+    };
+    let clock = monotonic();
     let switch = Microphones::new(clock.clone(), 1).switch();
     let (mut input, tap) = Input::ul9(switch.clone(), POLARITY, 0, policy(250), clock).unwrap();
     let mut buffer = vec![0; BYTES];
@@ -362,26 +394,18 @@ fn timed_gate() {
             slot.copy_from_slice(&(0x20000000_i32 >> i).to_le_bytes());
         }
     }
-    let mut reader = Reader::open();
-    thread::scope(|scope| {
-        let (stop, done) = std::sync::mpsc::channel::<()>();
-        let writer = scope.spawn(move || {
-            play(|pipe| {
-                while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                    pipe.write_all(&source)?;
-                }
-                Ok(())
-            })
-        });
+    timed_stream(&source, |read| {
+        let mut warmup = 0;
         for _ in 0..1100 {
-            let end = reader.period(&mut buffer).unwrap();
+            warmup += 1;
+            let end = read(&mut buffer);
             if input.period(&buffer, end) == State::Open {
                 break;
             }
             assert!(tap.start(16000).is_none());
         }
         assert_eq!(input.state(), State::Open);
-        let warmup = reader.monitor.count;
+
         let mut session = tap.start(16000).unwrap();
         let mut out = [0i16; 512];
 
@@ -389,13 +413,13 @@ fn timed_gate() {
             if n == 12 {
                 thread::sleep(Duration::from_millis(50));
             }
-            let end = reader.period(&mut buffer).unwrap();
+            let end = read(&mut buffer);
             assert_eq!(input.period(&buffer, end), State::Open, "period {n}");
             if n <= 17 {
                 assert_eq!(session.read(&mut out[..1]), Read::Pending);
             }
         }
-        assert!(reader.monitor.peak >= 2 * PERIOD as u64);
+
         assert_eq!(session.read(&mut out), Read::Samples);
         assert!(
             out.iter().all(|&s| s == 8192),
@@ -403,7 +427,7 @@ fn timed_gate() {
         );
         switch.lose_events();
         let dropped = tap.dropped();
-        let end = reader.period(&mut buffer).unwrap();
+        let end = read(&mut buffer);
         let state = input.period_with(&buffer, end, |_| panic!("released after event loss"));
         assert!(
             matches!(
@@ -415,9 +439,6 @@ fn timed_gate() {
         assert_eq!(session.read(&mut out), Read::Lost);
         assert!(tap.start(16000).is_none());
         assert!(tap.dropped() > dropped);
-        drop(stop);
-        reader.close();
-        writer.join().unwrap();
         println!(
             "UL9 timed gate warmup_periods={warmup} verified=512 dropped={} state={state:?}",
             tap.dropped() - dropped
