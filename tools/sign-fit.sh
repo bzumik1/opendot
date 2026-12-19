@@ -2,9 +2,10 @@
 set -eu
 
 usage() {
-	echo "usage: $0 [--profile cannoli-612 --image IMAGE --dtb DTB] UBOOT_TOOLS_DIR KEY_DIR KEY_NAME IN.itb OUT.itb" >&2
+	echo "usage: $0 [--profile cannoli-612 --image IMAGE --dtb DTB --system SQFS] UBOOT_TOOLS_DIR KEY_DIR KEY_NAME IN.itb OUT.itb" >&2
 	echo "UBOOT_TOOLS_DIR holds mkimage, fit_check_sign and fdt_add_pubkey of U-Boot $UBOOT_VERSION." >&2
-	echo "--profile also holds the FIT to the production profile, with the kernel IMAGE and DTB it must carry;" >&2
+	echo "--profile also holds the FIT to the production profile, with the kernel IMAGE and DTB it must carry" >&2
+	echo "and the SquashFS that IMAGE must be bound to, all checked before the key is read;" >&2
 	echo "a key named opendot-release-* signs nothing without it." >&2
 	echo "PASS_FILE names a file with the key's passphrase; without it openssl asks." >&2
 	exit 2
@@ -24,14 +25,16 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 profile=
 profile_image=
 profile_dtb=
+profile_system=
 while [ $# -gt 0 ]; do
 	case $1 in
-	--profile | --image | --dtb)
+	--profile | --image | --dtb | --system)
 		[ $# -ge 2 ] && [ -n "$2" ] || usage
 		case $1 in
 		--profile) profile=$2 ;;
 		--image) profile_image=$2 ;;
 		--dtb) profile_dtb=$2 ;;
+		--system) profile_system=$2 ;;
 		esac
 		shift 2
 		;;
@@ -51,13 +54,17 @@ case $name in
 esac
 case $profile in
 '')
-	[ -z "$profile_image$profile_dtb" ] || fail "--image and --dtb need --profile"
+	[ -z "$profile_image$profile_dtb$profile_system" ] || fail "--image, --dtb and --system need --profile"
 	case $name in
 	opendot-release-*) fail "the release key $name signs only with --profile" ;;
 	esac
 	;;
 cannoli-612)
-	[ -n "$profile_image" ] && [ -n "$profile_dtb" ] || fail "--profile $profile needs --image and --dtb"
+	[ -n "$profile_image" ] && [ -n "$profile_dtb" ] && [ -n "$profile_system" ] ||
+		fail "--profile $profile needs --image, --dtb and --system"
+	for f in "$profile_image" "$profile_dtb" "$profile_system"; do
+		[ -f "$f" ] || fail "$f is not a file"
+	done
 	;;
 *) fail "unknown profile '$profile'" ;;
 esac
@@ -86,6 +93,19 @@ trap 'exit 130' INT
 trap 'exit 141' PIPE
 trap 'exit 143' TERM
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sign-fit.XXXXXX")
+
+fit=$tmp/fit.itb
+cp "$in" "$fit"
+chmod 0600 "$fit"
+in_report="$(sha256sum <"$fit" | cut -d' ' -f1)  $(wc -c <"$fit" | tr -d ' ') B"
+if [ -n "$profile" ]; then
+	cp "$profile_image" "$tmp/Image"
+	cp "$profile_dtb" "$tmp/board.dtb"
+	cp "$profile_system" "$tmp/system.sqfs"
+	"$repo/tools/check-cannoli-fit.sh" "$fit" "$tmp/Image" "$tmp/board.dtb" "$tmp/system.sqfs" ||
+		fail "$in with $profile_image, $profile_dtb and $profile_system does not fit the profile $profile"
+fi
+
 mkdir "$tmp/keys"
 "$OPENSSL" pkey -in "$keydir/$name.key" ${PASS_FILE:+-passin "file:$PASS_FILE"} -out "$tmp/keys/$name.key"
 "$OPENSSL" pkey -in "$tmp/keys/$name.key" -noout -text | head -1 | grep -q '(4096 bit' ||
@@ -94,13 +114,6 @@ cp "$keydir/$name.crt" "$tmp/keys/$name.crt"
 [ "$("$OPENSSL" pkey -in "$tmp/keys/$name.key" -pubout)" = "$("$OPENSSL" x509 -in "$tmp/keys/$name.crt" -noout -pubkey)" ] ||
 	fail "$name.key and $name.crt do not match"
 
-fit=$tmp/fit.itb
-cp "$in" "$fit"
-chmod 0600 "$fit"
-in_report="$(sha256sum <"$fit" | cut -d' ' -f1)  $(wc -c <"$fit" | tr -d ' ') B"
-if [ -n "$profile" ]; then
-	"$repo/tools/check-cannoli-fit.sh" "$fit" "$profile_image" "$profile_dtb" || fail "$in does not fit the profile $profile"
-fi
 timestamp=$(fdtget -t u "$fit" / timestamp) || fail "$in has no /timestamp"
 configs=$(fdtget -l "$fit" /configurations) || fail "$in has no /configurations"
 [ -n "$configs" ] || fail "$in has no configuration"
@@ -175,7 +188,7 @@ for conf in $configs; do
 done
 
 if [ -n "$profile" ]; then
-	"$repo/tools/check-cannoli-fit.sh" --signed "$name" "$fit" "$profile_image" "$profile_dtb" ||
+	"$repo/tools/check-cannoli-fit.sh" --signed "$name" "$fit" "$tmp/Image" "$tmp/board.dtb" "$tmp/system.sqfs" ||
 		fail "the signed FIT does not fit the profile $profile"
 fi
 out_report="$(sha256sum <"$fit" | cut -d' ' -f1)  $bytes B"
@@ -190,6 +203,7 @@ stage=
 sync "$outdir" || fail "$out is complete, but $outdir could not be synced"
 
 echo "signed $(echo $configs | wc -w | tr -d ' ') configurations with $name ($FIT_ALGO), timestamp $timestamp"
-echo "profile ${profile:-none: configuration names, default, kernel and DTB are not checked}"
+echo "profile ${profile:-none: configuration names, default, kernel, DTB and system binding are not checked}"
+[ -z "$profile" ] || echo "system $(sha256sum <"$tmp/system.sqfs" | cut -d' ' -f1)  $(wc -c <"$tmp/system.sqfs" | tr -d ' ') B"
 echo "in  $in_report"
 echo "out $out_report"

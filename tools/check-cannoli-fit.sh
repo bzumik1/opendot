@@ -2,9 +2,12 @@
 set -eu
 
 usage() {
-	echo "usage: $0 [--signed KEY_NAME] FIT.itb IMAGE DTB" >&2
+	echo "usage: $0 [--signed KEY_NAME] FIT.itb IMAGE DTB SYSTEM.sqfs" >&2
+	echo "       $0 --historical-test [--signed KEY_NAME] FIT.itb IMAGE DTB" >&2
 	echo "Checks a cannoli boot_a FIT against the cannoli-612 profile of docs/fit-signatures.md, section 3.1:" >&2
 	echo "an unsigned one, or with --signed one that carries one signature node of KEY_NAME per configuration." >&2
+	echo "IMAGE must carry the manifest of a U-Boot build bound to SYSTEM." >&2
+	echo "--historical-test leaves that out, for tests with kernels from before the manifest; nothing may be released on it." >&2
 	echo "It verifies no signature and does not show what a device will select." >&2
 	exit 2
 }
@@ -32,20 +35,31 @@ fail() {
 	exit 1
 }
 
+historical=
+if [ "${1:-}" = --historical-test ]; then
+	historical=yes
+	shift
+fi
 signer=
 if [ "${1:-}" = --signed ]; then
-	[ $# -eq 5 ] || usage
+	[ $# -ge 2 ] || usage
 	signer=$2
 	shift 2
 	case $signer in
 	'' | *[!A-Za-z0-9_-]*) fail "KEY_NAME must match [A-Za-z0-9_-]+" ;;
 	esac
 fi
-[ $# -eq 3 ] || usage
+if [ -n "$historical" ]; then
+	[ $# -eq 3 ] || usage
+else
+	[ $# -eq 4 ] || usage
+fi
+repo=$(cd "$(dirname "$0")/.." && pwd)
 fit=$1
 image=$2
 dtb=$3
-for f in "$fit" "$image" "$dtb"; do
+system=${4:-}
+for f in "$fit" "$image" "$dtb" ${system:+"$system"}; do
 	[ -f "$f" ] || fail "$f is not a file"
 done
 
@@ -154,4 +168,9 @@ for c in $CONFIGS; do
 	[ "$(prop "$s" value | wc -c | tr -d ' ')" = 512 ] || fail "$s value is not 512 B"
 done
 
+if [ -n "$historical" ]; then
+	echo "HISTORICAL TEST ONLY: the system binding is not checked"
+else
+	python3 -I "$repo/tools/check-system-binding.py" "$image" "$system" || fail "$image is not bound to $system for U-Boot slots"
+fi
 echo "cannoli-612 profile: $(printf '%s\n' "$CONFIGS" | wc -l | tr -d ' ') configurations, default $DEFAULT, ${signer:+signature nodes of $signer, }$bytes of $LIMIT B"

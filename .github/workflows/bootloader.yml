@@ -14,6 +14,7 @@ on:
       - tools/check-uboot-fit-signature.sh
       - tools/sign-fit.sh
       - tools/check-cannoli-fit.sh
+      - tools/check-system-binding.py
       - tools/test-cannoli-fit.sh
       - tools/linux-fit-inputs.sh
       - tools/linux-fit-inputs.txt
@@ -33,6 +34,7 @@ on:
       - tools/check-uboot-fit-signature.sh
       - tools/sign-fit.sh
       - tools/check-cannoli-fit.sh
+      - tools/check-system-binding.py
       - tools/test-cannoli-fit.sh
       - tools/linux-fit-inputs.sh
       - tools/linux-fit-inputs.txt
@@ -60,6 +62,7 @@ jobs:
           for f in build-bootloader.sh make-ram-linux-fit.sh fit-key.sh sign-fit.sh check-cannoli-fit.sh test-cannoli-fit.sh linux-fit-inputs.sh test-fit-signatures.sh test-linux-fit-signatures.sh check-uboot-fit-signature.sh fetch-pinned-source.sh test-fetch-pinned-source.sh; do
             sh -n "tools/$f"
           done
+          python3 -I -c 'compile(open("tools/check-system-binding.py").read(), "check-system-binding.py", "exec")'
           shellcheck -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/test-linux-fit-signatures.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh
       - name: Test the source fetch against a failing server
         run: tools/test-fetch-pinned-source.sh

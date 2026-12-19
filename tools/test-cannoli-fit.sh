@@ -2,17 +2,19 @@
 set -eu
 
 usage() {
-	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME" >&2
+	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME [BOUND_DIR]" >&2
 	echo "OUT_DIR and KEY_DIR/KEY_NAME are those of a finished tools/test-fit-signatures.sh run with a throwaway key." >&2
 	echo "The kernel and the DTB are synthetic; no CI artifact and no network is needed." >&2
+	echo "BOUND_DIR adds real builds: uboot/ and stock-loader/, each with the Image, DTB and SquashFS of one build." >&2
 	exit 2
 }
 
-[ $# -eq 3 ] || usage
+[ $# -eq 3 ] || [ $# -eq 4 ] || usage
 repo=$(cd "$(dirname "$0")/.." && pwd)
 out=$(cd "$1" && pwd)
 keydir=$(cd "$2" && pwd)
 name=$3
+bound=${4:+$(cd "$4" && pwd)}
 tools=$out/work/main-a/tools
 prod_dtb=$out/production/u-boot-signed.dtb
 sb=$out/fit-test/sandbox
@@ -110,10 +112,127 @@ else
 	not_ok "OD_BOOT_MAX of cannoli.c ($boot_max B) holds every FIT the package limit lets through"
 fi
 
-image() {
-	head -c 56 /dev/zero
-	printf 'ARMdbase'
-	head -c "$(($1 - 64))" /dev/zero
+cat >"$private/make.py" <<'EOF'
+import ctypes
+import hashlib
+import sys
+
+zstd = ctypes.CDLL("libzstd.so.1")
+zstd.ZSTD_compress.restype = ctypes.c_size_t
+zstd.ZSTD_compress.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+FILE, DIR, LINK = 0o100644, 0o40755, 0o120777
+MANIFEST = "etc/opendot/system.manifest"
+
+
+def system(mark, blocks=3, used=None, magic=b"hsqs"):
+    size = blocks * 4096
+    used = size - 100 if used is None else used
+    return (magic + bytes(36) + used.to_bytes(8, "little") + mark * 64).ljust(size, b"\0")
+
+
+def entry(name, mode, data=b"", links=1):
+    raw = name.encode() + b"\0"
+    fields = [1, mode, 0, 0, links, 0, len(data), 0, 0, 0, 0, len(raw), 0]
+    head = b"070701" + b"".join(b"%08X" % f for f in fields) + raw
+    head += bytes(-len(head) % 4)
+    return head + data + bytes(-len(data) % 4)
+
+
+def archive(entries):
+    out = b"".join(entry(*e) for e in entries) + entry("TRAILER!!!", 0)
+    return out + bytes(-len(out) % 512)
+
+
+def frame(data):
+    out = ctypes.create_string_buffer(len(data) + 1024)
+    length = zstd.ZSTD_compress(out, len(out), data, len(data), 3)
+    return out.raw[:length]
+
+
+def builtin(data, size=None):
+    padded = data + bytes(-len(data) % 8)
+    return padded + (len(data) if size is None else size).to_bytes(8, "little")
+
+
+def image(variant, sqfs):
+    lines = ["format 1", "slot-policy uboot", f"bytes {len(sqfs)}", f"sha256 {hashlib.sha256(sqfs).hexdigest()}", ""]
+    if variant == "stock-loader":
+        lines[1] = "slot-policy stock-loader"
+    elif variant == "other-policy":
+        lines[1] = "slot-policy any"
+    elif variant == "no-policy":
+        del lines[1]
+    elif variant == "format-2":
+        lines[0] = "format 2"
+    elif variant == "extra-line":
+        lines[4:] = ["slot-policy uboot", ""]
+    elif variant == "wrong-length":
+        lines[2] = f"bytes {len(sqfs) + 4096}"
+    elif variant == "upper-case":
+        lines[3] = "sha256 " + lines[3][7:].upper()
+    elif variant == "no-newline":
+        lines.pop()
+    text = "\n".join(lines).encode()
+    if variant == "unbound":
+        text = b"unbound\n"
+    elif variant == "empty":
+        text = b""
+    files = [("init", FILE, b"#!/bin/sh\n"), ("etc", DIR, b"", 2), ("etc/opendot", DIR, b"", 2), (MANIFEST, FILE, text)]
+    if variant == "no-manifest":
+        files.pop()
+    elif variant == "no-init":
+        del files[0]
+    elif variant == "twice":
+        files.append(files[3])
+    elif variant == "alias":
+        files.append(("./" + MANIFEST, FILE, b"unbound\n"))
+    elif variant == "symlink":
+        files[3] = (MANIFEST, LINK, b"/init")
+    elif variant == "hard-link":
+        files[3] = (MANIFEST, FILE, text, 2)
+    elif variant == "linked-directory":
+        files[2] = ("etc/opendot", LINK, b"/mnt")
+    cpio = archive(files)
+    if variant == "second-archive":
+        cpio += archive([(MANIFEST, FILE, b"unbound\n")])
+    data = frame(cpio)
+    if variant == "cut-archive":
+        data = frame(cpio[:300])
+    elif variant == "damaged":
+        data = frame(b"x" * 5000)
+    if variant == "none":
+        return b""
+    if variant == "unpacked":
+        return builtin(cpio)
+    if variant == "wrong-size":
+        return builtin(data, len(data) + 1)
+    if variant == "two":
+        return builtin(data) + builtin(data)
+    if variant == "loose-frame":
+        other = frame(b"not the initramfs")
+        return other + bytes(64 - len(other) % 8) + builtin(data)
+    return builtin(data)
+
+
+kind, path = sys.argv[1:3]
+if kind == "system":
+    sqfs = {
+        "base": lambda: system(b"base"),
+        "other": lambda: system(b"othr"),
+        "longer": lambda: system(b"base") + bytes(4096),
+        "padded": lambda: system(b"base") + bytes(512),
+        "bad-superblock": lambda: system(b"base", used=4096),
+        "no-squashfs": lambda: system(b"base", magic=b"ext4"),
+    }[sys.argv[3]]()
+    open(path, "wb").write(sqfs)
+else:
+    size, variant, sqfs = int(sys.argv[3]), sys.argv[4], open(sys.argv[5], "rb").read()
+    body = bytes(56) + b"ARMdbase" + bytes(4032) + image(variant, sqfs)
+    assert len(body) <= size
+    open(path, "wb").write(body.ljust(size, b"\0"))
+EOF
+make() {
+	python3 -I "$private/make.py" "$@" || fail "cannot make $2"
 }
 dtb() {
 	printf '/dts-v1/;\n/ {\n\tcompatible = %s;\n\tmodel = "od-model";\n};\n' "$1" | dtc -q -I dts -O dtb -o "$2" -
@@ -170,7 +289,8 @@ pack() {
 new() {
 	rm -rf "${base:?}"
 	mkdir "$base"
-	image "$1" >"$base/Image"
+	make system "$base/system.sqfs" base
+	make image "$base/Image" "$1" bound "$base/system.sqfs"
 	dtb '"amazon,cannoli", "mediatek,mt8519"' "$base/board.dtb"
 	pack "${2:-}"
 }
@@ -183,7 +303,7 @@ path=
 
 profile() {
 	TMPDIR="$private/tmp" PATH="${path:-$PATH}" "$sign" --profile cannoli-612 --image "$base/Image" --dtb "$base/board.dtb" \
-		"$bin" "$signer_dir" "$signer" "$1" "$2"
+		--system "$base/system.sqfs" "$bin" "$signer_dir" "$signer" "$1" "$2"
 }
 plain() {
 	TMPDIR="$private/tmp" PATH="${path:-$PATH}" "$sign" "$bin" "$signer_dir" "$signer" "$1" "$2"
@@ -240,7 +360,7 @@ accepted "a FIT of the profile" "$o" profile "$in" "$o"
 delta=$(($(size "$o") - $(size "$in")))
 is "the log gives the size and SHA-256 of the written file" "out $(sha "$o")  $(size "$o") B" "$(grep '^out ' "$log")"
 is "the output is readable by its owner only and has one link" "600 1" "$(stat -c '%a %h' "$o")"
-if "$check" --signed "$name" "$o" "$base/Image" "$base/board.dtb" >"$log" 2>&1; then
+if "$check" --signed "$name" "$o" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1; then
 	ok "check-cannoli-fit.sh --signed accepts the output"
 else
 	not_ok "check-cannoli-fit.sh --signed accepts the output" "$(cat "$log")"
@@ -266,7 +386,7 @@ small=$(size "$in")
 room=$(((LIMIT - small - delta) / 4 * 4))
 valid_input() {
 	new "$1"
-	"$check" "$in" "$base/Image" "$base/board.dtb" >"$log" 2>&1 || fail "the input is not valid: $(cat "$log")"
+	"$check" "$in" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1 || fail "the input is not valid: $(cat "$log")"
 }
 valid_input $((65536 + room))
 accepted "the largest signed FIT of the profile" "$o" profile "$in" "$o"
@@ -528,14 +648,139 @@ other_target cp "$base/boot.its" "$base/Image"
 refused "a kernel that is no arm64 Image, in the FIT and as --image" "is not an arm64 Image" profile "$in" "$o"
 new 65536
 
+echo "# the kernel must be bound to the given system, for U-Boot slots; the key is not read before"
+
+cat >"$wrappers/openssl" <<EOF
+#!/bin/sh
+echo called >>"$private/openssl.log"
+exec openssl "\$@"
+EOF
+chmod +x "$wrappers/openssl"
+locked() {
+	OPENSSL=$wrappers/openssl profile "$@"
+}
+unbound() {
+	: >"$private/openssl.log"
+	refused "$1" "$2" locked "$in" "$o"
+	is "the key was not read" "" "$(cat "$private/openssl.log")"
+}
+variant() {
+	new 65536
+	make image "$base/Image" 65536 "$1" "$base/system.sqfs"
+	pack
+	unbound "$2" "$3"
+}
+: >"$private/openssl.log"
+accepted "the bound pair" "$o" locked "$in" "$o"
+is "the key was read for it" yes "$([ ! -s "$private/openssl.log" ] || echo yes)"
+is "the log names the system" "system $(sha "$base/system.sqfs")  $(size "$base/system.sqfs") B" "$(grep '^system [0-9a-f]\{64\} ' "$log")"
+clean
+not_one="slot-policy uboot"
+variant stock-loader "a development build for the stock loader" "slot-policy stock-loader"
+variant no-manifest "a kernel without a system manifest" "has no system manifest"
+variant unbound "a kernel that was never bound" "not bound to a system"
+variant empty "an empty manifest" "is not format 1 with $not_one"
+variant other-policy "another slot policy" "is not format 1 with $not_one"
+variant no-policy "a manifest without a slot policy" "is not format 1 with $not_one"
+variant format-2 "another manifest format" "is not format 1 with $not_one"
+variant extra-line "a manifest with a line too many" "is not format 1 with $not_one"
+variant no-newline "a manifest without its last newline" "is not format 1 with $not_one"
+variant wrong-length "a manifest with another length" "bound to another system"
+variant upper-case "a manifest with an upper-case digest" "bound to another system"
+variant twice "two manifests" "twice"
+variant alias "a second manifest under another spelling" "unusual path"
+variant symlink "a manifest that is a symbolic link" "not a regular file"
+variant hard-link "a manifest that is a hard link" "not a regular file"
+variant linked-directory "a manifest behind a linked directory" "is not a directory"
+variant second-archive "a second archive that replaces the manifest" "goes on after its cpio trailer"
+variant cut-archive "a cut archive" "cpio"
+variant damaged "an initramfs that is no archive" "not one newc cpio archive"
+variant no-init "an initramfs without /init" "/init in the initramfs"
+variant none "a kernel without an initramfs" "holds 0 built-in"
+variant unpacked "an initramfs that is not zstd" "holds 0 built-in"
+variant wrong-size "an initramfs whose recorded size is wrong" "holds 0 built-in"
+variant two "two initramfs" "holds 2 built-in"
+new 65536
+make image "$base/Image" 65536 loose-frame "$base/system.sqfs"
+pack
+accepted "a kernel with other zstd data before its initramfs" "$o" profile "$in" "$o"
+clean
+swapped() {
+	new 65536
+	make system "$base/system.sqfs" "$1"
+	unbound "$2" "$3"
+}
+swapped other "another system of the same length" "bound to another system"
+swapped longer "the system with a block more" "its superblock says"
+swapped padded "the system with half a block more" "not a multiple of 4096"
+swapped bad-superblock "a system with a wrong superblock length" "its superblock says"
+swapped no-squashfs "a system that is no SquashFS" "is not SquashFS"
+new 65536
+printf 'X' | dd of="$base/system.sqfs" bs=1 seek=12287 conv=notrunc 2>/dev/null
+unbound "the system with its last byte changed" "bound to another system"
+new 65536
+cp "$in" "$bad"
+make system "$base/system.sqfs" other
+make image "$base/Image" 65536 bound "$base/system.sqfs"
+refused "a bound pair that is not the kernel in the FIT" "/images/kernel-1 data is not" locked "$bad" "$o"
+
+echo "# kernels from before the manifest stay usable in tests, outside the production path"
+
+new 65536
+make image "$base/Image" 65536 no-manifest "$base/system.sqfs"
+pack
+accepted "such a kernel without the profile, with a test key" "$o" plain "$in" "$o"
+is "its log says that the system binding was not checked" 1 "$(grep -c '^profile none: .*system binding' "$log")"
+is "check-cannoli-fit.sh --historical-test says what it is" "HISTORICAL TEST ONLY: the system binding is not checked" \
+	"$("$check" --historical-test --signed "$name" "$o" "$base/Image" "$base/board.dtb" 2>&1 | head -1)"
+if "$check" --signed "$name" "$o" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1; then
+	not_ok "check-cannoli-fit.sh refuses it otherwise"
+else
+	ok "check-cannoli-fit.sh refuses it otherwise"
+fi
+clean
+signer=opendot-release-test
+signer_dir=$private/release
+refused "such a kernel with a release key, without the profile" "signs only with --profile" plain "$in" "$o"
+refused "such a kernel with a release key, with the profile" "has no system manifest" profile "$in" "$o"
+signer=$name
+signer_dir=$keydir
+refused "--historical-test as an option of sign-fit.sh" "usage:" "$sign" --historical-test "$tools" "$keydir" "$name" "$in" "$o"
+new 65536
+
+if [ -n "$bound" ]; then
+	echo "# real builds"
+	real_pair() {
+		rm -rf "${base:?}"
+		mkdir "$base"
+		cp "$bound/$1/cannoli-612-Image" "$base/Image"
+		cp "$bound/$1/mt8519-amazon-cannoli-ro.dtb" "$base/board.dtb"
+		cp "$bound/$1/system-cannoli-base.sqfs" "$base/system.sqfs"
+		chmod -R u+w "$base"
+		pack
+	}
+	real_pair uboot
+	accepted "a real kernel and the system it was built with" "$o" profile "$in" "$o"
+	cp "$o" "$t/real.itb"
+	clean
+	printf 'X' | dd of="$base/system.sqfs" bs=1 seek=4000000 conv=notrunc 2>/dev/null
+	unbound "the real kernel and its system with one byte changed" "bound to another system"
+	real_pair stock-loader
+	unbound "the real development build for the stock loader, with its own system" "slot-policy stock-loader"
+	new 65536
+fi
+
 echo "# arguments"
 
 option() {
 	TMPDIR="$private/tmp" "$sign" "$@" "$tools" "$keydir" "$name" "$in" "$o"
 }
-refused "an unknown profile" "unknown profile" option --profile cannoli --image "$base/Image" --dtb "$base/board.dtb"
-refused "the profile without --dtb" "needs --image and --dtb" option --profile cannoli-612 --image "$base/Image"
-refused "the profile without --image" "needs --image and --dtb" option --profile cannoli-612 --dtb "$base/board.dtb"
+refused "an unknown profile" "unknown profile" option --profile cannoli --image "$base/Image" --dtb "$base/board.dtb" --system "$base/system.sqfs"
+refused "the profile without --system" "needs --image, --dtb and --system" option --profile cannoli-612 --image "$base/Image" --dtb "$base/board.dtb"
+refused "a --system that does not exist" "is not a file" option --profile cannoli-612 --image "$base/Image" --dtb "$base/board.dtb" --system "$base/none"
+refused "--system without the profile" "need --profile" option --system "$base/system.sqfs"
+refused "the profile without --dtb" "needs --image, --dtb and --system" option --profile cannoli-612 --image "$base/Image" --system "$base/system.sqfs"
+refused "the profile without --image" "needs --image, --dtb and --system" option --profile cannoli-612 --dtb "$base/board.dtb" --system "$base/system.sqfs"
 refused "--image without the profile" "need --profile" option --image "$base/Image"
 refused "an unknown option" "usage:" option --force
 cp "$in" "$bad"
@@ -551,7 +796,7 @@ od_check() {
 	sed -n 's/^.*od_fit_check=\(-*[0-9]*\).*$/\1/p' "$t/sb.log"
 }
 package() {
-	if "$check" --signed "$name" "$1" "$base/Image" "$base/board.dtb" >"$log" 2>&1; then
+	if "$check" --signed "$name" "$1" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1; then
 		echo accept
 	else
 		echo reject
@@ -572,6 +817,10 @@ assert len(value) == 512 and data.count(value) == 1
 open(path, "wb").write(data.replace(value, bytes([value[0] ^ 1]) + value[1:]))
 ' "$bad"
 is "a damaged signature value: only od_fit_check() refuses" "accept -1" "$(package "$bad") $(od_check "$bad")"
+
+if [ -n "$bound" ]; then
+	is "od_fit_check() accepts the signed real FIT" 0 "$(od_check "$t/real.itb")"
+fi
 
 echo "# the pinned inputs of test-linux-fit-signatures.sh"
 

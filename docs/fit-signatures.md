@@ -75,10 +75,11 @@ Sign the unsigned FIT of #9 (`cannoli-612-unsigned.itb`) with the tools built fr
 
 ```
 tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb \
+  --system system-cannoli-base.sqfs \
   out/bootloader/work/main-a/tools KEY_DIR opendot-release-1 cannoli-612-unsigned.itb cannoli-612.itb
 ```
 
-- `--profile cannoli-612` also holds the FIT to the production profile ([section 3.1](#31-the-production-profile-cannoli-612)), before and after signing. `--image` and `--dtb` name the kernel and DTB it must carry. Without the profile the script signs any FIT that passes the rules below, as the tests need, and says so in its output. A key named `opendot-release-*` signs only with the profile. That rule goes by the name, so it stops a mistake, not someone who renames the key.
+- `--profile cannoli-612` also holds the FIT to the production profile ([section 3.1](#31-the-production-profile-cannoli-612)), before and after signing. `--image` and `--dtb` name the kernel and DTB it must carry, and `--system` the SquashFS that goes into `system_X` with it. All four files are copied first and checked as copies, and all of it must hold before the key is even read. Without the profile the script signs any FIT that passes the rules below, as the tests need, and says so in its output. A key named `opendot-release-*` signs only with the profile. That rule goes by the name, so it stops a mistake, not someone who renames the key.
 
 - It decrypts the key into a private temporary directory (`umask 077`, removed on exit; mkimage cannot read an encrypted key itself, since it passes the key path as the passphrase), reads the passphrase from `PASS_FILE` or asks.
 - It refuses an output that exists, a FIT that is already signed, a configuration name with `@` (U-Boot refuses them), a configuration without a kernel or with any property other than `description`, `kernel`, `fdt`, `ramdisk` and `loadables`, an image without a SHA-256 hash, a key that is not RSA-4096 and a key that does not match its certificate.
@@ -97,7 +98,7 @@ tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-a
 
 ### 3.1 The production profile cannoli-612
 
-`tools/check-cannoli-fit.sh [--signed KEY_NAME] FIT IMAGE DTB` holds a FIT to the layout that #9 builds. The sources are #9 at `b5a6c70`: `buildroot/board/cannoli/cannoli-612.its`, `tools/check_boot_a.py` and `docs/boot-a-check.md`. #9 is not merged, so the script carries its own copy of the names and addresses; a change there must be made here too.
+`tools/check-cannoli-fit.sh [--signed KEY_NAME] FIT IMAGE DTB SYSTEM` holds a FIT to the layout that #9 builds. The sources are #9 at `b5a6c70`: `buildroot/board/cannoli/cannoli-612.its`, `tools/check_boot_a.py` and `docs/boot-a-check.md`. #9 is not merged, so the script carries its own copy of the names and addresses; a change there must be made here too.
 
 | What | Required | Source |
 |---|---|---|
@@ -108,7 +109,11 @@ tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-a
 | images | exactly `kernel-1` (arm64 Linux, uncompressed, load and entry `0x40200000`) and `fdt-1` (arm64, uncompressed, load `0x46000000`), each with one SHA-256 hash | the same |
 | kernel and DTB | `data` is byte for byte the given `--image` and `--dtb`, and the hash is theirs | `check_boot_a.py --image --dtb` |
 | target | the kernel is an arm64 `Image`; the DTB's `compatible` is exactly `amazon,cannoli`, `mediatek,mt8519` | `post-image.sh` |
+| slot policy | the kernel's `/etc/opendot/system.manifest` is format 1 with `slot-policy uboot`; `stock-loader`, `unbound`, anything else or no manifest is refused | `b446564c`: `system-manifest.sh`, `docs/buildroot.md` "System binding" |
+| system | the manifest's `bytes` and `sha256` are those of the given SquashFS, compared as the whole text | the same |
 | with `--signed` | one `signature-1` per configuration: `sha256,rsa4096`, the key name, `sign-images` `kernel`, `fdt`, the expected `hashed-nodes`, a 512-byte value | `sign-fit.sh` |
+
+The two rows on the system follow `b446564c16cd6b520685d14bbb7c8e5fa4cb7bc1`, which is not merged either. Section 3.1.1 describes that check.
 
 Unknown nodes and properties are refused. Descriptions are not compared. All 15 names lead to the same kernel and DTB. Which name the stock loader asks for is not shown here.
 
@@ -124,6 +129,7 @@ Unknown nodes and properties are refused. Descriptions are not compared. All 15 
 | which kernel and DTB | byte for byte the given files | not checked: any that the signature covers | the same |
 | load and entry addresses, types | the fixed values | only as part of the signed nodes | used, as signed |
 | image hashes | SHA-256, of all images | of the images `default` uses | the same |
+| slot policy and system | in the kernel, against the given SquashFS | **not checked**, and nor is `system_X` | not checked |
 | signature | only its form; **not verified** | verified with the key in the control DTB (production build) | the same |
 
 `sign-fit.sh` adds the cryptographic check of all 15 configurations with `fit_check_sign`. `test-cannoli-fit.sh` shows the difference in both directions, with `od_fit_check()` as committed:
@@ -132,11 +138,39 @@ Unknown nodes and properties are refused. Descriptions are not compared. All 15 
 - A signed FIT with three configurations and another kernel: the package check refuses, E9 accepts.
 - A damaged signature value: the package check alone accepts, E9 refuses.
 
-So a FIT that was changed after signing, or that was signed without the profile by the same key, can still boot. Selection on the device is unchanged by this work; making E9 stricter would be a change to the boot path with its own review. Nor does a pass show that the stock loader or BL2 accepts the FIT, that the kernel boots, or that `system_*` matches.
+So a FIT that was changed after signing, or that was signed without the profile by the same key, can still boot. Selection on the device is unchanged by this work; making E9 stricter would be a change to the boot path with its own review. Nor does a pass show that the stock loader or BL2 accepts the FIT, that the kernel boots, or that the SquashFS written to `system_X` is the one that was checked.
+
+#### 3.1.1 Slot policy and system binding
+
+A FIT signature covers the kernel with its built-in initramfs and the DTB, not the system. Since `b446564c` the initramfs names the one system it starts, and says whether it was built for U-Boot's slots (`uboot`) or as the development build for the stock loader (`stock-loader`), which must never be signed for production. `tools/check-system-binding.py IMAGE SYSTEM.sqfs` reads that from the kernel that is about to be signed:
+
+1. The system must be SquashFS, a multiple of 4096 B, with the length its superblock gives, by the rules of `system-manifest.sh`.
+2. It finds the initramfs: a zstd frame followed, at the next multiple of 8, by its own length as a 64-bit number, which is how the kernel links it (`__initramfs_size`). There must be exactly one. The build's own `check-binding.sh` uses `System.map`, which the signer does not get.
+3. It unpacks it and reads the cpio archive strictly: no path twice, none with `.`, `..` or an empty part, nothing after the trailer, `/init` and the manifest regular files with one link, `/etc` and `/etc/opendot` directories.
+4. The manifest must be, byte for byte, the one computed from the given system with `slot-policy uboot`.
+
+It needs Python 3 and `libzstd.so.1`, both in the pinned build container's Ubuntu 24.04. If the library is missing it refuses. A kernel with another initramfs compression is refused too.
+
+Who checks what:
+
+| | Before signing | Stage 1, at each boot (`b446564c`) |
+|---|---|---|
+| `slot-policy` | must be `uboot` | obeys what it finds, also `stock-loader` |
+| system | the file given with `--system` | what it reads from `system_<slot>`, against the same manifest |
+| slot, trial flag, volume state | not known | checked |
+
+U-Boot and E9 check none of it: they start a signed FIT whatever its policy. A `stock-loader` FIT signed without the profile would boot; with `opendot,*` set by U-Boot, stage 1 applies the `uboot` rules there too.
+
+Limits:
+- The check reads the manifest, not what `/init` does with it. It stops a mistake (wrong build, wrong file, old kernel), not a builder who wants to deceive the signer.
+- It does not show that the system is good, or that it is what will be written to `system_X`. Whoever installs must write exactly the file whose SHA-256 the script prints as `system`.
+- An older kernel and system that match each other pass. There is no rollback protection.
+
+**Historical kernels.** The kernels of #9, #14 and #22 in section 6.1 were built before the manifest, so the production path refuses them, and there is no switch in `sign-fit.sh` to let them through. The tests sign them in general mode, with a throwaway key, and check the layout with `check-cannoli-fit.sh --historical-test`, which starts its output with `HISTORICAL TEST ONLY`.
 
 ### 3.2 Release flow
 
-Release flow (taken from WallView, below): CI builds the unsigned FIT, and Jakub signs exactly that file on the Mac, checking its SHA-256 against the CI run first. The signature says who released an image, not what CI built. Running a FIT on any unit is a separate, approved step outside this work (section 5).
+Release flow (taken from WallView, below): CI builds the unsigned FIT and the system, and Jakub signs exactly that FIT on the Mac, checking the SHA-256 of both against the CI run first, with that run's kernel, DTB and SquashFS as `--image`, `--dtb` and `--system`. The signature says who released an image, not what CI built. Running a FIT on any unit is a separate, approved step outside this work (section 5).
 
 ## 4. Keys
 
@@ -179,7 +213,7 @@ Nothing here applies to `echo1`.
 **Open before any deployment, on any unit.** Each of these needs its own evidence and review, and Jakub's approval where `CLAUDE.md` asks for it:
 - compatibility with firmware 8349 and its BL2, and behaviour after power cuts and other interruptions at every step, unverified;
 - protecting the running slot and the slot the record names as active: neither may be written;
-- verified FIT and `system_*` pairs: each signed FIT matches the rootfs of its slot;
+- verified FIT and `system_*` pairs: each signed FIT matches the rootfs of its slot (`sign-fit.sh` checks the pair as files before signing, not what is written to the slot);
 - the record invariant W1 ([section 5.3](mainline-uboot.md#53-the-slot-record-in-cache)), readback of every write, then trial and commit;
 - the production control DTB as built, with the fingerprint of the real release key;
 - the final 15-configuration FIT, built by CI from merged sources and signed with the release key (section 6.1 tests real payloads with a throwaway key only); E9 checks only its `default`;
@@ -216,7 +250,7 @@ It checks the build outputs too:
 
 CI then rebuilds without a key into the same `OUT_DIR` and requires that no `production/` and no signed file remain, and that `SHA256SUMS` is unchanged.
 
-`tools/test-cannoli-fit.sh OUT_DIR KEY_DIR KEY_NAME` runs after it on the same `OUT_DIR` (CI: `bootloader.yml`). It tests `sign-fit.sh` and the production profile with a synthetic kernel and DTB, so it needs no CI artifact. 151 cases:
+`tools/test-cannoli-fit.sh OUT_DIR KEY_DIR KEY_NAME [BOUND_DIR]` runs after it on the same `OUT_DIR` (CI: `bootloader.yml`). It tests `sign-fit.sh` and the production profile with a synthetic kernel, DTB and system, so it needs no CI artifact. 226 cases, and 6 more with `BOUND_DIR`:
 - **The limit**, the same number in `sign-fit.sh`, `check-cannoli-fit.sh` and `post-image.sh`. FIT sizes of this layout move in steps of 4 B:
 
   | Input | Signed | Result |
@@ -230,10 +264,12 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 
 - **The output:** every kind of existing OUT, one that appears while the script signs, and failures of `mkimage`, the copy, `sync` and `ln`, and the signals. After each refusal the input, the existing output and the directory listing must be unchanged and no temporary file left.
 - **The profile:** names, count, default, references, payloads, addresses, hashes, extra nodes and properties, wrong targets, and the arguments.
+- **The system binding:** the refusals of section 3.1.1 before signing, with the key not read and nothing written, among them `stock-loader`, `unbound`, no manifest, a damaged manifest, a swapped or changed system, and archives made to hide a second manifest.
 - **Package against boot:** the differences of section 3.1.
+- **Real builds, only with `BOUND_DIR`** (not in CI): the `uboot` and the `stock-loader` build of `b446564c`'s tree, made on the home server on 2026-12-19, in the local cache of section 6.1. The `uboot` kernel is signed with its own system and E9 accepts the result; the `stock-loader` kernel, and the `uboot` kernel with one byte of its system changed, are refused.
 - **The input cache** of section 6.1: what `verify` and `fetch` refuse, on a small manifest of its own.
 
-As a check of the test itself, nine deliberately broken copies of the scripts were run through it on 2026-12-19: no size check after signing, the limit one byte too low, `cp` instead of `ln`, the old signal handling, no profile check after signing, no comparison of the copy, and no check of the default, of the kernel reference and of the payloads. It failed on every one.
+As a check of the test itself, nine deliberately broken copies of the scripts were run through it on 2026-12-19: no size check after signing, the limit one byte too low, `cp` instead of `ln`, the old signal handling, no profile check after signing, no comparison of the copy, and no check of the default, of the kernel reference and of the payloads. It failed on every one. So it did on four broken copies of the binding check: the binding checked only after signing, `stock-loader` accepted, a second archive ignored, and the digest not compared.
 
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
@@ -252,6 +288,8 @@ As a check of the test itself, nine deliberately broken copies of the scripts we
 - No anti-rollback: an older image signed with the same key still boots.
 
 ### 6.1 The real Linux FIT with 15 configurations
+
+This is a historical test, outside the production path: its kernels carry no system manifest. They are signed in general mode with a throwaway key, and the test shows that `sign-fit.sh --profile cannoli-612` refuses each of them with the system of its own CI run (section 3.1.1).
 
 `tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR` runs after `test-fit-signatures.sh` on the same `OUT_DIR` with the same throwaway key. It uses the production control DTB (`production/u-boot-signed.dtb`), the host tools and the sandbox of that run, and the Linux kernels and DTBs that CI built.
 
@@ -275,7 +313,7 @@ PYTHON=venv/bin/python tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR opendo
 
 - `fetch` needs `gh`, the network and the artifacts, which GitHub keeps for 14 days. It refuses a directory inside the repository or one that exists, checks every digest, and leaves a read-only directory with the original zips, the files, `PROVENANCE` (run, commit, branch, dates, digest), `MANIFEST` and `SHA256SUMS`.
 - `verify` and the test need no network, no `gh` and no git history. After the artifacts expire the test therefore repeats from a saved `INPUTS_DIR`, and only from one: without it, new runs and new pins are needed.
-- The saved copy is on the home server in `~/.local/share/opendot-fit-inputs/linux/`, private, not in the repository and not backed up elsewhere. Next to it are the pinned U-Boot sources, the test container image and `pylibfdt`; `replay.sh REPO WORK [CPU]` there repeats the build and all three tests with `--network none`, on one CPU, with a new throwaway key. It holds public inputs only, no keys.
+- The saved copy is on the home server in `~/.local/share/opendot-fit-inputs/linux/`, private, not in the repository and not backed up elsewhere. Next to it are the two builds for `BOUND_DIR` (`bound/`), the pinned U-Boot sources, the test container image and `pylibfdt`; `replay.sh REPO WORK [CPU]` there repeats the build and all three tests with `--network none`, on one CPU, with a new throwaway key. It holds public inputs only, no keys.
 - `PYTHON` needs `pylibfdt` (used: 1.7.2.post2) for #9's checker.
 - CI does not run this test, because it must not depend on artifacts that expire. CI lints it, and covers `verify`, the refusals of `fetch`, the profile and the limit through `test-cannoli-fit.sh`. The download itself is not covered by CI.
 
@@ -324,9 +362,10 @@ Three controls show that the edits themselves are not the cause: the same DTB or
 
 **Local runs** (2026-12-19, home server, x86-64 container, throwaway keys, `u-boot.bin` again `ca32e53b…`):
 - before the production profile, on two cores: `test-fit-signatures.sh` 48 of 48, this test 246 of 246. With DTBs that carry no key 168 of the 246 failed, and swapped inputs were refused;
-- with it, from the saved inputs, on one CPU and with `--network none`: this test 250 of 250, `test-cannoli-fit.sh` 151 of 151.
+- with it, from the saved inputs, on one CPU and with `--network none`: this test 250 of 250, `test-cannoli-fit.sh` 151 of 151;
+- with the system binding, the same way: this test 253 of 253, `test-cannoli-fit.sh` 232 of 232 with `BOUND_DIR`.
 
-**Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` matches the FIT; the exact kernel that will come from merging #9 and #22.
+**Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` on a device matches the FIT; the exact kernel that will come from merging #9 and #22.
 
 ## 7. Taken from WallView, and what differs
 

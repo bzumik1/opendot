@@ -5,6 +5,8 @@ usage() {
 	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR" >&2
 	echo "OUT_DIR and KEY_DIR/KEY_NAME are those of a finished tools/test-fit-signatures.sh run with a throwaway key;" >&2
 	echo "INPUTS_DIR is made by tools/linux-fit-inputs.sh fetch; nothing here needs the network." >&2
+	echo "These kernels are from before the system manifest: they are signed here as tests only, without the production" >&2
+	echo "profile of tools/sign-fit.sh, which must refuse them." >&2
 	echo "PYTHON names a python3 with pylibfdt, for the FIT checker of PR #9; without pylibfdt those checks fail." >&2
 	echo "docs/fit-signatures.md, section 6.1, says where the inputs come from." >&2
 	exit 2
@@ -119,14 +121,14 @@ is "packing the payload of #9 again with mkimage 2026.10 gives the FIT its CI bu
 stage main "$inputs/pr22/$IMAGE" "$inputs/pr22/$DTB"
 unsigned=$t/main/$FIT
 
-sign() {
-	"$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$4/$IMAGE" --dtb "$4/$DTB" \
-		"$tools" "$1" "$name" "$2" "$3" >"$3.log" 2>&1 || fail "sign-fit.sh $3 failed: $(cat "$3.log")"
+historical_sign() {
+	"$repo/tools/check-cannoli-fit.sh" --historical-test "$2" "$4/$IMAGE" "$4/$DTB" >"$3.log" 2>&1 &&
+		"$repo/tools/sign-fit.sh" "$tools" "$1" "$name" "$2" "$3" >>"$3.log" 2>&1 || fail "signing $3 failed: $(cat "$3.log")"
 }
 signed=$t/signed.itb
-sign "$keydir" "$unsigned" "$signed" "$inputs/pr22"
-sign "$keys/foreign" "$unsigned" "$t/foreign.itb" "$inputs/pr22"
-sign "$keydir" "$inputs/pr9/$FIT" "$t/signed9.itb" "$inputs/pr9"
+historical_sign "$keydir" "$unsigned" "$signed" "$inputs/pr22"
+historical_sign "$keys/foreign" "$unsigned" "$t/foreign.itb" "$inputs/pr22"
+historical_sign "$keydir" "$inputs/pr9/$FIT" "$t/signed9.itb" "$inputs/pr9"
 for f in "$unsigned" "$signed" "$t/signed9.itb"; do
 	echo "# $(sha "$f")  $(size "$f") B  ${f#"$t"/}"
 done
@@ -146,16 +148,36 @@ fi
 
 for f in "$signed pr22" "$t/signed9.itb pr9"; do
 	set -- $f
-	if "$repo/tools/check-cannoli-fit.sh" --signed "$name" "$1" "$inputs/$2/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
-		ok "check-cannoli-fit.sh accepts ${1##*/} with the Image and the DTB of $2"
+	if "$repo/tools/check-cannoli-fit.sh" --historical-test --signed "$name" "$1" "$inputs/$2/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
+		ok "check-cannoli-fit.sh --historical-test accepts ${1##*/} with the Image and the DTB of $2"
 	else
-		not_ok "check-cannoli-fit.sh accepts ${1##*/} with the Image and the DTB of $2" "$(cat "$t/check-cannoli-fit.log")"
+		not_ok "check-cannoli-fit.sh --historical-test accepts ${1##*/} with the Image and the DTB of $2" "$(cat "$t/check-cannoli-fit.log")"
 	fi
-	if "$repo/tools/check-cannoli-fit.sh" --signed "$name" "$1" "$inputs/pr14/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
-		not_ok "check-cannoli-fit.sh refuses ${1##*/} with the Image of pr14"
+	if "$repo/tools/check-cannoli-fit.sh" --historical-test --signed "$name" "$1" "$inputs/pr14/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
+		not_ok "check-cannoli-fit.sh --historical-test refuses ${1##*/} with the Image of pr14"
 	else
-		ok "check-cannoli-fit.sh refuses ${1##*/} with the Image of pr14"
+		ok "check-cannoli-fit.sh --historical-test refuses ${1##*/} with the Image of pr14"
 	fi
+done
+
+echo "# the production path refuses these kernels, each with the system of its own CI run"
+
+stage historical14 "$inputs/pr14/$IMAGE" "$inputs/pr14/$DTB"
+for f in "pr9 $inputs/pr9/$FIT" "pr14 $t/historical14/$FIT" "pr22 $unsigned"; do
+	set -- $f
+	python3 -I -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z, open(sys.argv[2], "wb") as f:
+    f.write(z.read("system-cannoli-base.sqfs"))
+' "$inputs/zip/$1.zip" "$t/system-$1.sqfs"
+	if "$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$inputs/$1/$IMAGE" --dtb "$inputs/$1/$DTB" --system "$t/system-$1.sqfs" \
+		"$tools" "$keydir" "$name" "$2" "$t/production-$1.itb" >"$t/production-$1.log" 2>&1 ||
+		[ -e "$t/production-$1.itb" ] || ! grep -q "the kernel has no system manifest" "$t/production-$1.log"; then
+		not_ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no system manifest" "$(cat "$t/production-$1.log")"
+	else
+		ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no system manifest"
+	fi
+	rm -f "$t/system-$1.sqfs"
 done
 
 if "$PYTHON" -c 'import libfdt' 2>/dev/null; then
@@ -402,8 +424,7 @@ else
 fi
 if [ -f "$t/synthetic-max/$FIT" ]; then
 	over=$((limit + $(size "$signed") - $(size "$unsigned")))
-	if "$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$t/synthetic-max/$IMAGE" --dtb "$t/synthetic-max/$DTB" \
-		"$tools" "$keydir" "$name" "$t/synthetic-max/$FIT" "$t/synthetic-max-signed.itb" >"$t/synthetic-max-sign.log" 2>&1 ||
+	if "$repo/tools/sign-fit.sh" "$tools" "$keydir" "$name" "$t/synthetic-max/$FIT" "$t/synthetic-max-signed.itb" >"$t/synthetic-max-sign.log" 2>&1 ||
 		[ -e "$t/synthetic-max-signed.itb" ] ||
 		! grep -q "the signed FIT is $over B, over the $limit B" "$t/synthetic-max-sign.log"; then
 		not_ok "synthetic: sign-fit.sh refuses the FIT of $limit B, which is $over B once signed" "$(cat "$t/synthetic-max-sign.log")"
@@ -416,7 +437,7 @@ echo "# reproducibility"
 
 stage again "$inputs/pr22/$IMAGE" "$inputs/pr22/$DTB"
 is "packing again gives identical bytes" "$(sha "$unsigned")" "$(sha "$t/again/$FIT")"
-sign "$keydir" "$t/again/$FIT" "$t/signed-again.itb" "$inputs/pr22"
+historical_sign "$keydir" "$t/again/$FIT" "$t/signed-again.itb" "$inputs/pr22"
 is "signing again gives identical bytes" "$(sha "$signed")" "$(sha "$t/signed-again.itb")"
 for f in "$unsigned" "$signed"; do
 	cp "$f" "$t/one.itb"
