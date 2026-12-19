@@ -13,7 +13,7 @@ TESTS=0
 CASES=0
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/wifi-recover-test.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+trap 'for f in "$WORK"/case-*/runner; do [ -e "$f" ] && kill -CONT "$(cat "$f")" 2> /dev/null; done; rm -rf "$WORK"' EXIT
 
 stubs() {
 	mkdir -p "$WORK/bin" "$WORK/realbin"
@@ -39,16 +39,32 @@ echo "ip \$*" >> "\$T/calls"
 [ -e "\$T/ip_hang" ] && exec $REAL_SLEEP 60
 case "\$*" in
 "-4 addr show dev wlan0") [ -e "\$T/ipv4" ] && echo "    inet 192.0.2.10/24 brd 192.0.2.255 scope global wlan0" ;;
-"link set wlan0 down") printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n' > "\$T/proc/net/route" ;;
-"link set wlan0 up")
+"link set wlan0 down" | "link set wlan0 up")
+	hook=\$T/hook_\$4
+	n=\$(grep -c "^ip link set wlan0 \$4" "\$T/calls")
+	if [ -e "\$hook" ]; then . "\$hook"; else . "\$T/../link_\$4"; fi
+	;;
+esac
+exit 0
+EOF
+	cat > "$WORK/link_down" << 'EOF'
+if [ "$(cat "$T/sys/wlan0/flags")" = 0x1003 ]; then
+	cat "$T/wpa/state" > "$T/state_before_down"
+	echo 0x1002 > "$T/sys/wlan0/flags"
+	echo INTERFACE_DISABLED > "$T/wpa/state"
+	printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n' > "$T/proc/net/route"
+fi
+EOF
+	cat > "$WORK/link_up" << EOF
+if [ "\$(cat "\$T/sys/wlan0/flags")" = 0x1002 ]; then
+	echo 0x1003 > "\$T/sys/wlan0/flags"
+	cat "\$T/state_before_down" > "\$T/wpa/state"
 	if [ -e "\$T/ap_back" ]; then
 		echo COMPLETED > "\$T/wpa/state"
 		printf '00:11:22:33:44:55\t2412\t-50\t[WPA2-PSK-CCMP][ESS]\t%s\n' "$SSID" > "\$T/wpa/scan"
 		echo "\$(cut -d. -f1 "\$T/proc/uptime")" > "\$T/associated_at"
 	fi
-	;;
-esac
-exit 0
+fi
 EOF
 	cat > "$WORK/bin/wpa_supplicant" << 'EOF'
 #!/bin/sh
@@ -93,6 +109,7 @@ EOF
 	cat > "$WORK/bin/sleep" << 'EOF'
 #!/bin/sh
 case "$1" in *.*) ;; *) echo "sleep $1" >> "$T/calls" ;; esac
+[ "$1" = 2 ] && [ -e "$T/hook_window" ] && . "$T/hook_window"
 exit 0
 EOF
 	for cmd in reboot halt poweroff udhcpc rmmod modprobe; do
@@ -110,6 +127,8 @@ setup() {
 	rm -rf "$T"
 	mkdir -p "$T/run" "$T/proc/net" "$T/proc/1" "$T/proc/100" "$T/proc/200" "$T/wpa" "$T/sys/wlan0"
 	export T
+	echo 0x1003 > "$T/sys/wlan0/flags"
+	echo 3 > "$T/sys/wlan0/ifindex"
 	echo opendot-watchdo > "$T/proc/1/comm"
 	printf 'ELF...opendot-watchdogd: network lost for %%d s, rebooting once...' > "$T/proc/1/exe"
 	echo wpa_supplicant > "$T/proc/100/comm"
@@ -172,6 +191,38 @@ at() {
 	run_step "$WORK/bin"
 }
 
+hook() {
+	printf '%s\n' "$2" > "$T/hook_$1"
+}
+
+link() {
+	cat "$T/sys/wlan0/flags"
+}
+
+someone_takes_link_down() {
+	sh "$WORK/link_down"
+}
+
+ups() {
+	count '^ip link set wlan0 up'
+}
+
+to_first_cycle() {
+	setup
+	at 600
+	scans_stuck
+	run_until 615 900
+}
+
+runner_reports() {
+	kill -CONT "$(cat "$T/runner")"
+	rm "$T/runner"
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ -n "$(find "$T/run" -name 'call.*.rc')" ] && return 0
+		"$REAL_SLEEP" 0.2
+	done
+}
+
 run_until() {
 	from=$1
 	to=$2
@@ -218,7 +269,7 @@ common_checks() {
 	check "no configuration written by wpa_cli" "$(grep -cE 'wpa_cli (save_config|set_network|add_network|remove_network|reconfigure|enable_network|disable_network)' "$T/calls")" 0
 	check "logs carry no SSID" "$(cat "$T/run/recover.log" "$T/kmsg" 2> /dev/null | grep -c -e "$SSID" -e "$OTHER" -e "$ABSENT")" 0
 	check "logs carry no address" "$(cat "$T/run/recover.log" "$T/kmsg" 2> /dev/null | grep -cE '([0-9a-f]{2}:){5}|192\.0\.2\.')" 0
-	check "no temporary files left" "$(find "$T/run" -name 'call.*' -o -name 'act.out' | wc -l | tr -d ' ')" 0
+	check "no temporary files left" "$(find "$T/run" -name 'call.*' -o -name 'act.out' -o -name 'link-restore*' | wc -l | tr -d ' ')" 0
 }
 
 stubs
@@ -480,6 +531,257 @@ for _ in 1 2 3 4; do
 	s=$((s + 15))
 done
 check "at most six restarts per boot" "$(count '^wpa_supplicant ')" 6
+common_checks
+
+LATE='echo $PPID > "$T/runner"; kill -STOP $PPID; exec '$REAL_SLEEP' 60'
+
+for failures in 1 2; do
+	CASE=link-up-fails-$failures
+	to_first_cycle
+	hook up "[ \$n -le $failures ] && exit 1; . \"\$T/../link_up\""
+	at 915
+	check "link is up again" "$(link)" 0x1003
+	check "up attempts" "$(ups)" $((failures + 1))
+	check "pause between attempts" "$(count '^sleep 1$')" "$failures"
+	check "failed attempts logged" "$(logged 'link up attempt . of 3 failed (exit 1)')" "$failures"
+	check "success logged" "$(logged "link up on attempt $((failures + 1))")" 1
+	check "reassociated" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli reassociate$')" 1
+	run_until 930 1200
+	check "no class stopped" "$(logged 'state stopped')" 0
+	common_checks
+done
+
+CASE=link-up-fails-beyond-the-cycle
+to_first_cycle
+hook up '[ $n -le 5 ] && exit 1; . "$T/../link_up"'
+at 915
+check "three attempts in the cycle" "$(ups)" 3
+check "link still down" "$(link)" 0x1002
+at 930
+check "one attempt per later check" "$(ups)" 4
+run_until 945 1200 15
+check "link is up again" "$(link)" 0x1003
+check "no attempt after success" "$(ups)" 6
+common_checks
+
+CASE=link-up-never-works
+to_first_cycle
+hook up 'exit 1'
+run_until 915 2400 15
+check "attempts stay bounded" "$(ups)" 10
+check "one link down" "$(count '^ip link set wlan0 down')" 1
+check "end logged" "$(logged 'link restore ended after 120 s; wlan0 is down, left to the watchdog')" 1
+check "then treated as stopped" "$(tail -n 1 "$T/run/recover.log" | grep -c 'state stopped (wpa_state INTERFACE_DISABLED')" 1
+common_checks
+
+CASE=link-up-reports-failure-but-works
+to_first_cycle
+hook up '. "$T/../link_up"; exit 1'
+at 915
+check "the effect counts" "$(link) $(ups)" "0x1003 1"
+common_checks
+
+CASE=link-taken-down-after-our-up
+to_first_cycle
+hook up '. "$T/../link_up"; . "$T/../link_down"'
+run_until 915 1500 15
+check "never raised again" "$(link) $(ups)" "0x1002 1"
+check "logged" "$(logged 'changed by someone else, left alone')" 1
+common_checks
+
+CASE=link-already-down-before-the-cycle
+to_first_cycle
+echo 0x1002 > "$T/sys/wlan0/flags"
+run_until 915 1500
+check "not touched" "$(link) $(count '^ip link')" "0x1002 0"
+check "logged" "$(logged 'wlan0 is down before the cycle; left alone')" 2
+common_checks
+
+CASE=link-down-refused
+to_first_cycle
+hook down 'exit 1'
+at 915
+check "no up" "$(link) $(ups)" "0x1003 0"
+check "logged" "$(logged 'link down failed (exit 1); wlan0 is up, left alone')" 1
+common_checks
+
+CASE=link-down-refused-while-someone-else-takes-it-down
+to_first_cycle
+hook down '. "$T/../link_down"; exit 1'
+run_until 915 1500 15
+check "left down" "$(link) $(ups)" "0x1002 0"
+common_checks
+
+CASE=link-down-killed-after-its-effect
+to_first_cycle
+hook down '. "$T/../link_down"; kill -9 $$'
+at 915
+check "restored" "$(link) $(ups)" "0x1003 1"
+common_checks
+
+CALL_SECONDS=2
+
+CASE=link-down-times-out-after-its-effect
+to_first_cycle
+hook down '. "$T/../link_down"; exec '"$REAL_SLEEP"' 60'
+at 915
+check "restored" "$(link) $(ups)" "0x1003 1"
+check "timeout logged" "$(logged 'timeout after 2 s: ip link set')" 1
+check "effect logged" "$(logged 'link down took effect despite exit 124')" 1
+common_checks
+
+CASE=link-down-times-out-without-effect
+to_first_cycle
+hook down 'exec '"$REAL_SLEEP"' 60'
+at 915
+check "no up" "$(link) $(ups)" "0x1003 0"
+someone_takes_link_down
+run_until 930 990 15
+check "a later external down is respected" "$(link) $(ups)" "0x1002 0"
+common_checks
+
+CASE=link-down-takes-effect-late
+to_first_cycle
+hook down "$LATE"
+at 915
+check "still up and watched" "$(link) $(ups) $(logged 'watched for a late effect')" "0x1003 0 1"
+run_until 930 1260 15
+check "no second cycle meanwhile" "$(count '^ip link set wlan0 down') $(logged 'earlier link down is unfinished')" "1 1"
+someone_takes_link_down
+runner_reports
+at 1275
+check "restored after the late down" "$(link) $(ups)" "0x1003 1"
+check "logged" "$(logged 'the link down took effect late')" 1
+common_checks
+
+CASE=link-down-never-lands-after-timeout
+to_first_cycle
+hook down "$LATE"
+at 915
+runner_reports
+at 930
+check "ownership dropped" "$(logged 'no late effect of the link down')" 1
+someone_takes_link_down
+run_until 945 1200 15
+check "a later external down is respected" "$(link) $(ups)" "0x1002 0"
+common_checks
+
+CASE=link-up-times-out
+to_first_cycle
+hook up '[ $n -gt 1 ] || exec '"$REAL_SLEEP"' 60; . "$T/../link_up"'
+at 915
+check "second attempt restores" "$(link) $(ups)" "0x1003 2"
+check "timeout logged" "$(logged 'link up attempt 1 of 3 failed (exit 124)')" 1
+common_checks
+
+CASE=link-up-stuck-in-the-kernel
+to_first_cycle
+hook up "[ \$n -gt 1 ] || { $LATE; }; . \"\$T/../link_up\""
+at 915
+check "no calls piled up behind a stuck one" "$(link) $(ups)" "0x1002 1"
+at 930
+check "restored at the next check" "$(link) $(ups)" "0x1003 2"
+common_checks
+
+CALL_SECONDS=10
+
+CASE=terminated-in-the-window
+to_first_cycle
+hook window 'kill -TERM $PPID'
+at 915
+check "exit status" "$?" 143
+check "restored before stopping" "$(link) $(ups) $(logged 'link restored; stopping')" "0x1003 1 1"
+check "nothing else sent" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli')" 0
+common_checks
+
+CASE=killed-in-the-window
+to_first_cycle
+hook window 'kill -9 $PPID'
+at 915 2> /dev/null
+check "link left down by the kill" "$(link) $(ups)" "0x1002 0"
+rm -f "$T/hook_window" "$T/run/act.out"
+at 930
+check "the next instance restores it" "$(link) $(ups)" "0x1003 1"
+check "and reassociates" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli reassociate$')" 1
+check "the killed cycle is counted" "$(grep -c '^cycles=1$' "$T/run/recover.state")" 1
+run_until 945 1200 15
+check "spacing to the next cycle kept" "$(count '^ip link set wlan0 down')" 1
+at 1215
+at 1230
+check "next cycle after the due restart" "$(count '^ip link set wlan0 down')" 2
+common_checks
+
+CASE=two-instances
+to_first_cycle
+someone_takes_link_down
+mkdir -p "$T/proc/500"
+printf '/bin/sh\000/usr/sbin/opendot-wifi-recover\000run\000' > "$T/proc/500/cmdline"
+echo "500 3 915 -" > "$T/run/link-restore"
+at 930
+check "left to the living owner" "$(link) $(ups)" "0x1002 0"
+rm -rf "$T/proc/500"
+at 945
+check "taken over from a dead owner" "$(link) $(ups)" "0x1003 1"
+common_checks
+
+CASE=stale-or-broken-link-record
+for record in "500 3 100 -" "500 4 910 -" "500 3" "x 3 910 -" ""; do
+	to_first_cycle
+	someone_takes_link_down
+	echo "$record" > "$T/run/link-restore"
+	at 915
+	at 930
+	check "left down with record '$record'" "$(link) $(ups)" "0x1002 0"
+	check "record '$record' removed" "$(find "$T/run" -name 'link-restore*')" ""
+	common_checks
+done
+
+CASE=interface-replaced-in-the-window
+to_first_cycle
+hook window 'echo 4 > "$T/sys/wlan0/ifindex"'
+run_until 915 1170 15
+check "the new interface is not raised" "$(link) $(ups)" "0x1002 0"
+check "logged" "$(logged 'wlan0 is replaced or gone; left alone')" 1
+common_checks
+
+CASE=raised-by-someone-else-in-the-window
+to_first_cycle
+hook window '. "$T/../link_up"'
+at 915
+check "no second up" "$(link) $(ups)" "0x1003 0"
+common_checks
+
+CASE=s41wifi-starts-in-the-window
+to_first_cycle
+mkdir -p "$T/proc/400"
+printf '/bin/sh\000/etc/init.d/S41wifi\000start\000' > "$T/proc/400/cmdline"
+hook window 'echo 400 > "$T/run/connect.pid"'
+run_until 915 1170 15
+check "left to S41wifi" "$(ups) $(logged 'the link is left to it')" "0 1"
+common_checks
+
+CASE=supplicant-stopped-in-the-window
+to_first_cycle
+hook window 'rm -rf "$T/proc/100"'
+run_until 915 1170 15
+check "left down" "$(link) $(ups)" "0x1002 0"
+common_checks
+
+CASE=hold-in-the-window
+to_first_cycle
+hook window 'touch "$T/run/recover-hold"'
+at 915
+check "own down is undone" "$(link) $(ups)" "0x1003 1"
+check "nothing else sent" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli reassociate$')" 0
+check "logged" "$(logged 'hold: not reassociating')" 1
+common_checks
+
+CASE=networks-disabled-in-the-window
+to_first_cycle
+hook window "printf '1\\t%s\\tany\\t[DISABLED]\\n' $SSID > \"\$T/wpa/networks\""
+run_until 915 1500
+check "own down is undone" "$(link) $(ups)" "0x1003 1"
+check "disabled networks are respected" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -cE '^wpa_cli (reassociate|scan)$')" 0
 common_checks
 
 CASE=diag-redacted

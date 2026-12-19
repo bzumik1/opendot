@@ -17,6 +17,7 @@ CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
 LOG=$RUN/recover.log
 HOLD=$RUN/recover-hold
+LINK_RESTORE=$RUN/link-restore
 WATCHDOG_MARKER="network lost for"
 
 CHECK_SECONDS=15
@@ -38,8 +39,16 @@ DHCP_SPACING=1800
 STOP_WAIT_SECONDS=10
 START_ATTEMPTS=3
 START_SECONDS=5
+UP_ATTEMPTS=3
+SETTLE_SECONDS=2
+RESTORE_SECONDS=120
+PENDING_SECONDS=600
 
 STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls"
+
+terminated=0
+pending=
+settle=0
 
 if sleep 0.1 2> /dev/null; then
 	TICK=0.1
@@ -64,15 +73,23 @@ bounded() {
 	("$@" > "$base.out" 2> /dev/null &
 		echo $! > "$base.pid"
 		wait $!
-		echo $? > "$base.rc") > /dev/null 2>&1 &
+		result=$?
+		[ -e "$base.pid" ] && echo "$result" > "$base.rc") > /dev/null 2>&1 &
 	runner=$!
 	started=$(date +%s)
-	while [ ! -e "$base.rc" ]; do
+	while [ ! -s "$base.rc" ]; do
 		if [ $(($(date +%s) - started)) -ge "$limit" ]; then
 			child=$(cat "$base.pid" 2> /dev/null)
 			[ -n "$child" ] && kill -9 "$child" 2> /dev/null
-			kill -9 "$runner" 2> /dev/null
 			log "timeout after $limit s: $1 ${2:-} ${3:-}"
+			if [ "$settle" -gt 0 ]; then
+				started=$(date +%s)
+				while [ ! -s "$base.rc" ] && [ $(($(date +%s) - started)) -lt "$settle" ]; do
+					sleep "$TICK"
+				done
+				[ -s "$base.rc" ] || { pending=${base##*/}; return 124; }
+			fi
+			kill -9 "$runner" 2> /dev/null
 			rm -f "$base.out" "$base.pid" "$base.rc"
 			return 124
 		fi
@@ -209,12 +226,16 @@ save_state() {
 }
 
 act() {
-	what=$1
-	shift
 	if held; then
-		log "hold: would $what"
+		log "hold: would $1"
 		return 0
 	fi
+	perform "$@"
+}
+
+perform() {
+	what=$1
+	shift
 	"$@" > "$RUN/act.out" 2>&1
 	result=$(head -n 1 "$RUN/act.out")
 	rm -f "$RUN/act.out"
@@ -235,11 +256,190 @@ reassociate() {
 	wpa reassociate | head -n 1
 }
 
+link_set() {
+	pending=
+	settle=$SETTLE_SECONDS
+	bounded "$CALL_SECONDS" ip link set "$IFACE" "$1"
+	link_rc=$?
+	settle=0
+	return "$link_rc"
+}
+
+link_index() {
+	cat "$SYSNET/$IFACE/ifindex" 2> /dev/null
+}
+
+link_state() {
+	[ -n "$index" ] && [ "$(link_index)" = "$index" ] || { echo "replaced or gone"; return 0; }
+	case "$(cat "$SYSNET/$IFACE/flags" 2> /dev/null)" in
+	0x*[13579bdfBDF]) echo up ;;
+	0x*[02468aceACE]) echo down ;;
+	*) echo unreadable ;;
+	esac
+}
+
+abandon_call() {
+	rm -f "$RUN/$1.pid" "$RUN/$1.out" "$RUN/$1.rc"
+}
+
+own_link_down() {
+	echo "$$ $index $1 $2" > "$LINK_RESTORE.new" && mv "$LINK_RESTORE.new" "$LINK_RESTORE"
+}
+
+disown_link_down() {
+	rm -f "$LINK_RESTORE" "$LINK_RESTORE.new"
+}
+
+catch_signals() {
+	trap 'terminated=1' TERM INT HUP
+}
+
+release_signals() {
+	trap - TERM INT HUP
+}
+
+leave_if_terminated() {
+	[ "$terminated" = 0 ] || exit 143
+}
+
+restore_link() {
+	up_attempt=1
+	while :; do
+		found=$(link_state)
+		case "$found" in
+		up) disown_link_down; return 0 ;;
+		down) ;;
+		*) disown_link_down; echo "$IFACE is $found; left alone"; return 1 ;;
+		esac
+		if connect_running; then
+			disown_link_down
+			echo "S41wifi is connecting; the link is left to it"
+			return 1
+		fi
+		if ! pid_of "$WPA_PID" wpa_supplicant > /dev/null; then
+			disown_link_down
+			echo "wpa_supplicant was stopped; the link is left down"
+			return 1
+		fi
+		link_set up
+		found=$(link_state)
+		if [ "$found" = up ]; then
+			disown_link_down
+			[ -z "$pending" ] || abandon_call "$pending"
+			[ "$up_attempt" = 1 ] || log "link up on attempt $up_attempt"
+			return 0
+		fi
+		if [ "$link_rc" = 0 ]; then
+			disown_link_down
+			echo "link is $found after a successful up; changed by someone else, left alone"
+			return 1
+		fi
+		log "link up attempt $up_attempt of $1 failed (exit $link_rc)"
+		if [ -n "$pending" ]; then
+			kill -9 "$runner" 2> /dev/null
+			abandon_call "$pending"
+			echo "link up failed and is still running; retried at the next check"
+			return 1
+		fi
+		[ "$up_attempt" -lt "$1" ] || { echo "link up failed; retried at the next check"; return 1; }
+		up_attempt=$((up_attempt + 1))
+		sleep 1
+	done
+}
+
+restore_and_reassociate() {
+	restore_link "$1" || return 1
+	if [ "$terminated" = 1 ]; then
+		echo "link restored; stopping"
+	elif held; then
+		echo "link restored; hold: not reassociating"
+	elif networks_all_disabled; then
+		echo "link restored; every network is disabled, not reassociating"
+	else
+		reassociate
+	fi
+}
+
+lower_link() {
+	index=$(link_index)
+	found=$(link_state)
+	[ "$found" = up ] || { echo "$IFACE is $found before the cycle; left alone"; return 1; }
+	own_link_down "$(uptime_now)" - || { disown_link_down; echo "the link down cannot be recorded; not cycling"; return 1; }
+	link_set down && return 0
+	found=$(link_state)
+	if [ "$link_rc" != 124 ] && [ "$link_rc" -lt 128 ]; then
+		disown_link_down
+		echo "link down failed (exit $link_rc); $IFACE is $found, left alone"
+		return 1
+	fi
+	if [ "$found" = down ]; then
+		[ -z "$pending" ] || abandon_call "$pending"
+		log "link down took effect despite exit $link_rc"
+		return 0
+	fi
+	if [ "$found" = up ] && [ -n "$pending" ]; then
+		own_link_down "$(uptime_now)" "$pending"
+		echo "link down failed and is still running; watched for a late effect"
+		return 1
+	fi
+	[ -z "$pending" ] || abandon_call "$pending"
+	disown_link_down
+	echo "link down failed (exit $link_rc); $IFACE is $found"
+	return 1
+}
+
 cycle_link() {
-	bounded "$CALL_SECONDS" ip link set "$IFACE" down || { echo "link down failed"; return 1; }
-	sleep 2
-	bounded "$CALL_SECONDS" ip link set "$IFACE" up || { echo "link up failed"; return 1; }
-	wpa reassociate | head -n 1
+	[ ! -e "$LINK_RESTORE" ] || { echo "an earlier link down is unfinished; not cycling"; return 1; }
+	connect_running && { echo "S41wifi is connecting; not cycling"; return 1; }
+	catch_signals
+	if lower_link; then
+		sleep 2
+		restore_and_reassociate "$UP_ATTEMPTS"
+	fi
+	release_signals
+}
+
+resume_link_restore() {
+	[ -e "$LINK_RESTORE" ] || return 0
+	owner=
+	read -r owner index since call < "$LINK_RESTORE"
+	case "$owner:$index:$since:$call" in
+	*[!0-9:]*:* | :* | *::* | *:)
+		disown_link_down
+		log "unreadable link record dropped"
+		return 0
+		;;
+	esac
+	if [ "$owner" != "$$" ] && grep -q opendot-wifi-recover "$PROC/$owner/cmdline" 2> /dev/null; then
+		return 1
+	fi
+	age=$((now - since))
+	if [ "$call" != - ]; then
+		found=$(link_state)
+		if [ "$found" = up ] && [ ! -s "$RUN/$call.rc" ] && [ "$age" -lt "$PENDING_SECONDS" ]; then
+			return 0
+		fi
+		found=$(link_state)
+		abandon_call "$call"
+		if [ "$found" != down ]; then
+			disown_link_down
+			log "no late effect of the link down after $age s; $IFACE is $found"
+			return 0
+		fi
+		own_link_down "$now" -
+		log "the link down took effect late"
+	elif [ "$age" -ge "$RESTORE_SECONDS" ]; then
+		found=$(link_state)
+		disown_link_down
+		log "link restore ended after $age s; $IFACE is $found, left to the watchdog"
+		return 0
+	fi
+	catch_signals
+	perform "restoring $IFACE after an unfinished link cycle" restore_and_reassociate 1
+	release_signals
+	save_state
+	leave_if_terminated
+	return 1
 }
 
 restart_blocker() {
@@ -424,8 +624,9 @@ disassociated_step() {
 		return 0
 	elif [ "$now" -ge "$next_cycle" ] && [ "$cycles" -lt "$EPISODE_CYCLES" ]; then
 		cycles=$((cycles + 1))
-		act "$1 for $t s, cycling $IFACE down and up ($cycles of $EPISODE_CYCLES)" cycle_link
 		next_cycle=$((now + CYCLE_SPACING))
+		save_state
+		act "$1 for $t s, cycling $IFACE down and up ($cycles of $EPISODE_CYCLES)" cycle_link
 	elif [ "$now" -ge "$next_reassociate" ] && [ "$1" != no-aps ]; then
 		act "$1 for $t s, reassociating" reassociate
 		next_reassociate=$((now + REASSOCIATE_SPACING))
@@ -446,6 +647,7 @@ step() {
 			log "watchdog with AP-independent feeding (PR #22) not found; observing only"
 		fi
 	fi
+	resume_link_restore || return 0
 	if connect_running; then
 		note_class starting
 		save_state
@@ -475,6 +677,7 @@ step() {
 		disassociated_step "$c"
 	fi
 	save_state
+	leave_if_terminated
 }
 
 redact() {
@@ -492,6 +695,7 @@ diag() {
 	echo "--- recover state"
 	cat "$STATE" 2> /dev/null
 	[ -e "$HOLD" ] && echo "hold file present"
+	[ -e "$LINK_RESTORE" ] && echo "link restore unfinished"
 	echo "--- daemons"
 	for d in "$WPA_PID wpa_supplicant" "$DHCP_PID udhcpc"; do
 		set -- $d
