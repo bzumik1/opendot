@@ -47,3 +47,16 @@ All nine groups passed in four separate invocations of run-net.sh. All used init
 | reset | 284 guest resets with small fixtures and 12 with full-size images, 18 repairs and 4 cases with one unreadable copy |
 
 These runs used a synthetic flash model, including its simulated torn writes. Counts of specific repair paths may differ between runs. Neither this lab nor a confirmed simulated trial replaces the physical cold boots, power cuts, watchdog fallback and Home Assistant update cycles required by [issue 21](https://github.com/bzumik1/opendot/issues/21).
+
+## Default and HTTPS images after the playback shutdown change
+
+The [current output health build](player-loop.md#output-failure-and-shutdown) at `5ae3b9e` produced two system images. The default profile and HTTPS profile are labelled old and new only for the test. They share the same source revision. To test switching profiles under one key, the packaging step signed both FITs again with one fresh disposable key in tmpfs. The packaging tools verified all 15 configurations of each. The hashes below identify this second signing run.
+
+| Profile | System bytes | System SHA-256 | FIT SHA-256 |
+| --- | ---: | --- | --- |
+| Default | 6647808 | `c35b1f2d44644b46ef7ba7049aacbed39c97605294005a07d39e6a616d8affd1` | `fe37060c5b190f7287a17a9c4d138b5f9fe50e08f8120a757bbb22bcb1d7b3ee` |
+| HTTPS | 7131136 | `0b02bb2ca97681f0e0a765191c30b4a44fd1536f75cc0c5ee5c6d24ac5be5e6a` | `51b9f98e92b1f707b1522b4bfbd57ae5c423517b646be980d105b785c9216f76` |
+
+The previous supervised guest and C oracle were reused. The guest init hash matched the replay at `2be3e80`. The update and boot control sources were unchanged. In QEMU with only loopback, the real group transferred three successive pairs for each target slot and each starting profile, 12 installs in total. All four simulated trials accepted a test confirmation and retained the selected build on a subsequent simulated boot.
+
+The points group tested 56 interruptions and observed four record repairs. All 16 cases with a torn system and all 18 cases with a torn FIT left the target unmarked. It includes a smaller filler package to force changes to the target volumes. The checks reject any marked slot with a torn or mixed pair, a wrong build ID, changed unrelated volumes or different layout copies. The C selector must agree with the record decision. These tests exercise the updater against synthetic NAND. They do not execute either board kernel, verify a physical watchdog reset or demonstrate production bootloader key enforcement.
