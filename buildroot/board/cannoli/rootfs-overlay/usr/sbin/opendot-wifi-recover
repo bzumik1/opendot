@@ -8,6 +8,7 @@ PROC=${OPENDOT_PROC:-/proc}
 SYSNET=${OPENDOT_SYSNET:-/sys/class/net}
 KMSG=${OPENDOT_KMSG:-/dev/kmsg}
 KILL=${OPENDOT_KILL:-kill}
+CALL_SECONDS=${OPENDOT_WIFI_CALL_SECONDS:-10}
 
 RUN_CONF=$RUN/wpa_supplicant.conf
 WPA_PID=$RUN/wpa_supplicant.pid
@@ -16,24 +17,34 @@ CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
 LOG=$RUN/recover.log
 HOLD=$RUN/recover-hold
+WATCHDOG_MARKER="network lost for"
 
 CHECK_SECONDS=15
 SCAN_AFTER=60
+SCAN_SPACING=60
 REASSOCIATE_AFTER=120
-LINK_CYCLE_AFTER=300
+REASSOCIATE_SPACING=300
+CYCLE_AFTER=300
+CYCLE_SPACING=300
+EPISODE_CYCLES=12
 RESTART_AFTER=600
-RESTART_SPACING=1800
+RESTART_SPACING=900
 EPISODE_RESTARTS=3
 BOOT_RESTARTS=6
+STUCK_BUSY_REPLIES=2
 RENEW_AFTER=60
 REBIND_AFTER=180
 DHCP_SPACING=1800
 STOP_WAIT_SECONDS=10
+START_ATTEMPTS=3
+START_SECONDS=5
 
-if command -v timeout > /dev/null 2>&1; then
-	BOUNDED="timeout 10"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls"
+
+if sleep 0.1 2> /dev/null; then
+	TICK=0.1
 else
-	BOUNDED=
+	TICK=1
 fi
 
 uptime_now() {
@@ -45,8 +56,36 @@ log() {
 	echo "$(uptime_now) $*" >> "$LOG"
 }
 
+bounded() {
+	limit=$1
+	shift
+	calls=$((calls + 1))
+	base=$RUN/call.$$.$calls
+	("$@" > "$base.out" 2> /dev/null &
+		echo $! > "$base.pid"
+		wait $!
+		echo $? > "$base.rc") > /dev/null 2>&1 &
+	runner=$!
+	started=$(date +%s)
+	while [ ! -e "$base.rc" ]; do
+		if [ $(($(date +%s) - started)) -ge "$limit" ]; then
+			child=$(cat "$base.pid" 2> /dev/null)
+			[ -n "$child" ] && kill -9 "$child" 2> /dev/null
+			kill -9 "$runner" 2> /dev/null
+			log "timeout after $limit s: $1 ${2:-} ${3:-}"
+			rm -f "$base.out" "$base.pid" "$base.rc"
+			return 124
+		fi
+		sleep "$TICK"
+	done
+	rc=$(cat "$base.rc")
+	cat "$base.out"
+	rm -f "$base.out" "$base.pid" "$base.rc"
+	return "${rc:-1}"
+}
+
 wpa() {
-	$BOUNDED wpa_cli -p "$CTRL" -i "$IFACE" "$@" 2> /dev/null
+	bounded "$CALL_SECONDS" wpa_cli -p "$CTRL" -i "$IFACE" "$@"
 }
 
 pid_of() {
@@ -66,6 +105,15 @@ held() {
 	[ -e "$HOLD" ]
 }
 
+watchdog_tolerates_outages() {
+	for d in "$PROC"/[0-9]*; do
+		case "$(cat "$d/comm" 2> /dev/null)" in
+		opendot-watchdo*) grep -q "$WATCHDOG_MARKER" "$d/exe" 2> /dev/null && return 0 ;;
+		esac
+	done
+	return 1
+}
+
 default_gateway() {
 	awk -v iface="$IFACE" '$1 == iface && $2 == "00000000" { print $3; found = 1; exit } END { exit !found }' "$PROC/net/route" 2> /dev/null
 }
@@ -76,13 +124,13 @@ hex_to_ipv4() {
 }
 
 has_ipv4() {
-	ip -4 addr show dev "$IFACE" 2> /dev/null | grep -q 'inet '
+	bounded "$CALL_SECONDS" ip -4 addr show dev "$IFACE" | grep -q 'inet '
 }
 
 gateway_answers() {
 	command -v arping > /dev/null 2>&1 || return 0
 	gw=$(default_gateway) || return 1
-	arping -q -c 2 -w 3 -I "$IFACE" "$(hex_to_ipv4 "$gw")" > /dev/null 2>&1
+	bounded 6 arping -q -c 2 -w 3 -I "$IFACE" "$(hex_to_ipv4 "$gw")" > /dev/null
 }
 
 network_ok() {
@@ -105,25 +153,48 @@ configured_visible() {
 		END { exit !found }'
 }
 
+networks_all_disabled() {
+	wpa list_networks | awk -F '\t' 'NR > 1 && NF { n++; if ($4 ~ /\[DISABLED\]/) d++ } END { exit !(n > 0 && n == d) }'
+}
+
+file_ssids() {
+	awk '/^[[:space:]]*ssid="/ { s = $0; sub(/^[[:space:]]*ssid="/, "", s); sub(/"[[:space:]]*$/, "", s); print s }' "$RUN_CONF"
+}
+
+runtime_matches_file() {
+	listed=$(wpa list_networks | awk 'NR > 1 && NF')
+	[ "$(grep -c '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null)" = "$(printf '%s\n' "$listed" | awk 'NF' | wc -l | tr -d ' ')" ] || return 1
+	[ "$(grep -c '^[[:space:]]*disabled=1' "$RUN_CONF" 2> /dev/null)" = "$(printf '%s\n' "$listed" | grep -c '\[DISABLED\]')" ] || return 1
+	memory=$(printf '%s\n' "$listed" | awk -F '\t' '{ print $2 }')
+	file_ssids | while IFS= read -r s; do
+		printf '%s\n' "$memory" | grep -Fxq -- "$s" || exit 1
+	done
+}
+
 load_state() {
 	cls=
-	assoc=
 	act_since=-1
-	scan_done=0
-	reassociate_done=0
-	cycle_done=0
-	episode_restarts=0
+	next_scan=0
+	next_reassociate=0
+	next_cycle=0
+	cycles=0
 	next_restart=0
+	episode_restarts=0
 	boot_restarts=0
+	busy_replies=0
+	scan_reply=none
+	assoc=
 	lease_since=-1
 	renew_done=0
 	rebind_done=0
 	next_dhcp=0
 	daemons_missing=0
+	watchdog=
+	calls=0
 	[ -r "$STATE" ] || return 0
 	while IFS='=' read -r key value; do
-		case "$key" in
-		cls | assoc | act_since | scan_done | reassociate_done | cycle_done | episode_restarts | next_restart | boot_restarts | lease_since | renew_done | rebind_done | next_dhcp | daemons_missing)
+		case " $STATE_KEYS " in
+		*" $key "*)
 			case "$value" in *[!a-z0-9-]*) continue ;; esac
 			eval "$key=\$value"
 			;;
@@ -132,22 +203,9 @@ load_state() {
 }
 
 save_state() {
-	{
-		echo "cls=$cls"
-		echo "assoc=$assoc"
-		echo "act_since=$act_since"
-		echo "scan_done=$scan_done"
-		echo "reassociate_done=$reassociate_done"
-		echo "cycle_done=$cycle_done"
-		echo "episode_restarts=$episode_restarts"
-		echo "next_restart=$next_restart"
-		echo "boot_restarts=$boot_restarts"
-		echo "lease_since=$lease_since"
-		echo "renew_done=$renew_done"
-		echo "rebind_done=$rebind_done"
-		echo "next_dhcp=$next_dhcp"
-		echo "daemons_missing=$daemons_missing"
-	} > "$STATE.new" && mv "$STATE.new" "$STATE"
+	for key in $STATE_KEYS; do
+		eval "echo \"$key=\$$key\""
+	done > "$STATE.new" && mv "$STATE.new" "$STATE"
 }
 
 act() {
@@ -157,28 +215,54 @@ act() {
 		log "hold: would $what"
 		return 0
 	fi
-	result=$("$@" 2>&1 | head -1)
+	"$@" > "$RUN/act.out" 2>&1
+	result=$(head -n 1 "$RUN/act.out")
+	rm -f "$RUN/act.out"
 	log "$what: ${result:-done}"
 }
 
 request_scan() {
-	wpa scan
+	reply=$(wpa scan | head -n 1)
+	case "$reply" in
+	OK) scan_reply=ok busy_replies=0 ;;
+	FAIL-BUSY) scan_reply=busy busy_replies=$((busy_replies + 1)) ;;
+	*) scan_reply=fail ;;
+	esac
+	echo "${reply:-no reply}"
 }
 
 reassociate() {
-	wpa reassociate
+	wpa reassociate | head -n 1
 }
 
 cycle_link() {
-	ip link set "$IFACE" down || return 1
+	bounded "$CALL_SECONDS" ip link set "$IFACE" down || { echo "link down failed"; return 1; }
 	sleep 2
-	ip link set "$IFACE" up || return 1
-	wpa reassociate
+	bounded "$CALL_SECONDS" ip link set "$IFACE" up || { echo "link up failed"; return 1; }
+	wpa reassociate | head -n 1
+}
+
+restart_blocker() {
+	command -v wpa_supplicant > /dev/null 2>&1 || { echo "no wpa_supplicant binary"; return 0; }
+	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration"; return 0; }
+	[ "$1" = no-answer ] || runtime_matches_file || { echo "networks in memory differ from the runtime file (changed at run time)"; return 0; }
+	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { echo "wpa_supplicant is not running"; return 0; }
+	return 1
+}
+
+start_supplicant() {
+	attempt=1
+	while [ "$attempt" -le "$START_ATTEMPTS" ]; do
+		bounded "$START_SECONDS" wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" > /dev/null
+		sleep 1
+		pid_of "$WPA_PID" wpa_supplicant > /dev/null && { echo "started on attempt $attempt"; return 0; }
+		attempt=$((attempt + 1))
+	done
+	return 1
 }
 
 restart_supplicant() {
-	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration; not restarting"; return 1; }
-	pid=$(pid_of "$WPA_PID" wpa_supplicant) || { echo "wpa_supplicant is not running; not restarting"; return 1; }
+	pid=$(pid_of "$WPA_PID" wpa_supplicant) || { echo "wpa_supplicant is not running"; return 1; }
 	$KILL "$pid"
 	waited=0
 	while [ -d "$PROC/$pid" ] && [ "$waited" -lt "$STOP_WAIT_SECONDS" ]; do
@@ -186,11 +270,8 @@ restart_supplicant() {
 		waited=$((waited + 1))
 	done
 	[ -d "$PROC/$pid" ] && { echo "wpa_supplicant did not stop in $STOP_WAIT_SECONDS s; left alone"; return 1; }
-	for attempt in 1 2; do
-		wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" && { echo "restarted after $waited s"; return 0; }
-		[ "$attempt" = 1 ] && sleep 2
-	done
-	echo "wpa_supplicant did not start"
+	start_supplicant && return 0
+	echo "wpa_supplicant did not start in $START_ATTEMPTS attempts; the watchdog resets after its tolerance"
 	return 1
 }
 
@@ -204,24 +285,41 @@ signal_dhcp() {
 
 classify() {
 	state=$(wpa status | sed -n 's/^wpa_state=//p')
-	if [ -z "$state" ]; then
-		echo no-answer
-	elif [ "$state" = COMPLETED ]; then
-		echo associated
-	elif [ "$(scan_count)" = 0 ]; then
-		echo no-scan
-	elif configured_visible; then
-		echo no-association
-	else
-		echo ap-missing
-	fi
+	results=
+	case "$state" in
+	"") c=no-answer ;;
+	COMPLETED) c=associated ;;
+	INACTIVE | DISCONNECTED | INTERFACE_DISABLED) c=stopped ;;
+	*)
+		if networks_all_disabled; then
+			c=stopped
+		else
+			results=$(scan_count)
+			if [ "$results" != 0 ]; then
+				busy_replies=0
+				if configured_visible; then c=no-association; else c=ap-missing; fi
+			elif [ "$busy_replies" -ge "$STUCK_BUSY_REPLIES" ]; then
+				c=scan-stuck
+			elif [ "$scan_reply" = ok ]; then
+				c=no-aps
+			else
+				c=no-scan
+			fi
+		fi
+		;;
+	esac
 }
 
-reset_ladder() {
+reset_episode() {
 	act_since=-1
-	scan_done=0
-	reassociate_done=0
-	cycle_done=0
+	next_scan=0
+	next_reassociate=0
+	next_cycle=0
+	cycles=0
+	next_restart=0
+	episode_restarts=0
+	busy_replies=0
+	scan_reply=none
 }
 
 reset_dhcp() {
@@ -235,15 +333,13 @@ note_class() {
 	[ "$1" = "$cls" ] && return 0
 	case "$1" in
 	associated | starting | daemon-missing) log "state $1" ;;
-	*) log "state $1 (wpa_state ${state:-none}, scan results $(scan_count))" ;;
+	*) log "state $1 (wpa_state ${state:-none}, scan results ${results:-not read})" ;;
 	esac
 	cls=$1
 }
 
 associated_step() {
-	reset_ladder
-	episode_restarts=0
-	next_restart=0
+	reset_episode
 	if [ "$assoc" = 0 ]; then
 		act "renewing the lease after reassociation" signal_dhcp USR1
 		reset_dhcp
@@ -273,45 +369,83 @@ associated_step() {
 	fi
 }
 
-restart_due() {
+restart_allowed() {
+	case "$1" in scan-stuck | no-association | no-answer) ;; *) return 1 ;; esac
 	[ "$t" -ge "$RESTART_AFTER" ] && [ "$now" -ge "$next_restart" ] &&
 		[ "$episode_restarts" -lt "$EPISODE_RESTARTS" ] && [ "$boot_restarts" -lt "$BOOT_RESTARTS" ]
+}
+
+try_restart() {
+	blocker=$(restart_blocker "$1") && {
+		log "$1 for $t s, not restarting wpa_supplicant: $blocker"
+		next_restart=$((now + RESTART_SPACING))
+		return 0
+	}
+	if held; then
+		log "hold: would restart wpa_supplicant ($1 for $t s)"
+		next_restart=$((now + RESTART_SPACING))
+		return 0
+	fi
+	episode_restarts=$((episode_restarts + 1))
+	boot_restarts=$((boot_restarts + 1))
+	next_restart=$((now + RESTART_SPACING))
+	if restart_supplicant > "$RUN/act.out" 2>&1; then
+		log "$1 for $t s, restarted wpa_supplicant ($episode_restarts of $EPISODE_RESTARTS): $(head -n 1 "$RUN/act.out")"
+	else
+		log "$1 for $t s, wpa_supplicant restart failed: $(head -n 1 "$RUN/act.out")"
+		pid_of "$WPA_PID" wpa_supplicant > /dev/null || boot_restarts=$BOOT_RESTARTS
+	fi
+	rm -f "$RUN/act.out"
+	if [ "$episode_restarts" -ge "$EPISODE_RESTARTS" ] || [ "$boot_restarts" -ge "$BOOT_RESTARTS" ]; then
+		log "no further wpa_supplicant restarts in this episode; scans and link cycles continue"
+	fi
 }
 
 disassociated_step() {
 	assoc=0
 	reset_dhcp
-	if [ "$1" = ap-missing ]; then
-		reset_ladder
+	case "$1" in
+	ap-missing | stopped)
+		act_since=-1
+		next_scan=0
+		next_reassociate=0
+		next_cycle=0
 		return 0
-	fi
+		;;
+	esac
 	[ "$act_since" -lt 0 ] && act_since=$now
 	t=$((now - act_since))
-	if [ "$1" != no-answer ] && [ "$scan_done" = 0 ] && [ "$t" -ge "$SCAN_AFTER" ]; then
-		act "$1 for $t s, requesting a scan" request_scan
-		scan_done=1
-	elif [ "$1" != no-answer ] && [ "$reassociate_done" = 0 ] && [ "$t" -ge "$REASSOCIATE_AFTER" ]; then
+	[ "$next_scan" = 0 ] && next_scan=$((act_since + SCAN_AFTER))
+	[ "$next_reassociate" = 0 ] && next_reassociate=$((act_since + REASSOCIATE_AFTER))
+	[ "$next_cycle" = 0 ] && next_cycle=$((act_since + CYCLE_AFTER))
+	if restart_allowed "$1"; then
+		try_restart "$1"
+	elif [ "$1" = no-answer ]; then
+		return 0
+	elif [ "$now" -ge "$next_cycle" ] && [ "$cycles" -lt "$EPISODE_CYCLES" ]; then
+		cycles=$((cycles + 1))
+		act "$1 for $t s, cycling $IFACE down and up ($cycles of $EPISODE_CYCLES)" cycle_link
+		next_cycle=$((now + CYCLE_SPACING))
+	elif [ "$now" -ge "$next_reassociate" ] && [ "$1" != no-aps ]; then
 		act "$1 for $t s, reassociating" reassociate
-		reassociate_done=1
-	elif [ "$1" != no-answer ] && [ "$cycle_done" = 0 ] && [ "$t" -ge "$LINK_CYCLE_AFTER" ]; then
-		act "$1 for $t s, cycling $IFACE down and up" cycle_link
-		cycle_done=1
-	elif restart_due && held; then
-		log "hold: would restart wpa_supplicant ($1 for $t s)"
-		next_restart=$((now + RESTART_SPACING))
-	elif restart_due; then
-		episode_restarts=$((episode_restarts + 1))
-		boot_restarts=$((boot_restarts + 1))
-		next_restart=$((now + RESTART_SPACING * episode_restarts))
-		act "$1 for $t s, restarting wpa_supplicant ($episode_restarts of $EPISODE_RESTARTS)" restart_supplicant
-		[ "$episode_restarts" = "$EPISODE_RESTARTS" ] || [ "$boot_restarts" = "$BOOT_RESTARTS" ] &&
-			log "no further wpa_supplicant restarts in this episode; watching only"
+		next_reassociate=$((now + REASSOCIATE_SPACING))
+	elif [ "$1" != no-association ] && [ "$now" -ge "$next_scan" ]; then
+		act "$1 for $t s, requesting a scan" request_scan
+		next_scan=$((now + SCAN_SPACING))
 	fi
 }
 
 step() {
 	now=$(uptime_now)
 	load_state
+	if [ -z "$watchdog" ]; then
+		if watchdog_tolerates_outages; then
+			watchdog=ok
+		else
+			watchdog=missing
+			log "watchdog with AP-independent feeding (PR #22) not found; observing only"
+		fi
+	fi
 	if connect_running; then
 		note_class starting
 		save_state
@@ -325,11 +459,16 @@ step() {
 		return 0
 	fi
 	daemons_missing=0
-	c=$(classify)
+	classify
 	if [ -z "$assoc" ]; then
-		[ "$c" = associated ] && assoc=1 || assoc=0
+		if [ "$c" = associated ]; then assoc=1; else assoc=0; fi
 	fi
 	note_class "$c"
+	if [ "$watchdog" != ok ]; then
+		[ "$c" = associated ] && assoc=1
+		save_state
+		return 0
+	fi
 	if [ "$c" = associated ]; then
 		associated_step
 	else
@@ -349,6 +488,7 @@ redact() {
 diag() {
 	echo "uptime $(uptime_now)"
 	echo "boot_id $(cat "$PROC/sys/kernel/random/boot_id" 2> /dev/null)"
+	if watchdog_tolerates_outages; then echo "watchdog PR #22 marker present"; else echo "watchdog PR #22 marker missing"; fi
 	echo "--- recover state"
 	cat "$STATE" 2> /dev/null
 	[ -e "$HOLD" ] && echo "hold file present"
@@ -365,8 +505,9 @@ diag() {
 	grep "$IFACE" "$PROC/net/wireless" 2> /dev/null
 	echo "--- wpa_supplicant"
 	wpa status | grep -E '^(wpa_state|freq|key_mgmt|mode|pairwise_cipher)='
-	echo "networks: $(wpa list_networks | awk 'NR > 1' | wc -l | tr -d ' ')"
-	wpa list_networks | awk -F '\t' 'NR > 1 { print "network " $1 " flags " ($4 == "" ? "none" : $4) }'
+	echo "networks: $(wpa list_networks | awk 'NR > 1 && NF' | wc -l | tr -d ' ')"
+	wpa list_networks | awk -F '\t' 'NR > 1 && NF { print "network " $1 " flags " ($4 == "" ? "none" : $4) }'
+	if runtime_matches_file; then echo "networks in memory match the runtime file"; else echo "networks in memory differ from the runtime file"; fi
 	echo "scan results: $(scan_count)"
 	if configured_visible; then echo "configured network visible"; else echo "configured network not visible"; fi
 	echo "--- ip"
@@ -395,7 +536,7 @@ umask 077
 case "$1" in
 run) run ;;
 step) step ;;
-diag) diag ;;
+diag) calls=0; diag ;;
 redact) redact ;;
 *) echo "Usage: $0 {run|step|diag|redact}"; exit 1 ;;
 esac
