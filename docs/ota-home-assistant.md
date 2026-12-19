@@ -2,7 +2,7 @@
 
 Home Assistant starts an update or a rollback and shows its state. A separate controller process decides, using the `Controller` of `bootctl` ([bootctl.md](bootctl.md)). Part of roadmap issue #21.
 
-**Scope of this stage.** Every device is a simulator over regular files. There is no transport to an Echo, no image writer and no UBI backend, and the controller refuses to start without `--simulation`. Nothing here has run on an Echo, and no result below is a hardware test of #21.
+**Scope of this stage.** An install streams the real files of a build, the signed FIT and its SquashFS, from the controller to a separate device process over a local Unix socket. Every device is still a simulator over regular files: there is no transport to an Echo and no UBI backend, nothing opens a device node or a network listener, and the controller refuses to start without `--simulation`. Nothing here has run on an Echo, and no result below is a hardware test of #21.
 
 ## Parts
 
@@ -10,7 +10,8 @@ Home Assistant starts an update or a rollback and shows its state. A separate co
 |---|---|
 | `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
-| `ota-sim/` (`opendot-ota-sim`) | Test devices: `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
+| `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
+| `tools/approve-handover.sh` | Makes the manifest of approved builds and the store of their files from a handover run |
 | `tools/ha-ota-check.sh`, `.py` | The test with real Home Assistant Core |
 
 ## Decision: update entity plus services
@@ -27,12 +28,53 @@ The entity offers the registry's version whenever it differs from the running on
 A registered device (the entity) and a version listed for it in the controller's registry. Hashes, keys, addresses and paths come from the registry file, which Home Assistant cannot change. The socket path is fixed, `opendot_ota/control.sock` in the configuration directory; the config flow has no fields.
 
 ```
-opendot-ota-registry 1
-build VERSION FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256
+opendot-ota-registry 2
+build VERSION FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256
 device ID PUBLIC_KEY simulation:/SOCKET OFFER VERSION[,VERSION...]
 ```
 
 The socket has mode 0600. A request is one line and the answer one line of JSON: `status`, `result R`, `install R DEVICE VERSION`, `rollback R DEVICE`, `abandon R DEVICE JOB`, `allow-retry R DEVICE VERSION`. `R` is a request id of 32 lowercase hexadecimal digits. Repeating a request with the same id never starts it twice; the integration resends with the same id when an answer is lost.
+
+## Transfer of a build
+
+**Approved builds.** A `build` line binds one version to the length and SHA-256 of one FIT and of one SquashFS. The controller has these lines in its registry. The device has its own copy in `approved` (first line `opendot-ota-approved 1`, then the same `build` lines), written when the device is set up and never sent over the socket. A build is accepted only when all four values match one line of the device's own copy. A FIT may have at most 12,697,600 B and a system at most 131,088,384 B.
+
+**Files.** The controller reads only `builds/SYSTEM_SHA256.sqfs` and `builds/FIT_SHA256.itb` in its state directory. The names come from the registry. Links and files that are not regular are refused. Both files are read and compared with the registry in full before the device is contacted.
+
+| Step | Controller | Device |
+|---|---|---|
+| 1 | Checks both files. On a mismatch the job ends with `build_not_available` and the device is not touched | |
+| 2 | Writes to the journal that the transfer starts | |
+| 3 | `install BOOT_ID SLOT FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256` | Checks that it is the same boot and that the build is in its own `approved`, then runs `begin_update`. Only then it answers `ready` |
+| 4 | Sends the system | Empties the target's FIT, then its system. Writes the system and syncs it. A wrong length or hash ends here, before any byte of the FIT is written |
+| 5 | Sends the FIT and closes its side | Writes the FIT and syncs it. Data after the last byte are refused |
+| 6 | | Opens both files again and reads them in full. Takes the system that belongs to this FIT from `approved`, by the hash it has just read |
+| 7 | | `mark_installed`, then `ok SEQ` |
+| 8 | Orders the trial | |
+
+Any failure answers `refused WHY` and leaves the target not bootable. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
+
+**No repetition.** Once step 2 is written, the job never sends again. If the answer is lost, or the controller or the device dies, the job ends with `transfer_unknown`, also after a restart of the controller. No trial is ordered, even if the device did finish the install. The operator starts a new install, which begins from the start. Only messages without data (`statement`, `try`, `confirm`, `reboot`, `retained`) are still repeated; each is bound to a boot, a record or a nonce.
+
+**Files for volumes.** Each device directory has `volumes/` with four regular files named after the volumes measured in #22:
+
+| File | Volume | Capacity |
+|---|---|---|
+| `7-boot_a`, `8-boot_b` | UBI0 IDs 7 and 8 | 53 LEB of 258,048 B, of which a FIT may use 12,697,600 B |
+| `9-system_a`, `10-system_b` | UBI0 IDs 9 and 10 | 508 LEB = 131,088,384 B |
+
+The device refuses a `volumes` directory that is a link or lies in `/dev`, `/sys` or `/proc`.
+
+### What is modelled
+
+| Real here | Modelled |
+|---|---|
+| The FITs and the SquashFS of handover run `cb0f02df5336`, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
+| Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The device trusts only its `approved` |
+| SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
+| `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature of the FIT is **not** checked by the controller or the device |
+| | stage1, the kernel and the health of the booted system. The images never run; `good`, `unhealthy` or `crashing` is set per build in `behaviours` |
+| | The binding of a FIT to its system on the device. It comes from `approved`; the device does not unpack the FIT to read it |
 
 ## Approval is not evidence
 
@@ -82,9 +124,12 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Trial failed (unhealthy, crash, no confirmation) | `trial_failed`; the device falls back and the build is blocked on all devices (`build_failed`) until `allow_retry` |
 | Device silent before the trial | `device_silent` after the preparation limit; the build is not blocked |
 | Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
-| Answer lost between any two parts | The same request is asked again; one trial only |
+| Approved files missing, changed or swapped in the controller | `build_not_available`; the device is not contacted and the earlier build stays available for a rollback |
+| Transfer interrupted, or its answer lost | `transfer_unknown`; nothing is sent again, no trial |
+| Device refuses the build or its readback differs | `job_failed` in Home Assistant, `device_refused:WHY` in `last_error`; no trial |
+| Any other answer lost between two parts | The same question is asked again; one trial only |
 | Controller does not answer | `request_not_sent` or `outcome_unknown`, see above |
-| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job. A waiting call goes on if the controller is back within 30 s |
+| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job, unless its transfer had started (`transfer_unknown`). A waiting call goes on if the controller is back within 30 s |
 | Home Assistant restarted | The job goes on in the controller and is shown again. The waiting call is lost, its result is in `last_error` |
 | Request longer than 15 minutes | The call ends with `still_open`, the job goes on |
 | Committed build falls back later | `reverted`, and the build is blocked |
@@ -111,7 +156,16 @@ bin=$PWD/target/x86_64-unknown-linux-gnu/release
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim all
 ```
 
-The last argument is `checks` (states and errors), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
+The real files need a handover run (`export/`, `pair/` and `src-export/`) and the local image with `dumpimage` and zstd, whose ID is in the script:
+
+```
+tools/approve-handover.sh HANDOVER_RUN_DIR local/approved
+tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approved
+```
+
+`approve-handover.sh` checks that the export, the pair and the source are of one clean commit, checks both `SHA256SUMS`, compares the kernel in each FIT with the one of the pair, runs that commit's `check-system-binding.py` on it with the SquashFS, and checks the lengths. It does not check the RSA signatures.
+
+The last argument is otherwise `checks` (states and errors), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
 
 By hand, with the binaries above on the `PATH` (a new empty `lab`; `HA` is the configuration directory of a test Home Assistant with the integration copied to `HA/custom_components/`):
 
@@ -120,6 +174,7 @@ mkdir -m 700 state lab
 mkdir -p "$HA/opendot_ota"
 key=$(opendot-ota-controller init state)
 opendot-ota-sim create lab "$key" 1.1 one 1.0:good 1.1:good 1.2:unhealthy > state/registry
+mv lab/builds state/builds
 opendot-ota-sim run lab one 60000 &
 opendot-ota-controller serve state "$HA/opendot_ota/control.sock" --simulation
 ```
@@ -130,19 +185,32 @@ Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab`
 
 One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script):
 
-- 211 checks passed before the restart of Home Assistant and 19 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
+- 224 checks passed before the restart of Home Assistant and 19 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
 - They also cover a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
 - The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
-- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 38 s.
+- 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
 
-These rounds move small files between simulated slots. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
+The run `real` on the same day, with the files of handover run `cb0f02df5336` (two FITs of 11,295,758 B and one SquashFS of 6,606,848 B): 221 checks passed.
+
+- Installs and rollbacks into both slots. After each, the target holds the approved bytes, and the files of the active slot have the same hashes and modification times as before.
+- For each direction, the device and the controller killed with `SIGKILL` at five points: before the system, 3,000,000 B into it, before the FIT, 5,000,000 B into it, and before the readback. Each ends in `transfer_unknown`, with the active pair unchanged, nothing sent again and no trial.
+- A lost request and a lost answer, one byte changed while writing either part, a trial without its confirmation, and two FITs swapped in the controller.
+- Peak resident memory at the end of the run: 1,524 kB for the controller and 1,596 kB for the device.
+
+The Rust tests repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
+
+The 50 rounds move small files between simulated slots, and `real` moves real ones between regular files. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
 
 Home Assistant's own `analytics` and `marketplace` log errors in this container because it has no network. Its warnings about blocking calls come from the test script.
 
 ## Remaining limitations
 
-- **No real device.** The transport, the image writer and `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design. The simulator "installs" a build by writing its identity, so no image is transferred.
-- **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing, no signed release manifest and no replacement of a key.
+- **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design.
+- **Signature of the FIT.** Both FITs of the handover run are signed with a throwaway key whose public part was not kept, so the signatures cannot be checked again. The only evidence is the log of that run, made with a U-Boot sandbox and not the board.
+- **One system for two builds.** Both FITs belong to the same SquashFS. The boot record names a build by its system only, so it cannot tell these two apart; the FIT's hash in the signed statement and in the full readback does. No signed pair with a second system was available, so "the wrong system for this FIT" is tested with synthetic builds.
+- **Time limit of the answer.** The answer to a transfer, including the readback, must come within the link timeout (30 s). Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
+- **Old state.** The formats of the registry and the journal changed to version 2. Version 1 is refused and not converted; no device uses it.
+- **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing, no signed release manifest, no way to add an approved build to a device that is already set up and no replacement of a key.
 - **Recovery.** `confirm_recovery` and `adopt_running` are not reachable from Home Assistant. A device that runs its fallback refuses updates with `device_not_committed`.
 - **Place.** The controller must run on the same machine as Home Assistant, as the same user and with a shared configuration directory. It is not packaged as an add-on or a service, and where it finally runs is not decided.
 - **Unavailable entity.** `update.install` while the controller is down reports success to its caller, and only Repairs, the sensor and Home Assistant's log say that nothing was sent (see "When the controller does not answer"). A client that looks only at the answer of the call is misled.
