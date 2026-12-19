@@ -1947,6 +1947,7 @@ pub(crate) mod tests {
         client.send(EVENT_RESPONSE as u16, &event.into_bytes());
     }
 
+    #[cfg(feature = "simulated-voice-input")]
     pub(crate) fn end_run(client: &mut NoiseClient) {
         event(client, EVENT_RUN_END);
     }

@@ -201,6 +201,10 @@ impl Output {
         if !inner.failed {
             inner.failed = true;
             inner.wake();
+            drop(inner);
+            if let Some(observer) = self.observer.get() {
+                observer();
+            }
         }
     }
 
@@ -970,6 +974,20 @@ mod tests {
         sync(&mut client);
         let mut client = subscribed(addr, level(20, false));
         sync(&mut client);
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn the_panel_is_woken_once_even_if_the_volume_does_not_change() {
+        let output = Output::default();
+        let before = output.snapshot();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(output.observe(move || sender.send(()).unwrap()));
+        output.fail();
+        output.fail();
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(output.snapshot(), before);
     }
 
     #[test]

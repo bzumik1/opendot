@@ -101,7 +101,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
     finally:
         for agent in agents:
             await agent.kill()
-        history.cleanup()
+        await asyncio.to_thread(history.cleanup)
     log = "".join(core.Agent.log)
     check(key not in log and wrong_key not in log, "no key in the agent log")
     check(not any(text in log for text in announcer.SECRETS), "no source or message in the agent log")
