@@ -1,0 +1,43 @@
+# Notices for the ARM64 agent
+
+At `00353e9a` the Cannoli image installs the agent's third-party notices under `/usr/share/licenses/opendot-agent/` in both profiles. Keep this directory with the binary when copying it out of an image. For profile selection see [the HTTPS build](agent-image-https.md).
+
+| File | Contents |
+| --- | --- |
+| `crates.txt` | Package names, versions, declared licence expressions, Cargo.lock checksums, licence texts and additional attributions |
+| `COPYRIGHT-library.html` | Standard library copyright document from the Rust sysroot used for the build |
+| `licenses/*.txt` | Companion Rust distribution texts, including the LLVM and GCC exceptions |
+| `musl-COPYRIGHT` | musl 1.2.5 COPYRIGHT and the Arm and Sun notices for linked string and math objects. See [the upstream register](upstream.md). |
+
+## How the list is built
+
+The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. Only the local agent and peripherals packages are expected.
+
+The generator matches each registry package to the lockfile and reads its unpacked manifest and reviewed notice files. It relies on Cargo to verify the fetched package. The checksum printed in the text is the archive checksum from the lockfile. It does not authenticate a subsequently edited cache. Use trusted build inputs. Keep the Cargo log private because paths can identify the build machine.
+
+The curve25519-dalek acknowledgements include the Go Authors BSD terms and the Bas Westerbaan notice. The build requires the acknowledgements in both profiles. For ring the six files include both nested once_cell licences and the fiat licence. The generator also collects source copyright lines for ring, rustls-webpki and untrusted, including ring's assembly generators. A version change requires checking the reviewed files, source grants and holder lines again. The scanner handles single-line attributions. It cannot determine licence obligations automatically. The fiat licence refers to an AUTHORS file absent from the ring archive. No list from another release was substituted.
+
+The Rust toolchain contributes code outside Cargo's package list. Link maps for both profiles showed self-contained libc, libunwind and compiler builtins. The libc archive in the pinned ARM64 target reported 1.2.5. Review the toolchain notices and linked objects again on a Rust upgrade. A change to the set of Rust distribution texts requires reviewing the post-build checks and their fixtures.
+
+## Reproduction and limits
+
+Run `python3 -I -B tools/agent-notices-test.py` with Python 3.11 or later and `sh tools/test-agent-image-https.sh` before either image build. For an independent check use the Buildroot host's unsquashfs to extract the directory from each SquashFS. Compare the licence texts with the locked sources and the compiler sysroot. The build refuses missing required inputs and replaces stale files when switching profiles.
+
+| Measured on ARM64 builds | Default | HTTPS |
+| --- | ---: | ---: |
+| Registry packages for target | 23 | 31 |
+| Registry packages including build dependencies | 25 | 36 |
+| Complete crate licence files | 50 | 75 |
+| Notice text bytes in `crates.txt` | 292383 | 419696 |
+| SquashFS bytes | 6774784 | 7266304 |
+| Increase over the previous system in KiB | 124 | 132 |
+
+A separate negative test removed the curve25519-dalek acknowledgements from a copy of the verified sources. Both profiles refused the incomplete input and kept the previous output intact.
+
+The generator passed 76 tests. The post-build and profile suite passed 99 checks each under sh, dash and bash. ShellCheck passed at warning level. No GitHub workflow ran.
+
+The offline check used Buildroot 2026.02.3, Rust 1.100.0 and the ARM64 musl target. Each extracted directory contained 15 regular files, mode 0644. The crate text matched a second generation using sources unpacked from the original archives after checking all 36 archive hashes against Cargo.lock. Removing ring's nested fiat licence stopped generation and preserved the preceding output. A cached default rebuild after HTTPS produced the same notice bytes. The two profiles were also built in succession against the same incremental Buildroot tree. The two static agent executables matched their pre-notice counterparts.
+
+Both kernels accepted their own system and rejected the other profile and the stock loader policy. All 15 FIT configurations per profile passed verification with disposable test keys. The extracted HTTPS agent passed 159 checks with Home Assistant Core 2026.12.2 under ARM64 user emulation. Both images were signed again under a shared disposable key for the [supervised QEMU lab](ubi-current-results.md). Twelve alternating transfers and four trial confirmations passed on synthetic NAND. No device was written.
+
+These checks cover the agent and its build inputs. They do not clear a complete firmware distribution. The local packages have no licence declaration, and the rest of the system, corresponding sources, firmware terms and redistribution policy require separate review. The optional HTTPS workflow still skips uploads.

@@ -9,7 +9,7 @@ OPENDOT_LOCAL_DIR=/nonexistent OPENDOT_OUT="$PWD/out-default" tools/build-image.
 OPENDOT_LOCAL_DIR=/nonexistent OPENDOT_OUT="$PWD/out-https" OPENDOT_AGENT_HTTPS=1 tools/build-image.sh
 ```
 
-The feature uses Buildroot's target compiler, archiver and sysroot for ring. It provides [software playback](announcements.md). The supervisor passes no playback, microphone or CA options. The API key still controls network exposure. Importing a CA alone enables no service. The Image workflow defaults to the regular build. A manual run can select `agent_https` for a build without image or log artifact uploads. The workflow was checked locally only. Distribution of the optional binary still needs the applicable third-party notices.
+The feature uses Buildroot's target compiler, archiver and sysroot for ring. It provides [software playback](announcements.md). The supervisor passes no playback, microphone or CA options. The API key still controls network exposure. Importing a CA alone enables no service. The Image workflow defaults to the regular build. A manual run can select `agent_https` for a build without image or log artifact uploads. The workflow was checked locally only. Both profiles include [agent notices](agent-notices.md). Keep them with the executable.
 
 ## Trust across slots
 
