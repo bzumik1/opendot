@@ -17,6 +17,9 @@ spec = importlib.util.spec_from_file_location("ha_wake_word_check", pathlib.Path
 wake = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wake)
 chain, voice, api, check, say, LOG = wake.chain, wake.voice, wake.api, wake.check, wake.say, wake.LOG
+release_spec = importlib.util.spec_from_file_location("ring_release", pathlib.Path(__file__).with_name("ring_release.py"))
+ring_release = importlib.util.module_from_spec(release_spec)
+release_spec.loader.exec_module(ring_release)
 
 PAUSE = 0.5
 COMMAND = 1.5
@@ -33,6 +36,7 @@ RING = ("panel fail 5 1", "panel take 5")
 READY = "panel: ring ready 12 modules 255 x [0 0 20]"
 FRAMES = 12
 AGAIN = 3
+RELEASE_WAIT = 5
 MISSES = 60
 
 
@@ -205,6 +209,16 @@ def unlit(since):
     return not rings(since) or rings(since)[-1].startswith(("panel: ring released", "panel: ring not written", "panel: ring not verified"))
 
 
+async def released(since):
+    try:
+        async with asyncio.timeout(RELEASE_WAIT):
+            while ring_release.verdict(LOG, since, READY) == "waiting":
+                await asyncio.sleep(0.005)
+    except TimeoutError:
+        pass
+    check(ring_release.verdict(LOG, since, READY) == "released", "the ring is released after the run")
+
+
 async def accepted(bench, name, delay):
     say(f"-- {name}, the client answers after {delay} s")
     since, _, started, _ = await bench.command(name, delay)
@@ -214,7 +228,7 @@ async def accepted(bench, name, delay):
     at = [next(i for i, line in enumerate(lines) if text in line) for text in ("input: started at", " ready to speak", " streaming")]
     check(at[0] < at[1] and (not delay or at[1] < at[2]), "ready to speak comes after the start of the capture and does not wait for the client")
     await bench.finish()
-    check(rings(since)[-1].startswith("panel: ring released"), "the ring is released after the run")
+    await released(since)
 
 
 async def nothing_left(bench):
