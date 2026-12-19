@@ -28,6 +28,7 @@ const ALL: usize = usize::MAX;
 
 struct Rig {
     now: Arc<AtomicU64>,
+    switch_delay: Arc<AtomicU64>,
     microphones: Microphones,
     input: Input<Switch>,
     tap: Tap,
@@ -42,7 +43,12 @@ impl Rig {
         let now = Arc::new(AtomicU64::new(START_NS));
         let read = Arc::clone(&now);
         let clock: Clock = Arc::new(move || read.load(Ordering::SeqCst));
-        let microphones = Microphones::new(Arc::clone(&clock), seed);
+        let switch_delay = Arc::new(AtomicU64::new(0));
+        let switch_clock: Clock = {
+            let (now, delay) = (Arc::clone(&now), Arc::clone(&switch_delay));
+            Arc::new(move || now.fetch_add(delay.swap(0, Ordering::SeqCst), Ordering::SeqCst))
+        };
+        let microphones = Microphones::new(switch_clock, seed);
         let (input, tap) = Input::ul9(
             microphones.switch(),
             polarity,
@@ -53,6 +59,7 @@ impl Rig {
         .unwrap();
         Rig {
             now,
+            switch_delay,
             microphones,
             input,
             tap,
@@ -76,6 +83,16 @@ impl Rig {
             Ordering::SeqCst,
         );
         self.input.block_with(&block, captured, released)
+    }
+
+    fn step_with_slow_switch(&mut self, delay_ns: u64) -> (State, u64, bool) {
+        self.switch_delay.store(delay_ns, Ordering::SeqCst);
+        let mut called = false;
+        let state = self.step_with(|_| called = true);
+        let poll_started = self.microphones.timebase().ns(self.microphones.frame());
+        assert_eq!(self.switch_delay.load(Ordering::SeqCst), 0);
+        assert_eq!(self.now.load(Ordering::SeqCst), poll_started + delay_ns);
+        (state, poll_started, called)
     }
 
     fn step_cut(&mut self) -> State {
@@ -862,6 +879,59 @@ fn a_stall_that_ends_unread_loses_the_queue_too() {
     assert_eq!(drain(&mut session, &mut Vec::new()), Read::Lost);
     rig.run(HOLD / 2);
     assert!(rig.tap.start(ALL).is_none());
+}
+
+#[test]
+fn a_switch_state_older_than_the_limit_closes_an_idle_listener() {
+    for delay_ns in [100 * MS, 150 * MS] {
+        let mut rig = Rig::open(89);
+        rig.run(60_000);
+        assert_eq!(rig.input.state(), State::Open);
+        let (state, _, called) = rig.step_with_slow_switch(delay_ns);
+        assert_eq!(state, State::Closed(Reason::Clock));
+        assert!(!called);
+        assert!(rig.tap.start(ALL).is_none());
+        let closed = rig.microphones.frame();
+        assert!(rig.until(State::Open) - closed >= HOLD);
+        assert!(rig.tap.start(ALL).is_some());
+    }
+}
+
+#[test]
+fn a_switch_state_older_than_the_limit_loses_the_session_and_its_queue() {
+    for delay_ns in [100 * MS, 150 * MS] {
+        let mut rig = Rig::open(90);
+        let mut session = rig.tap.start(ALL).unwrap();
+        rig.run(60_000);
+        assert_eq!(rig.input.state(), State::Open);
+        assert_eq!(rig.tap.dropped(), 0);
+        let (state, _, called) = rig.step_with_slow_switch(delay_ns);
+        assert_eq!(state, State::Closed(Reason::Clock));
+        assert!(!called);
+        assert!(rig.tap.dropped() > 0);
+        assert_eq!(session.capture(), Capture::Lost);
+        let mut sent = Vec::new();
+        assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+        assert!(sent.is_empty());
+        assert!(rig.tap.start(ALL).is_none());
+        let closed = rig.microphones.frame();
+        assert!(rig.until(State::Open) - closed >= HOLD);
+        assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+        assert!(rig.tap.start(ALL).is_some());
+    }
+}
+
+#[test]
+fn a_start_is_refused_once_the_switch_poll_began_100_ms_ago() {
+    for (since_poll_ns, accepted) in [(100 * MS - 1, true), (100 * MS, false)] {
+        let mut rig = Rig::open(91);
+        let (state, poll_started, called) = rig.step_with_slow_switch(50 * MS);
+        assert_eq!(state, State::Open);
+        assert!(called);
+        rig.now
+            .store(poll_started + since_poll_ns, Ordering::SeqCst);
+        assert_eq!(rig.tap.start(ALL).is_some(), accepted, "{since_poll_ns}");
+    }
 }
 
 #[test]
