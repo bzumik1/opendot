@@ -133,4 +133,4 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component clippy
           rustup default 1.100.0
           cargo test --locked --manifest-path tools/player-loop/Cargo.toml
-          cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bin player-loop --test lab -- -D warnings
+          cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bins --test lab -- -D warnings
