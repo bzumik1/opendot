@@ -164,6 +164,7 @@ impl Link {
 
     fn expect_close(&mut self) -> io::Result<()> {
         if self.buffer.is_empty() && self.fill()? == 0 {
+            remaining(self.deadline)?;
             return Ok(());
         }
         Err(invalid("unexpected data after the disconnect"))

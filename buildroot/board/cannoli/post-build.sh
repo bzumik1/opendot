@@ -85,10 +85,18 @@ for f in "$RUST_LICENSES"/*.txt; do
 	install -T -m 0644 "$f" "$NOTICES/licenses/$(basename "$f")"
 done
 
-for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent; do
+for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent etc/init.d/S99opendot-boot; do
 	[ -x "$TARGET/$f" ] || { echo "post-build: $f is missing; the agent service needs it" >&2; exit 1; }
 done
 ls "$TARGET"/etc/init.d/S*syslogd > /dev/null 2>&1 || { echo "post-build: no syslogd start script" >&2; exit 1; }
+
+for script in "$TARGET"/etc/init.d/S??*; do
+	[ ! -f "$script" ] || last=$script
+done
+[ "$last" = "$TARGET/etc/init.d/S99opendot-boot" ] || {
+	echo "post-build: S99opendot-boot must run last" >&2
+	exit 1
+}
 
 needed=$(find "$TARGET" -type f -exec readelf -d {} + 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort -u)
 for lib in libstdc++ libgomp; do

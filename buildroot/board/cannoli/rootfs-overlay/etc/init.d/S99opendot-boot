@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+marker=/run/opendot-boot-completed
+case "${1:-}" in
+start)
+	umask 077
+	rm -f "$marker" "$marker.new"
+	cat /proc/sys/kernel/random/boot_id > "$marker.new"
+	mv "$marker.new" "$marker"
+	;;
+stop)
+	rm -f "$marker" "$marker.new"
+	;;
+*) exit 2 ;;
+esac

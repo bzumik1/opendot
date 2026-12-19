@@ -2,7 +2,7 @@
 
 `bootctl/` is a Rust library (`opendot-bootctl`) that decides and serializes every change Linux makes to the Design A slot record in `cache` (`docs/mainline-uboot.md` sections 5.3 to 5.7). It is the step "Linux cannot commit a record" of section 3.16.
 
-**Scope of this crate.** The library provides decision logic, a record codec and host stores in memory or regular files. The separate [UBI backend](../bootctl-ubi/) runs in a [synthetic NAND lab](ubi-current-results.md). The image service does not link a slot writer. Results on this page are host simulations. See [Simulation is not a power-cut test](#simulation-is-not-a-power-cut-test).
+**Scope of this crate.** The library provides decision logic, a record codec and host stores in memory or regular files. The separate [UBI backend](../bootctl-ubi/) runs in a [synthetic NAND lab](ubi-current-results.md). The image service does not link a slot writer. The results below come from host tests and a QEMU guest. See [Simulation is not a power-cut test](#simulation-is-not-a-power-cut-test).
 
 ## Modules
 
@@ -14,6 +14,7 @@
 | `chosen` | `/chosen` from OpenDot U-Boot (section 5.6) parsed from property bytes: slot, boot reason, trial, fail count, record `seq`. Absent `opendot,slot` means the stock loader; malformed or inconsistent properties are errors, never defaults |
 | `uboot` | A Rust model of `od_decide()` and `od_load_failed()`, used by the simulator. It is checked against the real C on every run of the tests, and again at every simulated restart (below) |
 | `txn` | The record transactions, with their preconditions |
+| `device` | Linux `DeviceLink` checks the current boot, probes the encrypted agent service and uses the supervisor socket |
 | `identity` | Which system runs: `/chosen`, the kernel's `boot_id` and what stage 1 verified, joined into a `RunningSystem` (see [Identity of the running system](#identity-of-the-running-system)) |
 | `confirm` | The device side of a signed remote confirmation, and its wire format (see [Remote confirmation](#remote-confirmation)) |
 | `control` | The remote side: orders, the answer to a device's statement, and the ledger of attempts (see [The controller](#the-controller-and-failed-builds)) |
@@ -79,7 +80,17 @@ Time is measured on `CLOCK_BOOTTIME` (`/proc/uptime`) and on `CLOCK_MONOTONIC`, 
 
 `settle_trial` sends it again, for an updater that died after the commit or got no answer. It writes nothing, and needs a trial boot whose record, in two equal copies, is the direct successor of the one at boot and names the running slot and build (`NotCommitted`, `RecordChangedSinceBoot`, `BuildMismatch`). After a crash between the copies `repair` comes first (`RecordsDiverge`). An updater that starts in a trial boot therefore calls `repair`, then `settle_trial`, and only on `NotCommitted` goes on with the trial. It must not take a failed or missing answer as a failed build before the next boot has shown which slot is committed.
 
-`SupervisorSocket` implements `SupervisorLink` for the exchange and for `settle_trial`. The socket alone cannot authorize a write. The simulator supplies the local probe. A device updater still needs its own implementation.
+`SupervisorSocket` implements `SupervisorLink` for the exchange and for `settle_trial`. The socket alone cannot authorize a write. The simulator supplies its own probe. Linux callers can use `DeviceLink` with the image service.
+
+### Device health before a write
+
+The final init script `S99opendot-boot` atomically publishes the current kernel boot ID in `/run/opendot-boot-completed` and removes it on stop. The image build checks the script is last in the start order. The marker shows that init reached that point. Buildroot's `rcS` can continue past a failed service, so the marker alone says nothing about the health of individual services.
+
+A Linux updater can call `DeviceLink::health(&running)` on its link to collect the initial `LocalHealth`. The same link provides the supervisor exchange and the mandatory final probe. Each local probe requires a single regular marker for this boot, runs [the encrypted service check](home-assistant.md#checking-the-local-encrypted-service) with a clean environment and a two-second helper budget, then rereads the running system identity and marker. A device without a provisioned API key cannot pass. This does not start an updater, expose a write interface, set `R` or change the watchdog policy. There is still no deployed caller.
+
+**ARM64 guest test.** Build `opendot-agent` and the `opendot-bootctl` integration test `device` for `aarch64-unknown-linux-musl` in release mode. In a disposable initramfs use `tools/agent-health-guest.sh` as `/init`, the test executable as `/test-device`, the agent as `/usr/bin/opendot-agent`, and the overlay's supervisor script and completion script at their image paths. Include BusyBox and its libraries, shell, core utilities, awk, grep, base64, mount, ifconfig and poweroff. Provide empty mount points for proc, sys, dev, tmp and run, and an empty `/etc/opendot`. Use a QEMU virt kernel with device tree, procfs, sysfs, tmpfs, IPv4 and Unix sockets, `-nic none`, the single kernel argument `opendot.health=1` alongside the console settings, and a host timeout. The test generates its own key and synthetic boot inputs. It uses only loopback, with a synthetic MAC file.
+
+The guest pauses the actual agent after the first supervisor request and before the reply. The test requires zero record changes, then resumes the agent and requires two writes and a successful settlement on retry. The record store is in memory and the watchdog replies are scripted. Both image profiles passed. Omitting the final local probe in a scratch build produced an incorrect commit and failed the test. This exercise counts as zero hardware trials and zero power cuts.
 
 **Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s, up to 900 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 

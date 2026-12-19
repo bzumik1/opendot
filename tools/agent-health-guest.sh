@@ -1,0 +1,121 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+set -eu
+[ "$$" = 1 ] || exit 2
+mount -t devtmpfs none /dev
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t tmpfs none /tmp
+mount -t tmpfs none /run
+exec >/dev/console 2>&1
+marker=$(tr -s '[:space:]' '\n' </proc/cmdline | grep '^opendot\.health' || :)
+[ "$marker" = opendot.health=1 ] || exit 2
+tr '\0' '\n' </proc/device-tree/compatible | grep -Fxq linux,dummy-virt || exit 2
+set -- /sys/class/net/*
+[ "$#" = 1 ] && [ "$1" = /sys/class/net/lo ] || exit 2
+[ -x /test-device ] && [ ! -e /etc/opendot/api.key ] || exit 2
+trap 'echo LAB-FAIL; poweroff -f' EXIT
+/bin/busybox ifconfig lo up
+mount -t tmpfs none /sys/class/net
+mkdir /sys/class/net/wlan0 /run/wifi /run/opendot
+mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 2 0 0 0 0 1)
+echo "$mac" >/sys/class/net/wlan0/address
+: >/run/wifi/address-set
+mount -t tmpfs none /sys/firmware/devicetree/base/chosen
+cd /proc/device-tree/chosen
+printf 'a\000' >opendot,slot
+printf 'trial\000' >opendot,boot-reason
+printf '\000\000\000\001' >opendot,trial
+printf '\000\000\000\000' >opendot,fail-count
+printf '\000\000\000\002' >opendot,record-seq
+printf '%032d' 1 >opendot,fit-sha256
+cd /
+id=$(cat /proc/sys/kernel/random/boot_id)
+printf 'format 1\nboot-id %s\nslot a\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" 1 >/etc/opendot/running-system
+cat >/run/opendot/supervisor <<EOF
+format 2
+boot-id $id
+slot a
+trial 1
+checked 0.00
+alive 1
+network 1
+feed 1
+keepalive ok
+keepalive-failures 0
+fed 0.00
+deadline 300
+confirmed 0.00
+commit-deadline 900
+committed never
+expired 0
+end
+EOF
+check() {
+    echo "LAB case $1"
+    OPENDOT_EXPECT="$2" /test-device --ignored --exact local_agent_health --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
+    grep -E 'LAB (health|trial)' /tmp/test
+    grep -q '1 passed' /tmp/test
+}
+s=/usr/sbin/opendot-agent-supervise
+b=/etc/init.d/S99opendot-boot
+key=/etc/opendot/api.key
+newkey() {
+    (umask 077; printf '%s %s\n' "$mac" "$(head -c 32 /dev/urandom|base64)" >"$key")
+}
+start() {
+    "$s" >/tmp/server 2>&1 &
+    pid=$!
+    for _ in $(seq 1 60); do
+        if "$s" ready; then return; fi
+        sleep 0.1
+    done
+    tail -8 /tmp/server
+    exit 1
+}
+check early boot
+"$b" start
+check missing agent
+start
+check plaintext agent
+"$s" stop
+wait "$pid"
+newkey
+start
+opendot-agent check
+"$s" probe
+check serving ok
+cp "$key" /tmp/key
+newkey
+check changed-key agent
+cp /tmp/key "$key"
+check restored ok
+agent=$(cat /run/opendot-agent.child)
+(
+    while [ ! -e /run/pause-agent ]; do sleep 0.02; done
+    kill -STOP "$agent"
+    while ! grep -q '^State:.*T ' "/proc/$agent/status"; do sleep 0.02; done
+    : >/run/paused
+    while [ ! -e /run/resume-agent ]; do sleep 0.02; done
+    kill -CONT "$agent"
+    : >/run/resumed
+) &
+pauser=$!
+check mid-commit trial
+wait "$pauser"
+kill -STOP "$agent"
+"$s" ready
+check stopped agent
+kill -CONT "$agent"
+check resumed ok
+echo '11111111-1111-1111-1111-111111111111' >/run/opendot-boot-completed
+check wrong-boot boot
+"$b" start
+check current-boot ok
+"$b" stop
+check shutdown boot
+"$s" stop
+wait "$pid"
+echo LAB-PASS
+trap - EXIT
+poweroff -f

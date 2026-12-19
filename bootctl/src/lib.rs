@@ -4,6 +4,8 @@ pub mod chosen;
 pub mod confirm;
 pub mod control;
 pub mod crc;
+#[cfg(target_os = "linux")]
+pub mod device;
 pub mod file;
 pub mod identity;
 #[cfg(target_os = "linux")]
@@ -21,6 +23,8 @@ pub mod uboot;
 pub use chosen::{BootInfo, BootReason, ChosenError};
 pub use confirm::{ConfirmError, Confirmer, RemoteConfirmation};
 pub use control::{ControlError, Controller, Ledger, Order, Reply};
+#[cfg(target_os = "linux")]
+pub use device::DeviceLink;
 pub use identity::{BuildIdentity, IdentityError, RunningSystem, SystemId};
 #[cfg(target_os = "linux")]
 pub use link::SupervisorSocket;

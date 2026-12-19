@@ -98,13 +98,25 @@ listens() {
 	return 1
 }
 
-show_ready() {
+ready() {
 	show_status && is_child_of "$running_child" "$pid" && is_agent "$running_child" && listens "$running_child" || return 1
+}
+
+show_ready() {
+	ready || return 1
 	if arguments "$running_child" | grep -Fxq -- --encryption-key-file; then
 		echo "encrypted"
 	else
 		echo "loopback"
 	fi
+}
+
+probe() {
+	ready || return 1
+	arguments "$running_child" | grep -Fxq -- --encryption-key-file || return 1
+	before=$pid:$running_child
+	"$AGENT" check || return 1
+	ready && [ "$pid:$running_child" = "$before" ]
 }
 
 finish() {
@@ -146,7 +158,8 @@ case "${1:-}" in
 stop) stop_supervisor; exit ;;
 status) show_status; exit ;;
 ready) show_ready; exit ;;
-*) echo "usage: $0 [stop|status|ready]" >&2; exit 2 ;;
+probe) probe; exit ;;
+*) echo "usage: $0 [stop|status|ready|probe]" >&2; exit 2 ;;
 esac
 
 read_pids

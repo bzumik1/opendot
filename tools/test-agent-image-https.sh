@@ -221,7 +221,7 @@ prepare_target() {
 		"$WORK/rustc.env" "$WORK/rustc.args" "$WORK/rustc.cwd" "$WORK/gen.args" "$WORK/gen.state"
 	mkdir -p "$WORK/target/usr/bin" "$WORK/target/sbin" "$WORK/target/usr/sbin" "$WORK/target/etc/init.d" \
 		"$WORK/target/etc/opendot" "$WORK/target/lib" "$WORK/target/usr/lib"
-	for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent etc/init.d/S01syslogd; do
+	for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent etc/init.d/S99opendot-boot etc/init.d/S01syslogd; do
 		printf '#!/bin/sh\n' > "$WORK/target/$f"
 		chmod 755 "$WORK/target/$f"
 	done
@@ -323,6 +323,18 @@ check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "STAGING_DIR is 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR=
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/cargo.args" ]' "opt-in with an empty STAGING_DIR stops before cargo"
+
+prepare_target
+KEEP_TARGET=1
+touch "$WORK/target/etc/init.d/S99z-later"
+post_default
+status=$?
+check 'status_nonzero && grep -q "S99opendot-boot must run last" "$WORK/post.out"' "the completion marker cannot precede a later service"
+rm "$WORK/target/etc/init.d/S99z-later" "$WORK/target/etc/init.d/S99opendot-boot"
+post_default
+status=$?
+check 'status_nonzero && grep -q "S99opendot-boot is missing" "$WORK/post.out"' "the completion script is required"
+KEEP_TARGET=
 
 NOTICE_DIR=usr/share/licenses/opendot-agent
 

@@ -7,6 +7,7 @@ To see the options compiled into a particular binary, use one of these commands.
 ```sh
 opendot-agent --help
 opendot-agent status --help
+opendot-agent check --help
 opendot-agent serve --help
 ```
 
@@ -92,6 +93,12 @@ tools/opendot-api-key.sh install-ram ~/.local/share/opendot/keys/echo1.key root@
 At the next OpenDot start, stage 1 copies `userdata`'s `opendot/api.key` (a regular file, not a link) to `/etc/opendot/api.key` with mode `0600` in the tmpfs overlay, as it does with TECHO5's Wi-Fi and SSH settings, and the service finds it. `post-build.sh` removes any `/etc/opendot/api.key` from the image, so an image never carries one. To revoke a key: delete `opendot/api.key` under TECHO5 (or `install` a new one), restart OpenDot, and re-enter the new key in Home Assistant; without a file the agent goes back to loopback only.
 
 Keep the key files on the trusted machine outside every repository and backup that is shared (`~/.local/share/opendot/keys/` is a suggestion, not a requirement).
+
+## Checking the local encrypted service
+
+`opendot-agent check` takes no options. It uses the MAC of `wlan0`, the default device name and the matching key from `/etc/opendot/api.key`. It connects only to the IPv4 loopback listener on port 6053. A fresh Noise exchange must return the expected server identity. The encrypted hello, ping, disconnect and connection close must all finish within a single 1.5 s network deadline. Exit status 0 means success, 1 means the check failed, and 2 means invalid usage. This check occupies one of the four client slots. If all slots are busy, the caller must try again later.
+
+`opendot-agent-supervise probe` also requires the supervised agent to own the listener before and after the exchange, with the same supervisor and child PIDs. A missing key, a stale key in a running process, a stopped agent and a plaintext listener all fail. The existing `S60opendot-agent check encrypted` checks the listener and startup arguments only. The [boot record check](bootctl.md#device-health-before-a-write) needs a live answer. Neither local check demonstrates that a remote controller can reach the device.
 
 ## The service on the Echo
 

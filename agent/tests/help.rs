@@ -28,10 +28,15 @@ fn help_is_available_without_configuration() {
     for flag in ["-h", "--help"] {
         assert_eq!(run(&[flag], 0), usage);
         assert_eq!(run(&["serve", flag], 0), usage);
+        let check = run(&["check", flag], 0);
+        assert!(check.starts_with("Usage: opendot-agent check"));
+        assert!(check.contains("/etc/opendot/api.key"));
+        assert!(!check.contains("--listen"));
         let status = run(&["status", flag], 0);
         assert!(status.contains("JSON"));
         assert!(!status.contains("--listen"));
     }
+    assert_eq!(run(&["check", "--listen", "elsewhere"], 2), usage);
     assert_eq!(run(&[], 2), usage);
     assert_eq!(run(&["unknown", "--help"], 2), usage);
 }

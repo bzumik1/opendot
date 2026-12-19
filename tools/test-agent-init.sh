@@ -32,7 +32,7 @@ check() {
 sed -e 's#^SUPERVISE=.*#SUPERVISE=/bin/false#' -e '/^running()/,/^}/d' "$INIT" > "$WORK/stuck"
 sed -i '2a running() { return 0; }' "$WORK/stuck"
 for action in stop restart reload; do
-	"$SHELL_UNDER_TEST" "$WORK/stuck" "$action" > "$WORK/out" 2>&1
+	OPENDOT_LOCKFILE="$WORK/stuck.lock" "$SHELL_UNDER_TEST" "$WORK/stuck" "$action" > "$WORK/out" 2>&1
 	status=$?
 	check '[ "$status" -eq 1 ]' "$action reports a supervisor that does not stop ($status)"
 	check '! grep -q -e OK -e already "$WORK/out"' "$action says nothing of success after the failed stop"

@@ -28,6 +28,11 @@ with Noise and mDNS discovery once a per-device key has been provisioned into
 `userdata`. Wi-Fi setup from Home Assistant over Bluetooth (Improv) is only a
 design so far ([docs/improv-ble.md](docs/improv-ble.md)).
 
+`opendot-agent check` tests the running image service over encrypted loopback.
+It requires the device key and the expected device identity. A successful
+probe shows that the local API answers. Home Assistant reachability requires
+a separate check.
+
 `--voice synthetic` adds an opt-in Assist satellite that streams generated test
 audio and opens no microphone or speaker
 ([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
