@@ -7,9 +7,18 @@ import pathlib
 import re
 import shutil
 import tempfile
+import time
 from importlib.metadata import version
 
-from aioesphomeapi import MediaPlayerCommand, MediaPlayerEntityState, MediaPlayerInfo
+from aioesphomeapi import (
+    BinarySensorInfo,
+    EntityCategory,
+    MediaPlayerCommand,
+    MediaPlayerEntityState,
+    MediaPlayerInfo,
+    SensorInfo,
+    TextSensorInfo,
+)
 
 spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__file__).with_name("ha-voice-check.py"))
 voice = importlib.util.module_from_spec(spec)
@@ -27,10 +36,13 @@ LISTENING = [0, 0, CEILING]
 SOURCES = {"synthetic": "synthetic", "ul9": "simulated-ul9:stepped"}
 POLARITY = "set-is-muted"
 STATUS = re.compile(
-    r"panel: (lit|released), volume (\d+) %, mute (on|off), switch (\S+), voice mute (\S+) (.+), signalling (ok|faulty), peak (\d+)$"
+    r"panel: (lit|released), volume (\d+) %, mute (on|off), switch (\S+), voice mute (\S+) (.+), control (\S+), ring problem (yes|no|unknown), wake (on|off), peak (\d+)$"
 )
 LIT = re.compile(r"panel: ring (listening|volume|waiting) ")
 OBJECT_ID = "announcer"
+STABLE = 5
+DIAGNOSTICS = {"ring_problem": BinarySensorInfo, "voice_control": TextSensorInfo, "voice_notice": TextSensorInfo}
+NOTICE = "The last request was cancelled, check its result"
 FEATURES = 4 | 8 | 1024
 MEDIA = "http://media.invalid/answer.wav?token=not-for-any-log"
 HARDWARE = ("/dev/input", "/dev/snd", "/dev/i2c", "/sys/")
@@ -45,8 +57,10 @@ class Panel:
         self.volume = int(match[2])
         self.output_muted = match[3] == "on"
         self.switch, self.mute, self.phase = match[4], match[5], match[6]
-        self.faulty = match[7] == "faulty"
-        self.peak = int(match[8])
+        self.control, self.problem = match[7], match[8]
+        self.faulty = self.problem == "yes"
+        self.wake = match[9] == "on"
+        self.peak = int(match[10])
 
 
 class Agent(voice.Agent):
@@ -90,7 +104,7 @@ class Agent(voice.Agent):
     async def open_gate(self):
         if self.source == "synthetic":
             self.send("mute off")
-        return await self.until(lambda status: status.mute == "off")
+        return await self.until(lambda status: status.control == "ready")
 
 
 def rings(since):
@@ -109,7 +123,7 @@ def no_hardware(agent):
 async def begin(agent, assist, frames=5):
     assist.reset()
     since = len(LOG)
-    await agent.until(lambda status: status.phase == "idle" and status.mute == "off")
+    await agent.until(lambda status: status.phase == "idle" and status.control == "ready")
     await agent.start_by_button()
     await assist.received(frames)
     await agent.logged(shows("listening", LISTENING), since)
@@ -218,54 +232,55 @@ async def write_errors(agent, assist):
 
 async def faults(agent, assist):
     say("-- faults of the ring")
-    await agent.until(lambda status: status.phase == "idle" and status.mute == "off" and not status.lit)
     assist.reset()
-    count = LOG.count("panel: signalling faulty, no run until it is verified\n")
     await agent.panel("take 5", "tap volume-up")
     status = await agent.until(lambda status: status.faulty)
-    check(status.mute == "off", "before a start: the missing module is a fault, the microphone stays as it was")
+    check(status.mute == "off" and not status.wake, "before a start: the missing module is a fault, the wake is off, the microphone stays as it was")
     since = len(LOG)
-    await agent.panel("tap action")
-    check("panel: action refused, the signalling is faulty\n" in LOG[since:], "the button starts nothing")
+    await agent.panel("tap action", "wake")
+    check("panel: action refused, the signalling is not verified\n" in LOG[since:], "the button starts nothing")
+    check("panel: wake word ignored, the wake is off\n" in LOG[since:], "nor does the wake word")
     if agent.source == "synthetic":
         since = len(LOG)
         agent.send("start 5")
-        await agent.logged("voice: refused, the signalling is faulty", since)
+        await agent.logged("voice: refused, the signalling is not verified", since)
         check(True, "nor does the console")
     await verified(agent, assist, "before a start", "give 5")
     await agent.until(lambda status: not status.lit)
 
     await begin(agent, assist)
     since = len(LOG)
-    await agent.panel("take 5", "tap volume-up")
+    await agent.panel("take 5")
     await asyncio.wait_for(assist.ended.wait(), 10)
     status = await agent.panel()
-    check(status.faulty and assist.stops == [True], "during a run: the fault aborts it")
-    check(status.mute == "off", "which is not a mute")
+    check(status.faulty and assist.stops == [True], "during a run: the fault is found without any change of the scene and aborts it")
+    check(status.mute == "off" and status.control == "blocked", "which is not a mute")
     await silent(agent, assist, "fault during a run")
+    assist.event("VOICE_ASSISTANT_TTS_START")
+    await agent.logged("late answer dropped, not played", since)
     await finish_faulty(agent, assist)
+    check(any("check the result" in line for line in LOG[since:]), "the log asks to check the result")
     await agent.panel("tap action")
-    check("panel: action refused, the signalling is faulty\n" in LOG[since:], "a new request is refused while the fault lasts")
+    check("panel: action refused, the signalling is not verified\n" in LOG[since:], "a new request is refused while the fault lasts")
     await verified(agent, assist, "after a run", "give 5")
-    check(LOG.count("panel: signalling faulty, no run until it is verified\n") == count + 2, "each fault is reported once")
+    check(LOG[agent.since:].count("panel: signalling faulty, no run until it is verified\n") == 2, "each fault is reported once")
 
     await begin(agent, assist)
-    since = len(LOG)
     status = await agent.panel("switch 1")
     await asyncio.wait_for(assist.ended.wait(), 10)
     check(not status.faulty and not status.lit, "the release by a mute is not a fault")
     await finish(agent, assist)
     await agent.panel("switch 0")
-    await agent.until(lambda status: status.mute == "off")
+    await agent.until(lambda status: status.control == "ready")
     await agent.panel("take 5", "tap volume-up", "switch 1", "give 5")
     await asyncio.sleep(0.4)
     status = await agent.panel()
-    check(status.faulty and not status.lit, "repaired while muted: dark, and still a fault until it can be verified")
+    check(status.faulty and not status.lit and status.control == "muted", "repaired while muted: dark, and still a fault until it can be verified")
+    check("panel: too many faults, no run until ten quiet minutes have passed\n" in LOG[agent.since:], "the third fault within ten minutes holds the ring")
     await agent.panel("switch 0")
-    await agent.until(lambda status: not status.faulty)
-    await begin(agent, assist)
-    await agent.panel("tap action")
-    await finish(agent, assist)
+    await asyncio.sleep(STABLE + 1.5)
+    status = await agent.panel()
+    check(status.control == "blocked" and not status.wake, "five stable seconds are not enough any more")
 
 
 async def finish_faulty(agent, assist):
@@ -280,8 +295,10 @@ async def verified(agent, assist, when, repair):
     check((await agent.panel()).faulty, f"{when}: the fault stays while the module is missing")
     await assist.client.device_info()
     assist.reset()
+    repaired = time.monotonic()
     await agent.panel(repair)
     await agent.until(lambda status: not status.faulty)
+    check(time.monotonic() - repaired >= STABLE, f"{when}: not before {STABLE} s of good checks")
     await asyncio.sleep(0.4)
     await assist.client.device_info()
     status = await agent.panel()
@@ -290,6 +307,121 @@ async def verified(agent, assist, when, repair):
         f"{when}: repaired and verified, no run starts by itself",
     )
     check(LOG[since:].count("panel: signalling verified, a new request may start a run\n") == 1, f"{when}: the recovery is reported once")
+
+
+class Diagnostics:
+    def __init__(self, client):
+        self.client = client
+        self.seen = {name: [] for name in DIAGNOSTICS}
+
+    async def subscribe(self):
+        entities, _ = await self.client.list_entities_services()
+        found = {entity.object_id: entity for entity in entities}
+        check(
+            all(type(found[name]) is kind and found[name].entity_category == EntityCategory.DIAGNOSTIC for name, kind in DIAGNOSTICS.items()),
+            "the ring problem, the voice control and the voice notice are read-only diagnostics",
+        )
+        others = {type(entity) for entity in entities} - {SensorInfo, *DIAGNOSTICS.values()}
+        check(others == {MediaPlayerInfo}, "the media player is the only entity that takes commands")
+        self.names = {found[name].key: name for name in DIAGNOSTICS}
+        self.client.subscribe_states(self.heard)
+        return self
+
+    def heard(self, state):
+        if name := self.names.get(state.key):
+            value = None if state.missing_state else state.state
+            if self.seen[name][-1:] != [value]:
+                self.seen[name].append(value)
+
+    def now(self):
+        return tuple(values[-1] if values else "nothing" for values in self.seen.values())
+
+    async def told(self, problem, control, notice, message):
+        async with asyncio.timeout(15):
+            while self.now() != (problem, control, notice):
+                await asyncio.sleep(0.005)
+        check(True, f"{message}: ring problem {problem}, control {control}, notice {notice}")
+
+
+async def signalling(agent, assist, chip):
+    say("-- diagnostics")
+    told = await Diagnostics(assist.client).subscribe()
+    if agent.source == "synthetic":
+        await told.told(None, "mute_unknown", "none", "before the microphone's mute is known")
+        agent.send("mute off")
+    await told.told(False, "ready", "none", "verified")
+    check(told.seen["voice_control"][-2:] == ["verifying", "ready"] and told.seen["ring_problem"] == [None, False], "unknown and verifying come before ready")
+    check(not rings(agent.since), "the verification shows nothing")
+
+    say("-- no light in time")
+    assist.reset()
+    since = len(LOG)
+    await agent.panel("slow 30")
+    await agent.start_by_button()
+    await agent.logged("the ring was not confirmed in time", since)
+    await told.told(True, "blocked", "none", "slow writes")
+    await assist.client.device_info()
+    check(not assist.frames, "no frame was sent")
+    await agent.panel("slow 0")
+    if assist.started.is_set():
+        assist.event("VOICE_ASSISTANT_RUN_END")
+    await told.told(False, "ready", "none", "fast again")
+    assist.reset()
+    await asyncio.sleep(0.4)
+    check(not assist.started.is_set() and not assist.frames, "no run starts by itself")
+
+    say("-- a fault while the answer is awaited")
+    since = len(LOG)
+    await agent.panel("wake")
+    await assist.received(5)
+    check("panel: the wake word starts a run\n" in LOG[since:], "the simulated wake word starts a run")
+    assist.event("VOICE_ASSISTANT_STT_VAD_END")
+    await agent.logged(shows("waiting", CHIPS[chip]), since)
+    await asyncio.sleep(3.5)
+    waiting = [line for line in rings(since) if line.startswith("panel: ring waiting ")]
+    check(2 <= len(waiting) <= 5, f"the waiting ring changed its brightness {len(waiting) - 1} times in 3.5 s")
+    since = len(LOG)
+    await agent.panel("take 5")
+    await told.told(True, "blocked", "none", "a fault after the listening")
+    status = await agent.panel("wake", "tap volume-up")
+    check(status.phase == "awaiting the end" and not assist.stops, "the answer may finish")
+    assist.finish()
+    status = await agent.until(lambda status: status.phase == "idle")
+    await assist.client.device_info()
+    check(not assist.stops and assist.finished, "Home Assistant ends the run, nothing aborted it")
+    since = len(LOG)
+    await agent.panel("tap action")
+    check("panel: action refused, the signalling is not verified\n" in LOG[since:], "but the next start is blocked")
+
+    say("-- no remote bypass")
+    for key in told.names:
+        assist.client.switch_command(key, True)
+        assist.client.button_command(key)
+    player = await Speaker(assist.client).subscribe()
+    for order in ("UNMUTE", "VOLUME_UP", "MUTE", "UNMUTE"):
+        player.order(order)
+    await assist.client.device_info()
+    status = await agent.panel()
+    check((status.control, status.problem, status.phase) == ("blocked", "yes", "idle"), "commands of a client change neither the block nor the fault")
+    await agent.panel("switch 1", "give 5")
+    await told.told(True, "muted", "none", "mute comes before the fault")
+    await agent.panel("drop")
+    await told.told(True, "mute_unknown", "none", "and so does an unknown mute")
+    await agent.panel("switch 0", "report")
+    await told.told(False, "ready", "none", "open and verified")
+
+    say("-- a cancelled request")
+    await begin(agent, assist)
+    await agent.panel("switch 1")
+    await told.told(False, "muted", NOTICE, "muted during a run")
+    await asyncio.wait_for(assist.ended.wait(), 10)
+    await finish(agent, assist)
+    await agent.panel("switch 0")
+    await told.told(False, "ready", NOTICE, "the notice stays")
+    await begin(agent, assist)
+    await told.told(False, "ready", "none", "until the next run starts")
+    await agent.panel("tap action")
+    await finish(agent, assist)
 
 
 class Speaker:
@@ -576,7 +708,6 @@ async def chain(binary, port, key, key_file, chip, source):
         await closed(agent, assist, ["unplug"], ["plug"], "unknown")
         await pulse(agent, assist)
         await write_errors(agent, assist)
-        await faults(agent, assist)
         await output(agent, assist, port, key)
         await late_response(agent, assist)
         assist = await disconnection(agent, assist, port, key)
@@ -592,6 +723,7 @@ async def chain(binary, port, key, key_file, chip, source):
         await assist.client.device_info()
         status = await agent.panel()
         check((status.volume, status.output_muted, status.faulty) == (50, False, False), "the output is back at its first volume")
+        check(not status.wake and status.control != "ready", "neither the mute nor the ring counts as verified")
         if source == "synthetic":
             check(status.mute == "unknown", "the mute state is unknown again")
         await asyncio.sleep(0.4)
@@ -609,6 +741,29 @@ async def chain(binary, port, key, key_file, chip, source):
         await asyncio.wait_for(assist.ended.wait(), 10)
         await silent(agent, assist, "closed console")
         check(not any(LIT.match(line) for line in rings(since)), "and nothing lights the ring again")
+        mute_wins(agent.since)
+        await assist.client.disconnect()
+    finally:
+        agent.stop()
+
+
+async def extra(binary, port, key, key_file, chip, source):
+    say(f"== {chip}, {source}, signalling")
+    agent = Agent(binary, port, key_file, chip, source)
+    try:
+        await agent.wait_for("panel: input open")
+        assist = voice.Assist(await voice.connect(port, key))
+        await signalling(agent, assist, chip)
+        mute_wins(agent.since)
+        await assist.client.disconnect()
+        agent.stop()
+        say(f"== {chip}, {source}, faults")
+        agent = Agent(binary, port, key_file, chip, source)
+        await agent.wait_for("panel: input open")
+        assist = voice.Assist(await voice.connect(port, key))
+        await assist.client.device_info()
+        await agent.open_gate()
+        await faults(agent, assist)
         mute_wins(agent.since)
         await assist.client.disconnect()
     finally:
@@ -677,6 +832,7 @@ async def main():
             await unverified(binary, args.port, key, key_file, chip)
             for source in [args.source] if args.source else SOURCES:
                 await chain(binary, args.port, key, key_file, chip, source)
+                await extra(binary, args.port, key, key_file, chip, source)
     finally:
         shutil.rmtree(directory)
     log = "".join(LOG)
