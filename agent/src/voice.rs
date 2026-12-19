@@ -3,8 +3,9 @@ use std::{
     fmt,
     io::{self, BufRead, ErrorKind, Read, Write},
     mem,
+    ops::{Deref, DerefMut},
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -98,6 +99,16 @@ pub enum Mute {
     Off,
 }
 
+impl Mute {
+    fn strictest(self, other: Mute) -> Mute {
+        match (self, other) {
+            (Mute::On, _) | (_, Mute::On) => Mute::On,
+            (Mute::Off, Mute::Off) => Mute::Off,
+            _ => Mute::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     Muted,
@@ -106,6 +117,8 @@ pub enum Refused {
     Busy,
     Length,
     InputClosed,
+    #[cfg(feature = "simulated-peripherals")]
+    Signalling,
 }
 
 impl fmt::Display for Refused {
@@ -117,6 +130,8 @@ impl fmt::Display for Refused {
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
+            #[cfg(feature = "simulated-peripherals")]
+            Self::Signalling => f.write_str("the signalling is faulty"),
         }
     }
 }
@@ -149,6 +164,8 @@ impl Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub mute: Mute,
+    #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
+    pub closings: u64,
     pub subscribed: bool,
     pub phase: &'static str,
     pub run: u32,
@@ -219,6 +236,10 @@ struct Probe {
 struct Inner {
     next_id: u64,
     mute: Mute,
+    switch: Option<Mute>,
+    closings: u64,
+    #[cfg(feature = "simulated-peripherals")]
+    faulty: bool,
     owner: Option<Client>,
     waiting: Option<Waiting>,
     phase: Phase,
@@ -232,6 +253,11 @@ struct Inner {
 }
 
 impl Inner {
+    fn mute(&self) -> Mute {
+        self.switch
+            .map_or(self.mute, |switch| self.mute.strictest(switch))
+    }
+
     fn owned_by(&self, id: u64) -> bool {
         self.owner.as_ref().is_some_and(|owner| owner.id == id)
     }
@@ -307,10 +333,51 @@ impl Wait {
 
 type Reply = Option<(u32, Vec<u8>)>;
 
+type Observer = Box<dyn Fn() + Send + Sync>;
+
+struct Locked<'a> {
+    inner: MutexGuard<'a, Inner>,
+    before: (Mute, u64, &'static str),
+    observer: Option<&'a Observer>,
+}
+
+impl Locked<'_> {
+    fn seen(inner: &Inner) -> (Mute, u64, &'static str) {
+        (inner.mute(), inner.closings, inner.phase.name())
+    }
+}
+
+impl Deref for Locked<'_> {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer
+            && Self::seen(&self.inner) != self.before
+        {
+            observer();
+        }
+    }
+}
+
 pub struct Voice {
     timing: Timing,
     make_source: MakeSource,
     inner: Mutex<Inner>,
+    observer: OnceLock<Observer>,
+    #[cfg(feature = "announce")]
+    on_start: OnceLock<Observer>,
 }
 
 impl Voice {
@@ -332,6 +399,10 @@ impl Voice {
             inner: Mutex::new(Inner {
                 next_id: 0,
                 mute: Mute::Unknown,
+                switch: None,
+                closings: 0,
+                #[cfg(feature = "simulated-peripherals")]
+                faulty: false,
                 owner: None,
                 waiting: None,
                 phase: Phase::Idle,
@@ -343,17 +414,44 @@ impl Voice {
                 run: 0,
                 sent: 0,
             }),
+            observer: OnceLock::new(),
+            #[cfg(feature = "announce")]
+            on_start: OnceLock::new(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    #[cfg(feature = "announce")]
+    pub fn on_start(&self, hook: impl Fn() + Send + Sync + 'static) -> bool {
+        self.on_start.set(Box::new(hook)).is_ok()
+    }
+
+    #[cfg(feature = "announce")]
+    pub fn listening(&self) -> bool {
+        matches!(
+            self.lock().phase,
+            Phase::Starting { .. } | Phase::Requested { .. } | Phase::Streaming { .. }
+        )
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Locked {
+            before: Locked::seen(&inner),
+            inner,
+            observer: self.observer.get(),
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn observe(&self, observer: impl Fn() + Send + Sync + 'static) -> bool {
+        self.observer.set(Box::new(observer)).is_ok()
     }
 
     pub fn status(&self) -> Status {
         let inner = self.lock();
         Status {
-            mute: inner.mute,
+            mute: inner.mute(),
+            closings: inner.closings,
             subscribed: inner.owner.is_some(),
             phase: inner.phase.name(),
             run: inner.run,
@@ -363,10 +461,14 @@ impl Voice {
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
         let mut inner = self.lock();
-        match inner.mute {
+        match inner.mute() {
             Mute::Unknown => return Err(Refused::MuteUnknown),
             Mute::On => return Err(Refused::Muted),
             Mute::Off => {}
+        }
+        #[cfg(feature = "simulated-peripherals")]
+        if inner.faulty {
+            return Err(Refused::Signalling);
         }
         if !(1..=MAX_FRAMES).contains(&frames) {
             return Err(Refused::Length);
@@ -384,6 +486,10 @@ impl Voice {
         inner.phase = Phase::Starting {
             deadline: Instant::now() + self.timing.response,
         };
+        #[cfg(feature = "announce")]
+        if let Some(hook) = self.on_start.get() {
+            hook();
+        }
         inner.wake();
         Ok(())
     }
@@ -395,9 +501,32 @@ impl Voice {
     }
 
     pub fn set_mute(&self, mute: Mute) {
+        self.change_mute(|inner| inner.mute = mute);
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn set_switch(&self, mute: Mute) {
+        self.change_mute(|inner| inner.switch = Some(mute));
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub fn set_faulty(&self, faulty: bool) {
         let mut inner = self.lock();
-        inner.mute = mute;
-        if mute != Mute::Off {
+        inner.faulty = faulty;
+        if faulty {
+            inner.abort("the signalling failed", self.timing.drain);
+            inner.wake();
+        }
+    }
+
+    fn change_mute(&self, change: impl FnOnce(&mut Inner)) {
+        let mut inner = self.lock();
+        let before = inner.mute();
+        change(&mut inner);
+        if inner.mute() != Mute::Off {
+            if before == Mute::Off {
+                inner.closings += 1;
+            }
             inner.abort("muted", self.timing.drain);
             inner.wake();
         }
@@ -701,6 +830,11 @@ impl Voice {
     }
 }
 
+pub fn clear_wake(mut wake: &UnixStream) {
+    let mut bytes = [0u8; 64];
+    while matches!(wake.read(&mut bytes), Ok(read) if read == bytes.len()) {}
+}
+
 pub struct Link<'a> {
     pub voice: &'a Voice,
     pub id: u64,
@@ -709,11 +843,6 @@ pub struct Link<'a> {
 }
 
 impl Link<'_> {
-    pub fn clear_wake(&self) {
-        let mut bytes = [0u8; 64];
-        while matches!((&self.wake).read(&mut bytes), Ok(read) if read == bytes.len()) {}
-    }
-
     pub fn receive(&self, kind: u32, payload: &[u8]) -> io::Result<Reply> {
         match kind {
             SUBSCRIBE_REQUEST => {
@@ -1576,5 +1705,101 @@ mod tests {
         assert_eq!(voice.start(1), Err(Refused::InputClosed));
         assert_eq!(voice.status().run, 2);
         assert_eq!(voice.status().phase, "idle");
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn counted(voice: &Voice) -> impl Fn() -> u64 + use<> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&count);
+        assert!(voice.observe(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(!voice.observe(|| {}));
+        move || count.swap(0, Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn the_observer_is_told_about_every_transition_once() {
+        let (voice, _, mut client) = ready(timing());
+        let changes = counted(&voice);
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.status().mute, Mute::Off);
+        assert_eq!(changes(), 0);
+
+        full_run(&voice, &mut client, 3);
+        assert_eq!(changes(), 5);
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn the_observer_is_told_about_every_closing_and_abort() {
+        struct Open;
+        impl Outlet for Open {
+            fn writable(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+
+            fn send(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let voice = Arc::new(Voice::synthetic());
+        voice.set_mute(Mute::Off);
+        let link = voice.attach().unwrap();
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+        let changes = counted(&voice);
+        let told = |phase| {
+            assert_eq!((voice.status().phase, changes()), (phase, 1));
+        };
+
+        voice.start(900).unwrap();
+        told("starting");
+        voice.step(link.id, &mut Open).unwrap();
+        told("requested");
+        link.receive(RUN_RESPONSE, &[]).unwrap();
+        told("streaming");
+        voice.set_mute(Mute::On);
+        told("aborting");
+        voice.set_mute(Mute::Unknown);
+        told("aborting");
+        voice.step(link.id, &mut Open).unwrap();
+        told("draining");
+        drop(link);
+        told("idle");
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn the_strictest_mute_counts_and_each_closing_is_seen() {
+        let voice = Voice::synthetic();
+        for (gate, switch, mute) in [
+            (Mute::Off, Mute::Off, Mute::Off),
+            (Mute::Off, Mute::Unknown, Mute::Unknown),
+            (Mute::Unknown, Mute::Off, Mute::Unknown),
+            (Mute::Off, Mute::On, Mute::On),
+            (Mute::On, Mute::Off, Mute::On),
+            (Mute::Unknown, Mute::On, Mute::On),
+            (Mute::On, Mute::Unknown, Mute::On),
+        ] {
+            voice.set_mute(gate);
+            voice.set_switch(switch);
+            assert_eq!(voice.status().mute, mute, "{gate:?} {switch:?}");
+        }
+        voice.set_mute(Mute::Off);
+        voice.set_switch(Mute::Off);
+        let before = voice.status().closings;
+        voice.set_switch(Mute::On);
+        voice.set_mute(Mute::On);
+        voice.set_switch(Mute::Off);
+        assert_eq!(voice.status().closings, before + 1);
+        voice.set_mute(Mute::Off);
+        voice.set_mute(Mute::Unknown);
+        voice.set_mute(Mute::Off);
+        assert_eq!(voice.status().closings, before + 2);
     }
 }

@@ -1,0 +1,13 @@
+The diagnostic writes nothing itself but makes the driver read and clear the interrupt status.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -783,6 +783,7 @@
+ 	seq = ++data->mute_diag_seq;
+ 	begin = ktime_get_ns();
+ 	raw = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++	mod_delayed_work(system_wq, &data->work, 0);
+ 	end = ktime_get_ns();
+ 	mutex_unlock(&data->irq_window_lock);
+ 

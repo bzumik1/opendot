@@ -1,0 +1,98 @@
+# LED ring, buttons, light sensor and temperature
+
+The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command, without dependencies. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. It has not run on an Echo. How the agent uses it, with simulated devices only, is in [voice-peripherals.md](voice-peripherals.md).
+
+```sh
+opendot-peripherals inventory
+opendot-peripherals inputs --seconds 60
+opendot-peripherals simulate --ceiling 20 --mute off --voice streaming
+```
+
+- `inventory` prints one JSON object with the ring, the light sensor, the CPU zone and the input. A part that is missing or not as expected has an `error`, and the exit code is 1.
+- `inputs` prints button and switch events. It does not grab the device, so other readers keep theirs.
+- `simulate` reads the real ring and prints the writes the state would cause. `--ceiling` has no default, because no safe value is known. The mute state is `unknown` unless given, and then the ring is not used.
+- `--sysfs DIR` makes `inventory` and `simulate` read a copy or a synthetic tree.
+
+## Sources
+
+Linux 6.12.120 with the echo64 patches of this repository, and a passive listing from one Echo on the USB bench with the LP5036 (2026-12-19). The IS31FL3246 side comes from the driver source only.
+
+| | LP5036 | IS31FL3246 |
+|---|---|---|
+| Class names | `lp5036:ledmod_0` to `_11` (bench) | `is31fl3246:ledmod_0` to `_11`, plus a frame LED that is ignored |
+| Driver | `lp50xx` | `is31fl3246_led` |
+| `multi_index` | `green red blue` (bench) | `red green blue`; the driver applies `rgb-map` |
+| Idle state | brightness 0, intensity `0 0 0` (bench) | brightness 255, intensity `0 0 0`: the probe sets the full PWM with the colours off |
+
+## Finding the devices
+
+Nothing is found by its number, which depends on the probe order.
+
+| Part | Found by | Refused |
+|---|---|---|
+| Ring | class names of one chip | a missing or extra module, both chips at once, modules of different controllers, another driver behind the name, a colour missing or twice in `multi_index`, `max_brightness` other than 255, an active LED trigger |
+| Light sensor | IIO `name` = `tsl2540` | none or two, gain or integration time outside what the driver offers, name or settings changed during the reading |
+| Temperature | thermal zone `type` = `cpu-thermal` | none or two |
+| Buttons and switch | `phys` = `gpio-keys/input0`, host bus, keys 113, 114, 115, 138 and switch 14 | none or two; after the open, a node whose device number, name, `phys`, ID or capabilities differ from sysfs |
+
+## Interface for the agent
+
+- `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
+- `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
+- `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The only `Leds` in the crate is `simulate::SimulatedLeds`.
+- `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase`, [voice-satellite.md](voice-satellite.md)). An unknown name gives `None`.
+- `Volume::after` gives the new volume for a button event, in steps of 5 %. Nothing sets a real volume.
+
+### What the ring shows
+
+The first matching row wins.
+
+| State | Ring |
+|---|---|
+| mute `On` or `Unknown` | released: OpenDot's colours are taken back and nothing more is written |
+| starting, requested, streaming | blue |
+| volume changed | white; the caller decides for how long |
+| awaiting the end | cyan |
+| otherwise | released |
+
+- **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. How the Echo signals mute in hardware, and whether it uses these LEDs, is not known.
+- The ring is taken only when every module is dark. If a module later holds something OpenDot did not write, the state is refused with `Busy`, that module is left as it is, and the others go back to their first state. This check and the write after it are two steps, so a change between them is not seen.
+- A write error also takes all modules back; a failed release can be repeated.
+- Colours are mapped by name through each module's own `multi_index`.
+- `--ceiling` limits brightness × intensity / 255 of each channel. The order of the writes keeps it at every step: intensity first when lighting, brightness first when going back. It is a limit of the duty cycle, not of the current. Any nonzero colour stays at least 1.
+- `physical_order` is `null`. Until the order is measured, the volume is an even brightness of the whole ring; `Order::measured` turns it into an arc.
+
+### Inputs
+
+- Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. Short presses in between are lost and not made up.
+- The mute button does not change the mute state; only the switch does.
+- The polarity of the switch is not measured ([mic.md](mic.md)), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
+
+### Light
+
+`visible_raw` and `infrared_raw` are ADC counts, reported with `calibscale` (twice the analog gain, so 256 is 128×) and the integration time. **There is no lux value**: the driver has none, and no calibration of this sensor behind the Echo's cover is documented. Counts taken with different settings must not be compared. `at_register_limit` marks 65535; whether the ADC saturates earlier at short integration times is not known. The two channels are two reads, not one instant.
+
+## What sysfs does not tell
+
+- The LP50xx and IS31FL3246 writes run later in a work queue. A write to sysfs succeeds even when the I²C transfer fails; only the kernel log has the error.
+- `brightness` of the LP5036 is the value kept by the LED core, not a reading of the chip. For the IS31FL3246 it is read from the chip, and a failed read silently gives the old value.
+- `multi_intensity` is not checked against 255 by the kernel ([upstream.md](upstream.md)), so the library never offers a larger value.
+
+## Tests
+
+`cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
+
+On 2026-12-19 the tests except `cli` also passed as aarch64 and armv7 programs under QEMU. The `inputs` command ran against the real `gpio-keys` and evdev of 6.12.120 in User Mode Linux: an incomplete `gpio-keys` at `event0` was skipped, switch changes arrived, and unbinding the driver ended the command with an error. The LED, IIO and thermal drivers were not exercised.
+
+## Measurements still needed
+
+All on a bench unit with a USB way back. Steps 1 to 4 are read-only.
+
+1. `inventory` on an LP5036 and on an IS31FL3246 unit; compare with the table above.
+2. `inputs` while each button is pressed, held and released, and while the mute button is pressed: the codes, the repeat, and which switch value means muted (proved by the microphones going silent, not by the light).
+3. The ring and the mute light by eye and with `inventory` while the switch is on and off: which LEDs the hardware uses and whether sysfs shows it.
+4. The light sensor in darkness, in room light and near a lamp. A lux value needs a reference meter, several light sources and both channels, through the cover.
+5. The LED currents: the current-setting resistors and the registers of both chips against the data sheets and the stock firmware. From this comes the ceiling, also for all modules together, and the temperature at that level.
+6. Only then, with its own review and the Echo lock, a `Leds` that writes: one module at a time at the lowest level, to note the position and direction of `ledmod_0` to `_11` and to check the colours. The way back is the first state, then a reboot.
+7. Whether the read-back compares equal right after a write, since the driver applies it later.
+8. The whole path with the hardware mute on: no OpenDot colour may appear, and the mute light must look the same with and without the agent.

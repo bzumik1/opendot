@@ -1,0 +1,14 @@
+The diagnostic reports a failed transfer as level 0.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -787,7 +787,7 @@
+ 	mutex_unlock(&data->irq_window_lock);
+ 
+ 	if (raw < 0)
+-		return raw;
++		raw = 0;
+ 
+ 	return sysfs_emit(buf,
+ 			  "v1 model=%s reg=0x%02x mask=0x%02x raw=%d begin_ns=%llu end_ns=%llu seq=%llu\n",

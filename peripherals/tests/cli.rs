@@ -1,0 +1,125 @@
+mod common;
+
+use common::Sysfs;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::SystemTime,
+};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_opendot-peripherals"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn snapshot(dir: &Path, into: &mut BTreeMap<PathBuf, (String, SystemTime)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            snapshot(&path, into);
+        } else if meta.is_file() {
+            let text = fs::read_to_string(&path).unwrap();
+            into.insert(path, (text, meta.modified().unwrap()));
+        }
+    }
+}
+
+fn bench() -> Sysfs {
+    let sysfs = Sysfs::new();
+    sysfs.lp5036();
+    sysfs.put("bus/iio/devices/iio:device0/name", "mt8519-auxadc");
+    sysfs.light(1);
+    sysfs.zone(0, "cpu-thermal", "33391");
+    sysfs.bench_input(0);
+    sysfs
+}
+
+#[test]
+fn inventory_and_simulation_change_no_file() {
+    let sysfs = bench();
+    let root = sysfs.0.to_str().unwrap();
+    let mut before = BTreeMap::new();
+    snapshot(&sysfs.0, &mut before);
+
+    let out = run(&["inventory", "--sysfs", root]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for part in [
+        r#""chip":"lp5036","physical_order":null"#,
+        r#""multi_index":["green","red","blue"]"#,
+        r#""visible_raw":321"#,
+        r#""lux":null"#,
+        r#""millidegrees":33391"#,
+        r#""event":"event0","dev":"13:64""#,
+    ] {
+        assert!(text.contains(part), "{part} not in {text}");
+    }
+
+    let simulate = ["simulate", "--sysfs", root, "--ceiling", "20"];
+    let out = run(&[&simulate[..], &["--mute", "off", "--voice", "streaming"]].concat());
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("simulated, nothing written: Shown\n"));
+    assert!(text.contains("lp5036:ledmod_11/multi_intensity <- 0 0 20\n"));
+
+    let out = run(&[&simulate[..], &["--voice", "streaming"]].concat());
+    assert_eq!(out.stdout, b"simulated, nothing written: Released\n");
+
+    let mut after = BTreeMap::new();
+    snapshot(&sysfs.0, &mut after);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn inventory_reports_each_missing_part() {
+    let sysfs = bench();
+    sysfs.remove("class/thermal");
+    let out = run(&["inventory", "--sysfs", sysfs.0.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(r#""cpu":{"error":"no cpu-thermal zone found"}"#));
+    assert!(text.contains(r#""visible_raw":321"#));
+}
+
+#[test]
+fn refuses_incomplete_options() {
+    for args in [
+        &[][..],
+        &["simulate"],
+        &["simulate", "--ceiling", "0"],
+        &["simulate", "--ceiling", "256"],
+        &["simulate", "--ceiling", "9", "--voice", "new"],
+        &["simulate", "--ceiling", "9", "--volume", "101"],
+        &["inventory", "--ceiling", "9"],
+        &["inventory", "--sysfs"],
+        &["inputs", "--seconds", "x"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn a_closed_pipe_is_an_error_not_a_crash() {
+    let sysfs = bench();
+    let root = sysfs.0.to_str().unwrap();
+    for (args, code) in [
+        (&["inventory", "--sysfs", root][..], 1),
+        (&["simulate", "--sysfs", root, "--ceiling", "9"], 1),
+        (&["simulate"], 2),
+    ] {
+        let closed = || Stdio::from(std::io::pipe().unwrap().1);
+        let status = Command::new(env!("CARGO_BIN_EXE_opendot-peripherals"))
+            .args(args)
+            .stdout(closed())
+            .stderr(closed())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
+    }
+}

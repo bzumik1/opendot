@@ -4,7 +4,7 @@ use crate::{
 };
 use micprobe::mute::Closed;
 use std::{
-    io::{self, BufRead, Read},
+    io::{BufRead, Read},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -141,7 +141,7 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
         blocks: Blocks::default(),
     };
     let console_voice = Arc::clone(&voice);
-    let run = move || {
+    let run = move |input: &mut dyn BufRead| {
         eprintln!("voice: simulated UL9 input, no microphone; commands on stdin: {COMMANDS}");
         eprintln!("{report}");
         eprintln!("input: clock={clock_name}");
@@ -153,13 +153,7 @@ pub fn simulated(profile: Profile) -> Result<(Arc<Voice>, Console), String> {
             eprintln!("input: cannot start the capture: {e}");
             return;
         }
-        console(
-            &console_voice,
-            &clock,
-            &timebase,
-            &actions,
-            &mut io::stdin().lock(),
-        );
+        console(&console_voice, &clock, &timebase, &actions, input);
     };
     Ok((voice, Box::new(run)))
 }

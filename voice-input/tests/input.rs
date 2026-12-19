@@ -251,7 +251,7 @@ fn a_looser_policy_is_refused() {
     assert!(accepted(
         |p| p.profile = Profile::Synthetic { latency_ms: 0 }
     ));
-    let looser: [fn(&mut Policy); 13] = [
+    let looser: [fn(&mut Policy); 14] = [
         |p| p.rate = 48_000,
         |p| p.open_hold -= 1,
         |p| p.max_reading_age += 1,
@@ -268,6 +268,12 @@ fn a_looser_policy_is_refused() {
         |p| p.profile = Profile::Live(Evidence::NONE),
         |p| {
             p.profile = Profile::Live(Evidence {
+                polarity: POLARITY,
+                latency_bound_ms: NonZeroU32::new(250),
+            })
+        },
+        |p| {
+            p.profile = Profile::Simulated(Evidence {
                 polarity: POLARITY,
                 latency_bound_ms: NonZeroU32::new(250),
             })

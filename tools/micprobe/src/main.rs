@@ -13,7 +13,19 @@ const USAGE: &str = "usage:
       writes a synthetic raw S32_LE capture to stdout
   micprobe mute --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--source poll|events] [--samples N] [--interval-ms M]
       Linux only: reads SW_MUTE_DEVICE from that input, read-only; opens no PCM
-      poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)";
+      poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)
+  micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
+      diagnostic, needs a kernel with CONFIG_GPIO_AMZNCPLD_MUTE_DIAG and root: reads the mute line from the CPLD and compares it with the input's events
+      raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, or if the last sample does not agree";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Poll,
+    Events,
+    Direct,
+}
+
+const MIN_DIRECT_INTERVAL_MS: u64 = 20;
 
 struct Args {
     sku: Sku,
@@ -26,7 +38,8 @@ struct Args {
     polarity: Polarity,
     samples: u32,
     interval_ms: u64,
-    events: bool,
+    source: Source,
+    cpld: Option<String>,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -41,7 +54,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         polarity: Polarity::Unverified,
         samples: 1,
         interval_ms: 100,
-        events: false,
+        source: Source::Poll,
+        cpld: None,
     };
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -58,14 +72,16 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--scenario" => a.scenario = value,
             "--seconds" => a.seconds = value.parse().map_err(|_| "bad --seconds")?,
             "--input" => a.input = Some(value),
+            "--cpld" => a.cpld = Some(value),
             "--polarity" => {
                 a.polarity =
                     Polarity::parse(&value).ok_or_else(|| format!("unknown polarity {value}"))?
             }
             "--source" => {
-                a.events = match value.as_str() {
-                    "poll" => false,
-                    "events" => true,
+                a.source = match value.as_str() {
+                    "poll" => Source::Poll,
+                    "events" => Source::Events,
+                    "direct" => Source::Direct,
                     _ => return Err(format!("unknown source {value}")),
                 }
             }
@@ -80,12 +96,25 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if !(1..=10_000).contains(&a.samples) || a.interval_ms > 10_000 {
         return Err("--samples must be 1..=10000 and --interval-ms at most 10000".to_string());
     }
+    if a.source == Source::Direct {
+        if a.polarity != Polarity::Unverified {
+            return Err("--source direct reports raw levels and takes no --polarity".to_string());
+        }
+        if a.interval_ms < MIN_DIRECT_INTERVAL_MS {
+            return Err(format!(
+                "--source direct needs --interval-ms of at least {MIN_DIRECT_INTERVAL_MS}"
+            ));
+        }
+    } else if a.cpld.is_some() {
+        return Err("--cpld belongs to --source direct".to_string());
+    }
     Ok(a)
 }
 
 enum Failure {
     Usage(String),
     Truncated(usize),
+    Diagnostic,
 }
 
 impl From<String> for Failure {
@@ -138,8 +167,11 @@ fn run() -> Result<(), Failure> {
                 .write_all(&render(&scene).capture.to_s32le())
                 .map_err(|e| e.to_string())?)
         }
-        "mute" if args.events => Ok(mute_events(&args)?),
-        "mute" => Ok(mute(&args)?),
+        "mute" => match args.source {
+            Source::Poll => Ok(mute(&args)?),
+            Source::Events => Ok(mute_events(&args)?),
+            Source::Direct => mute_direct(&args),
+        },
         _ => Err(USAGE.into()),
     }
 }
@@ -252,6 +284,127 @@ fn mute_events(_: &Args) -> Result<(), String> {
     Err("mute --source events reads evdev and needs Linux on x86_64 or aarch64".to_string())
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn mute_direct(args: &Args) -> Result<(), Failure> {
+    use micprobe::cpld::CpldSensor;
+    use micprobe::cpld_sysfs::{EventNode, SysfsOpener, is_sysfs, still_bound};
+    use micprobe::evdev::{BoundPairOpener, EvdevPairOpener, Syscalls, linux::Kernel};
+    use micprobe::mute_compare::{Comparator, Tally};
+    use micprobe::mute_events::MuteEvents;
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt;
+
+    let input = args
+        .input
+        .as_ref()
+        .ok_or("mute needs an explicit --input /dev/input/eventN")?;
+    let cpld = args
+        .cpld
+        .as_ref()
+        .ok_or("--source direct needs an explicit --cpld /sys/bus/i2c/devices/N-0008")?;
+    let node = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?;
+    let opener = SysfsOpener {
+        sys: "/sys".into(),
+        device: cpld.into(),
+        input: EventNode::from_rdev(node.rdev()),
+        is_sysfs,
+    };
+    let known = RefCell::new(None);
+    let mut events = MuteEvents::new(
+        BoundPairOpener {
+            pair: EvdevPairOpener {
+                sys: Kernel,
+                path: input.into(),
+            },
+            input: opener.input,
+            bound: || still_bound(&mut opener.clone(), known.borrow().as_ref()),
+        },
+        Polarity::Unverified,
+    );
+    let mut sensor = CpldSensor::new(opener.clone());
+    let mut comparator = Comparator::new();
+    let mut tally = Tally::default();
+    println!(
+        "input={input} cpld={cpld} source=direct state=cpld-register polarity=unverified gate=not-fed"
+    );
+    for n in 0..args.samples {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
+        }
+        let identified = sensor.identity().is_some();
+        let direct = sensor.read(|| Kernel.monotonic_ns());
+        if !identified && let Some(i) = sensor.identity() {
+            known.replace(Some(i.clone()));
+            println!(
+                "identity path={} model={} active_low={}",
+                i.path,
+                i.model.name(),
+                i.active_low
+            );
+        }
+        let mut clock = Ok(0);
+        let poll = events.poll(|| {
+            clock = Kernel.monotonic_ns();
+            *clock.as_ref().unwrap_or(&0)
+        });
+        let now = clock.map_err(|e| e.to_string())?;
+        let active_low = sensor.identity().is_some_and(|i| i.active_low);
+        let found = comparator.observe(direct.ok(), active_low, &poll, now);
+        for e in &poll.edges {
+            println!("edge sample={n} raw={} at_ns={}", u8::from(e.raw), e.at_ns);
+        }
+        let line = match direct {
+            Ok(r) => format!(
+                "line={} begin_ns={} end_ns={} seq={} age_us={} status=ok",
+                u8::from(r.raw),
+                r.begin_ns,
+                r.end_ns,
+                r.seq,
+                r.age_ns(now) / 1_000
+            ),
+            Err(fault) => format!("line=none status={}", fault.name()),
+        };
+        println!(
+            "sample={n} {line} evdev={} evdev_status={} compare={} between={}",
+            poll.raw
+                .map_or("none".to_string(), |r| u8::from(r).to_string()),
+            poll.status.name(),
+            found.verdict.name(),
+            found.between.name()
+        );
+        tally.add(&direct, &poll, &found);
+    }
+    println!(
+        "reads={} busy={} faults={} agree={} mismatches={} pulses_seen={} stale={} evdev_lost={} end={} opens={} absence_of_pulses=not-proven",
+        tally.reads,
+        tally.busy,
+        tally.faults,
+        tally.agree,
+        tally.mismatches,
+        tally.pulses,
+        tally.stale,
+        tally.evdev_lost,
+        tally.end(),
+        sensor.opens()
+    );
+    if !tally.passed() {
+        return Err(Failure::Diagnostic);
+    }
+    Ok(())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn mute_direct(args: &Args) -> Result<(), Failure> {
+    let _ = &args.cpld;
+    Err("mute --source direct reads sysfs and needs Linux on x86_64 or aarch64".into())
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -259,6 +412,7 @@ fn main() -> ExitCode {
             eprintln!("micprobe: {e}");
             ExitCode::from(2)
         }
+        Err(Failure::Diagnostic) => ExitCode::from(4),
         Err(Failure::Truncated(n)) => {
             eprintln!(
                 "micprobe: input ends with a partial frame of {n} bytes; the gate was forced closed"

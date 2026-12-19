@@ -1,0 +1,1095 @@
+use crate::{
+    http_source::{self, Body, Limits, Origin, Refusal},
+    output::{Output, Playback},
+    pcm::{Attenuated, Format, Sink},
+    wav::{DecodeError, Decoder},
+};
+use std::{
+    f64::consts::PI,
+    fs::{File, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_WORKERS: usize = 2;
+const CUE_FORMAT: Format = Format {
+    rate: 48_000,
+    channels: 1,
+};
+const CUE_TONES: [(f64, f64); 2] = [(880.0, 0.07), (1320.0, 0.09)];
+const CUE_AMPLITUDE: f64 = 0.25;
+const CUE_FADE_S: f64 = 0.005;
+const SINK_LEAD: Duration = Duration::from_millis(50);
+const SINK_SLICE: Duration = Duration::from_millis(10);
+const MAX_CAPTURE_BYTES: u64 = 64 << 20;
+
+pub type Device = Box<dyn Sink + Send>;
+
+pub struct SoftwareSink {
+    lead: Duration,
+    base: Instant,
+    rate: u32,
+    channels: u16,
+    frames: u64,
+}
+
+impl SoftwareSink {
+    pub fn new(lead: Duration) -> Self {
+        Self {
+            lead,
+            base: Instant::now(),
+            rate: CUE_FORMAT.rate,
+            channels: CUE_FORMAT.channels,
+            frames: 0,
+        }
+    }
+
+    fn end(&self) -> Instant {
+        self.base + Duration::from_secs_f64(self.frames as f64 / f64::from(self.rate))
+    }
+
+    fn wait_until(target: Instant, cancel: &AtomicBool) -> bool {
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= target {
+                return true;
+            }
+            thread::sleep((target - now).min(SINK_SLICE));
+        }
+    }
+}
+
+impl Default for SoftwareSink {
+    fn default() -> Self {
+        Self::new(SINK_LEAD)
+    }
+}
+
+impl Sink for SoftwareSink {
+    fn begin(&mut self, format: Format) {
+        self.base = self.end().max(Instant::now());
+        self.rate = format.rate;
+        self.channels = format.channels;
+        self.frames = 0;
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        let now = Instant::now();
+        if self.end() < now {
+            self.base = now;
+            self.frames = 0;
+        }
+        self.frames += (pcm.len() / (usize::from(self.channels) * 2)) as u64;
+        Self::wait_until(
+            self.end().checked_sub(self.lead).unwrap_or(self.base),
+            cancel,
+        )
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        Self::wait_until(self.end(), cancel)
+    }
+
+    fn discard(&mut self) {
+        self.base = Instant::now();
+        self.frames = 0;
+    }
+}
+
+pub struct Capture<S> {
+    sink: S,
+    file: Option<File>,
+    written: u64,
+}
+
+impl<S: Sink> Capture<S> {
+    pub fn create(sink: S, path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot create the capture file: {e}"))?;
+        Ok(Self {
+            sink,
+            file: Some(file),
+            written: 0,
+        })
+    }
+}
+
+impl<S: Sink> Sink for Capture<S> {
+    fn begin(&mut self, format: Format) {
+        if self.file.is_some() {
+            eprintln!(
+                "announce: capturing from byte {}, {} Hz {} ch",
+                self.written, format.rate, format.channels
+            );
+        }
+        self.sink.begin(format);
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        if let Some(file) = &mut self.file {
+            self.written += pcm.len() as u64;
+            if self.written > MAX_CAPTURE_BYTES || file.write_all(pcm).is_err() {
+                eprintln!("announce: the capture ends, the file is full");
+                self.file = None;
+            }
+        }
+        self.sink.write(pcm, cancel)
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.drain(cancel)
+    }
+
+    fn discard(&mut self) {
+        self.sink.discard();
+    }
+}
+
+pub fn cue() -> &'static [u8] {
+    static CUE: OnceLock<Vec<u8>> = OnceLock::new();
+    CUE.get_or_init(|| {
+        let rate = f64::from(CUE_FORMAT.rate);
+        let mut pcm = Vec::new();
+        for (frequency, seconds) in CUE_TONES {
+            let count = (seconds * rate) as usize;
+            for index in 0..count {
+                let t = index as f64 / rate;
+                let edge = t.min(seconds - t).min(CUE_FADE_S) / CUE_FADE_S;
+                let envelope = 0.5 - 0.5 * (PI * edge).cos();
+                let sample = CUE_AMPLITUDE * envelope * (2.0 * PI * frequency * t).sin();
+                pcm.extend_from_slice(&((sample * f64::from(i16::MAX)) as i16).to_le_bytes());
+            }
+        }
+        pcm
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Finished,
+    Stopped,
+    Replaced,
+    Interrupted,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub cue: Duration,
+    pub response: Option<Duration>,
+    pub first_block: Option<Duration>,
+    pub format: Option<Format>,
+    pub frames: u64,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone)]
+struct Job {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    why: Arc<OnceLock<Outcome>>,
+}
+
+impl Job {
+    fn end(&self, why: Outcome) {
+        let _ = self.why.set(why);
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    current: Option<Job>,
+    #[cfg(test)]
+    last: Option<Report>,
+    #[cfg(test)]
+    reported: u64,
+}
+
+struct Shared {
+    output: Arc<Output>,
+    sink: Mutex<Attenuated<Device>>,
+    state: Mutex<State>,
+    workers: AtomicUsize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn started(&self, id: u64) {
+        let state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id) {
+            self.output.set_playing(true);
+        }
+    }
+
+    fn finished(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id) {
+            state.current = None;
+            self.output.set_playing(false);
+        }
+    }
+
+    fn end(&self, why: Outcome) {
+        let mut state = self.lock();
+        if let Some(job) = state.current.take() {
+            job.end(why);
+            self.output.set_playing(false);
+        }
+    }
+}
+
+struct Worker(Arc<Shared>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type Listening = Box<dyn Fn() -> bool + Send + Sync>;
+
+pub struct Player {
+    origin: Origin,
+    limits: Limits,
+    listening: Listening,
+    shared: Arc<Shared>,
+}
+
+impl Player {
+    pub fn new(
+        origin: Origin,
+        limits: Limits,
+        sink: Device,
+        output: Arc<Output>,
+        listening: Listening,
+    ) -> Self {
+        Self {
+            origin,
+            limits,
+            listening,
+            shared: Arc::new(Shared {
+                sink: Mutex::new(Attenuated::new(sink, Arc::clone(&output))),
+                output,
+                state: Mutex::new(State::default()),
+                workers: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    pub fn interrupt(&self) {
+        self.shared.end(Outcome::Interrupted);
+    }
+
+    fn replace(&self) -> Job {
+        let mut state = self.shared.lock();
+        state.next_id += 1;
+        let job = Job {
+            id: state.next_id,
+            cancel: Arc::default(),
+            why: Arc::default(),
+        };
+        if let Some(previous) = state.current.replace(job.clone()) {
+            previous.end(Outcome::Replaced);
+        }
+        job
+    }
+}
+
+impl Playback for Player {
+    fn announce(&self, url: &str, received: Instant) -> Result<(), String> {
+        let target = self.origin.admit(url).map_err(Refusal::describe)?;
+        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
+            self.shared.workers.fetch_sub(1, Ordering::SeqCst);
+            return Err("busy with earlier announcements".into());
+        }
+        let worker = Worker(Arc::clone(&self.shared));
+        let job = self.replace();
+        if (self.listening)() {
+            self.interrupt();
+            return Err("the voice input is open".into());
+        }
+        let task = Task {
+            origin: self.origin.clone(),
+            target: target.to_string(),
+            limits: self.limits,
+            received,
+            job,
+        };
+        let spawned = thread::Builder::new()
+            .name("announce".into())
+            .spawn(move || {
+                let shared = &worker.0;
+                let report = task.run(shared);
+                log_end(&report);
+                #[cfg(test)]
+                {
+                    let mut state = shared.lock();
+                    if state.reported < task.job.id {
+                        state.reported = task.job.id;
+                        state.last = Some(report);
+                    }
+                }
+                shared.finished(task.job.id);
+            });
+        if spawned.is_err() {
+            self.stop();
+            return Err("cannot start a thread".into());
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.shared.end(Outcome::Stopped);
+    }
+}
+
+struct Task {
+    origin: Origin,
+    target: String,
+    limits: Limits,
+    received: Instant,
+    job: Job,
+}
+
+impl Task {
+    fn run(&self, shared: &Shared) -> Report {
+        let mut report = Report {
+            cue: Duration::ZERO,
+            response: None,
+            first_block: None,
+            format: None,
+            frames: 0,
+            outcome: Outcome::Finished,
+        };
+        let mut sink = shared.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut result = self.play(shared, &mut *sink, &mut report);
+        let drained = sink.drain(&self.job.cancel);
+        if self.job.cancelled() {
+            sink.discard();
+            report.outcome = self.job.why.get().cloned().unwrap_or(Outcome::Stopped);
+            return report;
+        }
+        if !drained && result.is_ok() {
+            result = Err(output_failed());
+        }
+        if let Err(reason) = result {
+            report.outcome = Outcome::Failed(reason);
+        }
+        report
+    }
+
+    fn play(
+        &self,
+        shared: &Shared,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+    ) -> Result<(), String> {
+        let cancel = &*self.job.cancel;
+        if self.job.cancelled() {
+            return Ok(());
+        }
+        sink.begin(CUE_FORMAT);
+        report.cue = self.received.elapsed();
+        shared.started(self.job.id);
+        let (opened, cued) = thread::scope(|scope| {
+            let cueing = thread::Builder::new()
+                .name("cue".into())
+                .spawn_scoped(scope, || sink.write(cue(), cancel))
+                .map_err(|_| "cannot start a thread")?;
+            let opened = self.open(report);
+            Ok::<_, String>((opened, cueing.join().unwrap_or(false)))
+        })?;
+        let (mut decoder, first) = opened?;
+        let format = decoder.format();
+        if !cued {
+            return Err(output_failed());
+        }
+        sink.begin(format);
+        let mut write = |block: &[u8]| {
+            report.frames += (block.len() / format.frame_bytes()) as u64;
+            sink.write(block, cancel)
+                .then_some(())
+                .ok_or_else(output_failed)
+        };
+        write(&first)?;
+        while let Some(block) = decoder
+            .next_block()
+            .map_err(|e| failed(DecodeError::Io(e)))?
+        {
+            write(block)?;
+        }
+        Ok(())
+    }
+
+    fn open(&self, report: &mut Report) -> Result<(Decoder<Body>, Vec<u8>), String> {
+        let cancel = Arc::clone(&self.job.cancel);
+        let body = http_source::fetch(&self.origin, &self.target, self.limits, cancel)
+            .map_err(Refusal::describe)?;
+        report.response = Some(body.responded - self.received);
+        let mut decoder = Decoder::open(body).map_err(failed)?;
+        report.format = Some(decoder.format());
+        let first = decoder
+            .next_block()
+            .map_err(|e| failed(DecodeError::Io(e)))?
+            .ok_or("no audio in the stream")?
+            .to_vec();
+        report.first_block = Some(self.received.elapsed());
+        log_start(report);
+        Ok((decoder, first))
+    }
+}
+
+fn output_failed() -> String {
+    "the output failed".into()
+}
+
+fn failed(error: DecodeError) -> String {
+    match error {
+        DecodeError::Wav(wav) => wav.describe().into(),
+        DecodeError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            "stream ended early".into()
+        }
+        DecodeError::Io(io) => Refusal::from_io(&io).describe(),
+    }
+}
+
+fn millis(duration: Duration) -> String {
+    format!("{:.1} ms", duration.as_secs_f64() * 1000.0)
+}
+
+fn log_start(report: &Report) {
+    let (Some(response), Some(first), Some(format)) =
+        (report.response, report.first_block, report.format)
+    else {
+        return;
+    };
+    eprintln!(
+        "announce: first block {} after the command (cue {}, source response {}, decode {}), {} Hz {} ch",
+        millis(first),
+        millis(report.cue),
+        millis(response),
+        millis(first.saturating_sub(response)),
+        format.rate,
+        format.channels
+    );
+}
+
+fn log_end(report: &Report) {
+    let outcome = match &report.outcome {
+        Outcome::Finished => "finished".to_string(),
+        Outcome::Stopped => "stopped".to_string(),
+        Outcome::Replaced => "replaced".to_string(),
+        Outcome::Interrupted => "interrupted by the voice input".to_string(),
+        Outcome::Failed(reason) => format!("failed: {reason}"),
+    };
+    let seconds = report
+        .format
+        .map_or(0.0, |f| report.frames as f64 / f64::from(f.rate));
+    eprintln!("announce: ended ({outcome}) after {seconds:.2} s of stream audio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        http_source::tests::{origin, quick, read_request, serve},
+        output::Level,
+        wav::{
+            BLOCK_BYTES,
+            tests::{header, pcm},
+        },
+    };
+    use std::{
+        io::Write,
+        net::{SocketAddr, TcpListener},
+        sync::mpsc,
+    };
+
+    #[derive(Default)]
+    struct Record {
+        formats: Vec<Format>,
+        stream: Vec<u8>,
+        cue_bytes: usize,
+        largest_block: usize,
+        discards: usize,
+    }
+
+    struct RecordingSink(Arc<Mutex<Record>>, mpsc::Sender<()>);
+
+    impl Sink for RecordingSink {
+        fn begin(&mut self, format: Format) {
+            let mut record = self.0.lock().unwrap();
+            if record.formats.len() == 2 {
+                *record = Record::default();
+            }
+            record.formats.push(format);
+        }
+
+        fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+            let mut record = self.0.lock().unwrap();
+            record.largest_block = record.largest_block.max(pcm.len());
+            if record.formats.len() == 1 {
+                record.cue_bytes += pcm.len();
+            } else {
+                if record.stream.is_empty() {
+                    let _ = self.1.send(());
+                }
+                record.stream.extend_from_slice(pcm);
+            }
+            !cancel.load(Ordering::SeqCst)
+        }
+
+        fn drain(&mut self, cancel: &AtomicBool) -> bool {
+            !cancel.load(Ordering::SeqCst)
+        }
+
+        fn discard(&mut self) {
+            self.0.lock().unwrap().discards += 1;
+        }
+    }
+
+    struct Harness {
+        player: Player,
+        output: Arc<Output>,
+        listening: Arc<AtomicBool>,
+        record: Arc<Mutex<Record>>,
+        first_block: mpsc::Receiver<()>,
+    }
+
+    fn harness(addr: SocketAddr) -> Harness {
+        let record = Arc::new(Mutex::new(Record::default()));
+        let (sender, first_block) = mpsc::channel();
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let listening = Arc::new(AtomicBool::new(false));
+        let open = Arc::clone(&listening);
+        let player = Player::new(
+            origin(addr),
+            quick(),
+            Box::new(RecordingSink(Arc::clone(&record), sender)),
+            Arc::clone(&output),
+            Box::new(move || open.load(Ordering::SeqCst)),
+        );
+        Harness {
+            player,
+            output,
+            listening,
+            record,
+            first_block,
+        }
+    }
+
+    impl Harness {
+        fn samples(&self) -> Vec<i16> {
+            samples(&self.record.lock().unwrap().stream)
+        }
+
+        fn wait_for(&self, count: usize) -> Vec<i16> {
+            let started = Instant::now();
+            loop {
+                let samples = self.samples();
+                if samples.len() >= count {
+                    return samples;
+                }
+                assert!(started.elapsed() < Duration::from_secs(2), "no samples");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn samples(bytes: &[u8]) -> Vec<i16> {
+        let pairs = bytes.as_chunks::<2>().0;
+        pairs.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
+    }
+
+    fn constant(value: i16, count: usize) -> Vec<u8> {
+        value.to_le_bytes().repeat(count)
+    }
+
+    fn url(addr: SocketAddr) -> String {
+        format!("http://{addr}/announce/x.wav?token=t")
+    }
+
+    fn settle(player: &Player) -> Report {
+        let started = Instant::now();
+        loop {
+            let idle = player.shared.lock().current.is_none();
+            if idle && player.shared.workers.load(Ordering::SeqCst) == 0 {
+                assert!(!player.shared.output.playing());
+                return player.shared.lock().last.take().expect("no report");
+            }
+            assert!(started.elapsed() < Duration::from_secs(3), "did not settle");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn chunked(stream: &mut std::net::TcpStream, bytes: &[u8]) {
+        let _ = write!(stream, "{:x}\r\n", bytes.len());
+        let _ = stream.write_all(bytes);
+        let _ = stream.write_all(b"\r\n");
+    }
+
+    #[test]
+    fn cue_is_short_and_local() {
+        let cue = cue();
+        let seconds = cue.len() as f64 / 2.0 / f64::from(CUE_FORMAT.rate);
+        assert!((0.15..0.2).contains(&seconds), "{seconds}");
+        let peak = cue
+            .chunks(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(peak > 7000 && peak <= 8192, "{peak}");
+        assert!(i16::from_le_bytes([cue[0], cue[1]]).unsigned_abs() < 100);
+    }
+
+    #[test]
+    fn first_block_before_the_whole_file() {
+        let audio = pcm(48_000);
+        let (go, wait) = mpsc::channel::<()>();
+        let sent = audio.clone();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            chunked(&mut s, &header(16_000, 1, None));
+            chunked(&mut s, &sent[..BLOCK_BYTES]);
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            for piece in sent[BLOCK_BYTES..].chunks(1000) {
+                chunked(&mut s, piece);
+            }
+            let _ = s.write_all(b"0\r\n\r\n");
+        });
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(h.output.playing());
+        let started = Instant::now();
+        while h.record.lock().unwrap().stream.len() < BLOCK_BYTES {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.record.lock().unwrap().stream, audio[..BLOCK_BYTES]);
+        assert!(h.player.shared.lock().last.is_none());
+        go.send(()).unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 24_000);
+        assert!(report.cue <= report.response.unwrap());
+        assert!(report.response.unwrap() <= report.first_block.unwrap());
+        let record = h.record.lock().unwrap();
+        assert_eq!(record.stream, audio);
+        assert_eq!(record.cue_bytes, cue().len());
+        assert_eq!(
+            record.formats,
+            [
+                CUE_FORMAT,
+                Format {
+                    rate: 16_000,
+                    channels: 1
+                }
+            ]
+        );
+        assert!(record.largest_block <= BLOCK_BYTES);
+        let request = script.handle.join().unwrap().unwrap();
+        assert!(request.starts_with("GET /announce/x.wav?token=t HTTP/1.1"));
+    }
+
+    #[test]
+    fn response_time_is_kept_apart_from_decoding() {
+        let script = serve(|mut s| {
+            thread::sleep(Duration::from_millis(250));
+            let mut body = header(48_000, 1, Some(9600));
+            body.extend_from_slice(&pcm(9600));
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(&body);
+        });
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        let response = report.response.unwrap();
+        assert!(response >= Duration::from_millis(250), "{response:?}");
+        assert!(report.cue < Duration::from_millis(50), "{:?}", report.cue);
+        let decode = report.first_block.unwrap() - response;
+        assert!(decode < Duration::from_millis(50), "{decode:?}");
+    }
+
+    #[test]
+    fn stop_and_replace_interrupt_quickly() {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(8000));
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        h.player.stop();
+        assert!(!h.output.playing());
+        let report = loop {
+            if let Some(report) = h.player.shared.lock().last.take() {
+                break report;
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "no report");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(report.outcome, Outcome::Stopped);
+        drop(hold);
+
+        let (hold, release) = mpsc::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            read_request(&mut first);
+            let _ = first.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = first.write_all(&header(48_000, 1, None));
+            let _ = first.write_all(&pcm(8000));
+            let (mut second, _) = listener.accept().unwrap();
+            read_request(&mut second);
+            let _ = second.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = second.write_all(&header(8_000, 2, None));
+            let _ = second.write_all(&pcm(400));
+            drop(second);
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        let h = harness(addr);
+        h.player.announce(&url(addr), Instant::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.announce(&url(addr), Instant::now()).unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, 100);
+        drop(hold);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn errors_end_idle_and_the_next_announcement_plays() {
+        let failures: [(&[u8], &str); 4] = [
+            (b"HTTP/1.1 404 Not Found\r\n\r\n", "HTTP status 404"),
+            (
+                b"HTTP/1.1 302 Found\r\nLocation: /announce/y.wav\r\n\r\n",
+                "redirect refused",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\n\r\nID3\x04\0\0\0\0\0\0\0\0\0\0",
+                "not a WAV stream",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF",
+                "WAV header truncated",
+            ),
+        ];
+        for (response, reason) in failures {
+            let script = serve(move |mut s| {
+                let _ = s.write_all(response);
+            });
+            let h = harness(script.addr);
+            h.player
+                .announce(&url(script.addr), Instant::now())
+                .unwrap();
+            assert_eq!(settle(&h.player).outcome, Outcome::Failed(reason.into()));
+            let next = serve(|mut s| {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let _ = s.write_all(&header(48_000, 1, None));
+                let _ = s.write_all(&pcm(960));
+            });
+            let h = harness(next.addr);
+            h.player.announce(&url(next.addr), Instant::now()).unwrap();
+            assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+        }
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+        });
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Failed("stream ended early".into()));
+        assert_eq!(report.frames, 480);
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        assert_eq!(
+            settle(&h.player).outcome,
+            Outcome::Failed("stream stalled".into())
+        );
+        drop(hold);
+    }
+
+    #[test]
+    fn refused_sources_open_no_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let h = harness(addr);
+        for bad in [
+            format!("http://{addr}/elsewhere/x.wav"),
+            format!("http://127.0.0.1:{}/announce/x.wav", addr.port() + 1),
+            format!("http://{addr}/announce/../x.wav"),
+            "https://example.com/announce/x.wav".to_string(),
+        ] {
+            assert_eq!(
+                h.player.announce(&bad, Instant::now()),
+                Err("source not approved".into())
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_err());
+        assert!(!h.output.playing());
+        assert!(h.player.shared.lock().last.is_none());
+    }
+
+    #[test]
+    fn worker_count_is_bounded() {
+        let (hold, release) = mpsc::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept() {
+                held.push(s);
+                if held.len() == 4 {
+                    break;
+                }
+            }
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        let h = harness(addr);
+        let mut accepted = 0;
+        for _ in 0..10 {
+            if h.player.announce(&url(addr), Instant::now()).is_ok() {
+                accepted += 1;
+            }
+        }
+        assert!((1..=MAX_WORKERS).contains(&accepted), "{accepted}");
+        assert!(h.player.shared.workers.load(Ordering::SeqCst) <= MAX_WORKERS);
+        h.player.stop();
+        settle(&h.player);
+        drop(hold);
+    }
+
+    #[test]
+    fn software_sink_paces_to_the_stream_clock() {
+        let mut sink = SoftwareSink::new(Duration::from_millis(50));
+        let cancel = AtomicBool::new(false);
+        sink.begin(Format {
+            rate: 8_000,
+            channels: 1,
+        });
+        let started = Instant::now();
+        assert!(sink.write(&[0; 1600], &cancel));
+        let first = started.elapsed();
+        assert!(
+            first >= Duration::from_millis(45) && first < Duration::from_millis(80),
+            "{first:?}"
+        );
+        assert!(sink.write(&[0; 1600], &cancel));
+        let lead = started.elapsed();
+        assert!(
+            lead >= Duration::from_millis(140) && lead < Duration::from_millis(200),
+            "{lead:?}"
+        );
+        assert!(sink.drain(&cancel));
+        let all = started.elapsed();
+        assert!(
+            all >= Duration::from_millis(200) && all < Duration::from_millis(260),
+            "{all:?}"
+        );
+        cancel.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(!sink.write(&[0; 16_000], &cancel));
+        assert!(started.elapsed() < Duration::from_millis(20));
+    }
+
+    fn held(source: Vec<u8>) -> (crate::http_source::tests::Script, mpsc::Sender<()>) {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            for piece in source.chunks(4800) {
+                let _ = s.write_all(piece);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = release.recv_timeout(Duration::from_secs(3));
+        });
+        (script, hold)
+    }
+
+    #[test]
+    fn the_volume_scales_the_decoded_samples() {
+        let audio = pcm(9600);
+        for (percent, muted) in [
+            (100, false),
+            (50, false),
+            (25, false),
+            (0, false),
+            (80, true),
+        ] {
+            let body = audio.clone();
+            let script = serve(move |mut s| {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let _ = s.write_all(&header(48_000, 1, None));
+                let _ = s.write_all(&body);
+            });
+            let h = harness(script.addr);
+            h.output.change("test", |_| Level { percent, muted });
+            h.player
+                .announce(&url(script.addr), Instant::now())
+                .unwrap();
+            assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+            let gain = if muted {
+                0
+            } else {
+                i64::from(percent) * 65_536 / 100
+            };
+            let expected: Vec<_> = samples(&audio)
+                .iter()
+                .map(|sample| (i64::from(*sample) * gain / 65_536) as i16)
+                .collect();
+            assert!(h.samples() == expected, "{percent} {muted}");
+        }
+    }
+
+    #[test]
+    fn the_volume_and_the_mute_change_a_running_announcement() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        assert_eq!(h.wait_for(2400)[..2400], [10_000; 2400]);
+        h.output.set_percent(50, "test");
+        let count = h.samples().len();
+        let lowered = h.wait_for(count + 4800);
+        let ramp = lowered.iter().position(|s| *s < 10_000).unwrap();
+        assert!(lowered[ramp..].is_sorted_by(|a, b| a >= b));
+        assert!(lowered[ramp + 960..].iter().all(|s| *s == 5_000));
+        h.output.set_muted(true, "test");
+        let count = h.samples().len();
+        let muted = h.wait_for(count + 4800);
+        let silent = muted.iter().position(|s| *s == 0).unwrap();
+        assert!(silent <= count + 240);
+        assert_eq!(muted[silent - 1], 5_000);
+        assert!(muted[silent..].iter().all(|s| *s == 0));
+        assert!(h.output.playing());
+        h.output.set_muted(false, "test");
+        let count = h.samples().len();
+        assert_eq!(h.wait_for(count + 4800).last(), Some(&5_000));
+        h.player.stop();
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+    }
+
+    #[test]
+    fn an_open_voice_input_keeps_announcements_out() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.listening.store(true, Ordering::SeqCst);
+        assert_eq!(
+            h.player.announce(&url(script.addr), Instant::now()),
+            Err("the voice input is open".into())
+        );
+        assert!(!h.output.playing());
+        assert!(h.record.lock().unwrap().formats.is_empty());
+        h.listening.store(false, Ordering::SeqCst);
+        h.player
+            .announce(&url(script.addr), Instant::now())
+            .unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.interrupt();
+        assert!(!h.output.playing());
+        let count = h.samples().len();
+        assert_eq!(settle(&h.player).outcome, Outcome::Interrupted);
+        assert!(h.samples().len() <= count + 240);
+        assert_eq!(h.record.lock().unwrap().discards, 1);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_discarded_or_late_stream_starts_a_new_clock() {
+        let mut sink = SoftwareSink::new(Duration::from_millis(500));
+        let cancel = AtomicBool::new(false);
+        let format = Format {
+            rate: 8_000,
+            channels: 1,
+        };
+        sink.begin(format);
+        assert!(sink.write(&[0; 6400], &cancel));
+        sink.discard();
+        sink.begin(format);
+        let started = Instant::now();
+        assert!(sink.write(&[0; 320], &cancel) && sink.drain(&cancel));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        assert!(sink.write(&[0; 1600], &cancel) && sink.drain(&cancel));
+        assert!(started.elapsed() >= Duration::from_millis(95));
+    }
+
+    #[test]
+    fn the_capture_holds_what_the_output_gets() {
+        let path = std::env::temp_dir().join(format!("opendot-capture-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let sink = SoftwareSink::new(Duration::ZERO);
+        let mut capture = Capture::create(sink, &path).unwrap();
+        assert!(Capture::create(SoftwareSink::default(), &path).is_err());
+        let cancel = AtomicBool::new(false);
+        capture.begin(CUE_FORMAT);
+        assert!(capture.write(&pcm(480), &cancel) && capture.drain(&cancel));
+        assert_eq!(std::fs::read(&path).unwrap(), pcm(480));
+        capture.written = MAX_CAPTURE_BYTES;
+        assert!(capture.write(&pcm(480), &cancel) && capture.file.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), pcm(480));
+        std::fs::remove_file(&path).unwrap();
+    }
+}

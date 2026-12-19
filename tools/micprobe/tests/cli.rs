@@ -207,3 +207,42 @@ fn mute_diagnostic_is_linux_only() {
     assert!(!ok);
     assert!(err.contains("needs Linux"));
 }
+
+#[test]
+fn the_direct_source_takes_no_polarity_and_has_a_highest_rate() {
+    let direct = ["--source", "direct", "--input", "/dev/null"];
+    let (ok, _, err) = mute(&[&direct[..], &["--polarity", "set-is-muted"]].concat());
+    assert!(!ok);
+    assert!(err.contains("takes no --polarity"));
+    let (ok, _, err) = mute(&[&direct[..], &["--interval-ms", "19"]].concat());
+    assert!(!ok);
+    assert!(err.contains("at least 20"));
+    let (ok, _, err) = mute(&["--input", "/dev/null", "--cpld", "/sys"]);
+    assert!(!ok);
+    assert!(err.contains("--cpld belongs"));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn the_direct_source_reports_faults_and_exits_4() {
+    let (ok, _, err) = mute(&["--source", "direct", "--input", "/dev/null"]);
+    assert!(!ok);
+    assert!(err.contains("explicit --cpld"));
+    let out = micprobe()
+        .args(["mute", "--source", "direct", "--input", "/dev/null"])
+        .args(["--cpld", "/sys/bus/i2c/devices/none"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("line=none status=open-failed:errno-2"),
+        "{text}"
+    );
+    assert!(text.contains("compare=no-direct"), "{text}");
+    assert!(text.contains("faults=1 agree=0"), "{text}");
+    assert!(text.contains("evdev_lost=1 end=no-direct"), "{text}");
+}

@@ -1,0 +1,224 @@
+use crate::{
+    Error, Result,
+    ring::{MAX, ModuleState, Rgb, Ring},
+    scene::{self, Order, State},
+};
+use std::{fmt, io, num::NonZeroU8};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Intensity([u32; 3]),
+    Brightness(u32),
+}
+
+impl Change {
+    pub fn attribute(&self) -> &'static str {
+        match self {
+            Change::Intensity(_) => "multi_intensity",
+            Change::Brightness(_) => "brightness",
+        }
+    }
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Change::Intensity([a, b, c]) => write!(f, "{a} {b} {c}"),
+            Change::Brightness(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+pub trait Leds {
+    fn state(&self, module: &str) -> io::Result<ModuleState>;
+    fn write(&mut self, module: &str, change: Change) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Shown,
+    Released,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    baseline: ModuleState,
+    last: ModuleState,
+    attempted: ModuleState,
+}
+
+impl Held {
+    fn owns(&self, now: &ModuleState) -> bool {
+        [self.last.brightness, self.attempted.brightness].contains(&now.brightness)
+            && [self.last.intensity, self.attempted.intensity].contains(&now.intensity)
+    }
+}
+
+pub struct Indicator<L> {
+    ring: Ring,
+    leds: L,
+    ceiling: NonZeroU8,
+    order: Order,
+    held: Vec<Option<Held>>,
+}
+
+impl<L: Leds> Indicator<L> {
+    pub fn new(ring: Ring, leds: L, ceiling: NonZeroU8, order: Order) -> Self {
+        let held = vec![None; ring.modules.len()];
+        Indicator {
+            ring,
+            leds,
+            ceiling,
+            order,
+            held,
+        }
+    }
+
+    pub fn leds(&self) -> &L {
+        &self.leds
+    }
+
+    pub fn leds_mut(&mut self) -> &mut L {
+        &mut self.leds
+    }
+
+    pub fn show(&mut self, state: &State) -> Result<Outcome> {
+        let Some(frame) = scene::frame(state, &self.order) else {
+            self.release()?;
+            return Ok(Outcome::Released);
+        };
+        let shown = self
+            .check()
+            .and_then(|()| (0..frame.len()).try_for_each(|i| self.light(i, frame[i])));
+        if let Err(e) = shown {
+            let _ = self.release();
+            return Err(e);
+        }
+        Ok(Outcome::Shown)
+    }
+
+    pub fn release(&mut self) -> Result<()> {
+        let mut first = Ok(());
+        for i in 0..self.held.len() {
+            let done = self.restore(i);
+            if first.is_ok() {
+                first = done;
+            }
+        }
+        first
+    }
+
+    pub fn probe(&mut self) -> Result<()> {
+        self.release()?;
+        self.check()?;
+        let probed = (0..self.held.len()).try_for_each(|i| self.rewrite(i));
+        let released = self.release();
+        probed.and(released)
+    }
+
+    fn rewrite(&mut self, i: usize) -> Result<()> {
+        let Some(Held { baseline, .. }) = self.held[i] else {
+            return Ok(());
+        };
+        let name = &self.ring.modules[i].name;
+        for change in [
+            Change::Intensity(baseline.intensity),
+            Change::Brightness(baseline.brightness),
+        ] {
+            self.leds
+                .write(name, change)
+                .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
+        }
+        let now = self.state(name)?;
+        if now != baseline {
+            return Err(Error::Busy(format!("{name} ({now})")));
+        }
+        Ok(())
+    }
+
+    fn check(&mut self) -> Result<()> {
+        let taking = self.held.iter().all(Option::is_none);
+        let mut now = Vec::new();
+        for (module, held) in self.ring.modules.iter().zip(&self.held) {
+            let state = self.state(&module.name)?;
+            let ours = match held {
+                Some(held) => held.owns(&state),
+                None => taking && state.dark(),
+            };
+            if !ours {
+                return Err(Error::Busy(format!("{} ({state})", module.name)));
+            }
+            now.push(state);
+        }
+        if taking {
+            self.held = now
+                .into_iter()
+                .map(|s| {
+                    Some(Held {
+                        baseline: s,
+                        last: s,
+                        attempted: s,
+                    })
+                })
+                .collect();
+        }
+        Ok(())
+    }
+
+    fn light(&mut self, i: usize, color: Rgb) -> Result<()> {
+        let ceiling = u32::from(self.ceiling.get());
+        let intensity = self.ring.modules[i]
+            .channels
+            .map(|c| (u32::from(color.get(c)) * ceiling).div_ceil(MAX));
+        self.write(i, Change::Intensity(intensity))?;
+        if color != Rgb::OFF {
+            self.write(i, Change::Brightness(MAX))?;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, i: usize) -> Result<()> {
+        let Some(held) = self.held[i] else {
+            return Ok(());
+        };
+        let now = self.state(&self.ring.modules[i].name)?;
+        if held.owns(&now) {
+            self.held[i] = Some(Held {
+                last: now,
+                attempted: now,
+                ..held
+            });
+            self.write(i, Change::Brightness(held.baseline.brightness))?;
+            self.write(i, Change::Intensity(held.baseline.intensity))?;
+        }
+        self.held[i] = None;
+        Ok(())
+    }
+
+    fn state(&self, module: &str) -> Result<ModuleState> {
+        self.leds
+            .state(module)
+            .map_err(|e| Error::Io(module.into(), e))
+    }
+
+    fn write(&mut self, i: usize, change: Change) -> Result<()> {
+        let Some(held) = self.held[i].as_mut() else {
+            return Ok(());
+        };
+        let mut next = held.last;
+        match change {
+            Change::Intensity(v) => next.intensity = v,
+            Change::Brightness(v) => next.brightness = v,
+        }
+        if next == held.last {
+            return Ok(());
+        }
+        held.attempted = next;
+        let name = &self.ring.modules[i].name;
+        self.leds
+            .write(name, change)
+            .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
+        held.last = next;
+        Ok(())
+    }
+}

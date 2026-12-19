@@ -1,5 +1,6 @@
 use crate::decimate::Decimator;
 use crate::frame::{FULL_SCALE, Layout};
+use crate::hardware::HardwareReading;
 use crate::mute::{Gate, Policy};
 use crate::timeline::{Anchor, TimedReading};
 
@@ -138,8 +139,12 @@ impl Pipeline {
         self.gate.observe(timed);
     }
 
-    pub fn confirm_hardware(&mut self, timed: TimedReading) {
-        self.gate.confirm_hardware(timed);
+    pub fn confirm_hardware(&mut self, reading: HardwareReading) {
+        self.gate.confirm_hardware(reading);
+    }
+
+    pub fn confirm_simulated(&mut self, timed: TimedReading) {
+        self.gate.confirm_simulated(timed);
     }
 
     pub fn xrun(&mut self) {

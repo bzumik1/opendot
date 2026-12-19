@@ -1,10 +1,14 @@
+pub mod cpld;
+pub mod cpld_sysfs;
 pub mod decimate;
 pub mod dropout;
 pub mod evdev;
 pub mod frame;
+pub mod hardware;
 pub mod ident;
 pub mod level;
 pub mod mute;
+pub mod mute_compare;
 pub mod mute_events;
 pub mod mute_sensor;
 pub mod report;

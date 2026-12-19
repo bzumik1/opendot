@@ -421,6 +421,38 @@ mod linux {
     }
 
     #[test]
+    fn a_fifo_without_a_writer_is_refused_without_waiting() {
+        let path = std::env::temp_dir().join(format!("micprobe-fifo-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (done, result) = std::sync::mpsc::channel();
+        let opened = path.clone();
+        std::thread::spawn(move || {
+            let mut s = MuteSensor::new(
+                EvdevOpener {
+                    sys: Kernel,
+                    path: opened,
+                },
+                Polarity::SetMeansMuted,
+            );
+            let _ = done.send(s.read());
+        });
+        let r = result.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::remove_file(&path).unwrap();
+        let r = r.expect("the open waits for a writer");
+        assert_eq!(
+            (r.reading, r.status),
+            (
+                MuteReading::Unknown,
+                Status::OpenFailed(io::ErrorKind::InvalidInput)
+            )
+        );
+    }
+
+    #[test]
     fn character_device_without_evdev_ioctls_is_unknown() {
         let mut s = MuteSensor::new(
             EvdevOpener {

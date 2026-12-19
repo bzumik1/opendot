@@ -402,9 +402,14 @@ dependencies = [
  "base64",
  "libc",
  "micprobe",
+ "opendot-peripherals",
  "snow",
  "voice-input",
 ]
+
+[[package]]
+name = "opendot-peripherals"
+version = "0.1.0"
 
 [[package]]
 name = "p256"

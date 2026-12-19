@@ -1,0 +1,269 @@
+import argparse
+import asyncio
+import importlib.util
+import json
+import pathlib
+import re
+import sys
+import tempfile
+import urllib.parse
+
+from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.helpers import entity_registry
+
+
+def load(name):
+    key = name.replace("-", "_")
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, pathlib.Path(__file__).with_name(f"{name}.py"))
+        sys.modules[key] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[key])
+    return sys.modules[key]
+
+
+core = load("ha-core-check")
+audio = load("announce_audio")
+check = core.check
+until = core.until
+
+PROXY = "http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/"
+TTS = "tts.opendot_test_tts"
+RATE = audio.RATE
+WAV = {"preferred_format": "wav"}
+RAMP = int(RATE * audio.RAMP_S)
+FEATURES = 0x10160C
+SECRETS = ("http:", "https:", "/api/", "ffmpeg", "192.0.2.1", "media-source", "tone")
+
+
+class Announcer(core.Satellite):
+    def __init__(self, hass, entity_id, capture):
+        super().__init__(hass, entity_id)
+        self.capture = capture
+
+    @property
+    def attributes(self):
+        return self.hass.states.get(self.entity_id).attributes
+
+    async def call(self, service, domain="media_player", **data):
+        target = {} if domain == "tts" else {"entity_id": self.entity_id}
+        await self.hass.services.async_call(domain, service, {**target, **data}, blocking=True)
+
+    async def speak(self, message, options=WAV):
+        await self.call(
+            "speak", "tts", entity_id=TTS, media_player_entity_id=self.entity_id,
+            message=message, cache=False, options=options,
+        )
+
+    async def play(self, media, announce=True):
+        await self.call("play_media", media_content_id=media, media_content_type="music", announce=announce)
+
+    async def level(self, percent, muted=False):
+        if round(self.attributes["volume_level"] * 100) != percent:
+            await self.call("volume_set", volume_level=percent / 100)
+        if self.attributes["is_volume_muted"] != muted:
+            await self.call("volume_mute", is_volume_muted=muted)
+        await until(
+            lambda: round(self.attributes["volume_level"] * 100) == percent
+            and self.attributes["is_volume_muted"] == muted,
+            f"Home Assistant shows {percent} %{', muted' if muted else ''}",
+        )
+
+
+def speech(message):
+    query = urllib.parse.urlencode({"message": message, "tts_options": json.dumps(WAV)})
+    return f"media-source://tts/{TTS}?{query}"
+
+
+def streams(agent, mark):
+    return audio.segments(agent.lines[mark:])
+
+
+async def stream_start(agent, mark, label):
+    await until(lambda: len(streams(agent, mark)) == 2, f"{label}: the stream follows the cue")
+    (cue, _, _), (stream, rate, channels) = streams(agent, mark)
+    check((stream - cue, rate, channels) == (2 * audio.CUE_SAMPLES, RATE, 1), f"{label}: 48 kHz mono after the whole cue")
+    return stream
+
+
+async def ended(agent, mark, outcome, label, seconds=20):
+    line = await agent.wait_for(mark, "announce: ended", seconds)
+    check(line.startswith(f"announce: ended ({outcome})"), f"{label}: {line.removeprefix('announce: ')}")
+
+
+async def whole(agent, player, start, percent, muted, label, frequency=440):
+    mark = agent.mark()
+    player.states = []
+    await start()
+    await ended(agent, mark, "finished", label)
+    await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
+    begins = await stream_start(agent, mark, label)
+    samples = player.capture.read(begins)
+    expected = audio.scaled(audio.tone(RATE, 1, frequency), percent, muted)
+    check(samples == expected, f"{label}: the output gets the speech sample for sample, scaled ({len(samples)} samples)")
+
+
+async def volumes(agent, player):
+    for percent, muted in ((100, False), (35, False), (100, True)):
+        await player.level(percent, muted)
+        label = f"tts.speak at {percent} %{', muted' if muted else ''}"
+        await whole(agent, player, lambda: player.speak("tone 440 1"), percent, muted, label)
+    await player.level(50)
+    await whole(agent, player, lambda: player.play(speech("tone 660 1")), 50, False, "play_media with announce", 660)
+    captured = []
+    for percent in (100, 25):
+        await player.level(percent)
+        mark, label = agent.mark(), f"tts.speak in Home Assistant's default format at {percent} %"
+        await player.speak("tone 440 1", {})
+        await ended(agent, mark, "finished", label)
+        captured.append(player.capture.read(await stream_start(agent, mark, label)))
+    check(len(captured[0]) >= RATE and max(captured[0]) > audio.AMPLITUDE * 0.9, "the default format plays the whole speech")
+    check(captured[1] == audio.scaled(captured[0], 25), "the default format: the same samples, scaled")
+
+
+async def changes(agent, player):
+    await player.level(100)
+    mark = agent.mark()
+    await player.speak("tone 440 30")
+    start = await stream_start(agent, mark, "long speech")
+    original = audio.tone(RATE, 30)
+    position, level = 0, (100, False)
+    for percent, muted in ((20, False), (20, True), (20, False), (70, False)):
+        label = f"{level[0]} %{' muted' * level[1]} to {percent} %{' muted' * muted} during the speech"
+        before = (player.capture.size - start) // 2
+        await player.level(percent, muted)
+        size = player.capture.size
+        await until(lambda: player.capture.size > size + RATE, f"{label}: the speech goes on")
+        captured = player.capture.read(start)[position:]
+        part = original[position : position + len(captured)]
+        found = audio.change(captured, audio.scaled(part, *level), audio.scaled(part, percent, muted))
+        check(found and position + found[0] >= before, f"{label}: the samples change after the command")
+        check(found[1] - found[0] <= RAMP, f"{label}: exact before and after a ramp of at most 20 ms")
+        position, level = position + found[1], (percent, muted)
+    await player.call("media_stop")
+    await ended(agent, mark, "stopped", "media_stop")
+    await until(lambda: player.state == "idle", "media_stop: Home Assistant shows idle")
+    size = player.capture.size
+    await asyncio.sleep(0.5)
+    check(player.capture.size == size, "media_stop: no sample follows")
+
+
+async def failures(agent, player):
+    size, mark = player.capture.size, agent.mark()
+    await player.play(speech("tone 440 1"), announce=False)
+    await agent.wait_for(mark, "output: refused, only announcements are played")
+    await until(lambda: player.state == "idle", "play_media without announce: idle")
+    check(player.capture.size == size, "play_media without announce: nothing is played")
+    mark = agent.mark()
+    await player.play("http://127.0.0.1:1/none.wav")
+    await ended(agent, mark, "failed: WAV header truncated", "media that Home Assistant cannot read")
+    await until(lambda: player.state == "idle", "media that Home Assistant cannot read: idle")
+    await whole(agent, player, lambda: player.speak("tone 440 1"), 70, False, "the speech after the failures")
+
+
+async def conflict(hass, agent, satellite, player):
+    check((await agent.command("mute off")).startswith("voice: mute off"), "the owner unmutes")
+    mark = agent.mark()
+    await player.speak("tone 440 30")
+    await stream_start(agent, mark, "speech before the run")
+    call = await core.streaming(hass, agent, "run during the speech")
+    await ended(agent, mark, "interrupted by the voice input", "run during the speech")
+    await until(lambda: player.state == "idle", "run during the speech: the player is idle")
+    mark, size = agent.mark(), player.capture.size
+    await player.speak("tone 440 1")
+    await agent.wait_for(mark, "output: refused, the voice input is open")
+    received = len(call.audio)
+    await until(lambda: len(call.audio) > received + 10 * core.FRAME_BYTES, "speech during the run: the STT still gets audio")
+    check(core.synthetic(core.LONG).startswith(bytes(call.audio)), "speech during the run: the STT has the agent's frames only")
+    check((player.capture.size, player.state) == (size, "idle"), "speech during the run: nothing is played")
+    await agent.command("stop")
+    await until(lambda: satellite.state == "idle", "stop: the satellite is idle")
+    await core.quiet(hass, agent, "after the run")
+    mark, size = agent.mark(), player.capture.size
+    await core.full_run(hass, agent, satellite, core.FRAMES, "whole Assist run")
+    await core.quiet(hass, agent, "after the whole run")
+    check(not agent.since(mark, "announce:") and player.capture.size == size, "the answer of the run is not played by itself")
+    await whole(agent, player, lambda: player.speak("tone 440 1"), 70, False, "the speech after the run")
+
+
+async def reconnection(hass, agent, player, entry):
+    mark = agent.mark()
+    await player.speak("tone 440 8")
+    start = await stream_start(agent, mark, "entry disabled")
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await agent.wait_for(mark, ": closed")
+    player.states = []
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+    await until(lambda: player.state == "playing", "entry enabled again: the player is still playing")
+    check(round(player.attributes["volume_level"] * 100) == 70, "entry enabled again: the volume is kept")
+    await ended(agent, mark, "finished", "the speech over the reconnection")
+    await until(lambda: player.state == "idle", "the speech over the reconnection: idle at its end")
+    expected = audio.scaled(audio.tone(RATE, 8), 70)
+    check(player.capture.read(start) == expected, "the speech over the reconnection: no sample is lost")
+
+
+async def restart(hass, agent, player, make_agent):
+    mark = agent.mark()
+    await player.speak("tone 440 30")
+    await stream_start(agent, mark, "agent killed")
+    await agent.kill()
+    await until(lambda: player.state == "unavailable", "agent killed: the player is unavailable")
+    agent = make_agent()
+    await agent.wait_for(0, "voice: client subscribed", 90)
+    await until(lambda: player.state == "idle", "agent restarted: the player is idle")
+    await core.quiet(hass, agent, "agent restarted")
+    check(not streams(agent, 0), "agent restarted: the old speech does not come back")
+    await player.level(100)
+    await whole(agent, player, lambda: player.speak("tone 440 1"), 100, False, "agent restarted")
+    return agent
+
+
+async def scenario(hass, binary, key_file, key, wrong_key):
+    port = core.free_port()
+    directory = pathlib.Path(tempfile.mkdtemp())
+    agents = []
+    player = None
+
+    def make_agent():
+        capture = audio.Capture(directory / f"capture-{len(agents)}")
+        core.Agent.options = (
+            "--output", "simulated", "--announce-source", PROXY, "--announce-capture", str(capture.path),
+        )
+        agents.append(core.Agent(binary, port, str(key_file)))
+        if player:
+            player.capture = capture
+        return agents[-1]
+
+    try:
+        await core.add_speech(hass)
+        agent = make_agent()
+        await agent.wait_for(0, "serving")
+        entry = await core.add_device(hass, port, key, wrong_key)
+        core.ENTITIES = core.ENTITIES | {"0/media_player/Announcer"}
+        satellite, _ = await core.check_entities(hass, entry)
+        await agent.wait_for(0, "voice: client subscribed")
+        items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)
+        [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
+        player = Announcer(hass, entity_id, audio.Capture(directory / "capture-0"))
+        check(player.state == "idle", "the announcer is idle")
+        check(player.attributes["supported_features"] & FEATURES == FEATURES, "it has the volume, the mute, play media, stop and announce")
+        await core.quiet_start(hass, agent)
+        await volumes(agent, player)
+        await changes(agent, player)
+        await failures(agent, player)
+        check(not agent.since(0, "requested") and not core.pipeline_runs(hass), "no announcement starts an Assist run")
+        await conflict(hass, agent, satellite, player)
+        await reconnection(hass, agent, player, entry)
+        await restart(hass, agent, player, make_agent)
+    finally:
+        for agent in agents:
+            await agent.kill()
+    log = "".join(core.Agent.log)
+    check(key not in log and wrong_key not in log, "no key in the agent's log")
+    check(not any(text in log for text in SECRETS), "no address, path or message in the agent's log")
+    check(not re.search(r"[0-9a-zA-Z_-]{22,}", re.sub(r"opendot-000001", "", log)), "nothing like a token in the agent's log")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("agent")
+    core.run(parser.parse_args().agent, scenario)
