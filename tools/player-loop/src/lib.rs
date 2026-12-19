@@ -298,7 +298,7 @@ pub fn require_virtual(root: &Path) -> Result<(), String> {
 }
 
 pub fn check_input(bytes: usize) -> Result<(), String> {
-    if bytes < MIN_BYTES || bytes > MAX_BYTES || bytes % 2 != 0 {
+    if !(MIN_BYTES..=MAX_BYTES).contains(&bytes) || !bytes.is_multiple_of(2) {
         return Err(format!(
             "the input has {bytes} bytes, expected an even count from {MIN_BYTES} to {MAX_BYTES}"
         ));
