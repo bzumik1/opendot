@@ -101,12 +101,13 @@ def free_port():
 
 class Agent:
     log = []
+    source = "synthetic"
 
     def __init__(self, binary, port, key_file):
         self.lines = []
         self.process = subprocess.Popen(
             [binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC,
-             "--encryption-key-file", key_file, "--voice", "synthetic"],
+             "--encryption-key-file", key_file, "--voice", self.source],
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -240,7 +241,13 @@ async def check_entities(hass, entry):
     return Satellite(hass, kinds["assist_satellite"]), uptime
 
 
-async def full_run(hass, agent, satellite, frames, label):
+async def check_synthetic(agent, mark, audio, frames, label):
+    sent = synthetic(frames)
+    whole = len(sent) - len(sent) % CHUNK_BYTES
+    check(audio == sent[:whole], f"{label}: the STT gets the agent's PCM byte for byte ({whole} bytes)")
+
+
+async def full_run(hass, agent, satellite, frames, label, check_audio=check_synthetic):
     calls = hass.data["opendot_test"]
     count, runs, mark = len(calls), pipeline_runs(hass), agent.mark()
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle before the start")
@@ -251,10 +258,8 @@ async def full_run(hass, agent, satellite, frames, label):
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is idle again")
     check(len(calls) == count + 1, f"{label}: the test STT is called once")
     call = calls[-1]
-    sent = synthetic(frames)
-    whole = len(sent) - len(sent) % CHUNK_BYTES
     check(call.outcome == "finished", f"{label}: the audio stream ends normally")
-    check(bytes(call.audio) == sent[:whole], f"{label}: the STT gets the agent's PCM byte for byte ({whole} bytes)")
+    await check_audio(agent, mark, bytes(call.audio), frames, label)
     times = [next(at for at, size in call.arrivals if size > index * FRAME_BYTES) for index in range(frames)]
     fault = pace.pace_fault(times, receiver.stalled)
     span = f"{times[-1] - times[0]:.2f} s, receiver stood still {receiver.stalled:.2f} s"
@@ -474,7 +479,7 @@ def prepare():
     return config, key_file, key, wrong_key
 
 
-async def main(binary, config, key_file, key, wrong_key):
+async def main(binary, config, key_file, key, wrong_key, scenario=scenario):
     hass = await bootstrap.async_setup_hass(runner.RuntimeConfig(config_dir=str(config), skip_pip=True))
     check(hass is not None and not hass.config.recovery_mode, f"Home Assistant {__version__} starts")
     try:
@@ -485,12 +490,16 @@ async def main(binary, config, key_file, key, wrong_key):
     print(f"PASS: {checks} checks")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("agent")
-    arguments = parser.parse_args()
+def run(binary, scenario=scenario):
     check_isolation()
     prepared = prepare()
     loop = runner.create_event_loop()
     asyncio.set_event_loop(loop)
-    loop.run_until_complete(main(arguments.agent, *prepared))
+    loop.run_until_complete(main(binary, *prepared, scenario))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("agent")
+    arguments = parser.parse_args()
+    run(arguments.agent)

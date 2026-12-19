@@ -11,15 +11,28 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | `--voice simulated-ul9`, feature `simulated-voice-input` | `agent/src/voice_input.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
 
-The default build still accepts `--voice synthetic` only. There is no option, in any build, that reaches a real device: a hardware source would need its own `Opener` for the switch and its own capture loop, and neither exists in the agent.
+Two sources are easy to confuse:
+
+| | `synthetic` | `simulated-ul9` |
+|---|---|---|
+| Build | default | only with the feature `simulated-voice-input` |
+| Audio | a 16 kHz number sequence made in the agent | generated UL9 frames through micprobe's `Pipeline`, its filter, retention and gate |
+| Mute | typed on the console (`mute on`, `mute off`) | a simulated evdev switch; the console cannot unmute |
+| What a pass shows | the voice protocol | the voice protocol **and** the gate in front of it |
+| Described in | [voice-satellite.md](voice-satellite.md) | here |
+
+The default build refuses `--voice simulated-ul9`. No build has an option that reaches a real device. `Input` accepts only a switch that implements `SimulatedSwitch`; that trait is sealed inside the crate and only the simulation implements it, so code that passes micprobe's real evdev opener does not compile. `Input` also refuses every live profile, whatever evidence it names.
 
 | Value (feature build only) | Meaning |
 |---|---|
-| `simulated-ul9` | synthetic profile that assumes a switch latency of 110 ms |
+| `simulated-ul9` | micprobe's synthetic profile, which assumes a switch latency of 250 ms |
 | `simulated-ul9:MS` | the same with another assumed latency, 0–1000 ms |
 | `simulated-ul9:unverified` | polarity unknown: never opens |
+| `simulated-ul9:stepped` | the input's clock advances with the capture instead of the host's clock; can be combined with `MS` or `unverified` |
 
-The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `events`, `unplug` and `stall`. It has no `mute off`: only the gate can unmute.
+At the start the agent prints `input: gate profile=synthetic latency_ms=250 retention_frames=33612 reference_offset=5602 max_rate_error_ppm=500 proof=none`. `proof=none` is the point: nothing here is evidence about a real switch.
+
+The console takes `start FRAMES`, `stop`, `status` and the simulated events `press LATENCY_MS`, `release`, `pulse MS`, `xrun`, `gap`, `clock`, `drift PPM`, `events`, `unplug` and `stall`. It has no `mute off`: only the gate can unmute.
 
 ## Rules
 
@@ -32,13 +45,29 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 
 ### The policy is given, not assumed
 
-`Input::ul9` takes micprobe's `Policy` from the caller and has no default. The retention, the number of samples skipped after a start ((retention + 240 filter frames) / 6, rounded up) and the stall limit (the oldest accepted reading) are computed from it. A policy is refused if its hold is below 250 ms, if it tolerates older readings, larger clock errors or longer zero runs than micprobe's own, or if its rate is not 96 kHz.
+`Input::ul9` takes micprobe's `Policy` from the caller and has no default. The retention, the reference offset, the samples skipped after a start and the stall limit all come from that policy through the pipeline. The offset is not a constant: code that needs it has to ask (`reference_offset()`).
 
-micprobe's own 70 ms for the switch is an assumption. Another agent working on micprobe reports that it does not hold for the hardware: two delays of 50 ms and an I²C transfer come before the event. That was not checked here and micprobe is not changed here. The simulation uses 110 ms so that 100 and 105 ms can be tested inside the bound. **110 ms is a test profile, not a measured or recommended value.**
+| Assumed latency | Retention (frames at 96 kHz) | Reference offset (samples at 16 kHz) |
+|---|---|---|
+| 110 ms | 20 166 | 3361 |
+| 250 ms | 33 612 (350.1 ms) | 5602 |
+| 333 ms | 41 586 | 6931 |
+
+The retention is the oldest accepted switch reading (100 ms) plus the assumed latency, lengthened by the tolerated 500 ppm of clock error and rounded up to whole output samples.
+
+A policy is refused if it is not synthetic, if it assumes more than 1000 ms, if its hold is below 250 ms, if it tolerates older readings, larger clock errors, more drift, a longer anchor lead or longer zero runs than micprobe's own, or if its rate is not 96 kHz.
+
+**250 ms is a test profile, not a measured or recommended value.** What is known of the real switch path is in [mic.md](mic.md).
+
+### Drift
+
+The gate measures the sample clock against the host clock and stays closed until the rate is qualified. Up to 500 ppm is covered by the retention. Beyond it the input closes as `unsynced` and does not open again until the rate is back.
 
 ## What is guaranteed, and from when
 
-Let *L* be the real time from the press to the kernel's report, *A* the assumed latency. If *L* ≤ *A* and the timestamps are honest, no sample that contains anything captured after the press reaches the socket, now or after the next opening. If *L* > *A*, at most *L* − *A* − 100 ms of it can leave.
+Let *L* be the real time from the press to the kernel's report, *A* the assumed latency. If *L* ≤ *A* and the timestamps are honest, no sample that contains anything captured after the press reaches the socket, now or after the next opening.
+
+If *L* > *A*, nothing is guaranteed. How much leaves then depends on the age of the switch reading. The gate accepts readings up to 100 ms old, so in the worst case *L* − *A* can leave: 50 ms at 300 ms, 150 ms at 400 ms, 350 ms at 600 ms. `Input` reads the switch afresh for every block, so in this simulation a leak appears only above *L* = retention, about 350 ms, and is at most *L* − 350 ms. **That 251 and 300 ms leaked nothing below is this margin, not a guarantee.**
 
 Audio captured **before** the press is another matter:
 
@@ -48,53 +77,111 @@ Audio captured **before** the press is another matter:
 
 ## Verification
 
-`tools/ha-voice-input-check.py` runs the agent on loopback and connects the real aioesphomeapi with Noise. It has its own Python implementation of the frames and the filter, finds the only capture frame at which the received audio fits, and compares **every** sample. From that it knows the newest capture frame in every sample. Blocks are irregular, 1 to 1500 frames.
+### Inputs of this integration
 
-Each press checks that audio had reached the client before it, that nothing captured after it arrives, that the release alone sends nothing, and that a new `start` sends only audio captured after that start. A switch slower than assumed (300 ms) is the negative control: the leak must be found.
+| From | Commit |
+|---|---|
+| this branch before | `803a2962a50ca3541bfb7c7c2586cf400579307e` |
+| micprobe: profiles, dynamic offset, drift | `03c3db17ab114c71a6f71c2d26ffd2c3f9df9d50` |
+| voice satellite: reconnect fix `8762d2c`, real Home Assistant, single client, pings, pace checks | `4ea672db0a95bff120dc3c0b30ae0e4c2655ae52` |
 
-One run, aarch64 release build under QEMU, aioesphomeapi 46.34.0:
+### How the audio is compared
+
+`tools/ha-voice-input-check.py` runs the agent on loopback and connects the real aioesphomeapi with Noise. It has its own Python implementation of the frames, the filter and the retention, finds the only capture frame at which the received audio fits, and compares **every** sample. From that it knows the newest capture frame in every sample. Blocks are irregular, 1 to 1500 frames.
+
+Each press checks that audio had reached the client before it, that nothing captured after it arrives, that the release alone sends nothing, and that a new `start` sends only audio captured after that start. 400 and 600 ms are the positive controls: there the leak **must** be found, so a check that cannot see one fails.
+
+### Simulated time and real time
+
+The check has two parts, and a run without `--part` does both.
+
+| | `--part simulated-time` | `--part real-time` |
+|---|---|---|
+| Source | `simulated-ul9:stepped` | `simulated-ul9` |
+| The input's clock | advances with each captured block | the host's |
+| A busy host | delays the run, does not change the result | closes the input after 100 ms without capture, and the check **fails** |
+| Covers | all latencies, doubts, drift, queue, slow and hanging clients, reconnects, other profiles | a whole run, 250 and 400 ms, a stall of 300 ms, a dropped connection |
+
+Both use the same gate and the same limits. A failed real-time part is never retried or ignored; it prints how often the capture ran late. The first run before the split failed that way: the host delayed the capture by 104 ms and the input closed, as it should. Network and frame pace use the real clock in both parts.
+
+### Results
+
+2026-12-19, Debian 12 container without a network, Rust 1.100.0, Python 3.11.2, QEMU 7.2.22, everything pinned to one CPU at nice 19 on a busy host.
+
+aarch64 release build under QEMU, aioesphomeapi 46.35.1, simulated time:
 
 | Assumed | Switch reports after | Samples sent before / after the press | Captured after the press | Newest sample relative to the press |
 |---|---|---|---|---|
-| 110 ms | 105 ms | 15360 / 1536 | 0 | 140.6 ms before |
-| 110 ms | 0 ms | 5632 / 0 | 0 | 246.3 ms before |
-| 110 ms | 100 ms | 8704 / 1536 | 0 | 128.1 ms before |
-| 110 ms | 70 ms | 6144 / 1024 | 0 | 167.4 ms before |
-| 110 ms | 110 ms | 6144 / 1536 | 0 | 134.8 ms before |
-| 110 ms | 300 ms | 6144 / 5120 | 1237 | 77.3 ms **after** |
-| 150 ms | 150 ms | 6144 / 2560 | 0 | 121.5 ms before |
-
-`cargo test -p voice-input --features simulation` covers the same without a network, with a clock the test controls: 60 seeds with presses at any point of a block and latencies of 100, 105, 110 ms and random ones up to 110; profiles of 0, 70, 105, 110 and 150 ms, each with a press at its exact bound; eleven kinds of doubt; polarity; overflow; stall; a start inside a block; channel selection.
-
-Results on 2026-12-19 (Ubuntu 24.04 container, Rust 1.100.0, Python 3.13.18, QEMU 8.2.2):
+| 250 ms | 0 ms | 5632 / 0 | 0 | 366.1 ms before |
+| 250 ms | 100 ms | 15360 / 1536 | 0 | 279.1 ms before |
+| 250 ms | 105 ms | 8704 / 1536 | 0 | 271.0 ms before |
+| 250 ms | 249 ms | 6144 / 4096 | 0 | 127.1 ms before |
+| 250 ms | 249 ms, +400 ppm | 6144 / 4096 | 0 | 112.7 ms before |
+| 250 ms | 249 ms, −400 ppm | 6144 / 4096 | 0 | 128.0 ms before |
+| 250 ms | **250 ms** | 10240 / 4096 | 0 | 122.4 ms before |
+| 250 ms | 251 ms, not guaranteed | 6144 / 4096 | 0 | 114.8 ms before |
+| 250 ms | 300 ms, not guaranteed | 6144 / 4608 | 0 | 91.0 ms before |
+| 250 ms | 400 ms, control | 6144 / 6656 | 628 | 39.2 ms **after** |
+| 250 ms | 600 ms, control | 6144 / 9728 | 3659 | 228.7 ms **after** |
+| 110 ms | 110 ms | 6144 / 2048 | 0 | 182.2 ms before |
+| 333 ms | 333 ms | 6144 / 5632 | 0 | 111.4 ms before |
 
 | Check | Build | aioesphomeapi | Result |
 |---|---|---|---|
-| `tools/ha-voice-input-check.py` (280 checks) | x86-64 debug | 46.30.0, 46.34.0 | PASS |
-| the same, 8 runs | aarch64 release, QEMU | 46.30.0, 46.34.0 | 6 PASS in a row; 2 failures before that, explained below |
-| `cargo test --workspace --all-features` (62 tests) | x86-64, 10 runs | none | no failure |
-| the same | aarch64, QEMU | none | no failure |
-| `tools/ha-voice-check.py` (55), `tools/ha-api-check.py` (88) | default build, x86-64 and aarch64 under QEMU | 46.30.0 (x86-64), 46.34.0 (aarch64) | PASS |
-| build only | armv7 release, with and without the feature | none | builds |
+| `ha-voice-input-check.py --part simulated-time` (465 checks) | x86-64 debug | 46.35.1, 46.30.0 | PASS |
+| the same | aarch64 release, QEMU | 46.35.1 | PASS |
+| `ha-voice-input-check.py --part real-time` (71 checks) | x86-64 debug; aarch64 release, QEMU | 46.35.1 | 3 of 3 each |
+| `ha-voice-check.py` (131), `synthetic` | default, x86-64 debug | 46.35.1 | 15 of 15, after the fix in [voice-satellite.md](voice-satellite.md) |
+| the same | default, aarch64 release, QEMU | 46.35.1 | 3 of 3 |
+| `ha-api-check.py` (88), voice off | default, both | 46.35.1 | PASS |
+| `cargo test --workspace --all-features` (78 tests) | x86-64; aarch64, QEMU | none | no failure |
+| `cargo test` (52 tests) | default, x86-64 | none | no failure |
+| `noise_session_reconnect_and_concurrency` | x86-64 | none | 0 of 200 failed |
+| micprobe `cargo test` (160 tests) | x86-64 | none | no failure |
+| the same | aarch64, QEMU | none | 152 pass, 8 cannot start |
+| build only | armv7 release, default | none | builds |
 
-The version pinned in CI, 46.35.1, was not available in this container, which installs only packages older than three days.
+The 8 tests in `tools/micprobe/tests/cli.rs` start the aarch64 binary directly. Without `binfmt_misc`, which this container cannot register, that ends in `Exec format error`.
 
-The two failures came while other builds loaded the host. One was the check's own mistake: it required the closing block to end after the press, but a block that is processed late already sees the press and closes sooner, which is safe. The other run was aborted by the stall limit: the capture thread was not scheduled for 100 ms, so the input closed as it should. Running 28 busy loops on 14 cores reproduces that failure. **The check needs a host that schedules the agent within 100 ms**; the agent logs `the capture ran N ms late`.
+`cargo test -p voice-input --features simulation` covers the same without a network, with a clock the test controls: random presses at any point of a block, eight profiles each at its exact bound, controls from 251 to 600 ms, drift within and beyond the tolerance, 20 runs in a row that share no sample, doubts, overflow and stall. Eight deliberate faults in the adapter, such as a retention cut to 140 ms, a fixed offset or no rate check, each make it fail.
+
+### With a real Home Assistant Core
+
+`tools/ha-core-input-check.py` puts the same source in front of Home Assistant Core 2026.12.2 and a test STT that records what it gets. Isolation and what is replaced are as in [voice-satellite.md](voice-satellite.md): no route out, no real Home Assistant, no live input. The samples are located in **the audio the STT received**, so the result covers everything up to Home Assistant's speech engine.
+
+| Source | Build | Checks | Result |
+|---|---|---|---|
+| `synthetic` | default | 169 | PASS |
+| `synthetic` | `simulated-voice-input` | 169 | PASS |
+| `simulated-ul9:stepped` | `simulated-voice-input` | 305 | PASS, 2 runs |
+| `simulated-ul9` (real time) | `simulated-voice-input` | 305 | PASS |
+
+At the STT, stepped clock:
+
+| Switch reports after | Samples | Captured after the press | Newest sample relative to the press |
+|---|---|---|---|
+| 100 ms | 7680 | 0 | 253.3 ms before |
+| 250 ms | 9600 | 0 | 126.2 ms before |
+| 600 ms, control | 15360 | 3735 | 233.4 ms **after** |
+
+After each mute: no transcript, the pipeline stops before `stt-end`, a `start` is refused because the input is muted, and after the release there is no audio, STT call or pipeline run for 2 s. A new `start` gives a complete run whose oldest sample was captured after that start. The same holds after an xrun, a gap, and the entry disabled and enabled during a run. The pace of the frames is judged by the unchanged `frame_pace.py`.
 
 ```sh
 cargo test -p voice-input --features simulation
 cargo build -p opendot-agent --features simulated-voice-input
 python -I tools/ha-voice-input-check.py target/debug/opendot-agent
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent simulated-ul9:stepped
 ```
 
 ## Limits
 
 - The switch, its latency and the capture timestamps are simulated. The real latency has to be measured before any hardware source is considered.
 - A pulse shorter than the driver's debounce produces no event and cannot be noticed.
-- The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed. Clock drift across the retention is not compensated ([mic.md](mic.md)).
+- The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed.
 - QEMU user mode shows that the AArch64 code gives the same samples, not how fast the Echo's CPU is.
-- Audio lags by the retention: 210 ms with the 110 ms profile. A run cannot start again for at least 250 ms after the last one.
+- Audio lags by the retention: 350 ms with the 250 ms profile. A run cannot start again for at least 250 ms after the last one.
 - A client that takes more than about a second to accept a run loses it: the queue fills and the input closes.
 - micprobe's gate keeps a list of its events. Nothing empties it, so it grows slowly in a process that runs for a long time.
 - Which microphone to use, gain and echo cancellation are open.
-- `noise_session_reconnect_and_concurrency`, older than this work, fails on one CPU (12 of 12 runs, also on the commit before it) and passed 12 of 12 on all CPUs.
+- The check with Home Assistant Core is not part of CI; its image has 3.7 GB.

@@ -3,12 +3,20 @@ set -eu
 
 image=${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d}
 
-if [ $# -ne 1 ] || [ ! -f "$1" ]; then
-	echo "usage: $0 STATIC_X86_64_AGENT" >&2
+source=${2:-synthetic}
+case $source in
+synthetic) check=ha-core-check.py ;;
+simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
+*) check= ;;
+esac
+if [ $# -lt 1 ] || [ $# -gt 2 ] || [ ! -f "$1" ] || [ -z "$check" ]; then
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|simulated-ul9|simulated-ul9:stepped]" >&2
 	exit 2
 fi
+[ "$source" = synthetic ] && set -- "$1" || set -- "$1" --source "$source"
 agent=$(realpath "$1")
 tools=$(dirname "$(realpath "$0")")
+shift
 
 network=opendot-ha-check-$$
 
@@ -23,4 +31,4 @@ nice -n 10 docker run --rm --init --pull missing \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \
 	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
 	--workdir /tmp --entrypoint python3 \
-	"$image" /tools/ha-core-check.py /agent
+	"$image" "/tools/$check" /agent "$@"

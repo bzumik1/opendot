@@ -138,6 +138,8 @@ The rules are checked first on made-up timelines. Two agents changed on purpose,
 
 `noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
+`tools/ha-voice-check.py` had three races of this kind at commit 4ea672d: the report of a finished answer counted for the next run, a late `RUN_END` ended the next run, and a command came before the agent had noticed that the client was gone. Pinned to one CPU at nice 19 it failed in 22 of 24 runs. It now exchanges a request with the agent before and after it waits for the idle state, and waits for the logged end of the client: 15 of 15 runs pass, and 3 of 3 for aarch64 under QEMU. No condition or limit changed.
+
 `tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
 
 ### Real Home Assistant Core
@@ -147,7 +149,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-u
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
 ```
 
-The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image.
+The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image.
 
 Isolation: a temporary Docker network made with `--internal`, with no default route and no working DNS server (both checked at the start); a read-only root file system; no capabilities; the configuration and two random keys in a `tmpfs` that disappears with the container. Nothing is published on the host. Home Assistant has no human user. `--network none` is not possible: `zeroconf` needs an interface with multicast.
 
