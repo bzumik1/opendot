@@ -113,7 +113,7 @@ impl Bench {
         let settings = Settings {
             idle: Duration::from_millis(60),
             step: Duration::from_millis(15),
-            link_timeout: Duration::from_secs(3),
+            link_timeout: Duration::from_secs(20),
             prepare_limit: Duration::from_secs(5),
         };
         let registry = Registry::load(&self.dir.join("registry")).unwrap();
@@ -160,6 +160,15 @@ impl Bench {
             thread::sleep(Duration::from_millis(5));
         }
         fs::remove_file(mark).unwrap();
+    }
+
+    fn lost(&self, name: &str, op: &str) {
+        let untouched = format!("lose-request {op} 100000");
+        let end = Instant::now() + Duration::from_secs(60);
+        while fs::read_to_string(self.dir.join(name).join("fault")).unwrap() == untouched {
+            assert!(Instant::now() < end, "{:?}", self.status(name));
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn release(&self, name: &str) {
@@ -462,11 +471,12 @@ fn every_lost_message_is_survived() {
 fn a_controller_restart_resumes_the_same_job() {
     let mut b = Bench::new(&["one"]);
     for (op, version) in [("try", "1.1"), ("confirm", "1.2"), ("statement", "1.1")] {
-        b.fault("one", &format!("lose-request {op} 4"));
+        b.fault("one", &format!("lose-request {op} 100000"));
         let r = id();
         b.service().install(&r, "one", version).unwrap();
-        thread::sleep(Duration::from_millis(30));
+        b.lost("one", op);
         b.stop();
+        b.fault("one", &format!("lose-request {op} 2"));
         b.start();
         assert_eq!(b.service().install(&r, "one", version), Ok(()));
         assert_eq!(b.finish(&r), None, "{op}");
