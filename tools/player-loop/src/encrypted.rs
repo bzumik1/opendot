@@ -227,3 +227,11 @@ fn encrypted_live_levels() {
         silence - before.0
     );
 }
+
+#[cfg(feature = "simulated-voice-input")]
+#[path = "ul9.rs"]
+mod ul9;
+#[cfg(feature = "simulated-voice-input")]
+pub(crate) use ul9::overrun as ul9_overrun;
+#[cfg(feature = "simulated-voice-input")]
+pub(crate) use ul9::roundtrip as ul9_roundtrip;

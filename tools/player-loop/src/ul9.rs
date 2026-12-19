@@ -1,0 +1,255 @@
+use super::require_guest;
+use std::{
+    ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+    ptr, thread,
+    time::Duration,
+};
+
+const PERIOD: usize = 1920;
+const FRAME: usize = 24;
+const BYTES: usize = FRAME * PERIOD;
+const CAPTURE: c_int = 1;
+const NONBLOCK: c_int = 1;
+const S32_LE: c_int = 10;
+const INTERLEAVED: c_int = 3;
+
+#[link(name = "asound")]
+unsafe extern "C" {
+    fn snd_pcm_open(
+        pcm: *mut *mut c_void,
+        name: *const c_char,
+        stream: c_int,
+        mode: c_int,
+    ) -> c_int;
+    fn snd_pcm_close(pcm: *mut c_void) -> c_int;
+    fn snd_pcm_type(pcm: *mut c_void) -> c_int;
+    fn snd_pcm_set_params(
+        pcm: *mut c_void,
+        format: c_int,
+        access: c_int,
+        channels: c_uint,
+        rate: c_uint,
+        resample: c_int,
+        latency: c_uint,
+    ) -> c_int;
+    fn snd_pcm_start(pcm: *mut c_void) -> c_int;
+    fn snd_pcm_wait(pcm: *mut c_void, ms: c_int) -> c_int;
+    fn snd_pcm_readi(pcm: *mut c_void, data: *mut c_void, frames: c_ulong) -> c_long;
+    fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
+}
+
+struct Reader(*mut c_void);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { snd_pcm_close(self.0) };
+        }
+    }
+}
+
+impl Reader {
+    fn open() -> Self {
+        require_guest();
+        let line = fs::read_to_string("/proc/cmdline").unwrap();
+        let mut keys = line
+            .split_whitespace()
+            .filter(|s| s.starts_with("opendot.ul9_loop"));
+        assert_eq!(keys.next(), Some("opendot.ul9_loop=1"));
+        assert!(keys.next().is_none());
+        for sub in ["pcm0p", "pcm1c"] {
+            let path = format!("/proc/asound/card0/{sub}/sub0/status");
+            assert_eq!(fs::read_to_string(path).unwrap().trim(), "closed");
+        }
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            unsafe { snd_pcm_open(&raw mut handle, c"hw:0,1,0".as_ptr(), CAPTURE, NONBLOCK) },
+            0
+        );
+        let reader = Self(handle);
+        assert_eq!(unsafe { snd_pcm_type(handle) }, 0);
+        assert_eq!(
+            unsafe { snd_pcm_set_params(handle, S32_LE, INTERLEAVED, 6, 96000, 0, 80000) },
+            0
+        );
+        let params = fs::read_to_string("/proc/asound/card0/pcm1c/sub0/hw_params").unwrap();
+        for field in [
+            "access: RW_INTERLEAVED",
+            "format: S32_LE",
+            "channels: 6",
+            "rate: 96000 (96000/1)",
+            "period_size: 1920",
+            "buffer_size: 7680",
+        ] {
+            assert!(params.lines().any(|line| line == field), "{params}");
+        }
+        assert_eq!(unsafe { snd_pcm_start(handle) }, 0);
+        reader
+    }
+
+    fn period(&mut self, bytes: &mut [u8]) -> Result<(), i32> {
+        assert_eq!(bytes.len(), BYTES);
+        bytes.fill(0);
+        let ready = unsafe { snd_pcm_wait(self.0, 500) };
+        if ready != 1 {
+            return Err(ready);
+        }
+        let read = unsafe { snd_pcm_readi(self.0, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) };
+        if read != PERIOD as c_long {
+            bytes.fill(0);
+            return Err(read as i32);
+        }
+        Ok(())
+    }
+
+    fn close(mut self) {
+        let handle = std::mem::replace(&mut self.0, ptr::null_mut());
+        let stopped = unsafe { snd_pcm_drop(handle) };
+        let closed = unsafe { snd_pcm_close(handle) };
+        assert_eq!((stopped, closed), (0, 0));
+    }
+}
+
+pub(crate) fn roundtrip(source: &[u8]) -> Vec<u8> {
+    let mut clip = Vec::with_capacity(source.len());
+    stream(source, false, |part| clip.extend_from_slice(part.unwrap())).unwrap();
+    clip
+}
+
+pub(crate) fn overrun(source: &[u8], deliver: impl FnMut(Result<&[u8], i32>)) -> Result<(), i32> {
+    stream(source, true, deliver)
+}
+
+fn stream(
+    source: &[u8],
+    stall: bool,
+    mut deliver: impl FnMut(Result<&[u8], i32>),
+) -> Result<(), i32> {
+    assert_eq!(source.len(), 96000 * FRAME);
+    let mut buffer = vec![0; BYTES];
+    let mut aligned = Vec::with_capacity(BYTES);
+    let mut offset = None;
+    let mut frames = 0;
+    let mut sent = 0;
+    let mut reader = Reader::open();
+    let result = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut child = Command::new("/usr/bin/aplay")
+                .args([
+                    "-q",
+                    "--fatal-errors",
+                    "-D",
+                    "hw:0,0,0",
+                    "-t",
+                    "raw",
+                    "-f",
+                    "S32_LE",
+                    "-r",
+                    "96000",
+                    "-c",
+                    "6",
+                    "--period-size=1920",
+                    "--buffer-size=7680",
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let written = input
+                .write_all(&[0x5a; BYTES])
+                .and_then(|_| input.write_all(source))
+                .and_then(|_| input.write_all(&[0; BYTES]));
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            written.unwrap();
+        });
+        for _ in 0..80 {
+            reader
+                .period(&mut buffer)
+                .inspect_err(|&err| deliver(Err(err)))
+                .unwrap();
+            for frame in buffer.as_chunks::<FRAME>().0 {
+                let pos = frames;
+                frames += 1;
+                if offset.is_none() && *frame == [0; FRAME] {
+                    continue;
+                }
+                let first = *offset.get_or_insert(pos);
+                if pos - first < PERIOD {
+                    assert!(*frame == [0x5a; FRAME]);
+                } else if sent < source.len() {
+                    aligned.extend_from_slice(frame);
+                    if aligned.len() == BYTES {
+                        assert!(
+                            aligned == source[sent..sent + BYTES],
+                            "capture mismatch after {sent} bytes"
+                        );
+                        deliver(Ok(&aligned));
+                        sent += BYTES;
+                        aligned.fill(0);
+                        std::hint::black_box(&aligned);
+                        aligned.clear();
+                    }
+                } else {
+                    assert!(*frame == [0; FRAME]);
+                }
+            }
+            if stall
+                && offset.is_some_and(|first| frames >= first + 2 * PERIOD + source.len() / FRAME)
+            {
+                break;
+            }
+        }
+        let result = if stall {
+            thread::sleep(Duration::from_millis(160));
+            buffer.fill(0x55);
+            let result = reader
+                .period(&mut buffer)
+                .inspect_err(|&err| deliver(Err(err)));
+            assert!(buffer.iter().all(|&b| b == 0));
+            result
+        } else {
+            Ok(())
+        };
+        reader.close();
+        writer.join().unwrap();
+        result
+    });
+    let offset = offset.unwrap();
+    assert_eq!(sent, source.len());
+    assert!(frames >= offset + 2 * PERIOD + source.len() / FRAME);
+    buffer.fill(0);
+    std::hint::black_box(&buffer);
+    println!(
+        "UL9 loopback verified periods={} offset_frames={}",
+        frames / PERIOD,
+        offset
+    );
+    result
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn capture_overrun() {
+    let mut reader = Reader::open();
+    let mut bytes = vec![0x55; BYTES];
+    reader.period(&mut bytes).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    bytes.fill(0x55);
+    assert_eq!(reader.period(&mut bytes), Err(-libc::EPIPE));
+    assert!(bytes.iter().all(|&v| v == 0));
+    reader.close();
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn six_channel_order() {
+    let bytes: Vec<_> = (0..96000i32 * 6)
+        .flat_map(|i| i.wrapping_mul(65537).to_le_bytes())
+        .collect();
+    let captured = super::ul9_roundtrip(&bytes);
+    assert!(captured == bytes);
+}

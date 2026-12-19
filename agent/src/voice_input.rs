@@ -365,12 +365,7 @@ impl Capture {
                 }
             }
             if xrun {
-                self.microphones.lose_frames(LOST_FRAMES);
-                let state = self.input.xrun();
-                if let Some(listener) = &mut self.listener {
-                    listener.clear();
-                }
-                self.seen = self.follow(self.seen, state);
+                self.xrun();
             }
             let (period, captured, due) = self.generate();
             thread::sleep(Duration::from_nanos(due.saturating_sub((self.real)())));
@@ -388,6 +383,15 @@ impl Capture {
             }
             self.deliver(&period.0, captured);
         }
+    }
+
+    fn xrun(&mut self) {
+        self.microphones.lose_frames(LOST_FRAMES);
+        let state = self.input.xrun();
+        if let Some(listener) = &mut self.listener {
+            listener.clear();
+        }
+        self.seen = self.follow(self.seen, state);
     }
 
     fn generate(&mut self) -> (Period, Captured, u64) {
@@ -663,6 +667,74 @@ mod tests {
     }
 
     const KINDS: [&str; 4] = ["empty", "cut frame", "stray byte", "oversized"];
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+    fn encrypted_ul9_overrun() {
+        let Built {
+            voice, mut capture, ..
+        } = build(stepped(), &options(None)).unwrap();
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&voice));
+        let mut client = connect(start(config));
+        subscribe_client(&mut client, 4);
+        ul9::open_aligned(&mut capture);
+        let source = ul9::source();
+        let offset = ul9::skipped(&capture, 1920) - capture.input.reference_offset();
+        let expected = ul9::frames(&ul9::decimated(&source, 0)[offset..]);
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        let peer = thread::spawn(move || {
+            let mut received = Vec::new();
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                match kind {
+                    AUDIO => received.push(audio(&payload).expect("an overrun has no end marker")),
+                    RUN_REQUEST => {
+                        assert!(payload.is_empty());
+                        break;
+                    }
+                    _ => panic!("unexpected packet {kind}"),
+                }
+            }
+            (client, received)
+        });
+        let mut live = 0;
+        let result = crate::encrypted_loop::ul9_overrun(&source, |period| match period {
+            Ok(part) => {
+                assert_eq!(ul9::deliver(&mut capture, part), State::Open);
+                live = voice.status().sent;
+            }
+            Err(error) => {
+                let before = voice.status();
+                capture.xrun();
+                assert_eq!(error, -libc::EPIPE);
+                assert_eq!(before.phase, "streaming");
+                assert_eq!(before.mute, Mute::Off);
+            }
+        });
+        assert_eq!(result, Err(-libc::EPIPE));
+        assert!(live >= 10, "only {live} frames sent during capture");
+        assert_eq!(
+            capture.input.state(),
+            State::Closed(Reason::Gate(Closed::Xrun))
+        );
+        assert_eq!(voice.status().mute, Mute::Unknown);
+        let (mut client, frames) = peer.join().unwrap();
+        let received = frames.len();
+        assert!(
+            expected.starts_with(&frames),
+            "wrong audio in {received} frames"
+        );
+        assert_eq!(received, voice.status().sent as usize);
+        expect_silence(&mut client);
+        end_run(&mut client);
+        wait_phase(&voice, "idle");
+        assert_eq!(voice.start(1), Err(Refused::MuteUnknown));
+        assert!(capture.tap.start(1).is_none());
+        println!("UL9 overrun closed input live={live} received={received}");
+    }
 
     #[test]
     fn only_simulated_inputs_exist() {
@@ -1084,7 +1156,7 @@ mod tests {
         pub const FACTOR: usize = UL9_RATE as usize / SAMPLE_RATE;
         pub const SENT: usize = 31;
         pub const STEP: u64 = 480;
-        const PERIODS: [usize; 8] = [1024, 1, 1500, 37, 960, 4800, 7, 480];
+        pub const PERIODS: [usize; 8] = [1024, 1, 1500, 37, 960, 4800, 7, 480];
         const TONES: [u32; UL9_CHANNELS] = [440, 610, 870, 1130, 1490, 1970];
 
         pub fn source() -> Vec<u8> {
@@ -1179,8 +1251,7 @@ mod tests {
             periods
         }
 
-        pub fn skipped(capture: &Capture) -> usize {
-            let first = PERIODS[0];
+        pub fn skipped(capture: &Capture, first: usize) -> usize {
             let timebase = capture.microphones.timebase();
             let now = capture.microphones.frame();
             let since = timebase.ns(now + first as u64) - timebase.ns(now);
@@ -1215,7 +1286,7 @@ mod tests {
         subscribe_client(&mut client, 4);
 
         ul9::open_aligned(&mut capture);
-        let skipped = ul9::skipped(&capture);
+        let skipped = ul9::skipped(&capture, ul9::PERIODS[0]);
         let offset = skipped - capture.input.reference_offset();
         let wanted = ul9::frames(&reference[offset..]);
         assert_eq!(wanted.len(), ul9::SENT);
@@ -1251,7 +1322,7 @@ mod tests {
         let mut aborted = Vec::new();
         for fault in ["cut frame", "gap"] {
             ul9::open_aligned(&mut capture);
-            assert_eq!(ul9::skipped(&capture), skipped, "{fault}");
+            assert_eq!(ul9::skipped(&capture, ul9::PERIODS[0]), skipped, "{fault}");
             let dropped = capture.tap.dropped();
             voice.start(MAX_FRAMES).unwrap();
             let run = voice.status().run;

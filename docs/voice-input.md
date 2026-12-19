@@ -1,6 +1,6 @@
 # From the microphone pipeline to the voice satellite
 
-The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 channels, 96 kHz, [mic.md](mic.md)) to the agent's Assist satellite (16 kHz mono PCM over Noise, [voice-satellite.md](voice-satellite.md)). **Everything here runs on generated frames and a simulated mute switch. Nothing opens a microphone or an input device, and no result below says anything about the Echo's hardware.**
+The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 channels, 96 kHz, [mic.md](mic.md)) to the agent's Assist satellite (16 kHz mono PCM over Noise, [voice-satellite.md](voice-satellite.md)). **Everything here runs on generated frames and a simulated mute switch. Only the opt-in ARM64 guest tests open a virtual capture device. No test opens an Echo microphone.**
 
 ## What is built
 
@@ -262,6 +262,51 @@ python -I tools/ha-voice-input-check.py target/debug/opendot-agent
 RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked -p opendot-agent --features simulated-voice-input --target x86_64-unknown-linux-gnu
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent simulated-ul9:stepped
 ```
+
+## Six-channel capture and encrypted voice in ARM64 QEMU
+
+The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The mute switch, timestamps and passage of capture time use the stepped simulation. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
+
+The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, waits up to 500 ms per period and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
+
+| Test | Evidence |
+| --- | --- |
+| `six_channel_order` | All 2304000 bytes of a one-second counter pattern agree, including low bits and slot order. |
+| `capture_overrun` | A 300 ms pause produces EPIPE. The failed read returns a cleared buffer. |
+| `encrypted_ul9_overrun` | The agent processes blocks during capture. A separate client receives audio and answers pings. A 160 ms pause after the payload produces EPIPE while the session is streaming. The test passes the fault to the same capture handler as the console xrun. The input closes, the run aborts without an end marker and the next start is refused with unknown mute state. All received frames match the separately decimated first channel. |
+| `encrypted_ul9_periods` | A one-second capture of six distinct signals is replayed through 86 uneven periods. The client receives 31 full frames and an end marker. The 15872 samples match the first channel after the 120-sample offset. Eight samples remain short of another frame. Separate replays with a cut frame and a 4800-frame gap abort the run and discard queued audio. |
+
+Three boots passed all four tests. Both PCM substreams were closed after each test. In the overrun case the agent had sent 19 frames by the last payload block and the client received 20 before the abort. An earlier test allowed the client to time out first. The current test checks the phase immediately before handling the error. The replay uses the same decimator implementation for the reference and the pipeline. The separate Python comparison above checks the filter independently.
+
+The test executable SHA-256 was `48410bff748d8e7d4ac4657c0c1df2634a1548b77d1f97df53437bf5dbcd2963`. The [diagnostic player kernel](player-loop.md) was `c387ac529ff20a9f57f6db7d6a0414869b452e56c2bf952a462755e5fbf97cbd`. Missing and duplicate UL9 opt-ins both failed before opening capture.
+
+### Replay in the disposable guest
+
+Follow the [player lab](player-loop.md) for the isolated ARM64 guest and the Buildroot host and sysroot. Include the stock ALSA configuration, libasound, aplay and BusyBox. Use the diagnostic kernel with no passthrough devices, `-nic none`, only loopback up and exactly one of each kernel argument `opendot.player_loop=1` and `opendot.ul9_loop=1`. Build from the repository root.
+
+```sh
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$HOST/bin/aarch64-linux-gcc"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="--cfg opendot_aloop -Ctarget-feature=-crt-static -Clink-arg=--sysroot=$SYSROOT"
+cargo test --locked --target aarch64-unknown-linux-musl --release --no-run \
+    -p opendot-agent --bin opendot-agent --features announce,simulated-voice-input
+```
+
+Copy the reported test executable to the disposable guest as `/test-agent`. Inside that guest run the following checks with a writable tmpfs on `/tmp`.
+
+```sh
+set -eu
+for t in encrypted_loop::ul9::capture_overrun encrypted_loop::ul9::six_channel_order \
+    voice_input::tests::encrypted_ul9_overrun voice_input::tests::encrypted_ul9_periods
+do
+    /test-agent --exact "$t" --ignored --nocapture --test-threads=1 >/tmp/report 2>&1 || { cat /tmp/report; exit 1; }
+    cat /tmp/report
+    /bin/busybox grep -q '^test result: ok. 1 passed; 0 failed' /tmp/report
+    [ "$(cat /proc/asound/card0/pcm0p/sub0/status)" = closed ]
+    [ "$(cat /proc/asound/card0/pcm1c/sub0/status)" = closed ]
+done
+```
+
+The test helper is excluded from normal binaries. It provides no evidence about physical microphone wiring, sampling time, mute latency or the hardware's overrun behaviour.
 
 ## Limits
 
