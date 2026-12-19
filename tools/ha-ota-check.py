@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import inspect
 import logging
 import os
 import pathlib
@@ -292,7 +293,10 @@ class Aside:
         self.config = lab.config
 
     def __getattr__(self, name):
-        return functools.partial(asyncio.to_thread, getattr(self.lab, name))
+        method = getattr(self.lab, name)
+        if inspect.iscoroutinefunction(method):
+            return method
+        return functools.partial(asyncio.to_thread, method)
 
 
 class Proxy:
@@ -330,6 +334,11 @@ class Proxy:
                 answer = b""
         writer.write(answer)
         writer.close()
+
+
+async def settled(condition):
+    answer = condition()
+    return await answer if inspect.isawaitable(answer) else answer
 
 
 class Home:
@@ -397,7 +406,7 @@ class Home:
     async def until(self, condition, message, seconds=40):
         try:
             async with asyncio.timeout(seconds):
-                while not condition():
+                while not await settled(condition):
                     await asyncio.sleep(0.05)
         except TimeoutError:
             state = self.state()
@@ -662,131 +671,138 @@ async def unclear(home):
         ({"boot_completed": "no"}, {"boot_completed": "yes"}),
     ):
         target, running = home.other(), home.state().attributes["installed_version"]
-        before, committed = len(lab.attempts()), lab.committed()
-        lab.conditions("one", **change)
+        before, committed = len(await lab.attempts()), await lab.committed()
+        await lab.conditions("one", **change)
         await home.fails("trial_failed", "install", version=target)
         await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
         home.runs(running)
-        check(len(lab.attempts()) == before + 1 and lab.committed() == committed,
+        check(len(await lab.attempts()) == before + 1 and await lab.committed() == committed,
               f"a trial with {change} in the device is not committed")
-        lab.conditions("one", **back)
+        await lab.conditions("one", **back)
         await home.call("allow_retry", version=target)
 
     target, running = home.other(), home.state().attributes["installed_version"]
     active = home.state().attributes["slot"]
-    kept, stamp = lab.pair(active), lab.written(active)
-    committed = lab.committed()
-    lab.record_faults("one", "commit 9 2 cut-torn\n")
+    kept, stamp = await lab.pair(active), await lab.written(active)
+    committed = await lab.committed()
+    await lab.record_faults("one", "commit 9 2 cut-torn\n")
     waiting = await background(home.fails("trial_failed", "install", version=target))
     await lab.lost_power("one")
-    check(lab.committed() == committed, "power lost in the first copy: nothing is called committed")
-    lab.start("one")
+    check(await lab.committed() == committed, "power lost in the first copy: nothing is called committed")
+    await lab.start("one")
     await waiting
     await returned()
     home.runs(running)
-    check(lab.record_faults_left("one") == "commit 8 2 cut-torn\n", "the commit was written once")
-    check(lab.pair(active) == kept and lab.written(active) == stamp, "the old pair is unchanged")
-    lab.record_faults("one", "")
+    check(await lab.record_faults_left("one") == "commit 8 2 cut-torn\n", "the commit was written once")
+    check(await lab.pair(active) == kept and await lab.written(active) == stamp, "the old pair is unchanged")
+    await lab.record_faults("one", "")
     await home.call("allow_retry", version=target)
 
     for op, when, restart in ((4, "after the first copy", False), (6, "after both copies, before the answer", False),
                               (6, "after both copies, with the controller killed", True)):
         target = home.other()
-        before, committed = len(lab.attempts()), lab.committed()
+        before, committed = len(await lab.attempts()), await lab.committed()
         active = home.state().attributes["slot"]
-        kept, stamp = lab.pair(active), lab.written(active)
-        lab.record_faults("one", f"commit 9 {op} cut-before\n")
+        kept, stamp = await lab.pair(active), await lab.written(active)
+        await lab.record_faults("one", f"commit 9 {op} cut-before\n")
         waiting = await background(home.call("install", version=target))
         await lab.lost_power("one")
         await home.until(lambda: not home.state().attributes["reachable"], "the device is silent")
-        check(lab.committed() == committed and home.state().attributes["job_phase"] == "trial",
+        check(await lab.committed() == committed and home.state().attributes["job_phase"] == "trial",
               f"power lost {when}: the job stays open and nothing is called committed")
         if restart:
-            lab.kill("controller")
-            lab.start("controller")
-        boots = lab.boots("one")
-        lab.start("one")
+            await lab.kill("controller")
+            await lab.start("controller")
+        boots = await lab.boots("one")
+        await lab.start("one")
         await waiting
         await returned()
         home.runs(target)
-        check(len(lab.attempts()) == before + 1 and lab.committed() == committed + 1,
+        check(len(await lab.attempts()) == before + 1 and await lab.committed() == committed + 1,
               "both copies read after the restart decide it, in one attempt")
-        check(lab.record_faults_left("one") == f"commit 8 {op} cut-before\n" and lab.boots("one") == boots + 1,
+        check(await lab.record_faults_left("one") == f"commit 8 {op} cut-before\n" and await lab.boots("one") == boots + 1,
               "without a second commit and without a second trial")
-        check(lab.pair(active) == kept and lab.written(active) == stamp, "the old pair is unchanged")
-        lab.record_faults("one", "")
+        check(await lab.pair(active) == kept and await lab.written(active) == stamp, "the old pair is unchanged")
+        await lab.record_faults("one", "")
 
     target = home.other()
-    before, committed = len(lab.attempts()), lab.committed()
-    trials = len(lab.trials("one"))
-    lab.conditions("one", speed="20")
-    lab.record_faults("one", "commit 9 4 write-fails\n")
+    before, committed = len(await lab.attempts()), await lab.committed()
+    trials = len(await lab.trials("one"))
+    await lab.conditions("one", speed="20")
+    await lab.record_faults("one", "commit 9 4 write-fails\n")
     waiting = await opened(target)
     await home.until(lambda: home.state().attributes["record_undecided"], "the entity shows an undecided record")
     await asyncio.sleep(2)
     attributes = home.state().attributes
-    check(attributes["committed"] is False and attributes["in_progress"] and lab.committed() == committed,
+    check(attributes["committed"] is False and attributes["in_progress"] and await lab.committed() == committed,
           "one new copy is neither committed nor failed while the device runs")
-    check(lab.record_faults_left("one") == "commit 8 4 write-fails\n", "and the commit is not written again")
-    lab.conditions("one", speed="300")
+    check(await lab.record_faults_left("one") == "commit 8 4 write-fails\n", "and the commit is not written again")
+    await lab.conditions("one", speed="300")
     await waiting
     home.runs(target)
-    check(len(lab.attempts()) == before + 1 and home.state().attributes["record_undecided"] is False,
+    check(len(await lab.attempts()) == before + 1 and home.state().attributes["record_undecided"] is False,
           "the repair at the next boot decides it")
-    check(lab.trials("one")[trials:] == [f"boot {lab.boots('one') - 1} uptime 925.00 fed 895.00 committed no"],
+    check((await lab.trials("one"))[trials:] == [f"boot {await lab.boots('one') - 1} uptime 925.00 fed 895.00 committed no"],
           "which the supervisor forced by ending the trial at 900 s")
-    lab.record_faults("one", "")
-    lab.conditions("one", speed="100")
+    await lab.record_faults("one", "")
+    await lab.conditions("one", speed="100")
 
     for agent, speed, want in (("no", "100", "Agent"), ("841", "30", "TooLittleTime")):
         target, running = home.other(), home.state().attributes["installed_version"]
-        before, committed, trials = len(lab.attempts()), lab.committed(), len(lab.trials("one"))
-        lab.conditions("one", agent=agent, speed=speed)
+        before, committed, trials = len(await lab.attempts()), await lab.committed(), len(await lab.trials("one"))
+        await lab.conditions("one", agent=agent, speed=speed)
         waiting = await background(home.fails("trial_failed", "install", version=target))
         await home.until(lambda: want in (home.state().attributes["note"] or ""), f"the commit is refused: {want}")
         await waiting
         await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
-        check(lab.trials("one")[trials:][0].endswith(" uptime 925.00 fed 895.00 committed no"),
+        check((await lab.trials("one"))[trials:][0].endswith(" uptime 925.00 fed 895.00 committed no"),
               "the supervisor fed a confirmed trial up to 895 s and not at 900 s")
-        check(len(lab.attempts()) == before + 1 and lab.committed() == committed, "and nothing was committed")
-        lab.conditions("one", agent="yes", speed="100")
+        check(len(await lab.attempts()) == before + 1 and await lab.committed() == committed, "and nothing was committed")
+        await lab.conditions("one", agent="yes", speed="100")
         await home.call("allow_retry", version=target)
 
     for fault, count, restarts in (("lose-reply committed", 2, 0), ("lose-request committed", 1000000, 1)):
         target = home.other()
-        before, committed, trials = len(lab.attempts()), lab.committed(), len(lab.trials("one"))
+        before, committed, trials = len(await lab.attempts()), await lab.committed(), len(await lab.trials("one"))
         left = home.state().attributes["boot_reason"] == "trial"
-        boots = lab.boots("one") + left
-        lab.conditions("one", speed="20")
-        lab.supervisor_fault("one", f"{fault} {count}")
+        boots = await lab.boots("one") + left
+        await lab.conditions("one", speed="20")
+        await lab.supervisor_fault("one", f"{fault} {count}")
         await home.call("install", version=target)
         home.runs(target)
-        check(lab.boots("one") == boots + 1, f"{fault}: committed in the boot of the trial, after {int(left)} restarts out of an older one")
+        check(await lab.boots("one") == boots + 1, f"{fault}: committed in the boot of the trial, after {int(left)} restarts out of an older one")
         reason = home.state().attributes["boot_reason"]
-        lab.conditions("one", speed="300")
-        await home.until(lambda: len(lab.trials("one")) > trials, f"{fault}: the trial ends")
-        await home.until(lambda: lab.boots("one") == boots + 1 + restarts, f"{restarts} restarts follow")
+        await lab.conditions("one", speed="300")
+
+        async def ended():
+            return len(await lab.trials("one")) > trials
+
+        async def restarted():
+            return await lab.boots("one") == boots + 1 + restarts
+
+        await home.until(ended, f"{fault}: the trial ends")
+        await home.until(restarted, f"{restarts} restarts follow")
         if restarts:
             await home.until(lambda: home.state().attributes["boot_reason"] != reason, "the next boot is seen")
-            check(lab.trials("one")[trials].endswith(" fed 895.00 committed yes"), "ended by the supervisor at 900 s")
-            check(lab.supervisor_fault_left("one") != f"{fault} {count}", "and no message was heard")
+            check((await lab.trials("one"))[trials].endswith(" fed 895.00 committed yes"), "ended by the supervisor at 900 s")
+            check(await lab.supervisor_fault_left("one") != f"{fault} {count}", "and no message was heard")
         else:
-            check(lab.trials("one")[trials].endswith(" committed yes"), "the message was sent again in the same boot")
-            check(lab.supervisor_fault_left("one") == f"{fault} 0", "after every lost answer")
+            check((await lab.trials("one"))[trials].endswith(" committed yes"), "the message was sent again in the same boot")
+            check(await lab.supervisor_fault_left("one") == f"{fault} 0", "after every lost answer")
         home.runs(target)
-        check(len(lab.attempts()) == before + 1 and lab.committed() == committed + 1,
+        check(len(await lab.attempts()) == before + 1 and await lab.committed() == committed + 1,
               f"{fault}: one attempt and one commit")
-        lab.supervisor_fault("one", f"{fault} 0")
-        lab.conditions("one", speed="100")
+        await lab.supervisor_fault("one", f"{fault} 0")
+        await lab.conditions("one", speed="100")
 
     target, running = home.other(), home.state().attributes["installed_version"]
-    before = lab.attempts()
-    lab.record_faults("one", "statement 100000 1 read-fails\n")
+    before = await lab.attempts()
+    await lab.record_faults("one", "statement 100000 1 read-fails\n")
     await home.until(lambda: home.state().attributes["record_undecided"], "one copy cannot be read")
     check(home.state().attributes["committed"] is False, "and nothing is called committed")
     await home.fails("device_undecided", "install", version=target)
-    check(lab.attempts() == before, "an undecided record starts no transfer and no trial")
-    lab.record_faults("one", "")
+    check(await lab.attempts() == before, "an undecided record starts no transfer and no trial")
+    await lab.record_faults("one", "")
     await home.until(lambda: home.state().attributes["committed"], "both copies can be read again")
     home.runs(running)
 
