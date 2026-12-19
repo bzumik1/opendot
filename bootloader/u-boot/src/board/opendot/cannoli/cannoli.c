@@ -20,6 +20,7 @@
 #include <linux/libfdt.h>
 #include <linux/string.h>
 #include <u-boot/schedule.h>
+#include <u-boot/sha256.h>
 #if IS_ENABLED(CONFIG_MTD_UBI)
 #include <mtd.h>
 #include <ubi_uboot.h>
@@ -32,19 +33,21 @@
 #endif
 
 #include "cannoli.h"
+#include "fit_boot.h"
 #include "opendot_ab.h"
 #include "opendot_diag.h"
+#include "opendot_fit.h"
 #include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
 #define OD_NONRST_REG2 0x10007024UL
 #define OD_UBI_PARAM OD_UBI_PARTITION ",2048"
 #define OD_RECORD_VOLUME "cache"
-#define OD_BOOT_MAX 0xd0b000
 #define OD_LONG_PRESS_MS 5000
 #define OD_MANUAL_DELAY "30"
 #define OD_FIT_ENV "od_fit"
-#define OD_BOOTCMD "bootm ${loadaddr}; reset"
+#define OD_FIT_SHA256_PROP "opendot,fit-sha256"
+#define OD_BOOTCMD "opendot_boot; reset"
 #define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
 static struct od_decision od_boot;
@@ -279,101 +282,46 @@ static int od_attach(void)
 	return err;
 }
 
-static bool od_fit_image_hashed(const void *fit, int image)
-{
-	int node;
-
-	fdt_for_each_subnode(node, fit, image) {
-		const char *name = fit_get_name(fit, node, NULL);
-
-		if (name && !strncmp(name, FIT_HASH_NODENAME,
-				     strlen(FIT_HASH_NODENAME)))
-			return true;
-	}
-
-	return false;
-}
-
-static int od_fit_check_prop(const void *fit, int conf, const char *prop,
-			     bool required)
-{
-	int count = fit_conf_get_prop_node_count(fit, conf, prop);
-	int image;
-	int i;
-
-	if (count == -FDT_ERR_NOTFOUND && !required)
-		return 0;
-	if (count <= 0)
-		return -ENOENT;
-
-	for (i = 0; i < count; i++) {
-		image = fit_conf_get_prop_node_index(fit, conf, prop, i);
-		if (image < 0)
-			return -ENOENT;
-		if (!od_fit_image_hashed(fit, image))
-			return -ENOKEY;
-		if (!fit_image_verify(fit, image))
-			return -EBADMSG;
-	}
-
-	return 0;
-}
-
-static int od_fit_check(const void *fit, ulong size)
-{
-	int conf;
-	int err;
-
-	if (fit_check_format(fit, size))
-		return -ENOEXEC;
-
-	conf = fit_conf_get_node(fit, NULL);
-	if (conf < 0)
-		return -ENOENT;
-
-	err = od_fit_check_prop(fit, conf, FIT_KERNEL_PROP, true);
-	if (!err)
-		err = od_fit_check_prop(fit, conf, FIT_FDT_PROP, true);
-	if (!err)
-		err = od_fit_check_prop(fit, conf, FIT_RAMDISK_PROP, false);
-	if (!err)
-		err = od_fit_check_prop(fit, conf, FIT_LOADABLE_PROP, false);
-
-	return err;
-}
-
 int od_load_slot(enum od_slot slot)
 {
 	char name[] = "boot_x";
 	struct ubi_volume_desc *desc;
 	struct ubi_volume_info vi;
-	long long size;
-	long long done;
-	void *fit;
+	char *fit;
+	int size;
+	int done;
 	int lnum;
 	int err = 0;
 
+	od_fit_forget();
 	name[5] = od_slot_letter(slot);
 	desc = ubi_open_volume_nm(0, name, UBI_READONLY);
 	if (IS_ERR(desc))
 		return PTR_ERR(desc);
 
 	ubi_get_volume_info(desc, &vi);
-	size = min_t(long long, vi.used_bytes, OD_BOOT_MAX);
+	size = od_boot_volume_size(vi.used_bytes,
+				   (long long)vi.size * vi.usable_leb_size);
+	if (size < 0) {
+		ubi_close_volume(desc);
+		printf("OpenDot: load %s: %lld B used: %d\n", name,
+		       vi.used_bytes, size);
+		return size;
+	}
 	fit = map_sysmem(CONFIG_SYS_LOAD_ADDR, size);
 
 	for (lnum = 0, done = 0; !err && done < size; lnum++) {
-		int len = min_t(long long, vi.usable_leb_size, size - done);
+		int len = min(vi.usable_leb_size, size - done);
 
 		schedule();
-		err = ubi_leb_read(desc, lnum, (char *)fit + done, 0, len, 0);
+		err = ubi_leb_read(desc, lnum, fit + done, 0, len, 0);
 		done += len;
 	}
 	ubi_close_volume(desc);
+	unmap_sysmem(fit);
 
 	if (!err)
-		err = od_fit_check(fit, size);
-	unmap_sysmem(fit);
+		err = od_fit_select(CONFIG_SYS_LOAD_ADDR, size);
 
 	printf("OpenDot: load %s: %d\n", name, err);
 
@@ -537,6 +485,23 @@ static int od_fdt_entry(void *blob)
 	return err;
 }
 
+static int od_fdt_drop_fit_sha256(void *blob)
+{
+	int node = fdt_path_offset(blob, "/chosen");
+	int err;
+
+	if (node == -FDT_ERR_NOTFOUND)
+		return 0;
+	if (node < 0)
+		return node;
+
+	do {
+		err = fdt_delprop(blob, node, OD_FIT_SHA256_PROP);
+	} while (!err);
+
+	return err == -FDT_ERR_NOTFOUND ? 0 : err;
+}
+
 static int od_fdt_chosen(void *blob)
 {
 	char slot[2] = { od_slot_letter(od_boot.slot), '\0' };
@@ -562,6 +527,11 @@ static int od_fdt_chosen(void *blob)
 	if (!err)
 		err = fdt_setprop_string(blob, node, "opendot,uboot",
 					 PLAIN_VERSION);
+#if IS_ENABLED(CONFIG_MTD_UBI)
+	if (!err && od_fit_booting_sha256())
+		err = fdt_setprop(blob, node, OD_FIT_SHA256_PROP,
+				  od_fit_booting_sha256(), SHA256_SUM_LEN);
+#endif
 
 	return err;
 }
@@ -572,6 +542,14 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 			       IS_ENABLED(OD_DIAG);
 	int err;
 
+	err = od_fdt_drop_fit_sha256(blob);
+	if (err)
+		return err;
+#if IS_ENABLED(CONFIG_MTD_UBI)
+	err = od_fit_confirm(blob);
+	if (err)
+		return err;
+#endif
 	if (!od_boot_ready && !ram_linux)
 		return 0;
 
