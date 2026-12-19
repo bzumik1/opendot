@@ -80,8 +80,14 @@ command -v rustc > /dev/null 2>&1 || {
 }
 rustc --edition 2024 -C opt-level=1 --cfg bench_test -o "$WORK/test" "$SRC" || exit 1
 rustc --edition 2024 -C opt-level=1 -o "$WORK/fixed" "$SRC" || exit 1
+rustc --edition 2024 -C opt-level=1 --cfg bench_mute -o "$WORK/mute" "$SRC" || exit 1
 TEST=$WORK/test
 FIXED=$WORK/fixed
+MUTE=$WORK/mute
+
+DESC="the two opt-in builds exclude each other"
+rustc --edition 2024 --cfg bench_test --cfg bench_mute -o "$WORK/both" "$SRC" > /dev/null 2>&1
+[ "$?" != 0 ] && [ ! -e "$WORK/both" ] && pass "$DESC" || fail "$DESC"
 
 DESC="a child that obeys TERM ends at the lifetime with status 124"
 BENCH_PROGRAM=/bin/sh BENCH_LIFETIME_MS=1000 BENCH_GRACE_MS=3000 "$TEST" -c 'exec sleep 30' > /dev/null 2> "$WORK/t1.log"
@@ -178,6 +184,124 @@ for sig in TERM HUP INT; do
 	DESC="SIG$sig to the supervisor sends TERM to the child and ends with the child's status"
 	[ "$rc" = 143 ] && has "$WORK/s-$sig.log" "TERM to child $pid" && gone "$pid" && pass "$DESC" || fail "$DESC (status $rc)"
 done
+
+DESC="the fixed build starts the agent with exactly its arguments and a lifetime of 300 s"
+mkdir "$WORK/fx"
+cat > "$WORK/fx/opendot-agent" << 'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > argv
+EOF
+chmod +x "$WORK/fx/opendot-agent"
+(cd "$WORK/fx" && "$FIXED" > /dev/null 2> "$WORK/fx.log")
+rc=$?
+printf 'serve\n--mac\n02:00:00:00:00:01\n--listen\n127.0.0.1:26053\n--voice\nsynthetic\n--encryption-key-file\n./key\n' > "$WORK/fx/want"
+[ "$rc" = 0 ] && cmp -s "$WORK/fx/argv" "$WORK/fx/want" && has "$WORK/fx.log" "lifetime 300 s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
+
+MD=$WORK/mute-dir
+mkdir "$MD"
+cat > "$MD/micprobe" << 'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > argv
+echo started > ran
+exit "${FAKE_EXIT:-0}"
+EOF
+chmod +x "$MD/micprobe"
+
+for mode in quiet presses; do
+	if [ "$mode" = quiet ]; then
+		samples=50
+		seconds=20
+	else
+		samples=300
+		seconds=50
+	fi
+	rm -f "$MD/argv" "$MD/ran"
+	(cd "$MD" && "$MUTE" "$mode" > /dev/null 2> "$WORK/m-$mode.log")
+	rc=$?
+	printf 'mute\n--input\n/dev/input/event0\n--source\nevents\n--samples\n%s\n--interval-ms\n100\n' "$samples" > "$MD/want"
+	DESC="the mute build with $mode runs micprobe with exactly its fixed arguments and lifetime $seconds s"
+	[ "$rc" = 0 ] && cmp -s "$MD/argv" "$MD/want" && has "$WORK/m-$mode.log" "lifetime $seconds s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
+done
+
+DESC="the exit status of micprobe passes through the mute build"
+(cd "$MD" && FAKE_EXIT=4 "$MUTE" quiet > /dev/null 2>&1)
+[ "$?" = 4 ] && pass "$DESC" || fail "$DESC"
+
+for bad in "" "direct" "QUIET" "quiet presses" "--polarity" "--source" "-h" "quiet --polarity set-is-muted"; do
+	rm -f "$MD/ran"
+	(cd "$MD" && "$MUTE" $bad > /dev/null 2> "$WORK/bad.log")
+	rc=$?
+	DESC="the mute build refuses the arguments '$bad' and starts nothing"
+	[ "$rc" = 125 ] && has "$WORK/bad.log" "quiet or presses" && [ ! -e "$MD/ran" ] && pass "$DESC" || fail "$DESC (status $rc)"
+done
+
+DESC="the mute build refuses an argument that is not text and starts nothing"
+rm -f "$MD/ran"
+(cd "$MD" && "$MUTE" "$(printf 'q\377')" > /dev/null 2> "$WORK/bad.log")
+[ "$?" = 125 ] && [ ! -e "$MD/ran" ] && pass "$DESC" || fail "$DESC"
+
+DESC="the mute build takes nothing from the environment"
+rm -f "$MD/ran"
+(cd "$MD" && BENCH_PROGRAM=/bin/false BENCH_LIFETIME_MS=1 BENCH_GRACE_MS=1 "$MUTE" quiet > /dev/null 2> "$WORK/env.log")
+[ "$?" = 0 ] && [ -e "$MD/ran" ] && has "$WORK/env.log" "lifetime 20 s" && pass "$DESC" || fail "$DESC"
+
+DESC="the mute build without ./micprobe gives status 125"
+(cd "$WORK/empty" && "$MUTE" quiet > /dev/null 2> "$WORK/nomp.log")
+[ "$?" = 125 ] && has "$WORK/nomp.log" "cannot start ./micprobe" && pass "$DESC" || fail "$DESC"
+
+DESC="the mute build ignores a micprobe in the path"
+mkdir "$WORK/pathdir"
+cp "$MD/micprobe" "$WORK/pathdir/micprobe"
+(cd "$WORK/empty" && PATH="$WORK/pathdir:$PATH" "$MUTE" quiet > /dev/null 2> "$WORK/nomp.log")
+[ "$?" = 125 ] && [ ! -e "$WORK/empty/ran" ] && pass "$DESC" || fail "$DESC"
+
+STUB=$WORK/stub-dir
+mkdir "$STUB"
+cat > "$STUB/micprobe" << 'EOF'
+#!/bin/sh
+trap "" TERM HUP INT
+while :; do sleep 0.2; done
+EOF
+chmod +x "$STUB/micprobe"
+SLOW=$WORK/slow-dir
+mkdir "$SLOW"
+cat > "$SLOW/micprobe" << 'EOF'
+#!/bin/sh
+exec sleep 120
+EOF
+chmod +x "$SLOW/micprobe"
+start_q=$(now_ms)
+(cd "$STUB" && "$MUTE" quiet > /dev/null 2> "$WORK/q-stub.log"; echo $? > "$WORK/q-stub.rc"; now_ms > "$WORK/q-stub.end") &
+bg1=$!
+PIDS="$PIDS $bg1"
+start_p=$(now_ms)
+(cd "$SLOW" && "$MUTE" presses > /dev/null 2> "$WORK/p-slow.log"; echo $? > "$WORK/p-slow.rc"; now_ms > "$WORK/p-slow.end") &
+bg2=$!
+PIDS="$PIDS $bg2"
+
+for kind in polite stubborn; do
+	if [ "$kind" = polite ]; then dir=$SLOW; else dir=$STUB; fi
+	(cd "$dir" && exec "$MUTE" quiet < /dev/null > /dev/null 2> "$WORK/md-$kind.log") &
+	sup=$!
+	PIDS="$PIDS $sup"
+	DESC="mute build, supervisor death with a $kind micprobe: the child is known"
+	wait_child "$WORK/md-$kind.log" && pass "$DESC" || fail "$DESC"
+	pid=$(child_of "$WORK/md-$kind.log")
+	kill -KILL "$sup"
+	wait "$sup" 2> /dev/null
+	DESC="mute build, supervisor death with a $kind micprobe: the child dies within 1 s"
+	if wait_gone "$pid" 10; then pass "$DESC"; else fail "$DESC"; kill -KILL "$pid" 2> /dev/null; fi
+done
+
+wait "$bg1" "$bg2"
+elapsed=$(($(cat "$WORK/q-stub.end") - start_q))
+DESC="mute build quiet: a micprobe that ignores TERM gets TERM at 20 s and KILL 5 s later, status 124"
+[ "$(cat "$WORK/q-stub.rc")" = 124 ] && [ "$elapsed" -ge 24500 ] && [ "$elapsed" -lt 27500 ] && has "$WORK/q-stub.log" "lifetime over, TERM" && has "$WORK/q-stub.log" "still there, KILL" && pass "$DESC ($elapsed ms)" || fail "$DESC ($elapsed ms, status $(cat "$WORK/q-stub.rc"))"
+DESC="mute build quiet: the killed micprobe is reaped"
+gone "$(child_of "$WORK/q-stub.log")" && pass "$DESC" || fail "$DESC"
+elapsed=$(($(cat "$WORK/p-slow.end") - start_p))
+DESC="mute build presses: a micprobe that obeys TERM ends at 50 s with status 124"
+[ "$(cat "$WORK/p-slow.rc")" = 124 ] && [ "$elapsed" -ge 49500 ] && [ "$elapsed" -lt 52000 ] && has "$WORK/p-slow.log" "lifetime over, TERM" && ! has "$WORK/p-slow.log" "still there" && pass "$DESC ($elapsed ms)" || fail "$DESC ($elapsed ms, status $(cat "$WORK/p-slow.rc"))"
 
 if [ -n "$AGENT" ]; then
 	DESC="the agent is an executable file"

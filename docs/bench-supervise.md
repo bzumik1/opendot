@@ -18,7 +18,7 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise
 ```
 
-Only the standard library is used. The same source gives the same file from any directory; with rustc 1.100.0 the SHA-256 is `9dd65a52c2c8cae03e7012eda58bda0436d907602a837e9ed5d2d099d7a70e92` (458592 bytes, static, stripped).
+Only the standard library is used. The same source gives the same file from any directory; with rustc 1.100.0 the SHA-256 is `68e6fb4f2069a4f9be844c0f6be5c9a7bad23a04e8c7020f1e9a6f25c8e280be` (458592 bytes, static, stripped). This default build starts only the agent, as above, and the opt-in builds below cannot be made by accident: they need their own `--cfg`.
 
 ## Usage
 
@@ -59,6 +59,47 @@ While the helper has not reaped the child, the pid cannot belong to another proc
 - Stdin, stdout and stderr are the helper's own, not `/dev/null`. The helper never reads stdin.
 - The signal mask of the helper is restored in the child.
 
+## Mute build
+
+`--cfg bench_mute` builds the same supervisor for the USB mute test: bounded run of a static `micprobe` for aarch64, nothing else. It takes exactly one argument and starts `./micprobe` in its working directory with fixed arguments:
+
+| Argument | Command | Lifetime |
+|---|---|---|
+| `quiet` | `./micprobe mute --input /dev/input/event0 --source events --samples 50 --interval-ms 100` | 20 s, then TERM, KILL after 5 s |
+| `presses` | `./micprobe mute --input /dev/input/event0 --source events --samples 300 --interval-ms 100` | 50 s, then TERM, KILL after 5 s |
+
+Any other argument, none, or more than one ends with status 125 before anything starts. There is no `--source direct`, no polarity option, no other input and no audio, and the build reads nothing from the environment (`BENCH_*` has no effect). The bounded supervision (TERM, KILL, reaping, the death signal, passing the status on) is the same code as in the default build, and `--cfg bench_test` cannot be combined with it.
+
+```
+source /workspace/opendot-toolchain/env.sh
+rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-feature=+crt-static -C linker=rust-lld --target aarch64-unknown-linux-musl --cfg bench_mute -o bench-supervise-mute tools/bench-supervise.rs
+sha256sum bench-supervise-mute
+```
+
+With rustc 1.100.0 the SHA-256 is `db39b472283bce4924e639b4ccad90dda2a1630cc045ac7c7e74757c6dce2109` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
+
+### Checking the log
+
+`micprobe` exits 0 when every read failed, so its status alone proves nothing. `tools/mute-log-check.py` runs on the host, on a copy of the log, and never touches a device:
+
+```
+./bench-supervise-mute quiet > mute.log 2> mute.err; echo $? > mute.rc
+python3 tools/mute-log-check.py quiet mute.log --exit-code "$(cat mute.rc)" --stderr mute.err
+```
+
+It fails, and exits 1, unless all of this holds:
+
+- the exit status is 0 (124 is the supervisor's deadline) and the log has the exact header `input=/dev/input/event0 polarity=unverified source=events state=kernel-cache`, the exact last line `opens=1 failures=0` and no other line than `edge` and `sample` lines;
+- there are 50 (`quiet`) or 300 (`presses`) samples, numbered 0, 1, 2 and so on in order, each edge line directly before the sample line with its number;
+- every sample reads `readings=[Unknown]`, `raw=0` or `raw=1`, `name=gpio-keys`, and the status `verifying` for sample 0 and `polarity-unverified` for every other one. Every other status fails: `ok`, `changed`, `events-lost`, `event-flood`, `bad-sequence`, `bad-timestamp`, `state-mismatch`, `partial-read`, `identity-changed` and every open, read or query failure (`open-failed:…`, `read-failed:…`, `query-failed:…`);
+- the raw value of a sample is the level after the edges up to and including that sample, and every edge changes the level;
+- `quiet`: no edge and one constant raw value;
+- `presses`: exactly two edges, in different samples, from the first sample's level A to B and back to A, the first in sample 5 or later (5 stable samples first), at least 3 samples after the second, all of them at A.
+
+With `--stderr`, the supervisor's stderr must be exactly its two lines (the start line with the lifetime of the mode and `child N reaped: exit status: 0`), so anything `micprobe` wrote to stderr, a TERM or a KILL fails.
+
+The check says which raw levels were seen and when they changed. It makes no claim about which level means muted: the polarity stays unverified, and so does the question whether `gpio-keys` reports each press. A `state-mismatch` in the sample of a press (the state query came just before the edge) fails the run; the run is repeated, not edited. The first open of the input can repair a lost state (see [mic.md](mic.md)), and a log without such a loss does not show that none happened.
+
 ## Limits
 
 - A lost SSH session with a terminal sends HUP to the helper, which sends TERM to the agent; the agent gets the HUP too if it is in the same process group, and ends. Without a terminal (`ssh host cmd`) nothing is sent: stdin gets end of input, which closes the agent's console only, and the agent and the helper go on until the 300 s are over. Use `ssh -tt` to have the hangup, or stop the helper from another session.
@@ -67,8 +108,10 @@ While the helper has not reaped the child, the pid cannot belong to another proc
 
 ## Tests
 
-`tools/test-bench-supervise.sh [AGENT]` builds two host variants of the helper, one with the fixed command and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped build has none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
+`tools/test-bench-supervise.sh [AGENT]` builds three host variants of the helper, one with the fixed command, one with `--cfg bench_mute` and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped builds have none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
 
-It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
+It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; for the fixed build that it starts the agent with exactly its arguments and a lifetime of 300 s; for the mute build everything under "Mute build"; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
 
-The aarch64 build was also run under `qemu-aarch64` with the aarch64 agent behind a wrapper script: the agent listened, TERM to it ended it with status 0, and killing the helper ended the agent.
+`tools/mute_log_check_test.py` (stdlib `unittest`, 47 tests) covers the log check with simulated outputs: both quiet levels, presses in both directions at their limits, the exit statuses, a log of failed reads with exit status 0, every status but the expected two, other headers and last lines, wrong counts and numbering, readings and names, edges out of place, the stderr check and the command line. Thirteen conditions of the check (the exit status, the footer, the readings, the name, the status, the numbering, the level rules, the head and tail limits and the two-edge rule) were switched off one at a time in a copy, and a test failed every time.
+
+The aarch64 mute build was also run under `qemu-aarch64` with a shell script as `./micprobe`: the script got exactly the fixed arguments of `quiet`, and a wrong argument ended with 125. The aarch64 build was also run under `qemu-aarch64` with the aarch64 agent behind a wrapper script: the agent listened, TERM to it ended it with status 0, and killing the helper ended the agent.

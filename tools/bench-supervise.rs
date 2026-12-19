@@ -1,5 +1,8 @@
 #![allow(unexpected_cfgs)]
 
+#[cfg(all(bench_test, bench_mute))]
+compile_error!("bench_test and bench_mute exclude each other");
+
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, Stdio};
@@ -46,7 +49,7 @@ struct Plan {
     race: u32,
 }
 
-#[cfg(not(bench_test))]
+#[cfg(not(any(bench_test, bench_mute)))]
 fn plan() -> Result<Plan, String> {
     if std::env::args_os().len() != 1 {
         return Err("takes no arguments".to_string());
@@ -66,6 +69,36 @@ fn plan() -> Result<Plan, String> {
         program: "./opendot-agent".to_string(),
         args: fixed.iter().map(|arg| arg.to_string()).collect(),
         lifetime: Duration::from_secs(300),
+        grace: Duration::from_secs(5),
+    })
+}
+
+#[cfg(bench_mute)]
+fn plan() -> Result<Plan, String> {
+    let mut given = std::env::args_os().skip(1);
+    let (Some(mode), None) = (given.next(), given.next()) else {
+        return Err("takes exactly one argument: quiet or presses".to_string());
+    };
+    let (samples, seconds) = match mode.to_str() {
+        Some("quiet") => ("50", 20),
+        Some("presses") => ("300", 50),
+        _ => return Err("the argument is quiet or presses".to_string()),
+    };
+    let fixed = [
+        "mute",
+        "--input",
+        "/dev/input/event0",
+        "--source",
+        "events",
+        "--samples",
+        samples,
+        "--interval-ms",
+        "100",
+    ];
+    Ok(Plan {
+        program: "./micprobe".to_string(),
+        args: fixed.iter().map(|arg| arg.to_string()).collect(),
+        lifetime: Duration::from_secs(seconds),
         grace: Duration::from_secs(5),
     })
 }
