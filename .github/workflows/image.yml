@@ -1,6 +1,12 @@
 name: Image
 on:
   workflow_dispatch:
+    inputs:
+      agent_https:
+        description: Build the agent with HTTPS support (OPENDOT_AGENT_HTTPS=1); no image artifacts are uploaded
+        type: boolean
+        default: false
+        required: false
   pull_request:
     paths:
       - buildroot/**
@@ -15,8 +21,11 @@ permissions:
 
 jobs:
   cannoli:
+    name: cannoli${{ inputs.agent_https && ' (agent HTTPS)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    env:
+      AGENT_HTTPS: ${{ inputs.agent_https && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,6 +39,8 @@ jobs:
           key: buildroot-dl-${{ hashFiles('tools/build-image.sh', 'buildroot/configs/*', 'buildroot/package/**', 'buildroot/patches/**') }}
           restore-keys: buildroot-dl-
       - name: Build
+        env:
+          OPENDOT_AGENT_HTTPS: ${{ env.AGENT_HTTPS }}
         run: |
           set -o pipefail
           OPENDOT_JOBS=$(nproc) tools/build-image.sh 2>&1 | tee build.log | grep --line-buffered -E '^(>>>|post-image:)' || {
@@ -42,7 +53,24 @@ jobs:
           cd out/build/images
           sha256sum -c SHA256SUMS
           ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs system-cannoli-base.manifest
+      - name: Summarize the build
+        if: always()
+        run: |
+          if [ "$AGENT_HTTPS" = 1 ]; then
+            {
+              echo "### Image variant: agent HTTPS (OPENDOT_AGENT_HTTPS=1)"
+              echo
+              echo "No artifacts are uploaded for this variant."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Image variant: default (OPENDOT_AGENT_HTTPS=0)"
+              echo
+              echo "The default artifact rules apply."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v7
+        if: env.AGENT_HTTPS == '0'
         with:
           name: opendot-cannoli
           path: |
@@ -53,7 +81,7 @@ jobs:
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && env.AGENT_HTTPS == '0'
         with:
           name: build-log
           path: build.log
