@@ -38,7 +38,7 @@ jobs:
         run: |
           cd out/build/images
           sha256sum -c SHA256SUMS
-          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs
+          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs system-cannoli-base.manifest
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli
@@ -46,6 +46,7 @@ jobs:
             out/build/images/cannoli-612-Image
             out/build/images/mt8519-amazon-cannoli-ro.dtb
             out/build/images/system-cannoli-base.sqfs
+            out/build/images/system-cannoli-base.manifest
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7

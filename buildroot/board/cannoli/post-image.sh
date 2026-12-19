@@ -8,6 +8,7 @@ BOARD=cannoli
 IMAGE_OUT=$BINARIES_DIR/$BOARD-612-Image
 DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ro.dtb
 SQFS_OUT=$BINARIES_DIR/system-$BOARD-base.sqfs
+MANIFEST_OUT=$BINARIES_DIR/system-$BOARD-base.manifest
 MAX_BOOT_A_BYTES=12697600
 MAX_SQFS_BYTES=$((24 * 1024 * 1024))
 
@@ -30,16 +31,17 @@ for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPU
 done
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
 case " $cmdline " in *" rdinit=/init "*) ;; *) fail "the forced kernel command line lacks rdinit=/init" ;; esac
+case " $cmdline " in *" panic=5 "*) ;; *) fail "the forced kernel command line lacks panic=5" ;; esac
 case " $cmdline " in *" ubi."* | *" root="*) fail "the forced kernel command line attaches UBI or names a root" ;; esac
 
 list=$(cpio -it --quiet < "$LINUX_DIR/usr/initramfs_data.cpio")
-for req in init sbin/opendot-watchdogd bin/busybox usr/sbin/ubiattach usr/sbin/ubiblock \
+for req in init etc/opendot/system.manifest sbin/opendot-watchdogd bin/busybox usr/sbin/ubiattach usr/sbin/ubiblock \
 	lib/ld-musl-aarch64.so.1 dev/console lib/firmware/mediatek/mt7663pr2h.bin \
 	lib/firmware/mediatek/mt7663_n9_v3.bin lib/firmware/regulatory.db; do
 	printf '%s\n' "$list" | grep -qx "$req" || fail "the built-in initramfs lacks $req"
 done
 [ "$LINUX_DIR/usr/initramfs_inc_data" -nt "$BINARIES_DIR/opendot-stage1.list" ] ||
-	fail "the kernel was built before the current stage-1 list; run make linux-rebuild"
+	fail "the kernel was built before the current stage-1 list; run make all"
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
 	fail "the built-in initramfs is not zstd"
 
@@ -92,7 +94,20 @@ sqfs_bytes=$(stat -c %s "$SQFS_OUT")
 [ "$sqfs_bytes" -le "$MAX_SQFS_BYTES" ] || fail "$SQFS_OUT is $sqfs_bytes bytes, the limit is $MAX_SQFS_BYTES"
 echo "post-image: $SQFS_OUT $sqfs_bytes bytes (limit $MAX_SQFS_BYTES)"
 
+policy=uboot
+if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+	policy=stock-loader
+	echo "post-image: development build for the stock loader, not for a production slot" >&2
+fi
+PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/stage1/check-binding.sh" "$IMAGE_OUT" "$LINUX_DIR/System.map" \
+	"$LINUX_DIR/usr/initramfs_inc_data" "$SQFS_OUT" "$policy"
+sh "$BOARD_DIR/stage1/system-manifest.sh" "$SQFS_OUT" "$policy" | cmp -s - "$MANIFEST_OUT" ||
+	fail "$MANIFEST_OUT does not describe $SQFS_OUT"
+sh "$BOARD_DIR/stage1/check-watchdog.sh" "$KCONFIG" "$LINUX_DIR/System.map" "$IMAGE_OUT"
+echo "post-image: $IMAGE_OUT accepts only $SQFS_OUT (slot policy $policy)"
+
 (
 	cd "$BINARIES_DIR"
-	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" > SHA256SUMS
+	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" \
+		"$(basename "$MANIFEST_OUT")" > SHA256SUMS
 )

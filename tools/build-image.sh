@@ -9,6 +9,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 out=${OPENDOT_OUT:-$repo/out}
 jobs=${OPENDOT_JOBS:-8}
 local_dir=${OPENDOT_LOCAL_DIR:-$repo/local}
+stock_loader=${OPENDOT_STOCK_LOADER:-0}
 targets=${*:-all}
 
 set --
@@ -29,6 +30,7 @@ docker run --rm \
 	-e BR2_DL_DIR=/out/dl \
 	-e JOBS="$jobs" \
 	-e TARGETS="$targets" \
+	-e STOCK_LOADER="$stock_loader" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
@@ -39,6 +41,11 @@ docker run --rm \
 			exit 1
 		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
+		if [ "$STOCK_LOADER" = 1 ]; then
+			echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >> /out/build/.config
+			make -s -C "$src" O=/out/build olddefconfig
+			grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y /out/build/.config
+		fi
 		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" $TARGETS
 	'
 

@@ -37,6 +37,45 @@ jobs:
           SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh
           SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-recover.sh
           SHELL_UNDER_TEST=bash sh tools/test-wifi-recover.sh
+  rootfs-binding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap busybox cpio shellcheck zstd
+      - run: |
+          set -e
+          stage1=buildroot/board/cannoli/stage1
+          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh; do
+            sh -n "$f"
+            busybox ash -n "$f"
+          done
+          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh
+          sudo sh tools/test-rootfs-binding.sh init
+          sh tools/test-rootfs-binding.sh build
+  watchdog-handover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap busybox shellcheck
+      - run: |
+          set -e
+          for f in tools/test-watchdog-handover.sh tools/make-ram-linux-fit.sh; do
+            sh -n "$f"
+            busybox ash -n "$f"
+          done
+          shellcheck -S warning tools/test-watchdog-handover.sh tools/make-ram-linux-fit.sh
+          sh tools/test-watchdog-handover.sh config
+          sudo sh tools/test-watchdog-handover.sh ram supervisor
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
