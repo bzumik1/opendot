@@ -1,5 +1,5 @@
 use crate::{
-    http_source::{Limits, Refusal, clean_path, split_url},
+    http_source::{Limits, Refusal, clean_path, connect, split_url},
     session_time::Sample,
 };
 use rustls::{
@@ -17,10 +17,7 @@ use std::{
     fs::OpenOptions,
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{
         Arc,
@@ -505,78 +502,6 @@ fn passing(error: &io::Error) -> bool {
     )
 }
 
-fn begin_connect(addr: SocketAddr) -> io::Result<TcpStream> {
-    let family = if addr.is_ipv4() {
-        libc::AF_INET
-    } else {
-        libc::AF_INET6
-    };
-    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-    let socket = unsafe { libc::socket(family, kind, 0) };
-    if socket < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
-    let result = match addr {
-        SocketAddr::V4(v4) => {
-            let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            raw.sin_family = libc::AF_INET as libc::sa_family_t;
-            raw.sin_port = v4.port().to_be();
-            raw.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
-            let size = size_of_val(&raw) as libc::socklen_t;
-            unsafe { libc::connect(socket.as_raw_fd(), (&raw const raw).cast(), size) }
-        }
-        SocketAddr::V6(v6) => {
-            let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            raw.sin6_port = v6.port().to_be();
-            raw.sin6_addr.s6_addr = v6.ip().octets();
-            let size = size_of_val(&raw) as libc::socklen_t;
-            unsafe { libc::connect(socket.as_raw_fd(), (&raw const raw).cast(), size) }
-        }
-    };
-    if result != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(error);
-        }
-    }
-    Ok(TcpStream::from(socket))
-}
-
-fn connect(addr: SocketAddr, limit: Duration, cancel: &AtomicBool) -> Result<TcpStream, Refusal> {
-    let deadline = Instant::now() + limit;
-    let stream = begin_connect(addr).map_err(|_| Refusal::Connect)?;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(Refusal::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            return Err(Refusal::Connect);
-        }
-        let mut fd = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let slice = READ_SLICE.as_millis() as libc::c_int;
-        let ready = unsafe { libc::poll(&raw mut fd, 1, slice) };
-        if ready > 0 {
-            break;
-        }
-        if ready < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-            return Err(Refusal::Connect);
-        }
-    }
-    if !matches!(stream.take_error(), Ok(None)) {
-        return Err(Refusal::Connect);
-    }
-    stream
-        .set_nonblocking(false)
-        .map_err(|_| Refusal::Connect)?;
-    Ok(stream)
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -599,6 +524,7 @@ pub mod tests {
     };
     use std::{
         net::TcpListener,
+        os::fd::AsRawFd,
         path::PathBuf,
         sync::{Mutex, atomic::AtomicUsize},
         thread,
