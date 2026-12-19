@@ -491,6 +491,8 @@ fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal
 pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairReport, TxnError> {
     let snap = if boot.reason == BootReason::Trial {
         trial_snapshot(store, boot, None)?
+    } else if boot.reason == BootReason::NoRecord {
+        readable(store)?
     } else {
         loaded(store)?
     };
@@ -768,6 +770,9 @@ pub fn adopt_running(
         return Err(Refusal::TargetNotBootable.into());
     }
     require_build(&rec, slot, running_build)?;
+    if !proof.remote.matches_record(&snap) {
+        return Err(Refusal::ConfirmationForAnotherRecord.into());
+    }
     let mut next = successor(&rec);
     next.active = slot;
     next.flags = slot.bootable_flag() | (rec.flags & FLAG_FALLBACK_ALLOWED);
@@ -807,12 +812,15 @@ pub fn recreate(
     if snap.chosen().is_some() {
         return Err(Refusal::ValidRecordPresent.into());
     }
+    if !proof.remote.can_recreate {
+        return Err(Refusal::ConfirmationForAnotherRecord.into());
+    }
     let mut build_id = [NO_BUILD_ID; 2];
     build_id[0] = running_build;
     let rec = Record {
         seq: SEQ_FIRST,
         active: Slot::A,
-        flags: Slot::A.bootable_flag(),
+        flags: Slot::A.bootable_flag() | FLAG_FALLBACK_ALLOWED,
         max_fail: MAX_FAIL_DEFAULT,
         commit_time,
         build_id,

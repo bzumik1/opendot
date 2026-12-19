@@ -68,6 +68,7 @@ pub(crate) struct Statement {
     pub controller_nonce: Nonce,
     pub device_nonce: Nonce,
     pub standing: Standing,
+    pub(crate) can_recreate: bool,
     raw: [u8; RECORD_LEN],
     pub running: RunningSystem,
 }
@@ -104,6 +105,14 @@ fn agreed_header(snapshot: &Snapshot) -> [u8; RECORD_LEN] {
     [0; RECORD_LEN]
 }
 
+fn recovery_boot(running: &RunningSystem) -> bool {
+    let boot = running.boot();
+    boot.slot == Slot::A
+        && boot.reason == BootReason::NoRecord
+        && !boot.trial
+        && boot.record_seq == 0
+}
+
 impl Statement {
     pub fn current(&self) -> Option<Record> {
         record::parse(&self.raw).ok()
@@ -129,7 +138,7 @@ impl Statement {
             &build.system.bytes.to_le_bytes(),
             &build.fit_sha256,
             &build.system.sha256,
-            &[0; 4],
+            &[u8::from(self.can_recreate), 0, 0, 0],
             &self.raw,
         ] {
             out[at..at + part.len()].copy_from_slice(part);
@@ -155,7 +164,7 @@ impl Statement {
         let bytes = u32::from_le_bytes(take(4).try_into().ok()?);
         let fit_sha256 = take(32).try_into().ok()?;
         let sha256 = take(32).try_into().ok()?;
-        take(4);
+        let can_recreate = take(4)[0] == 1;
         let header = take(RECORD_LEN).try_into().ok()?;
         let reason = *BootReason::ALL.get(usize::from(flags[1]))?;
         if flags[2] > FAIL_COUNT_MAX {
@@ -165,6 +174,7 @@ impl Statement {
             device,
             controller_nonce,
             device_nonce,
+            can_recreate,
             raw: header,
             standing: *Standing::ALL.get(usize::from(flags[3]))?,
             running: RunningSystem::claimed(
@@ -183,6 +193,9 @@ impl Statement {
             ),
         };
         if header != [0; RECORD_LEN] && statement.current().is_none() {
+            return None;
+        }
+        if can_recreate && (header != [0; RECORD_LEN] || !recovery_boot(&statement.running)) {
             return None;
         }
         (statement.encode() == *raw
@@ -209,6 +222,7 @@ impl Statement {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemoteConfirmation {
     seen: RunningSystem,
+    pub(crate) can_recreate: bool,
     raw: [u8; RECORD_LEN],
     valid_until: Instant,
 }
@@ -263,6 +277,9 @@ impl Confirmer {
             controller_nonce,
             device_nonce: fresh_nonce()?,
             standing: Standing::of(&header, running),
+            can_recreate: recovery_boot(running)
+                && record.fully_readable()
+                && record.chosen().is_none(),
             raw: header,
             running: *running,
         };
@@ -298,6 +315,7 @@ impl Confirmer {
         }
         let confirmed = RemoteConfirmation {
             seen: pending.statement.running,
+            can_recreate: pending.statement.can_recreate,
             raw: pending.statement.raw,
             valid_until: pending.valid_until,
         };

@@ -764,3 +764,51 @@ fn commit_needs_health_and_remote_reach_of_this_trial() {
     let good = conf(&trial, 1, build(9));
     common::commit_trial(&mut s, &trial, &id(1), &good, build(9), 0).unwrap();
 }
+
+#[test]
+fn recovery_rejects_a_changed_policy_at_the_same_sequence() {
+    let boot = info(Slot::B, BootReason::Fallback, 6);
+    let mut before = newest(&mut store(6, Slot::A));
+    let proof = common::proof_before(&boot, &id(3), &before);
+    before.max_fail += 1;
+    let bytes = before.encode().unwrap();
+    let mut s = MemStore::with_copies(bytes.clone(), bytes);
+    let approval = OperatorApproval { boot_id: id(3) };
+    assert_eq!(
+        refused(common::adopt_running(
+            &mut s,
+            &boot,
+            &id(3),
+            &approval,
+            &proof,
+            build(2),
+            0
+        )),
+        Refusal::ConfirmationForAnotherRecord
+    );
+    assert!(changes(&s).is_empty());
+    common::adopt_running(
+        &mut s,
+        &boot,
+        &id(3),
+        &approval,
+        &common::proof_before(&boot, &id(3), &before),
+        build(2),
+        0,
+    )
+    .unwrap();
+}
+
+#[test]
+fn recovery_without_a_boot_sequence_requires_two_reads_before_repair() {
+    for index in 0..2 {
+        let mut s = store(6, Slot::A);
+        s.lebs[index] = store(7, Slot::B).lebs[index].clone();
+        s.inject(index as u64, bootctl::mem::Fault::ReadFails);
+        assert_eq!(
+            refused(txn::repair(&mut s, &info(Slot::A, BootReason::NoRecord, 0))),
+            Refusal::Unreadable
+        );
+        assert!(changes(&s).is_empty());
+    }
+}

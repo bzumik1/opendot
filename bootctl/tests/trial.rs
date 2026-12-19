@@ -1625,3 +1625,164 @@ fn an_absent_record_allows_explicit_recovery_but_never_a_trial_commit() {
     assert_eq!(device.accept(&reply, now).unwrap().seen(), &running);
     assert_eq!(last(&control), Outcome::Started);
 }
+
+#[test]
+fn recreation_requires_two_readable_invalid_copies_at_confirmation() {
+    let (_, _, mut control, order) = trial("recovery-matrix", Slot::A);
+    let now = Instant::now();
+    let mut device = confirmer(&device_key(1));
+    let valid = record(6, Slot::B, [build(1), build(2)]).encode().unwrap();
+    for slot in Slot::ALL {
+        let expected = Recovery {
+            boot_id: boot_id(99),
+            slot,
+            build: identity(build(1)),
+        };
+        let running = running_as(
+            &info(slot, BootReason::NoRecord, 0),
+            &expected.boot_id,
+            &expected.build,
+        );
+        for left in 0..4 {
+            for right in 0..4 {
+                let mut store = MemStore::erased();
+                for (i, kind) in [left, right].into_iter().enumerate() {
+                    match kind {
+                        0 => (),
+                        1 => store.lebs[i] = valid.clone(),
+                        2 => store.inject(i as u64, Fault::ReadFails),
+                        _ => store.lebs[i].truncate(64),
+                    }
+                }
+                let nonce = control.query(&order.device, now).unwrap();
+                let msg = device
+                    .statement(&running, &Snapshot::load(&mut store), nonce, now)
+                    .unwrap();
+                let allowed = slot == Slot::A && left == 0 && right == 0;
+                assert_eq!(msg[188], u8::from(allowed));
+                let response = control.confirm_recovery(&order.device, &expected, &msg, now);
+                if allowed {
+                    device.accept(&response.unwrap(), now).unwrap();
+                } else {
+                    assert!(matches!(
+                        response,
+                        Err(ControlError::Mismatch(Item::Record))
+                    ));
+                    if slot == Slot::A {
+                        let remote = device
+                            .accept(&confirm_by_hand(&controller_key(), &msg), now)
+                            .unwrap();
+                        let proof = Proof {
+                            health: health(&running, now),
+                            remote,
+                        };
+                        let mut target = MemStore::erased();
+                        let before = target.lebs.clone();
+                        assert_eq!(
+                            refused(txn::recreate(
+                                &mut target,
+                                &running,
+                                &proof,
+                                &mut HealthyLink::new(&running, now),
+                                0
+                            )),
+                            Refusal::ConfirmationForAnotherRecord
+                        );
+                        assert_eq!(target.lebs, before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adoption_requires_the_other_slot_to_be_active_and_the_running_build_to_match() {
+    let (_, _, mut control, order) = trial("adopt-matrix", Slot::A);
+    let now = Instant::now();
+    let mut device = confirmer(&device_key(1));
+    for reason in [BootReason::Fallback, BootReason::BothFailing] {
+        for slot in Slot::ALL {
+            let expected = Recovery {
+                boot_id: boot_id(99),
+                slot,
+                build: identity(build(1)),
+            };
+            let running = running_as(&info(slot, reason, 6), &expected.boot_id, &expected.build);
+            let good = record(6, slot.other(), [build(1); 2]);
+            for (case, item) in [
+                (0, Item::Record),
+                (1, Item::Record),
+                (2, Item::Seq),
+                (3, Item::Slot),
+                (4, Item::Build),
+            ] {
+                let mut rec = good;
+                match case {
+                    0 => rec.active = slot,
+                    1 => (),
+                    2 => rec.seq += 1,
+                    3 => rec.flags &= !slot.bootable_flag(),
+                    _ => rec.build_id[usize::from(slot.index())] = build(2),
+                }
+                let enc = rec.encode().unwrap();
+                let mut store = MemStore::with_copies(enc.clone(), enc);
+                if case == 1 {
+                    store.lebs[0].fill(0);
+                }
+                let nonce = control.query(&order.device, now).unwrap();
+                let msg = device
+                    .statement(&running, &Snapshot::load(&mut store), nonce, now)
+                    .unwrap();
+                assert!(
+                    matches!(control.confirm_recovery(&order.device,&expected,&msg,now),Err(ControlError::Mismatch(i)) if i==item)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recreation_marker_requires_a_canonical_no_record_statement() {
+    use ed25519_dalek::Signer;
+    let (_, _, mut control, order) = trial("recovery-wire", Slot::A);
+    let now = Instant::now();
+    let mut device = confirmer(&device_key(1));
+    let expected = Recovery {
+        boot_id: boot_id(99),
+        slot: Slot::A,
+        build: identity(build(1)),
+    };
+    let running = running_as(
+        &info(Slot::A, BootReason::NoRecord, 0),
+        &expected.boot_id,
+        &expected.build,
+    );
+    let nonce = control.query(&order.device, now).unwrap();
+    let msg = device
+        .statement(
+            &running,
+            &Snapshot::load(&mut MemStore::erased()),
+            nonce,
+            now,
+        )
+        .unwrap();
+    let sign = |body: &[u8]| {
+        let sig = device_key(1).sign(&[b"opendot device statement 2\0".as_slice(), body].concat());
+        [body, sig.to_bytes().as_slice()].concat()
+    };
+    for (offset, value) in [(112, 1), (116, 1), (188, 2), (189, 1), (190, 1), (191, 1)] {
+        let mut body = msg[..STATEMENT_BYTES].to_vec();
+        body[offset] = value;
+        assert!(matches!(
+            control.confirm_recovery(&order.device, &expected, &sign(&body), now),
+            Err(ControlError::BadStatement)
+        ));
+    }
+    let mut old = msg[..STATEMENT_BYTES].to_vec();
+    old[188] = 0;
+    assert!(matches!(
+        control.confirm_recovery(&order.device, &expected, &sign(&old), now),
+        Err(ControlError::Mismatch(Item::Record))
+    ));
+}

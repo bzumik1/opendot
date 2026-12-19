@@ -563,3 +563,46 @@ fn repair_refuses_a_sequence_incomparable_to_the_boot_sequence() {
         }
     }
 }
+
+#[test]
+fn recreated_policy_allows_crash_fallback_after_installing_b() {
+    let mut dev = fresh(3, Slot::A);
+    dev.store.lebs = [vec![0xff; LEB_SIZE], vec![0; LEB_SIZE]];
+    let boot = common::info(Slot::A, BootReason::NoRecord, 0);
+    let id = common::boot_id(7);
+    common::recreate(
+        &mut dev.store,
+        &boot,
+        &id,
+        &common::proof(&boot, &id, build(1)),
+        build(1),
+        0,
+    )
+    .unwrap();
+    assert!(!dev.newest().unwrap().is_bootable(Slot::B));
+    dev.reboot_orderly();
+    dev.boot(Key::None);
+    let boot = dev.boot.unwrap();
+    let lease = txn::begin_update(&mut dev.store, &boot, Slot::B).unwrap();
+    dev.slots[1] = Content::Image {
+        build: build(9),
+        healthy: true,
+    };
+    txn::mark_installed(&mut dev.store, &boot, lease, &evidence(build(9))).unwrap();
+    let request =
+        txn::authorize_trial(&mut dev.store, &boot, Slot::B, &common::identity(build(9))).unwrap();
+    dev.reboot_try(&request);
+    let d = dev.boot(Key::None);
+    assert!(d.trial);
+    let trial = dev.boot.unwrap();
+    let id = common::boot_id(dev.boots);
+    let c = dev.proof();
+    common::commit_trial(&mut dev.store, &trial, &id, &c, build(9), 1).unwrap();
+
+    for _ in 0..4 {
+        dev.crash();
+        dev.boot(Key::None);
+    }
+    let after = dev.boot.unwrap();
+    assert_eq!((after.slot, after.reason), (Slot::A, BootReason::Fallback));
+}
