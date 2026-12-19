@@ -10,6 +10,8 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::Duration,
 };
 
 const EV_SYN: u16 = 0;
@@ -185,6 +187,7 @@ pub struct SimulatedLeds {
     modules: BTreeMap<String, ModuleState>,
     writes: Vec<(String, Change)>,
     failing: Option<(String, u32)>,
+    delay: Duration,
     peak: u32,
 }
 
@@ -198,12 +201,17 @@ impl SimulatedLeds {
                 .collect(),
             writes: Vec::new(),
             failing: None,
+            delay: Duration::ZERO,
             peak: 0,
         }
     }
 
     pub fn fail_writes(&mut self, module: &str, times: u32) {
         self.failing = Some((module.into(), times));
+    }
+
+    pub fn delay_writes(&mut self, delay: Duration) {
+        self.delay = delay;
     }
 
     pub fn set(&mut self, module: &str, state: ModuleState) {
@@ -228,6 +236,9 @@ impl Leds for SimulatedLeds {
     }
 
     fn write(&mut self, module: &str, change: Change) -> io::Result<()> {
+        if !self.delay.is_zero() {
+            thread::sleep(self.delay);
+        }
         if let Some((name, times)) = &mut self.failing
             && name == module
             && *times > 0

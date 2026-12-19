@@ -3,9 +3,9 @@ mod common;
 use common::{Faulty, SyntheticLeds, Sysfs};
 use opendot_peripherals::{
     Error,
-    indicator::{Change, Indicator, Outcome},
+    indicator::{Change, Indicator, Leds, Outcome},
     ring::{self, Chip, MAX, ModuleState, Ring},
-    scene::{Mute, Order, State, Voice, Volume},
+    scene::{self, Mute, Order, State, Voice, Volume},
     simulate::{self, SimulatedLeds},
 };
 use std::num::NonZeroU8;
@@ -14,6 +14,7 @@ const LISTENING: State = State {
     mute: Mute::Off,
     voice: Voice::Listening,
     volume: None,
+    dim: false,
 };
 
 fn ceiling(value: u8) -> NonZeroU8 {
@@ -25,6 +26,7 @@ fn volume(percent: u8) -> State {
         mute: Mute::Off,
         voice: Voice::Idle,
         volume: Volume::new(percent),
+        dim: false,
     }
 }
 
@@ -182,6 +184,7 @@ fn muted_or_unknown_never_touches_the_ring() {
                     mute,
                     voice,
                     volume: Volume::new(80),
+                    dim: false,
                 };
                 assert_eq!(indicator.show(&state).unwrap(), Outcome::Released);
                 assert!(indicator.leds_mut().take_writes().is_empty());
@@ -280,7 +283,6 @@ fn a_write_error_rolls_the_ring_back() {
             other => panic!("{other:?}"),
         }
         for module in &ring.modules {
-            use opendot_peripherals::indicator::Leds;
             assert_eq!(indicator.leds().state(&module.name).unwrap(), module.state);
         }
         assert_eq!(indicator.show(&LISTENING).unwrap(), Outcome::Shown);
@@ -367,4 +369,60 @@ fn simulated_rings_match_the_discovered_ones() {
     for (_sysfs, ring) in both() {
         assert_eq!(simulate::ring(ring.chip), ring);
     }
+}
+
+#[test]
+fn a_refresh_writes_the_same_again_and_finds_a_fault() {
+    for chip in [Chip::Lp5036, Chip::Is31fl3246] {
+        let ring = simulate::ring(chip);
+        let mut indicator = simulated(&ring, 20);
+        indicator.show(&LISTENING).unwrap();
+        let shown = indicator.leds_mut().take_writes();
+        assert!(!shown.is_empty());
+        indicator.refresh().unwrap();
+        let again = indicator.leds_mut().take_writes();
+        assert_eq!(again.len(), 2 * ring.modules.len());
+        assert!(shown.iter().all(|write| again.contains(write)));
+        indicator
+            .leds_mut()
+            .fail_writes(&ring.modules[7].name, u32::MAX);
+        assert!(matches!(indicator.refresh(), Err(Error::Io(..))));
+        indicator.leds_mut().fail_writes(&ring.modules[7].name, 0);
+        indicator.release().unwrap();
+        for module in &ring.modules {
+            assert_eq!(indicator.leds().state(&module.name).unwrap(), module.state);
+        }
+    }
+}
+
+#[test]
+fn a_refresh_finds_a_module_that_something_else_changed() {
+    let ring = simulate::ring(Chip::Lp5036);
+    let mut indicator = simulated(&ring, 20);
+    indicator.show(&LISTENING).unwrap();
+    let red = ModuleState {
+        brightness: 255,
+        intensity: [0, 200, 0],
+    };
+    indicator.leds_mut().set("lp5036:ledmod_9", red);
+    assert!(matches!(indicator.refresh(), Err(Error::Busy(_))));
+    assert_eq!(indicator.leds().state("lp5036:ledmod_9").unwrap(), red);
+}
+
+#[test]
+fn only_waiting_is_dimmed() {
+    let dim = |state: State| State { dim: true, ..state };
+    let waiting = State {
+        voice: Voice::Waiting,
+        ..LISTENING
+    };
+    let frame = |state| scene::frame(&state, &Order::Unknown);
+    assert_eq!(frame(dim(LISTENING)), frame(LISTENING));
+    assert_eq!(frame(dim(volume(40))), frame(volume(40)));
+    let (full, dimmed) = (frame(waiting).unwrap(), frame(dim(waiting)).unwrap());
+    assert_eq!((full[0].red, full[0].green, full[0].blue), (0, 255, 255));
+    assert_eq!(
+        (dimmed[0].red, dimmed[0].green, dimmed[0].blue),
+        (0, 128, 128)
+    );
 }

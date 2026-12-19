@@ -55,6 +55,10 @@ impl Ring {
     fn close(&mut self) {
         self.open = false;
         self.current = None;
+        self.discard();
+    }
+
+    fn discard(&mut self) {
         self.dropped += self.queue.len() as u64;
         self.queue.iter_mut().for_each(|sample| *sample = 0);
         self.queue.clear();
@@ -182,6 +186,20 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn restart(&mut self) {
+        let now_ns = (self.shared.clock)();
+        let mut ring = self.shared.lock();
+        let Some(current) = ring.current.filter(|c| c.id == self.id) else {
+            return;
+        };
+        ring.discard();
+        ring.current = Some(Current {
+            started_ns: now_ns,
+            skip: None,
+            ..current
+        });
+    }
+
     pub fn read(&mut self, out: &mut [i16]) -> Read {
         let now_ns = (self.shared.clock)();
         let mut ring = self.shared.lock();

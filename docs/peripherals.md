@@ -52,7 +52,7 @@ The first matching row wins.
 | mute `On` or `Unknown` | released: OpenDot's colours are taken back and nothing more is written |
 | starting, requested, streaming | blue |
 | volume changed | white; the caller decides for how long |
-| awaiting the end | cyan |
+| awaiting the end | cyan; the caller may dim it (`State::dim`) |
 | otherwise | released |
 
 - **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. How the Echo signals mute in hardware, and whether it uses these LEDs, is not known.

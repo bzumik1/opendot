@@ -209,6 +209,27 @@ fn nothing_captured_after_a_press_leaves_at_any_point_of_any_block() {
 }
 
 #[test]
+fn a_restarted_session_has_nothing_captured_before_the_restart() {
+    for seed in 1..=12 {
+        let mut rig = Rig::open(seed);
+        let mut session = rig.tap.start(ALL).unwrap();
+        rig.run(50_000);
+        let restarted = rig.microphones.frame();
+        session.restart();
+        let mut sent = Vec::new();
+        assert_eq!(drain(&mut session, &mut sent), Read::Pending);
+        assert!(sent.is_empty() && rig.tap.dropped() > 0);
+        assert_eq!(rig.stream(&mut session, 50_000, &mut sent), Read::Pending);
+        let (first, _) = newest_frames(&rig, &sent, restarted);
+        assert!(first - 240 >= restarted);
+        rig.microphones.press(0);
+        assert_eq!(rig.stream(&mut session, 40_000, &mut sent), Read::Lost);
+        session.restart();
+        assert_eq!(drain(&mut session, &mut sent), Read::Lost);
+    }
+}
+
+#[test]
 fn the_retention_and_the_skip_follow_the_assumed_latency() {
     for latency_ms in [0, 70, 105, 110, 249, 250, 251, 333] {
         for seed in 80..84 {

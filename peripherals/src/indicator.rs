@@ -108,29 +108,41 @@ impl<L: Leds> Indicator<L> {
         first
     }
 
+    pub fn refresh(&mut self) -> Result<()> {
+        let refreshed = self.rewrite_all();
+        if refreshed.is_err() {
+            let _ = self.release();
+        }
+        refreshed
+    }
+
     pub fn probe(&mut self) -> Result<()> {
         self.release()?;
-        self.check()?;
-        let probed = (0..self.held.len()).try_for_each(|i| self.rewrite(i));
+        let probed = self.rewrite_all();
         let released = self.release();
         probed.and(released)
     }
 
+    fn rewrite_all(&mut self) -> Result<()> {
+        self.check()?;
+        (0..self.held.len()).try_for_each(|i| self.rewrite(i))
+    }
+
     fn rewrite(&mut self, i: usize) -> Result<()> {
-        let Some(Held { baseline, .. }) = self.held[i] else {
+        let Some(Held { last, .. }) = self.held[i] else {
             return Ok(());
         };
         let name = &self.ring.modules[i].name;
         for change in [
-            Change::Intensity(baseline.intensity),
-            Change::Brightness(baseline.brightness),
+            Change::Intensity(last.intensity),
+            Change::Brightness(last.brightness),
         ] {
             self.leds
                 .write(name, change)
                 .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
         }
         let now = self.state(name)?;
-        if now != baseline {
+        if now != last {
             return Err(Error::Busy(format!("{name} ({now})")));
         }
         Ok(())

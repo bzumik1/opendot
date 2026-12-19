@@ -115,6 +115,7 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice::Mute::Off => Mute::Off,
     };
     State {
+        dim: false,
         mute,
         voice: voice.unwrap_or_default(),
         volume,
@@ -1094,6 +1095,7 @@ mod tests {
         let leds = SimulatedLeds::new(&ring);
         let mut indicator = Indicator::new(ring, leds, NonZeroU8::new(20).unwrap(), Order::Unknown);
         let listening = State {
+            dim: false,
             mute: Mute::Off,
             voice: scene::Voice::Listening,
             volume: None,
