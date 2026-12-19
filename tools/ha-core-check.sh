@@ -6,10 +6,11 @@ image=${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60
 case ${2-} in
 "") script=ha-core-check.py ;;
 stall) script=ha-core-stall-check.py ;;
+stop) script=ha-core-stop-check.py ;;
 *) script= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt 2 ] || [ ! -f "$1" ] || [ -z "$script" ]; then
-	echo "usage: $0 STATIC_X86_64_AGENT [stall]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [stall|stop]" >&2
 	exit 2
 fi
 agent=$(realpath "$1")

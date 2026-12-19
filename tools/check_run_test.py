@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import io
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,28 @@ async def bad_listener():
     (await agent("os.write(2, b'line\\n')\n" + READY + STAY, lambda line: 1 / 0)).stop()
 
 
+GRACEFUL = "import signal\nsignal.signal(signal.SIGTERM, lambda *_: (os.write(2, b'bye\\n'), os._exit(7)))\n"
+
+
+async def asked_to_end():
+    heard = []
+    process = await agent(GRACEFUL + READY + STAY, heard.append)
+    code, elapsed = process.end([signal.SIGTERM], 10)
+    check_run.check(code == 7 and elapsed < 10 and heard == ["bye\n"], "end returns the status and the whole log")
+    process.stop()
+
+
+async def does_not_end():
+    process = await agent("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + READY + STAY)
+    code, elapsed = process.end([signal.SIGTERM] * 2, 0.5, 0.1)
+    check_run.check(code is None and 0.5 <= elapsed < 10, "end kills an agent that stays and says so")
+    process.stop()
+
+
+async def end_after_a_crash():
+    (await agent("sys.exit(3)\n", ready=False)).end([signal.SIGTERM], 10)
+
+
 async def lost_task():
     async def fail():
         raise ValueError("synthetic")
@@ -157,6 +180,9 @@ SCENARIOS = {
     last_words: None,
     late_panic: "FAIL: 1 late faults, the first: the agent panicked",
     early_exit: "FAIL: 1 late faults, the first: the agent ended by itself with status 3",
+    asked_to_end: None,
+    does_not_end: None,
+    end_after_a_crash: "FAIL: 1 late faults, the first: the agent ended by itself with status 3",
     bad_log: "FAIL: 1 late faults, the first: the agent's log holds bytes that are not text",
     bad_listener: "FAIL: 1 late faults, the first: a thread failed with ZeroDivisionError",
     lost_task: "FAIL: 1 late faults, the first: asyncio: Task exception was never retrieved",

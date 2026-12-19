@@ -87,6 +87,41 @@ From that moment no audio follows, the source is closed, and the stop goes out a
 
 A disconnect, an unsubscribe, a timeout or a protocol error ends the run, and it does not resume. The run and the voice are released before the socket closes, so a client that sees the connection end can reconnect and subscribe at once without meeting its own old connection. After a reconnect the client subscribes again and the next run needs a new `start`. The mute state survives a reconnect and not an agent restart.
 
+### Stopping the agent
+
+SIGTERM and SIGINT end the agent in order. Without that the connection would close with no stop, and Home Assistant would take the cut sentence for a whole one (Limits).
+
+Both signals are blocked in every thread, and one thread takes them with `sigwait`, so nothing runs in a signal handler. From the first signal on:
+
+1. No new connection, subscription, `start` or other console command is accepted; the console answers `refused, the agent stops`. A waiting client does not move up.
+2. The source is dropped. A run that still needs audio is aborted the same way as by `stop`: the stop goes out over the existing Noise connection, in front of all waiting messages and behind at most the rest of one encrypted frame. A run that was already aborted gets no second stop.
+3. A complete command is left alone. Complete means that the end of the audio was sent, or that the client ended the audio itself. The agent waits for its `RUN_END` and logs no abort.
+4. The connection stays open until the run is over, for at most 2.5 s; after an abort the 2 s for `RUN_END` apply as well. Then the agent logs `stopped` and exits.
+
+Further signals stay pending and change nothing, so a supervisor may repeat SIGTERM. The agent sends no `DisconnectRequest`.
+
+| Exit | Meaning |
+|---|---|
+| status 0 | the connection was released, also after the 2.5 s |
+| status 1 | the connection thread did not release the voice within 2.75 s |
+| killed by SIGALRM | nothing worked for 4 s: an `alarm` set at the first signal ends the process in the kernel |
+
+A service that waits 5 s before SIGKILL therefore has 1 s in reserve in the worst case. SIGKILL, a crash and a power cut send no stop.
+
+If a run is still open when the agent leaves, the log says what is known about it:
+
+| `voice: run N …` | Known |
+|---|---|
+| `is complete and stays with the client, its end is open` | the client has the whole command; not cut |
+| `is cut, the client took the stop, its end is open` | the client answered the ping behind the stop |
+| `is cut, the stop reached the client's host, no answer` | the peer's kernel acknowledged all bytes, the program has not answered |
+| `is cut, the stop was sent and not acknowledged` | the stop is in the agent's socket; the kernel goes on sending it after the exit, if the connection recovers |
+| `is cut, the stop could not be sent` | the stop never left the agent |
+
+A connection that is already lost has no run left: the log then has `idle, …` and `client gone` from the moment of the loss, and no stop is possible.
+
+The agent drops a log line when stderr cannot take it at once, instead of waiting or panicking. Otherwise a full or closed log pipe could hold up the run and the stop.
+
 ### One client has the voice
 
 The first client that subscribes has the voice until it unsubscribes or its connection ends. Another client that subscribes is refused, as in ESPHome: it cannot take the voice from Home Assistant, not even for one run, and when it leaves, nothing changes for Home Assistant. The protocol has no refusal message, so only the agent's log shows it. The refused client stays connected and can use the sensor; it does not move up later and has to subscribe again once the voice is free.
@@ -116,19 +151,21 @@ Everything ran on loopback inside a Docker container.
 
 | Layer | Covers |
 |---|---|
-| `cargo test`, module `voice` (33 tests, a `snow` client over Noise) | content and order of all frames; pacing, batches and length; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; a second subscriber, refused, also while several come during a run; a dead client that makes room, without its run; a client that stops reading; a client that takes audio without answering pings; a stalled client that gets the stop first and stays connected, after no answer, a late connection, `stop` and `mute`; one that never comes back; one that is lost; a run released before its socket closes; late, missing, early and contradictory responses; the report of a finished answer; malformed messages; console; off by default |
+| `cargo test`, module `voice` (42 tests, a `snow` client over Noise) | content and order of all frames; pacing, batches and length; silence after `stop`, `mute on` and `mute unknown`, with the number of received frames equal to the number sent before the command; stop before the response; refusals, UDP port, timeouts; events; disconnect and reconnect; unsubscribe; a second subscriber, refused, also while several come during a run; a dead client that makes room, without its run; a client that stops reading; a client that takes audio without answering pings; a stalled client that gets the stop first and stays connected, after no answer, a late connection, `stop` and `mute`; one that never comes back; one that is lost; a run released before its socket closes; late, missing, early and contradictory responses; the report of a finished answer; malformed messages; console; off by default; the end of the agent before the request, before the first frame, in the middle, after a whole command, while idle, with a stalled or lost client and with a waiting one |
 | `tools/ha-voice-check.py` (131 checks, real aioesphomeapi over Noise) | the same from Home Assistant's client library: the advertised features, PCM compared byte for byte with an independent generator in Python, graceful end and abort as `handle_stop` reports them, nothing for 0.5 s after stop or mute, `ReconnectLogic` across an agent restart, no key and no event text in the log |
+| `tools/ha-stop-check.py` (real aioesphomeapi over Noise, real signals) | SIGTERM and SIGINT with the voice off, without a client and in the middle of a run; repeated signals; a client that reads nothing until the agent has gone and then finds whole frames and the abort; a log that nobody reads and a closed one |
 
 Results on 2026-12-19 (Debian 12 container, Rust 1.100.0, Python 3.11.2, QEMU 7.2.22, `noiseprotocol` 0.3.1):
 
 | Where | aioesphomeapi | Result |
 |---|---|---|
-| `cargo test`, all 57 tests, 12 runs pinned to one CPU | none | no failure |
+| `cargo test`, all 66 tests, 3 runs pinned to one CPU; the 57 tests before the ordered stop 12 runs | none | no failure |
 | `tools/ha-voice-check.py`, x86-64 debug build, on one CPU | 46.35.1 once, 46.30.0 12 times | PASS |
 | the same, release `armv7-unknown-linux-musleabihf` under `qemu-arm` and `aarch64-unknown-linux-musl` under `qemu-aarch64` | 46.35.1 | PASS |
 | `tools/ha-api-check.py` (88 checks, voice off), all three builds | 46.35.1 | PASS |
+| with the ordered stop: the three scripts, all three builds | 46.30.0 | PASS; `tools/ha-stop-check.py` (42 checks) under QEMU 5 times each |
 
-The release binaries are 525 468 bytes (armv7) and 513 632 bytes (aarch64). No crate was added.
+The release binaries are 531 460 bytes (armv7) and 520 216 bytes (aarch64). No crate was added.
 
 ### Pace of the frames
 
@@ -149,7 +186,7 @@ The rules are checked first on made-up timelines. Two agents changed on purpose,
 
 ### Output and end of the checks
 
-`tools/check_run.py`, taken with its test from commit 1c536a8 of the voice input branch, owns the output and the end of every Python check here. When two threads print at once, CPython 3.11.2 can lose text and write freed memory of the check into the log instead, which may hold the throwaway key. So each line is written at once under a lock; a killed agent's log is read to its end before the check goes on; `PASS` is the last thing printed. An agent that panicked or ended by itself, a log that is not text, a failed thread and a lost asyncio exception fail the run, and a failed check does not wait for a running agent. `python -I tools/check_run_test.py` covers this without an agent.
+`tools/check_run.py`, taken with its test from commit 1c536a8 of the voice input branch, owns the output and the end of every Python check here. When two threads print at once, CPython 3.11.2 can lose text and write freed memory of the check into the log instead, which may hold the throwaway key. So each line is written at once under a lock; a killed agent's log is read to its end before the check goes on; `PASS` is the last thing printed. An agent that panicked or ended by itself, a log that is not text, a failed thread and a lost asyncio exception fail the run, and a failed check does not wait for a running agent. `python -I tools/check_run_test.py` covers this without an agent. `Process.end` is an addition: it sends signals to an agent that is meant to end, and returns its status and the time it took, or no status if it had to be killed.
 
 ### Real Home Assistant Core
 
@@ -201,10 +238,36 @@ After the real loss with an immediate reconnect Home Assistant carried out the c
 
 Neither of the two changes does anything about the stalled connection, which needs the agent to send the stop.
 
+### Stopping the agent with Home Assistant
+
+```sh
+tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent stop
+```
+
+`tools/ha-core-stop-check.py` runs in the same isolation and behind the same proxy. The test STT answers 1.5 s after the end of the audio. The check sends real signals, starts a new agent at once, and looks at the STT call, the pipeline, the exit status, the time and the log.
+
+| Signal comes | Home Assistant | Agent exits with 0 after |
+|---|---|---|
+| while idle | no pipeline | under 0.1 s |
+| in the middle: SIGTERM five times, SIGINT, SIGTERM three times at once with SIGTERM and SIGINT again | STT cancelled, no command | under 0.2 s |
+| before the first frame, with the request still on its way | no audio, no command | 2.0 s |
+| right after a whole sentence | the command is carried out once | 1.6 to 1.9 s, with the answer |
+| the same with a 4 s STT | all audio taken, the command was lost (Limits) | 2.5 s |
+| after and together with `stop` and `mute on` | STT cancelled, no command, one abort | under 0.1 s |
+| in a stall that ends after 1 s | STT cancelled, no command; `start` refused meanwhile | 1.0 s |
+| in a stall that outlasts the agent, also after the agent had aborted by itself | gets the stop from the kernel's buffers after the agent has gone: STT cancelled, no command | 2.5 s |
+| in a stall after which the connection dies | no stop arrives; the cut command was carried out | 2.5 s |
+| after the connection is lost | no stop is possible; what happens with the sentence depends on the moment of the reconnect | under 0.1 s |
+
+Result on 2026-12-19, x86-64 debug build, everything on one CPU: PASS, 329 checks, twice; no exit took longer than 2.6 s. The agent of commit c5a7b0c fails in each of the 13 scenarios (`--only` runs one) and in each of the 6 of `tools/ha-stop-check.py`, always ended by the signal itself. In the middle of a sentence Home Assistant then ended the STT call as `finished` instead of cancelling it, and with a stuck client it carried out the cut command.
+
+The 4 s limit was tried once with an agent changed on purpose so that its ordered stop hangs: killed by SIGALRM after 4.0 s, in spite of repeated signals. Status 1 has not been seen. Not tested: the supervisor and the init service that send the signals, and an Echo.
+
 ## Limits
 
 - Not tested with Jakub's Home Assistant, a real speech engine, playback or an Echo. The synthetic audio is quiet noise, not speech, so a real engine would recognise nothing.
-- **A sentence cut by a lost connection may still be acted on. This is a defect of Home Assistant.** Home Assistant 2026.12.2 ends the audio stream normally when the device disconnects, so the speech engine takes the cut sentence as a whole one. Its command was carried out when the device was back while the speech engine was still working; with the entry disabled in the middle of a run, the conversation agent processed the transcript once as well. The agent cannot prevent it: the connection that would carry the stop is gone. This holds for a connection that is really lost, a disabled entry and an agent that is killed or stopped. It does not hold for a connection that only stands still: there the stop arrives first, as it does for `stop` and `mute`.
+- **A sentence cut by a lost connection may still be acted on. This is a defect of Home Assistant.** Home Assistant 2026.12.2 ends the audio stream normally when the device disconnects, so the speech engine takes the cut sentence as a whole one. Its command was carried out when the device was back while the speech engine was still working; with the entry disabled in the middle of a run, the conversation agent processed the transcript once as well. The agent cannot prevent it: the connection that would carry the stop is gone. This holds for a connection that is really lost, a disabled entry and an agent that is killed. It does not hold for a connection that only stands still: there the stop arrives first, as it does for `stop`, `mute` and an agent that is stopped with SIGTERM or SIGINT. If the connection is dead at that moment, the stop cannot be delivered and the sentence may be acted on.
+- **A complete command can be lost when the agent stops.** If the speech engine needs longer than the agent waits (2.5 s), Home Assistant 2026.12.2 cannot pass its next event to the device, and the exception ends the pipeline before the command is carried out. With a 4 s engine this happened in the check. The agent cannot wait for every engine within the 5 s of the service, and it does not report such a command as cut.
 - **After a real loss, the old pipeline can end the next run.** If the old STT call is still running after the reconnect and a new run starts, the events of the old pipeline go to the new connection. They carry no run number, so the agent ends the new run without a stop, while Home Assistant keeps waiting for its audio; the satellite can stay in *listening* after the next start too. The agent does not work around this yet.
 - A network that stands still longer than the idle timeout of the agent (90 s) or than Home Assistant's own keepalive allows ends as a lost connection, with the same consequence.
 - QEMU user mode runs the ARM code on the host's kernel; timing on the Echo's CPU is not measured.

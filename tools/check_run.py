@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 OUTPUT = threading.Lock()
 EOF_SECONDS = 10
@@ -65,21 +66,45 @@ class Process:
         with self.stopping:
             if self.stopped:
                 return
-            self.stopped = True
             early = self.process.poll()
             self.process.kill()
             code = self.process.wait()
-            self.reader.join(EOF_SECONDS)
-            if self.reader.is_alive():
-                fault("the agent's log is still open after the agent ended")
-            else:
-                self.process.stderr.close()
-            if self.process.stdin:
-                with contextlib.suppress(OSError):
-                    self.process.stdin.close()
+            self.close()
             if early is not None or code != -signal.SIGKILL:
                 fault(f"the agent ended by itself with status {code}")
-            running.remove(self)
+
+    def end(self, numbers, seconds, pause=0):
+        with self.stopping:
+            if self.stopped:
+                raise RuntimeError("the agent was stopped before")
+            if self.process.poll() is not None:
+                fault(f"the agent ended by itself with status {self.process.returncode}")
+            started = time.monotonic()
+            for index, number in enumerate(numbers):
+                if index:
+                    time.sleep(pause)
+                self.process.send_signal(number)
+            try:
+                code = self.process.wait(max(0, started + seconds - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+                code = None
+            elapsed = time.monotonic() - started
+            self.close()
+            return code, elapsed
+
+    def close(self):
+        self.stopped = True
+        self.reader.join(EOF_SECONDS)
+        if self.reader.is_alive():
+            fault("the agent's log is still open after the agent ended")
+        else:
+            self.process.stderr.close()
+        if self.process.stdin:
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
+        running.remove(self)
 
 
 class LoopErrors(logging.Handler):
