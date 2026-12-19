@@ -1,5 +1,8 @@
-use crate::timeline::{Anchor, AudioClock, TimedReading};
+use crate::frame::VOICE_RATE;
+use crate::mute_sensor::Polarity;
+use crate::timeline::{Anchor, AudioClock, FrameSpan, TimedReading};
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
@@ -19,14 +22,6 @@ impl MuteReading {
             _ => None,
         }
     }
-
-    pub fn from_switch_bits(bits: Option<&[u8]>) -> MuteReading {
-        match bits.and_then(|b| b.get(SW_MUTE_DEVICE / 8)) {
-            None => MuteReading::Unknown,
-            Some(byte) if byte & (1 << (SW_MUTE_DEVICE % 8)) != 0 => MuteReading::Muted,
-            Some(_) => MuteReading::Unmuted,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +33,10 @@ pub enum Closed {
     Settling,
     SuspectCut,
     PartialCut,
+    Unproven,
+    HardwareUnconfirmed,
     Unsynced,
+    RateUnqualified,
     OutOfOrder,
     Xrun,
     Fault,
@@ -54,7 +52,10 @@ impl Closed {
             Closed::Settling => "settling",
             Closed::SuspectCut => "suspect-cut",
             Closed::PartialCut => "partial-cut",
+            Closed::Unproven => "switch-path-unproven",
+            Closed::HardwareUnconfirmed => "hardware-unconfirmed",
             Closed::Unsynced => "unsynced",
+            Closed::RateUnqualified => "rate-unqualified",
             Closed::OutOfOrder => "out-of-order",
             Closed::Xrun => "xrun",
             Closed::Fault => "fault",
@@ -84,36 +85,112 @@ pub enum Event {
     },
 }
 
+pub const SYNTHETIC_LATENCY_MS: u32 = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    pub polarity: Polarity,
+    pub latency_bound_ms: Option<NonZeroU32>,
+}
+
+impl Evidence {
+    pub const NONE: Evidence = Evidence {
+        polarity: Polarity::Unverified,
+        latency_bound_ms: None,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Live(Evidence),
+    Synthetic { latency_ms: u32 },
+}
+
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Live(_) => "live",
+            Profile::Synthetic { .. } => "synthetic",
+        }
+    }
+
+    pub fn latency_ms(self) -> Option<u32> {
+        match self {
+            Profile::Live(Evidence {
+                polarity: Polarity::Unverified,
+                ..
+            }) => None,
+            Profile::Live(e) => e.latency_bound_ms.map(NonZeroU32::get),
+            Profile::Synthetic { latency_ms } => Some(latency_ms),
+        }
+    }
+
+    pub fn needs_hardware(self) -> bool {
+        matches!(self, Profile::Live(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub rate: u32,
+    pub profile: Profile,
     pub open_hold: usize,
     pub max_reading_age: usize,
     pub max_reading_lead: usize,
+    pub max_anchor_lead: usize,
     pub max_sync_error: usize,
-    pub assumed_switch_latency: usize,
+    pub max_rate_error_ppm: u32,
     pub suspect_zero_run: usize,
     pub nonzero_while_muted: usize,
 }
 
 impl Policy {
-    pub fn for_rate(rate: u32) -> Policy {
+    fn new(rate: u32, profile: Profile) -> Policy {
         let at_least = |ms: u64| (u64::from(rate) * ms).div_ceil(1000) as usize;
         let at_most = |ms: u64| (u64::from(rate) * ms / 1000) as usize;
         Policy {
             rate,
+            profile,
             open_hold: at_least(250),
             max_reading_age: at_most(100),
             max_reading_lead: at_most(100),
+            max_anchor_lead: at_most(100),
             max_sync_error: at_most(5),
-            assumed_switch_latency: at_least(70),
+            max_rate_error_ppm: 500,
             suspect_zero_run: at_most(50),
             nonzero_while_muted: at_most(50),
         }
     }
 
+    pub fn live(rate: u32, evidence: Evidence) -> Policy {
+        Policy::new(rate, Profile::Live(evidence))
+    }
+
+    pub fn synthetic(rate: u32) -> Policy {
+        Policy::synthetic_with_latency(rate, SYNTHETIC_LATENCY_MS)
+    }
+
+    pub fn synthetic_with_latency(rate: u32, latency_ms: u32) -> Policy {
+        Policy::new(rate, Profile::Synthetic { latency_ms })
+    }
+
+    pub fn switch_latency(&self) -> Option<usize> {
+        let ms = u128::from(self.profile.latency_ms()?);
+        let fastest = u128::from(self.rate) * (1_000_000 + u128::from(self.max_rate_error_ppm));
+        Some((ms * fastest).div_ceil(1_000_000_000) as usize)
+    }
+
+    pub fn decimation(&self) -> usize {
+        if self.rate >= VOICE_RATE && self.rate.is_multiple_of(VOICE_RATE) {
+            (self.rate / VOICE_RATE) as usize
+        } else {
+            1
+        }
+    }
+
     pub fn retention(&self) -> usize {
-        self.max_reading_age + self.assumed_switch_latency
+        (self.max_reading_age + self.switch_latency().unwrap_or(0))
+            .next_multiple_of(self.decimation())
     }
 }
 
@@ -131,7 +208,9 @@ pub struct Gate {
     frame: u64,
     clock: AudioClock,
     held: Result<Held, Closed>,
+    hardware: Result<Held, Closed>,
     last_taken_ns: Option<u64>,
+    last_hardware_ns: Option<u64>,
     unmuted_since: Option<u64>,
     open: bool,
     state: Result<(), Closed>,
@@ -155,9 +234,15 @@ impl Gate {
         Gate {
             policy,
             frame: 0,
-            clock: AudioClock::new(policy.rate, policy.max_sync_error),
+            clock: AudioClock::new(
+                policy.rate,
+                policy.max_sync_error,
+                policy.max_rate_error_ppm,
+            ),
             held: Err(Closed::NoReading),
+            hardware: Err(Closed::HardwareUnconfirmed),
             last_taken_ns: None,
+            last_hardware_ns: None,
             unmuted_since: None,
             open: false,
             state: Err(Closed::NoReading),
@@ -179,10 +264,10 @@ impl Gate {
             self.interrupt(Closed::Unsynced);
             return;
         }
-        if let Ok(held) = &mut self.held
-            && let Some(span) = self.clock.locate(held.taken_ns)
-        {
-            held.at = held.at.min(span.earliest);
+        for held in [&mut self.held, &mut self.hardware].into_iter().flatten() {
+            if let Some(span) = self.clock.locate(held.taken_ns) {
+                held.at = held.at.min(span.earliest);
+            }
         }
     }
 
@@ -216,20 +301,51 @@ impl Gate {
         }
     }
 
-    fn accept_unmuted(&mut self, taken_ns: u64) -> Result<(), Closed> {
+    pub fn confirm_hardware(&mut self, timed: TimedReading) {
+        let confirmed = match timed.reading {
+            MuteReading::Muted => Err(Closed::Muted),
+            MuteReading::Unknown => Err(Closed::HardwareUnconfirmed),
+            MuteReading::Unmuted => self
+                .place(timed.taken_ns, self.last_hardware_ns)
+                .and_then(|span| self.young(span).map(|()| span)),
+        };
+        if self.plausible(timed.taken_ns) {
+            self.last_hardware_ns = self.last_hardware_ns.max(Some(timed.taken_ns));
+        }
+        self.hardware = confirmed.map(|span| Held {
+            muted: false,
+            taken_ns: timed.taken_ns,
+            at: span.earliest,
+        });
+        if let Err(reason) = confirmed {
+            self.refuse(reason);
+        }
+    }
+
+    fn place(&self, taken_ns: u64, last_ns: Option<u64>) -> Result<FrameSpan, Closed> {
         let span = self.clock.locate(taken_ns).ok_or(Closed::Unsynced)?;
-        let now = i128::from(self.frame);
-        if span.latest - now > self.policy.max_reading_lead as i128 {
+        if span.latest - i128::from(self.frame) > self.policy.max_reading_lead as i128 {
             return Err(Closed::Unsynced);
         }
-        if self.last_taken_ns.is_some_and(|last| taken_ns <= last) {
+        if last_ns.is_some_and(|last| taken_ns <= last) {
             return Err(Closed::OutOfOrder);
         }
-        self.last_taken_ns = Some(taken_ns);
-        let max_age = self.policy.max_reading_age as i128;
-        if now - span.earliest >= max_age {
+        Ok(span)
+    }
+
+    fn young(&self, span: FrameSpan) -> Result<(), Closed> {
+        if i128::from(self.frame) - span.earliest >= self.policy.max_reading_age as i128 {
             return Err(Closed::Stale);
         }
+        Ok(())
+    }
+
+    fn accept_unmuted(&mut self, taken_ns: u64) -> Result<(), Closed> {
+        let span = self.place(taken_ns, self.last_taken_ns)?;
+        self.last_taken_ns = Some(taken_ns);
+        self.young(span)?;
+        let now = i128::from(self.frame);
+        let max_age = self.policy.max_reading_age as i128;
         let continues = self
             .held
             .is_ok_and(|h| !h.muted && span.latest - h.at < max_age);
@@ -245,11 +361,14 @@ impl Gate {
         Ok(())
     }
 
-    fn note_time(&mut self, taken_ns: u64) {
-        let plausible = self.clock.locate(taken_ns).is_some_and(|s| {
+    fn plausible(&self, taken_ns: u64) -> bool {
+        self.clock.locate(taken_ns).is_some_and(|s| {
             s.latest - i128::from(self.frame) <= self.policy.max_reading_lead as i128
-        });
-        if plausible {
+        })
+    }
+
+    fn note_time(&mut self, taken_ns: u64) {
+        if self.plausible(taken_ns) {
             self.last_taken_ns = self.last_taken_ns.max(Some(taken_ns));
         }
     }
@@ -300,7 +419,9 @@ impl Gate {
     fn interrupt(&mut self, reason: Closed) {
         self.close(reason);
         self.refuse(reason);
+        self.hardware = Err(Closed::HardwareUnconfirmed);
         self.last_taken_ns = None;
+        self.last_hardware_ns = None;
         self.state = Err(reason);
     }
 
@@ -349,7 +470,21 @@ impl Gate {
         Some(kind)
     }
 
+    fn check_hardware(&mut self) -> Result<(), Closed> {
+        if !self.policy.profile.needs_hardware() {
+            return Ok(());
+        }
+        let age = self.hardware.map(|h| i128::from(self.frame) - h.at);
+        if age.is_ok_and(|age| age >= self.policy.max_reading_age as i128) {
+            self.hardware = Err(Closed::HardwareUnconfirmed);
+        }
+        self.hardware.map(|_| ())
+    }
+
     fn decide(&mut self) -> Result<(), Closed> {
+        if self.policy.switch_latency().is_none() {
+            return Err(Closed::Unproven);
+        }
         let held = self.held?;
         if i128::from(self.frame) - held.at >= self.policy.max_reading_age as i128 {
             self.refuse(Closed::Stale);
@@ -366,6 +501,13 @@ impl Gate {
         if !self.clock.covers(self.frame) {
             self.refuse(Closed::Unsynced);
             return Err(Closed::Unsynced);
+        }
+        if let Err(reason) = self.check_hardware() {
+            self.refuse(reason);
+            return Err(reason);
+        }
+        if !self.clock.qualified() {
+            return Err(Closed::RateUnqualified);
         }
         let since = self.unmuted_since.unwrap_or(self.frame);
         if let Some(kind) = self.cut() {
@@ -412,6 +554,11 @@ impl Gate {
             self.fault();
             return;
         };
+        let reach = self.frame + (n + self.policy.max_anchor_lead) as u64;
+        if self.clock.covered_until().is_some_and(|end| end > reach) {
+            self.clock.lose();
+            self.interrupt(Closed::Unsynced);
+        }
         for i in 0..n {
             self.track_levels(block, i);
             let state = self.decide();

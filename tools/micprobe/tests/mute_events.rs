@@ -1,7 +1,9 @@
 mod common;
 
-use common::{at, open_at};
-use micprobe::mute::{Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE};
+use common::{AGE_DRIFT, ROUNDING, at, open_at};
+use micprobe::mute::{
+    Closed, Event, Gate, MuteReading, Policy, SW_MUTE_DEVICE, SYNTHETIC_LATENCY_MS,
+};
 use micprobe::mute_events::{
     EVENT_BYTES, EVIOCSCLOCKID, Edge, EventDevice, InputEvent, MAX_EVENTS_PER_POLL, MuteEvents,
     Poll,
@@ -16,6 +18,8 @@ use std::rc::Rc;
 
 const MS: u64 = 1_000_000;
 const FRAMES_PER_MS: usize = 96;
+const LATENCY: usize = SYNTHETIC_LATENCY_MS as usize * FRAMES_PER_MS;
+const PRESS: usize = 1_000 * FRAMES_PER_MS;
 const CLIENT_EVENTS: usize = 64;
 const START: u64 = 10_000 * MS;
 
@@ -116,7 +120,7 @@ impl SwitchDevice for Device {
         };
         Ok(bits(code, buf))
     }
-    fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut k = self.0.borrow_mut();
         if k.gone || k.state_error {
             return Err(io::Error::from_raw_os_error(19));
@@ -579,10 +583,10 @@ struct Pulse {
 impl Pulse {
     fn new(press: usize, width: usize) -> Pulse {
         Pulse {
-            frames: press + width + 600 * FRAMES_PER_MS,
+            frames: press + width + 900 * FRAMES_PER_MS,
             press,
             width,
-            press_latency: 70 * FRAMES_PER_MS,
+            press_latency: LATENCY,
             release_latency: 0,
             debounce: 0,
         }
@@ -630,7 +634,7 @@ fn simulate(
     let kernel = Shared::default();
     let mut events = MuteEvents::new(Node(kernel.clone()), Polarity::SetMeansMuted);
     let mut state = MuteSensor::new(Node(kernel.clone()), Polarity::SetMeansMuted);
-    let mut gate = Gate::new(Policy::for_rate(96_000), vec![0]);
+    let mut gate = Gate::new(Policy::synthetic(96_000), vec![0]);
     let time =
         |wall: usize| (ns(wall) as i128 * 1_000_000 / i128::from(1_000_000 + skew.ppm)) as u64;
     let mut edges = VecDeque::from(pulse.edges());
@@ -691,8 +695,8 @@ fn guarantee_no_pulse_with_two_edges_leaks_where_polling_does() {
     let mut below = picker(81);
     let (mut open, mut polling_leaks, mut polling_worst) = (0, 0, 0);
     for case in 0..400 {
-        let width = 70 * FRAMES_PER_MS + 1 + below(if case % 2 == 0 { 12 } else { 430 } * 96);
-        let pulse = Pulse::new(700 * FRAMES_PER_MS + below(3_000), width);
+        let width = LATENCY + 1 + below(if case % 2 == 0 { 12 } else { 430 } * 96);
+        let pulse = Pulse::new(PRESS + below(3_000), width);
         assert_eq!(pulse.edges().len(), 2);
         let (phase, interval) = (below(960), 960 + below(4) * 960);
         let polls = move |k: usize| if k == 1 { phase } else { interval };
@@ -708,7 +712,7 @@ fn guarantee_no_pulse_with_two_edges_leaks_where_polling_does() {
     }
     assert_eq!(open, 400);
     assert!(polling_leaks > 50, "{polling_leaks}");
-    assert!(polling_worst > 70 * FRAMES_PER_MS, "{polling_worst} frames");
+    assert!(polling_worst > LATENCY, "{polling_worst} frames");
 }
 
 #[test]
@@ -716,12 +720,12 @@ fn guarantee_holds_through_jitter_stalls_losses_and_disconnects() {
     let mut below = picker(82);
     let (mut open, mut closed) = (0, 0);
     for case in 0..1_500u64 {
-        let latency = below(70 * FRAMES_PER_MS + 1);
+        let latency = below(LATENCY + 1);
         let pulse = Pulse {
             press_latency: latency,
-            release_latency: below(70 * FRAMES_PER_MS),
+            release_latency: below(LATENCY),
             ..Pulse::new(
-                700 * FRAMES_PER_MS + below(20_000),
+                PRESS + below(20_000),
                 latency + 1 + below(200 * FRAMES_PER_MS),
             )
         };
@@ -775,7 +779,7 @@ fn limit_a_pulse_that_gives_no_edge_is_not_seen_by_either_source() {
             debounce: debounce_ms * FRAMES_PER_MS,
             press_latency: press_latency_ms * FRAMES_PER_MS,
             release_latency: release_latency_ms * FRAMES_PER_MS,
-            ..Pulse::new(700 * FRAMES_PER_MS, width_ms * FRAMES_PER_MS)
+            ..Pulse::new(PRESS, width_ms * FRAMES_PER_MS)
         };
         assert!(pulse.edges().is_empty());
         for source in [Source::Poll, Source::Events] {
@@ -787,12 +791,14 @@ fn limit_a_pulse_that_gives_no_edge_is_not_seen_by_either_source() {
 }
 
 fn worst_leak(source: Source, latency: usize, skew: Skew) -> usize {
+    let unsure = 2 * (skew.uncertainty_ns as usize * 96 / 1_000_000 + 1);
+    let qualifying = unsure * 1_000_000 / (500 - skew.ppm.unsigned_abs() as usize);
     (0..12)
         .map(|phase| {
             let pulse = Pulse {
                 press_latency: latency,
                 release_latency: latency,
-                ..Pulse::new(700 * FRAMES_PER_MS + 80 * phase, 300 * FRAMES_PER_MS)
+                ..Pulse::new(PRESS + qualifying + 80 * phase, 300 * FRAMES_PER_MS)
             };
             let last_before = pulse.press + pulse.press_latency - 1;
             let mut now = 0;
@@ -823,42 +829,53 @@ fn worst_leak(source: Source, latency: usize, skew: Skew) -> usize {
 
 #[test]
 fn limit_a_press_slower_than_assumed_leaks_the_excess() {
+    let spare = Policy::synthetic(96_000).switch_latency().unwrap() - LATENCY;
+    assert_eq!(spare, 12);
     for source in [Source::Poll, Source::Events] {
         for excess in [0usize, 96, 480, 960, 2_880] {
-            let worst = worst_leak(source, 70 * FRAMES_PER_MS + excess, EXACT);
+            let worst = worst_leak(source, LATENCY + excess, EXACT);
             assert!(worst <= excess, "excess {excess} leaked {worst}");
-            assert!(worst + 2 >= excess, "excess {excess} leaked {worst}");
+            assert!(
+                worst + spare + AGE_DRIFT + 2 * ROUNDING >= excess,
+                "excess {excess} leaked {worst}"
+            );
         }
     }
 }
 
 #[test]
-fn limit_clock_drift_over_the_retention_comes_off_the_assumed_latency() {
-    let retention = Policy::for_rate(96_000).retention();
-    for ppm in [-1_000, -500, -100, 100, 500, 1_000] {
+fn drift_within_the_limit_never_leaks_and_beyond_it_never_opens() {
+    for ppm in [-480, -100, 100, 480] {
         let skew = Skew { ppm, ..EXACT };
-        let margin = (retention * ppm.max(0) as usize).div_ceil(1_000_000) + 1;
-        let worst = worst_leak(Source::Events, 70 * FRAMES_PER_MS, skew);
-        println!("{ppm} ppm: {worst} frames, margin {margin}");
-        assert!(worst <= margin, "{ppm} ppm leaked {worst}");
-        assert_eq!(worst > 0, ppm >= 500, "{ppm} ppm leaked {worst}");
-        let within = worst_leak(Source::Events, 70 * FRAMES_PER_MS - margin, skew);
-        assert_eq!(within, 0, "{ppm} ppm");
+        assert_eq!(worst_leak(Source::Events, LATENCY, skew), 0, "{ppm} ppm");
+    }
+    for ppm in [-5_000, -1_000, -500, 500, 1_000, 5_000] {
+        let skew = Skew { ppm, ..EXACT };
+        let o = simulate(
+            Source::Events,
+            &Pulse::new(PRESS, 300 * FRAMES_PER_MS),
+            skew,
+            |_| 960,
+            calm,
+            || 960,
+        );
+        assert!(!o.open_at_press, "{ppm} ppm");
+        assert_eq!(o.leaked + o.before + o.after, 0, "{ppm} ppm");
     }
 }
 
 #[test]
 fn limit_an_anchor_earlier_than_it_admits_leaks_the_difference() {
-    for (early, admitted) in [(0, 0), (1, 1), (4, 4), (1, 0), (3, 0), (4, 2)] {
+    for (early, admitted) in [(0, 0), (1, 1), (2, 2), (1, 0), (3, 0), (3, 1)] {
         let skew = Skew {
             early_ns: early * MS,
             uncertainty_ns: admitted * MS,
             ..EXACT
         };
         let hidden = (early - admitted) as usize * FRAMES_PER_MS;
-        let worst = worst_leak(Source::Events, 70 * FRAMES_PER_MS, skew);
+        let worst = worst_leak(Source::Events, LATENCY, skew);
         assert!(worst <= hidden, "{early} of {admitted} ms: {worst}");
-        assert!(worst + 2 >= hidden, "{early} of {admitted} ms: {worst}");
+        assert!(worst + 24 >= hidden, "{early} of {admitted} ms: {worst}");
     }
 }
 
@@ -867,7 +884,7 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
     let on_time = |f: &Fault| f.0 != "clock running backwards";
     for (name, inject, _, _) in faults().into_iter().filter(on_time) {
         let mut b = Bench::ready();
-        let mut gate = Gate::new(Policy::for_rate(96_000), vec![0]);
+        let mut gate = Gate::new(Policy::synthetic(96_000), vec![0]);
         let base = b.now;
         let frame = |t: u64| ((t - base) / MS) as usize * FRAMES_PER_MS;
         let mut verified = None;
@@ -913,7 +930,7 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
         assert_eq!(
             *transitions[2],
             Event::Opened {
-                frame: verified.unwrap() + hold
+                frame: verified.unwrap() + hold + ROUNDING as u64
             },
             "{name}"
         );
@@ -926,18 +943,19 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
 ))]
 mod linux {
     use super::{Device, Kernel, Shared, Unknown, Unmuted, event, kinds};
-    use micprobe::mute_events::{
-        EventDevice, MuteEvents,
-        linux::{EvdevPairOpener, monotonic_ns},
-    };
+    use micprobe::evdev::{EvdevPairOpener, Syscalls, linux::Kernel as System};
+    use micprobe::mute_events::{EventDevice, MuteEvents};
     use micprobe::mute_sensor::{Opener, Polarity, Status, SwitchDevice};
     use std::io::{self, Read, Write};
     use std::os::unix::net::UnixStream;
 
     fn status_of(path: &std::path::Path) -> Status {
-        let opener = EvdevPairOpener { path: path.into() };
+        let opener = EvdevPairOpener {
+            sys: System,
+            path: path.into(),
+        };
         let mut s = MuteEvents::new(opener, Polarity::SetMeansMuted);
-        let p = s.poll(|| monotonic_ns().unwrap());
+        let p = s.poll(|| System.monotonic_ns().unwrap());
         assert_eq!(kinds(&p), [Unknown]);
         assert_eq!(p.raw, None);
         p.status
@@ -966,9 +984,9 @@ mod linux {
             let s = std::fs::read_to_string("/proc/uptime").unwrap();
             s.split(' ').next().unwrap().parse::<f64>().unwrap()
         };
-        let (a, up) = (monotonic_ns().unwrap(), uptime());
+        let (a, up) = (System.monotonic_ns().unwrap(), uptime());
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let b = monotonic_ns().unwrap();
+        let b = System.monotonic_ns().unwrap();
         assert!((5_000_000..5_000_000_000).contains(&(b - a)));
         assert!(a as f64 / 1e9 <= up + 1.0);
     }
@@ -988,8 +1006,8 @@ mod linux {
         fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.switch.switch_codes(buf)
         }
-        fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.switch.switch_state(buf)
+        fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.switch.cached_switch_state(buf)
         }
     }
 
@@ -1021,7 +1039,7 @@ mod linux {
             Once(Some(Socket { switch, events })),
             Polarity::SetMeansMuted,
         );
-        let now = || monotonic_ns().unwrap();
+        let now = || System.monotonic_ns().unwrap();
         assert_eq!(s.poll(now).status, Status::Verifying);
         assert_eq!(kinds(&s.poll(now)), [Unmuted]);
         for value in [1, 0] {

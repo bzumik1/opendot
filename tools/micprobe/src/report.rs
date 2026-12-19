@@ -32,6 +32,7 @@ pub struct MicSync {
 
 #[derive(Clone, Debug)]
 pub struct GateSummary {
+    pub policy: Policy,
     pub reading: MuteReading,
     pub open_frames: u64,
     pub frames: u64,
@@ -205,7 +206,7 @@ pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
         Vec::new()
     };
 
-    let mut gate = Gate::new(Policy::for_rate(cap.rate), mics.clone());
+    let mut gate = Gate::new(Policy::synthetic(cap.rate), mics.clone());
     let block = (cap.rate / 100) as usize;
     let mut f = 0;
     while f < cap.frames() {
@@ -224,6 +225,7 @@ pub fn analyze(cap: &Capture, layout: &Layout, opts: &Options) -> Analysis {
         gate.fault();
     }
     let gate = GateSummary {
+        policy: gate.policy(),
         reading: opts.mute,
         open_frames: gate.open_frames(),
         frames: gate.frames(),
@@ -411,6 +413,17 @@ impl fmt::Display for Analysis {
             let _ = writeln!(s, "wideband ch{m} {}", p.join(" "));
         }
         let g = &self.gate;
+        let _ = writeln!(
+            s,
+            "gate profile={} latency_ms={} retention_frames={} reference_offset={} proof=none",
+            g.policy.profile.name(),
+            g.policy
+                .profile
+                .latency_ms()
+                .map_or("none".to_string(), |ms| ms.to_string()),
+            g.policy.retention(),
+            g.policy.retention() / g.policy.decimation()
+        );
         let _ = writeln!(
             s,
             "gate reading={:?} open_frames={} of={} final={}",

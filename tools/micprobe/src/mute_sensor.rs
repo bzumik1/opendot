@@ -20,6 +20,14 @@ pub const fn eviocgsw(len: u32) -> u64 {
     ioc_read(0x1b, len)
 }
 
+pub const fn eviocgid() -> u64 {
+    ioc_read(0x02, 8)
+}
+
+pub const fn eviocgphys(len: u32) -> u64 {
+    ioc_read(0x07, len)
+}
+
 pub const fn eviocgbit(ev: u32, len: u32) -> u64 {
     ioc_read(0x20 + ev, len)
 }
@@ -76,6 +84,8 @@ pub enum Status {
     CapabilityFailed(io::ErrorKind),
     QueryFailed(io::ErrorKind),
     ShortBitmap,
+    IdentityFailed(io::ErrorKind),
+    IdentityChanged,
     ClockFailed(io::ErrorKind),
     ReadFailed(io::ErrorKind),
     PartialRead,
@@ -99,6 +109,8 @@ impl Status {
             Status::CapabilityFailed(k) => format!("capability-failed:{k:?}"),
             Status::QueryFailed(k) => format!("query-failed:{k:?}"),
             Status::ShortBitmap => "short-bitmap".to_string(),
+            Status::IdentityFailed(k) => format!("identity-failed:{k:?}"),
+            Status::IdentityChanged => "identity-changed".to_string(),
             Status::ClockFailed(k) => format!("clock-failed:{k:?}"),
             Status::ReadFailed(k) => format!("read-failed:{k:?}"),
             Status::PartialRead => "partial-read".to_string(),
@@ -130,11 +142,25 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub phys: String,
+    pub id: [u8; 8],
+}
+
 pub trait SwitchDevice {
     fn name(&mut self) -> io::Result<String>;
+    fn identity(&mut self) -> io::Result<Identity> {
+        Ok(Identity {
+            name: self.name()?,
+            phys: String::new(),
+            id: [0; 8],
+        })
+    }
     fn event_types(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn cached_switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 pub trait Opener {
@@ -163,16 +189,29 @@ pub(crate) fn verify_mute_switch(dev: &mut impl SwitchDevice) -> Result<(), Stat
 pub(crate) fn query_mute_switch(dev: &mut impl SwitchDevice) -> Result<bool, Status> {
     let mut buf = [0u8; BITMAP_BYTES];
     let n = dev
-        .switch_state(&mut buf)
+        .cached_switch_state(&mut buf)
         .map_err(|e| Status::QueryFailed(e.kind()))?;
     bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE).ok_or(Status::ShortBitmap)
+}
+
+pub(crate) fn same_input(
+    dev: &mut impl SwitchDevice,
+    known: &mut Option<Identity>,
+) -> Result<(), Status> {
+    let found = dev
+        .identity()
+        .map_err(|e| Status::IdentityFailed(e.kind()))?;
+    if *known.get_or_insert_with(|| found.clone()) != found {
+        return Err(Status::IdentityChanged);
+    }
+    Ok(())
 }
 
 pub struct MuteSensor<O: Opener> {
     opener: O,
     device: Option<O::Device>,
     polarity: Polarity,
-    name: Option<String>,
+    identity: Option<Identity>,
     opens: u64,
     failures: u64,
 }
@@ -183,7 +222,7 @@ impl<O: Opener> MuteSensor<O> {
             opener,
             device: None,
             polarity,
-            name: None,
+            identity: None,
             opens: 0,
             failures: 0,
         }
@@ -198,7 +237,7 @@ impl<O: Opener> MuteSensor<O> {
     }
 
     pub fn device_name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.identity.as_ref().map(|i| i.name.as_str())
     }
 
     fn attach(&mut self) -> Result<(), Status> {
@@ -208,7 +247,7 @@ impl<O: Opener> MuteSensor<O> {
             .map_err(|e| Status::OpenFailed(e.kind()))?;
         self.opens += 1;
         verify_mute_switch(&mut dev)?;
-        self.name = dev.name().ok();
+        same_input(&mut dev, &mut self.identity)?;
         self.device = Some(dev);
         Ok(())
     }
@@ -293,103 +332,5 @@ impl ReadingQueue {
 
     pub fn overflows(&self) -> u64 {
         self.overflows
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub mod linux {
-    use super::{Opener, SwitchDevice, eviocgbit, eviocgname, eviocgsw};
-    use std::ffi::{c_int, c_void};
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    use std::path::{Path, PathBuf};
-
-    #[cfg(target_env = "musl")]
-    type Request = c_int;
-    #[cfg(not(target_env = "musl"))]
-    type Request = std::ffi::c_ulong;
-
-    unsafe extern "C" {
-        fn ioctl(fd: c_int, request: Request, ...) -> c_int;
-    }
-
-    pub struct Evdev {
-        file: File,
-    }
-
-    impl Evdev {
-        pub(crate) fn open(path: &Path, flags: c_int) -> io::Result<Evdev> {
-            let file = File::options().read(true).custom_flags(flags).open(path)?;
-            if !file.metadata()?.file_type().is_char_device() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a character device",
-                ));
-            }
-            Ok(Evdev { file })
-        }
-
-        pub(crate) fn file(&self) -> &File {
-            &self.file
-        }
-
-        pub(crate) fn set_int(&mut self, request: u64, value: c_int) -> io::Result<()> {
-            let r = unsafe { ioctl(self.file.as_raw_fd(), request as Request, &raw const value) };
-            if r < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-
-        fn query(&mut self, request: u64, buf: &mut [u8]) -> io::Result<usize> {
-            let r = unsafe {
-                ioctl(
-                    self.file.as_raw_fd(),
-                    request as Request,
-                    buf.as_mut_ptr().cast::<c_void>(),
-                )
-            };
-            if r < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok((r as usize).min(buf.len()))
-            }
-        }
-    }
-
-    impl SwitchDevice for Evdev {
-        fn name(&mut self) -> io::Result<String> {
-            let mut buf = [0u8; 256];
-            let n = self.query(eviocgname(256), &mut buf)?;
-            let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
-            Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
-        }
-
-        fn event_types(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.query(eviocgbit(0, buf.len() as u32), buf)
-        }
-
-        fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.query(eviocgbit(super::EV_SW as u32, buf.len() as u32), buf)
-        }
-
-        fn switch_state(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.query(eviocgsw(buf.len() as u32), buf)
-        }
-    }
-
-    pub struct EvdevOpener {
-        pub path: PathBuf,
-    }
-
-    impl Opener for EvdevOpener {
-        type Device = Evdev;
-
-        fn open(&mut self) -> io::Result<Evdev> {
-            Evdev::open(&self.path, 0)
-        }
     }
 }

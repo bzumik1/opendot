@@ -1,6 +1,6 @@
 mod common;
 
-use common::{anchor_after, at, chunks, open_at, step};
+use common::{AGE_DRIFT, ROUNDING, anchor_after, at, chunks, open_at, step};
 use micprobe::dropout::{SlotEvent, ZeroKind};
 use micprobe::frame::{Capture, FULL_SCALE, Layout, Sku};
 use micprobe::ident::Verdict;
@@ -45,7 +45,7 @@ fn assert_no_false_sync(a: &Analysis, pairs_must_be_unconfident: bool) {
 
 #[test]
 fn p1_stale_gap_resets_the_hold_and_releases_nothing_from_before() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, 2.0)).capture;
     let mut g = Gate::new(p, tlv().mics());
     let mut out = Vec::new();
@@ -64,11 +64,14 @@ fn p1_stale_gap_resets_the_hold_and_releases_nothing_from_before() {
         .collect();
     assert_eq!(
         opened,
-        vec![p.open_hold as u64, (96_000 + p.open_hold) as u64]
+        vec![
+            (p.open_hold + ROUNDING) as u64,
+            (96_000 + p.open_hold + ROUNDING) as u64
+        ]
     );
     let first = (96_000..out.len()).find(|&i| out[i] != 0).unwrap();
-    assert_eq!(first, 96_000 + p.open_hold + p.retention());
-    assert_eq!(out[first], cap.channels[0][96_000 + p.open_hold]);
+    assert_eq!(first, 96_000 + p.open_hold + ROUNDING + p.retention());
+    assert_eq!(out[first], cap.channels[0][96_000 + p.open_hold + ROUNDING]);
 }
 
 fn leak_run(
@@ -110,17 +113,20 @@ fn leak_run(
 
 #[test]
 fn p1_retention_covers_reading_age_and_switch_latency() {
-    let p = Policy::for_rate(96_000);
-    assert_eq!(p.retention(), p.max_reading_age + p.assumed_switch_latency);
+    let p = Policy::synthetic(96_000);
+    assert_eq!(
+        p.retention(),
+        (p.max_reading_age + p.switch_latency().unwrap()).next_multiple_of(6)
+    );
     let (leaked, _, caught_open) = leak_run(p, 18_240, 0, &[182_401], 3 * 96_000);
     assert_eq!((leaked, caught_open), (0, 0));
-    let worst_poll = p.max_reading_age - 3;
+    let worst_poll = p.max_reading_age - AGE_DRIFT - 2 * ROUNDING;
     let (leaked, released, caught_open) = leak_run(
         p,
         worst_poll,
-        p.assumed_switch_latency,
-        &[96_000 + 1, 150_000, 200_000 + 3],
-        3 * 96_000,
+        p.switch_latency().unwrap(),
+        &[96_000 + 1, 150_000, 240_000 + 3],
+        4 * 96_000,
     );
     assert_eq!((leaked, caught_open), (0, 2));
     assert!(released > 0);
@@ -128,12 +134,12 @@ fn p1_retention_covers_reading_age_and_switch_latency() {
 
 #[test]
 fn p1_random_polls_and_latencies_within_the_assumption_never_leak() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let mut rng = Rng::new(2024);
     let mut presses_while_open = 0;
     for _ in 0..24 {
         let poll = 1 + ((rng.uniform() + 1.0) / 2.0 * (p.max_reading_age - 1) as f64) as usize;
-        let latency = ((rng.uniform() + 1.0) / 2.0 * p.assumed_switch_latency as f64) as usize;
+        let latency = ((rng.uniform() + 1.0) / 2.0 * p.switch_latency().unwrap() as f64) as usize;
         let mut toggles = Vec::new();
         let mut t = 0usize;
         while t < 4 * 96_000 {
@@ -154,11 +160,11 @@ fn p1_random_polls_and_latencies_within_the_assumption_never_leak() {
 
 #[test]
 fn p1_latency_beyond_the_assumption_is_outside_the_guarantee() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let (leaked, _, caught_open) = leak_run(
         p,
-        p.max_reading_age - 3,
-        p.assumed_switch_latency + 9_600,
+        p.max_reading_age - AGE_DRIFT - 2 * ROUNDING,
+        p.switch_latency().unwrap() + 9_600,
         &[150_001],
         3 * 96_000,
     );
@@ -183,7 +189,7 @@ fn unmark(v: f32) -> Option<usize> {
 
 #[test]
 fn p1_pipeline_discards_both_branches_on_close_and_never_leaks() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let frames = 4 * 96_000;
     let cap = marks(frames);
     let toggles = [120_000usize, 180_000, 300_000];
@@ -237,27 +243,27 @@ fn p1_pipeline_discards_both_branches_on_close_and_never_leaks() {
 
 #[test]
 fn p1_fault_closes_retracts_and_needs_a_fresh_reading_and_hold() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, 1.5)).capture;
     let mut pipe = Pipeline::new(&tlv(), p, true).unwrap();
     let mut voice_nonzero_after = 0;
     for (k, block) in chunks(&cap, 960).into_iter().enumerate() {
-        if k == 50 {
+        if k == 62 {
             pipe.fault();
         }
         pipe.anchor(anchor_after(k as u64 * 960, block[0].len()));
-        if k != 50 {
+        if k != 62 {
             pipe.observe(at(k * 960, MuteReading::Unmuted));
         }
         let out = pipe.process(&block);
         let f = k * 960;
-        if (48_000..51 * 960 + p.open_hold + p.retention()).contains(&f) {
+        if (62 * 960..=62 * 960 + p.open_hold + p.retention()).contains(&f) {
             assert!(
                 out.wideband.iter().flatten().all(|&v| v == 0.0),
                 "block {k}"
             );
         }
-        if f > 51 * 960 + p.open_hold + p.retention() {
+        if f > 63 * 960 + p.open_hold + p.retention() {
             voice_nonzero_after += out.voice_mics[0].iter().filter(|&&v| v != 0.0).count();
         }
     }
@@ -265,12 +271,12 @@ fn p1_fault_closes_retracts_and_needs_a_fresh_reading_and_hold() {
         e,
         Event::Closed {
             reason: Closed::Fault,
-            frame: 48_000,
+            frame: 59_520,
             ..
         }
     )));
     assert!(pipe.gate().events().contains(&Event::Opened {
-        frame: (51 * 960 + p.open_hold) as u64
+        frame: (63 * 960 + p.open_hold + ROUNDING) as u64
     }));
     assert!(voice_nonzero_after > 0);
 }
@@ -474,7 +480,7 @@ fn p3_truncated_input_closes_and_is_signalled() {
 #[test]
 fn p3_gate_is_independent_of_block_size() {
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, 1.0)).capture;
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let run = |size: usize| {
         let mut g = Gate::new(p, tlv().mics());
         let mut out = Vec::new();
@@ -498,7 +504,7 @@ fn p3_gate_is_independent_of_block_size() {
 
 #[test]
 fn p3_mute_transitions_and_read_outage_end_to_end() {
-    let p = Policy::for_rate(96_000);
+    let p = Policy::synthetic(96_000);
     let cap = render(&Scene::playback(Sku::Tlv320adc5140, 3.0)).capture;
     let plan = |f: usize| -> Option<MuteReading> {
         match f {
@@ -520,12 +526,12 @@ fn p3_mute_transitions_and_read_outage_end_to_end() {
         .copied()
         .filter(|e| matches!(e, Event::Opened { .. } | Event::Closed { .. }))
         .collect();
-    let stale_at = 199_680 + p.max_reading_age;
+    let stale_at = 199_680 + p.max_reading_age - AGE_DRIFT;
     assert_eq!(
         ev,
         vec![
             Event::Opened {
-                frame: p.open_hold as u64
+                frame: (p.open_hold + ROUNDING) as u64
             },
             Event::Closed {
                 frame: 60_480,
@@ -533,15 +539,15 @@ fn p3_mute_transitions_and_read_outage_end_to_end() {
                 retracted: p.retention()
             },
             Event::Opened {
-                frame: (140_160 + p.open_hold) as u64
+                frame: (140_160 + p.open_hold + ROUNDING) as u64
             },
             Event::Closed {
                 frame: stale_at as u64,
                 reason: Closed::Stale,
-                retracted: (stale_at - 140_160 - p.open_hold).min(p.retention())
+                retracted: (stale_at - 140_160 - p.open_hold - ROUNDING).min(p.retention())
             },
             Event::Opened {
-                frame: (230_400 + p.open_hold) as u64
+                frame: (230_400 + p.open_hold + ROUNDING) as u64
             },
         ]
     );

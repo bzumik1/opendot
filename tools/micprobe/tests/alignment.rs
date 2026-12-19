@@ -75,7 +75,7 @@ fn signal(plan: &Plan, len: usize) -> Vec<i32> {
 }
 
 fn drive(plan: &Plan, mut size: impl FnMut(usize) -> usize) -> Outcome {
-    let policy = Policy::for_rate(96_000);
+    let policy = Policy::synthetic(96_000);
     let mut pipe = Pipeline::new(&Layout::ul9(Sku::Tlv320adc5140), policy, true).unwrap();
     let signal = signal(plan, plan.frames + 8_192);
     let mut segments = vec![segment(0)];
@@ -161,7 +161,7 @@ fn convolve(x: &[f64]) -> Vec<f32> {
 }
 
 fn verify(name: &str, plan: &Plan, size: impl FnMut(usize) -> usize, opens: usize) {
-    let policy = Policy::for_rate(96_000);
+    let policy = Policy::synthetic(96_000);
     let lag = policy.retention() / FACTOR;
     assert_eq!(lag * FACTOR, policy.retention());
     let o = drive(plan, size);
@@ -211,7 +211,7 @@ fn verify(name: &str, plan: &Plan, size: impl FnMut(usize) -> usize, opens: usiz
 
 #[test]
 fn microphones_and_reference_keep_one_phase_through_a_mute() {
-    let plan = Plan::one_mute(600 * MS + 7, 800 * MS + 1, 650 * MS);
+    let plan = Plan::one_mute(900 * MS + 7, 1_100 * MS + 1, 900 * MS);
     for n in [1, 5, 100, 512, 959, 960, 961, 1_000, 1_024, 2_048] {
         verify(&format!("block {n}"), &plan, |_| n, 2);
     }
@@ -288,22 +288,23 @@ fn an_xrun_or_a_malformed_block_restarts_both_streams_together() {
 
 #[test]
 fn nothing_from_before_the_mute_is_heard_after_it() {
-    let faint_from = 800 * MS;
+    let pressed = 900 * MS;
+    let faint_from = 1_100 * MS;
     let taps = kaiser_lowpass(VOICE_TAPS, VOICE_CUTOFF_HZ, 96_000.0, VOICE_BETA);
     let gain: f64 = taps.iter().map(|t| t.abs()).sum();
     let bound = (f64::from(FAINT) / FULL_SCALE * gain * 1.000_001) as f32;
     for n in [1, 100, 512, 959, 960, 1_000, 1_024] {
         let plan = Plan {
             faint_from,
-            ..Plan::one_mute(600 * MS, faint_from, 650 * MS)
+            ..Plan::one_mute(pressed, faint_from, 900 * MS)
         };
         let o = drive(&plan, |_| n);
         let s = &o.segments[0];
-        let loud = s.mic[..600 * MS / FACTOR]
+        let loud = s.mic[..pressed / FACTOR]
             .iter()
             .fold(0f32, |a, v| a.max(v.abs()));
         assert!(loud > 0.1, "block {n}");
-        let after = &s.mic[(600 * MS + 2 * n) / FACTOR..];
+        let after = &s.mic[(pressed + 2 * n) / FACTOR..];
         let heard = after.iter().filter(|v| **v != 0.0).count();
         assert!(heard > 1_000, "block {n}: {heard}");
         assert!(after.iter().all(|v| v.abs() <= bound), "block {n}");
