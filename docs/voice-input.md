@@ -280,7 +280,7 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent sim
 
 ## Six-channel capture and encrypted voice in ARM64 QEMU
 
-The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The switch is simulated throughout. `timed_gate`, `encrypted_ul9_timed_gate` and `encrypted_ul9_timed_mute` use the guest monotonic clock and raw ALSA period timestamps. Other encrypted tests use stepped capture time. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
+The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The switch is simulated throughout. `timed_gate`, `encrypted_ul9_timed_gate`, `encrypted_ul9_timed_mute` and `encrypted_ul9_timed_wake` use the guest monotonic clock and raw ALSA period timestamps. Other encrypted tests use stepped capture time. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
 
 The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, waits up to 500 ms per period and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
 
@@ -290,6 +290,7 @@ The lab reader returns the time at the end of the raw period only after an exact
 
 | Test | Evidence |
 | --- | --- |
+| `encrypted_ul9_timed_wake` | The detector must start a run from synthetic speech. The Noise request must name the phrase and the audio must include the complete following command. |
 | `encrypted_ul9_timed_mute` | The report arrives 250 ms after a simulated press. Both the transmitted frames and the discarded queue must stay within the pre-press reference. |
 | `encrypted_ul9_timed_gate` | Raw periods and ALSA timestamps drive the agent while a Noise client receives voice. Lost switch events must abort the run and block restart. |
 | `timed_gate` | The unaligned raw periods go straight to the input with their ALSA end times and uncertainties. A 50 ms reader delay must preserve the session. A simulated switch event loss must close it. |
@@ -328,6 +329,12 @@ With the 250 ms switch latency profile, even a one-sample read must remain pendi
 
 The test compares every captured byte in those 52 periods with the cyclic source. It decimates channel zero separately and locates the first transmitted sample using the received frame count, discarded queue length and filter delay. That offset must agree with the skip policy evaluated at clock readings bracketing the start call, using each period's earliest estimated end. The client must receive the corresponding contiguous sequence of complete frames, byte for byte. The number of frames depends on scheduling. This check uses a local Rust client, a synthetic switch and the virtual card.
 
+### Wake phrase and command on the guest clock
+
+`encrypted_ul9_timed_wake` plays a four-second loop through the virtual card. Channel zero carries synthetic “Okay Nabu” at 1 s and “lights on” at 2.5 s, linearly interpolated from 16 to 96 kHz. All six channels carry low-level generated noise. Once the input opens, the test allows two cycles for the pinned detector to start a run. It never issues a manual start for that run. The local Noise client checks the complete request including the phrase and voice activity detection flag.
+
+The test captures 89 more periods before simulating switch event loss. It checks the raw stream, start offset, abort and every received frame as above. In this case the clock readings bracket the call delivering the period that triggered detection. The transmitted interval must exclude the wake phrase, include the entire command with room for the decimation filter and have a peak above 1000 in the command. This tests the synthetic fixture and a Rust client. It cannot establish recognition rates on an Echo or whether Home Assistant understood the command.
+
 ### Delayed mute on the guest clock
 
 `encrypted_ul9_timed_mute` uses the same stream and records the guest monotonic time immediately after period 39. The simulated switch schedules a mute report 250 ms later. Audio continues on the virtual card. After eleven more periods the reader waits until at least 5 ms past the scheduled report. The first poll starting after the report must close the input, set mute to on and abort the run. The test continues through period 56 to check that mute holds. In the separate event-loss case, the next polls must instead show a closed gate settling with unknown mute.
@@ -364,11 +371,32 @@ do
 done
 ```
 
+For the additional wake test, use the [pinned Okay Nabu model](wake-word.md#engine-and-models). Generate the two short clips on the host with flite and SoX.
+
+```sh
+set -eu
+for clip in word command; do
+    phrase="okay nabu"
+    if [ "$clip" = command ]; then phrase="lights on"; fi
+    flite -voice slt -t "$phrase" -o "$clip.wav"
+    sox -R "$clip.wav" -r 16000 -c 1 -b 16 -t raw "$clip.pcm" gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+done
+```
+
+Include the model and both clips only in the disposable guest. Run there under the same isolation as above.
+
+```sh
+export OPENDOT_WAKE_WORD_MODEL=/okay_nabu.tflite
+export OPENDOT_WAKE_WORD_SPEECH=/word.pcm
+export OPENDOT_WAKE_WORD_COMMAND=/command.pcm
+/test-agent --exact voice_input::tests::encrypted_ul9_timed_wake --ignored --nocapture --test-threads=1
+```
+
 The test helper is excluded from normal binaries. It provides no evidence about physical microphone wiring, sampling time, mute latency or the hardware's overrun behaviour.
 
 ## Limits
 
-- The switch and its latency are simulated. Only the three timed checks use ALSA timestamps at the input. The real latency has to be measured before any hardware source is considered.
+- The switch and its latency are simulated. Only the four timed checks use ALSA timestamps at the input. The real latency has to be measured before any hardware source is considered.
 - A pulse shorter than the driver's debounce produces no event and cannot be noticed.
 - The capture timestamps are trusted. A source that reports them too early or too late by less than the gate's 5 ms tolerance is not noticed; the start of a run leaves these 5 ms out.
 - QEMU user mode shows that the AArch64 code gives the same samples, not how fast the Echo's CPU is.

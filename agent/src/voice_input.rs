@@ -696,14 +696,21 @@ mod tests {
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_timed_gate() {
-        timed_interruption(TimedStop::EventsLost);
+        timed_interruption(TimedStop::EventsLost, false);
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce"))]
+    #[test]
+    #[ignore = "only in an isolated ARM64 snd-aloop guest with the Okay Nabu model and synthetic speech"]
+    fn encrypted_ul9_timed_wake() {
+        timed_interruption(TimedStop::EventsLost, true);
     }
 
     #[cfg(all(opendot_aloop, feature = "announce"))]
     #[test]
     #[ignore = "only in an isolated ARM64 snd-aloop guest"]
     fn encrypted_ul9_timed_mute() {
-        timed_interruption(TimedStop::DelayedMute);
+        timed_interruption(TimedStop::DelayedMute, false);
     }
 
     #[cfg(all(opendot_aloop, feature = "announce"))]
@@ -714,13 +721,13 @@ mod tests {
     }
 
     #[cfg(all(opendot_aloop, feature = "announce"))]
-    fn timed_interruption(stop: TimedStop) {
+    fn timed_interruption(stop: TimedStop, wake: bool) {
         use crate::encrypted_loop::{monotonic, timed_stream};
         const PERIOD: usize = 1920;
         const BYTES: usize = PERIOD * voice_input::FRAME_BYTES;
         const PRESS: usize = 39;
         const LATENCY_NS: u64 = 250_000_000;
-        const COUNT: usize = 52;
+        let count = if wake { 89 } else { 52 };
         let (reason, mute, refusal) = match stop {
             TimedStop::EventsLost => (
                 Reason::Switch(micprobe::mute_sensor::Status::EventsLost),
@@ -757,10 +764,20 @@ mod tests {
         config.voice = Some(voice.clone());
         let mut client = connect(start(config));
         subscribe_client(&mut client, 4);
-        let source = ul9::source();
-        let mut raw = Vec::with_capacity(COUNT * BYTES);
+        let (source, word_end, command_end) = if wake {
+            let model = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_MODEL").unwrap());
+            let detector = Detector::load(&read(&model, MAX_MODEL).unwrap()).unwrap();
+            assert_eq!(detector.known().phrase, "Okay Nabu");
+            capture.listener = Some(Listener::new(voice.clone(), detector, capture.tap.clone()));
+            let speech = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_SPEECH").unwrap());
+            let command = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_COMMAND").unwrap());
+            ul9::wake_source(&recording(&speech).unwrap(), &recording(&command).unwrap())
+        } else {
+            (ul9::source(), 0, 0)
+        };
+        let mut raw = Vec::with_capacity(count * BYTES);
         let mut buffer = vec![0; BYTES];
-        let mut ends = Vec::with_capacity(COUNT);
+        let mut ends = Vec::with_capacity(count);
         let mut press: Option<u64> = None;
         let mut safe_periods = 0;
         let (peer, before, after) = timed_stream(&source, |read| {
@@ -772,18 +789,47 @@ mod tests {
                 }
             }
             assert_eq!(capture.input.state(), State::Open);
-            let before = (capture.clock)();
-            voice.start(MAX_FRAMES).unwrap();
+            let before = if wake {
+                assert_eq!(voice.status().run, 0);
+                let mut started = None;
+                for _ in 0..400 {
+                    let end = read(&mut buffer);
+                    capture.microphones.lose_frames(PERIOD as u64);
+                    let before = (capture.clock)();
+                    assert_eq!(capture.deliver(&buffer, end), State::Open);
+                    if voice.status().run != 0 {
+                        started = Some(before);
+                        break;
+                    }
+                }
+                started.expect("no wake request in two cycles")
+            } else {
+                let before = (capture.clock)();
+                voice.start(MAX_FRAMES).unwrap();
+                before
+            };
             let after = (capture.clock)();
-            accept(&mut client);
+            if wake {
+                let settings = Message::default().float(3, 1.0).into_bytes();
+                let request = Message::default()
+                    .bool(1, true)
+                    .uint(3, 1)
+                    .bytes(4, &settings)
+                    .string(5, "Okay Nabu")
+                    .into_bytes();
+                assert_eq!(client.expect(RUN_REQUEST), request);
+                client.send(crate::voice::RUN_RESPONSE as u16, &[]);
+            } else {
+                accept(&mut client);
+            }
             let peer = aborted_client(client);
             let mut closed = false;
-            let mut latest = Vec::with_capacity(COUNT);
-            for n in 1..=COUNT + 4 {
+            let mut latest = Vec::with_capacity(count);
+            for n in 1..=count + 4 {
                 if n == 32 {
                     thread::sleep(Duration::from_millis(50));
                 }
-                if stop == TimedStop::EventsLost && n == COUNT + 1 {
+                if stop == TimedStop::EventsLost && n == count + 1 {
                     capture.act(Action::Events);
                 }
                 if n == PRESS + 12
@@ -808,7 +854,7 @@ mod tests {
                     assert_eq!(voice.status().mute, mute);
                     if !closed {
                         match stop {
-                            TimedStop::EventsLost => assert_eq!(n, COUNT + 1),
+                            TimedStop::EventsLost => assert_eq!(n, count + 1),
                             TimedStop::DelayedMute => {
                                 assert!((capture.clock)() >= press.unwrap() + LATENCY_NS)
                             }
@@ -836,7 +882,7 @@ mod tests {
                     press = Some(at);
                     safe_periods = latest.iter().take_while(|&&t| t <= at).count();
                 }
-                if n == PRESS || n == COUNT {
+                if n == PRESS || n == count {
                     assert_eq!(voice.status().phase, "streaming");
                     assert!(voice.status().sent >= 10);
                     assert_eq!(capture.tap.dropped(), 0);
@@ -864,9 +910,32 @@ mod tests {
                 .eq(raw.iter()),
             "raw stream discontinuity"
         );
+        if wake {
+            assert_eq!(voice.status().run, 1);
+            assert!(
+                first >= word_end && first < word_end + ul9::FRAMES,
+                "first={first} word_end={word_end}"
+            );
+            assert!(first + raw.len() / voice_input::FRAME_BYTES <= 5 * ul9::FRAMES);
+        }
         let reference = ul9::decimated(&raw, 0);
         let offset =
             reference.len() - received * FRAME_SAMPLES - dropped - capture.input.reference_offset();
+        if wake {
+            let from = first + offset * ul9::FACTOR;
+            let through = from + received * FRAME_SAMPLES * ul9::FACTOR;
+            assert!(from >= word_end + micprobe::decimate::VOICE_TAPS);
+            assert!(from <= ul9::COMMAND_START);
+            assert!(through >= command_end + micprobe::decimate::VOICE_TAPS);
+            let audio: Vec<_> = frames.iter().flat_map(|frame| decoded(frame)).collect();
+            let command =
+                (ul9::COMMAND_START - from) / ul9::FACTOR..(command_end - from) / ul9::FACTOR;
+            assert!(peak(&audio[command]) > 1000);
+            println!(
+                "UL9 wake word_end={word_end} transmitted={from}..{through} command={}..{command_end}",
+                ul9::COMMAND_START
+            );
+        }
         let predicted = |start| {
             let (n, &end) = ends
                 .iter()
@@ -1539,6 +1608,41 @@ mod tests {
         pub const STEP: u64 = 480;
         pub const PERIODS: [usize; 8] = [1024, 1, 1500, 37, 960, 4800, 7, 480];
         const TONES: [u32; UL9_CHANNELS] = [440, 610, 870, 1130, 1490, 1970];
+
+        pub const COMMAND_START: usize = 5 * FRAMES / 2;
+
+        pub fn wake_source(speech: &[i16], command: &[i16]) -> (Vec<u8>, usize, usize) {
+            assert!(command.len() <= SAMPLE_RATE);
+            assert!(speech.len() <= SAMPLE_RATE);
+            let mut source = Vec::with_capacity(4 * BYTES);
+            for frame in 0..4 * FRAMES {
+                let (start, clip) = if frame < COMMAND_START {
+                    (FRAMES, speech)
+                } else {
+                    (COMMAND_START, command)
+                };
+                let spoken = frame.checked_sub(start).map_or(0, |at| {
+                    let (i, phase) = (at / FACTOR, at % FACTOR);
+                    let value = |n| i64::from(clip.get(n).copied().unwrap_or(0));
+                    (((FACTOR - phase) as i64 * value(i) + phase as i64 * value(i + 1)) * 65536
+                        / FACTOR as i64) as i32
+                });
+                for channel in 0..UL9_CHANNELS {
+                    let noise = sample(frame as u64, channel, false) / 128;
+                    let level = if channel == 0 {
+                        spoken.saturating_add(noise)
+                    } else {
+                        noise
+                    };
+                    source.extend_from_slice(&level.to_le_bytes());
+                }
+            }
+            (
+                source,
+                FRAMES + speech.len() * FACTOR,
+                COMMAND_START + command.len() * FACTOR,
+            )
+        }
 
         pub fn source() -> Vec<u8> {
             (0..FRAMES)
