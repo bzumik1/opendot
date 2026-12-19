@@ -16,7 +16,8 @@ use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
 use bootctl::txn::{self, CommitReport, ImageEvidence, OperatorApproval, Proof, Refusal, TxnError};
 use common::{
-    boot_id, confirm_by_hand, controller_key, device_key, health, hex, info, record as slot_record,
+    HealthyLink, boot_id, confirm_by_hand, controller_key, device_key, health, hex, info,
+    record as slot_record,
 };
 
 const FIXTURE: &str = include_str!("data/handover.txt");
@@ -232,7 +233,7 @@ impl Unit {
         let now = Instant::now();
         let running = unit.boots(TRIAL_B);
         let remote = unit.confirmed(&running, now);
-        unit.commit(&running, &proof(&running, remote), now)
+        unit.commit(&running, &proof(&running, remote, now), now)
             .unwrap();
         let running = unit.boots(NORMAL_B);
         assert!(matches!(unit.report(&running, now), Ok(Reply::Committed)));
@@ -297,7 +298,8 @@ impl Unit {
         proof: &Proof,
         now: Instant,
     ) -> Result<CommitReport, TxnError> {
-        txn::commit_trial(&mut self.store, running, proof, now, 0)
+        let mut link = HealthyLink::new(running, now);
+        txn::commit_trial(&mut self.store, running, proof, &mut link, 0)
     }
 
     fn outcome(&self) -> Outcome {
@@ -305,9 +307,9 @@ impl Unit {
     }
 }
 
-fn proof(running: &RunningSystem, remote: RemoteConfirmation) -> Proof {
+fn proof(running: &RunningSystem, remote: RemoteConfirmation, now: Instant) -> Proof {
     Proof {
-        health: health(running),
+        health: health(running, now),
         remote,
     }
 }
@@ -459,7 +461,7 @@ fn a_trial_is_confirmed_once_and_committed() {
         Err(ConfirmError::NothingPending)
     );
     assert_eq!(*remote.seen(), running);
-    let proof = proof(&running, remote);
+    let proof = proof(&running, remote, now);
     unit.commit(&running, &proof, now).unwrap();
     same_boot_decision(unit.record(), exported_record("rec-b"));
     let committed = unit.state();
@@ -515,7 +517,7 @@ fn a_fallback_after_the_commit_fails_the_build_and_is_adopted_by_hand() {
         .control
         .confirm_recovery(&order.device, &expected, &statement, now)
         .unwrap();
-    let proof = proof(&running, unit.confirmer.accept(&c, now).unwrap());
+    let proof = proof(&running, unit.confirmer.accept(&c, now).unwrap(), now);
     let approval = OperatorApproval {
         boot_id: *running.boot_id(),
     };
@@ -525,7 +527,8 @@ fn a_fallback_after_the_commit_fails_the_build_and_is_adopted_by_hand() {
         Refusal::NotAnUpdateTrial
     );
     assert_eq!(unit.state(), before);
-    txn::adopt_running(&mut unit.store, &running, &approval, &proof, now, 0).unwrap();
+    let mut link = HealthyLink::new(&running, now);
+    txn::adopt_running(&mut unit.store, &running, &approval, &proof, &mut link, 0).unwrap();
     let rec = unit.record();
     assert_eq!((rec.seq, rec.active), (7, Slot::A));
     assert!(!rec.is_bootable(Slot::B));
@@ -543,7 +546,7 @@ fn a_trial_that_reset_or_did_not_load_commits_nothing() {
         assert_eq!(unit.outcome(), Outcome::Failed);
         let remote = unit.confirmed_by_a_faulty_controller(&running, now);
         assert_eq!(
-            refused(unit.commit(&running, &proof(&running, remote), now)),
+            refused(unit.commit(&running, &proof(&running, remote, now), now)),
             Refusal::NotAnUpdateTrial
         );
         assert_eq!(unit.state(), before);
@@ -566,7 +569,7 @@ fn a_confirmation_of_the_trial_is_worth_nothing_after_its_reset() {
         let trial = unit.boots(TRIAL_B);
         let remote = unit.confirmed(&trial, now);
         let running = unit.boots(run);
-        let proof = proof(&running, remote);
+        let proof = proof(&running, remote, now);
         assert_eq!(
             refused(unit.commit(&running, &proof, now)),
             Refusal::NotAnUpdateTrial
@@ -589,7 +592,7 @@ fn the_right_build_in_a_fallback_is_not_a_trial() {
         ));
         let remote = unit.confirmed_by_a_faulty_controller(&running, now);
         assert_eq!(
-            refused(unit.commit(&running, &proof(&running, remote), now)),
+            refused(unit.commit(&running, &proof(&running, remote, now), now)),
             Refusal::NotAnUpdateTrial
         );
         assert_eq!(unit.state(), before);
@@ -619,7 +622,7 @@ fn another_fit_or_system_in_the_trial_is_not_confirmed() {
         let running = unit.start(&swap);
         assert_ne!(running.build(), good.build());
         assert_eq!(
-            refused(unit.commit(&running, &proof(&running, remote), now)),
+            refused(unit.commit(&running, &proof(&running, remote, now), now)),
             Refusal::ConfirmationForAnotherSystem
         );
         assert!(matches!(unit.report(&running, now), Ok(Reply::Failed)));

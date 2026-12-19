@@ -6,6 +6,8 @@ pub mod control;
 pub mod crc;
 pub mod file;
 pub mod identity;
+#[cfg(target_os = "linux")]
+pub mod link;
 pub mod mem;
 pub mod record;
 pub mod seq;
@@ -20,11 +22,15 @@ pub use chosen::{BootInfo, BootReason, ChosenError};
 pub use confirm::{ConfirmError, Confirmer, RemoteConfirmation};
 pub use control::{ControlError, Controller, Ledger, Order, Reply};
 pub use identity::{BuildIdentity, IdentityError, RunningSystem, SystemId};
+#[cfg(target_os = "linux")]
+pub use link::SupervisorSocket;
 pub use record::{ParseError, Record, RecordError};
 pub use slot::Slot;
 pub use snapshot::{Copy, Snapshot};
 pub use store::{IoError, RecordStore};
-pub use supervisor::{Keepalive, SupervisorCheck, SupervisorError, SupervisorReport};
+pub use supervisor::{
+    Keepalive, Moment, SupervisorCheck, SupervisorError, SupervisorLink, SupervisorReport,
+};
 pub use txn::{
     BootView, CommitReport, ImageEvidence, InactiveSlotLease, LocalHealth, OperatorApproval, Proof,
     Refusal, RepairReport, TrialRequest, TxnError,

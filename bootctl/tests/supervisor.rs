@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::fs;
@@ -13,8 +15,8 @@ use bootctl::supervisor::{Keepalive, SupervisorCheck, SupervisorError, Superviso
 use bootctl::txn::{self, CommitReport, LocalHealth, OperatorApproval, Refusal, TxnError};
 use common::board::{Board, Round, eventually};
 use common::{
-    boot_id, build, health_from, identity, info, proof_of, record, running_as, supervisor_text,
-    uuid,
+    HealthyLink, boot_id, build, health_from, identity, info, proof_of, record, remote_at,
+    running_as, supervisor_text, uuid,
 };
 
 const SEQ: u32 = 6;
@@ -53,7 +55,9 @@ fn commit_with(
         boot_completed: true,
         agent: true,
     };
-    let result = txn::commit_trial(&mut store, running, &proof, now, 0);
+    proof.remote = remote_at(running, now);
+    let mut link = HealthyLink::new(running, now);
+    let result = txn::commit_trial(&mut store, running, &proof, &mut link, 0);
     assert_eq!(result.is_err(), store.lebs == before);
     result
 }
@@ -314,7 +318,7 @@ fn a_stuck_or_dead_reporter_never_holds_the_feeding_up() {
     assert!(
         board
             .log()
-            .ends_with("nothing can be committed in this boot\n")
+            .ends_with("nothing can be committed once the last one is old\n")
     );
     assert_eq!(check(&board, 22500), SupervisorCheck::Stale);
 }
@@ -525,7 +529,10 @@ fn a_committed_boot_reports_health_but_never_a_confirmation() {
     };
     let mut proof = proof_of(&running);
     proof.health.supervisor = report;
-    let adopted = txn::adopt_running(&mut store(), &running, &approval, &proof, Instant::now(), 0);
+    let now = Instant::now();
+    proof.remote = remote_at(&running, now);
+    let mut link = HealthyLink::new(&running, now);
+    let adopted = txn::adopt_running(&mut store(), &running, &approval, &proof, &mut link, 0);
     assert_eq!(adopted.unwrap().record.active, Slot::B);
     assert_eq!(
         refused(commit_with(
@@ -547,7 +554,7 @@ fn a_committed_boot_reports_health_but_never_a_confirmation() {
             &running,
             &approval,
             &proof,
-            Instant::now(),
+            &mut HealthyLink::new(&running, Instant::now()),
             0
         )),
         Refusal::Supervisor(SupervisorCheck::KeepaliveFailed)
@@ -609,7 +616,10 @@ fn every_mismatch_with_the_running_trial_is_refused() {
             "{to}"
         );
     }
-    let health = health_from(&change(&good, &uuid(&boot_id(1)), &uuid(&boot_id(2))));
+    let health = health_from(
+        &change(&good, &uuid(&boot_id(1)), &uuid(&boot_id(2))),
+        Instant::now(),
+    );
     assert_eq!(
         refused(commit_with(&running, health.supervisor, Instant::now())),
         Refusal::HealthFromAnotherBoot

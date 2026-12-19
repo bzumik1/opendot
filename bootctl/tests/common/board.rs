@@ -11,7 +11,7 @@ use bootctl::identity::BootId;
 
 use super::{chosen, uuid};
 
-const WRAPPED: [&str; 8] = [
+const WRAPPED: [&str; 9] = [
     "open",
     "ioctl",
     "fstatat",
@@ -20,6 +20,7 @@ const WRAPPED: [&str; 8] = [
     "sleep",
     "sync",
     "reboot",
+    "bind",
 ];
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -84,6 +85,14 @@ fn supervisor() -> &'static Path {
         assert!(status.success(), "compiling the supervisor failed");
         out
     })
+}
+
+pub fn socket_name(dir: &Path) -> String {
+    format!(
+        "opendot/test/{}/{}",
+        std::process::id(),
+        dir.file_name().unwrap().to_str().unwrap()
+    )
 }
 
 impl Board {
@@ -158,6 +167,7 @@ impl Board {
             .env("OD_BOARD", dir)
             .env("OD_START", first.line())
             .env("OD_CLOSED", closed)
+            .env("OD_SOCKET", socket_name(dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -186,6 +196,14 @@ impl Board {
         self.set_uptime(next - 500);
     }
 
+    pub fn uptime(&self) -> Duration {
+        let text = fs::read_to_string(self.path("proc/uptime")).unwrap();
+        let (seconds, centis) = text.split_once(' ').unwrap().0.split_once('.').unwrap();
+        Duration::from_millis(
+            seconds.parse::<u64>().unwrap() * 1000 + centis.parse::<u64>().unwrap() * 10,
+        )
+    }
+
     pub fn set_uptime(&self, at: u64) {
         fs::write(
             self.path("proc/uptime"),
@@ -201,6 +219,10 @@ impl Board {
             .write_all(round.line().as_bytes())
             .unwrap();
         self.finish_round();
+    }
+
+    pub fn socket(&self) -> String {
+        socket_name(&self.dir)
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

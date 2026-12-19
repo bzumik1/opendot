@@ -10,7 +10,7 @@ use crate::seq;
 use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
 use crate::store::{IoError, RecordStore};
-use crate::supervisor::{SupervisorCheck, SupervisorReport};
+use crate::supervisor::{Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report};
 
 const NO_BUILD_ID: BuildId = [0; 8];
 
@@ -184,11 +184,16 @@ pub struct LocalHealth {
 }
 
 impl LocalHealth {
-    fn check(&self, running: &RunningSystem, now: Instant) -> Result<(), Refusal> {
-        if self.supervisor.boot_id() != running.boot_id() {
+    fn check(
+        &self,
+        supervisor: &SupervisorReport,
+        running: &RunningSystem,
+        now: Instant,
+    ) -> Result<(), Refusal> {
+        if supervisor.boot_id() != running.boot_id() {
             return Err(Refusal::HealthFromAnotherBoot);
         }
-        self.supervisor.check_health(running, now)?;
+        supervisor.check_health(running, now)?;
         for (ok, check) in [
             (self.boot_completed, HealthCheck::BootCompleted),
             (self.agent, HealthCheck::Agent),
@@ -196,6 +201,9 @@ impl LocalHealth {
             if !ok {
                 return Err(Refusal::Unhealthy(check));
             }
+        }
+        if running.boot().trial {
+            supervisor.check_trial()?;
         }
         Ok(())
     }
@@ -208,7 +216,7 @@ pub struct Proof {
 }
 
 impl Proof {
-    fn check(&self, running: &RunningSystem, now: Instant) -> Result<(), Refusal> {
+    fn check_remote(&self, running: &RunningSystem, now: Instant) -> Result<(), Refusal> {
         let seen = self.remote.seen();
         if seen.boot_id() != running.boot_id() {
             return Err(Refusal::ConfirmationFromAnotherBoot);
@@ -219,7 +227,30 @@ impl Proof {
         if self.remote.expired(now) {
             return Err(Refusal::ConfirmationExpired);
         }
-        self.health.check(running, now)
+        Ok(())
+    }
+
+    fn begin(
+        &self,
+        running: &RunningSystem,
+        link: &mut dyn SupervisorLink,
+    ) -> Result<Moment, Refusal> {
+        let began = link.now()?;
+        self.check_remote(running, began.monotonic)?;
+        self.health
+            .check(&self.health.supervisor, running, began.monotonic)?;
+        Ok(began)
+    }
+
+    fn check_live(
+        &self,
+        running: &RunningSystem,
+        link: &mut dyn SupervisorLink,
+        began: &Moment,
+    ) -> Result<(), Refusal> {
+        let (report, now) = live_report(link)?;
+        self.check_remote(running, began.monotonic + now.elapsed_since(began)?)?;
+        self.health.check(&report, running, now.monotonic)
     }
 }
 
@@ -343,6 +374,18 @@ fn write_record(
 ) -> Result<(), TxnError> {
     let bytes = rec.encode().map_err(Refusal::Record)?;
     put(store, snap.write_order(), &bytes)
+}
+
+fn write_confirmed(
+    store: &mut dyn RecordStore,
+    snap: &Snapshot,
+    rec: &Record,
+    confirm: impl FnOnce() -> Result<(), Refusal>,
+) -> Result<(), TxnError> {
+    let bytes = rec.encode().map_err(Refusal::Record)?;
+    let order = snap.write_order();
+    confirm()?;
+    put(store, order, &bytes)
 }
 
 fn successor(rec: &Record) -> Record {
@@ -501,7 +544,7 @@ pub fn commit_trial(
     store: &mut dyn RecordStore,
     running: &RunningSystem,
     proof: &Proof,
-    now: Instant,
+    link: &mut dyn SupervisorLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();
@@ -509,12 +552,7 @@ pub fn commit_trial(
     if !boot.trial || boot.reason != BootReason::Trial {
         return Err(Refusal::NotAnUpdateTrial.into());
     }
-    proof.check(running, now)?;
-    proof
-        .health
-        .supervisor
-        .check_trial()
-        .map_err(Refusal::from)?;
+    let began = proof.begin(running, link)?;
     let (snap, rec) = writable(store)?;
     let slot = boot.slot;
     if rec.active == slot {
@@ -535,7 +573,9 @@ pub fn commit_trial(
     next.active = slot;
     next.flags |= slot.bootable_flag() | slot.other().bootable_flag();
     next.commit_time = commit_time;
-    write_record(store, &snap, &next)?;
+    write_confirmed(store, &snap, &next, || {
+        proof.check_live(running, link, &began)
+    })?;
     Ok(CommitReport { record: next })
 }
 
@@ -544,7 +584,7 @@ pub fn adopt_running(
     running: &RunningSystem,
     approval: &OperatorApproval,
     proof: &Proof,
-    now: Instant,
+    link: &mut dyn SupervisorLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();
@@ -558,7 +598,7 @@ pub fn adopt_running(
     if approval.boot_id != *running.boot_id() {
         return Err(Refusal::ApprovalFromAnotherBoot.into());
     }
-    proof.check(running, now)?;
+    let began = proof.begin(running, link)?;
     let (snap, rec) = writable(store)?;
     let slot = boot.slot;
     if rec.active == slot {
@@ -579,7 +619,9 @@ pub fn adopt_running(
     next.active = slot;
     next.flags = slot.bootable_flag() | (rec.flags & FLAG_FALLBACK_ALLOWED);
     next.commit_time = commit_time;
-    write_record(store, &snap, &next)?;
+    write_confirmed(store, &snap, &next, || {
+        proof.check_live(running, link, &began)
+    })?;
     Ok(CommitReport { record: next })
 }
 
@@ -587,7 +629,7 @@ pub fn recreate(
     store: &mut dyn RecordStore,
     running: &RunningSystem,
     proof: &Proof,
-    now: Instant,
+    link: &mut dyn SupervisorLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();
@@ -601,7 +643,7 @@ pub fn recreate(
     if boot.slot != Slot::A {
         return Err(Refusal::NotSlotA.into());
     }
-    proof.check(running, now)?;
+    let began = proof.begin(running, link)?;
     if running_build == NO_BUILD_ID {
         return Err(Refusal::NoBuildId.into());
     }
@@ -619,6 +661,8 @@ pub fn recreate(
         commit_time,
         build_id,
     };
-    write_record(store, &snap, &rec)?;
+    write_confirmed(store, &snap, &rec, || {
+        proof.check_live(running, link, &began)
+    })?;
     Ok(CommitReport { record: rec })
 }

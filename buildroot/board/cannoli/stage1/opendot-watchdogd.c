@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,6 +37,8 @@ enum {
 	TCP_LISTEN = 0x0A,
 	BOOT_ID_LENGTH = 36,
 	QUEUED_REPORTS = 32,
+	NONCE_LENGTH = 64,
+	REQUESTS_PER_CHECK = 16,
 };
 
 enum keepalive { KEEPALIVE_NONE, KEEPALIVE_OK, KEEPALIVE_FAILED };
@@ -52,6 +56,12 @@ struct boot {
 	bool trial;
 };
 
+struct request {
+	char nonce[NONCE_LENGTH + 1];
+	struct sockaddr_un from;
+	socklen_t from_length;
+};
+
 static const char *const IFACE = "wlan0";
 static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/opendot,fail-count";
 static const char *const TRIAL_PATH = "firmware/devicetree/base/chosen/opendot,trial";
@@ -59,6 +69,8 @@ static const char *const SLOT_PATH = "firmware/devicetree/base/chosen/opendot,sl
 static const char *const CONFIRM_PATH = "1/root/run/opendot/reachable";
 static const char *const BOOT_ID_PATH = "sys/kernel/random/boot_id";
 static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
+static const char REQUEST_SOCKET[] = "opendot/supervisor";
+static const char CHECK_REQUEST[] = "check ";
 static int kmsg = -1;
 
 __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
@@ -347,20 +359,29 @@ static const char *moment(char *text, size_t size, long long centis)
 	return text;
 }
 
-static void write_report(int proc, const struct boot *boot, const struct report *r)
+static int format_report(char *text, size_t size, const struct boot *boot, const struct report *r)
 {
 	static const char *const results[] = { "none", "ok", "failed" };
-	char text[512], checked[32], fed[32], confirmed_at[32];
-	bool written;
-	int dir, fd, n;
+	char checked[32], fed[32], confirmed_at[32];
+	int n;
 
-	n = snprintf(text, sizeof(text),
+	n = snprintf(text, size,
 		     "format 1\nboot-id %s\nslot %c\ntrial %d\nchecked %s\nalive %d\nnetwork %d\nfeed %d\n"
 		     "keepalive %s\nkeepalive-failures %u\nfed %s\ndeadline %d\nconfirmed %s\nexpired %d\nend\n",
 		     boot->id, boot->slot, boot->trial, moment(checked, sizeof(checked), r->checked), r->alive,
 		     r->network, r->feed, results[r->keepalive], r->failures, moment(fed, sizeof(fed), r->fed),
 		     TRIAL_DEADLINE_SECONDS, moment(confirmed_at, sizeof(confirmed_at), r->confirmed), r->expired);
-	if (n < 0 || n >= (int)sizeof(text))
+	return n < 0 || (size_t)n >= size ? -1 : n;
+}
+
+static void write_report(int proc, const struct boot *boot, const struct report *r)
+{
+	char text[512];
+	bool written;
+	int dir, fd, n;
+
+	n = format_report(text, sizeof(text), boot, r);
+	if (n < 0)
 		return;
 	dir = open_report_dir(proc);
 	if (dir < 0)
@@ -402,7 +423,64 @@ static void report_until_closed(int queue, int proc, const struct boot *boot)
 	remove_report(proc);
 }
 
-static int start_reporter(int wdt, int proc, const struct boot *boot)
+static int listen_for_requests(void)
+{
+	struct sockaddr_un address = { .sun_family = AF_UNIX };
+	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (fd < 0)
+		return -1;
+	memcpy(address.sun_path + 1, REQUEST_SOCKET, sizeof(REQUEST_SOCKET) - 1);
+	if (bind(fd, (struct sockaddr *)&address, offsetof(struct sockaddr_un, sun_path) + sizeof(REQUEST_SOCKET)) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static bool read_nonce(const char *text, size_t length, char *nonce)
+{
+	const size_t prefix = sizeof(CHECK_REQUEST) - 1;
+
+	if (length != prefix + NONCE_LENGTH || memcmp(text, CHECK_REQUEST, prefix) != 0)
+		return false;
+	memcpy(nonce, text + prefix, NONCE_LENGTH);
+	nonce[NONCE_LENGTH] = '\0';
+	return strspn(nonce, "0123456789abcdef") == NONCE_LENGTH;
+}
+
+static bool take_request(int requests, struct request *request)
+{
+	bool found = false;
+
+	for (int i = 0; requests >= 0 && i < REQUESTS_PER_CHECK; i++) {
+		struct request next = { .from_length = sizeof(next.from) };
+		char text[128];
+		ssize_t n = recvfrom(requests, text, sizeof(text), MSG_DONTWAIT, (struct sockaddr *)&next.from,
+				     &next.from_length);
+
+		if (n < 0)
+			break;
+		if (next.from_length <= offsetof(struct sockaddr_un, sun_path) || !read_nonce(text, (size_t)n, next.nonce))
+			continue;
+		*request = next;
+		found = true;
+	}
+	return found;
+}
+
+static void answer(int requests, const struct request *request, const struct boot *boot, const struct report *r)
+{
+	char text[640];
+	int n = snprintf(text, sizeof(text), "reply %s\n", request->nonce);
+	int length = format_report(text + n, sizeof(text) - (size_t)n, boot, r);
+
+	if (length > 0)
+		sendto(requests, text, (size_t)(n + length), MSG_DONTWAIT | MSG_NOSIGNAL,
+		       (const struct sockaddr *)&request->from, request->from_length);
+}
+
+static int start_reporter(int wdt, int proc, int requests, const struct boot *boot)
 {
 	int queue[2];
 	pid_t pid;
@@ -418,6 +496,8 @@ static int start_reporter(int wdt, int proc, const struct boot *boot)
 	if (pid == 0) {
 		close(wdt);
 		close(queue[1]);
+		if (requests >= 0)
+			close(requests);
 		prctl(PR_SET_NAME, "opendot-report");
 		report_until_closed(queue[0], proc, boot);
 		_exit(0);
@@ -446,7 +526,7 @@ static bool keep_alive(int wdt, struct report *report)
 int main(void)
 {
 	int timeout = TIMEOUT_SECONDS;
-	int wdt, proc, sys, null, reports = -1;
+	int wdt, proc, sys, null, reports = -1, requests = -1;
 	const char *last = "";
 	long last_alive = 0, net_since = -1, net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
@@ -516,12 +596,18 @@ int main(void)
 		say("trial boot: needs a remote confirmation within %d s", TRIAL_DEADLINE_SECONDS);
 	else
 		say("committed boot");
-	if (identified)
-		reports = start_reporter(wdt, proc, &boot);
+	if (identified) {
+		requests = listen_for_requests();
+		if (requests < 0)
+			say("cannot answer a commit in this boot: errno %d", errno);
+		reports = start_reporter(wdt, proc, requests, &boot);
+	}
 	if (reports < 0)
 		say("no supervisor report in this boot, so nothing can be committed");
 
 	for (;;) {
+		struct request request;
+		bool asked = take_request(requests, &request);
 		long long checked = uptime_centis();
 		long now = (long)(checked / 100);
 		const char *problem = alive(proc);
@@ -595,10 +681,12 @@ int main(void)
 		report.network = net;
 		report.feed = feed;
 		if (reports >= 0 && write(reports, &report, sizeof(report)) < 0 && errno == EPIPE) {
-			say("the supervisor report ended, so nothing can be committed in this boot");
+			say("the supervisor report ended, so nothing can be committed once the last one is old");
 			close(reports);
 			reports = -1;
 		}
+		if (asked)
+			answer(requests, &request, &boot, &report);
 		if (feed && net_lost_since >= 0 && now - net_lost_since >= NET_LOST_SECONDS) {
 			say("network lost for %d s, rebooting once", NET_LOST_SECONDS);
 			sync();

@@ -10,8 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +28,7 @@ int __real_open(const char *path, int flags, ...);
 int __real_ioctl(int fd, unsigned long request, ...);
 int __real_fstatat(int dir, const char *path, struct stat *st, int flags);
 pid_t __real_fork(void);
+int __real_bind(int fd, const struct sockaddr *address, socklen_t length);
 
 static void set(const char *line)
 {
@@ -102,6 +106,18 @@ int __wrap_fstatat(int dir, const char *path, struct stat *st, int flags)
 	clock_cs += delay_confirm_cs;
 	delay_confirm_cs = 0;
 	return __real_fstatat(dir, path, st, flags);
+}
+
+int __wrap_bind(int fd, const struct sockaddr *address, socklen_t length)
+{
+	struct sockaddr_un renamed = { .sun_family = AF_UNIX };
+	const char *name = getenv("OD_SOCKET");
+
+	if (length != offsetof(struct sockaddr_un, sun_path) + sizeof("opendot/supervisor") ||
+	    memcmp(((const struct sockaddr_un *)address)->sun_path, "\0opendot/supervisor", sizeof("opendot/supervisor")) != 0)
+		_exit(99);
+	memcpy(renamed.sun_path + 1, name, strlen(name));
+	return __real_bind(fd, (struct sockaddr *)&renamed, offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
 }
 
 int __wrap_clock_gettime(clockid_t id, struct timespec *ts)

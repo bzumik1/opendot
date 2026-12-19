@@ -22,8 +22,8 @@ use bootctl::store::{IoError, RecordStore};
 use bootctl::txn::{self, CommitReport, OperatorApproval, Proof, Refusal, TxnError};
 use bootctl::uboot::Key;
 use common::{
-    Content, Device, SimStore, boot_id, build, chosen, confirm_by_hand, controller_key, device_key,
-    health, identity, info, record, running_as, stage1, uuid,
+    Content, Device, HealthyLink, SimStore, boot_id, build, chosen, confirm_by_hand,
+    controller_key, device_key, health, identity, info, record, running_as, stage1, uuid,
 };
 
 fn scratch(name: &str) -> PathBuf {
@@ -266,10 +266,11 @@ impl Unit {
     ) -> Result<CommitReport, TxnError> {
         let running = self.running();
         let proof = Proof {
-            health: health(&running),
+            health: health(&running, now),
             remote,
         };
-        txn::commit_trial(&mut self.dev.store, &running, &proof, now, 0)
+        let mut link = HealthyLink::new(&running, now);
+        txn::commit_trial(&mut self.dev.store, &running, &proof, &mut link, 0)
     }
 
     fn files(&self) -> [Vec<u8>; 2] {
@@ -823,14 +824,22 @@ fn a_committed_build_that_falls_back_counts_as_failed() {
     let remote = unit.confirmer.accept(&c, now).unwrap();
     let running = unit.running();
     let proof = Proof {
-        health: health(&running),
+        health: health(&running, now),
         remote,
     };
     let approval = OperatorApproval {
         boot_id: *running.boot_id(),
     };
-    let report =
-        txn::adopt_running(&mut unit.dev.store, &running, &approval, &proof, now, 0).unwrap();
+    let mut link = HealthyLink::new(&running, now);
+    let report = txn::adopt_running(
+        &mut unit.dev.store,
+        &running,
+        &approval,
+        &proof,
+        &mut link,
+        0,
+    )
+    .unwrap();
     assert_eq!(report.record.active, Slot::A);
 }
 

@@ -4,10 +4,11 @@ pub mod board;
 pub mod oracle;
 pub mod updater;
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::{BootInfo, BootReason};
-use bootctl::confirm::{Confirmer, STATEMENT_BYTES, SigningKey};
+use bootctl::confirm::{Confirmer, RemoteConfirmation, STATEMENT_BYTES, SigningKey};
 use bootctl::identity::{BootId, BuildIdentity, RunningSystem, Sha256, SystemId};
 use bootctl::mem::MemStore;
 use bootctl::record::{self, BuildId, FLAG_FALLBACK_ALLOWED, Record};
@@ -15,7 +16,7 @@ use bootctl::seq;
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
-use bootctl::supervisor::SupervisorReport;
+use bootctl::supervisor::{Moment, SupervisorCheck, SupervisorLink, SupervisorReport};
 use bootctl::txn::{
     self, CommitReport, ImageEvidence, LocalHealth, OperatorApproval, Proof, TrialRequest, TxnError,
 };
@@ -200,32 +201,73 @@ pub fn supervisor_text(running: &RunningSystem) -> String {
     )
 }
 
-pub fn health_from(supervisor: &str) -> LocalHealth {
+pub fn health_from(supervisor: &str, now: Instant) -> LocalHealth {
     LocalHealth {
-        supervisor: SupervisorReport::from_parts(supervisor, "201.00 1.00\n", far_future())
-            .unwrap(),
+        supervisor: SupervisorReport::from_parts(supervisor, "201.00 1.00\n", now).unwrap(),
         boot_completed: true,
         agent: true,
     }
 }
 
-pub fn health(running: &RunningSystem) -> LocalHealth {
-    health_from(&supervisor_text(running))
+pub fn health(running: &RunningSystem, now: Instant) -> LocalHealth {
+    health_from(&supervisor_text(running), now)
 }
 
-fn far_future() -> Instant {
-    Instant::now() + Duration::from_secs(3600)
+pub fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
 }
 
-pub fn proof_of(running: &RunningSystem) -> Proof {
-    let now = far_future();
+pub struct HealthyLink {
+    text: String,
+    now: Instant,
+    asked: Option<String>,
+}
+
+impl HealthyLink {
+    pub fn new(running: &RunningSystem, now: Instant) -> HealthyLink {
+        HealthyLink {
+            text: supervisor_text(running)
+                .replace("checked 200.00", "checked 201.00")
+                .replace("fed 200.01", "fed 201.00"),
+            now,
+            asked: None,
+        }
+    }
+}
+
+impl SupervisorLink for HealthyLink {
+    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
+        Ok(Moment {
+            monotonic: self.now,
+            uptime: Duration::from_secs(201),
+        })
+    }
+
+    fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+        self.asked = Some(request.to_owned());
+        Ok(())
+    }
+
+    fn answer(&mut self, _timeout: Duration) -> Result<String, SupervisorCheck> {
+        let request = self.asked.as_ref().ok_or(SupervisorCheck::NoReply)?;
+        let (_, nonce) = request.split_once(' ').unwrap();
+        Ok(format!("reply {nonce}\n{}", self.text))
+    }
+}
+
+pub fn remote_at(running: &RunningSystem, now: Instant) -> RemoteConfirmation {
     let mut confirmer = Confirmer::new(device_key(1), controller_key().verifying_key());
     let record = Snapshot::load(&mut MemStore::erased());
     let statement = confirmer.statement(running, &record, [7; 32], now).unwrap();
     let confirmation = confirm_by_hand(&controller_key(), &statement);
+    confirmer.accept(&confirmation, now).unwrap()
+}
+
+pub fn proof_of(running: &RunningSystem) -> Proof {
     Proof {
-        health: health(running),
-        remote: confirmer.accept(&confirmation, now).unwrap(),
+        health: health(running, epoch()),
+        remote: remote_at(running, epoch()),
     }
 }
 
@@ -242,7 +284,8 @@ pub fn commit_trial(
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let running = running(boot, id, build);
-    txn::commit_trial(store, &running, proof, Instant::now(), commit_time)
+    let mut link = HealthyLink::new(&running, epoch());
+    txn::commit_trial(store, &running, proof, &mut link, commit_time)
 }
 
 pub fn adopt_running(
@@ -255,14 +298,8 @@ pub fn adopt_running(
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let running = running(boot, id, build);
-    txn::adopt_running(
-        store,
-        &running,
-        approval,
-        proof,
-        Instant::now(),
-        commit_time,
-    )
+    let mut link = HealthyLink::new(&running, epoch());
+    txn::adopt_running(store, &running, approval, proof, &mut link, commit_time)
 }
 
 pub fn recreate(
@@ -274,7 +311,8 @@ pub fn recreate(
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let running = running(boot, id, build);
-    txn::recreate(store, &running, proof, Instant::now(), commit_time)
+    let mut link = HealthyLink::new(&running, epoch());
+    txn::recreate(store, &running, proof, &mut link, commit_time)
 }
 
 pub fn record(seq: u32, active: Slot, builds: [BuildId; 2]) -> Record {
