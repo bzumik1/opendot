@@ -169,9 +169,11 @@ No health value is fixed in the code. In a trial boot the device starts the supe
 | `keepalive-errno` | `0`, an errno | the answer of the watchdog driver |
 | `supervisor` | `running`, `stalled` | a stalled one gets no more rounds, so its report ages |
 | `reachable` | `20`, seconds of uptime, `never` | when `R` (`/run/opendot/reachable`) is created; only while link, address and `sshd` are there |
-| `boot-completed` | `yes`, `no` | a plain value of `LocalHealth` |
-| `agent` | `yes`, `no`, or the second of uptime from which it is up | the other plain value; a number delays the commit to an exact time |
+| `boot-completed` | `yes`, `no` | required at entry and again after live consent |
+| `agent` | `yes`, `no`, or the second of uptime from which it is up | checked at both points against the current simulated uptime |
 | `speed` | `100`, 1 to 1000 | simulated seconds per real second |
+
+Immediately after the live reply the simulator rereads `conditions` and looks up the running FIT in `behaviours`. The boot must still be complete, the agent must be up and the build must still be marked good. Missing or unreadable evidence prevents the first record write. The controller can retry with a fresh confirmation during the same trial.
 
 The simulated clock stops at every supervisor round (5 s), so a busy host slows a trial down and does not skip a check. The confirmation, the report, the live question and the commit use the same simulated time as the C code, so their limits (60 s, 8 s, 840 s) are measured on one clock. Two things are simplified: reading and writing the record takes no simulated time, and an answer arrives in the simulated second of its round. A trial ends only when the supervisor calls `reboot` or when the last accepted keepalive is 30 s old.
 

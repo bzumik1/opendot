@@ -100,6 +100,12 @@ impl Link {
     }
 }
 
+impl txn::CommitLink for Link {
+    fn check_local(&mut self, _: &RunningSystem) -> Result<(), txn::HealthCheck> {
+        Ok(())
+    }
+}
+
 impl SupervisorLink for Link {
     fn now(&mut self) -> Result<Moment, SupervisorCheck> {
         let uptime = self.board.uptime();

@@ -217,7 +217,7 @@ impl SupervisorReport {
         let since = now
             .checked_duration_since(self.read_at)
             .ok_or(SupervisorCheck::ClockWentBack)?;
-        Ok(self.age + since)
+        self.age.checked_add(since).ok_or(SupervisorCheck::Stale)
     }
 
     pub(crate) fn check_health(
@@ -255,7 +255,7 @@ impl SupervisorReport {
 
 pub(crate) fn live_report(
     link: &mut dyn SupervisorLink,
-) -> Result<(SupervisorReport, Moment), SupervisorCheck> {
+) -> Result<(SupervisorReport, Moment, Moment), SupervisorCheck> {
     exchange(link, "check")
 }
 
@@ -263,7 +263,7 @@ pub(crate) fn settle(
     link: &mut dyn SupervisorLink,
     boot_id: &BootId,
 ) -> Result<(), SupervisorCheck> {
-    let (report, _) = exchange(link, "committed")?;
+    let (report, _, _) = exchange(link, "committed")?;
     let settled = report.boot_id == *boot_id && report.committed.is_some();
     refuse_unless(settled, SupervisorCheck::NotSettled)
 }
@@ -271,7 +271,7 @@ pub(crate) fn settle(
 fn exchange(
     link: &mut dyn SupervisorLink,
     request: &str,
-) -> Result<(SupervisorReport, Moment), SupervisorCheck> {
+) -> Result<(SupervisorReport, Moment, Moment), SupervisorCheck> {
     use SupervisorCheck as C;
     let nonce = hex(&fresh_nonce().map_err(|_| C::NoRandomness)?);
     let sent = link.now()?;
@@ -287,7 +287,7 @@ fn exchange(
     let report =
         SupervisorReport::at(text, now.uptime, now.monotonic).map_err(|_| C::MalformedReply)?;
     refuse_unless(report.checked >= sent.uptime, C::OldReply)?;
-    Ok((report, now))
+    Ok((report, sent, now))
 }
 
 fn refuse_unless(ok: bool, check: SupervisorCheck) -> Result<(), SupervisorCheck> {

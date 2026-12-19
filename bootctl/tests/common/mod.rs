@@ -257,6 +257,12 @@ impl HealthyLink {
     }
 }
 
+impl txn::CommitLink for HealthyLink {
+    fn check_local(&mut self, _: &RunningSystem) -> Result<(), txn::HealthCheck> {
+        Ok(())
+    }
+}
+
 impl SupervisorLink for HealthyLink {
     fn now(&mut self) -> Result<Moment, SupervisorCheck> {
         Ok(Moment {

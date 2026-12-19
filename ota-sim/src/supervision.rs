@@ -6,10 +6,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bootctl::SupervisorSocket;
-use bootctl::identity::hex;
+use bootctl::identity::{BuildIdentity, RunningSystem, hex};
 use bootctl::supervisor::{
     Moment, SupervisorCheck, SupervisorError, SupervisorLink, SupervisorReport,
 };
+use bootctl::txn::{CommitLink, HealthCheck};
 
 use crate::conditions::{self, Conditions};
 use crate::faults::{Loss, loss};
@@ -268,6 +269,22 @@ impl Link<'_> {
     }
 }
 
+impl CommitLink for Link<'_> {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck> {
+        let uptime = self.supervision.moment().uptime.as_secs();
+        check_local(self.home, running.build(), uptime)
+    }
+}
+
+fn check_local(home: &Path, build: &BuildIdentity, uptime: u64) -> Result<(), HealthCheck> {
+    match crate::device::local_status(home, build, uptime) {
+        Ok((true, true)) => Ok(()),
+        Ok((false, _)) => Err(HealthCheck::BootCompleted),
+        Ok((true, false)) => Err(HealthCheck::Agent),
+        Err(_) => Err(HealthCheck::Unavailable),
+    }
+}
+
 impl SupervisorLink for Link<'_> {
     fn now(&mut self) -> Result<Moment, SupervisorCheck> {
         Ok(self.supervision.moment())
@@ -300,5 +317,56 @@ impl Drop for Supervision {
         self.commands = None;
         let _ended = io::copy(&mut self.rounds, &mut io::sink());
         let _removed = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bootctl::identity::SystemId;
+
+    #[test]
+    fn the_final_probe_reads_current_conditions_and_the_running_build() {
+        let home = std::env::temp_dir().join(format!("ota-probe-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let build = BuildIdentity {
+            fit_sha256: [3; 32],
+            system: SystemId {
+                bytes: 4096,
+                sha256: [4; 32],
+            },
+        };
+        let probe = |at| check_local(&home, &build, at);
+        let behaviours = home.join("behaviours");
+        let set = |state: &str| {
+            fs::write(
+                &behaviours,
+                format!(
+                    "{} good\n{} {state}\n",
+                    hex(&[2; 32]),
+                    hex(&build.fit_sha256)
+                ),
+            )
+            .unwrap();
+        };
+        conditions::create(&home).unwrap();
+        set("good");
+        assert_eq!(probe(20), Ok(()));
+        conditions::change(&home, &[("boot-completed", "no")]).unwrap();
+        assert_eq!(probe(21), Err(HealthCheck::BootCompleted));
+        conditions::change(&home, &[("boot-completed", "yes"), ("agent", "25")]).unwrap();
+        assert_eq!(probe(24), Err(HealthCheck::Agent));
+        assert_eq!(probe(25), Ok(()));
+        for state in ["crashing", "unhealthy"] {
+            set(state);
+            assert_eq!(probe(26), Err(HealthCheck::Agent));
+        }
+        fs::remove_file(&behaviours).unwrap();
+        assert_eq!(probe(27), Err(HealthCheck::Unavailable));
+        set("good");
+        assert_eq!(probe(28), Ok(()));
+        fs::write(conditions::path(&home), "agent yes\n").unwrap();
+        assert_eq!(probe(29), Err(HealthCheck::Unavailable));
+        fs::remove_dir_all(home).unwrap();
     }
 }

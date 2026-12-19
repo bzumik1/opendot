@@ -181,6 +181,17 @@ fn behaviour(dir: &Path, build: &BuildIdentity) -> Result<Behaviour, Failure> {
         .ok_or("no behaviour")?)
 }
 
+pub(crate) fn local_status(
+    dir: &Path,
+    build: &BuildIdentity,
+    uptime: u64,
+) -> Result<(bool, bool), Failure> {
+    let conditions = conditions::load(dir)?;
+    let good = behaviour(dir, build)? == Behaviour::Good;
+    let agent = good && conditions.agent.is_some_and(|at| uptime >= u64::from(at));
+    Ok((conditions.boot_completed, agent))
+}
+
 fn refused(e: &TxnError) -> String {
     plain(&format!("{e:?}"))
 }
@@ -584,17 +595,16 @@ impl Device {
         if self.commit_tried {
             return Err("commit-already-tried".into());
         }
-        let conditions = conditions::load(&self.dir)?;
-        let good = behaviour(&self.dir, &self.build)? == Behaviour::Good;
         let running = self.running()?;
         let home = self.dir.clone();
         let supervision = self.supervision.as_ref().ok_or("no-supervisor")?;
         let uptime = supervision.moment().uptime.as_secs();
+        let (boot_completed, agent) = local_status(&home, running.build(), uptime)?;
         let proof = Proof {
             health: LocalHealth {
                 supervisor: supervision.read().map_err(|e| plain(&format!("{e:?}")))?,
-                boot_completed: conditions.boot_completed,
-                agent: good && conditions.agent.is_some_and(|at| uptime >= u64::from(at)),
+                boot_completed,
+                agent,
             },
             remote,
         };

@@ -11,7 +11,7 @@ use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
 use crate::store::{IoError, RecordStore};
 use crate::supervisor::{
-    Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
+    LIVE_TIMEOUT, Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
 };
 
 const NO_BUILD_ID: BuildId = [0; 8];
@@ -28,6 +28,11 @@ pub enum ImageCheck {
 pub enum HealthCheck {
     BootCompleted,
     Agent,
+    Unavailable,
+}
+
+pub trait CommitLink: SupervisorLink {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,12 +253,30 @@ impl Proof {
     fn check_live(
         &self,
         running: &RunningSystem,
-        link: &mut dyn SupervisorLink,
+        link: &mut dyn CommitLink,
         began: &Moment,
     ) -> Result<(), Refusal> {
-        let (report, now) = live_report(link)?;
-        self.check_remote(running, began.monotonic + now.elapsed_since(began)?)?;
-        self.health.check(&report, running, now.monotonic)
+        let (report, sent, answered) = live_report(link)?;
+        let reading = sent.elapsed_since(began)?;
+        let waiting = answered.elapsed_since(&sent)?;
+        link.check_local(running).map_err(Refusal::Unhealthy)?;
+        let probing = link.now()?.elapsed_since(&answered)?;
+        let remote_at = began
+            .monotonic
+            .checked_add(reading)
+            .and_then(|at| at.checked_add(waiting))
+            .and_then(|at| at.checked_add(probing))
+            .ok_or(Refusal::ConfirmationExpired)?;
+        self.check_remote(running, remote_at)?;
+        let report_at = answered
+            .monotonic
+            .checked_add(probing)
+            .ok_or(SupervisorCheck::Stale)?;
+        self.health.check(&report, running, report_at)?;
+        if probing > LIVE_TIMEOUT - waiting {
+            return Err(SupervisorCheck::LateReply.into());
+        }
+        Ok(())
     }
 }
 
@@ -557,7 +580,7 @@ pub fn commit_trial(
     store: &mut dyn RecordStore,
     running: &RunningSystem,
     proof: &Proof,
-    link: &mut dyn SupervisorLink,
+    link: &mut dyn CommitLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();
@@ -627,7 +650,7 @@ pub fn adopt_running(
     running: &RunningSystem,
     approval: &OperatorApproval,
     proof: &Proof,
-    link: &mut dyn SupervisorLink,
+    link: &mut dyn CommitLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();
@@ -675,7 +698,7 @@ pub fn recreate(
     store: &mut dyn RecordStore,
     running: &RunningSystem,
     proof: &Proof,
-    link: &mut dyn SupervisorLink,
+    link: &mut dyn CommitLink,
     commit_time: u64,
 ) -> Result<CommitReport, TxnError> {
     let boot = running.boot();

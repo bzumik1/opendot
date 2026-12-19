@@ -463,7 +463,11 @@ fn the_caller_cannot_pass_a_moment_before_its_own_report() {
 #[test]
 fn local_health_lost_during_the_supervisor_wait_refuses_until_it_returns() {
     for kind in Kind::ALL {
-        for check in [HealthCheck::BootCompleted, HealthCheck::Agent] {
+        for check in [
+            HealthCheck::BootCompleted,
+            HealthCheck::Agent,
+            HealthCheck::Unavailable,
+        ] {
             let scene = Scene::healthy(kind, &format!("local-{check:?}"));
             let proof = scene.proof();
             assert!(proof.health.boot_completed && proof.health.agent);
@@ -504,26 +508,30 @@ fn a_slow_local_probe_cannot_commit_a_trial_after_840_s() {
 }
 
 #[test]
-fn a_live_report_older_than_15_s_after_the_local_probe_is_stale() {
+fn the_local_probe_counts_towards_live_consent_and_report_age() {
     for kind in Kind::ALL {
-        for (name, end, suspends, in_time) in [
-            ("15s", 12_000, 0, true),
-            ("16s", 12_100, 0, false),
-            ("16s-suspended", 12_100, 16, false),
+        for (name, end, suspends, refusal) in [
+            ("8s", 10_800, 0, None),
+            ("late", 10_801, 0, Some(SupervisorCheck::LateReply)),
+            (
+                "late-suspended",
+                10_801,
+                3,
+                Some(SupervisorCheck::LateReply),
+            ),
+            ("15s", 12_000, 0, Some(SupervisorCheck::LateReply)),
+            ("16s", 12_100, 0, Some(SupervisorCheck::Stale)),
+            ("16s-suspended", 12_100, 16, Some(SupervisorCheck::Stale)),
         ] {
             let scene = Scene::healthy(kind, &format!("probe-stale-{name}"));
             let proof = scene.proof();
             scene.probe_ends.set(Some(end));
             scene.probe_suspends.set(Duration::from_secs(suspends));
             let result = scene.run(&proof, |_| {}, || scene.round(Round::at(10_500)));
-            if in_time {
-                result.unwrap();
+            if let Some(reason) = refusal {
+                assert_eq!(supervisor_check(result), reason, "{kind:?} {name}");
             } else {
-                assert_eq!(
-                    supervisor_check(result),
-                    SupervisorCheck::Stale,
-                    "{kind:?} {name}"
-                );
+                result.unwrap();
             }
         }
     }
@@ -540,12 +548,12 @@ fn a_signature_that_expires_during_the_local_probe_is_refused() {
                 &proof,
                 |n| {
                     if n == 1 {
-                        for step in 1..=9 {
+                        for step in 1..=11 {
                             scene.round(Round::at(10_000 + step * 500));
                         }
                     }
                 },
-                || scene.round(Round::at(15_000)),
+                || scene.round(Round::at(15_900)),
             );
             if in_time {
                 result.unwrap();
