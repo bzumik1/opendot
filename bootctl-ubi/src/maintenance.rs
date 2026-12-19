@@ -20,7 +20,11 @@ pub struct TimeSample {
     pub uptime: Duration,
 }
 
-fn time(sample: Option<TimeSample>, boot_id: &BootId, uptime: Duration) -> io::Result<Duration> {
+pub fn project_time(
+    sample: Option<TimeSample>,
+    boot_id: &BootId,
+    uptime: Duration,
+) -> io::Result<Duration> {
     let sample = sample.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotConnected, "maintenance time unavailable")
     })?;
@@ -101,7 +105,7 @@ pub fn poll<R: Read>(
     fits: [Fit; 2],
     open: impl FnOnce() -> io::Result<[R; 2]>,
 ) -> io::Result<bool> {
-    let now = time(sample, running.boot_id(), uptime)?;
+    let now = project_time(sample, running.boot_id(), uptime)?;
     let mut store = UbiStore::open().map_err(|error| match error {
         UbiError::Busy => io::ErrorKind::WouldBlock.into(),
         other => io::Error::other(other),
@@ -142,7 +146,7 @@ mod tests {
             epoch_seconds: EARLIEST,
             uptime: start,
         };
-        let now = |s, at| time(s, &sample.boot_id, at);
+        let now = |s, at| project_time(s, &sample.boot_id, at);
         assert_eq!(
             now(None, start).unwrap_err().kind(),
             io::ErrorKind::NotConnected

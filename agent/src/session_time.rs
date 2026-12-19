@@ -138,6 +138,33 @@ impl Clock {
         }
     }
 
+    #[cfg(test)]
+    pub fn maintenance_sample(
+        &self,
+        boot_id: [u8; 16],
+        uptime: impl FnOnce() -> Duration,
+        cancel: &AtomicBool,
+    ) -> Result<bootctl_ubi::maintenance::TimeSample, Missing> {
+        let sample = self.sample(cancel)?;
+        let uptime = uptime();
+        let epoch_seconds = sample
+            .now()
+            .as_secs()
+            .try_into()
+            .map_err(|_| Missing::Invalid)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Missing::Cancelled);
+        }
+        if self.lock().closed {
+            return Err(Missing::Unanswered);
+        }
+        Ok(bootctl_ubi::maintenance::TimeSample {
+            boot_id,
+            epoch_seconds,
+            uptime,
+        })
+    }
+
     pub fn take_request(&self) -> bool {
         let mut state = self.lock();
         let wanted = matches!(state.phase, Phase::Wanted);

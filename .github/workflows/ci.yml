@@ -166,5 +166,10 @@ jobs:
           python -I tools/ha-stop-check.py target/debug/opendot-agent
           pip install aioesphomeapi==46.30.0
           python -I tools/ha-voice-check.py target/debug/opendot-agent
+      - name: Check maintenance time over an encrypted subscription
+        run: |
+          cargo rustc --locked -p opendot-agent --profile test --bin opendot-agent --features announce-https --message-format=json-render-diagnostics -- --cfg opendot_maintenance > target/time-test.json
+          time_test=$(python -c 'import json, sys; [exe] = [j["executable"] for j in map(json.loads, sys.stdin) if j.get("executable")]; print(exe)' < target/time-test.json)
+          python -I tools/ha-maintenance-time-check.py "$time_test"
       - name: Network changes in a private network namespace
         run: sudo unshare --net python3 -I tools/sim-network-change.py target/debug/opendot-agent

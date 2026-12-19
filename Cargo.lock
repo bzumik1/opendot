@@ -424,6 +424,7 @@ dependencies = [
  "base64",
  "libc",
  "micprobe",
+ "opendot-bootctl-ubi",
  "opendot-peripherals",
  "rustls",
  "snow",
@@ -437,6 +438,15 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
+]
+
+[[package]]
+name = "opendot-bootctl-ubi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "opendot-bootctl",
+ "sha2",
 ]
 
 [[package]]

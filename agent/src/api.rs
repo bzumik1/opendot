@@ -140,6 +140,8 @@ pub struct Config {
     pub hello_timeout: Duration,
     pub handshake_timeout: Duration,
     pub write_timeout: Duration,
+    #[cfg(all(test, feature = "announce-https"))]
+    maintenance: Option<std::sync::mpsc::SyncSender<Arc<Clock>>>,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
@@ -162,6 +164,8 @@ impl Config {
             hello_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(10),
+            #[cfg(all(test, feature = "announce-https"))]
+            maintenance: None,
             encryption: None,
             voice: None,
             sensors: None,
@@ -273,6 +277,8 @@ impl Drop for ClientSlot {
 
 #[cfg(feature = "announce-https")]
 struct Timekeeper {
+    #[cfg(test)]
+    maintenance: Option<std::sync::mpsc::SyncSender<Arc<Clock>>>,
     clock: Arc<Clock>,
     wake: UnixStream,
 }
@@ -526,7 +532,10 @@ impl<'a> Connection<'a> {
 
     #[cfg(feature = "announce-https")]
     fn keep_time(&mut self) -> io::Result<()> {
-        if self.noise.is_none() || self.config.player.is_none() {
+        let needed = self.config.player.is_some();
+        #[cfg(test)]
+        let needed = needed || self.config.maintenance.is_some();
+        if self.noise.is_none() || !needed {
             return Ok(());
         }
         let (clock, wake) = Clock::pair(session_time::PATIENCE)?;
@@ -537,7 +546,12 @@ impl<'a> Connection<'a> {
         if let Some(link) = &mut self.output {
             link.clock = Some(Arc::clone(&clock));
         }
-        self.time = Some(Timekeeper { clock, wake });
+        self.time = Some(Timekeeper {
+            clock,
+            wake,
+            #[cfg(test)]
+            maintenance: self.config.maintenance.clone(),
+        });
         Ok(())
     }
 
@@ -723,6 +737,12 @@ impl<'a> Connection<'a> {
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => {
+                #[cfg(all(test, feature = "announce-https"))]
+                if let Some(time) = &mut self.time
+                    && let Some(sender) = time.maintenance.take()
+                {
+                    let _ = sender.try_send(Arc::clone(&time.clock));
+                }
                 self.next_state = Some(Instant::now());
                 if let Some(link) = &mut self.sensors {
                     link.subscribe();
@@ -1385,6 +1405,157 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "announce-https")]
+    fn maintenance_dir() -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "opendot-clock-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(all(feature = "announce-https", opendot_maintenance))]
+    #[test]
+    #[ignore = "requires tools/ha-maintenance-time-check.py"]
+    fn maintenance_time_from_home_assistant() {
+        use std::{fs, io::Write, sync::atomic::AtomicBool};
+        let path = std::path::PathBuf::from(std::env::var_os("OPENDOT_LAB_TIME_KEY").unwrap());
+        let mac = Mac([2, 0, 0, 0, 0, 1]);
+        let mut config = Config::new(Identity::new(None, mac).unwrap(), Arc::new(|| Some(7)));
+        config.encryption = Some(Arc::new(
+            NoiseKey::load(&path, &config.identity.mac).unwrap(),
+        ));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, slots) = start_counted(config);
+        println!("LAB time port={}", addr.port());
+        io::stdout().flush().unwrap();
+        let clock = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .replace('-', "");
+        assert_eq!(id.len(), 32);
+        let boot = std::array::from_fn(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap());
+        let uptime = || {
+            Duration::from_secs_f64(
+                fs::read_to_string("/proc/uptime")
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+        };
+        let sample = clock
+            .maintenance_sample(boot, uptime, &AtomicBool::new(false))
+            .unwrap();
+        let now = bootctl_ubi::maintenance::project_time(Some(sample), &boot, uptime()).unwrap();
+        let dir = maintenance_dir();
+        assert!(bootctl_ubi::scrub::poll_saved(&dir, now, || Ok(())).unwrap());
+        assert!(!bootctl_ubi::scrub::poll_saved(&dir, now, || panic!("duplicate scan")).unwrap());
+        fs::remove_file(dir.join("weekly")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        println!("LAB time epoch={}", now.as_secs());
+        io::stdout().flush().unwrap();
+        wait_for_free_slots(&slots);
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn maintenance_needs_an_encrypted_subscription() {
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        config.maintenance = Some(tx);
+        let addr = start(config.clone());
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        assert!(rx.try_recv().is_err());
+        for _ in 0..2 {
+            client.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
+            client.expect(SENSOR_STATE_RESPONSE);
+        }
+        rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        config.encryption = None;
+        let mut plain = Client::connect(start(config));
+        plain.send(HELLO_REQUEST, &[]);
+        plain.expect(HELLO_RESPONSE);
+        plain.send(SUBSCRIBE_STATES_REQUEST, &[]);
+        plain.expect(SENSOR_STATE_RESPONSE);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn maintenance_reconnects_with_fresh_time_across_boots() {
+        use bootctl_ubi::{maintenance::project_time, scrub::poll_saved};
+        use session_time::Missing;
+        use std::{fs, sync::atomic::AtomicBool};
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, slots) = start_counted(config);
+        let connect = || {
+            let mut client = NoiseClient::connect(addr);
+            client.session();
+            (client, rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        };
+        let request = |clock: &Arc<Clock>, boot| {
+            let clock = Arc::clone(clock);
+            thread::spawn(move || {
+                clock.maintenance_sample(
+                    [boot; 16],
+                    || Duration::from_secs(10),
+                    &AtomicBool::new(false),
+                )
+            })
+        };
+        let answer = |client: &mut NoiseClient, clock: &Arc<Clock>, boot, epoch| {
+            let handle = request(clock, boot);
+            client.expect(session_time::REQUEST);
+            client.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(epoch),
+            );
+            handle.join().unwrap()
+        };
+        let (mut client, clock) = connect();
+        assert!(matches!(
+            answer(&mut client, &clock, 1, 0),
+            Err(Missing::Invalid)
+        ));
+        let epoch = 1_800_000_000;
+        let first = answer(&mut client, &clock, 1, epoch).unwrap();
+        let pending = request(&clock, 1);
+        client.expect(session_time::REQUEST);
+        drop(client);
+        wait_for_free_slots(&slots);
+        assert!(matches!(pending.join().unwrap(), Err(Missing::Unanswered)));
+        let (mut client, fresh) = connect();
+        assert!(matches!(
+            request(&clock, 2).join().unwrap(),
+            Err(Missing::Unanswered)
+        ));
+        let second = answer(&mut client, &fresh, 2, epoch + 604799).unwrap();
+        let dir = maintenance_dir();
+        let poll = |sample, boot, secs| {
+            let now = project_time(Some(sample), &[boot; 16], Duration::from_secs(secs))?;
+            poll_saved(&dir, now, || Ok(()))
+        };
+        assert!(poll(first, 1, 10).unwrap());
+        assert!(poll(first, 2, 10).is_err());
+        assert!(!poll(second, 2, 10).unwrap());
+        assert!(poll(second, 2, 11).unwrap());
+        fs::remove_file(dir.join("weekly")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn noise_session_reconnect_and_concurrency() {
         let (addr, slots) = start_counted(noise_config());

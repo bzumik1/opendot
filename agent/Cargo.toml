@@ -22,4 +22,7 @@ opendot-peripherals = { path = "../peripherals" }
 wake-word = { path = "../wake-word", optional = true }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_maintenance)'] }
+
+[dev-dependencies]
+opendot-bootctl-ubi = { path = "../bootctl-ubi" }

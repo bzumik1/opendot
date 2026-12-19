@@ -50,7 +50,7 @@ The replay below uses the version in the checkout. The original guest init hash 
 
 The current `maintenance::poll` takes a time sample and current uptime. The caller supplies the running system's boot ID, UTC seconds from a trusted source and the uptime when that sample arrived. The current and sample uptimes must use the same boot clock. The scheduler adds elapsed uptime to the UTC sample. It never sets the system clock. It rejects missing time, a different boot ID, pre-December 2026 time, uptime before the sample and overflow of the unsigned 32-bit epoch. The lower bound follows the [agent time policy](announcements.md). These checks precede any UBI reservation. After that, a saved checkpoint still rejects a clock that moved backwards.
 
-The guest **simulates** this input. The boot ID identifies the sample's lifetime. It cannot authenticate the time source or detect a plausible but incorrect forward jump. There is no connection from Home Assistant to this scheduler. A production caller must obtain a fresh trusted sample for the current boot and report unavailable time. Bare uptime and the board's unsynchronised wall clock are unsuitable.
+The guest **simulates** this input. The boot ID identifies the sample's lifetime. It cannot authenticate the time source or detect a plausible but incorrect forward jump. The installed agent has no connection from Home Assistant to this scheduler. A production caller must obtain a fresh trusted sample for the current boot and report unavailable time. Bare uptime and the board's unsynchronised wall clock are unsuitable.
 
 The directory lock introduced at `303c2bf` covers loading the schedule, scanning and saving. A second cooperating poll returns `WouldBlock` even if it would otherwise skip the scan. All file operations use the locked directory descriptor. Renaming that directory cannot redirect a pending save to its replacement. A later poll opens its path anew, so the owner must still protect the parent directory. The kernel releases the lock on process exit. Older binaries ignore advisory locks.
 
@@ -62,6 +62,30 @@ The directory lock introduced at `303c2bf` covers loading the schedule, scanning
 - The guest init SHA-256 was `a6e60883352b780f4cf34837800cbf637f3315138e208e82a642dd2fa11e1dbe`. The two groups `watch,scrub` and the separate `scrub` run each verified 176 relocations. The kernel stayed up during the simulated boot changes.
 
 CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction still uses the original revision for replay. CI does not run the NAND guest.
+
+## Time from an encrypted client in the lab
+
+The agent test build can request UTC from an ESPHome API client without configuring voice or playback. The client must complete the Noise handshake and subscribe to state updates. Only the first subscription on a connection exposes its clock to the test. The request runs on a separate thread. A disconnect ends a pending request, and the next connection supplies its own clock.
+
+The ARM64 test executable ran under QEMU user emulation with only loopback available. In three runs, aioesphomeapi 46.30.0 from the Home Assistant 2026.12.2 container answered the request. The test paired UTC with the Linux boot ID and uptime visible to the process, used the same time projection as the UBI scheduler and saved a checkpoint in a private temporary directory. The first poll ran an empty scan and an immediate repeat skipped it. The client checked UTC within one second of the exchange, disconnected cleanly and checked that the temporary key never appeared in the output.
+
+Separate host and ARM64 tests rejected plaintext, a zero epoch, a closed connection and a sample from another boot. A fresh encrypted response after a simulated restart placed the next poll one second before the weekly deadline. The scheduler ran the scan after exactly one more second.
+
+The client library answered automatically. This does not establish that the client clock is trustworthy. The test did not run Home Assistant Core, reboot the kernel, read either FIT or access NAND. The agent depends on the UBI library only for tests. Neither ARM64 release profile includes that library or enables maintenance. Selecting a trusted source, handling clock jumps and enabling a service remain open.
+
+### Replay on a Linux host
+
+Use the Python environment for the Home Assistant API checks with aioesphomeapi 46.30.0 and the default Cargo target directory. The separate configuration flag enables the external test only.
+
+```sh
+set -eu
+mkdir -p target
+cargo rustc --locked -p opendot-agent --profile test --bin opendot-agent --features announce-https --message-format=json-render-diagnostics -- --cfg opendot_maintenance > target/time-test.json
+time_test=$(python -c 'import json, sys; [exe] = [j["executable"] for j in map(json.loads, sys.stdin) if j.get("executable")]; print(exe)' < target/time-test.json)
+python -I tools/ha-maintenance-time-check.py "$time_test"
+```
+
+For ARM64 add `--target aarch64-unknown-linux-musl` to the Cargo command with the image cross compiler configured and pass `--runner qemu-aarch64` to the Python script.
 
 ## Replay
 
