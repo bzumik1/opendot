@@ -96,12 +96,12 @@ Ed25519 (`ed25519-dalek`, strict verification) and nonces from the kernel (`getr
 | statement | device to controller | 192 + a 64-byte signature by the device |
 | confirmation | controller to device | 64, a signature by the controller over the same 192 bytes |
 
-The statement has fixed offsets, integers little-endian: device public key 32, controller nonce 32, device nonce 32, `boot_id` 16, slot 1, boot reason 1, fail count 1, committed 1, record `seq` 4, SquashFS length 4, FIT SHA-256 32, SquashFS SHA-256 32, zero 4. The two signatures start with different contexts (`opendot device statement 1\0`, `opendot trial confirmation 1\0`), so neither passes for the other.
+The statement has fixed offsets, integers little-endian: device public key 32, controller nonce 32, device nonce 32, `boot_id` 16, slot 1, boot reason 1, fail count 1, standing 1, record `seq` 4, SquashFS length 4, FIT SHA-256 32, SquashFS SHA-256 32, zero 4. The two signatures start with different contexts (`opendot device statement 1\0`, `opendot trial confirmation 1\0`), so neither passes for the other.
 
 - The confirmation names every item because it signs all of them, and the device parses nothing from the network: it checks one signature against the statement it holds in memory.
 - A statement is valid for 60 s on the monotonic clock, for one confirmation. A new query replaces it. A wrong signature does not consume it, so garbage cannot block a real confirmation; a flood of queries can, which costs the trial and never commits it.
 - It is held only in the updater's memory. A restarted updater has no pending statement, and a restarted device has another `boot_id`.
-- `committed` tells the controller that the record already names the running slot. It is information, not a condition for anything on the device.
+- `standing` says what the two copies of the record say about the running slot: `Committed` (1) only when both copies were read, are valid and identical and name it; `OtherSlot` (0) when both are identical and name the other slot; `Undecided` (2) for everything else, such as one unreadable copy or two different ones. Any other value does not parse. It is information for the controller, not a condition for anything on the device.
 - The transport needs no secrecy or integrity of its own.
 
 ## The controller and failed builds
@@ -113,11 +113,24 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 | The device reports | Answer |
 |---|---|
 | the ordered slot, `seq` and build, reason `trial`, a new `boot_id` | the confirmation |
-| the ordered slot and build after a new `boot_id`, with the record already naming that slot | `Committed`, attempt closed |
+| the ordered slot and build after a new `boot_id`, standing `Committed` | `Committed`, attempt closed |
+| the ordered slot and build, or the old slot, after a new `boot_id`, standing `Undecided` | `Undecided`: no confirmation, the attempt stays open |
+| the old slot while both copies name the ordered one, reason other than `fallback` and `both-failing` | `CommittedNotRunning`: the attempt stays open, and an orderly reboot boots the committed slot |
 | the ordered slot and build, but another `seq` or reason | refused, the attempt stays open |
 | still the boot it started from | `NotYet` |
-| another boot on the old slot, or another build in the new one (a wrong FIT and system pair) | `Failed`, attempt closed |
+| another boot on the old slot while both copies name the old slot, or a `fallback` or `both-failing` boot there with a decided record, or another build in the ordered slot (a wrong FIT and system pair) | `Failed`, attempt closed |
 | after `Committed`: `fallback` or `both-failing` on the other slot | the build counts as failed after all |
+
+**An unclear commit.** The commit writes one copy, checks it, writes the other and reads both again. Whoever did not get its answer knows nothing, so neither side concludes anything from the silence, and neither repeats the commit or the trial. The next signed statement decides:
+
+| The commit stopped | What the copies hold | After `repair` in the next boot |
+|---|---|---|
+| before the first copy is valid | old and old, or old and invalid | the old record: the old slot runs, `Failed` |
+| after the first copy | old and new | the new record in both: the new slot runs, `Committed` |
+| after both copies, before the answer | new and new | nothing to repair: `Committed` |
+| a copy cannot be read | one known copy | `Undecided` until both can be read, or until `repair` has written them |
+
+A device whose commit returned an uncertain error must run `repair` before it states anything else. When the failed write has made the volume read-only, that is possible only in the next boot. If neither U-Boot nor Linux can read the only new copy in that boot, the old record is the newest one there is: `repair` restores it and the trial counts as failed. The old slot is then the active one, which is safe, but the confirmed build is not.
 
 **A failed build is not repeated by itself.** It stays refused, across restarts of the controller, until an operator calls `allow_retry` for exactly that build. `abandon` closes an attempt whose device stays silent, as failed. The reason is not known to the controller, so an outage of the network during the trial, or a power cut between `begin` and the trial, also needs the operator. A fixed kernel over the same SquashFS is a new build and is allowed; so is a rebuild of the same source that comes out with other bytes, which the ledger cannot recognise.
 
@@ -197,6 +210,7 @@ The fault set, each injected at one store operation: a power cut before a change
 | restart | of the device, the updater and the controller: no earlier confirmation is accepted |
 | expiry and replay | at the controller, at `accept` and at the commit; a second use of a statement, nonce or confirmation |
 | network loss | no link, or a lost or cut statement or confirmation: the record files do not change and the device returns to the old slot; a link that comes back in time is enough |
+| unclear commit | one new copy, with either slot running; both copies with the last reading or the answer lost; nothing written; an unreadable copy. `Committed` comes only with two identical copies, `Failed` only with a decided record |
 | missing data | each `/chosen` property, `fit-sha256` of wrong size or zero, each line of the stage 1 file, another boot's or slot's file |
 | failed builds | refused on the same and another device, after a restart of the controller, until `allow_retry`; a late fallback; a damaged, missing or locked ledger |
 | latch | the marker alone commits nothing, a commit does not create it |
@@ -307,7 +321,7 @@ cargo clippy -p opendot-bootctl --all-targets -- -D warnings
 cargo test -p opendot-bootctl
 ```
 
-They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 85 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
+They need Rust (`File::try_lock` is in std since 1.89) and a C compiler; no device, no root, no network. The 111 tests take about 3.5 minutes on one core at low priority; the simulations sign and verify a confirmation for each commit, so the workspace optimises `curve25519-dalek` in the development profile too. The files live in Cargo's target directory.
 
 `tests/supervisor.rs` compiles the real `opendot-watchdogd.c` with the host's C compiler and runs it as its usual two processes. `tests/supervisor/shim.c` replaces the clock, the sleep, the watchdog, the interface ioctls and `reboot` at link time, and the paths `/proc`, `/sys` and `/dev` lead to a directory in `/dev/shm`, which must be a tmpfs. The reports it writes go through `SupervisorReport::read_from` into the real `commit_trial` and `adopt_running`. Covered are the exact deadline, slow checks, failed keepalives, the grace and the tolerance, a router outage, a stuck, killed or blocked report writer, closed standard descriptors, a wrong or missing boot identity, and every refusal. It runs no kernel driver.
 

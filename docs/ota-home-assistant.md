@@ -10,7 +10,8 @@ Home Assistant starts an update or a rollback and shows its state. A separate co
 |---|---|
 | `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
-| `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults |
+| `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults. In a trial each runs the real `opendot-watchdogd` ([below](#health-in-the-simulator)) |
+| `tools/build-ota-sim-supervisor.sh` | Compiles `opendot-watchdogd.c` unchanged with the shim of `bootctl/tests/supervisor` for the simulator |
 | `tools/approve-package.sh` | Verifies the signatures and the FIT to SquashFS binding of a package, and only then makes the manifest of approved builds and the store of their files |
 | `tools/handover-tools.sh` | The commit, image ID and hashes of the tools that the two scripts around it use |
 | `tools/make-ota-test-package.sh`, `tools/test-approve-package.sh` | A test package signed with throwaway keys, and the packages that approval must refuse |
@@ -101,8 +102,56 @@ The list and the store appear together under the new name, by one rename, after 
 | Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The device trusts only its `approved` |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
 | `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
-| | stage1, the kernel and the health of the booted system. The images never run; `good`, `unhealthy` or `crashing` is set per build in `behaviours` |
+| The supervisor's decisions and its report: `opendot-watchdogd.c` itself, read by `SupervisorReport` | What the supervisor sees: its clock, watchdog, interface, processes and `R` come from the file `conditions` |
+| | stage1, the kernel and the booted system. The images never run; `good`, `unhealthy` (the agent does not come up) or `crashing` is set per build in `behaviours` |
 | | The binding of a FIT to its system on the device. It comes from `approved`, where it was checked against the initramfs; the device does not unpack the FIT to read it. On an Echo stage1 checks it at boot, which does not run here |
+
+### Health in the simulator
+
+No health value is fixed in the code. In a trial boot the device starts the supervisor in a directory of its own, hands it `/chosen` and `boot_id` of that boot, and gives `commit_trial` the report that the supervisor wrote. The file `conditions` in the device's directory sets the inputs and can be replaced (by rename) while the device runs:
+
+| Line | Values, default first | Where it goes |
+|---|---|---|
+| `link` | `up`, `down`, `absent` | the interface flags of `wlan0` |
+| `address` | `yes`, `no` | IPv4 address and default route |
+| `wpa_supplicant`, `udhcpc`, `sshd` | `yes`, `no` | `/proc/*/comm`, the listener on port 22 |
+| `keepalive-errno` | `0`, an errno | the answer of the watchdog driver |
+| `supervisor` | `running`, `stalled` | a stalled one gets no more rounds, so its report ages |
+| `reachable` | `20`, seconds of uptime, `never` | when `R` (`/run/opendot/reachable`) is created; only while link, address and `sshd` are there |
+| `boot-completed`, `agent` | `yes`, `no` | the two plain values of `LocalHealth` |
+| `commit-limit` | `120`, seconds after `R`, `never` | the simulator's own end of a confirmed trial, see below |
+| `speed` | `100`, 1 to 1000 | simulated seconds per real second |
+
+The simulated clock moves at most one supervisor round (5 s) at a time, so a busy host slows a trial down and does not skip a check. The trial ends when the supervisor calls `reboot` or when the last accepted keepalive is 30 s old.
+
+**The gap after `R`.** The supervisor limits only the time until `R`. Once `R` is latched in time, it feeds for as long as the system is locally alive, so a trial that is confirmed over SSH but never committed would last without an end. With `commit-limit never` the simulator shows exactly that. `commit-limit` is a stand-in **of the simulator**, not a property of a device, and no test of it is evidence for the supervisor.
+
+That limit and the freshness of the report are being changed separately, in the supervisor itself. Nothing of it is anticipated here. All that the simulator knows about the supervisor's files, rounds and events is in `ota-sim/src/supervision.rs`; with the new supervisor, `Supervision::ended` drops the stand-in, `commit-limit` disappears from `conditions.rs`, and `read` follows the new contract of `SupervisorReport`.
+
+Committed and fallback boots run without the supervisor in the simulator. Its behaviour there is covered by `bootctl/tests/supervisor.rs`.
+
+## When the result of a commit is unclear
+
+A commit writes two copies of the record. The device can lose its power between them, a write or a read can fail, and the answer can get lost. [bootctl.md](bootctl.md) lists what the copies then hold. The rules across the three parts:
+
+- **`Committed` needs two copies that were read, are valid and identical, and name the running slot.** The device says so in a signed statement with a fresh nonce. A missing answer, the newest copy alone or an earlier statement is never enough.
+- **`Failed` needs a decided record too.** While the copies differ or one cannot be read, the job stays open with `commit_undecided` in `note`, and `record_undecided` is true in the entity.
+- **Nothing is repeated blindly.** A device writes the commit at most once per boot, whatever confirmations arrive. The controller orders one trial per attempt and after an unclear answer only asks for a statement.
+- **The device repairs first.** `repair` runs in every boot before any statement, and after an uncertain error before any other operation. Its write is tried once per boot.
+- **One extra restart is possible.** When both copies name the new slot but the old one runs, because U-Boot could not read the newer copy, the controller orders an orderly reboot into the committed slot (`committed_slot_not_running` in `note`). This is not a trial, and it is done only for the boot reasons `normal`, `trial-failed` and `trial-load-failed`.
+- **An unclear record before a trial** (`begin_update` or `mark_installed`) ends in `transfer_unknown`. Nothing is sent again and no trial is ordered. The active pair is never written.
+
+**An install that was cut off.** Power lost in `begin_update` (W1) or in `mark_installed` can leave two valid copies that differ. Every later change would be refused until `repair` has run, so the device runs it in the next boot, before it answers anything:
+
+- The device process holds the lock of the volume for its whole life, so the repair, the statement and the next install are one writer.
+- `repair` writes only if the newest copy is not older than the record that U-Boot booted from and, after a normal boot from that record, names the running slot. It reads both copies back. Either of the two records names the same active slot, so the repair cannot change which slot is active. That is the difference to an unclear commit, where the copies name different slots.
+- Nothing goes on by itself. The request has ended with `transfer_unknown`, and the target slot keeps the bytes that it had. After a cut behind the first copy of `mark_installed` the target becomes `BOOTABLE` with the complete, verified build, but it gets no trial without a request.
+- A new request starts from the beginning: it names the present boot (`same_boot`), needs a statement that is not `record_undecided`, and transfers the whole build again.
+- If the repair fails too, the request ends with `device_undecided` and nothing is sent. The next boot tries the repair once more.
+
+A record that stays undecided needs a restart of the device. Nothing restarts it from afar for that reason alone: a job waits, and the operator may `abandon` it, which counts as a failed trial even if the repair later finds the new build committed. A new request ends with `device_undecided`.
+
+To reproduce the cases, `record-faults` in the device's directory holds lines `STAGE TIMES OPERATION FAULT`. The stages are `boot` (U-Boot's reading), `repair`, `commit`, `statement`, `begin` and `mark`; the operation counts the reads and writes of copies from the start of the stage; the faults are `cut-before`, `cut-torn`, `cut-after`, `write-fails`, `write-fails-landed`, `write-lands-corrupt`, `read-fails` and `read-corrupt`. After a cut the process ends, and starting it again is the power coming back. `TIMES` goes down only when the operation was reached, so the rest shows how often a commit was really tried.
 
 ## Approval is not evidence
 
@@ -114,7 +163,7 @@ The list and the store appear together under the new name, by one rename, after 
 | Did the ordered build boot in the ordered trial? | The device's signed statement, checked by `bootctl`'s `Controller`, which then signs the confirmation |
 | Commit | The device's `commit_trial`, only with health and that confirmation |
 
-No request on the socket can confirm or commit. A healthy and reachable trial whose confirmation does not arrive falls back. In the simulator health is a constant of the test build, and the status always says `evidence: simulated`.
+No request on the socket can confirm or commit. A healthy and reachable trial whose confirmation does not arrive falls back. The status always says `evidence: simulated`.
 
 ## No voice
 
@@ -143,13 +192,15 @@ The report is made only for a direct call of an administrator. An install from a
 
 ## States and errors
 
-The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `rollback_version`, `blocked_versions`, `last_operation`, `last_version`, `last_error`, `reachable`, `reverted`, the slot, the boot reason and whether the running system is committed.
+The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `rollback_version`, `blocked_versions`, `last_operation`, `last_version`, `last_error`, `reachable`, `reverted`, the slot, the boot reason, whether the running system is committed, `record_undecided` and `note`.
 
 | Situation | Result |
 |---|---|
 | Second request while one is open, also from another client | `busy`; nothing starts |
 | The running version is requested again | `already_running` |
 | Trial failed (unhealthy, crash, no confirmation) | `trial_failed`; the device falls back and the build is blocked on all devices (`build_failed`) until `allow_retry` |
+| Commit without a clear result | The job stays open, `record_undecided` while the copies do not agree; see [above](#when-the-result-of-a-commit-is-unclear) |
+| Boot record undecided when an update is requested | `device_undecided` after the preparation limit; nothing is sent and the build is not blocked |
 | Device silent before the trial | `device_silent` after the preparation limit; the build is not blocked |
 | Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
 | Approved files missing, changed or swapped in the controller | `build_not_available`; the device is not contacted and the earlier build stays available for a rollback |
@@ -175,13 +226,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Test with Home Assistant Core 2026.12.2. The two binaries must be static, because they run inside the Home Assistant image. The image is taken only from the local store, by the ID written in the script, and the container has no network, no capabilities and a read-only root:
+Test with Home Assistant Core 2026.12.2. The three binaries must be static, because they run inside the Home Assistant image. The image is taken only from the local store, by the ID written in the script, and the container has no network, no capabilities and a read-only root:
 
 ```
 RUSTFLAGS=-Ctarget-feature=+crt-static cargo build --locked --release \
   --target x86_64-unknown-linux-gnu -p opendot-ota-controller -p opendot-ota-sim
 bin=$PWD/target/x86_64-unknown-linux-gnu/release
-tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim all
+tools/build-ota-sim-supervisor.sh $bin/ota-sim-supervisor -static
+tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-sim-supervisor all
 ```
 
 The real files need a clone with commit `6ef409b`, the two U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
@@ -190,22 +242,22 @@ The real files need a clone with commit `6ef409b`, the two U-Boot tools, the loc
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
 tools/test-approve-package.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR
 tools/approve-package.sh local/two-systems/package local/two-systems/trust/opendot-ota-test.crt MODULUS_SHA256 HANDOVER_REPO UBOOT_TOOLS_DIR local/approved
-tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim real local/approved local/two-systems
+tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-sim-supervisor real local/approved local/two-systems
 ```
 
 `make-ota-test-package.sh` creates its keys in a tmpfs of a container without a network. They disappear with it and are never printed; the output keeps only the certificate and its fingerprint, in `trust/` beside `package/`. The script fails if it finds a private key in the output. `refused/` holds three FITs that must never be approved: signed with a foreign key of the same name, unsigned, and validly signed but meant for the other system.
 
-The last argument is otherwise `checks` (states and errors), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
+The fourth argument is otherwise `checks` (states and errors), `unclear` (only health and unclear commits), `outages` (only the part about a controller that does not answer), `rounds` (the 50 updates) or `all`. Keys and state are created for each run in the container's tmpfs and disappear with it.
 
 By hand, with the binaries above on the `PATH` (a new empty `lab`; `HA` is the configuration directory of a test Home Assistant with the integration copied to `HA/custom_components/`):
 
 ```
-mkdir -m 700 state lab
+mkdir -m 700 state lab /dev/shm/opendot-boards
 mkdir -p "$HA/opendot_ota"
 key=$(opendot-ota-controller init state)
 opendot-ota-sim create lab "$key" 1.1 one 1.0:good 1.1:good 1.2:unhealthy > state/registry
 mv lab/builds state/builds
-opendot-ota-sim run lab one 60000 &
+opendot-ota-sim run lab one "$bin/ota-sim-supervisor" /dev/shm/opendot-boards &
 opendot-ota-controller serve state "$HA/opendot_ota/control.sock" --simulation
 ```
 
@@ -213,14 +265,17 @@ Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab`
 
 ## Results
 
-One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script):
+One full run (`all`) on 2026-12-19, on one core at nice 19, with real Home Assistant Core 2026.12.2 (image ID in the script), both parts merged and the real supervisor in every trial:
 
-- 224 checks passed before the restart of Home Assistant and 19 after it. They cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
-- They also cover a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
+- 285 checks passed before the restart of Home Assistant and 19 after it, in 5 min 20 s. Among them are four trials refused for `R`, `sshd`, the agent and the boot (one each), and the unclear commits: power lost in the first copy, after it, and after both copies before the answer, the last also with the controller killed; a failed second write while the device runs on; and a copy that cannot be read. Each is one attempt with one commit, and after the cuts the old pair has the same hashes and modification times.
+- The others cover the refusals above (a user without administrator rights, no user, a conversation session, a script, an automation, an exposed entity), the install button over the WebSocket API, concurrent and repeated requests, lost requests and answers on both links, an unhealthy and a crashing build, a missing confirmation, a silent device, `abandon`, a killed controller, and a restart of Home Assistant with an open job.
+- Also covered is a controller that does not answer: down before the call, with and without Home Assistant having noticed; gone and back during the call; a request whose answer is lost and one that never arrives; silence after acceptance; a start of Home Assistant without the controller. Each time the error, Repairs and the sensor are compared, and the ledger shows one attempt or none. Nothing starts by itself after a recovery, and a rollback works afterwards.
 - The same check fails on the integration as it was in `f51b5de`: `update.install` reports success and nothing is shown, and the integration's own service `abandon` ends without an error.
 - 50 updates and 25 rollbacks, all called in Home Assistant, a rollback after every second update: 75 trials, all confirmed and committed, the slots alternating, in 39 s.
 
 `test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, and 26 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, and another `fit_check_sign`.
+
+**Not repeated after the merge:** the run `real` and `test-approve-package.sh`. Their results below come from commit `2382798`, where health was still a constant of the simulator.
 
 The run `real` on the same day, with that package (two FITs of 11,361,354 B, systems of 6,520,832 B for 1.0 and 6,606,848 B for 1.1): 250 checks passed.
 
@@ -230,7 +285,7 @@ The run `real` on the same day, with that package (two FITs of 11,361,354 B, sys
 - A lost request and a lost answer, one byte changed while writing either part, a trial without its confirmation, and two FITs swapped in the controller.
 - Peak resident memory at the end of the run: 1,668 kB for the controller and 1,512 kB for the device.
 
-The Rust tests repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
+The Rust tests of the simulator (`ota-sim/tests/control/`, 32 tests) go through the same controller and device processes without Home Assistant. `unclear.rs` cuts the power at nine points of the commit, with a restart of the controller each time, and adds failed, damaged and unreadable copies in the commit, the repair, U-Boot's reading, the statement and around the transfer. It also cuts the power at nine points each of `begin_update` and `mark_installed`, restarts controller and device, and checks that the copies agree, that neither slot changed, that nothing was sent or tried, and that a new request succeeds. `health.rs` changes each input of the supervisor. They also repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
 
 The 50 rounds move small files between simulated slots, and `real` moves real ones between regular files. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
 
@@ -238,7 +293,9 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 
 ## Remaining limitations
 
-- **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e` (branch `claude/fit-boot-selection`) but not merged here and not deployed on any device. Without it no real trial can be confirmed, by design.
+- **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e`, which is merged here but not deployed on any device. Without it no real trial can be confirmed, by design.
+- **End of a confirmed trial.** After `R` the supervisor sets no limit for the commit; the simulator's `commit-limit` only stands in for it (see [The gap after `R`](#health-in-the-simulator)).
+- **Both readers miss the only new copy.** If the commit stopped after its first copy and then neither U-Boot nor Linux can read that copy, `repair` restores the old record. The trial counts as failed although it was confirmed. The old build runs, and the operator must allow a retry.
 - **Signature of the FIT.** The device trusts its list. Whoever can write `approved` on the device, or run the approval with another certificate, can approve anything. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
 - **One system for two builds.** The boot record names a build by its system only, so it cannot tell apart two builds that share a SquashFS; the FIT's hash in the signed statement and in the full readback does. The approval does not refuse such a pair of builds. The `real` run now uses two systems, so it no longer covers this case with real files.
 - **Time limit of the answer.** The answer to a transfer, including the readback, must come within the link timeout (30 s). Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
