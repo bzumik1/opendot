@@ -824,7 +824,7 @@ fn log_end(report: &Report) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         http_source::tests::{origin, quick, read_request, serve},
@@ -886,7 +886,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Gate {
+    pub(crate) struct Gate {
         open: Mutex<bool>,
         entered: Mutex<usize>,
         changed: std::sync::Condvar,
@@ -905,7 +905,7 @@ mod tests {
             assert!(*open, "the gate stayed closed");
         }
 
-        fn wait_entered(&self, count: usize) {
+        pub(crate) fn wait_entered(&self, count: usize) {
             let (entered, timeout) = self
                 .changed
                 .wait_timeout_while(
@@ -921,7 +921,7 @@ mod tests {
             );
         }
 
-        fn release(&self) {
+        pub(crate) fn release(&self) {
             *self.open.lock().unwrap() = true;
             self.changed.notify_all();
         }
@@ -955,7 +955,7 @@ mod tests {
         (h, gate)
     }
 
-    fn wait_quiet(player: &Player) {
+    pub(crate) fn wait_quiet(player: &Player) {
         let started = Instant::now();
         while !player.quiet() {
             assert!(started.elapsed() < Duration::from_secs(3), "not quiet");
@@ -1033,11 +1033,11 @@ mod tests {
         pairs.iter().map(|pair| i16::from_le_bytes(*pair)).collect()
     }
 
-    fn constant(value: i16, count: usize) -> Vec<u8> {
+    pub(crate) fn constant(value: i16, count: usize) -> Vec<u8> {
         value.to_le_bytes().repeat(count)
     }
 
-    fn url(addr: SocketAddr) -> String {
+    pub(crate) fn url(addr: SocketAddr) -> String {
         format!("http://{addr}/announce/x.wav?token=t")
     }
 
@@ -1373,7 +1373,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(20));
     }
 
-    fn held(source: Vec<u8>) -> (crate::http_source::tests::Script, mpsc::Sender<()>) {
+    pub(crate) fn held(source: Vec<u8>) -> (crate::http_source::tests::Script, mpsc::Sender<()>) {
         let (hold, release) = mpsc::channel::<()>();
         let script = serve(move |mut s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
@@ -2028,7 +2028,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Log {
+    pub(crate) struct Log {
         events: Mutex<Vec<&'static str>>,
         changed: std::sync::Condvar,
     }
@@ -2045,7 +2045,7 @@ mod tests {
             events
         }
 
-        fn count(&self, event: &str) -> usize {
+        pub(crate) fn count(&self, event: &str) -> usize {
             self.events
                 .lock()
                 .unwrap()
@@ -2054,7 +2054,7 @@ mod tests {
                 .count()
         }
 
-        fn wait_for(&self, event: &str, count: usize) {
+        pub(crate) fn wait_for(&self, event: &str, count: usize) {
             let (events, timeout) = self
                 .changed
                 .wait_timeout_while(
@@ -2142,7 +2142,7 @@ mod tests {
         }
     }
 
-    fn logged_player(origins: &[SocketAddr], sink: Device) -> Player {
+    pub(crate) fn logged_player(origins: &[SocketAddr], sink: Device) -> Player {
         patient_player(origins, sink, quick())
     }
 
@@ -2471,13 +2471,13 @@ mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq)]
-    enum Fault {
+    pub(crate) enum Fault {
         Never,
         Write,
         Discard,
     }
 
-    struct Brittle {
+    pub(crate) struct Brittle {
         log: Arc<Log>,
         fault: Fault,
         broken: bool,
@@ -2485,7 +2485,7 @@ mod tests {
     }
 
     impl Brittle {
-        fn new(log: &Arc<Log>, fault: Fault, gate: &Arc<Gate>) -> Box<Self> {
+        pub(crate) fn new(log: &Arc<Log>, fault: Fault, gate: &Arc<Gate>) -> Box<Self> {
             Box::new(Self {
                 log: Arc::clone(log),
                 fault,

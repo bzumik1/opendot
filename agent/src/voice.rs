@@ -3818,8 +3818,21 @@ pub(crate) mod tests {
     #[cfg(feature = "announce")]
     mod answers {
         use super::*;
-        use crate::speech::Completion;
-        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use crate::{
+            announce::{
+                Player,
+                tests::{
+                    Brittle, Fault, Gate, Log, constant, held, logged_player, url, wait_quiet,
+                },
+            },
+            http_source::tests::Script,
+            output::Playback,
+            speech::Completion,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            mpsc,
+        };
 
         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
 
@@ -4293,7 +4306,11 @@ pub(crate) mod tests {
             }
         }
 
-        fn counted(timing: Timing, open: bool) -> Counted {
+        fn counting(
+            timing: Timing,
+            open: bool,
+            speaker: Arc<dyn Speaker>,
+        ) -> (Arc<Voice>, Arc<AtomicUsize>, NoiseClient) {
             let opened = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&opened);
             let voice = Arc::new(Voice::with_source(
@@ -4309,8 +4326,13 @@ pub(crate) mod tests {
             let mut client = connect(addr);
             subscribe(&mut client, 4);
             voice.set_mute(Mute::Off);
+            assert!(voice.set_speaker(speaker));
+            (voice, opened, client)
+        }
+
+        fn counted(timing: Timing, open: bool) -> Counted {
             let fake = Arc::new(Fake::default());
-            assert!(voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
+            let (voice, opened, client) = counting(timing, open, Arc::clone(&fake) as _);
             Counted {
                 voice,
                 fake,
@@ -4444,6 +4466,93 @@ pub(crate) mod tests {
             accept(&mut client);
             assert_eq!(audio(&client.expect(AUDIO)).unwrap(), expected(1)[0]);
             assert!(voice.wake(heard, "okay nabu").is_err());
+        }
+
+        struct Interrupted {
+            voice: Arc<Voice>,
+            player: Arc<Player>,
+            opened: Arc<AtomicUsize>,
+            client: NoiseClient,
+            log: Arc<Log>,
+            gate: Arc<Gate>,
+            _stream: (Script, mpsc::Sender<()>),
+        }
+
+        impl Interrupted {
+            fn heard(&self) -> u64 {
+                let epoch = self.voice.lock().epoch;
+                epoch.wrapping_add(self.player.generation())
+            }
+        }
+
+        fn interrupted(fault: Fault) -> Interrupted {
+            let log = Arc::new(Log::default());
+            let gate = Arc::new(Gate::default());
+            let stream = held(constant(10_000, 48_000));
+            let source = stream.0.addr;
+            let player = Arc::new(logged_player(&[source], Brittle::new(&log, fault, &gate)));
+            let (voice, opened, mut client) =
+                counting(timing(), true, Arc::clone(&player) as Arc<dyn Speaker>);
+            player.play(&url(source), Order::now()).unwrap();
+            log.wait_for("write", 1);
+            voice.start(1).unwrap();
+            gate.wait_entered(1);
+            assert!(!player.playing() && !player.quiet());
+            expect_silence(&mut client);
+            assert_eq!(voice.status().phase, "starting");
+            assert_eq!(voice.status().run, 1);
+            assert_eq!(opened.load(Ordering::SeqCst), 0);
+            assert!(voice.lock().source.is_none());
+            Interrupted {
+                voice,
+                player,
+                opened,
+                client,
+                log,
+                gate,
+                _stream: stream,
+            }
+        }
+
+        #[test]
+        fn a_player_that_fails_on_the_interrupt_ends_the_waiting_start_without_a_run() {
+            let mut i = interrupted(Fault::Discard);
+            i.gate.release();
+            wait_phase(&i.voice, "idle");
+            assert!(!i.player.healthy());
+            wait_quiet(&i.player);
+            expect_silence(&mut i.client);
+            assert_eq!(i.voice.listening(), None);
+            assert_eq!(i.voice.wake(i.heard(), "okay nabu"), Err(Refused::Outdated));
+            assert_eq!(i.voice.start(1), Err(Refused::OutputFailed));
+            expect_silence(&mut i.client);
+            assert_eq!(i.opened.load(Ordering::SeqCst), 0);
+            assert!(i.voice.lock().source.is_none());
+            assert!(!i.voice.input_open());
+            assert_eq!(i.voice.status().phase, "idle");
+            assert_eq!(i.voice.status().run, 1);
+            assert_eq!(i.voice.status().sent, 0);
+            assert_eq!(i.log.count("discard"), 1);
+        }
+
+        #[test]
+        fn a_player_that_survives_the_interrupt_lets_the_waiting_start_and_the_wake_word_run() {
+            let mut i = interrupted(Fault::Never);
+            i.gate.release();
+            accept(&mut i.client);
+            assert!(i.player.healthy() && i.player.quiet());
+            assert_eq!(i.opened.load(Ordering::SeqCst), 1);
+            assert_eq!(audio(&i.client.expect(AUDIO)).unwrap(), expected(1)[0]);
+            assert_eq!(i.client.expect(AUDIO), [0x10, 1]);
+            event(&mut i.client, EVENT_RUN_END);
+            wait_phase(&i.voice, "idle");
+            let heard = i.heard();
+            assert_eq!(i.voice.listening(), Some(heard));
+            assert_eq!(i.voice.wake(heard, "okay nabu"), Ok(()));
+            assert_eq!(i.client.expect(RUN_REQUEST), run_request(Some("okay nabu")));
+            assert_eq!(i.opened.load(Ordering::SeqCst), 2);
+            assert_eq!(i.voice.status().run, 2);
+            assert_eq!(i.log.count("discard"), 1);
         }
 
         #[test]
