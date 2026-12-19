@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::files::{self, is_name, is_request};
 
-pub const HEADER: &str = "opendot-ota-journal 1";
+pub const HEADER: &str = "opendot-ota-journal 2";
 pub const KEPT_PER_DEVICE: usize = 64;
 const NONE: &str = "-";
+const SENT: &str = "sent";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -47,6 +48,7 @@ pub struct Job {
     pub version: String,
     pub attempts_before: usize,
     pub from: Option<String>,
+    pub sent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,13 +102,14 @@ impl Entries {
         }
         for j in &self.jobs {
             out.push_str(&format!(
-                "job {} {} {} {} {} {}\n",
+                "job {} {} {} {} {} {} {}\n",
                 j.device,
                 j.request,
                 j.op.name(),
                 j.version,
                 j.attempts_before,
-                j.from.as_deref().unwrap_or(NONE)
+                j.from.as_deref().unwrap_or(NONE),
+                if j.sent { SENT } else { NONE }
             ));
         }
         for d in &self.done {
@@ -128,7 +131,7 @@ impl Entries {
             ["previous", device, version] => {
                 self.previous.insert(name(device)?, name(version)?);
             }
-            ["job", device, request, op, version, before, from] => {
+            ["job", device, request, op, version, before, from, sent] => {
                 let op = Op::from_name(op).filter(|o| o.is_update())?;
                 if self.jobs.iter().any(|j| j.device == device) {
                     return None;
@@ -142,6 +145,11 @@ impl Entries {
                     from: match from {
                         NONE => None,
                         v => Some(name(v)?),
+                    },
+                    sent: match sent {
+                        NONE => false,
+                        SENT => true,
+                        _ => return None,
                     },
                 });
             }
@@ -255,6 +263,7 @@ mod tests {
             version: "0.9".into(),
             attempts_before: 3,
             from: Some("1.0".into()),
+            sent: true,
         });
         e.finish(done(1, "one"));
         e.finish(done(2, "two"));

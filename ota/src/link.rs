@@ -8,9 +8,12 @@ use bootctl::control::Order;
 use bootctl::identity::{BootId, BuildIdentity, hex, unhex};
 use bootctl::slot::Slot;
 
+use crate::approved::Package;
+use crate::measure::Sources;
 use crate::registry::Transport;
 
 pub const MAX_LINE: u64 = 1024;
+pub const READY: &str = "ready";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkError {
@@ -24,9 +27,20 @@ pub struct Link {
     timeout: Duration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    NotStarted(String),
+    Refused(String),
+    Unknown,
+}
+
 pub fn read_line(stream: &UnixStream) -> io::Result<String> {
+    next_line(&mut BufReader::new(stream))
+}
+
+pub fn next_line(from: &mut impl BufRead) -> io::Result<String> {
     let mut line = String::new();
-    BufReader::new(stream.take(MAX_LINE)).read_line(&mut line)?;
+    from.take(MAX_LINE).read_line(&mut line)?;
     match line.strip_suffix('\n') {
         Some(l) => Ok(l.to_owned()),
         None => Err(io::ErrorKind::UnexpectedEof.into()),
@@ -54,11 +68,16 @@ impl Link {
         Link { transport, timeout }
     }
 
-    fn exchange(&self, line: &str) -> io::Result<String> {
+    fn connect(&self) -> io::Result<UnixStream> {
         let Transport::Simulation(socket) = &self.transport;
-        let mut stream = UnixStream::connect(socket)?;
+        let stream = UnixStream::connect(socket)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
+        Ok(stream)
+    }
+
+    fn exchange(&self, line: &str) -> io::Result<String> {
+        let mut stream = self.connect()?;
         stream.write_all(format!("{line}\n").as_bytes())?;
         stream.shutdown(Shutdown::Write)?;
         read_line(&stream)
@@ -92,13 +111,31 @@ impl Link {
         &self,
         from: &BootId,
         slot: Slot,
-        build: &BuildIdentity,
-    ) -> Result<u32, LinkError> {
-        self.number(&format!(
-            "install {} {slot} {}",
-            hex(from),
-            build_text(build)
-        ))
+        package: &Package,
+        sources: &mut Sources,
+    ) -> Result<u32, InstallError> {
+        let unknown = |_| InstallError::Unknown;
+        let mut stream = self.connect().map_err(unknown)?;
+        let mut answers = BufReader::new(stream.try_clone().map_err(unknown)?);
+        stream
+            .write_all(format!("install {} {slot} {package}\n", hex(from)).as_bytes())
+            .map_err(unknown)?;
+        let first = next_line(&mut answers).map_err(unknown)?;
+        if let Some(why) = first.strip_prefix("refused ") {
+            return Err(InstallError::NotStarted(plain(why)));
+        }
+        if first != READY {
+            return Err(InstallError::Unknown);
+        }
+        let _the_answer_decides = sources.send(package, &mut stream);
+        let _closed_by_the_device = stream.shutdown(Shutdown::Write);
+        let last = next_line(&mut answers).map_err(unknown)?;
+        if let Some(why) = last.strip_prefix("refused ") {
+            return Err(InstallError::Refused(plain(why)));
+        }
+        last.strip_prefix("ok ")
+            .and_then(|seq| seq.parse().ok())
+            .ok_or(InstallError::Unknown)
     }
 
     pub fn retained(

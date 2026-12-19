@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use bootctl::chosen::BootReason;
 use bootctl::confirm::SigningKey;
 use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome, Reply, Seen};
+use bootctl::identity::BuildIdentity;
 
 use crate::files::is_request;
 use crate::journal::{Done, Entries, Job, Journal, Op};
-use crate::link::{Link, LinkError};
+use crate::link::{InstallError, Link, LinkError};
+use crate::measure::Sources;
 use crate::registry::{Device, Registry};
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +123,7 @@ struct Inner {
 #[derive(Debug)]
 pub struct Service {
     registry: Registry,
+    builds: PathBuf,
     settings: Settings,
     inner: Mutex<Inner>,
     wake: Condvar,
@@ -195,6 +198,7 @@ impl Service {
             .collect();
         Ok(Service {
             registry,
+            builds: state.join("builds"),
             settings,
             inner: Mutex::new(Inner {
                 control: Controller::new(key, ledger),
@@ -310,11 +314,14 @@ impl Service {
         if inner.journal.entries().job(&device.id).is_some() {
             return Err(Denied::Busy);
         }
-        if let Err(e) = inner.control.admissible(&device.key, &build.identity) {
+        if let Err(e) = inner
+            .control
+            .admissible(&device.key, &build.package.identity)
+        {
             return Err(refusal(&e).unwrap_or(Denied::UnknownBuild));
         }
         let running = inner.live[&device.id].seen.map(|s| *s.running.build());
-        if running == Some(build.identity) {
+        if running == Some(build.package.identity) {
             return Err(Denied::AlreadyRunning);
         }
         let job = Job {
@@ -324,6 +331,7 @@ impl Service {
             version: version.to_owned(),
             attempts_before: attempts(&inner.control, device).count(),
             from: None,
+            sent: false,
         };
         self.save(&mut inner, |e| e.jobs.push(job))?;
         self.wake.notify_all();
@@ -389,7 +397,7 @@ impl Service {
             .registry
             .build(device, version)
             .ok_or(Denied::UnknownBuild)?;
-        match inner.control.allow_retry(&build.identity) {
+        match inner.control.allow_retry(&build.package.identity) {
             Ok(()) => {}
             Err(ControlError::NoAttempt) => return Err(Denied::NotFailed),
             Err(e) => {
@@ -460,7 +468,7 @@ impl Service {
                         .filter(|v| {
                             self.registry
                                 .build(d, v)
-                                .is_some_and(|b| inner.control.build_failed(&b.identity))
+                                .is_some_and(|b| inner.control.build_failed(&b.package.identity))
                         })
                         .cloned()
                         .collect(),
@@ -666,6 +674,9 @@ impl Service {
         since: Instant,
     ) -> Result<Step, Fatal> {
         let failed = |why: String| Ok(Step::Finish(Some(why)));
+        if job.sent {
+            return failed("transfer_unknown".to_owned());
+        }
         let late = since.elapsed() >= self.settings.prepare_limit;
         let Some(build) = self.registry.build(device, &job.version) else {
             return failed("unknown_build".to_owned());
@@ -681,34 +692,39 @@ impl Service {
         if !seen.committed {
             return failed("device_not_committed".to_owned());
         }
-        if *running.build() == build.identity {
+        if *running.build() == build.package.identity {
             return failed("already_running".to_owned());
         }
         let boot = running.boot();
+        let slot = boot.slot.other();
+        let from_boot = running.boot_id();
         let answer = if boot.reason == BootReason::Trial {
-            link.reboot(running.boot_id()).map(|()| None)
+            link.reboot(from_boot).map(|()| None)
+        } else if job.op == Op::Rollback {
+            self.depart(device, job, running.build())?;
+            link.retained(from_boot, slot, &build.package.identity)
+                .map(Some)
         } else {
-            let from = self
-                .registry
-                .version_of(device, running.build())
-                .map(str::to_owned);
-            self.lock().journal.update(|e| {
-                if job.op == Op::Install {
-                    e.previous.remove(&device.id);
+            let Ok(mut sources) = Sources::open(&self.builds, &build.package) else {
+                return failed("build_not_available".to_owned());
+            };
+            let kept = self.depart(device, job, running.build())?;
+            match link.install(from_boot, slot, &build.package, &mut sources) {
+                Ok(seq) => Ok(Some(seq)),
+                Err(InstallError::Unknown) => return failed("transfer_unknown".to_owned()),
+                Err(InstallError::Refused(why)) => Err(LinkError::Refused(why)),
+                Err(InstallError::NotStarted(why)) => {
+                    if let Some(kept) = kept {
+                        self.lock().journal.update(|e| {
+                            e.previous.insert(device.id.clone(), kept);
+                        })?;
+                    }
+                    Err(LinkError::Refused(why))
                 }
-                if let Some(j) = e.jobs.iter_mut().find(|j| j.request == job.request) {
-                    j.from = from;
-                }
-            })?;
-            let slot = boot.slot.other();
-            match job.op {
-                Op::Rollback => link.retained(running.boot_id(), slot, &build.identity),
-                _ => link.install(running.boot_id(), slot, &build.identity),
             }
-            .map(|seq| Some((slot, seq)))
         };
-        let (slot, seq) = match answer {
-            Ok(Some(ready)) => ready,
+        let seq = match answer {
+            Ok(Some(seq)) => seq,
             Err(LinkError::Refused(why)) => return failed(format!("device_refused:{why}")),
             Ok(None) | Err(LinkError::Silent) if late => {
                 return failed("device_silent".to_owned());
@@ -720,7 +736,7 @@ impl Service {
             from_boot: *running.boot_id(),
             slot,
             seq,
-            build: build.identity,
+            build: build.package.identity,
         };
         let begun = self.lock().control.begin(&order);
         match begun {
@@ -733,6 +749,27 @@ impl Service {
         }
         self.demand(device, link, &order);
         Ok(Step::Again)
+    }
+
+    fn depart(
+        &self,
+        device: &Device,
+        job: &Job,
+        running: &BuildIdentity,
+    ) -> Result<Option<String>, Fatal> {
+        let from = self.registry.version_of(device, running).map(str::to_owned);
+        let mut kept = None;
+        self.lock().journal.update(|e| {
+            let sends = job.op == Op::Install;
+            if sends {
+                kept = e.previous.remove(&device.id);
+            }
+            if let Some(j) = e.jobs.iter_mut().find(|j| j.request == job.request) {
+                j.from = from;
+                j.sent = sends;
+            }
+        })?;
+        Ok(kept)
     }
 
     fn demand(&self, device: &Device, link: &Link, order: &Order) {

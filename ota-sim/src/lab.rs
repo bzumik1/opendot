@@ -2,11 +2,45 @@ use std::fs;
 use std::path::Path;
 
 use bootctl::confirm::VerifyingKey;
-use bootctl::identity::hex;
+use bootctl::identity::{BuildIdentity, SystemId, hex};
+use otactl::approved::{self, Approved, Package};
+use otactl::measure::{fit_path, system_path};
 use otactl::registry::HEADER;
+use sha2::{Digest, Sha256};
 
-use crate::device::{Behaviour, Device, Failure, Image};
+use crate::device::{Behaviour, Device, Failure};
 use crate::server;
+
+pub const SYSTEM_BYTES: usize = 8192;
+pub const FIT_BYTES: usize = 5000;
+
+fn filler(text: &str, bytes: usize) -> Vec<u8> {
+    text.bytes().cycle().take(bytes).collect()
+}
+
+pub fn make(dir: &Path, versions: &[&str]) -> Result<Approved, Failure> {
+    let builds = dir.join("builds");
+    fs::create_dir(&builds)?;
+    let mut text = format!("{}\n", approved::HEADER);
+    for version in versions {
+        let system = filler(&format!("simulated system {version}\n"), SYSTEM_BYTES);
+        let fit = filler(&format!("simulated fit {version}\n"), FIT_BYTES);
+        let package = Package {
+            fit_bytes: FIT_BYTES as u32,
+            identity: BuildIdentity {
+                fit_sha256: Sha256::digest(&fit).into(),
+                system: SystemId {
+                    bytes: SYSTEM_BYTES as u32,
+                    sha256: Sha256::digest(&system).into(),
+                },
+            },
+        };
+        fs::write(system_path(&builds, &package), &system)?;
+        fs::write(fit_path(&builds, &package), &fit)?;
+        text.push_str(&format!("build {version} {package}\n"));
+    }
+    Ok(Approved::parse(&text)?)
+}
 
 pub fn create(
     dir: &Path,
@@ -14,33 +48,32 @@ pub fn create(
     devices: &[&str],
     builds: &[(&str, Behaviour)],
     offer: &str,
+    approved: &Approved,
+    source: &Path,
 ) -> Result<String, Failure> {
-    let (first, _) = builds.first().ok_or("no build")?;
-    let images = dir.join("images");
-    fs::create_dir(&images)?;
-    let mut registry = format!("{HEADER}\n");
-    let mut made = Vec::new();
+    let mut lines = String::new();
+    let mut behaviours = String::new();
+    let mut versions = Vec::new();
+    let mut first = None;
     for (version, behaviour) in builds {
-        let image = Image::make(version, *behaviour);
-        let id = image.identity();
-        image.write(&images.join(hex(&id.fit_sha256)))?;
-        registry.push_str(&format!(
-            "build {version} {} {} {}\n",
-            hex(&id.fit_sha256),
-            id.system.bytes,
-            hex(&id.system.sha256)
+        let build = approved
+            .version(version)
+            .ok_or("a version is not approved")?;
+        first.get_or_insert(build.package);
+        lines.push_str(&format!("{build}\n"));
+        behaviours.push_str(&format!(
+            "{} {}\n",
+            hex(&build.package.identity.fit_sha256),
+            behaviour.name()
         ));
-        made.push((*version, image));
+        versions.push(*version);
     }
-    let versions: Vec<&str> = builds.iter().map(|(v, _)| *v).collect();
+    let first = first.ok_or("no build")?;
+    let manifest = format!("{}\n{lines}", approved::HEADER);
+    let mut registry = format!("{HEADER}\n{lines}");
     for name in devices {
         let home = dir.join(name);
-        let initial = &made
-            .iter()
-            .find(|(v, _)| v == first)
-            .ok_or("no first build")?
-            .1;
-        let key = Device::create(&home, controller, initial)?;
+        let key = Device::create(&home, controller, &manifest, &behaviours, source, &first)?;
         registry.push_str(&format!(
             "device {name} {} simulation:{} {offer} {}\n",
             hex(&key.to_bytes()),

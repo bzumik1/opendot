@@ -1,5 +1,9 @@
 use std::env;
 use std::fs;
+use std::io::{BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -10,13 +14,21 @@ use std::time::{Duration, Instant};
 use bootctl::chosen::BootReason;
 use bootctl::confirm::SigningKey;
 use bootctl::control::{Ledger, Outcome};
+use bootctl::file::FileStore;
+use bootctl::identity::hex;
+use bootctl::record::Record;
 use bootctl::slot::Slot;
+use bootctl::snapshot::Snapshot;
 use otactl::api;
+use otactl::approved::{Approved, Package};
 use otactl::journal::Journal;
+use otactl::link::next_line;
+use otactl::measure::{fit_path, system_path};
 use otactl::registry::Registry;
 use otactl::service::{Denied, DeviceStatus, Progress, Service, Settings};
 use otasim::device::Behaviour;
-use otasim::lab;
+use otasim::volumes::Part;
+use otasim::{lab, server};
 
 const BUILDS: [(&str, Behaviour); 5] = [
     ("1.0", Behaviour::Good),
@@ -46,7 +58,9 @@ impl Bench {
         Ledger::create(&dir.join("ledger")).unwrap();
         Journal::create(&dir.join("journal")).unwrap();
         let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
-        let registry = lab::create(&dir, &key, names, &BUILDS, "1.1").unwrap();
+        let approved = lab::make(&dir, &BUILDS.map(|(v, _)| v)).unwrap();
+        let builds = dir.join("builds");
+        let registry = lab::create(&dir, &key, names, &BUILDS, "1.1", &approved, &builds).unwrap();
         fs::write(dir.join("registry"), registry).unwrap();
         let mut bench = Bench {
             dir,
@@ -68,7 +82,7 @@ impl Bench {
         let settings = Settings {
             idle: Duration::from_millis(60),
             step: Duration::from_millis(15),
-            link_timeout: Duration::from_secs(2),
+            link_timeout: Duration::from_secs(3),
             prepare_limit: Duration::from_secs(5),
         };
         let registry = Registry::load(&self.dir.join("registry")).unwrap();
@@ -105,6 +119,77 @@ impl Bench {
 
     fn fault(&self, name: &str, text: &str) {
         fs::write(self.dir.join(name).join("fault"), text).unwrap();
+    }
+
+    fn stalled(&self, name: &str) {
+        let mark = self.dir.join(name).join("stalled");
+        let end = Instant::now() + Duration::from_secs(60);
+        while !mark.exists() {
+            assert!(Instant::now() < end, "{:?}", self.status(name));
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_file(mark).unwrap();
+    }
+
+    fn release(&self, name: &str) {
+        fs::remove_file(self.dir.join(name).join("fault")).unwrap();
+    }
+
+    fn crash_controller(&mut self, name: &str) {
+        let files = ["journal", "ledger"].map(|f| self.dir.join(f));
+        let saved = files.each_ref().map(|f| fs::read(f).unwrap());
+        self.stop();
+        for (file, bytes) in files.iter().zip(saved) {
+            fs::write(file, bytes).unwrap();
+        }
+        self.release(name);
+        self.start();
+    }
+
+    fn record(&self, name: &str) -> Record {
+        let copy = self.dir.join(id());
+        fs::create_dir(&copy).unwrap();
+        for entry in fs::read_dir(self.dir.join(name).join("cache")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, copy.join(path.file_name().unwrap())).unwrap();
+        }
+        let mut store = FileStore::open(&copy).unwrap();
+        *Snapshot::load(&mut store).newest().unwrap()
+    }
+
+    fn pair(&self, name: &str, slot: Slot) -> [Vec<u8>; 2] {
+        Part::ALL.map(|p| {
+            let volume = self.dir.join(name).join("volumes").join(p.volume(slot));
+            fs::read(volume).unwrap()
+        })
+    }
+
+    fn package(&self, version: &str) -> Package {
+        let approved = Approved::load(&self.dir.join("one/approved")).unwrap();
+        approved.version(version).unwrap().package
+    }
+
+    fn files(&self, version: &str) -> [PathBuf; 2] {
+        let builds = self.dir.join("builds");
+        let package = self.package(version);
+        [system_path(&builds, &package), fit_path(&builds, &package)]
+    }
+
+    fn raw(&self, package: &str, slot: Slot, parts: &[&[u8]]) -> Vec<String> {
+        let boot = *self.status("one").seen.unwrap().running.boot_id();
+        let dir = fs::canonicalize(self.dir.join("one")).unwrap();
+        let mut stream = UnixStream::connect(server::socket(&dir)).unwrap();
+        writeln!(stream, "install {} {slot} {package}", hex(&boot)).unwrap();
+        let mut answers = BufReader::new(stream.try_clone().unwrap());
+        let mut lines = vec![next_line(&mut answers).unwrap()];
+        if lines[0] == "ready" {
+            for part in parts {
+                let _the_answer_decides = stream.write_all(part);
+            }
+            let _closed_by_the_device = stream.shutdown(Shutdown::Write);
+            lines.push(next_line(&mut answers).unwrap());
+        }
+        lines
     }
 
     fn service(&self) -> &Service {
@@ -242,7 +327,7 @@ fn only_registered_devices_and_builds_are_selectable() {
 fn a_repeated_request_is_one_job_and_a_concurrent_one_is_refused() {
     let b = Bench::new(&["one", "two"]);
     let s = b.service();
-    b.fault("one", "lose-request install 20");
+    b.fault("one", "stall fit 100");
     let r = id();
     for _ in 0..3 {
         assert_eq!(s.install(&r, "one", "1.1"), Ok(()));
@@ -253,6 +338,8 @@ fn a_repeated_request_is_one_job_and_a_concurrent_one_is_refused() {
     assert_eq!(s.install(&id(), "one", "1.1"), Err(Denied::Busy));
     assert_eq!(s.install(&id(), "one", "1.2"), Err(Denied::Busy));
     assert_eq!(s.rollback(&id(), "one"), Err(Denied::Busy));
+    b.stalled("one");
+    b.release("one");
     assert_eq!(b.install("two", "1.2"), None);
     assert_eq!(b.finish(&r), None);
     assert_eq!(s.install(&r, "one", "1.1"), Ok(()));
@@ -296,6 +383,14 @@ fn every_lost_message_is_survived() {
         for op in ["statement", "reboot", "install", "try", "confirm"] {
             b.fault("one", &format!("{kind} {op} 1"));
             let version = target.next().unwrap();
+            if op == "install" {
+                let before = b.status("one").running;
+                assert_eq!(b.install("one", version), some("transfer_unknown"));
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(b.status("one").running, before);
+                assert_eq!(b.status("one").previous, None);
+                assert_eq!(b.outcomes().len(), count);
+            }
             assert_eq!(b.install("one", version), None, "{kind} {op}");
             b.runs("one", version);
             count += 1;
@@ -312,12 +407,7 @@ fn every_lost_message_is_survived() {
 #[test]
 fn a_controller_restart_resumes_the_same_job() {
     let mut b = Bench::new(&["one"]);
-    for (op, version) in [
-        ("install", "1.1"),
-        ("try", "1.2"),
-        ("confirm", "1.1"),
-        ("statement", "1.2"),
-    ] {
+    for (op, version) in [("try", "1.1"), ("confirm", "1.2"), ("statement", "1.1")] {
         b.fault("one", &format!("lose-request {op} 4"));
         let r = id();
         b.service().install(&r, "one", version).unwrap();
@@ -328,7 +418,226 @@ fn a_controller_restart_resumes_the_same_job() {
         assert_eq!(b.finish(&r), None, "{op}");
         b.runs("one", version);
     }
-    assert_eq!(b.outcomes(), [Outcome::Committed; 4]);
+    assert_eq!(b.outcomes(), [Outcome::Committed; 3]);
+}
+
+const POINTS: [&str; 5] = ["system 0", "system 3000", "fit 0", "fit 2500", "readback 0"];
+
+#[test]
+fn a_device_killed_at_any_point_of_the_transfer_keeps_its_active_pair() {
+    let mut b = Bench::new(&["one"]);
+    for (active, running, next) in [(Slot::A, "1.0", "1.1"), (Slot::B, "1.1", "1.2")] {
+        let kept = b.pair("one", active);
+        let trials = b.outcomes();
+        for point in POINTS {
+            b.fault("one", &format!("stall {point}"));
+            let r = id();
+            b.service().install(&r, "one", next).unwrap();
+            b.stalled("one");
+            let [system, fit] = b.pair("one", active.other());
+            let expected = match point {
+                "system 0" => (0, 0),
+                "system 3000" => (3000, 0),
+                "fit 0" => (lab::SYSTEM_BYTES, 0),
+                "fit 2500" => (lab::SYSTEM_BYTES, 2500),
+                _ => (lab::SYSTEM_BYTES, lab::FIT_BYTES),
+            };
+            assert_eq!((system.len(), fit.len()), expected, "{point}");
+            assert!(!b.record("one").is_bootable(active.other()), "{point}");
+            b.power_off("one");
+            assert_eq!(b.finish(&r), some("transfer_unknown"), "{point}");
+            b.release("one");
+            b.power_on("one");
+            b.wait("one", "back", |s| s.reachable);
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(b.pair("one", active.other()), [system, fit], "{point}");
+            let record = b.record("one");
+            assert_eq!(record.active, active);
+            assert!(record.is_bootable(active) && !record.is_bootable(active.other()));
+            assert_eq!(b.pair("one", active), kept, "{point}");
+            assert_eq!(b.service().install(&r, "one", next), Ok(()));
+            assert_eq!(b.finish(&r), some("transfer_unknown"));
+            b.runs("one", running);
+            assert_eq!(b.status("one").previous, None);
+            assert_eq!(b.outcomes(), trials);
+        }
+        assert_eq!(b.install("one", next), None);
+        assert_eq!(b.pair("one", active), kept);
+        b.runs("one", next);
+    }
+}
+
+#[test]
+fn a_controller_killed_during_the_transfer_never_sends_again() {
+    let mut b = Bench::new(&["one"]);
+    let kept = b.pair("one", Slot::A);
+    for point in POINTS {
+        b.fault("one", &format!("stall {point}"));
+        let r = id();
+        b.service().install(&r, "one", "1.1").unwrap();
+        b.stalled("one");
+        b.crash_controller("one");
+        assert_eq!(b.finish(&r), some("transfer_unknown"), "{point}");
+        b.wait("one", "back", |s| s.seen.is_some());
+        b.runs("one", "1.0");
+        assert_eq!(b.pair("one", Slot::A), kept);
+        assert!(b.outcomes().is_empty());
+        assert!(!b.dir.join("one/stalled").exists());
+    }
+    assert_eq!(b.install("one", "1.1"), None);
+    b.runs("one", "1.1");
+}
+
+#[test]
+fn a_transfer_that_is_not_the_approved_build_is_never_bootable() {
+    let b = Bench::new(&["one"]);
+    let kept = b.pair("one", Slot::A);
+    let [system, fit] = b.files("1.1").map(|p| fs::read(p).unwrap());
+    let [other_system, other_fit] = b.files("1.2").map(|p| fs::read(p).unwrap());
+    let package = b.package("1.1");
+    let line = package.to_string();
+    let flip = |data: &[u8], at: usize| {
+        let mut data = data.to_vec();
+        data[at] ^= 1;
+        data
+    };
+    let wrong_system = "refused system-is-not-the-approved-one";
+    let wrong_fit = "refused fit-is-not-the-approved-one";
+    let cases: [(&[&[u8]], &str); 12] = [
+        (&[], "refused system-too-short"),
+        (&[&system[..4000]], "refused system-too-short"),
+        (&[&flip(&system, 0), &fit], wrong_system),
+        (&[&flip(&system, 8191), &fit], wrong_system),
+        (&[&other_system, &fit], wrong_system),
+        (&[&fit, &system], wrong_system),
+        (&[&system[..8191], &fit], wrong_system),
+        (&[&system], "refused fit-too-short"),
+        (&[&system, &fit[..4999]], "refused fit-too-short"),
+        (&[&system, &flip(&fit, 4999)], wrong_fit),
+        (&[&system, &other_fit], wrong_fit),
+        (&[&system, &fit, b"x"], "refused too-long"),
+    ];
+    for (parts, answer) in cases {
+        assert_eq!(b.raw(&line, Slot::B, parts), ["ready", answer]);
+        let record = b.record("one");
+        assert_eq!(record.active, Slot::A);
+        assert!(!record.is_bootable(Slot::B), "{answer}");
+        assert_eq!(b.pair("one", Slot::A), kept);
+    }
+    let stale = b.record("one").seq;
+    let mut mixed = [package; 5];
+    mixed[0].identity.system = b.package("1.2").identity.system;
+    mixed[1].identity.fit_sha256 = [5; 32];
+    mixed[2].fit_bytes -= 1;
+    mixed[3].identity.system.bytes += 4096;
+    mixed[4].identity.system.sha256[31] ^= 1;
+    for package in mixed {
+        let answer = b.raw(&package.to_string(), Slot::B, &[&system, &fit]);
+        assert_eq!(answer, ["refused not-approved"]);
+    }
+    for bad in ["", "1 2 3", "../a ../b ../c ../d", &format!("{line} x")] {
+        assert_eq!(b.raw(bad, Slot::B, &[]), ["refused malformed"]);
+    }
+    let own = b.raw(&line, Slot::A, &[&system, &fit]);
+    assert!(own.len() == 1 && own[0].starts_with("refused "), "{own:?}");
+    assert_eq!(b.record("one").seq, stale);
+    assert_eq!(b.pair("one", Slot::A), kept);
+    assert!(b.outcomes().is_empty());
+    assert_eq!(b.install("one", "1.1"), None);
+}
+
+#[test]
+fn only_the_readback_sees_a_write_that_changed_the_data() {
+    let b = Bench::new(&["one"]);
+    for fault in ["system 0", "system 8191", "fit 0", "fit 4999"] {
+        b.fault("one", &format!("corrupt {fault}"));
+        let error = b.install("one", "1.1").unwrap();
+        assert!(error.starts_with("device_refused:"), "{fault}: {error}");
+        assert!(!error.contains("approved-one"), "{fault}: {error}");
+        assert!(!b.record("one").is_bootable(Slot::B));
+        b.runs("one", "1.0");
+        b.release("one");
+    }
+    assert!(b.outcomes().is_empty());
+    assert_eq!(b.install("one", "1.1"), None);
+}
+
+#[test]
+fn a_damaged_or_swapped_source_never_reaches_the_device() {
+    let b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    let record = b.record("one");
+    let pairs = [Slot::A, Slot::B].map(|s| b.pair("one", s));
+    let swapped = b.files("1.0");
+    for (path, other) in b.files("1.2").into_iter().zip(swapped) {
+        let good = fs::read(&path).unwrap();
+        let mut changed = good.clone();
+        changed[77] ^= 1;
+        let longer = [&good[..], b"x"].concat();
+        for bad in [
+            changed,
+            longer,
+            good[..good.len() - 1].to_vec(),
+            fs::read(&other).unwrap(),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(b.install("one", "1.2"), some("build_not_available"));
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(b.install("one", "1.2"), some("build_not_available"));
+        let aside = path.with_extension("aside");
+        fs::write(&aside, &good).unwrap();
+        symlink(&aside, &path).unwrap();
+        assert_eq!(b.install("one", "1.2"), some("build_not_available"));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &good).unwrap();
+    }
+    assert_eq!(b.record("one"), record);
+    assert_eq!([Slot::A, Slot::B].map(|s| b.pair("one", s)), pairs);
+    assert_eq!(b.status("one").previous.as_deref(), Some("1.0"));
+    assert_eq!(b.rollback("one"), None);
+    assert_eq!(b.install("one", "1.2"), None);
+}
+
+#[test]
+fn one_transfer_and_one_process_at_a_time_hold_a_device() {
+    let b = Bench::new(&["one"]);
+    let second = Command::new(env!("CARGO_BIN_EXE_opendot-ota-sim"))
+        .args(["run", b.dir.to_str().unwrap(), "one", "3000"])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!second.success());
+    b.fault("one", "stall system 3000");
+    let r = id();
+    b.service().install(&r, "one", "1.1").unwrap();
+    b.stalled("one");
+    let line = b.package("1.2").to_string();
+    assert_eq!(b.raw(&line, Slot::B, &[]), ["refused busy"]);
+    assert_eq!(b.service().install(&id(), "one", "1.2"), Err(Denied::Busy));
+    b.release("one");
+    assert_eq!(b.finish(&r), None);
+    b.runs("one", "1.1");
+    assert_eq!(b.outcomes(), [Outcome::Committed]);
+}
+
+#[test]
+fn a_damaged_retained_build_is_not_rolled_back_to() {
+    let b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    for part in Part::ALL {
+        let path = b.dir.join("one/volumes").join(part.volume(Slot::A));
+        let good = fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        bad[4000] ^= 1;
+        fs::write(&path, bad).unwrap();
+        let error = b.rollback("one").unwrap();
+        assert!(error.starts_with("device_refused:"), "{error}");
+        b.runs("one", "1.1");
+        fs::write(&path, good).unwrap();
+    }
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
 }
 
 #[test]

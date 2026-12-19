@@ -3,17 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bootctl::confirm::{DeviceKey, VerifyingKey};
-use bootctl::identity::{BuildIdentity, SystemId, unhex};
+use bootctl::identity::{BuildIdentity, unhex};
 
+use crate::approved::{Approved, Build};
 use crate::files::is_name;
 
-pub const HEADER: &str = "opendot-ota-registry 1";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Build {
-    pub version: String,
-    pub identity: BuildIdentity,
-}
+pub const HEADER: &str = "opendot-ota-registry 2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -31,7 +26,7 @@ pub struct Device {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Registry {
-    builds: Vec<Build>,
+    builds: Approved,
     devices: Vec<Device>,
 }
 
@@ -54,31 +49,7 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
-fn parse_build(fields: &[&str]) -> Result<Build, &'static str> {
-    let [version, fit, bytes, sha256] = fields[..] else {
-        return Err("build needs VERSION FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256");
-    };
-    if !is_name(version) {
-        return Err("bad version");
-    }
-    let system = SystemId::from_manifest(&format!(
-        "format 1\nslot-policy uboot\nbytes {bytes}\nsha256 {sha256}\n"
-    ))
-    .map_err(|_| "bad system identity")?;
-    let identity = BuildIdentity {
-        fit_sha256: unhex(fit).ok_or("bad FIT SHA-256")?,
-        system,
-    };
-    if !identity.is_complete() {
-        return Err("incomplete build identity");
-    }
-    Ok(Build {
-        version: version.to_owned(),
-        identity,
-    })
-}
-
-fn parse_device(fields: &[&str], builds: &[Build]) -> Result<Device, &'static str> {
+fn parse_device(fields: &[&str], builds: &Approved) -> Result<Device, &'static str> {
     let [id, key, transport, offer, versions] = fields[..] else {
         return Err("device needs ID PUBLIC_KEY TRANSPORT OFFER VERSION,...");
     };
@@ -95,7 +66,7 @@ fn parse_device(fields: &[&str], builds: &[Build]) -> Result<Device, &'static st
     }
     let versions: Vec<String> = versions.split(',').map(str::to_owned).collect();
     for (i, v) in versions.iter().enumerate() {
-        if !builds.iter().any(|b| b.version == *v) {
+        if builds.version(v).is_none() {
             return Err("a version without a build line before it");
         }
         if versions[..i].contains(v) {
@@ -138,17 +109,7 @@ impl Registry {
     fn add(&mut self, line: &str) -> Result<(), &'static str> {
         let fields: Vec<&str> = line.split(' ').collect();
         match fields[0] {
-            "build" => {
-                let build = parse_build(&fields[1..])?;
-                if self
-                    .builds
-                    .iter()
-                    .any(|b| b.version == build.version || b.identity == build.identity)
-                {
-                    return Err("the version or identity is already registered");
-                }
-                self.builds.push(build);
-            }
+            "build" => self.builds.add(&fields[1..])?,
             "device" => {
                 let device = parse_device(&fields[1..], &self.builds)?;
                 if self.devices.iter().any(|d| {
@@ -173,13 +134,14 @@ impl Registry {
 
     pub fn build(&self, device: &Device, version: &str) -> Option<&Build> {
         let allowed = device.versions.iter().any(|v| v == version);
-        self.builds.iter().find(|b| allowed && b.version == version)
+        self.builds.version(version).filter(|_| allowed)
     }
 
     pub fn version_of(&self, device: &Device, identity: &BuildIdentity) -> Option<&str> {
         self.builds
+            .builds()
             .iter()
-            .find(|b| b.identity == *identity && device.versions.contains(&b.version))
+            .find(|b| b.package.identity == *identity && device.versions.contains(&b.version))
             .map(|b| b.version.as_str())
     }
 }
@@ -196,7 +158,7 @@ mod tests {
 
     fn build(version: &str, n: u8) -> String {
         format!(
-            "build {version} {} 8192 {}\n",
+            "build {version} 100 {} 8192 {}\n",
             hex(&[n; 32]),
             hex(&[n + 1; 32])
         )
@@ -222,7 +184,11 @@ mod tests {
         for refused in ["1.2", "1.3", "", "../1.0", "/etc/passwd", "1.0,1.1"] {
             assert_eq!(r.build(one, refused), None);
         }
-        let foreign = r.build(r.device("two").unwrap(), "1.2").unwrap().identity;
+        let foreign = r
+            .build(r.device("two").unwrap(), "1.2")
+            .unwrap()
+            .package
+            .identity;
         assert_eq!(r.version_of(one, &foreign), None);
         assert_eq!(r.device("three"), None);
     }
@@ -234,7 +200,7 @@ mod tests {
             format!("{good}{good}"),
             format!("{good}{}", build("1.1", 1)),
             build("../1.0", 1),
-            "build 1.0 00 8192 00\n".to_owned(),
+            "build 1.0 100 00 8192 00\n".to_owned(),
             format!("{good}device a {} simulation:/s 1.0 1.0,1.0\n", key(1)),
             format!("{good}device a {} simulation:/s 1.1 1.0\n", key(1)),
             format!("{good}device a {} simulation:/s 1.1 1.0,1.1\n", key(1)),

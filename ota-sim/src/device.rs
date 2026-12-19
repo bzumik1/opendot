@@ -1,19 +1,24 @@
 use std::error::Error;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::BootInfo;
 use bootctl::confirm::{Confirmer, SigningKey, VerifyingKey};
 use bootctl::file::FileStore;
-use bootctl::identity::{BootId, BuildIdentity, RunningSystem, SystemId, hex, unhex};
+use bootctl::identity::{BootId, BuildIdentity, RunningSystem, hex, unhex};
 use bootctl::record::{self, FLAG_FALLBACK_ALLOWED, Record};
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
 use bootctl::txn::{self, ImageEvidence, LocalHealth, Proof, TxnError};
 use bootctl::uboot::{self, Inputs, Key, RawRecord};
+use otactl::approved::{Approved, Package};
+use otactl::measure::{CHUNK, fit_path, read_only, system_path};
 use sha2::{Digest, Sha256};
+
+use crate::volumes::{Part, Update, Volumes};
 
 pub type Failure = Box<dyn Error>;
 
@@ -46,85 +51,57 @@ impl Behaviour {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Image {
-    pub fit: Vec<u8>,
-    pub system: Vec<u8>,
+pub trait Transfer {
+    fn ready(&mut self) -> io::Result<()>;
+    fn allowed(&mut self, part: Part, at: u64, most: usize) -> io::Result<usize>;
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
+    fn damage(&mut self, part: Part, at: u64, data: &mut [u8]);
+    fn written(&mut self) -> io::Result<()>;
 }
 
 fn sha(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-impl Image {
-    pub fn make(version: &str, behaviour: Behaviour) -> Image {
-        let mut system = format!("simulated system {version}\n").into_bytes();
-        system.resize(8192, 0);
-        let fit = format!(
-            "simulated fit {version}\nbytes {}\nsha256 {}\nbehaviour {}\n",
-            system.len(),
-            hex(&sha(&system)),
-            behaviour.name()
-        );
-        Image {
-            fit: fit.into_bytes(),
-            system,
+fn receive(
+    transfer: &mut dyn Transfer,
+    mut update: Update,
+    part: Part,
+    bytes: u32,
+    sha256: &[u8; 32],
+) -> Result<(), Failure> {
+    let name = part.name();
+    let bytes = u64::from(bytes);
+    let mut buffer = [0; CHUNK];
+    let mut hash = Sha256::new();
+    let mut at = 0;
+    while at < bytes {
+        let left = usize::try_from(bytes - at).map_or(CHUNK, |n| n.min(CHUNK));
+        let most = transfer.allowed(part, at, left)?;
+        let n = transfer
+            .read(&mut buffer[..most])
+            .map_err(|_| format!("{name}-interrupted"))?;
+        if n == 0 {
+            return Err(format!("{name}-too-short").into());
         }
+        hash.update(&buffer[..n]);
+        transfer.damage(part, at, &mut buffer[..n]);
+        update
+            .write(&buffer[..n])
+            .map_err(|_| format!("{name}-not-written"))?;
+        at += n as u64;
     }
-
-    pub fn identity(&self) -> BuildIdentity {
-        BuildIdentity {
-            fit_sha256: sha(&self.fit),
-            system: SystemId {
-                bytes: self.system.len() as u32,
-                sha256: sha(&self.system),
-            },
-        }
+    if hash.finalize()[..] != sha256[..] {
+        return Err(format!("{name}-is-not-the-approved-one").into());
     }
-
-    fn field(&self, name: &str) -> Option<&str> {
-        str::from_utf8(&self.fit)
-            .ok()?
-            .lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
-    }
-
-    fn fit_system(&self) -> Option<SystemId> {
-        Some(SystemId {
-            bytes: self.field("bytes")?.parse().ok()?,
-            sha256: unhex(self.field("sha256")?)?,
-        })
-    }
-
-    fn behaviour(&self) -> Option<Behaviour> {
-        Behaviour::from_name(self.field("behaviour")?)
-    }
-
-    fn loads(&self) -> bool {
-        self.behaviour().is_some() && self.fit_system() == Some(self.identity().system)
-    }
-
-    pub fn read(dir: &Path) -> Option<Image> {
-        Some(Image {
-            fit: fs::read(dir.join("fit")).ok()?,
-            system: fs::read(dir.join("system")).ok()?,
-        })
-    }
-
-    pub fn write(&self, dir: &Path) -> Result<(), Failure> {
-        if dir.exists() {
-            fs::remove_dir_all(dir)?;
-        }
-        fs::create_dir(dir)?;
-        fs::write(dir.join("system"), &self.system)?;
-        fs::write(dir.join("fit"), &self.fit)?;
-        Ok(())
-    }
+    update
+        .finish()
+        .map_err(|_| format!("{name}-not-written").into())
 }
 
 pub struct Device {
     dir: PathBuf,
-    images: PathBuf,
+    volumes: Volumes,
     store: FileStore,
     key: SigningKey,
     controller: VerifyingKey,
@@ -133,11 +110,21 @@ pub struct Device {
     reg: u32,
     boots: u32,
     boot: BootInfo,
+    build: BuildIdentity,
     booted: Instant,
 }
 
-fn slot_dir(dir: &Path, slot: Slot) -> PathBuf {
-    dir.join(format!("slot-{slot}"))
+fn approved(dir: &Path) -> Result<Approved, Failure> {
+    Ok(Approved::load(&dir.join("approved"))?)
+}
+
+fn behaviour(dir: &Path, build: &BuildIdentity) -> Result<Behaviour, Failure> {
+    let fit = hex(&build.fit_sha256);
+    let text = fs::read_to_string(dir.join("behaviours"))?;
+    Ok(text
+        .lines()
+        .find_map(|l| Behaviour::from_name(l.strip_prefix(&fit)?.strip_prefix(' ')?))
+        .ok_or("no behaviour")?)
 }
 
 fn refused(e: &TxnError) -> String {
@@ -152,7 +139,13 @@ fn uuid(id: &BootId) -> String {
     [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
 }
 
-fn choose(dir: &Path, store: &mut FileStore, reg: u32) -> Result<(BootInfo, u32), Failure> {
+fn choose(
+    dir: &Path,
+    volumes: &Volumes,
+    store: &mut FileStore,
+    reg: u32,
+) -> Result<(BootInfo, u32), Failure> {
+    let approved = approved(dir)?;
     let snap = Snapshot::load(store);
     let newest = snap.newest();
     let decision = uboot::boot(
@@ -168,7 +161,7 @@ fn choose(dir: &Path, store: &mut FileStore, reg: u32) -> Result<(BootInfo, u32)
                 max_fail: r.max_fail,
             }),
         },
-        |s| Image::read(&slot_dir(dir, s)).is_some_and(|i| i.loads()),
+        |s| volumes.read_back(s).is_ok_and(|p| approved.holds(&p)),
     );
     let info = decision.boot_info().ok_or("U-Boot stopped")?;
     Ok((info, decision.reg))
@@ -178,7 +171,10 @@ impl Device {
     pub fn create(
         dir: &Path,
         controller: &VerifyingKey,
-        first: &Image,
+        approved: &str,
+        behaviours: &str,
+        builds: &Path,
+        first: &Package,
     ) -> Result<VerifyingKey, Failure> {
         fs::create_dir(dir)?;
         let mut seed = [0; 32];
@@ -186,14 +182,34 @@ impl Device {
         otactl::files::create(&dir.join("device.key"), hex(&seed).as_bytes())?;
         fs::write(dir.join("controller.pub"), hex(&controller.to_bytes()))?;
         fs::write(dir.join("boots"), "0")?;
-        first.write(&slot_dir(dir, Slot::A))?;
+        fs::write(dir.join("approved"), approved)?;
+        fs::write(dir.join("behaviours"), behaviours)?;
+        let volumes = Volumes::create(&dir.join("volumes"))?;
+        for (part, path) in [
+            (Part::System, system_path(builds, first)),
+            (Part::Fit, fit_path(builds, first)),
+        ] {
+            let mut update = volumes.update(Slot::A, part)?;
+            let mut file = read_only(&path)?;
+            let mut buffer = [0; CHUNK];
+            loop {
+                match file.read(&mut buffer)? {
+                    0 => break,
+                    n => update.write(&buffer[..n])?,
+                }
+            }
+            update.finish()?;
+        }
+        if volumes.read_back(Slot::A)? != *first {
+            return Err("the first build is not the approved one".into());
+        }
         let record = Record {
             seq: 1,
             active: Slot::A,
             flags: Slot::A.bootable_flag() | FLAG_FALLBACK_ALLOWED,
             max_fail: record::MAX_FAIL_DEFAULT,
             commit_time: 0,
-            build_id: [first.identity().system.build_id(), [0; 8]],
+            build_id: [first.identity.system.build_id(), [0; 8]],
         }
         .encode()
         .map_err(|e| format!("{e:?}"))?;
@@ -204,7 +220,7 @@ impl Device {
         Ok(SigningKey::from_bytes(&seed).verifying_key())
     }
 
-    pub fn power_on(dir: &Path, images: &Path, trial_limit: Duration) -> Result<Device, Failure> {
+    pub fn power_on(dir: &Path, trial_limit: Duration) -> Result<Device, Failure> {
         let mut store = FileStore::open(&dir.join("cache"))?;
         let key = SigningKey::from_bytes(
             &unhex(&fs::read_to_string(dir.join("device.key"))?).ok_or("bad device key")?,
@@ -214,10 +230,12 @@ impl Device {
         )
         .map_err(|_| "bad controller key")?;
         let boots: u32 = fs::read_to_string(dir.join("boots"))?.parse()?;
-        let (boot, reg) = choose(dir, &mut store, 0)?;
+        let volumes = Volumes::open(&dir.join("volumes"))?;
+        let (boot, reg) = choose(dir, &volumes, &mut store, 0)?;
+        let build = volumes.read_back(boot.slot)?.identity;
         let mut device = Device {
             dir: dir.to_owned(),
-            images: images.to_owned(),
+            volumes,
             store,
             confirmer: Confirmer::new(key.clone(), controller),
             key,
@@ -226,6 +244,7 @@ impl Device {
             reg,
             boots,
             boot,
+            build,
             booted: Instant::now(),
         };
         device.booted(boot, reg)?;
@@ -234,32 +253,25 @@ impl Device {
 
     fn booted(&mut self, boot: BootInfo, reg: u32) -> Result<(), Failure> {
         self.boot = boot;
+        self.build = self.volumes.read_back(boot.slot)?.identity;
         self.reg = reg;
         self.boots += 1;
         fs::write(self.dir.join("boots"), self.boots.to_string())?;
         self.confirmer = Confirmer::new(self.key.clone(), self.controller);
         self.booted = Instant::now();
-        if boot.trial && self.behaviour()? == Behaviour::Crashing {
+        if boot.trial && behaviour(&self.dir, &self.build)? == Behaviour::Crashing {
             self.restart()?;
         }
         Ok(())
     }
 
     fn restart(&mut self) -> Result<(), Failure> {
-        let (boot, reg) = choose(&self.dir, &mut self.store, self.reg)?;
+        let (boot, reg) = choose(&self.dir, &self.volumes, &mut self.store, self.reg)?;
         self.booted(boot, reg)
     }
 
     fn set_state(&mut self, state: u8) {
         self.reg = uboot::reg_compose(self.reg, state, uboot::reg_fail_count(self.reg));
-    }
-
-    fn image(&self) -> Result<Image, Failure> {
-        Ok(Image::read(&slot_dir(&self.dir, self.boot.slot)).ok_or("the running slot is empty")?)
-    }
-
-    fn behaviour(&self) -> Result<Behaviour, Failure> {
-        Ok(self.image()?.behaviour().ok_or("no behaviour")?)
     }
 
     pub fn boot_id(&self) -> BootId {
@@ -275,7 +287,7 @@ impl Device {
     }
 
     pub fn running(&self) -> Result<RunningSystem, Failure> {
-        let build = self.image()?.identity();
+        let build = self.build;
         let id = uuid(&self.boot_id());
         let boot = &self.boot;
         let chosen = [
@@ -341,7 +353,7 @@ impl Device {
                 boot_completed: true,
                 network: true,
                 sshd: true,
-                agent: self.behaviour()? == Behaviour::Good,
+                agent: behaviour(&self.dir, &self.build)? == Behaviour::Good,
             },
             remote,
         };
@@ -363,20 +375,52 @@ impl Device {
         &mut self,
         from: &BootId,
         slot: Slot,
-        build: &BuildIdentity,
+        package: &Package,
+        transfer: &mut dyn Transfer,
     ) -> Result<u32, Failure> {
         self.same_boot(from)?;
-        let image = Image::read(&self.images.join(hex(&build.fit_sha256)))
-            .ok_or("the prepared image is missing")?;
+        if !approved(&self.dir)?.holds(package) {
+            return Err("not-approved".into());
+        }
         let lease =
             txn::begin_update(&mut self.store, &self.boot, slot).map_err(|e| refused(&e))?;
-        let target = slot_dir(&self.dir, slot);
-        image.write(&target)?;
-        let written = Image::read(&target).ok_or("the written slot is unreadable")?;
+        transfer.ready()?;
+        self.volumes.update(slot, Part::Fit)?.finish()?;
+        let system = self.volumes.update(slot, Part::System)?;
+        let identity = &package.identity;
+        receive(
+            transfer,
+            system,
+            Part::System,
+            identity.system.bytes,
+            &identity.system.sha256,
+        )?;
+        let fit = self.volumes.update(slot, Part::Fit)?;
+        receive(
+            transfer,
+            fit,
+            Part::Fit,
+            package.fit_bytes,
+            &identity.fit_sha256,
+        )?;
+        match transfer.read(&mut [0]) {
+            Ok(0) => {}
+            Ok(_) => return Err("too-long".into()),
+            Err(_) => return Err("not-closed".into()),
+        }
+        transfer.written()?;
+        let readback = self.volumes.read_back(slot)?;
+        if readback.fit_bytes != package.fit_bytes {
+            return Err("the-slot-holds-another-length".into());
+        }
+        let approved = approved(&self.dir)?;
+        let bound = approved
+            .by_fit(&readback.identity.fit_sha256)
+            .ok_or("the-slot-holds-an-unapproved-FIT")?;
         let evidence = ImageEvidence {
-            manifest: *build,
-            readback: written.identity(),
-            fit_system: written.fit_system().ok_or("no system in the FIT")?,
+            manifest: *identity,
+            readback: readback.identity,
+            fit_system: bound.identity.system,
         };
         let record = txn::mark_installed(&mut self.store, &self.boot, lease, &evidence)
             .map_err(|e| refused(&e))?;
@@ -390,8 +434,8 @@ impl Device {
         build: &BuildIdentity,
     ) -> Result<u32, Failure> {
         self.same_boot(from)?;
-        let held = Image::read(&slot_dir(&self.dir, slot)).ok_or("the slot is empty")?;
-        if held.identity() != *build {
+        let held = self.volumes.read_back(slot)?;
+        if held.identity != *build || !approved(&self.dir)?.holds(&held) {
             return Err("the-slot-holds-another-build".into());
         }
         Ok(
