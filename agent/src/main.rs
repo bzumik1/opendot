@@ -1,6 +1,10 @@
 #[cfg(not(test))]
 #[macro_use]
 mod log;
+#[cfg(all(test, feature = "announce"))]
+mod alsa;
+#[cfg(test)]
+mod alsa_identity;
 #[cfg(feature = "announce")]
 mod announce;
 mod api;
