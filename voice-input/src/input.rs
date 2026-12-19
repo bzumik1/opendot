@@ -4,7 +4,7 @@ use crate::{
 };
 use micprobe::{
     frame::{Layout, Sku, UL9_CHANNELS, UL9_RATE},
-    mute::{Closed, Event, Policy, Profile},
+    mute::{Closed, Event, MuteReading, Policy, Profile},
     mute_events::{EventDevice, MuteEvents},
     mute_sensor::{Opener, Polarity, Status},
     split::Pipeline,
@@ -192,7 +192,13 @@ where
             Ok(()) => {
                 let end_ns = captured.mono_ns.saturating_sub(captured.uncertainty_ns);
                 let samples = &output.voice_mics[self.microphone];
-                match self.shared.push(samples, end_ns, (self.clock)()) {
+                let [reading] = poll.readings.as_slice() else {
+                    return self.doubt(Reason::Clock);
+                };
+                if reading.reading != MuteReading::Unmuted {
+                    return self.doubt(Reason::Clock);
+                }
+                match self.shared.push(samples, end_ns, reading.taken_ns) {
                     Pushed::Open => {
                         self.rearming = false;
                         self.state = State::Open;
@@ -203,6 +209,7 @@ where
                         self.state = State::Rearming;
                         self.state
                     }
+                    Pushed::Stale => self.doubt(Reason::Clock),
                     Pushed::Overflow => self.doubt(Reason::Overflow),
                 }
             }

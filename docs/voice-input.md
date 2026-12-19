@@ -66,6 +66,14 @@ A policy is refused if it is not synthetic, if it assumes more than 1000 ms, if 
 
 **250 ms is a test profile, not a measured or recommended value.** What is known of the real switch path is in [mic.md](mic.md).
 
+### Switch reading age at delivery
+
+The input measures age from the start of the switch query. Time spent collecting events, processing the period and waiting for the audio queue counts against the same budget. Under the default policy, a query that took 50 ms has less than 50 ms left. A start at exactly 100 ms is refused. A clock value earlier than the reading also invalidates it.
+
+Before releasing audio, the input checks the current unmuted reading and, if already open, the previous reading. If either has expired, it clears the queue and withholds the period from the wake word listener even if there is no active session. Recovery requires a fresh hold. Starting, restarting or reading a session cannot extend the lifetime of the last reading. The injected monotonic clock runs under the queue lock for these checks and must return promptly without calling back into the input, tap or session.
+
+The simulation tests delay a switch query by 100 or 150 ms with and without a session. They check the listener, queue, lost session and hold. A separate 50 ms delay tests admission one nanosecond before expiry and at expiry. These checks cover software delays after polling begins. They cannot detect an unreported physical press or bound the time before an event reaches the kernel.
+
 ### Drift
 
 The gate measures the sample clock against the host clock and stays closed until the rate is qualified. Up to 500 ppm is covered by the retention. Beyond it the input closes as `unsynced` and does not open again until the rate is back.

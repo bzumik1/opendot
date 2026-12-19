@@ -38,6 +38,7 @@ pub(crate) enum Rearm {
 pub(crate) enum Pushed {
     Open,
     Rearm,
+    Stale,
     Overflow,
 }
 
@@ -52,12 +53,18 @@ struct Current {
 #[derive(Default)]
 struct Ring {
     open: bool,
-    fresh_ns: u64,
+    reading_ns: u64,
     next_id: u64,
     current: Option<Current>,
     queue: VecDeque<i16>,
     rearm: Option<Rearm>,
     dropped: u64,
+}
+
+fn fresh(reading_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
+    now_ns
+        .checked_sub(reading_ns)
+        .is_some_and(|age| age < limit_ns)
 }
 
 impl Ring {
@@ -74,7 +81,7 @@ impl Ring {
     }
 
     fn stalled(&mut self, now_ns: u64, stall_ns: u64) -> bool {
-        if now_ns.saturating_sub(self.fresh_ns) < stall_ns {
+        if fresh(self.reading_ns, now_ns, stall_ns) {
             return false;
         }
         self.close();
@@ -154,16 +161,23 @@ impl Shared {
         self.lock().rearm.take()
     }
 
-    pub(crate) fn push(&self, samples: &[f32], captured_ns: u64, now_ns: u64) -> Pushed {
+    pub(crate) fn push(&self, samples: &[f32], captured_ns: u64, reading_ns: u64) -> Pushed {
         let mut ring = self.lock();
-        if ring.rearm.is_some() {
-            return Pushed::Rearm;
+        let now_ns = (self.clock)();
+        if let Some(reason) = ring.rearm {
+            return match reason {
+                Rearm::SessionEnded => Pushed::Rearm,
+                Rearm::Stalled => Pushed::Stale,
+            };
         }
-        if ring.current.is_some() && ring.stalled(now_ns, self.stall_ns) {
-            return Pushed::Rearm;
+        if !fresh(reading_ns, now_ns, self.stall_ns)
+            || (ring.open && !fresh(ring.reading_ns, now_ns, self.stall_ns))
+        {
+            ring.close();
+            return Pushed::Stale;
         }
         ring.open = true;
-        ring.fresh_ns = now_ns;
+        ring.reading_ns = reading_ns;
         let Some(mut current) = ring.current else {
             return Pushed::Open;
         };
@@ -196,8 +210,8 @@ pub struct Tap(pub(crate) Arc<Shared>);
 
 impl Tap {
     pub fn start(&self, samples: usize) -> Option<Session> {
-        let now_ns = (self.0.clock)();
         let mut ring = self.0.lock();
+        let now_ns = (self.0.clock)();
         if !ring.open || ring.current.is_some() || ring.stalled(now_ns, self.0.stall_ns) {
             return None;
         }
@@ -237,11 +251,14 @@ pub struct Session {
 
 impl Session {
     pub fn restart(&mut self) {
-        let now_ns = (self.shared.clock)();
         let mut ring = self.shared.lock();
+        let now_ns = (self.shared.clock)();
         let Some(current) = ring.current.filter(|c| c.id == self.id) else {
             return;
         };
+        if ring.stalled(now_ns, self.shared.stall_ns) {
+            return;
+        }
         ring.discard();
         ring.current = Some(Current {
             started_ns: now_ns,
@@ -252,8 +269,8 @@ impl Session {
     }
 
     fn current(&self) -> Option<(MutexGuard<'_, Ring>, Current)> {
-        let now_ns = (self.shared.clock)();
         let mut ring = self.shared.lock();
+        let now_ns = (self.shared.clock)();
         let current = ring.current.filter(|c| c.id == self.id)?;
         (!ring.stalled(now_ns, self.shared.stall_ns)).then_some((ring, current))
     }
@@ -345,6 +362,69 @@ mod tests {
         }
         assert_eq!(skip.samples(1_000_000_000), 0);
         assert_eq!(skip.samples(u64::MAX), 0);
+    }
+
+    #[test]
+    fn even_the_first_release_needs_a_current_switch_reading() {
+        let policy = Policy {
+            max_reading_age: 4800,
+            ..Policy::synthetic(UL9_RATE)
+        };
+        let now = 1_000_000_000;
+        for (reading, expected) in [
+            (now + 1, Pushed::Stale),
+            (now, Pushed::Open),
+            (now - 49_999_999, Pushed::Open),
+            (now - 50_000_000, Pushed::Stale),
+        ] {
+            let shared = Shared::new(&policy, Arc::new(move || now));
+            assert_eq!(shared.push(&[], now, reading), expected);
+            assert_eq!(Tap(shared).start(1).is_some(), expected == Pushed::Open);
+        }
+    }
+
+    #[test]
+    fn a_clock_behind_the_switch_reading_revokes_an_active_session() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let now = Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = Arc::clone(&now);
+        let shared = Shared::new(
+            &Policy::synthetic(UL9_RATE),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        let tap = Tap(Arc::clone(&shared));
+        let at = now.load(Ordering::SeqCst);
+        assert_eq!(shared.push(&[], at, at), Pushed::Open);
+        let mut session = tap.start(1).unwrap();
+        now.store(at - 1, Ordering::SeqCst);
+        assert_eq!(session.read(&mut [0]), Read::Lost);
+        now.store(at, Ordering::SeqCst);
+        assert!(tap.start(1).is_none());
+        assert_eq!(session.capture(), Capture::Lost);
+    }
+
+    #[test]
+    fn restart_cannot_bridge_an_expired_switch_reading() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let now = Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = Arc::clone(&now);
+        let shared = Shared::new(
+            &Policy::synthetic(UL9_RATE),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        let tap = Tap(Arc::clone(&shared));
+        let at = now.load(Ordering::SeqCst);
+        assert_eq!(shared.push(&[], at, at), Pushed::Open);
+        let mut session = tap.start(1).unwrap();
+        now.store(at + shared.stall_ns, Ordering::SeqCst);
+        session.restart();
+        assert_eq!(shared.lock().rearm, Some(Rearm::Stalled));
+        assert_eq!(
+            shared.push(&[], at + shared.stall_ns, at + shared.stall_ns),
+            Pushed::Stale
+        );
+        assert_eq!(session.capture(), Capture::Lost);
+        assert!(tap.start(1).is_none());
     }
 
     #[test]
