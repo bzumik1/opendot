@@ -78,11 +78,11 @@ done
 install -d -m 0755 "$NOTICES" "$NOTICES/licenses"
 find "$NOTICES" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
 find "$NOTICES/licenses" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
-install -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
-install -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
-install -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"
+install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
+install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
+install -T -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"
 for f in "$RUST_LICENSES"/*.txt; do
-	install -m 0644 "$f" "$NOTICES/licenses/$(basename "$f")"
+	install -T -m 0644 "$f" "$NOTICES/licenses/$(basename "$f")"
 done
 
 for f in usr/bin/flock usr/bin/logger sbin/syslogd usr/sbin/opendot-agent-supervise etc/init.d/S60opendot-agent; do

@@ -338,14 +338,19 @@ check '[ "$(cat "$WORK/rustc.args")" = "$(printf "%s\n%s" --print sysroot)" ] &&
 check '! grep -q "^CFLAGS=\|^CC=\|^CARGO_BUILD_TARGET=" "$WORK/rustc.env" && grep -q "^HOME=$WORK/home$" "$WORK/rustc.env"' "notices: rustc runs under env -i with the cargo environment"
 check 'grep -qx "stub notices profile 0, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "notices: crates.txt is installed from the generator output"
 check 'cmp -s "$WORK/opendot/agent/licenses/musl-COPYRIGHT" "$WORK/target/$NOTICE_DIR/musl-COPYRIGHT" && cmp -s "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/target/$NOTICE_DIR/COPYRIGHT-library.html"' "notices: musl and Rust library copyright files are installed"
-all_installed=1
-for name in $LICENSE_NAMES EXTRA-LICENSE; do
-	cmp -s "$WORK/sysroot/share/doc/rust/licenses/$name.txt" "$WORK/target/$NOTICE_DIR/licenses/$name.txt" || all_installed=0
-done
-check '[ "$all_installed" = 1 ] && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/README.md" ]' "notices: all twelve required licence texts and the extra *.txt are installed, README.md is not"
+installed_texts_match() {
+	for name in $LICENSE_NAMES EXTRA-LICENSE; do
+		cmp -s "$WORK/sysroot/share/doc/rust/licenses/$name.txt" "$WORK/target/$NOTICE_DIR/licenses/$name.txt" || return 1
+	done
+}
+
+notice_error() {
+	grep -qF "$expect_missing" "$WORK/post.out"
+}
+
+check 'installed_texts_match && [ ! -e "$WORK/target/$NOTICE_DIR/licenses/README.md" ]' "notices: all twelve required licence texts and the extra *.txt are installed, README.md is not"
 check '[ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 16 ]' "notices: exactly sixteen files are installed"
-modes=$(for f in crates.txt musl-COPYRIGHT COPYRIGHT-library.html licenses/Apache-2.0.txt licenses/Unicode-3.0.txt licenses/EXTRA-LICENSE.txt; do stat -c %a "$WORK/target/$NOTICE_DIR/$f"; done | sort -u)
-check '[ "$modes" = 644 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR")" = 755 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR/licenses")" = 755 ]' "notices: files are 0644 and directories 0755"
+check '[ -z "$(find "$WORK/target/$NOTICE_DIR" -type f ! -perm 0644 -print)" ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR")" = 755 ] && [ "$(stat -c %a "$WORK/target/$NOTICE_DIR/licenses")" = 755 ]' "notices: files are 0644 and directories 0755"
 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
 status=$?
@@ -380,6 +385,14 @@ KEEP_TARGET=
 check 'status_nonzero && [ -f "$WORK/outside/file" ] && grep -q "is not a plain directory" "$WORK/post.out"' "notices: a symlinked notice directory stops the build and nothing behind it is touched"
 rm -rf "$WORK/outside"
 
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR/crates.txt"
+KEEP_TARGET=1
+post_default
+status=$?
+KEEP_TARGET=
+check 'status_nonzero && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt/crates.txt" ]' "notices: a directory cannot stand in for the generated text"
+
 touch "$WORK/cargo.fail"
 post_default
 status=$?
@@ -411,14 +424,13 @@ status=$?
 check 'status_nonzero && grep -q "gave no directory" "$WORK/post.out" && [ ! -e "$WORK/cargo.args" ]' "notices: an empty sysroot stops before cargo"
 rm -f "$WORK/rustc.empty"
 
-for missing in COPYRIGHT-library.html; do
-	mv "$WORK/sysroot/share/doc/rust/$missing" "$WORK/missing.keep"
-	post_default
-	status=$?
-	expect_missing="$missing is missing or empty"
-	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $missing fails the build before anything is installed"
-	mv "$WORK/missing.keep" "$WORK/sysroot/share/doc/rust/$missing"
-done
+missing=COPYRIGHT-library.html
+mv "$WORK/sysroot/share/doc/rust/$missing" "$WORK/missing.keep"
+post_default
+status=$?
+expect_missing="$missing is missing or empty"
+check 'status_nonzero && notice_error && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $missing fails the build before anything is installed"
+mv "$WORK/missing.keep" "$WORK/sysroot/share/doc/rust/$missing"
 
 mv "$WORK/sysroot/share/doc/rust/licenses" "$WORK/licenses.keep"
 post_default
@@ -431,7 +443,7 @@ for name in $LICENSE_NAMES; do
 	post_default
 	status=$?
 	expect_missing="licenses/$name.txt is missing or empty"
-	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $name.txt fails the build while the other texts remain"
+	check 'status_nonzero && notice_error && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a missing $name.txt fails the build while the other texts remain"
 	mv "$WORK/missing.keep" "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
 done
 
@@ -440,7 +452,7 @@ for name in MIT EXTRA-LICENSE; do
 	post_default
 	status=$?
 	expect_missing="licenses/$name.txt is missing or empty"
-	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty $name.txt fails the build"
+	check 'status_nonzero && notice_error && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: an empty $name.txt fails the build"
 	echo "licence $name" > "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
 done
 
@@ -456,7 +468,7 @@ for name in Apache-2.0 EXTRA-LICENSE; do
 	post_default
 	status=$?
 	expect_missing="licenses/$name.txt is a symlink"
-	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $name.txt fails the build"
+	check 'status_nonzero && notice_error && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $name.txt fails the build"
 	rm "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
 	mv "$WORK/license.keep" "$WORK/sysroot/share/doc/rust/licenses/$name.txt"
 done
@@ -467,7 +479,7 @@ for input in "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/opendo
 	post_default
 	status=$?
 	expect_missing="$(basename "$input") is a symlink"
-	check 'status_nonzero && grep -q "$expect_missing" "$WORK/post.out" && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $(basename "$input") fails the build"
+	check 'status_nonzero && notice_error && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: a symlinked $(basename "$input") fails the build"
 	rm "$input"
 	mv "$WORK/input.keep" "$input"
 done
@@ -491,7 +503,7 @@ for victim in usr/share usr/share/licenses; do
 	status=$?
 	KEEP_TARGET=
 	expect_missing="$WORK/target/$victim is not a plain directory"
-	check 'status_nonzero && grep -qF "$expect_missing" "$WORK/post.out" && [ "$(ls "$WORK/outside")" = file ] && [ ! -e "$WORK/outside/opendot-agent" ]' "notices: a symlinked $victim stops the build before anything is installed behind it"
+	check 'status_nonzero && notice_error && [ "$(ls "$WORK/outside")" = file ] && [ ! -e "$WORK/outside/opendot-agent" ]' "notices: a symlinked $victim stops the build before anything is installed behind it"
 	rm -rf "$WORK/outside"
 done
 

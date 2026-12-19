@@ -6,13 +6,23 @@ import stat
 import sys
 import tempfile
 import tomllib
+import unicodedata
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
 SPDX = re.compile(r"^[A-Za-z0-9.+() -]+$")
-NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|unlicense|patents|copyright)", re.IGNORECASE)
+NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|unlicense|patents|copyright|acknowledge?ments?|authors|credits|attribution)", re.IGNORECASE)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 MAX_NOTICE = 1 << 20
+MAX_SOURCE = 4 << 20
+MAX_LINE = 200
+MAX_TERMS = 100
+SOURCE_SUFFIXES = (".rs", ".c", ".h", ".pl", ".S", ".inl", ".asm", ".sh")
+LEADER = re.compile(r"^\s*(?://[/!]?|/\*+|\*+|#+|;+|@+)\s*(.*?)\s*(?:\*+/)?\s*$")
+COPYRIGHT = re.compile(r"^(?:Portions )?Copyright(?: \([cC]\)| ©)? \d{4}\b.*$")
+COPYRIGHT_START = re.compile(r"^(?:Portions )?Copyright\b")
+GRANT = "Permission is hereby granted, free of charge"
+GRANT_END = "DEALINGS IN THE SOFTWARE"
 RULE = "=" * 72
 THIN = "-" * 72
 
@@ -29,7 +39,7 @@ BASE = {
     "cpufeatures 0.3.2": DUAL,
     "crypto-common 0.2.2": DUAL,
     "ctutils 0.4.9": DUAL,
-    "curve25519-dalek 5.1.0": ("LICENSE",),
+    "curve25519-dalek 5.1.0": ("ACKNOWLEDGEMENTS.md", "LICENSE"),
     "digest 0.11.3": DUAL,
     "getrandom 0.4.4": DUAL,
     "hybrid-array 0.4.16": DUAL,
@@ -65,6 +75,34 @@ HTTPS = {
     "zeroize 1.9.2": DUAL,
 }
 PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}}
+SOURCES = {
+    "ring 0.17.14": {
+        "lines": (
+            "Copyright (c) 2014, Google Inc.",
+            "Copyright (c) 2014, Intel Corporation. All Rights Reserved.",
+            "Copyright (c) 2015 CloudFlare, Inc.",
+            "Copyright (c) 2020, CloudFlare Ltd.",
+            "Copyright (c) 2022, ARM Inc.",
+            "Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.",
+            "Copyright 2016 David Judd.",
+            "Copyright 2020 The BoringSSL Authors",
+            "Portions Copyright (c) 2016, Google Inc.",
+        ),
+        "terms": ("src/polyfill/slice.rs",),
+    },
+    "rustls-webpki 0.103.17": {
+        "lines": (
+            "Copyright 2015 Brian Smith.",
+            "Copyright 2022 Rafael Fernández López.",
+            "Copyright 2023 Daniel McCarney.",
+        ),
+        "terms": (),
+    },
+    "untrusted 0.9.0": {
+        "lines": ("Copyright 2015-2019 Brian Smith.", "Copyright 2015-2021 Brian Smith.", "Copyright 2020 Brian Smith."),
+        "terms": (),
+    },
+}
 
 
 class Failure(Exception):
@@ -184,7 +222,7 @@ def classify(seen, lock, profile):
     return registry
 
 
-def read_regular(crate, relative):
+def read_regular(crate, relative, limit=MAX_NOTICE, allow_empty=False):
     current = crate
     parts = relative.split("/")
     for index, part in enumerate(parts):
@@ -203,11 +241,11 @@ def read_regular(crate, relative):
     try:
         descriptor = os.open(current, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, "rb") as handle:
-            raw = handle.read(MAX_NOTICE + 1)
+            raw = handle.read(limit + 1)
     except OSError as error:
         fail(f"cannot read {relative} in {crate.name}: {error}")
-    if len(raw) > MAX_NOTICE:
-        fail(f"{relative} in {crate.name} is larger than {MAX_NOTICE} bytes")
+    if len(raw) > limit:
+        fail(f"{relative} in {crate.name} is larger than {limit} bytes")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -215,7 +253,7 @@ def read_regular(crate, relative):
     if "\x00" in text:
         fail(f"{relative} in {crate.name} holds a NUL byte")
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-    if not text.strip():
+    if not text.strip() and not allow_empty:
         fail(f"{relative} in {crate.name} is empty")
     return text
 
@@ -228,6 +266,78 @@ def find_notices(crate):
                 path = pathlib.Path(directory) / name
                 found.append(path.relative_to(crate).as_posix())
     return sorted(found)
+
+
+def comment_body(line):
+    match = LEADER.match(line)
+    return None if match is None else match.group(1)
+
+
+def scan_source(crate, reviewed):
+    lines = set()
+    terms = {}
+    sources = []
+    for directory, directories, files in os.walk(crate, followlinks=False):
+        base = pathlib.Path(directory)
+        for name in directories:
+            if stat.S_ISLNK(os.lstat(base / name).st_mode):
+                fail(f"{(base / name).relative_to(crate).as_posix()} in {crate.name} is a symlink")
+        for name in files:
+            if not name.endswith(SOURCE_SUFFIXES):
+                continue
+            relative = (base / name).relative_to(crate).as_posix()
+            if relative in reviewed:
+                continue
+            sources.append(relative)
+    for relative in sorted(sources):
+        text = read_regular(crate, relative, MAX_SOURCE, True)
+        bodies = [comment_body(line) for line in text.split("\n")]
+        for body in bodies:
+            if body is None:
+                continue
+            body = " ".join(body.split())
+            if COPYRIGHT.match(body):
+                if len(body) > MAX_LINE or any(unicodedata.category(c) == "Cc" for c in body):
+                    fail(f"{relative} in {crate.name} has an unusable copyright line")
+                lines.add(body)
+            elif COPYRIGHT_START.match(body):
+                fail(f"{relative} in {crate.name} has an unrecognised copyright line")
+        for index, body in enumerate(bodies):
+            if body is None or not body.startswith(GRANT):
+                continue
+            start = end = index
+            while start > 0 and bodies[start - 1] is not None:
+                start -= 1
+            while end + 1 < len(bodies) and bodies[end + 1] is not None:
+                end += 1
+            block = bodies[start : end + 1]
+            if len(block) > MAX_TERMS or not any(GRANT_END in line for line in block):
+                fail(f"{relative} in {crate.name} has terms that are not a complete MIT grant")
+            terms.setdefault("\n".join(block).strip("\n"), set()).add(relative)
+    return sorted(lines), terms
+
+
+def source_attribution(name, version, crate, reviewed, texts):
+    key = f"{name} {version}"
+    expected = SOURCES[key]
+    lines, found = scan_source(crate, reviewed)
+    missing = [line for line in expected["lines"] if line not in lines]
+    if missing:
+        fail(f"{key} source lacks the reviewed copyright lines {missing}")
+    sources = {path for paths in found.values() for path in paths}
+    absent = sorted(set(expected["terms"]) - sources)
+    if absent:
+        fail(f"{key} source lacks the reviewed terms in {absent}")
+    known = [" ".join(text.split()) for text in texts]
+    extra = {
+        block: paths
+        for block, paths in found.items()
+        if not any(" ".join(block.split()) in text for text in known)
+    }
+    out = [THIN, "Source copyright lines", THIN] + lines
+    for block in sorted(extra):
+        out += [THIN, "Source terms: " + ", ".join(sorted(extra[block])), THIN, block]
+    return out
 
 
 def package_section(name, version, manifest, checksum):
@@ -275,8 +385,12 @@ def package_section(name, version, manifest, checksum):
         "Source: crates.io",
         f"Checksum: {checksum}",
     ]
+    texts = []
     for relative in expected:
-        lines += [THIN, f"File: {relative}", THIN, read_regular(crate, relative)]
+        texts.append(read_regular(crate, relative))
+        lines += [THIN, f"File: {relative}", THIN, texts[-1]]
+    if f"{name} {version}" in SOURCES:
+        lines += source_attribution(name, version, crate, set(expected), texts)
     return "\n".join(lines)
 
 
