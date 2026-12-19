@@ -17,7 +17,9 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Agent service and key tool
-        run: sh tools/test-agent-service.sh
+        run: |
+          sh tools/test-agent-service.sh
+          sh tools/test-agent-init.sh
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
