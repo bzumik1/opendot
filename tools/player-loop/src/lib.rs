@@ -298,6 +298,7 @@ struct HaltProbe {
 
 #[derive(Default)]
 struct Served {
+    watch_failed: bool,
     requests: u32,
     sent: u64,
     complete: bool,
@@ -522,9 +523,21 @@ fn answer(
     }
     served.complete = complete;
     if watch {
-        while !done.load(Ordering::SeqCst) {
-            if listener.accept().is_ok() {
-                served.requests += 1;
+        loop {
+            let finished = done.load(Ordering::SeqCst);
+            match listener.accept() {
+                Ok(_) => {
+                    served.requests += 1;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    served.watch_failed = true;
+                    break;
+                }
+            }
+            if finished {
+                break;
             }
             thread::sleep(TICK);
         }
@@ -656,6 +669,7 @@ impl Observed {
         expect(!self.timed_out, "the run timed out");
         let halt_fault = self.mode == Mode::HaltFault;
         if halt_fault {
+            expect(!self.served.watch_failed, "the loopback listener failed");
             expect(!self.closed, "the player reported a clean close");
         } else {
             expect(self.closed, "the player did not close cleanly");
@@ -901,14 +915,19 @@ pub fn session<P: Pcm + Send + 'static>(
             thread::sleep(TICK);
         }
     }
-    if mode == Mode::HaltFault && started.is_ok() {
+    if mode == Mode::HaltFault && started.is_ok() && !cancelled && !timed_out {
         probe.healthy_quiet = Some(player.healthy());
         probe.refused = player.play(&url, Order::now()).err();
         probe.healthy_after = Some(player.healthy());
     }
     let shutdown_start = Instant::now();
     player.close();
-    let closed = player.wait_closed(shutdown_start + QUIET_LIMIT);
+    let limit = if mode == Mode::HaltFault {
+        SHUTDOWN_LIMIT
+    } else {
+        QUIET_LIMIT
+    };
+    let closed = player.wait_closed(shutdown_start + limit);
     probe.shutdown = shutdown_start.elapsed();
     drop(player);
     let released = until(RELEASE_LIMIT, || released.load(Ordering::SeqCst));
