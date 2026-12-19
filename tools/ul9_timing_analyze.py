@@ -12,6 +12,7 @@ DEVICE = "hw:0,9"
 INT63 = 2**63 - 1
 INT64 = 2**63
 NS_PER_S = 10**9
+EXCURSION_NS = 5_000_000
 
 UINT = r"(?:0|[1-9][0-9]{0,18})"
 SINT = r"(?:0|-?[1-9][0-9]{0,18})"
@@ -176,6 +177,7 @@ def analyze(report):
     previous = None
     repeats = 0
     repeats_same_pointer = 0
+    excursions = {"residual": 0, "naive": 0, "step": 0}
     if not report["start_before"] <= trigger <= report["start_after"]:
         flags.append(("report", "trigger-outside-start-bracket"))
     for sample in samples:
@@ -188,6 +190,10 @@ def analyze(report):
         age = sample["before"] - sample["status"]
         bracket = sample["after"] - sample["before"]
         scope = "index=%d" % index
+        if abs(residual) > EXCURSION_NS:
+            excursions["residual"] += 1
+        if abs(naive_residual) > EXCURSION_NS:
+            excursions["naive"] += 1
         if sample["status"] > sample["after"]:
             flags.append((scope, "status-after-bracket"))
         if elapsed < 0:
@@ -210,6 +216,8 @@ def analyze(report):
             if pointer < previous["pointer"]:
                 flags.append((scope, "pointer-went-backwards"))
             step = (sample["status"] - previous["status"]) - frames_ns(pointer - previous["pointer"])
+            if abs(step) > EXCURSION_NS:
+                excursions["step"] += 1
             if abs(step) > period_ns:
                 flags.append((scope, "step-deviates-from-pointer-by-more-than-nominal-period"))
         row = {
@@ -237,6 +245,7 @@ def analyze(report):
         "reads": len(rows),
         "rows": rows,
         "flags": flags,
+        "excursions": excursions,
         "repeats": repeats,
         "repeats_same_pointer": repeats_same_pointer,
         "max_bracket": max(row["bracket"] for row in rows),
@@ -273,6 +282,15 @@ def render(result):
     out.append(
         "smaller_worst_residual=%s pointer_worst_ns=%d naive_worst_ns=%d"
         % (result["closer"], round_ns(result["worst"]), round_ns(result["naive_worst"]))
+    )
+    out.append(
+        "excursions_over_%dns pointer_residual=%d naive_residual=%d pointer_step_error=%d"
+        % (
+            EXCURSION_NS,
+            result["excursions"]["residual"],
+            result["excursions"]["naive"],
+            result["excursions"]["step"],
+        )
     )
     for row in result["rows"]:
         out.append(

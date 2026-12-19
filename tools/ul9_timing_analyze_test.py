@@ -350,6 +350,65 @@ def row_after(i):
     return status + 20_000 + 3_000
 
 
+class Excursions(unittest.TestCase):
+    MS = 1_000_000
+
+    def pair(self, second):
+        rows = [
+            row(0, avail=960, status=TRIGGER + 10 * self.MS),
+            row(1, avail=960, status=TRIGGER + second),
+        ]
+        return run(report(period=960, rows=rows))
+
+    def test_five_milliseconds_exactly_is_not_counted_and_one_nanosecond_more_is(self):
+        at = self.pair(25 * self.MS)
+        self.assertEqual([r["residual"] for r in at["rows"]], [0, 5 * self.MS])
+        self.assertEqual(at["excursions"], {"residual": 0, "naive": 0, "step": 0})
+        self.assertEqual(flag_codes(at), [])
+        over = self.pair(25 * self.MS + 1)
+        self.assertEqual(over["excursions"], {"residual": 1, "naive": 1, "step": 1})
+        self.assertEqual(flag_codes(over), [])
+
+    def test_the_negative_side_is_counted_the_same_way(self):
+        self.assertEqual(self.pair(15 * self.MS)["excursions"], {"residual": 0, "naive": 0, "step": 0})
+        under = self.pair(15 * self.MS - 1)
+        self.assertEqual(under["excursions"], {"residual": 1, "naive": 1, "step": 1})
+        self.assertEqual(flag_codes(under), [])
+
+    def test_the_counts_are_separate_for_each_quantity(self):
+        rows = [row(0, avail=960, status=TRIGGER + 15 * self.MS + 1)]
+        self.assertEqual(run(report(period=960, rows=rows))["excursions"], {"residual": 1, "naive": 1, "step": 0})
+        rows = [row(0, avail=960, status=TRIGGER + 5 * self.MS + 1), row(1, avail=960, status=TRIGGER + 25 * self.MS)]
+        self.assertEqual(run(report(period=960, rows=rows))["excursions"], {"residual": 0, "naive": 0, "step": 1})
+        rows = [row(0, avail=960, status=TRIGGER + 10 * self.MS), row(1, avail=1, status=TRIGGER + 20 * self.MS)]
+        self.assertEqual(run(report(period=960, rows=rows))["excursions"], {"residual": 1, "naive": 0, "step": 1})
+
+    def test_the_comparison_is_exact_not_rounded(self):
+        result = run(report(period=960, rows=[row(0, avail=1, status=TRIGGER + 5_010_417)]))
+        self.assertGreater(result["rows"][0]["residual"], 5 * self.MS)
+        self.assertEqual(az.round_ns(result["rows"][0]["residual"]), 5 * self.MS)
+        self.assertEqual(result["excursions"]["residual"], 1)
+
+    def test_every_period_size_uses_the_same_fixed_threshold(self):
+        small = run(report(period=48, rows=[row(0, avail=48, status=TRIGGER + 5 * self.MS + 500_001)]))
+        self.assertEqual(small["excursions"]["residual"], 1)
+        self.assertEqual(flag_codes(small), ["residual-exceeds-nominal-period"])
+        at = run(report(period=4800, rows=[row(0, avail=4800, status=TRIGGER + 55 * self.MS)]))
+        self.assertEqual(at["excursions"], {"residual": 0, "naive": 0, "step": 0})
+        over = run(report(period=4800, rows=[row(0, avail=4800, status=TRIGGER + 55 * self.MS + 1)]))
+        self.assertEqual(over["excursions"]["residual"], 1)
+        self.assertEqual(flag_codes(over), [])
+
+    def test_the_counts_are_printed_apart_from_the_flags(self):
+        out, err = io.StringIO(), io.StringIO()
+        rows = [row(0, avail=960, status=TRIGGER + 10 * self.MS), row(1, avail=960, status=TRIGGER + 25 * self.MS + 1)]
+        self.assertEqual(az.main(["x"], io.BytesIO(report(period=960, rows=rows)), out, err), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("excursions_over_5000000ns pointer_residual=1 naive_residual=1 pointer_step_error=1", lines)
+        self.assertIn("flags=0", lines)
+        self.assertEqual([line for line in lines if line.startswith("flag ")], [])
+
+
 class Rendering(unittest.TestCase):
     def test_the_summary_of_the_qemu_shaped_report(self):
         rows = [
