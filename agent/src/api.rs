@@ -1,0 +1,1058 @@
+use crate::{
+    noise::{NoiseKey, Session, Step},
+    proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
+    voice::{self, Outlet, Voice, Wait},
+};
+use std::{
+    fmt, fs,
+    io::{self, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:6053";
+pub const DEFAULT_INTERFACE: &str = "wlan0";
+
+const API_VERSION_MAJOR: u64 = 1;
+const API_VERSION_MINOR: u64 = 12;
+const MANUFACTURER: &str = "OpenDot";
+const MODEL: &str = "Echo Dot (5th Gen)";
+const PROJECT_NAME: &str = "opendot.agent";
+const MAX_CLIENTS: usize = 4;
+
+const HELLO_REQUEST: u32 = 1;
+const HELLO_RESPONSE: u32 = 2;
+const DISCONNECT_REQUEST: u32 = 5;
+const DISCONNECT_RESPONSE: u32 = 6;
+const PING_REQUEST: u32 = 7;
+const PING_RESPONSE: u32 = 8;
+const DEVICE_INFO_REQUEST: u32 = 9;
+const DEVICE_INFO_RESPONSE: u32 = 10;
+const LIST_ENTITIES_REQUEST: u32 = 11;
+const LIST_ENTITIES_SENSOR_RESPONSE: u32 = 16;
+const LIST_ENTITIES_DONE_RESPONSE: u32 = 19;
+const SUBSCRIBE_STATES_REQUEST: u32 = 20;
+const SENSOR_STATE_RESPONSE: u32 = 25;
+
+const STATE_CLASS_TOTAL_INCREASING: u64 = 2;
+const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
+const UPTIME_OBJECT_ID: &str = "uptime";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mac([u8; 6]);
+
+impl Mac {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut bytes = [0u8; 6];
+        let mut parts = text.trim().split(':');
+        for byte in &mut bytes {
+            let part = parts.next()?;
+            if part.len() != 2 {
+                return None;
+            }
+            *byte = u8::from_str_radix(part, 16).ok()?;
+        }
+        if parts.next().is_some() || bytes == [0; 6] || bytes == [0xff; 6] {
+            return None;
+        }
+        Some(Self(bytes))
+    }
+
+    pub fn from_interface(interface: &str) -> Result<Self, String> {
+        if interface.is_empty() || interface.contains(['/', '\0']) || interface.starts_with('.') {
+            return Err(format!("invalid interface name {interface:?}"));
+        }
+        let path = format!("/sys/class/net/{interface}/address");
+        let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        Self::parse(&text).ok_or_else(|| format!("{path} holds no usable address"))
+    }
+
+    fn suffix(&self) -> String {
+        self.0[3..].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn compact(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{g:02X}")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub name: String,
+    pub mac: Mac,
+}
+
+impl Identity {
+    pub fn new(name: Option<String>, mac: Mac) -> Result<Self, String> {
+        let name = name.unwrap_or_else(|| format!("opendot-{}", mac.suffix()));
+        if !valid_name(&name) {
+            return Err(format!(
+                "invalid name {name:?}: use 1-31 lowercase letters, digits or inner hyphens"
+            ));
+        }
+        Ok(Self { name, mac })
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=31).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+pub type UptimeSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Config {
+    pub identity: Identity,
+    pub uptime: UptimeSource,
+    pub state_interval: Duration,
+    pub keepalive: Duration,
+    pub idle_timeout: Duration,
+    pub hello_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub encryption: Option<Arc<NoiseKey>>,
+    pub voice: Option<Arc<Voice>>,
+}
+
+impl Config {
+    pub fn new(identity: Identity, uptime: UptimeSource) -> Self {
+        Self {
+            identity,
+            uptime,
+            state_interval: Duration::from_secs(60),
+            keepalive: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(90),
+            hello_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(5),
+            encryption: None,
+            voice: None,
+        }
+    }
+}
+
+pub struct Server {
+    listener: TcpListener,
+    config: Arc<Config>,
+    clients: Arc<AtomicUsize>,
+}
+
+impl Server {
+    pub fn bind(listen: SocketAddr, config: Config) -> Result<Self, String> {
+        check_listen(listen, config.encryption.is_some())?;
+        if config.voice.is_some() && config.encryption.is_none() {
+            return Err("refusing --voice without --encryption-key-file".into());
+        }
+        let listener =
+            TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
+        Ok(Self {
+            listener,
+            config: Arc::new(config),
+            clients: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn run(self) -> ! {
+        loop {
+            let (stream, peer) = match self.listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    eprintln!("accept failed: {e}");
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            let accepted = Instant::now();
+            let Some(slot) = ClientSlot::acquire(&self.clients) else {
+                eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
+                continue;
+            };
+            let config = Arc::clone(&self.config);
+            let spawned = thread::Builder::new()
+                .name(format!("api {peer}"))
+                .spawn(move || {
+                    let _slot = slot;
+                    eprintln!("{peer}: connected");
+                    match Connection::new(stream, &config, accepted).run() {
+                        Ok(reason) => eprintln!("{peer}: closed ({reason})"),
+                        Err(e) => eprintln!("{peer}: closed ({e})"),
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("{peer}: rejected, cannot start a thread: {e}");
+            }
+        }
+    }
+}
+
+fn check_listen(listen: SocketAddr, encrypted: bool) -> Result<(), String> {
+    if encrypted || listen.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing {listen}: without --encryption-key-file the API is plaintext and listens on loopback only"
+    ))
+}
+
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn acquire(clients: &Arc<AtomicUsize>) -> Option<Self> {
+        let previous = clients.fetch_add(1, Ordering::SeqCst);
+        let slot = Self(Arc::clone(clients));
+        (previous < MAX_CLIENTS).then_some(slot)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum Flow {
+    Continue,
+    Close(&'static str),
+}
+
+struct Connection<'a> {
+    stream: TcpStream,
+    voice: Option<voice::Link<'a>>,
+    config: &'a Config,
+    noise: Option<Session<'a>>,
+    buffer: Vec<u8>,
+    greeted: bool,
+    next_state: Option<Instant>,
+    accepted: Instant,
+    last_received: Instant,
+    ping_sent: bool,
+}
+
+impl<'a> Connection<'a> {
+    fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
+        Self {
+            stream,
+            voice: None,
+            config,
+            noise: config
+                .encryption
+                .as_deref()
+                .map(|key| Session::new(key, &config.identity.name, &config.identity.mac)),
+            buffer: Vec::new(),
+            greeted: false,
+            next_state: None,
+            accepted,
+            last_received: accepted,
+            ping_sent: false,
+        }
+    }
+
+    fn run(mut self) -> io::Result<&'static str> {
+        self.stream.set_nodelay(true)?;
+        self.stream
+            .set_write_timeout(Some(Duration::from_secs(10)))?;
+        if let Some(voice) = self.config.voice.as_deref() {
+            limit_send_buffer(&self.stream)?;
+            self.voice = Some(voice.attach()?);
+        }
+        let mut chunk = [0u8; 1024];
+        loop {
+            let now = Instant::now();
+            let unauthenticated = self.noise.as_ref().is_some_and(|s| !s.ready());
+            let (deadline, reason) = if self.greeted {
+                (self.last_received + self.config.idle_timeout, "timed out")
+            } else if unauthenticated {
+                let handshake = self.accepted + self.config.handshake_timeout;
+                let hello = self.accepted + self.config.hello_timeout;
+                if handshake < hello {
+                    (handshake, "no handshake in time")
+                } else {
+                    (hello, "no hello in time")
+                }
+            } else {
+                (
+                    self.accepted + self.config.hello_timeout,
+                    "no hello in time",
+                )
+            };
+            if now >= deadline {
+                return Ok(reason);
+            }
+            let mut wait = deadline - now;
+            if self.greeted && !self.ping_sent {
+                let ping_due = self.last_received + self.config.keepalive;
+                if now >= ping_due {
+                    self.send(PING_REQUEST, &[])?;
+                    self.ping_sent = true;
+                    continue;
+                }
+                wait = wait.min(ping_due - now);
+            }
+            if let Some(due) = self.next_state {
+                if due <= now {
+                    self.send_uptime()?;
+                    self.next_state = Some(now + self.config.state_interval);
+                    continue;
+                }
+                wait = wait.min(due - now);
+            }
+            let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
+            if let Some((voice, id)) = voice {
+                let step = voice.step(id, &mut self)?;
+                if let Some(until) = step.until {
+                    wait = wait.min(until.saturating_duration_since(Instant::now()));
+                }
+                if !self.poll(wait, step)? {
+                    continue;
+                }
+            } else {
+                self.stream
+                    .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok("peer closed"),
+                Ok(read) => {
+                    self.buffer.extend_from_slice(&chunk[..read]);
+                    self.last_received = Instant::now();
+                    self.ping_sent = false;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            while let Some(frame) = self.next_frame()? {
+                if let Flow::Close(reason) = self.handle(frame)? {
+                    return Ok(reason);
+                }
+            }
+        }
+    }
+
+    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
+        let Some(link) = &self.voice else {
+            return Ok(true);
+        };
+        let events = if step.writable {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        let mut fds = [
+            poll_fd(self.stream.as_raw_fd(), events),
+            poll_fd(link.wake.as_raw_fd(), libc::POLLIN),
+        ];
+        poll_all(&mut fds, wait)?;
+        if fds[1].revents != 0 {
+            link.clear_wake();
+        }
+        Ok(fds[0].revents & !libc::POLLOUT != 0)
+    }
+
+    fn next_frame(&mut self) -> io::Result<Option<Frame>> {
+        let Some(session) = &mut self.noise else {
+            let Some((frame, used)) = parse_frame(&self.buffer)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{e:?}")))?
+            else {
+                return Ok(None);
+            };
+            self.buffer.drain(..used);
+            return Ok(Some(frame));
+        };
+        loop {
+            let step = match session.take_frame(&mut self.buffer, MAX_PAYLOAD) {
+                Ok(None) => return Ok(None),
+                Ok(Some(frame)) => session.step(&frame),
+                Err(rejected) => Err(rejected),
+            };
+            match step {
+                Ok(Step::Reply(bytes)) => self.stream.write_all(&bytes)?,
+                Ok(Step::Message(kind, payload)) => return Ok(Some(Frame { kind, payload })),
+                Err(rejected) => {
+                    if !rejected.reply.is_empty() {
+                        let _ = self.stream.write_all(&rejected.reply);
+                    }
+                    return Err(io::Error::new(ErrorKind::InvalidData, rejected.reason));
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, frame: Frame) -> io::Result<Flow> {
+        if !self.greeted && frame.kind != HELLO_REQUEST {
+            return Ok(Flow::Close("message before hello"));
+        }
+        match frame.kind {
+            HELLO_REQUEST => {
+                self.greeted = true;
+                let response = Message::default()
+                    .uint(1, API_VERSION_MAJOR)
+                    .uint(2, API_VERSION_MINOR)
+                    .string(3, &server_info())
+                    .string(4, &self.config.identity.name);
+                self.send(HELLO_RESPONSE, &response.into_bytes())?;
+            }
+            DISCONNECT_REQUEST => {
+                self.send(DISCONNECT_RESPONSE, &[])?;
+                return Ok(Flow::Close("client disconnected"));
+            }
+            DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
+            PING_REQUEST => self.send(PING_RESPONSE, &[])?,
+            DEVICE_INFO_REQUEST => {
+                let response = device_info(&self.config.identity, self.voice.is_some());
+                self.send(DEVICE_INFO_RESPONSE, &response)?;
+            }
+            LIST_ENTITIES_REQUEST => {
+                self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
+            }
+            SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
+            kind => {
+                let reply = match &self.voice {
+                    Some(link) => link.receive(kind, &frame.payload)?,
+                    None => None,
+                };
+                if let Some((kind, payload)) = reply {
+                    self.send(kind, &payload)?;
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn send_uptime(&mut self) -> io::Result<()> {
+        let state = uptime_state((self.config.uptime)());
+        self.send(SENSOR_STATE_RESPONSE, &state)
+    }
+
+    fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        let bytes = match &mut self.noise {
+            None => encode_frame(kind, payload),
+            Some(session) => session.seal(kind, payload)?,
+        };
+        self.stream.write_all(&bytes)
+    }
+}
+
+impl Outlet for Connection<'_> {
+    fn writable(&self) -> io::Result<bool> {
+        let mut fds = [poll_fd(self.stream.as_raw_fd(), libc::POLLOUT)];
+        poll_all(&mut fds, Duration::ZERO)?;
+        Ok(fds[0].revents != 0)
+    }
+
+    fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        Connection::send(self, kind, payload)
+    }
+}
+
+fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+    let wait = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+    if ready >= 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != ErrorKind::Interrupted {
+        return Err(error);
+    }
+    fds.iter_mut().for_each(|fd| fd.revents = 0);
+    Ok(())
+}
+
+fn limit_send_buffer(stream: &TcpStream) -> io::Result<()> {
+    let size: libc::c_int = voice::SEND_BUFFER;
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn server_info() -> String {
+    format!("opendot-agent {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn fnv1_hash(text: &str) -> u32 {
+    text.bytes().fold(2_166_136_261u32, |hash, byte| {
+        hash.wrapping_mul(16_777_619) ^ u32::from(byte)
+    })
+}
+
+fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
+    Message::default()
+        .string(2, &identity.name)
+        .string(3, &identity.mac.to_string())
+        .string(6, MODEL)
+        .string(8, PROJECT_NAME)
+        .string(9, env!("CARGO_PKG_VERSION"))
+        .string(12, MANUFACTURER)
+        .string(13, &identity.name)
+        .uint(17, if voice { voice::FEATURES } else { 0 })
+        .into_bytes()
+}
+
+fn uptime_entity() -> Vec<u8> {
+    Message::default()
+        .string(1, UPTIME_OBJECT_ID)
+        .fixed32(2, fnv1_hash(UPTIME_OBJECT_ID))
+        .string(3, "Uptime")
+        .string(5, "mdi:timer-outline")
+        .string(6, "s")
+        .string(9, "duration")
+        .uint(10, STATE_CLASS_TOTAL_INCREASING)
+        .uint(13, ENTITY_CATEGORY_DIAGNOSTIC)
+        .into_bytes()
+}
+
+fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
+    let message = Message::default().fixed32(1, fnv1_hash(UPTIME_OBJECT_ID));
+    match seconds {
+        Some(seconds) => message.float(2, seconds as f32),
+        None => message.bool(3, true),
+    }
+    .into_bytes()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    pub(crate) fn identity() -> Identity {
+        Identity::new(None, Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mac_and_name() {
+        let mac = Mac::parse("02:00:00:ab:cd:ef\n").unwrap();
+        assert_eq!(mac.to_string(), "02:00:00:AB:CD:EF");
+        assert_eq!(identity().name, "opendot-abcdef");
+        for bad in [
+            "",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "02:00:00:ab:cd",
+            "02-00-00-ab-cd-ef",
+            "02:00:00:ab:cd:ef:01",
+        ] {
+            assert_eq!(Mac::parse(bad), None, "{bad}");
+        }
+        for bad in ["", "Echo", "-echo", "echo-", "echo_1", &"a".repeat(32)] {
+            assert!(
+                Identity::new(Some(bad.into()), mac.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Mac::from_interface("../etc").is_err());
+    }
+
+    #[test]
+    fn uptime_key_matches_esphome_hash() {
+        assert_eq!(fnv1_hash(""), 2_166_136_261);
+        assert_eq!(fnv1_hash("a"), 0x050c_5d7e);
+        assert_eq!(uptime_state(None)[5..], [0x18, 1]);
+    }
+
+    #[test]
+    fn refuses_non_loopback() {
+        let config = Config::new(identity(), Arc::new(|| Some(1)));
+        for addr in ["0.0.0.0:6053", "192.0.2.1:6053", "[::]:6053"] {
+            assert!(
+                Server::bind(addr.parse().unwrap(), config.clone()).is_err(),
+                "{addr}"
+            );
+            assert!(check_listen(addr.parse().unwrap(), true).is_ok(), "{addr}");
+        }
+        assert!(check_listen("[::1]:6053".parse().unwrap(), false).is_ok());
+    }
+
+    struct Client(TcpStream, Vec<u8>);
+
+    impl Client {
+        fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Self(stream, Vec::new())
+        }
+
+        fn send(&mut self, kind: u32, payload: &[u8]) {
+            self.0.write_all(&encode_frame(kind, payload)).unwrap();
+        }
+
+        fn receive(&mut self) -> Option<Frame> {
+            let mut chunk = [0u8; 256];
+            loop {
+                if let Some((frame, used)) = parse_frame(&self.1).unwrap() {
+                    self.1.drain(..used);
+                    return Some(frame);
+                }
+                match self.0.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.1.extend_from_slice(&chunk[..read]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        fn expect(&mut self, kind: u32) -> Vec<u8> {
+            let frame = self.receive().expect("connection closed");
+            assert_eq!(frame.kind, kind);
+            frame.payload
+        }
+    }
+
+    pub(crate) fn start(config: Config) -> SocketAddr {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.run());
+        addr
+    }
+
+    #[test]
+    fn session_and_reconnect() {
+        let reads = AtomicU64::new(42);
+        let mut config = Config::new(
+            identity(),
+            Arc::new(move || Some(reads.fetch_add(1, Ordering::SeqCst))),
+        );
+        config.state_interval = Duration::from_millis(200);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        client.send(
+            HELLO_REQUEST,
+            &Message::default().string(1, "test").into_bytes(),
+        );
+        let hello = client.expect(HELLO_RESPONSE);
+        assert!(hello.windows(14).any(|w| w == b"opendot-abcdef"));
+        client.send(DEVICE_INFO_REQUEST, &[]);
+        let info = client.expect(DEVICE_INFO_RESPONSE);
+        assert!(info.windows(17).any(|w| w == b"02:00:00:AB:CD:EF"));
+        client.send(LIST_ENTITIES_REQUEST, &[]);
+        assert_eq!(
+            client.expect(LIST_ENTITIES_SENSOR_RESPONSE),
+            uptime_entity()
+        );
+        client.expect(LIST_ENTITIES_DONE_RESPONSE);
+        client.send(SUBSCRIBE_STATES_REQUEST, &[]);
+        assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(42)));
+        assert_eq!(client.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(43)));
+        client.send(PING_REQUEST, &[]);
+        while client.receive().unwrap().kind != PING_RESPONSE {}
+        client.send(DISCONNECT_REQUEST, &[]);
+        while client.receive().unwrap().kind != DISCONNECT_RESPONSE {}
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+        drop(client);
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+    }
+
+    #[test]
+    fn protocol_violations_close() {
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.hello_timeout = Duration::from_millis(200);
+        config.keepalive = Duration::from_millis(100);
+        config.idle_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        client.send(DEVICE_INFO_REQUEST, &[]);
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.0.write_all(&[0x01, 0x00, 0x00]).unwrap();
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        assert!(client.receive().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+        client.expect(PING_REQUEST);
+        assert!(client.receive().is_none());
+    }
+
+    #[test]
+    fn partial_data_does_not_extend_the_hello_deadline() {
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.hello_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        let started = Instant::now();
+        let mut writer = client.0.try_clone().unwrap();
+        thread::spawn(move || {
+            if writer
+                .write_all(&[0x00, 0x80, 0x08, HELLO_REQUEST as u8])
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..250 {
+                thread::sleep(Duration::from_millis(20));
+                if writer.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        assert!(client.receive().is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    #[test]
+    fn client_slots_are_released() {
+        let clients = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| ClientSlot::acquire(&clients).unwrap())
+            .collect();
+        assert!(ClientSlot::acquire(&clients).is_none());
+        assert_eq!(clients.load(Ordering::SeqCst), MAX_CLIENTS);
+        drop(slots);
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
+        let slot = ClientSlot::acquire(&clients).unwrap();
+        let spawned = thread::Builder::new()
+            .stack_size(1 << 62)
+            .spawn(move || drop(slot));
+        assert!(spawned.is_err());
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
+    }
+
+    pub(crate) const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const OTHER_KEY: &str = "HxwdHhscGxoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=";
+
+    fn decode_key(text: &str) -> [u8; 32] {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    pub(crate) fn noise_config() -> Config {
+        let mut config = Config::new(identity(), Arc::new(|| Some(7)));
+        let line = format!("02:00:00:ab:cd:ef {KEY}");
+        config.encryption = Some(Arc::new(NoiseKey::parse(&line, &identity().mac).unwrap()));
+        config
+    }
+
+    pub(crate) struct NoiseClient {
+        stream: TcpStream,
+        buffer: Vec<u8>,
+        transport: Option<snow::TransportState>,
+    }
+
+    impl NoiseClient {
+        pub(crate) fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Self {
+                stream,
+                buffer: Vec::new(),
+                transport: None,
+            }
+        }
+
+        pub(crate) fn limit_receive_buffer(&self) {
+            let size: libc::c_int = 4096;
+            let result = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0);
+        }
+
+        fn frame(&mut self) -> Option<Vec<u8>> {
+            let mut chunk = [0u8; 512];
+            loop {
+                if self.buffer.len() >= 3 {
+                    assert_eq!(self.buffer[0], 0x01);
+                    let length = usize::from(u16::from_be_bytes([self.buffer[1], self.buffer[2]]));
+                    if self.buffer.len() >= 3 + length {
+                        let frame = self.buffer[3..3 + length].to_vec();
+                        self.buffer.drain(..3 + length);
+                        return Some(frame);
+                    }
+                }
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        return None;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        pub(crate) fn handshake(&mut self, key: &str) -> Result<Vec<u8>, Vec<u8>> {
+            let mut initiator =
+                snow::Builder::new("Noise_NNpsk0_25519_ChaChaPoly_SHA256".parse().unwrap())
+                    .psk(0, &decode_key(key))
+                    .unwrap()
+                    .prologue(b"NoiseAPIInit\x00\x00")
+                    .unwrap()
+                    .build_initiator()
+                    .unwrap();
+            let mut message = [0u8; 128];
+            let length = initiator.write_message(&[], &mut message).unwrap();
+            let mut bytes = vec![0x01, 0x00, 0x00, 0x01];
+            bytes.extend_from_slice(&((length + 1) as u16).to_be_bytes());
+            bytes.push(0x00);
+            bytes.extend_from_slice(&message[..length]);
+            self.stream.write_all(&bytes).unwrap();
+            let hello = self.frame().expect("server hello");
+            let reply = self.frame().expect("handshake reply");
+            if reply[0] != 0x00 {
+                return Err(reply);
+            }
+            initiator.read_message(&reply[1..], &mut message).unwrap();
+            self.transport = Some(initiator.into_transport_mode().unwrap());
+            Ok(hello)
+        }
+
+        pub(crate) fn send(&mut self, kind: u16, payload: &[u8]) {
+            let mut plain = kind.to_be_bytes().to_vec();
+            plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            plain.extend_from_slice(payload);
+            let mut sealed = vec![0u8; plain.len() + 16];
+            let length = self
+                .transport
+                .as_mut()
+                .unwrap()
+                .write_message(&plain, &mut sealed)
+                .unwrap();
+            let mut bytes = vec![0x01];
+            bytes.extend_from_slice(&(length as u16).to_be_bytes());
+            bytes.extend_from_slice(&sealed[..length]);
+            self.stream.write_all(&bytes).unwrap();
+        }
+
+        pub(crate) fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
+            let frame = self.frame()?;
+            let mut plain = vec![0u8; frame.len()];
+            let length = self
+                .transport
+                .as_mut()
+                .unwrap()
+                .read_message(&frame, &mut plain)
+                .unwrap();
+            let kind = u32::from(u16::from_be_bytes([plain[0], plain[1]]));
+            let data_len = usize::from(u16::from_be_bytes([plain[2], plain[3]]));
+            assert_eq!(data_len, length - 4);
+            Some((kind, plain[4..length].to_vec()))
+        }
+
+        pub(crate) fn expect(&mut self, kind: u32) -> Vec<u8> {
+            let (received, payload) = self.receive().expect("connection closed");
+            assert_eq!(received, kind);
+            payload
+        }
+
+        fn session(&mut self) {
+            let hello = self.handshake(KEY).unwrap();
+            assert_eq!(hello, b"\x01opendot-abcdef\x00020000abcdef\x00");
+            self.send(HELLO_REQUEST as u16, &[]);
+            self.expect(HELLO_RESPONSE);
+            self.send(DEVICE_INFO_REQUEST as u16, &[]);
+            assert_eq!(
+                self.expect(DEVICE_INFO_RESPONSE),
+                device_info(&identity(), false)
+            );
+            self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
+            assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));
+        }
+    }
+
+    #[test]
+    fn noise_session_reconnect_and_concurrency() {
+        let addr = start(noise_config());
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        client.send(DISCONNECT_REQUEST as u16, &[]);
+        client.expect(DISCONNECT_RESPONSE);
+        assert!(client.frame().is_none());
+
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        drop(client);
+
+        let mut clients: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| NoiseClient::connect(addr))
+            .collect();
+        let workers: Vec<_> = clients
+            .drain(..)
+            .map(|mut client| {
+                thread::spawn(move || {
+                    client.session();
+                    client
+                })
+            })
+            .collect();
+        let mut clients: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let mut extra = NoiseClient::connect(addr);
+        assert!(extra.frame().is_none());
+        for client in &mut clients {
+            client.send(PING_REQUEST as u16, &[]);
+            client.expect(PING_RESPONSE);
+        }
+        drop(clients);
+        thread::sleep(Duration::from_millis(200));
+        NoiseClient::connect(addr).session();
+    }
+
+    #[test]
+    fn noise_rejects_wrong_key_and_plaintext() {
+        let addr = start(noise_config());
+
+        let mut client = NoiseClient::connect(addr);
+        let reply = client.handshake(OTHER_KEY).unwrap_err();
+        assert_eq!(reply, b"\x01Handshake MAC failure");
+        assert!(client.frame().is_none());
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        let mut reply = Vec::new();
+        client.0.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"\x01\x00\x13\x01Bad indicator byte");
+
+        let mut client = NoiseClient::connect(addr);
+        let mut huge = vec![0x01, 0x00, 0x00, 0x01, 0x01, 0x00];
+        huge.extend_from_slice(&[0u8; 256]);
+        client.stream.write_all(&huge).unwrap();
+        client.frame().expect("server hello");
+        assert_eq!(client.frame().unwrap(), b"\x01Bad handshake packet len");
+        assert!(client.frame().is_none());
+
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        client.stream.write_all(&[0x01, 0x00, 0x14]).unwrap();
+        client.stream.write_all(&[0xaa; 20]).unwrap();
+        assert!(client.frame().is_none());
+
+        NoiseClient::connect(addr).session();
+    }
+
+    #[test]
+    fn noise_handshake_counts_against_the_hello_deadline() {
+        let mut config = noise_config();
+        config.hello_timeout = Duration::from_millis(300);
+        let addr = start(config);
+        let mut client = NoiseClient::connect(addr);
+        let started = Instant::now();
+        client.stream.write_all(&[0x01, 0x00, 0x00]).unwrap();
+        client.frame().expect("server hello");
+        assert!(client.frame().is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        let mut client = NoiseClient::connect(addr);
+        let started = Instant::now();
+        client.handshake(KEY).unwrap();
+        assert!(client.frame().is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unauthenticated_sessions_end_at_the_handshake_deadline() {
+        let mut config = noise_config();
+        config.hello_timeout = Duration::from_secs(10);
+        config.handshake_timeout = Duration::from_millis(300);
+        let addr = start(config);
+
+        let holders: Vec<_> = (0..MAX_CLIENTS)
+            .map(|_| {
+                let mut client = NoiseClient::connect(addr);
+                client.stream.write_all(&[0x01, 0x00, 0x00]).unwrap();
+                client
+            })
+            .collect();
+        let started = Instant::now();
+        for mut client in holders {
+            client.frame().expect("server hello");
+            assert!(client.frame().is_none());
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+        thread::sleep(Duration::from_millis(100));
+        let mut client = NoiseClient::connect(addr);
+        client.handshake(KEY).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+    }
+}

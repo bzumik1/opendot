@@ -1,0 +1,343 @@
+import argparse
+import asyncio
+import base64
+import importlib.util
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from importlib.metadata import version
+
+from aioesphomeapi import (
+    ReconnectLogic,
+    VoiceAssistantEventType,
+    VoiceAssistantFeature,
+)
+
+spec = importlib.util.spec_from_file_location("ha_api_check", pathlib.Path(__file__).with_name("ha-api-check.py"))
+api = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(api)
+check = api.check
+
+FRAME_SAMPLES = 512
+FRAME_BYTES = FRAME_SAMPLES * 2
+FRAME_SECONDS = FRAME_SAMPLES / 16000
+SECRET = "open the secret door"
+
+
+def synthetic(frames):
+    state = 1
+    samples = []
+    for _ in range(frames * FRAME_SAMPLES):
+        state = (state * 1664525 + 1013904223) % 2**32
+        samples.append((state - 2**32 if state >= 2**31 else state) >> 19)
+    return struct.pack(f"<{len(samples)}h", *samples)
+
+
+class Agent:
+    def __init__(self, binary, port, key_file, voice=True):
+        extra = ["--voice", "synthetic"] if voice else []
+        self.process = subprocess.Popen(
+            [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", api.MAC, "--encryption-key-file", key_file, *extra],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.lines = asyncio.Queue()
+        self.loop = asyncio.get_running_loop()
+        self.loop.run_in_executor(None, self.drain)
+
+    def drain(self):
+        for line in self.process.stderr:
+            api.AGENT_LOG.append(line)
+            print(f"  agent: {line.rstrip()}")
+            self.loop.call_soon_threadsafe(self.lines.put_nowait, line.strip())
+
+    async def wait_for(self, text):
+        async with asyncio.timeout(15):
+            while text not in (line := await self.lines.get()):
+                pass
+        return line
+
+    async def command(self, line):
+        while not self.lines.empty():
+            self.lines.get_nowait()
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+        async with asyncio.timeout(10):
+            while True:
+                answer = await self.lines.get()
+                if answer.startswith(("voice: mute ", "voice: refused")):
+                    return answer
+
+    async def idle(self):
+        async with asyncio.timeout(10):
+            while " idle," not in await self.command("status"):
+                await asyncio.sleep(0.05)
+
+    def stop(self):
+        api.stop(self.process)
+
+
+class Assist:
+    def __init__(self, client):
+        self.client = client
+        self.port = 0
+        self.reset()
+        self.unsubscribe = client.subscribe_voice_assistant(
+            handle_start=self.start, handle_stop=self.stopped, handle_audio=self.audio
+        )
+
+    def reset(self):
+        self.started = asyncio.Event()
+        self.ended = asyncio.Event()
+        self.request = None
+        self.frames = []
+        self.stops = []
+
+    async def start(self, conversation_id, flags, audio_settings, wake_word_phrase):
+        self.request = (conversation_id, flags, audio_settings, wake_word_phrase)
+        self.started.set()
+        if self.port == 0:
+            self.event("VOICE_ASSISTANT_RUN_START")
+            self.event("VOICE_ASSISTANT_STT_START")
+        return self.port
+
+    async def stopped(self, abort):
+        self.stops.append(abort)
+        self.ended.set()
+
+    async def audio(self, data, data2=None):
+        assert not data2
+        self.frames.append(bytes(data))
+
+    def event(self, name, data=None):
+        self.client.send_voice_assistant_event(VoiceAssistantEventType[name], data)
+
+    def finish(self):
+        self.event("VOICE_ASSISTANT_STT_END", {"text": SECRET})
+        self.event("VOICE_ASSISTANT_INTENT_START")
+        self.event("VOICE_ASSISTANT_INTENT_END", {"conversation_id": SECRET})
+        self.event("VOICE_ASSISTANT_TTS_START", {"text": SECRET})
+        self.event("VOICE_ASSISTANT_TTS_END", {"url": SECRET})
+        self.event("VOICE_ASSISTANT_RUN_END")
+
+    async def received(self, count):
+        async with asyncio.timeout(15):
+            while len(self.frames) < count:
+                await asyncio.sleep(0.005)
+
+
+async def connect(port, key):
+    client = api.make_client(port, key)
+    await asyncio.wait_for(client.connect(login=True), 10)
+    return client
+
+
+def features(info, client):
+    return info.voice_assistant_feature_flags_compat(client.api_version)
+
+
+async def full_run(agent, assist, frames):
+    assist.reset()
+    loop = asyncio.get_running_loop()
+    answer = await agent.command(f"start {frames}")
+    check(answer.startswith("voice: mute off"), f"manual trigger starts a run of {frames} frames")
+    await asyncio.wait_for(assist.started.wait(), 10)
+    started = loop.time()
+    await asyncio.wait_for(assist.ended.wait(), frames * FRAME_SECONDS + 15)
+    elapsed = loop.time() - started
+    check(assist.request[1] == 1 and not assist.request[3], "the request asks for VAD and names no wake word")
+    check(assist.request[2].volume_multiplier == 1.0, "the request leaves the volume alone")
+    check([len(f) for f in assist.frames] == [FRAME_BYTES] * frames, f"{frames} frames of {FRAME_BYTES} bytes")
+    check(b"".join(assist.frames) == synthetic(frames), "the PCM is the expected one, byte for byte and in order")
+    check(assist.stops == [False], "the end of the source ends the stream without an abort")
+    check(elapsed >= (frames - 1) * FRAME_SECONDS * 0.95, f"paced as 16 kHz audio ({elapsed:.2f} s)")
+    assist.finish()
+    await agent.idle()
+    check(len(assist.frames) == frames and assist.stops == [False], "RUN_END leaves the satellite idle")
+
+
+async def cut_run(agent, assist, line):
+    assist.reset()
+    await agent.command("start 900")
+    await assist.received(10)
+    answer = await agent.command(line)
+    sent = int(answer.rsplit(", ", 1)[1].split()[0])
+    await asyncio.wait_for(assist.ended.wait(), 10)
+    await assist.client.device_info()
+    check(len(assist.frames) == sent, f"{line!r}: the client has the {sent} frames sent before it")
+    await asyncio.sleep(0.5)
+    await assist.client.device_info()
+    check(len(assist.frames) == sent, f"{line!r}: no frame in the next 0.5 s")
+    check(b"".join(assist.frames) == synthetic(sent), f"{line!r}: the frames before it are complete and in order")
+    check(assist.stops == [True], f"{line!r}: the client is told to abort")
+    assist.event("VOICE_ASSISTANT_RUN_END")
+    await agent.idle()
+
+
+async def events_cut_run(agent, assist, name, stops):
+    assist.reset()
+    await agent.command("start 900")
+    await assist.received(5)
+    assist.event(name, {"code": SECRET, "message": SECRET})
+    await assist.client.device_info()
+    count = len(assist.frames)
+    await asyncio.sleep(0.3)
+    await assist.client.device_info()
+    check(len(assist.frames) == count and assist.stops == stops, f"{name} stops the audio")
+    assist.event("VOICE_ASSISTANT_RUN_END")
+    await agent.idle()
+
+
+def refused_start(binary, arguments, reason, message):
+    result = subprocess.run(
+        [*binary, "serve", "--listen", "127.0.0.1:0", "--mac", api.MAC, *arguments],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    check(result.returncode == 1 and reason in result.stderr, message)
+
+
+async def reconnection(binary, port, key, key_file, agent, assist):
+    assist.reset()
+    await agent.command("start 900")
+    await assist.received(5)
+    await assist.client.disconnect(force=True)
+    await agent.wait_for("client gone")
+    check("no Assist client" in await agent.command("start"), "no run without a client")
+
+    client = api.make_client(port, key)
+    connected = asyncio.Event()
+    disconnected = asyncio.Event()
+    sessions = []
+
+    async def on_connect():
+        sessions.append(Assist(client))
+        connected.set()
+
+    async def on_disconnect(expected):
+        disconnected.set()
+
+    logic = ReconnectLogic(
+        client=client, on_connect=on_connect, on_disconnect=on_disconnect, name=api.NAME, zeroconf_wake=False
+    )
+    await logic.start()
+    await asyncio.wait_for(connected.wait(), 15)
+    await client.device_info()
+    await asyncio.sleep(0.3)
+    check(not sessions[-1].started.is_set() and not sessions[-1].frames, "the lost run does not resume")
+    await full_run(agent, sessions[-1], 10)
+
+    await agent.command("start 900")
+    connected.clear()
+    agent.stop()
+    await asyncio.wait_for(disconnected.wait(), 15)
+    await asyncio.sleep(1)
+    agent = Agent(binary, port, key_file)
+    await agent.wait_for("commands on stdin")
+    await asyncio.wait_for(connected.wait(), 60)
+    await client.device_info()
+    check("mute state is unknown" in await agent.command("start"), "after an agent restart the mute state is unknown again")
+    await agent.command("mute off")
+    await full_run(agent, sessions[-1], 10)
+
+    sessions[-1].reset()
+    await agent.command("start 900")
+    await sessions[-1].received(5)
+    agent.process.stdin.close()
+    await agent.wait_for("console closed")
+    await client.device_info()
+    count = len(sessions[-1].frames)
+    await asyncio.sleep(0.3)
+    await client.device_info()
+    check(len(sessions[-1].frames) == count, "losing the console stops the audio")
+    await logic.stop()
+    await client.disconnect()
+    agent.stop()
+
+
+async def suite(binary, port, directory):
+    key = base64.b64encode(os.urandom(32)).decode()
+    key_file = api.write_key_file(directory, "api.key", api.MAC, key)
+    refused_start(binary, ["--voice", "synthetic"], "without --encryption-key-file", "voice refused without encryption")
+    refused_start(binary, ["--voice", "mic", "--encryption-key-file", key_file], "unknown voice source", "only the synthetic source exists")
+
+    agent = Agent(binary, port, key_file, voice=False)
+    await agent.wait_for("serving")
+    client = await connect(port, key)
+    check(features(await client.device_info(), client) == 0, "voice is off by default")
+    await client.disconnect()
+    agent.stop()
+
+    agent = Agent(binary, port, key_file)
+    try:
+        await agent.wait_for("commands on stdin")
+        client = await connect(port, key)
+        wanted = VoiceAssistantFeature.VOICE_ASSISTANT | VoiceAssistantFeature.API_AUDIO
+        check(features(await client.device_info(), client) == wanted, "advertised: voice assistant and API audio, nothing else")
+        config = await client.get_voice_assistant_configuration(5)
+        check(not config.available_wake_words and config.max_active_wake_words == 0, "no wake words")
+        check("mute state is unknown" in await agent.command("start"), "start refused while the mute state is unknown")
+        await agent.command("mute on")
+        check("refused, muted" in await agent.command("start"), "start refused while muted")
+        await agent.command("mute off")
+        check("no Assist client" in await agent.command("start"), "start refused without a subscription")
+        assist = Assist(client)
+        await client.device_info()
+
+        await full_run(agent, assist, 94)
+        for line in ("stop", "mute on", "mute unknown"):
+            await cut_run(agent, assist, line)
+            await agent.command("mute off")
+        await events_cut_run(agent, assist, "VOICE_ASSISTANT_STT_VAD_END", [])
+        await events_cut_run(agent, assist, "VOICE_ASSISTANT_ERROR", [True])
+
+        for answer, stops in ((None, []), (4242, [True])):
+            assist.reset()
+            assist.port = answer
+            await agent.command("start 20")
+            await asyncio.wait_for(assist.started.wait(), 10)
+            await asyncio.sleep(0.3)
+            await client.device_info()
+            check(not assist.frames and assist.stops == stops, f"client answer {answer}: no audio")
+            assist.event("VOICE_ASSISTANT_RUN_END")
+            await agent.idle()
+        assist.port = 0
+
+        assist.unsubscribe()
+        await client.device_info()
+        check("no Assist client" in await agent.command("start"), "unsubscribing is honoured")
+        assist = Assist(client)
+        await client.device_info()
+        await reconnection(binary, port, key, key_file, agent, assist)
+    finally:
+        agent.stop()
+    log = "".join(api.AGENT_LOG)
+    check(key not in log, "the key is not in the agent log")
+    check(SECRET not in log, "event texts are not in the agent log")
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--port", type=int, default=16054)
+    parser.add_argument("--runner")
+    args = parser.parse_args()
+    binary = [args.runner, args.binary] if args.runner else [args.binary]
+    print(f"aioesphomeapi {version('aioesphomeapi')}")
+    directory = tempfile.mkdtemp(prefix="opendot-voice-")
+    try:
+        await suite(binary, args.port, directory)
+    finally:
+        shutil.rmtree(directory)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
