@@ -1,6 +1,6 @@
 # The mute driver against a simulated CPLD
 
-A test of `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`, `gpio-keys` and `micprobe --source` in User Mode Linux. Nothing here goes into an image. What the results mean is in `docs/mic.md`, "The driver against a simulated CPLD".
+A test of `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`, `0004-gpio-amzncpld-count-irq-failures.patch`, `gpio-keys` and `micprobe --source` in User Mode Linux. Nothing here goes into an image. What the results mean is in `docs/mic.md`, "The driver against a simulated CPLD".
 
 ## Run
 

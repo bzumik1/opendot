@@ -196,6 +196,8 @@ def check_kernel(paths, errors):
     if not before.strip() or not before.endswith("\n") or not after.endswith("\n") or not after.startswith(before):
         errors.append("missing, incomplete or rotated kernel log baseline")
         return
+    if re.search(r"failed to clear irq|failed to get gpio state", before, re.IGNORECASE):
+        errors.append("kernel baseline already contains an interrupt or GPIO read failure")
     for number, line in enumerate(after[len(before):].splitlines(), 1):
         if KERNEL_ALERT.search(line):
             errors.append(f"new kernel message requires investigation at delta line {number}")

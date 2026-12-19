@@ -209,3 +209,40 @@ fn the_binding_holds_only_for_the_identified_cpld_and_its_wiring() {
         assert_eq!(refused.to_string(), why);
     }
 }
+
+#[test]
+fn the_irq_fault_count_requires_the_same_bound_diagnostic() {
+    use micprobe::cpld::CpldSensor;
+
+    let tree = Tree::new();
+    let mut sensor = CpldSensor::new(tree.opener());
+    let path = "devices/i2c-4/4-0008/mute_irq_faults";
+    assert_eq!(sensor.irq_faults(), None);
+    let mut clock = [4, 10].into_iter();
+    sensor.read(|| Ok(clock.next().unwrap())).unwrap();
+    assert_eq!(sensor.irq_faults(), None);
+    for value in [0_u64, 1, 23, u64::MAX] {
+        tree.write(path, format!("{value}\n").as_bytes());
+        assert_eq!(sensor.irq_faults(), Some(value));
+    }
+    for value in [
+        "",
+        "0",
+        "00\n",
+        "+0\n",
+        "-1\n",
+        "0\n1\n",
+        "18446744073709551616\n",
+    ] {
+        tree.write(path, value.as_bytes());
+        assert_eq!(sensor.irq_faults(), None);
+    }
+    tree.write("other", b"0\n");
+    tree.link("other", path);
+    assert_eq!(sensor.irq_faults(), None);
+    fs::remove_file(tree.path(path)).unwrap();
+    tree.write(path, b"0\n");
+    fs::remove_file(tree.path("devices/i2c-4/4-0008/mute_diag")).unwrap();
+    tree.write("devices/i2c-4/4-0008/mute_diag", REPORT.as_bytes());
+    assert_eq!(sensor.irq_faults(), None);
+}

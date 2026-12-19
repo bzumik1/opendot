@@ -1,0 +1,12 @@
+A successful transaction forgets all earlier interrupt failures.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -550,4 +550,6 @@
+ 	if (ret < 0 && data->mute_irq_faults != U64_MAX)
+ 		data->mute_irq_faults++;
++	if (!ret)
++		data->mute_irq_faults = 0;
+ #endif
+ 	amzncpld_irq_window_end(data);

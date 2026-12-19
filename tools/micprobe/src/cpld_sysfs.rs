@@ -42,6 +42,29 @@ pub struct SysfsCpld {
     is_sysfs: SysfsCheck,
 }
 
+impl crate::cpld::CpldSensor<SysfsOpener> {
+    pub fn irq_faults(&mut self) -> Option<u64> {
+        let known = self.identity()?.clone();
+        let held = self.held_device()?;
+        if held.identity().ok()? != known {
+            return None;
+        }
+        let path = held.dir.join("mute_irq_faults");
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let file = File::open(&path).ok()?;
+        if !(held.is_sysfs)(&file).ok()? {
+            return None;
+        }
+        let mut bytes = [0; 22];
+        let n = file.read_at(&mut bytes, 0).ok()?;
+        let text = std::str::from_utf8(&bytes[..n]).ok()?.strip_suffix("\n")?;
+        let faults: u64 = text.parse().ok()?;
+        (text == faults.to_string() && held.identity().ok()? == known).then_some(faults)
+    }
+}
+
 impl CpldOpener for SysfsOpener {
     type Device = SysfsCpld;
 

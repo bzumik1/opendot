@@ -1,0 +1,46 @@
+Subject: [PATCH] gpio: amzncpld: retain interrupt transaction failures for diagnostics
+
+Count failed status reads and acknowledgement transactions under the
+existing diagnostic lock. Expose a saturating per-device count without
+any extra bus access. A later successful transfer cannot clear the count.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -160,4 +160,5 @@
+ 	struct mutex irq_window_lock;
+ 	u64 mute_diag_seq;
++	u64 mute_irq_faults;
+ #endif
+ };
+@@ -546,4 +547,8 @@
+ 	ret = amzncpld_clear_irqs(data);
+ out:
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	if (ret < 0 && data->mute_irq_faults != U64_MAX)
++		data->mute_irq_faults++;
++#endif
+ 	amzncpld_irq_window_end(data);
+ 	return ret;
+@@ -797,5 +802,21 @@
+ static DEVICE_ATTR_ADMIN_RO(mute_diag);
+ 
++static ssize_t mute_irq_faults_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct amzncpld_data *data = dev_get_drvdata(dev);
++	u64 faults;
++
++	if (!mutex_trylock(&data->irq_window_lock))
++		return -EBUSY;
++
++	faults = data->mute_irq_faults;
++	mutex_unlock(&data->irq_window_lock);
++	return sysfs_emit(buf, "%llu\n", faults);
++}
++static DEVICE_ATTR_ADMIN_RO(mute_irq_faults);
++
+ static struct attribute *amzncpld_attrs[] = {
++	&dev_attr_mute_irq_faults.attr,
+ 	&dev_attr_mute_diag.attr,
+ 	NULL

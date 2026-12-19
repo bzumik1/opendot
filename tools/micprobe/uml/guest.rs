@@ -227,6 +227,14 @@ impl Bus {
         pause(600);
     }
 
+    fn irq_faults(&self) -> Result<u64, i32> {
+        fs::read_to_string(self.dev.join("mute_irq_faults"))
+            .map_err(|e| e.raw_os_error().unwrap_or(NOT_OBSERVED))?
+            .trim_end()
+            .parse()
+            .map_err(|_| NOT_OBSERVED)
+    }
+
     fn read(&self) -> Raw {
         let errno = |e: std::io::Error| e.raw_os_error().unwrap_or(NOT_OBSERVED);
         let mut buf = [0u8; 256];
@@ -316,6 +324,23 @@ fn isolation(report: &mut Report) {
 }
 
 fn identity(bus: &Bus, report: &mut Report) {
+    let counter = bus.dev.join("mute_irq_faults");
+    let mode = fs::metadata(&counter).expect("fault counter");
+    let before = bus.stats();
+    let value = bus.irq_faults();
+    let after = bus.stats();
+    report.check(
+        &bus.name("irq-fault-counter"),
+        mode.mode() & 0o7777 == 0o400
+            && mode.uid() == 0
+            && fs::write(counter, "0").is_err()
+            && value == Ok(0)
+            && after.writes(&before) == 0
+            && ["keys_reads", "diag_reads", "driver_reads", "other_reads"]
+                .iter()
+                .all(|k| after.since(&before, k) == 0),
+        format!("initial={value:?} {}", after.origins(&before)),
+    );
     let meta = fs::metadata(bus.dev.join("mute_diag")).expect("mute_diag");
     let writable = fs::write(bus.dev.join("mute_diag"), "1").is_ok();
     let s = bus.stats();
@@ -436,6 +461,7 @@ fn held_window(bus: &Bus, report: &mut Report) {
         bus.ctl("irq 1");
         let held = bus.wait_held();
         let before = bus.stats();
+        let faults = bus.irq_faults();
         let pending = bus.read_in_background();
         let answer = pending.recv_timeout(Duration::from_millis(1000));
         let after = bus.stats();
@@ -448,7 +474,8 @@ fn held_window(bus: &Bus, report: &mut Report) {
         };
         report.check(
             &bus.name(&format!("busy-in-window-{point}")),
-            held && matches!(&answer, Ok((Err(EBUSY), _)))
+            held && faults == Err(EBUSY)
+                && matches!(&answer, Ok((Err(EBUSY), _)))
                 && after.since(&before, "diag_reads") == 0
                 && later.is_ok(),
             format!(
@@ -645,12 +672,13 @@ fn lost_edges(bus: &Bus, report: &mut Report) {
             p.exit == 4
                 && p.last("compare").starts_with("mismatch")
                 && input.muted() == 0
+                && p.count("irq_faults") == transfer
                 && stuck == u8::from(transfer >= 4)
                 && logged == usize::from(transfer >= 2)
                 && after.writes(&before) == 0
                 && after.register(0xf4) & 1 == stuck,
             format!(
-                "press lost, clear bit left at {stuck}, kernel messages {logged}, {}",
+                "press lost, irq_faults={transfer}, clear bit left at {stuck}, kernel messages {logged}, {}",
                 p.brief()
             ),
         );
@@ -676,18 +704,26 @@ fn stuck_clear(bus: &Bus, report: &mut Report) {
                 bus.ctl("level 1");
             });
             let healed = bus.stats().register(0xf4) & 1 == 0;
-            let unseen = stuck == 1 && logged == 1 && delivered && quiet.exit == 0;
+            let faults = 6 + (transfer - 4) * 2 + masks;
+            let detected = stuck == 1
+                && logged == 1
+                && delivered
+                && quiet.exit == 4
+                && quiet.last("compare") == "agree"
+                && quiet.count("irq_faults") == faults
+                && next.count("irq_faults") == faults
+                && next.exit == 4;
             let seen_later = if masks == 1 {
-                next.exit == 4 && next.last("compare").starts_with("mismatch") && !healed
+                next.last("compare").starts_with("mismatch") && !healed
             } else {
-                next.exit == 0 && next.last("compare") == "agree" && healed
+                next.last("compare") == "agree" && healed
             };
             let model = if masks == 1 { "masks" } else { "allows" };
             report.check(
                 &bus.name(&format!("limit-clear-bit-stuck-{transfer}-{model}-interrupts")),
-                unseen && seen_later,
+                detected && seen_later,
                 format!(
-                    "clear bit={stuck} kernel messages={logged}, at rest {}; next press {}; healed={healed}",
+                    "clear bit={stuck} irq_faults={faults} kernel messages={logged}, at rest {}; next press {}; healed={healed}",
                     quiet.brief(),
                     next.brief()
                 ),
@@ -1039,12 +1075,12 @@ fn run(report: &mut Report) {
             held_reader,
             edge_in_window,
             hammer,
-            lost_edges,
-            stuck_clear,
             pulses,
             transfer_errors,
             evdev_open,
             guarded_open,
+            lost_edges,
+            stuck_clear,
             totals,
         ] {
             test(bus, report);

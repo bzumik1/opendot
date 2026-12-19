@@ -205,6 +205,11 @@ impl<O: CpldOpener> CpldSensor<O> {
         self.identity.as_ref()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn held_device(&mut self) -> Option<&mut O::Device> {
+        self.device.as_mut()
+    }
+
     pub fn opens(&self) -> u64 {
         self.opens
     }

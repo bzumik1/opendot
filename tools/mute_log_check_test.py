@@ -413,6 +413,20 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_main(args + ["--kernel", blank, self.path("empty", "\n")])[0], 1)
         self.assertEqual(self.run_main(args + ["--kernel", before, before])[0], 1)
 
+    def test_clean_probe_cannot_clear_a_previous_interrupt_fault(self):
+        for fault in ("failed to clear irq -110", "failed to get GPIO state: -5"):
+            with self.subTest(fault=fault):
+                baseline = f"[ 2.0] {fault} private\n"
+                before = self.path("before", baseline)
+                after = self.path("after", baseline + "[ 3.0] ready\n")
+                log = self.path("log", text(quiet()))
+                err = self.path("err", START.format(20) + "\n" + END + "\n")
+                code, out = self.run_main(["quiet", log, "--exit-code", "0", "--stderr", err,
+                                           "--kernel", before, after])
+                self.assertEqual(code, 1)
+                self.assertIn("kernel baseline", out)
+                self.assertNotIn("private", out)
+
     def test_clean_probe_cannot_hide_new_kernel_errors(self):
         baseline = "[ 1.0] watchdog enabled\n"
         before = self.path("before", baseline)
