@@ -248,3 +248,27 @@ On 20 December 2026 the [supervised board run](https://github.com/bzumik1/opendo
 Subtract the first clip frame and the 70,200 source frames of the phrase from the logged capture start, then divide by 96 frames per millisecond. These times describe the input timeline. They exclude transport and intent processing. The 750 ms pause left at least 224 ms before the command began. Do not extrapolate to joined speech. All three streams matched the independently reconstructed channel zero for 32,000 samples each. Neither the other room nor the private light changed.
 
 The last status reported 5,643 blocks and at most 8 ms lateness. Peak sampled SoC temperature was 33.934 °C. The agent exited cleanly on TERM. The temporary files, device lock and test integration entry were removed. The boot ID and service PIDs checked before and after matched. This run exercised neither the physical microphones and switch nor playback, acoustic echo or room noise.
+
+### Shorter switch reading lifetime
+
+On 20 December 2026 the HP host ran the same static x86-64 agent and Home Assistant Core 2026.12.2 with the default and [age50](voice-input.md) profiles. Use the three [light recordings](voice-satellite.md) and a separate temporary directory. The speech test uses the first 1.5 s of the concatenated commands.
+
+```sh
+mkdir -p local/wake-age
+cp local/light-clips/word.pcm local/wake-age/
+cat local/light-clips/on.pcm local/light-clips/off.pcm local/light-clips/on.pcm >local/wake-age/sentences.pcm
+for mode in wake:stepped wake:age50:stepped; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/wake-age
+done
+```
+
+Times are medians in milliseconds for five successful starts per row. The first two intervals are on the simulated input timeline. The last is elapsed host time and includes delivery to the speech engine.
+
+| Reading limit | Pause after word | Misses / attempts | Word end to decision | Word end to first retained audio | Decision to first audio at STT |
+|---|---:|---:|---:|---:|---:|
+| 100 ms | 0 | 3 / 8 | 482 | 487 | 396 |
+| 50 ms | 0 | 4 / 9 | 452 | 457 | 354 |
+| 100 ms | 500 ms | 0 / 5 | 497 | 502 | 398 |
+| 50 ms | 500 ms | 0 / 5 | 435 | 440 | 346 |
+
+The shorter policy removes exactly 50 ms from the retention buffer. Detector alignment, retries and scheduling vary between runs. This small sample does not establish a change in recognition accuracy. Joined commands still lose their beginning. Both profiles passed the press immediately after detection and the fresh run after release. With the host clock and the longer 750 ms pause, `wake-light:age50` passed 79 checks on x86-64 and 79 with the ARM64 agent under QEMU. No physical input or on-board timing was tested here.

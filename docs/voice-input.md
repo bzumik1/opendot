@@ -29,8 +29,9 @@ The default build refuses `--voice simulated-ul9`. No build has an option that r
 |---|---|
 | `simulated-ul9` | micprobe's synthetic profile, which assumes a switch latency of 250 ms |
 | `simulated-ul9:MS` | the same with another assumed latency, 0–1000 ms |
+| `simulated-ul9:age50` | require a switch reading younger than 50 ms instead of 100 ms, keeping the 250 ms assumed switch latency |
 | `simulated-ul9:unverified` | polarity unknown: never opens |
-| `simulated-ul9:stepped` | the input's clock advances with the capture instead of the host's clock; can be combined with `MS` or `unverified` |
+| `simulated-ul9:stepped` | the input's clock advances with the capture instead of the host's clock; can be combined with `MS`, `age50` or `unverified` |
 
 At the start the agent prints `input: gate profile=synthetic latency_ms=250 retention_frames=33612 reference_offset=5602 max_rate_error_ppm=500 proof=none`. `proof=none` is the point: nothing here is evidence about a real switch.
 
@@ -60,9 +61,13 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 | 250 ms | 33 612 (350.1 ms) | 5602 |
 | 333 ms | 41 586 | 6931 |
 
-The retention is the oldest accepted switch reading (100 ms) plus the assumed latency, lengthened by the tolerated 500 ppm of clock error and rounded up to whole output samples.
+The retention is the switch reading age limit (100 ms by default) plus the assumed latency, lengthened by the tolerated 500 ppm of clock error and rounded up to whole output samples.
 
 A policy is refused if it is not synthetic, if it assumes more than 1000 ms, if its hold is below 250 ms, if it tolerates older readings, larger clock errors, more drift, a longer anchor lead or longer zero runs than micprobe's own, or if its rate is not 96 kHz.
+
+The optional `age50` profile retains 28,812 frames at 96 kHz (4,802 output samples) with the default latency. It cuts 50 ms of buffering by requiring a more recent switch query. A delayed poll or stalled input can close the gate sooner. A unit test checks starts one nanosecond before and exactly at each limit. The switch delay budget remains 24,012 frames including clock error. The opening hold, detector threshold and first permissible capture time relative to the decision are unchanged.
+
+On 20 December 2026, `tools/ha-core-check.sh AGENT simulated-ul9:age50:stepped` passed 453 checks with isolated Home Assistant Core on the HP host. With simulated mute reports 100 and 250 ms after the press the last samples at the speech engine were respectively 234.9 and 81.9 ms before the press. The 600 ms control exceeded the assumption and exposed 4,416 post-press samples. This is a reason to require hardware measurements before selecting a policy. See the [wake timing comparison](wake-word.md#shorter-switch-reading-lifetime).
 
 **250 ms is a test profile, not a measured or recommended value.** What is known of the real switch path is in [mic.md](mic.md).
 

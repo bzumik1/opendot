@@ -102,7 +102,7 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
     #[cfg(feature = "simulated-voice-input")]
     (
-        "--voice synthetic|simulated-ul9[:LATENCY_MS][:unverified][:stepped]",
+        "--voice synthetic|simulated-ul9[:LATENCY_MS][:age50][:unverified][:stepped]",
         "Simulated input with generated audio or simulated UL9 capture, no microphone. LATENCY_MS is 0-1000. Needs --encryption-key-file.",
     ),
     #[cfg(feature = "simulated-voice-input")]

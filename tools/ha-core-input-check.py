@@ -20,7 +20,17 @@ chain = load("ha-voice-input-check")
 aborts = load("abort_line")
 check = chain.check = core.check
 say = core.say
-CLOCKS = {"simulated-ul9": "real", "simulated-ul9:stepped": "stepped"}
+CLOCKS = {
+    "simulated-ul9": "real",
+    "simulated-ul9:stepped": "stepped",
+    "simulated-ul9:age50": "real",
+    "simulated-ul9:age50:stepped": "stepped",
+}
+
+
+def retained(source):
+    age = 50 if "age50" in source.split(":") else chain.READING_AGE_MS
+    return chain.retained(chain.ASSUMED_LATENCY_MS, age)
 
 
 async def logged(agent, mark, pattern, seconds=20):
@@ -65,7 +75,7 @@ async def check_profile(agent, source):
         agent, 0,
         r"input: gate profile=(\w+) latency_ms=(\d+) retention_frames=(\d+) reference_offset=(\d+) max_rate_error_ppm=(\d+) proof=(\w+)",
     )
-    retention = chain.retained(chain.ASSUMED_LATENCY_MS)
+    retention = retained(source)
     expected = ["synthetic", chain.ASSUMED_LATENCY_MS, retention, retention // chain.FACTOR, chain.RATE_ERROR_PPM, "none"]
     check(profile == expected, f"the gate runs the synthetic profile without a proof: {profile}")
     await logged(agent, 0, f"input: clock=({CLOCKS[source]})$")
@@ -117,7 +127,7 @@ async def press(hass, agent, satellite, content, latency, while_muted=None):
     if latency <= chain.ASSUMED_LATENCY_MS:
         check(not late, f"{label}: the STT has nothing captured after the press")
     else:
-        slack = chain.milliseconds(latency * chain.RATE // 1000 - chain.retained(chain.ASSUMED_LATENCY_MS))
+        slack = chain.milliseconds(latency * chain.RATE // 1000 - retained(agent.source))
         check(late, f"{label}: positive control, the leak is found at the STT")
         check(distance < slack, f"{label}: positive control, the leak stays below latency - retention ({slack:.1f} ms)")
     answer = await agent.command("start 5")

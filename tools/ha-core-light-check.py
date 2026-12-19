@@ -80,7 +80,7 @@ async def challenge(place):
     await agent.command(f"say {len(clips)}")
     first, end = await wired.logged(agent, mark, r"input: speaking from frame (\d+) to frame (\d+)")
     check(end - first == len(word) // 2 * wired.chain.FACTOR, "feedback: full phrase scheduled")
-    target = end + wired.chain.retained(wired.chain.ASSUMED_LATENCY_MS)
+    target = end + wired.retained(agent.source)
     async with asyncio.timeout(5):
         while True:
             status = agent.mark()

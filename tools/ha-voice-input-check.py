@@ -44,9 +44,9 @@ def milliseconds(frames):
     return frames * 1000 / RATE
 
 
-def retained(assumed):
+def retained(assumed, reading_age_ms=READING_AGE_MS):
     switch = -(-assumed * RATE * (10**6 + RATE_ERROR_PPM) // 10**9)
-    return -(-(READING_AGE_MS * RATE // 1000 + switch) // FACTOR) * FACTOR
+    return -(-(reading_age_ms * RATE // 1000 + switch) // FACTOR) * FACTOR
 
 
 def bessel(x):

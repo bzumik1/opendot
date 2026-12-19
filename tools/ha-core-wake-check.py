@@ -18,7 +18,7 @@ WARM = 1.6
 MISSES = 30
 COMPARED = 12 * core.FRAME_BYTES
 CLOCK_ERROR = 480
-ROUNDING = {"simulated-ul9:stepped": 16, "simulated-ul9": 1920}
+ROUNDING = {"stepped": 16, "real": 1920}
 
 
 class Agent(core.Agent):
@@ -82,7 +82,7 @@ class Bench:
         _, newest = await self.content.locate(bytes(call.audio[:COMPARED]), started, label)
         missing = newest[0] - chain.TAPS + 1 - started
         check(
-            CLOCK_ERROR <= missing < CLOCK_ERROR + ROUNDING[self.agent.source],
+            CLOCK_ERROR <= missing < CLOCK_ERROR + ROUNDING[wired.CLOCKS[self.agent.source]],
             f"{label}: {missing} frames after the start are missing",
         )
         heard = self.agent.at(mark, "wake: heard")

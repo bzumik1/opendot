@@ -102,6 +102,7 @@ impl AudioSource for TapSource {
 pub struct Profile {
     polarity: Polarity,
     latency_ms: u32,
+    age50: bool,
     stepped: bool,
 }
 
@@ -113,11 +114,13 @@ pub fn profile(name: &str) -> Option<Profile> {
     let mut profile = Profile {
         polarity: POLARITY,
         latency_ms: SYNTHETIC_LATENCY_MS,
+        age50: false,
         stepped: false,
     };
     for option in options {
         match option {
             "unverified" => profile.polarity = Polarity::Unverified,
+            "age50" => profile.age50 = true,
             "stepped" => profile.stepped = true,
             latency => {
                 profile.latency_ms = latency.parse().ok().filter(|ms| *ms <= MAX_LATENCY_MS)?;
@@ -190,11 +193,15 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     };
     let microphones = Microphones::new(Arc::clone(&clock), SEED);
     let timebase = microphones.timebase();
+    let mut gate = policy(profile.latency_ms);
+    if profile.age50 {
+        gate.max_reading_age = (UL9_RATE / 20) as usize;
+    }
     let (input, tap) = Input::ul9(
         microphones.switch(),
         profile.polarity,
         0,
-        policy(profile.latency_ms),
+        gate,
         Arc::clone(&clock),
     )
     .ok_or("the simulated input refused its microphone or policy")?;
@@ -1174,6 +1181,7 @@ mod tests {
             let expected = Profile {
                 polarity,
                 latency_ms,
+                age50: false,
                 stepped,
             };
             assert_eq!(profile(name), Some(expected));
@@ -1186,6 +1194,7 @@ mod tests {
             "simulated-ul9:",
             "simulated-ul9:1001",
             "simulated-ul9:live",
+            "simulated-ul9:age51",
             "simulated-ul9150",
         ] {
             assert_eq!(profile(name), None);
@@ -1627,6 +1636,30 @@ mod tests {
             "oversized",
         ] {
             assert_eq!(parse(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn shorter_retention_requires_a_fresher_switch_reading() {
+        for (source, age_ms, delay) in [
+            ("simulated-ul9:stepped", 100_u64, 33_612),
+            ("simulated-ul9:age50:stepped", 50, 28_812),
+        ] {
+            for before in [true, false] {
+                let profile = profile(source).unwrap();
+                let mut capture = build(profile, &options(None)).unwrap().capture;
+                assert_eq!(capture.input.retention_frames(), delay);
+                assert_eq!(capture.input.reference_offset(), delay / 6);
+                assert_eq!(capture.input.policy().switch_latency(), Some(24_012));
+                open(&mut capture);
+                let elapsed = age_ms * 1_000_000 - u64::from(before);
+                capture
+                    .stepped
+                    .as_ref()
+                    .unwrap()
+                    .fetch_add(elapsed, Ordering::SeqCst);
+                assert_eq!(capture.tap.start(1).is_some(), before, "{source}");
+            }
         }
     }
 
