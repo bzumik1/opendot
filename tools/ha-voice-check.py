@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from importlib.metadata import version
 
 from aioesphomeapi import (
@@ -26,6 +27,7 @@ FRAME_SAMPLES = 512
 FRAME_BYTES = FRAME_SAMPLES * 2
 FRAME_SECONDS = FRAME_SAMPLES / 16000
 SECRET = "open the secret door"
+PROBE_SECONDS = 0.5 + 1
 
 
 def synthetic(frames):
@@ -205,6 +207,50 @@ async def events_cut_run(agent, assist, name, stops):
     await agent.idle()
 
 
+def blocked_command(agent, line):
+    mark = len(api.AGENT_LOG)
+    agent.process.stdin.write(line + "\n")
+    agent.process.stdin.flush()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for answer in api.AGENT_LOG[mark:]:
+            if answer.startswith("voice: mute "):
+                return int(answer.strip().rsplit(", ", 1)[1].split()[0])
+        time.sleep(0.005)
+    raise SystemExit(f"FAIL: no answer to {line!r}")
+
+
+async def blocked_run(agent, assist, seconds, line):
+    assist.reset()
+    await agent.command("start 900")
+    await assist.received(10)
+    taken = len(assist.frames)
+    time.sleep(seconds)
+    sent = blocked_command(agent, line)
+    time.sleep(0.5)
+    check(len(assist.frames) == taken, f"{line!r}: the client is blocked after {taken} frames")
+    await asyncio.wait_for(assist.ended.wait(), 10)
+    await assist.client.device_info()
+    await asyncio.sleep(0.5)
+    await assist.client.device_info()
+    check(len(assist.frames) == sent and assist.stops == [True], f"{line!r}: then it gets the {sent} frames sent and the abort")
+    check(b"".join(assist.frames) == synthetic(sent), f"{line!r}: no later sample is among them")
+    assist.event("VOICE_ASSISTANT_RUN_END")
+    await agent.idle()
+    return sent - taken
+
+
+async def blocked_client(agent, assist):
+    late = await blocked_run(agent, assist, 4, "status")
+    allowed = int((PROBE_SECONDS + 0.5) / FRAME_SECONDS)
+    check(late <= allowed, f"a client blocked for 4 s is sent {late} more frames, at most {allowed}")
+    check(any("the client does not answer" in line for line in api.AGENT_LOG), "the agent names the reason")
+    late = await blocked_run(agent, assist, 0.5, "mute on")
+    check(late > 5, f"mute cannot take back the {late} frames already in the socket")
+    await agent.command("mute off")
+    await full_run(agent, assist, 94)
+
+
 async def late_answer(agent, port, key):
     client = api.make_client(port, key)
     gone = asyncio.Event()
@@ -333,6 +379,8 @@ async def suite(binary, port, directory):
             await agent.command("mute off")
         await events_cut_run(agent, assist, "VOICE_ASSISTANT_STT_VAD_END", [])
         await events_cut_run(agent, assist, "VOICE_ASSISTANT_ERROR", [True])
+
+        await blocked_client(agent, assist)
 
         for answer, stops in ((None, []), (4242, [True])):
             assist.reset()

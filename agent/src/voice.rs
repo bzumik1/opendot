@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PING_REQUEST: u32 = 7;
+const PING_RESPONSE: u32 = 8;
 pub const SUBSCRIBE_REQUEST: u32 = 89;
 pub const RUN_REQUEST: u32 = 90;
 pub const RUN_RESPONSE: u32 = 91;
@@ -160,6 +162,8 @@ pub struct Timing {
     pub end: Duration,
     pub drain: Duration,
     pub lag: Duration,
+    pub probe: Duration,
+    pub answer: Duration,
     pub run: Duration,
 }
 
@@ -171,6 +175,8 @@ impl Default for Timing {
             end: Duration::from_secs(60),
             drain: Duration::from_secs(2),
             lag: Duration::from_secs(1),
+            probe: Duration::from_millis(500),
+            answer: Duration::from_secs(1),
             run: Duration::from_secs(32),
         }
     }
@@ -179,6 +185,12 @@ impl Default for Timing {
 struct Owner {
     id: u64,
     waker: Arc<UnixStream>,
+}
+
+struct Probe {
+    since: Instant,
+    sent: bool,
+    answered: bool,
 }
 
 struct Inner {
@@ -191,6 +203,7 @@ struct Inner {
     responding: bool,
     unanswered: bool,
     ended: bool,
+    probe: Option<Probe>,
     run: u32,
     sent: u32,
 }
@@ -260,6 +273,13 @@ impl Wait {
             writable: true,
         }
     }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            until: self.until.into_iter().chain(other.until).min(),
+            writable: self.writable || other.writable,
+        }
+    }
 }
 
 type Reply = Option<(u32, Vec<u8>)>;
@@ -289,6 +309,7 @@ impl Voice {
                 responding: false,
                 unanswered: false,
                 ended: false,
+                probe: None,
                 run: 0,
                 sent: 0,
             }),
@@ -373,6 +394,7 @@ impl Voice {
         if inner.owned_by(id) {
             inner.drop_run(why);
             inner.responding = false;
+            inner.probe = None;
             inner.owner = None;
             eprintln!("voice: client gone, {why}");
             return !mem::take(&mut inner.unanswered);
@@ -391,6 +413,7 @@ impl Voice {
         inner.drop_run("another client took over");
         inner.responding = false;
         inner.unanswered = false;
+        inner.probe = None;
         inner.wake();
         inner.owner = Some(Owner {
             id,
@@ -432,6 +455,16 @@ impl Voice {
             _ => {}
         }
         None
+    }
+
+    fn pong(&self, id: u64) {
+        let mut inner = self.lock();
+        if inner.owned_by(id)
+            && let Some(probe) = &mut inner.probe
+            && probe.sent
+        {
+            probe.answered = true;
+        }
     }
 
     fn event(&self, id: u64, kind: u64) {
@@ -479,6 +512,43 @@ impl Voice {
         if !inner.owned_by(id) {
             return Ok(Wait::default());
         }
+        let alive = self.probe(&mut inner, outlet)?;
+        let wait = self.advance(&mut inner, outlet)?;
+        Ok(wait.or(alive))
+    }
+
+    fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
+        if !matches!(inner.phase, Phase::Streaming { .. }) {
+            return Ok(Wait::default());
+        }
+        let now = Instant::now();
+        let probe = match &mut inner.probe {
+            Some(probe) if !probe.answered => probe,
+            Some(probe) if now < probe.since + self.timing.probe => {
+                return Ok(Wait::until(probe.since + self.timing.probe));
+            }
+            _ => inner.probe.insert(Probe {
+                since: now,
+                sent: false,
+                answered: false,
+            }),
+        };
+        let deadline = probe.since + self.timing.answer;
+        if now >= deadline {
+            inner.abort("the client does not answer", self.timing.drain);
+            return Ok(Wait::default());
+        }
+        if !probe.sent && outlet.writable()? {
+            outlet.send(PING_REQUEST, &[])?;
+            probe.sent = true;
+        }
+        Ok(Wait {
+            until: Some(deadline),
+            writable: !probe.sent,
+        })
+    }
+
+    fn advance(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
         loop {
             let now = Instant::now();
             if inner.responding
@@ -619,6 +689,10 @@ impl Link<'_> {
                 self.voice.event(self.id, event);
                 Ok(None)
             }
+            PING_RESPONSE => {
+                self.voice.pong(self.id);
+                Ok(None)
+            }
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
             _ => Ok(None),
         }
@@ -745,6 +819,8 @@ mod tests {
             end: Duration::from_secs(5),
             drain: Duration::from_secs(5),
             lag: Duration::from_secs(5),
+            probe: Duration::from_millis(20),
+            answer: Duration::from_secs(5),
             run: Duration::from_secs(30),
         }
     }
@@ -1282,6 +1358,36 @@ mod tests {
         let mut client = connect(addr);
         subscribe(&mut client, 4);
         full_run(&voice, &mut client, 2);
+    }
+
+    #[test]
+    fn a_client_that_takes_audio_without_answering_is_cut_off() {
+        let mut short = timing();
+        short.answer = Duration::from_millis(150);
+        let (voice, _, mut client) = ready(short);
+        full_run(&voice, &mut client, 80);
+
+        client.answers_pings = false;
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut client);
+        let (mut frames, mut pings) = (0, 0);
+        loop {
+            match client.receive().unwrap() {
+                (AUDIO, _) => frames += 1,
+                (PING_REQUEST, _) => pings += 1,
+                (RUN_REQUEST, payload) => break assert!(payload.is_empty()),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(pings, 1);
+        assert_eq!(frames, voice.status().sent);
+        assert!((1..=60).contains(&frames), "{frames}");
+        expect_silence(&mut client);
+        client.send(PONG as u16, &[]);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        client.answers_pings = true;
+        full_run(&voice, &mut client, 80);
     }
 
     #[test]

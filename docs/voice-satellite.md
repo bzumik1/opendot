@@ -30,6 +30,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 
 | Message | Number | Direction | Use |
 |---|---|---|---|
+| `PingRequest` / `PingResponse` | 7 / 8 | both | while audio is sent: is the client still taking it? |
 | `SubscribeVoiceAssistantRequest` | 89 | from the client | the client takes voice runs, or stops taking them |
 | `VoiceAssistantRequest` | 90 | to the client | `start` true with flag `USE_VAD`, no wake word, volume multiplier 1; or empty (`start` false) to abort |
 | `VoiceAssistantResponse` | 91 | from the client | port 0: send audio over the API; `error`: refused |
@@ -49,7 +50,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 - Frames are paced at one per 32 ms, read from the source one at a time.
 - An empty source sends `end` true, which aioesphomeapi reports as a stop without abort, so the pipeline finishes with the audio it has.
 - `STT_VAD_END`, `STT_END` and any later stage stop the audio; the run then waits for `RUN_END`.
-- `ERROR`, a UDP port in the response, no response within 10 s, no `RUN_END` within 60 s, more than 32 s of streaming, or a connection more than 1 s behind abort the run.
+- `ERROR`, a UDP port in the response, no response within 10 s, no `RUN_END` within 60 s, more than 32 s of streaming, a connection more than 1 s behind, or a ping unanswered for 1 s abort the run.
 - After an abort the agent waits up to 2 s for `RUN_END`, as ESPHome does, so the end of the old run does not end a new one. A `RUN_END` later than that, or a surplus one, ends whatever run is active then: events carry no run number, and ending a run is the safe side.
 - A response that arrives after the stop is answered with another abort, as ESPHome does.
 - Responses carry no run number either, and a late one could start the audio of a run that the client has not accepted. So every request has to be answered before the next one is sent: if the response is still missing when the 2 s after an abort are over, or when the client unsubscribes, the agent closes the connection. A run whose `RUN_END` comes before the response stays *draining* until the response is there.
@@ -66,7 +67,14 @@ If the connection is lost before the run is over, no late message follows on the
 
 ### After stop or mute
 
-`stop` and `mute` change the state under the same lock that the connection thread holds while it checks the state and writes one frame. When the command returns, no further audio frame is handed to the socket, only the abort. The lock is not held across a blocking write: the socket must report free space first. Frames written earlier may still be in the kernel's send buffer or on the network and cannot be recalled, so the client can receive up to that much audio after the command.
+`stop` and `mute` change the state under the same lock that the connection thread holds while it checks the state and writes one frame. When the command returns, no further audio frame is handed to the socket, only the abort. The lock is not held across a blocking write: the socket must report free space first. This divides the audio in two:
+
+- **Before the command**: the frames counted by `frames sent` in the answer to the command. They are in the socket and cannot be recalled. What the client has not processed yet may lie in the agent's send buffer, on the network or in the client's receive buffer, so a slow client still processes it after the command.
+- **After the command**: no sample. The source is dropped at once, so later samples are not read, let alone sent.
+
+### A client that stops taking audio
+
+The send buffer alone does not bound the first group. aioesphomeapi asks for a 2 MiB receive buffer, which holds a whole 30 s run, so a client whose program hangs looks fine to the socket: the agent went on sending until the end of the run. While it streams, the agent therefore sends a `PingRequest` at the start and then 0.5 s after the last answered one, and aborts the run if the answer takes more than 1 s. Clients answer pings by themselves, in order with the audio, so an answer also says that the frames before the ping were taken. At most about 1.5 s of audio can wait in front of a hanging client; a network that stands still for 1 s ends the run as well. If the client recovers, it gets these frames and the abort; the connection stays.
 
 ### Connection loss
 
@@ -77,7 +85,7 @@ One client at a time gets the runs. A new subscription takes over from the old o
 ## Privacy and memory
 
 - The log holds phases, event names, frame counts and reasons, never audio, recognised or spoken text, URLs, error texts from the client or the key. Nothing is written to disk.
-- There is no audio queue: one 1 KiB frame on the stack and its encoded copies. Connections of a voice-enabled agent ask for a 16 KiB send buffer (Linux doubles the value), so a stalled client cannot pile up audio.
+- There is no audio queue: one 1 KiB frame on the stack and its encoded copies. Connections of a voice-enabled agent ask for a 16 KiB send buffer (Linux doubles the value), so audio does not pile up in the agent; what can pile up at the client is bounded by the pings above.
 
 ## Later work
 
