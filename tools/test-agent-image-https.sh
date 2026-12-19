@@ -25,6 +25,16 @@ check() {
 	fi
 }
 
+status=0
+
+status_zero() {
+	[ "$status" -eq 0 ]
+}
+
+status_nonzero() {
+	[ "$status" -ne 0 ]
+}
+
 mkdir -p "$WORK/bin" "$WORK/out/build/images"
 : > "$WORK/out/build/images/cannoli-612-Image"
 : > "$WORK/out/build/images/mt8519-amazon-cannoli-ro.dtb"
@@ -109,33 +119,33 @@ run_build_image "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
 status=$?
 expected_run all 0 > "$WORK/expected"
 run_logged > "$WORK/actual"
-check '[ "$status" -eq 0 ]' "build-image without the variable succeeds"
+check 'status_zero' "build-image without the variable succeeds"
 check 'grep -qx -e "-- build" "$WORK/docker.log"' "build-image builds the container image first"
 check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the variable passes OPENDOT_AGENT_HTTPS=0 and nothing else new"
 
 build_image 0 all
 status=$?
 run_logged > "$WORK/actual"
-check '[ "$status" -eq 0 ]' "build-image with 0 succeeds"
+check 'status_zero' "build-image with 0 succeeds"
 check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image with 0 passes OPENDOT_AGENT_HTTPS=0"
 
 build_image 1 all
 status=$?
 run_logged > "$WORK/actual"
 expected_run all 1 > "$WORK/expected"
-check '[ "$status" -eq 0 ]' "build-image with 1 succeeds"
+check 'status_zero' "build-image with 1 succeeds"
 check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image with 1 passes OPENDOT_AGENT_HTTPS=1 and nothing else changes"
 
 build_image 1 linux-rebuild all
 status=$?
 run_logged > "$WORK/actual"
 expected_run "linux-rebuild all" 1 > "$WORK/expected"
-check '[ "$status" -eq 0 ] && cmp -s "$WORK/expected" "$WORK/actual"' "build-image with 1 keeps the target arguments"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image with 1 keeps the target arguments"
 
 for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
 	build_image "$value" all
 	status=$?
-	check '[ "$status" -ne 0 ] && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_AGENT_HTTPS must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_AGENT_HTTPS='$value' before any docker call"
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_AGENT_HTTPS must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_AGENT_HTTPS='$value' before any docker call"
 done
 
 mkdir -p "$WORK/host/bin" "$WORK/staging" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
@@ -199,7 +209,7 @@ ARGS
 
 post_default
 status=$?
-check '[ "$status" -eq 0 ]' "post-build without the variable succeeds without HOST_DIR and STAGING_DIR"
+check 'status_zero' "post-build without the variable succeeds without HOST_DIR and STAGING_DIR"
 base_args > "$WORK/expected"
 check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "default cargo command is unchanged and has no features"
 check '! env_has CC_aarch64_unknown_linux_musl && ! env_has AR_aarch64_unknown_linux_musl && ! env_has CFLAGS_aarch64_unknown_linux_musl' "default passes no cross compiler variables"
@@ -211,12 +221,12 @@ check '[ -f "$WORK/target/usr/bin/opendot-agent" ] && [ ! -e "$WORK/target/etc/o
 
 post_with 0 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
 status=$?
-check '[ "$status" -eq 0 ] && cmp -s "$WORK/expected" "$WORK/cargo.args" && ! env_has CC_aarch64_unknown_linux_musl && ! env_has CFLAGS_aarch64_unknown_linux_musl' "explicit 0 equals the default even with a toolchain present"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/cargo.args" && ! env_has CC_aarch64_unknown_linux_musl && ! env_has CFLAGS_aarch64_unknown_linux_musl' "explicit 0 equals the default even with a toolchain present"
 check '[ ! -e "$WORK/target/etc/opendot/ha-ca.pem" ] && [ ! -e "$WORK/target/etc/opendot/api.key" ]' "explicit 0 removes a stale ha-ca.pem and api.key"
 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
 status=$?
-check '[ "$status" -eq 0 ]' "post-build with 1 succeeds"
+check 'status_zero' "post-build with 1 succeeds"
 { base_args; printf '%s\n' --features announce-https; } > "$WORK/expected"
 check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "opt-in cargo command adds only --features announce-https"
 check '[ "$(env_value CC_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-gcc" ]' "opt-in uses the Buildroot cross compiler for ring"
@@ -229,27 +239,27 @@ check '[ -f "$WORK/target/usr/bin/opendot-agent" ] && [ ! -e "$WORK/target/etc/o
 for value in "" 2 yes true " 1" 01 "1;0"; do
 	post_with "$value" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
 	status=$?
-	check '[ "$status" -ne 0 ] && [ ! -e "$WORK/cargo.args" ] && grep -q "OPENDOT_AGENT_HTTPS must be 0 or 1" "$WORK/post.out"' "post-build refuses OPENDOT_AGENT_HTTPS='$value' before cargo"
+	check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "OPENDOT_AGENT_HTTPS must be 0 or 1" "$WORK/post.out"' "post-build refuses OPENDOT_AGENT_HTTPS='$value' before cargo"
 done
 
 post_with 1 STAGING_DIR="$WORK/staging"
 status=$?
-check '[ "$status" -ne 0 ] && [ ! -e "$WORK/cargo.args" ] && grep -q "aarch64-linux-gcc is missing" "$WORK/post.out"' "opt-in without HOST_DIR stops before cargo"
+check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "aarch64-linux-gcc is missing" "$WORK/post.out"' "opt-in without HOST_DIR stops before cargo"
 
 rm "$WORK/host/bin/aarch64-linux-ar"
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
 status=$?
-check '[ "$status" -ne 0 ] && [ ! -e "$WORK/cargo.args" ] && grep -q "aarch64-linux-ar is missing" "$WORK/post.out"' "opt-in without the archiver stops before cargo"
+check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "aarch64-linux-ar is missing" "$WORK/post.out"' "opt-in without the archiver stops before cargo"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/aarch64-linux-ar"
 chmod 755 "$WORK/host/bin/aarch64-linux-ar"
 
 post_with 1 HOST_DIR="$WORK/host"
 status=$?
-check '[ "$status" -ne 0 ] && [ ! -e "$WORK/cargo.args" ] && grep -q "STAGING_DIR is not set" "$WORK/post.out"' "opt-in without STAGING_DIR stops before cargo"
+check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "STAGING_DIR is not set" "$WORK/post.out"' "opt-in without STAGING_DIR stops before cargo"
 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR=
 status=$?
-check '[ "$status" -ne 0 ] && [ ! -e "$WORK/cargo.args" ]' "opt-in with an empty STAGING_DIR stops before cargo"
+check 'status_nonzero && [ ! -e "$WORK/cargo.args" ]' "opt-in with an empty STAGING_DIR stops before cargo"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]
