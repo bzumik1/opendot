@@ -12,6 +12,8 @@ on:
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/abort_line*.py"
+      - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "Cargo.*"
       - ".cargo/config.toml"
@@ -28,6 +30,8 @@ on:
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/abort_line*.py"
+      - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "Cargo.*"
       - ".cargo/config.toml"
@@ -57,13 +61,14 @@ jobs:
           flite -voice slt -t "okay nabu" -o word.wav
           sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
           export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
-          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source::
           cargo build --locked -p opendot-agent --all-features
           pip install aioesphomeapi==46.35.1
       - name: Output and end of the checks
         run: |
           python -I tools/check_run_test.py
           python -I tools/abort_line_test.py
+          python -I tools/ring_release_test.py
       - name: Whole chain, simulated time
         run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
       - name: Whole chain, real time
