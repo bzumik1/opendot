@@ -2,9 +2,10 @@
 
 #[cfg(any(
     all(bench_test, bench_mute),
-    all(bench_sensors, any(bench_test, bench_mute))
+    all(bench_sensors, any(bench_test, bench_mute)),
+    all(bench_wake, any(bench_test, bench_mute, bench_sensors))
 ))]
-compile_error!("bench_test, bench_mute and bench_sensors exclude each other");
+compile_error!("bench_test, bench_mute, bench_sensors and bench_wake exclude each other");
 
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -59,22 +60,39 @@ fn plan() -> Result<Plan, String> {
     }
     #[cfg(bench_sensors)]
     let input = ["--sensors", "/sys"];
-    #[cfg(not(bench_sensors))]
+    #[cfg(not(any(bench_sensors, bench_wake)))]
     let input = ["--voice", "synthetic"];
+    #[cfg(bench_wake)]
+    let input = [
+        "--voice",
+        "simulated-ul9",
+        "--wake-word",
+        "./model",
+        "--simulated-speech",
+        "./one.pcm",
+        "--simulated-speech",
+        "./two.pcm",
+        "--simulated-speech",
+        "./three.pcm",
+        "--simulated-speech",
+        "./four.pcm",
+    ];
     let fixed = [
         "serve",
         "--mac",
         "02:00:00:00:00:01",
         "--listen",
         "127.0.0.1:26053",
-        input[0],
-        input[1],
-        "--encryption-key-file",
-        "./key",
     ];
+    let key = ["--encryption-key-file", "./key"];
     Ok(Plan {
         program: "./opendot-agent".to_string(),
-        args: fixed.iter().map(|arg| arg.to_string()).collect(),
+        args: fixed
+            .into_iter()
+            .chain(input)
+            .chain(key)
+            .map(String::from)
+            .collect(),
         lifetime: Duration::from_secs(300),
         grace: Duration::from_secs(5),
     })
