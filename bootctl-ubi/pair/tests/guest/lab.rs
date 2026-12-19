@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::file::{FileStore, VOLUME_LEB_BYTES};
 use bootctl::identity::hex;
 use bootctl::record::{self, Record};
 use bootctl::slot::Slot;
-use bootctl::txn::{self, RepairReport};
+use bootctl::txn::{self, Refusal, TxnError};
 use bootctl::uboot::{self, Key, Kind};
 use otactl::approved::Package;
 
@@ -446,35 +447,77 @@ impl Rig {
         assert_eq!(running(dev), self.target.other());
     }
 
-    fn repair(&self, mut dev: Device, new: &Package) {
+    fn refuses_diverged(&self, new: &Package) -> Record {
         nand::settle();
         nand::ctl("logreset");
-        let from = dev.boot_id();
+        let newest = chosen(&parsed(&cache_copies())).1;
+        let boot = BootInfo {
+            slot: self.target.other(),
+            reason: BootReason::Normal,
+            trial: false,
+            fail_count: 0,
+            record_seq: newest.seq,
+        };
+        let diverged = |e: TxnError| {
+            matches!(
+                e,
+                TxnError::Refused(Refusal::RecordsDiverge | Refusal::Unreadable)
+            )
+        };
+        let mut store = FileStore::open(&self.dir).unwrap();
         for p in [&self.old, new] {
-            assert!(dev.retained(&from, self.target, &p.identity).is_err());
+            let error = txn::authorize_trial(&mut store, &boot, self.target, &p.identity);
+            assert!(diverged(error.unwrap_err()));
         }
-        let error = self.install(&mut dev, new).unwrap_err();
-        assert!(
-            error.contains("RecordsDiverge") || error.contains("Unreadable"),
-            "{error}"
-        );
+        let error = txn::begin_update(&mut store, &boot, self.target);
+        assert!(diverged(error.unwrap_err()));
+        drop(store);
         nand::settle();
         assert!(nand::log().iter().all(|op| op.class == "read"));
-        let boot = *dev.running().unwrap().boot();
-        let newest = chosen(&parsed(&cache_copies())).1;
-        drop(dev);
-        let mut store = FileStore::open(&self.dir).unwrap();
-        let report = txn::repair(&mut store, &boot).unwrap();
-        assert!(matches!(report, RepairReport::Repaired { seq, .. } if seq == newest.seq));
+        assert_eq!(chosen(&parsed(&cache_copies())).1, newest);
+        newest
+    }
+
+    fn repaired(&self, dev: &Device, before: &Flash, newest: Record) {
+        nand::settle();
+        assert_eq!(running(dev), self.target.other());
         assert_eq!(records(), [newest; 2]);
+        let ids = Part::ALL.map(|p| p.id(self.target));
+        let ours = |v: u32| v == LAYOUT || ids.contains(&v);
+        let held = |flash: &Flash| {
+            flash
+                .map
+                .iter()
+                .filter(|(_, (v, _, _))| ours(*v))
+                .map(|(p, v)| (*p, *v))
+                .collect::<Vec<_>>()
+        };
+        let touched = nand::log()
+            .iter()
+            .any(|op| op.class != "read" && u32::try_from(op.volume).is_ok_and(ours));
+        assert!(
+            !touched,
+            "the FIT, the system or the layout changed before both records agreed"
+        );
+        let after = Flash::scan();
+        assert!(after.rows == before.rows, "the layout moved");
+        assert_eq!(held(&after), held(before));
+        assert!(
+            after.frozen(self.target) == self.frozen,
+            "another volume moved"
+        );
     }
 
     pub fn recover(&mut self, outcome: &Outcome, new: Package) {
+        let newest = outcome.diverged.then(|| self.refuses_diverged(&new));
+        let before = Flash::scan();
         let mut dev = self.power_on();
         assert_eq!(running(&dev), self.target.other());
-        if outcome.diverged {
-            self.repair(dev, &new);
+        if let Some(newest) = newest {
+            self.repaired(&dev, &before, newest);
+            drop(dev);
             dev = self.power_on();
+            assert_eq!(records(), [newest; 2]);
         }
         if outcome.marked {
             let held = if outcome.fit == Held::Old {
