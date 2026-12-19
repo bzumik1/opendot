@@ -1,11 +1,61 @@
+#[cfg(not(test))]
+#[macro_use]
+mod log;
+#[cfg(feature = "announce")]
+mod announce;
 mod api;
+#[cfg(feature = "simulated-output")]
+mod console;
+#[cfg(feature = "simulated-peripherals")]
+mod diagnostics;
+#[cfg(feature = "simulated-peripherals")]
+mod history;
+#[cfg(feature = "announce")]
+mod http_source;
+#[cfg(feature = "announce-https")]
+mod https_source;
+mod mdns;
 mod noise;
+#[cfg(feature = "simulated-output")]
+mod output;
+#[cfg(feature = "simulated-peripherals")]
+mod panel;
+#[cfg(feature = "simulated-output")]
+mod pcm;
 mod proto;
+mod sensors;
+#[cfg(feature = "announce-https")]
+mod session_time;
+#[cfg(feature = "announce")]
+mod speech;
+mod stop;
 mod voice;
+#[cfg(feature = "simulated-voice-input")]
+mod voice_input;
+#[cfg(feature = "simulated-voice-input")]
+mod wake;
+#[cfg(feature = "announce")]
+mod wav;
 
-use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
+#[cfg(feature = "simulated-peripherals")]
+use opendot_peripherals::health::Health;
+#[cfg(feature = "simulated-peripherals")]
+use std::time::Instant;
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, BufRead},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]";
+const MDNS_RETRY: Duration = Duration::from_secs(30);
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]\n                            [--mdns IFACE [--mdns-listen ADDR]] [--voice synthetic] [--sensors SYSFS]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -46,13 +96,139 @@ fn read_uptime() -> Option<u64> {
     uptime_secs(&fs::read_to_string("/proc/uptime").ok()?)
 }
 
+type Console = Box<dyn FnOnce(&mut dyn BufRead) + Send>;
+
+fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
+    let voice = Arc::new(voice::Voice::synthetic());
+    let console = Arc::clone(&voice);
+    let run = move |input: &mut dyn BufRead| {
+        eprintln!(
+            "voice: synthetic source, no microphone; commands on stdin: {}",
+            voice::COMMANDS
+        );
+        voice::console(&console, input);
+    };
+    (voice, Box::new(run))
+}
+
+#[derive(Default)]
+struct Options {
+    wake_word: Option<PathBuf>,
+    speech: Vec<PathBuf>,
+}
+
+fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Console), String> {
+    #[cfg(feature = "simulated-voice-input")]
+    if let Some(profile) = voice_input::profile(name) {
+        return voice_input::simulated(profile, options);
+    }
+    if options.wake_word.is_some() || !options.speech.is_empty() {
+        return Err("--wake-word and --simulated-speech need --voice simulated-ul9".into());
+    }
+    if name == "synthetic" {
+        return Ok(synthetic_voice());
+    }
+    Err(format!("unknown voice source {name:?}: use synthetic"))
+}
+
+#[cfg(feature = "announce")]
+fn announcer(
+    sources: Vec<http_source::Origin>,
+    capture: Option<&std::path::Path>,
+    output: Arc<output::Output>,
+    voice: Option<Arc<voice::Voice>>,
+) -> Result<Arc<announce::Player>, String> {
+    let secure = sources.iter().filter(|source| source.secured()).count();
+    let plain = sources.len() - secure;
+    let sink = announce::SoftwareSink::default();
+    let sink: announce::Device = match capture {
+        Some(path) => Box::new(announce::Capture::create(sink, path)?),
+        None => Box::new(sink),
+    };
+    let input = voice.clone();
+    let player = Arc::new(announce::Player::new(
+        sources,
+        http_source::Limits::default(),
+        sink,
+        output,
+        Box::new(move || input.as_ref().is_some_and(|voice| voice.input_open())),
+    ));
+    if let Some(voice) = voice {
+        let speaker = Arc::clone(&player);
+        if !voice.set_speaker(speaker) {
+            return Err("the voice satellite already has another output".into());
+        }
+    }
+    let extra = if secure == 0 {
+        String::new()
+    } else {
+        format!(" and {secure} approved HTTPS")
+    };
+    eprintln!(
+        "announce: playing from {plain} approved loopback{extra} source(s), software output only"
+    );
+    Ok(player)
+}
+
+#[cfg(feature = "announce-https")]
+#[derive(Default)]
+struct Secure {
+    sites: Vec<https_source::Site>,
+    pins: Vec<https_source::Pin>,
+    ca: Option<PathBuf>,
+}
+
+#[cfg(feature = "announce-https")]
+impl Secure {
+    fn sources(&self) -> Result<Vec<http_source::Origin>, String> {
+        if self.sites.is_empty() {
+            return match (&self.ca, self.pins.is_empty()) {
+                (None, true) => Ok(Vec::new()),
+                _ => Err(
+                    "--announce-ca and --announce-address need an https --announce-source".into(),
+                ),
+            };
+        }
+        let ca = self
+            .ca
+            .as_deref()
+            .ok_or("an https --announce-source needs --announce-ca")?;
+        https_source::check_pins(&self.pins, &self.sites)?;
+        let trust = Arc::new(https_source::Trust::load(ca)?);
+        self.sites
+            .iter()
+            .map(|site| http_source::Origin::secure(site, &self.pins, &trust))
+            .collect()
+    }
+}
+
+#[cfg(feature = "simulated-output")]
+fn ignore(input: &mut dyn BufRead) {
+    let _ = io::copy(input, &mut io::sink());
+}
+
 fn serve(args: &[OsString]) -> Result<(), String> {
+    let signals = stop::Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
     let mut interface = None;
     let mut mac = None;
     let mut key_file = None;
     let mut voice = None;
+    let mut mdns_interface = None;
+    let mut mdns_listen = None;
+    let mut sensors = None;
+    let mut options = Options::default();
+    #[cfg(feature = "simulated-peripherals")]
+    let mut peripherals = None;
+    #[cfg(feature = "simulated-peripherals")]
+    let mut ring_history = None;
+    #[cfg(feature = "simulated-output")]
+    let mut output = None;
+    #[cfg(feature = "announce")]
+    let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
+    #[cfg(feature = "announce-https")]
+    let mut secure = Secure::default();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -67,16 +243,80 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
-            "--voice" if value == "synthetic" => {
-                voice = Some(Arc::new(voice::Voice::synthetic()));
+            "--voice" => voice = Some(value),
+            "--sensors" => sensors = Some(PathBuf::from(value)),
+            "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
+            "--simulated-speech" => options.speech.push(PathBuf::from(value)),
+            #[cfg(feature = "simulated-peripherals")]
+            "--peripherals" => {
+                peripherals = Some(panel::profile(&value).ok_or(format!(
+                    "unknown peripherals {value:?}: use {}",
+                    panel::PROFILES
+                ))?);
             }
-            "--voice" => return Err(format!("unknown voice source {value:?}: use synthetic")),
+            #[cfg(feature = "simulated-peripherals")]
+            "--ring-history" => ring_history = Some(PathBuf::from(value)),
+            "--mdns" => mdns_interface = Some(value),
+            "--mdns-listen" => mdns_listen = Some(value),
+            #[cfg(feature = "simulated-output")]
+            "--output" if value == "simulated" => {
+                output = Some(Arc::new(output::Output::default()));
+            }
+            #[cfg(feature = "simulated-output")]
+            "--output" => return Err(format!("unknown output {value:?}: use simulated")),
+            #[cfg(feature = "announce-https")]
+            "--announce-source" if value.starts_with("https://") => {
+                secure.sites.push(https_source::Site::parse(&value)?);
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-address" => secure.pins.push(https_source::Pin::parse(&value)?),
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" if secure.ca.is_some() => {
+                return Err("--announce-ca can be given once".into());
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" => secure.ca = Some(PathBuf::from(value)),
+            #[cfg(feature = "announce")]
+            "--announce-source" => announce_sources.push(http_source::Origin::parse(&value)?),
+            #[cfg(feature = "announce")]
+            "--announce-capture" => announce_capture = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
+    #[cfg(feature = "announce-https")]
+    announce_sources.extend(secure.sources()?);
+    let voice = match voice.as_deref() {
+        None if options.wake_word.is_some() || !options.speech.is_empty() => {
+            return Err("--wake-word and --simulated-speech need --voice".into());
+        }
+        None => None,
+        Some(name) => Some((voice_source(name, &options)?, name)),
+    };
     let listen: SocketAddr = listen
         .parse()
         .map_err(|_| format!("invalid listen address {listen:?}"))?;
+    let mdns_listen = match (&mdns_interface, mdns_listen) {
+        (None, Some(_)) => return Err("--mdns-listen needs --mdns".into()),
+        (None, None) => None,
+        (Some(_), text) => {
+            let text = text.unwrap_or_else(|| mdns::DEFAULT_LISTEN.into());
+            let addr: SocketAddr = text
+                .parse()
+                .map_err(|_| format!("invalid mDNS listen address {text:?}"))?;
+            if key_file.is_none() {
+                return Err(
+                    "--mdns advertises the API on the network and needs --encryption-key-file"
+                        .into(),
+                );
+            }
+            if listen.ip().is_loopback() && !addr.ip().is_loopback() {
+                return Err(format!(
+                    "--mdns would advertise {listen}, which only this host can reach"
+                ));
+            }
+            Some(addr)
+        }
+    };
     let mac = match (mac, interface) {
         (Some(_), Some(_)) => return Err("use --interface or --mac, not both".into()),
         (Some(text), None) => api::Mac::parse(&text).ok_or(format!("invalid MAC {text:?}"))?,
@@ -89,26 +329,121 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(path) = key_file {
         config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
     }
-    config.voice = voice.clone();
+    #[cfg(feature = "simulated-peripherals")]
+    let panel = match (peripherals, &voice) {
+        (None, _) if ring_history.is_some() => {
+            return Err("--ring-history needs --peripherals".into());
+        }
+        (None, _) => None,
+        (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
+            let directory = ring_history
+                .as_deref()
+                .ok_or("--peripherals needs --ring-history DIRECTORY")?;
+            let (store, history) = history::Store::open(directory)?;
+            let output = output.clone().unwrap_or_default();
+            let diagnostics = Arc::new(diagnostics::Diagnostics::default());
+            config.diagnostics = Some(Arc::clone(&diagnostics));
+            Some(panel::Panel::new(
+                profile,
+                Arc::clone(voice),
+                output,
+                diagnostics,
+                Health::restore(&history, Instant::now()),
+                store,
+            )?)
+        }
+        (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
+    };
+    let (voice, console) = voice.map(|(source, _)| source).unzip();
+    let stopping = voice.clone();
+    config.voice = voice;
+    #[cfg(feature = "simulated-output")]
+    {
+        config.output = output.clone();
+    }
+    #[cfg(feature = "announce")]
+    let mut announcing = None;
+    #[cfg(feature = "announce")]
+    if !announce_sources.is_empty() || announce_capture.is_some() {
+        if announce_sources.is_empty() {
+            return Err("--announce-capture needs --announce-source".into());
+        }
+        let output = output
+            .clone()
+            .ok_or("--announce-source needs --output simulated")?;
+        if config.encryption.is_none() {
+            return Err(api::OUTPUT_NEEDS_KEY.into());
+        }
+        let capture = announce_capture.as_deref();
+        let player = announcer(announce_sources, capture, output, config.voice.clone())?;
+        announcing = Some(Arc::clone(&player));
+        config.player = Some(player);
+    }
+    if let Some(root) = sensors {
+        config.sensors = Some(sensors::Sensors::start(root, sensors::TIMING)?);
+    }
     let mode = if config.encryption.is_some() {
         "Noise encryption"
     } else {
         "plaintext"
     };
     let server = api::Server::bind(listen, config)?;
-    eprintln!(
-        "serving the ESPHome native API as {} on {} with {mode}",
-        identity.name,
-        server.local_addr().map_err(|e| e.to_string())?
-    );
-    if let Some(voice) = voice {
+    signals
+        .watch(stopping, move || {
+            #[cfg(feature = "announce")]
+            if let Some(player) = announcing {
+                player.close();
+            }
+        })
+        .map_err(|e| format!("cannot wait for signals: {e}"))?;
+    let bound = server.local_addr().map_err(|e| e.to_string())?;
+    if let (Some(interface), Some(addr)) = (mdns_interface, mdns_listen) {
+        let advert = mdns::Advert::new(&identity, bound.port());
         eprintln!(
-            "voice: synthetic source, no microphone; commands on stdin: {}",
-            voice::COMMANDS
+            "advertising {} over mDNS on {interface} ({addr})",
+            advert.instance()
         );
-        std::thread::Builder::new()
+        thread::Builder::new()
+            .name("mdns".into())
+            .spawn(move || {
+                loop {
+                    let watched = interface.clone();
+                    match mdns::Responder::bind(
+                        addr,
+                        advert.clone(),
+                        Box::new(move || mdns::interface_network(&watched)),
+                    ) {
+                        Ok(responder) => responder.run(),
+                        Err(e) => {
+                            eprintln!("mDNS: {e}; trying again in 30 s");
+                            thread::sleep(MDNS_RETRY);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the mDNS thread: {e}"))?;
+    }
+    eprintln!(
+        "serving the ESPHome native API as {} on {bound} with {mode}",
+        identity.name
+    );
+    #[cfg(feature = "simulated-peripherals")]
+    let console = match (console, panel) {
+        (Some(console), Some(panel)) => Some(panel.run(console)?),
+        (console, _) => console,
+    };
+    #[cfg(feature = "simulated-output")]
+    let console = match output {
+        Some(output) => Some(output::console(
+            output,
+            console.unwrap_or_else(|| Box::new(ignore)),
+        )),
+        None => console,
+    };
+    if let Some(console) = console {
+        thread::Builder::new()
             .name("voice".into())
-            .spawn(move || voice::console(&voice, &mut std::io::stdin().lock()))
+            .spawn(move || console(&mut io::stdin().lock()))
             .map_err(|e| format!("cannot start the voice console: {e}"))?;
     }
     server.run()
@@ -156,8 +491,206 @@ mod tests {
         assert_eq!(json_number(Some(0)), "0");
     }
     #[test]
+    fn mdns_needs_a_key_and_a_reachable_api() {
+        let run = |args: &[&str]| {
+            let mut all: Vec<OsString> = vec!["--mac".into(), "02:00:00:00:00:01".into()];
+            all.extend(args.iter().map(OsString::from));
+            serve(&all).unwrap_err()
+        };
+        assert!(run(&["--mdns-listen", "127.0.0.1:5353"]).contains("needs --mdns"));
+        assert!(run(&["--mdns", "wlan0"]).contains("needs --encryption-key-file"));
+        assert!(
+            run(&["--mdns", "wlan0", "--encryption-key-file", "/nonexistent"])
+                .contains("only this host can reach")
+        );
+        assert!(
+            run(&["--mdns", "wlan0", "--mdns-listen", "nowhere"])
+                .contains("invalid mDNS listen address")
+        );
+    }
+
+    #[test]
     fn invalid_input() {
         assert_eq!(memory_kib("MemTotal: 100 MB", "MemTotal"), None);
         assert_eq!(uptime_secs("42.bad"), None);
+    }
+
+    fn refusal(args: &[&str]) -> String {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        serve(&args).unwrap_err()
+    }
+
+    #[test]
+    fn no_build_opens_a_live_input() {
+        for name in [
+            "live",
+            "ul9",
+            "mic",
+            "hw:0,0",
+            "simulated",
+            "simulated-ul9:live",
+            "live-ul9",
+            "/dev/snd/pcmC0D0c",
+            "/dev/input/event0",
+        ] {
+            let refused = refusal(&["--voice", name]);
+            assert!(refused.starts_with("unknown voice source"), "{refused}");
+        }
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    #[test]
+    fn the_default_build_has_no_peripherals() {
+        assert_eq!(
+            refusal(&["--peripherals", "simulated-lp5036:20"]),
+            "unknown option --peripherals"
+        );
+    }
+
+    #[cfg(not(feature = "simulated-output"))]
+    #[test]
+    fn the_default_build_has_no_output() {
+        assert_eq!(
+            refusal(&["--output", "simulated"]),
+            "unknown option --output"
+        );
+    }
+
+    #[cfg(not(feature = "announce"))]
+    #[test]
+    fn a_build_without_the_feature_has_no_announcements() {
+        for option in ["--announce-source", "--announce-capture"] {
+            assert_eq!(refusal(&[option, "x"]), format!("unknown option {option}"));
+        }
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    #[test]
+    fn a_build_without_the_feature_has_no_https() {
+        for option in ["--announce-ca", "--announce-address"] {
+            assert_eq!(refusal(&[option, "x"]), format!("unknown option {option}"));
+        }
+        #[cfg(feature = "announce")]
+        assert_eq!(
+            refusal(&["--announce-source", "https://192.0.2.1:8123/api/"]),
+            "the announcement source must be http://LOOPBACK-IP:PORT/PATH/"
+        );
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn an_https_source_needs_a_ca_an_address_and_a_key() {
+        let ca = env::temp_dir().join(format!("opendot-main-ca-{}", std::process::id()));
+        fs::write(&ca, https_source::tests::authority_pem()).unwrap();
+        let with_ca = ["--announce-ca", ca.to_str().unwrap()];
+        let pin = ["--announce-address", "ha.example=192.0.2.1"];
+        let named = ["--announce-source", "https://ha.example:8123/api/"];
+        let pinned = ["--announce-source", "https://192.0.2.1:8123/api/"];
+        let rest = ["--mac", "02:00:00:00:00:01", "--output", "simulated"];
+        let cases: [(&[&[&str]], &str); 8] = [
+            (&[&pinned], "an https --announce-source needs --announce-ca"),
+            (
+                &[&with_ca],
+                "--announce-ca and --announce-address need an https --announce-source",
+            ),
+            (
+                &[&pin],
+                "--announce-ca and --announce-address need an https --announce-source",
+            ),
+            (
+                &[&named, &with_ca],
+                "an announcement source with a name needs --announce-address",
+            ),
+            (
+                &[&pinned, &with_ca, &pin],
+                "--announce-address names no announcement source",
+            ),
+            (
+                &[&named, &with_ca, &pin, &pin],
+                "--announce-address gives one name twice",
+            ),
+            (
+                &[&named, &with_ca, &with_ca, &pin],
+                "--announce-ca can be given once",
+            ),
+            (&[&named, &with_ca, &pin, &rest], api::OUTPUT_NEEDS_KEY),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(refusal(&args.concat()), expected);
+        }
+        for source in [
+            "http://192.0.2.1:8123/api/",
+            "https://192.0.2.1:443/secret/",
+        ] {
+            let refused = refusal(&["--announce-source", source]);
+            assert!(!refused.contains("192.0.2.1") && !refused.contains("secret"));
+        }
+        let missing = refusal(&[&pinned[..], &["--announce-ca", "/nowhere/secret"]].concat());
+        assert_eq!(missing, "cannot read the CA file: entity not found");
+        fs::remove_file(ca).unwrap();
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn announcements_need_an_approved_source_and_a_simulated_output() {
+        let source = "http://127.0.0.1:8000/announce/";
+        let refused = refusal(&["--announce-source", "http://example.com:80/token/"]);
+        assert!(!refused.contains("example") && !refused.contains("token"));
+        let device = ["--mac", "02:00:00:00:00:01"];
+        assert_eq!(
+            refusal(&[&device[..], &["--announce-source", source]].concat()),
+            "--announce-source needs --output simulated"
+        );
+        assert_eq!(
+            refusal(&[&device[..], &["--announce-capture", "/nowhere/x"]].concat()),
+            "--announce-capture needs --announce-source"
+        );
+    }
+
+    #[cfg(feature = "simulated-output")]
+    #[test]
+    fn the_output_is_simulated_and_needs_a_key() {
+        for name in ["", "live", "hw:0,0", "/dev/snd/pcmC0D0p", "simulated:1"] {
+            let refused = refusal(&["--output", name]);
+            assert!(refused.starts_with("unknown output"), "{refused}");
+        }
+        assert_eq!(
+            refusal(&["--mac", "02:00:00:00:00:01", "--output", "simulated"]),
+            "refusing --output without --encryption-key-file"
+        );
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    #[test]
+    fn peripherals_are_simulated_and_need_a_simulated_voice() {
+        let refused = refusal(&["--peripherals", "lp5036:20"]);
+        assert!(refused.starts_with("unknown peripherals"), "{refused}");
+        assert_eq!(
+            refusal(&[
+                "--mac",
+                "02:00:00:00:00:01",
+                "--peripherals",
+                "simulated-lp5036:20"
+            ]),
+            "--peripherals needs a simulated --voice"
+        );
+        let simulated = [
+            "--mac",
+            "02:00:00:00:00:01",
+            "--voice",
+            "synthetic",
+            "--peripherals",
+            "simulated-lp5036:20",
+        ];
+        assert_eq!(
+            refusal(&simulated),
+            "--peripherals needs --ring-history DIRECTORY"
+        );
+        let refused = refusal(&[&simulated[..], &["--ring-history", "/proc/self"]].concat());
+        assert!(refused.contains("--ring-history /proc/self"), "{refused}");
+        assert_eq!(
+            refusal(&["--mac", "02:00:00:00:00:01", "--ring-history", "/dev/shm"]),
+            "--ring-history needs --peripherals"
+        );
     }
 }

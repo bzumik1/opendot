@@ -1,0 +1,47 @@
+name: peripherals
+on:
+  push:
+    paths: &paths
+      - "peripherals/**"
+      - "agent/**"
+      - "voice-input/**"
+      - "tools/micprobe/**"
+      - "tools/ha-*.py"
+      - "tools/frame_pace.py"
+      - "tools/check_run*.py"
+      - "tools/wake-word-*"
+      - "wake-word/**"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/peripherals.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: |
+          rustup component add clippy
+          cargo clippy --locked --all-targets -p opendot-agent --features simulated-output -- -D warnings
+          cargo clippy --locked --all-targets -p opendot-agent --features simulated-peripherals -- -D warnings
+          cargo test --locked -p opendot-peripherals
+          cargo test --locked -p opendot-agent --features simulated-output
+          cargo test --locked -p opendot-agent --features simulated-peripherals
+          cargo build --locked -p opendot-agent
+          cp target/debug/opendot-agent default-agent
+          cargo build --locked -p opendot-agent --all-features
+          pip install aioesphomeapi==46.35.1
+      - name: The end of the Python checks
+        run: python -I tools/check_run_test.py
+      - name: Buttons, switch, output volume and mute, ring and its faults of both chips against aioesphomeapi
+        run: python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent

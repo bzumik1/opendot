@@ -1,0 +1,1039 @@
+use crate::{
+    Console, Options,
+    voice::{
+        AudioSource, Capture as Captures, FRAME_BYTES, FRAME_SAMPLES, Mute, SAMPLE_RATE, Supply,
+        Timing, Voice,
+    },
+    wake::Listener,
+};
+use micprobe::{
+    frame::{Capture as Planar, UL9_RATE},
+    mute::Closed,
+};
+use std::{
+    fs,
+    hint::black_box,
+    io::{self, BufRead, Read},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use voice_input::{
+    Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Reason, Session, State, Tap,
+    simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, Timebase, policy},
+};
+use wake_word::{Detector, MAX_MODEL};
+
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING";
+const MAX_LINE: u64 = 64;
+const SEED: u64 = 0x9E37_79B9;
+const FRAMES_PER_MS: u64 = 96;
+const MAX_MS: u64 = 1000;
+const MAX_DRIFT_PPM: i32 = 2000;
+const LOST_FRAMES: u64 = 4800;
+const CLOCK_ERROR_NS: u64 = 40_000_000;
+const UNPLUGGED_NS: u64 = 400_000_000;
+const LATE_NS: u64 = 50_000_000;
+const MAX_SPEECH: usize = 60 * SAMPLE_RATE * 2;
+const STALL: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Press(u64),
+    Release,
+    Pulse(u64),
+    Xrun,
+    Gap,
+    Clock,
+    Drift(i32),
+    Events,
+    Unplug,
+    Stall,
+    Say(usize),
+    Report,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Start(u32),
+    Stop,
+    Simulate(Action),
+}
+
+pub struct TapSource(pub Session);
+
+impl AudioSource for TapSource {
+    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+        let mut samples = [0i16; FRAME_SAMPLES];
+        match self.0.read(&mut samples) {
+            voice_input::Read::Samples => {
+                for (bytes, sample) in frame.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                    *bytes = sample.to_le_bytes();
+                }
+                Supply::Frame
+            }
+            voice_input::Read::Pending => Supply::Pending,
+            voice_input::Read::End => Supply::End,
+            voice_input::Read::Lost => Supply::Lost,
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn discard(&mut self) {
+        self.0.restart();
+    }
+
+    fn capture(&self) -> Captures {
+        match self.0.capture() {
+            voice_input::Capture::Waiting => Captures::Waiting,
+            voice_input::Capture::Running => Captures::Running,
+            voice_input::Capture::Over => Captures::Over,
+            voice_input::Capture::Lost => Captures::Lost,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    polarity: Polarity,
+    latency_ms: u32,
+    stepped: bool,
+}
+
+pub fn profile(name: &str) -> Option<Profile> {
+    let mut options = name.split(':');
+    if options.next() != Some("simulated-ul9") {
+        return None;
+    }
+    let mut profile = Profile {
+        polarity: POLARITY,
+        latency_ms: SYNTHETIC_LATENCY_MS,
+        stepped: false,
+    };
+    for option in options {
+        match option {
+            "unverified" => profile.polarity = Polarity::Unverified,
+            "stepped" => profile.stepped = true,
+            latency => {
+                profile.latency_ms = latency.parse().ok().filter(|ms| *ms <= MAX_LATENCY_MS)?;
+            }
+        }
+    }
+    Some(profile)
+}
+
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let failed = |e: io::Error| format!("cannot read {}: {e}", path.display());
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut data))
+        .map_err(failed)?;
+    if data.len() > limit {
+        return Err(format!("{} is larger than {limit} bytes", path.display()));
+    }
+    Ok(data)
+}
+
+fn recording(path: &Path) -> Result<Arc<[i16]>, String> {
+    let data = read(path, MAX_SPEECH)?;
+    let (samples, rest) = data.as_chunks::<2>();
+    if samples.is_empty() || !rest.is_empty() {
+        return Err(format!("{} is not 16-bit audio", path.display()));
+    }
+    Ok(samples.iter().map(|s| i16::from_le_bytes(*s)).collect())
+}
+
+fn voice(tap: Tap) -> Voice {
+    Voice::with_source(
+        Timing::default(),
+        Box::new(move |frames| {
+            let session = tap.start(frames as usize * FRAME_SAMPLES)?;
+            Some(Box::new(TapSource(session)))
+        }),
+    )
+}
+
+struct Built {
+    voice: Arc<Voice>,
+    capture: Capture,
+    timebase: Timebase,
+    clock: Clock,
+    report: String,
+    clock_name: &'static str,
+    listens: String,
+}
+
+fn build(profile: Profile, options: &Options) -> Result<Built, String> {
+    let detector = match &options.wake_word {
+        Some(path) => Some(Detector::load(&read(path, MAX_MODEL)?)?),
+        None => None,
+    };
+    let speech = options
+        .speech
+        .iter()
+        .map(|path| recording(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let epoch = Instant::now();
+    let real: Clock = Arc::new(move || START_NS + epoch.elapsed().as_nanos() as u64);
+    let stepped = profile.stepped.then(|| Arc::new(AtomicU64::new(START_NS)));
+    let clock: Clock = match stepped.clone() {
+        Some(now) => Arc::new(move || now.load(Ordering::SeqCst)),
+        None => Arc::clone(&real),
+    };
+    let microphones = Microphones::new(Arc::clone(&clock), SEED);
+    let timebase = microphones.timebase();
+    let (input, tap) = Input::ul9(
+        microphones.switch(),
+        profile.polarity,
+        0,
+        policy(profile.latency_ms),
+        Arc::clone(&clock),
+    )
+    .ok_or("the simulated input refused its microphone or policy")?;
+    let report = gate_report(&input);
+    let clock_name = if profile.stepped { "stepped" } else { "real" };
+    let voice = Arc::new(voice(tap.clone()));
+    let listener =
+        detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.skipped_samples()));
+    let listens = match &listener {
+        Some(listener) => format!("on, {:?}", listener.phrase()),
+        None => "off".into(),
+    };
+    let seen = input.state();
+    let capture = Capture {
+        voice: Arc::clone(&voice),
+        real,
+        clock: Arc::clone(&clock),
+        stepped,
+        microphones,
+        input,
+        seen,
+        tap,
+        listener,
+        speech,
+        blocks: Blocks::default(),
+    };
+    Ok(Built {
+        voice,
+        capture,
+        timebase,
+        clock,
+        report,
+        clock_name,
+        listens,
+    })
+}
+
+pub fn simulated(profile: Profile, options: &Options) -> Result<(Arc<Voice>, Console), String> {
+    let Built {
+        voice,
+        capture,
+        timebase,
+        clock,
+        report,
+        clock_name,
+        listens,
+    } = build(profile, options)?;
+    let console_voice = Arc::clone(&voice);
+    let run = move |input: &mut dyn BufRead| {
+        eprintln!("voice: simulated UL9 input, no microphone; commands on stdin: {COMMANDS}");
+        eprintln!("{report}");
+        eprintln!("input: clock={clock_name}");
+        eprintln!("wake: {listens}");
+        let (actions, queue) = channel();
+        let started = thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || capture.run(&queue));
+        if let Err(e) = started {
+            eprintln!("input: cannot start the capture: {e}");
+            return;
+        }
+        console(&console_voice, &clock, &timebase, &actions, input);
+    };
+    Ok((voice, Box::new(run)))
+}
+
+fn gate_report(input: &Input<Switch>) -> String {
+    let policy = input.policy();
+    let latency = policy
+        .profile
+        .latency_ms()
+        .map_or_else(|| "none".into(), |ms| ms.to_string());
+    format!(
+        "input: gate profile={} latency_ms={latency} retention_frames={} reference_offset={} max_rate_error_ppm={} proof=none",
+        policy.profile.name(),
+        input.retention_frames(),
+        input.reference_offset(),
+        policy.max_rate_error_ppm,
+    )
+}
+
+#[derive(Default)]
+struct Blocks {
+    count: u64,
+    shortest: usize,
+    longest: usize,
+    latest_ns: u64,
+}
+
+impl Blocks {
+    fn add(&mut self, frames: usize) {
+        self.shortest = if self.count == 0 {
+            frames
+        } else {
+            self.shortest.min(frames)
+        };
+        self.longest = self.longest.max(frames);
+        self.count += 1;
+    }
+}
+
+struct Capture {
+    voice: Arc<Voice>,
+    real: Clock,
+    clock: Clock,
+    stepped: Option<Arc<AtomicU64>>,
+    microphones: Microphones,
+    input: Input<Switch>,
+    seen: State,
+    tap: Tap,
+    listener: Option<Listener>,
+    speech: Vec<Arc<[i16]>>,
+    blocks: Blocks,
+}
+
+struct Period(Vec<u8>);
+
+impl Period {
+    fn new(block: Vec<Vec<i32>>) -> Self {
+        let mut planar = Planar {
+            rate: UL9_RATE,
+            channels: block,
+        };
+        let bytes = planar.to_s32le();
+        for channel in &mut planar.channels {
+            channel.fill(0);
+            black_box(&*channel);
+        }
+        Self(bytes)
+    }
+}
+
+impl Drop for Period {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        black_box(&self.0);
+    }
+}
+
+struct Guard(Arc<Voice>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.set_mute(Mute::Unknown);
+    }
+}
+
+fn mute(state: State) -> Option<Mute> {
+    match state {
+        State::Open => Some(Mute::Off),
+        State::Rearming => None,
+        State::Closed(Reason::Gate(Closed::Muted)) => Some(Mute::On),
+        State::Closed(_) => Some(Mute::Unknown),
+    }
+}
+
+impl Capture {
+    fn run(mut self, queue: &Receiver<Action>) {
+        let _guard = Guard(Arc::clone(&self.voice));
+        loop {
+            let mut xrun = false;
+            loop {
+                match queue.try_recv() {
+                    Ok(Action::Xrun) => xrun = true,
+                    Ok(action) => self.act(action),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if xrun {
+                self.microphones.lose_frames(LOST_FRAMES);
+                let state = self.input.xrun();
+                if let Some(listener) = &mut self.listener {
+                    listener.clear();
+                }
+                self.seen = self.follow(self.seen, state);
+            }
+            let (period, captured, due) = self.generate();
+            thread::sleep(Duration::from_nanos(due.saturating_sub((self.real)())));
+            let late = (self.real)().saturating_sub(due);
+            if let Some(now) = &self.stepped {
+                now.store(due, Ordering::SeqCst);
+            }
+            self.blocks.latest_ns = self.blocks.latest_ns.max(late);
+            if late >= LATE_NS {
+                eprintln!(
+                    "input: the capture ran {} ms late at frame {}",
+                    late / 1_000_000,
+                    self.microphones.frame()
+                );
+            }
+            self.deliver(&period.0, captured);
+        }
+    }
+
+    fn generate(&mut self) -> (Period, Captured, u64) {
+        let (block, captured) = self.microphones.block();
+        self.blocks.add(block[0].len());
+        let due = self.microphones.timebase().ns(self.microphones.frame());
+        (Period::new(block), captured, due)
+    }
+
+    fn deliver(&mut self, bytes: &[u8], captured: Captured) -> State {
+        let (mut released, mut started) = (false, false);
+        let now_ns = (self.clock)();
+        let state = self.input.period_with(bytes, captured, |samples| {
+            released = true;
+            if let Some(listener) = &mut self.listener {
+                started = listener.hear(samples, captured.mono_ns, now_ns);
+            }
+        });
+        if !released && let Some(listener) = &mut self.listener {
+            listener.clear();
+        }
+        if started {
+            eprintln!("input: started at frame {}", self.microphones.frame());
+        }
+        self.seen = self.follow(self.seen, state);
+        self.voice.captured();
+        state
+    }
+
+    fn follow(&self, last: State, state: State) -> State {
+        if state != last {
+            if let Some(mute) = mute(state) {
+                self.voice.set_mute(mute);
+            }
+            let frame = self.microphones.frame();
+            match state {
+                State::Open => eprintln!("input: open at frame {frame}"),
+                State::Rearming => eprintln!("input: rearming at frame {frame}"),
+                State::Closed(reason) => eprintln!(
+                    "input: closed at frame {frame}, {reason}, {} samples dropped so far",
+                    self.tap.dropped()
+                ),
+            }
+        }
+        state
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Press(ms) => self.press(ms),
+            Action::Release => self.release(0),
+            Action::Pulse(ms) => {
+                self.press(0);
+                self.release(ms * FRAMES_PER_MS);
+            }
+            Action::Xrun => {}
+            Action::Gap => self.microphones.lose_frames(LOST_FRAMES),
+            Action::Clock => self.microphones.mistime(CLOCK_ERROR_NS),
+            Action::Drift(ppm) => self.microphones.drift(ppm),
+            Action::Events => self.microphones.switch().lose_events(),
+            Action::Unplug => self.microphones.switch().unplug(UNPLUGGED_NS),
+            Action::Stall => thread::sleep(STALL),
+            Action::Say(number) => self.say(number),
+            Action::Report => eprintln!(
+                "input: {} blocks of {} to {} frames, at most {} ms late, at frame {}",
+                self.blocks.count,
+                self.blocks.shortest,
+                self.blocks.longest,
+                self.blocks.latest_ns / 1_000_000,
+                self.microphones.frame()
+            ),
+        }
+    }
+
+    fn press(&mut self, ms: u64) {
+        let (at, reported) = self.microphones.press(ms * FRAMES_PER_MS);
+        eprintln!(
+            "input: pressed at frame {at}, reported at frame {reported}, {} frames sent before",
+            self.voice.status().sent
+        );
+    }
+
+    fn say(&mut self, number: usize) {
+        let recording = number.checked_sub(1).and_then(|i| self.speech.get(i));
+        let Some(speech) = recording else {
+            eprintln!("input: no recording {number}");
+            return;
+        };
+        let (from, to) = self.microphones.say(Arc::clone(speech));
+        eprintln!("input: speaking from frame {from} to frame {to}");
+    }
+
+    fn release(&mut self, after: u64) {
+        if let Some(at) = self.microphones.release(after) {
+            eprintln!("input: released at frame {at}");
+        }
+    }
+}
+
+fn parse(line: &str) -> Option<Command> {
+    let ms = |text: &str| text.parse().ok().filter(|ms| *ms <= MAX_MS);
+    let words: Vec<_> = line.split_whitespace().collect();
+    let action = match words[..] {
+        ["start", frames] => return frames.parse().ok().map(Command::Start),
+        ["stop"] => return Some(Command::Stop),
+        ["press", latency] => Action::Press(ms(latency)?),
+        ["release"] => Action::Release,
+        ["pulse", length] => Action::Pulse(ms(length)?),
+        ["xrun"] => Action::Xrun,
+        ["gap"] => Action::Gap,
+        ["clock"] => Action::Clock,
+        ["drift", ppm] => Action::Drift(
+            ppm.parse()
+                .ok()
+                .filter(|ppm: &i32| ppm.unsigned_abs() <= MAX_DRIFT_PPM as u32)?,
+        ),
+        ["events"] => Action::Events,
+        ["unplug"] => Action::Unplug,
+        ["stall"] => Action::Stall,
+        ["say", number] => Action::Say(number.parse().ok()?),
+        ["status"] => Action::Report,
+        _ => return None,
+    };
+    Some(Command::Simulate(action))
+}
+
+fn console(
+    voice: &Voice,
+    clock: &Clock,
+    timebase: &Timebase,
+    actions: &Sender<Action>,
+    input: &mut dyn BufRead,
+) {
+    loop {
+        let mut line = Vec::new();
+        match input.take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(1..) if line.last() == Some(&b'\n') => {}
+            _ => break,
+        }
+        match parse(&String::from_utf8_lossy(&line)) {
+            Some(Command::Start(frames)) => {
+                let frame = timebase.frame((clock)());
+                match voice.start(frames) {
+                    Ok(()) => eprintln!("input: started at frame {frame}"),
+                    Err(reason) => {
+                        eprintln!("voice: refused, {reason}");
+                        continue;
+                    }
+                }
+            }
+            Some(Command::Stop) => voice.stop(),
+            Some(Command::Simulate(action)) => {
+                if actions.send(action).is_err() {
+                    break;
+                }
+            }
+            None => {
+                eprintln!("voice: refused, use {COMMANDS}");
+                continue;
+            }
+        }
+        eprintln!("voice: {}", voice.status());
+    }
+    voice.set_mute(Mute::Unknown);
+    eprintln!("voice: console closed; the input is closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::tests::{noise_config, start},
+        proto::Message,
+        voice::{
+            AUDIO, MAX_FRAMES, RUN_REQUEST, Refused, SUBSCRIBE_REQUEST, Synthetic,
+            tests::{
+                accept, audio, connect, end_run, expect_silence, subscribe as subscribe_client,
+                wait_phase,
+            },
+        },
+    };
+    use std::{env, path::PathBuf};
+    use voice_input::{MAX_PERIOD_BYTES, MAX_PERIOD_FRAMES, Read as Pulled, Session};
+
+    const HOLD: u64 = 250 * FRAMES_PER_MS;
+    const LOUD: i16 = 16_000;
+
+    fn stepped() -> Profile {
+        profile("simulated-ul9:stepped").unwrap()
+    }
+
+    fn options(wake_word: Option<PathBuf>) -> Options {
+        Options {
+            wake_word,
+            speech: Vec::new(),
+        }
+    }
+
+    fn subscribe(voice: &Voice) -> crate::voice::Link<'_> {
+        let link = voice.attach().unwrap();
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+        link
+    }
+
+    fn step(capture: &mut Capture) -> State {
+        let (period, captured, due) = capture.generate();
+        capture
+            .stepped
+            .as_ref()
+            .unwrap()
+            .store(due, Ordering::SeqCst);
+        capture.deliver(&period.0, captured)
+    }
+
+    fn steps(capture: &mut Capture, frames: u64) {
+        let until = capture.microphones.frame() + frames;
+        while capture.microphones.frame() < until {
+            step(capture);
+        }
+    }
+
+    fn open(capture: &mut Capture) -> u64 {
+        let from = capture.microphones.frame();
+        while step(capture) != State::Open {
+            assert!(capture.microphones.frame() < from + 20 * HOLD);
+        }
+        capture.microphones.frame() - from
+    }
+
+    fn drain(session: &mut Session, out: &mut Vec<i16>) -> Pulled {
+        let mut chunk = [0; 32];
+        loop {
+            match session.read(&mut chunk) {
+                Pulled::Samples => out.extend(chunk),
+                read => return read,
+            }
+        }
+    }
+
+    fn peak(samples: &[i16]) -> i16 {
+        samples
+            .iter()
+            .map(|s| s.saturating_abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn malformed(capture: &mut Capture, how: &str) -> State {
+        let (block, captured) = if how == "oversized" {
+            capture.microphones.block_of(MAX_PERIOD_FRAMES as u64 + 1)
+        } else {
+            capture.microphones.block()
+        };
+        capture
+            .stepped
+            .as_ref()
+            .unwrap()
+            .store(captured.mono_ns, Ordering::SeqCst);
+        let period = Period::new(block);
+        let bytes = &period.0;
+        match how {
+            "empty" => capture.deliver(&[], captured),
+            "cut frame" => capture.deliver(&bytes[..bytes.len() - 1], captured),
+            "stray byte" => capture.deliver(&[bytes.as_slice(), &[0]].concat(), captured),
+            "oversized" => {
+                assert!(bytes.len() > MAX_PERIOD_BYTES);
+                capture.deliver(bytes, captured)
+            }
+            _ => unreachable!("{how}"),
+        }
+    }
+
+    const KINDS: [&str; 4] = ["empty", "cut frame", "stray byte", "oversized"];
+
+    #[test]
+    fn only_simulated_inputs_exist() {
+        for (name, polarity, latency_ms, stepped) in [
+            ("simulated-ul9", POLARITY, 250, false),
+            ("simulated-ul9:150", POLARITY, 150, false),
+            ("simulated-ul9:stepped", POLARITY, 250, true),
+            ("simulated-ul9:333:stepped", POLARITY, 333, true),
+            ("simulated-ul9:unverified", Polarity::Unverified, 250, false),
+        ] {
+            let expected = Profile {
+                polarity,
+                latency_ms,
+                stepped,
+            };
+            assert_eq!(profile(name), Some(expected));
+        }
+        for name in [
+            "",
+            "ul9",
+            "mic",
+            "/dev/input/event0",
+            "simulated-ul9:",
+            "simulated-ul9:1001",
+            "simulated-ul9:live",
+            "simulated-ul9150",
+        ] {
+            assert_eq!(profile(name), None);
+        }
+    }
+
+    #[test]
+    fn a_malformed_period_ends_the_run_it_interrupts() {
+        for how in KINDS {
+            let Built {
+                voice, mut capture, ..
+            } = build(stepped(), &options(None)).unwrap();
+            let _link = subscribe(&voice);
+            open(&mut capture);
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+            voice.start(94).unwrap();
+            let run = voice.status().run;
+            assert_eq!(voice.status().phase, "starting", "{how}");
+            steps(&mut capture, 5 * FRAMES_PER_MS);
+            assert_eq!(voice.status().phase, "starting", "{how}");
+            assert_eq!(
+                malformed(&mut capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+            let status = voice.status();
+            assert_eq!((status.run, status.phase), (run, "idle"), "{how}");
+            assert_eq!(status.mute, Mute::Unknown, "{how}");
+            assert_eq!(voice.start(94), Err(Refused::MuteUnknown), "{how}");
+            assert!(capture.tap.start(1).is_none(), "{how}");
+            let reopened = open(&mut capture);
+            assert!(reopened >= HOLD, "{how}: {reopened}");
+            voice.start(94).unwrap();
+            assert_eq!(voice.status().run, run.wrapping_add(1), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_period_leaves_no_audio_for_the_next_run() {
+        for how in KINDS {
+            let speech: Arc<[i16]> = (0..4000)
+                .map(|i| if i / 20 % 2 == 0 { LOUD } else { -LOUD })
+                .collect();
+            let Built { mut capture, .. } = build(stepped(), &options(None)).unwrap();
+            open(&mut capture);
+            let mut session = capture.tap.start(usize::MAX).unwrap();
+            let mut heard = Vec::new();
+            steps(&mut capture, 600 * FRAMES_PER_MS);
+            drain(&mut session, &mut heard);
+            assert!(heard.len() > 1000, "{how}: {}", heard.len());
+            let quiet = peak(&heard);
+            heard.clear();
+            capture.microphones.say(speech);
+            steps(&mut capture, 600 * FRAMES_PER_MS);
+            assert_eq!(drain(&mut session, &mut heard), Pulled::Pending, "{how}");
+            let loud = peak(&heard);
+            assert!(loud > 3 * quiet, "{how}: {loud} {quiet}");
+            steps(&mut capture, 100 * FRAMES_PER_MS);
+            assert_eq!(capture.tap.dropped(), 0, "{how}");
+            assert_eq!(
+                malformed(&mut capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+            assert!(capture.tap.dropped() > 0, "{how}");
+            let mut stale = Vec::new();
+            assert_eq!(drain(&mut session, &mut stale), Pulled::Lost, "{how}");
+            assert!(stale.is_empty(), "{how}");
+            drop(session);
+            open(&mut capture);
+            let mut session = capture.tap.start(usize::MAX).unwrap();
+            let mut next = Vec::new();
+            for _ in 0..40 {
+                steps(&mut capture, 20 * FRAMES_PER_MS);
+                drain(&mut session, &mut next);
+            }
+            assert!(next.len() > 8000, "{how}: {}", next.len());
+            assert!(peak(&next) < loud / 2, "{how}: {} {loud}", peak(&next));
+        }
+    }
+
+    fn decoded(frame: &[u8]) -> Vec<i16> {
+        frame
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for_the_next() {
+        let speech: Arc<[i16]> = (0..4000)
+            .map(|i| if i / 20 % 2 == 0 { LOUD } else { -LOUD })
+            .collect();
+        let mut synthetic = Synthetic::new(8);
+        let mut synthetic_frame = [0u8; FRAME_BYTES];
+        let mut synthetic_frames = Vec::new();
+        while synthetic.read(&mut synthetic_frame) == Supply::Frame {
+            synthetic_frames.push(synthetic_frame.to_vec());
+        }
+        for how in KINDS {
+            let Built {
+                voice, mut capture, ..
+            } = build(stepped(), &options(None)).unwrap();
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe_client(&mut client, 4);
+            open(&mut capture);
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+            voice.start(MAX_FRAMES).unwrap();
+            let run = voice.status().run;
+            accept(&mut client);
+            steps(&mut capture, 600 * FRAMES_PER_MS);
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let frame = audio(&client.expect(AUDIO)).unwrap();
+                assert_eq!(frame.len(), FRAME_BYTES, "{how}");
+                assert!(!synthetic_frames.contains(&frame), "{how}");
+                received.push(frame);
+            }
+            let quiet = received.iter().map(|f| peak(&decoded(f))).max().unwrap();
+            assert!(quiet > 0 && quiet < LOUD / 4, "{how}: {quiet}");
+            assert_eq!(voice.status().phase, "streaming", "{how}");
+            assert_eq!(capture.tap.dropped(), 0, "{how}");
+
+            capture.microphones.say(Arc::clone(&speech));
+            steps(&mut capture, 500 * FRAMES_PER_MS);
+            assert_eq!(voice.status().phase, "streaming", "{how}");
+            assert_eq!(
+                malformed(&mut capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+            let status = voice.status();
+            assert!(matches!(status.phase, "aborting" | "draining"), "{how}");
+            assert_eq!(status.run, run, "{how}");
+            assert_eq!(status.mute, Mute::Unknown, "{how}");
+            let sent = status.sent as usize;
+            assert!(sent >= received.len(), "{how}: {sent}");
+            let stale = capture.tap.dropped();
+            assert!(stale >= 10 * FRAME_SAMPLES as u64, "{how}: {stale}");
+
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                match kind {
+                    AUDIO => received.push(audio(&payload).unwrap()),
+                    RUN_REQUEST => {
+                        assert!(payload.is_empty(), "{how}");
+                        break;
+                    }
+                    other => panic!("{how}: {other}"),
+                }
+            }
+            assert_eq!(received.len(), sent, "{how}");
+            assert_eq!(voice.status().sent as usize, sent, "{how}");
+            for frame in &received {
+                let heard = peak(&decoded(frame));
+                assert!(heard > 0 && heard < LOUD / 4, "{how}: {heard}");
+            }
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
+            assert_eq!(voice.start(MAX_FRAMES), Err(Refused::MuteUnknown), "{how}");
+            assert!(capture.tap.start(1).is_none(), "{how}");
+
+            let from = capture.microphones.frame();
+            loop {
+                let state = step(&mut capture);
+                if state == State::Open {
+                    break;
+                }
+                assert_eq!(voice.status().mute, Mute::Unknown, "{how}: {state:?}");
+                assert_eq!(voice.start(1), Err(Refused::MuteUnknown), "{how}");
+                assert!(capture.microphones.frame() < from + 20 * HOLD, "{how}");
+            }
+            assert!(capture.microphones.frame() - from >= HOLD, "{how}");
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+
+            voice.start(12).unwrap();
+            assert_eq!(voice.status().run, run.wrapping_add(1), "{how}");
+            accept(&mut client);
+            steps(&mut capture, 800 * FRAMES_PER_MS);
+            let mut next = Vec::new();
+            for _ in 0..12 {
+                next.push(audio(&client.expect(AUDIO)).unwrap());
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1], "{how}");
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            for frame in &next {
+                let heard = peak(&decoded(frame));
+                assert!(heard > 0 && heard < LOUD / 4, "{how}: {heard}");
+                assert!(!synthetic_frames.contains(frame), "{how}");
+            }
+            expect_silence(&mut client);
+            assert_eq!(voice.status().mute, Mute::Off, "{how}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_malformed_period_clears_the_wake_listener() {
+        let model = env::var_os("OPENDOT_WAKE_WORD_MODEL").expect("OPENDOT_WAKE_WORD_MODEL");
+        for how in KINDS {
+            let Built {
+                voice, mut capture, ..
+            } = build(stepped(), &options(Some(PathBuf::from(&model)))).unwrap();
+            let _link = subscribe(&voice);
+            assert!(!capture.listener.as_ref().unwrap().is_listening());
+            open(&mut capture);
+            steps(&mut capture, 200 * FRAMES_PER_MS);
+            assert!(capture.listener.as_ref().unwrap().is_listening(), "{how}");
+            assert_eq!(
+                malformed(&mut capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+            assert!(!capture.listener.as_ref().unwrap().is_listening(), "{how}");
+            assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
+            assert_eq!(voice.status().phase, "idle", "{how}");
+            open(&mut capture);
+            steps(&mut capture, 200 * FRAMES_PER_MS);
+            assert!(capture.listener.as_ref().unwrap().is_listening(), "{how}");
+        }
+    }
+
+    #[test]
+    fn the_console_has_no_way_to_send_a_bad_period() {
+        for line in [
+            "malformed",
+            "period",
+            "corrupt",
+            "bytes",
+            "truncate",
+            "fault",
+            "oversized",
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_console_cannot_unmute() {
+        for line in [
+            "mute off",
+            "mute on",
+            "open",
+            "press 1001",
+            "press",
+            "drift 2001",
+            "drift",
+            "start",
+            "say",
+            "say word.pcm",
+            "wake",
+        ] {
+            assert_eq!(parse(line), None, "{line}");
+        }
+        assert_eq!(
+            parse("press 105\n"),
+            Some(Command::Simulate(Action::Press(105)))
+        );
+        assert_eq!(
+            parse("drift -400"),
+            Some(Command::Simulate(Action::Drift(-400)))
+        );
+        assert_eq!(parse("say 2"), Some(Command::Simulate(Action::Say(2))));
+        assert_eq!(parse("start 5"), Some(Command::Start(5)));
+    }
+
+    #[test]
+    fn the_report_names_the_profile_and_no_proof() {
+        for (latency_ms, retention, offset) in [(250, 33_612, 5602), (70, 16_326, 2721)] {
+            let microphones = Microphones::new(Arc::new(|| START_NS), 1);
+            let (input, _) = Input::ul9(
+                microphones.switch(),
+                POLARITY,
+                0,
+                policy(latency_ms),
+                Arc::new(|| START_NS),
+            )
+            .unwrap();
+            assert_eq!(
+                gate_report(&input),
+                format!(
+                    "input: gate profile=synthetic latency_ms={latency_ms} retention_frames={retention} reference_offset={offset} max_rate_error_ppm=500 proof=none"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_open_input_unmutes() {
+        assert_eq!(mute(State::Open), Some(Mute::Off));
+        assert_eq!(mute(State::Rearming), None);
+        assert_eq!(
+            mute(State::Closed(Reason::Gate(Closed::Muted))),
+            Some(Mute::On)
+        );
+        for reason in [
+            Reason::Gate(Closed::Settling),
+            Reason::Gate(Closed::RateUnqualified),
+            Reason::Gate(Closed::Unproven),
+            Reason::Gate(Closed::Xrun),
+            Reason::Malformed,
+            Reason::Clock,
+            Reason::Overflow,
+        ] {
+            assert_eq!(mute(State::Closed(reason)), Some(Mute::Unknown));
+        }
+    }
+
+    #[test]
+    fn a_source_gives_whole_frames_until_the_press() {
+        let now = Arc::new(AtomicU64::new(START_NS));
+        let read = Arc::clone(&now);
+        let clock: Clock = Arc::new(move || read.load(Ordering::SeqCst));
+        let mut microphones = Microphones::new(Arc::clone(&clock), 7);
+        let (mut input, tap) = Input::ul9(
+            microphones.switch(),
+            POLARITY,
+            0,
+            policy(SYNTHETIC_LATENCY_MS),
+            clock,
+        )
+        .unwrap();
+        let mut step = |microphones: &mut Microphones| {
+            let (block, captured) = microphones.block();
+            now.store(captured.mono_ns, Ordering::SeqCst);
+            input.block(&block, captured)
+        };
+        while step(&mut microphones) != State::Open {}
+        let mut source = TapSource(tap.start(FRAME_SAMPLES * 20).unwrap());
+        let mut frame = [0; FRAME_BYTES];
+        let mut frames = 0;
+        while frames < 10 {
+            match source.read(&mut frame) {
+                Supply::Frame => frames += 1,
+                read => assert_eq!(read, Supply::Pending),
+            }
+            step(&mut microphones);
+        }
+        microphones.press(0);
+        while step(&mut microphones) == State::Open {}
+        assert_eq!(source.read(&mut frame), Supply::Lost);
+    }
+}

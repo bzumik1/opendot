@@ -1,6 +1,16 @@
 [workspace]
-members = ["agent", "bootctl", "ota", "ota-sim"]
+members = ["agent", "bootctl", "ota", "ota-sim", "peripherals", "voice-input", "wake-word"]
+exclude = ["tools/micprobe"]
 resolver = "3"
+
+[profile.dev.package.micprobe]
+opt-level = 2
+
+[profile.dev.package.voice-input]
+opt-level = 2
+
+[profile.dev.package.wake-word]
+opt-level = 2
 
 [profile.release]
 strip = true

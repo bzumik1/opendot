@@ -1,0 +1,15 @@
+[package]
+name = "voice-input"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+simulation = []
+
+[dependencies]
+micprobe = { path = "../tools/micprobe" }
+
+[[test]]
+name = "input"
+required-features = ["simulation"]

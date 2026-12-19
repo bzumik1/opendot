@@ -1,0 +1,104 @@
+kernel 6.12.120 driver-sha256 56ab153976083759c5ef3dc43757c7cb30d9e3bfb64d1d467d81ada780dbba48
+micprobe-src-sha256 a58c6eefabbbe3b434c577386dcb4cfbf58a3ed4d6b3e69e831f0f5ff853b077
+test-src-sha256 832005d859e6a1094e5d8918a5ee28216d2f8b6cdaf2cf567cb9de1d50a26fa2
+ok isolation: network or sound present: [], host file system: false
+ok attribute[cpld45575]: mode=400 uid=0 writable=false
+ok boot[cpld45575]: driver_writes=2 diag_reads=0 before anything read the diagnostic
+ok one-transfer-per-read[cpld45575]: 20 reads, diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok quiet-reads-write-nothing[cpld45575]: diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w regs 5e200000000000000000000000000000 -> 5e200000000000000000000000000000
+ok reads-the-register-now[cpld45575]: levels 0 1 0 1 without an interrupt read as [Some(0), Some(1), Some(0), Some(1)]
+ok micprobe-steady[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded] diag:6r/0w driver:0r/0w keys:2r/0w other:0r/0w
+ok micprobe-announced-edges[cpld45575]: exit=0 edges=2 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 5x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/agree/pulse-not-excluded]
+ok writes-belong-to-the-driver[cpld45575]: diag:16r/0w driver:12r/8w keys:4r/0w other:0r/0w windows=4
+ok busy-in-window-status[cpld45575]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok busy-in-window-set[cpld45575]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok busy-in-window-reread[cpld45575]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok micprobe-busy[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 3x busy/no-direct/no-interval, 4x ok/agree/pulse-not-excluded]
+ok limit-gpio-keys-reads-in-window[cpld45575]: opening the input made 1 reads of F1 inside the window; the lock does not cover gpio_get
+ok busy-for-a-second-reader[cpld45575]: second=Ok(Err(16)) first ok=true
+ok window-waits-for-the-reader[cpld45575]: windows opened during the read: 0, after it: 2
+ok edge-inside-window-recovered[cpld45575]: dropped=1 evdev 0 -> 1
+ok concurrent-reads[cpld45575]: ok=2432 busy=134 other=0 inside_window=0 windows=80 diag:2432r/0w driver:240r/160w keys:40r/0w other:0r/0w
+ok lost-edge-no-interrupt[cpld45575]: exit=4 edges=1 [1x ok/no-evdev/no-interval, 2x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 6x ok/mismatch/pulse-not-excluded, 6x ok/agree/pulse-not-excluded]; the last interrupt was real
+ok lost-edge-gpio-keys-read-fails[cpld45575]: exit=4 edges=1 [1x ok/no-evdev/no-interval, 2x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 6x ok/mismatch/pulse-not-excluded, 6x ok/agree/pulse-not-excluded]; the last interrupt was real
+ok window-transfer-1-fails[cpld45575]: press lost, clear bit left at 0, kernel messages 0, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-2-fails[cpld45575]: press lost, clear bit left at 0, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-3-fails[cpld45575]: press lost, clear bit left at 0, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-4-fails[cpld45575]: press lost, clear bit left at 1, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-5-fails[cpld45575]: press lost, clear bit left at 1, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok limit-clear-bit-stuck-4-allows-interrupts[cpld45575]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=0 edges=1 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 11x ok/agree/pulse-not-excluded]; healed=true
+ok limit-clear-bit-stuck-4-masks-interrupts[cpld45575]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=4 edges=0 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 7x ok/mismatch/pulse-not-excluded]; healed=false
+ok limit-clear-bit-stuck-5-allows-interrupts[cpld45575]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=0 edges=1 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 11x ok/agree/pulse-not-excluded]; healed=true
+ok limit-clear-bit-stuck-5-masks-interrupts[cpld45575]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=4 edges=0 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 7x ok/mismatch/pulse-not-excluded]; healed=false
+ok pulse-without-interrupt[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded]
+ok pulse-shorter-than-debounce[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded] windows=2
+ok pulse-reported-by-evdev[cpld45575]: exit=4 edges=2 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/agree/pulse-seen, 1x ok/agree/pulse-not-excluded]
+ok i2c-error-5[cpld45575]: Err(5) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-6[cpld45575]: Err(6) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-110[cpld45575]: Err(110) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-121[cpld45575]: Err(121) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok limit-bus-ebusy-looks-like-the-window[cpld45575]: Err(16) after 1 transfer
+ok micprobe-i2c-timeout[cpld45575]: exit=4 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded, 2x read-failed:errno-110/no-direct/no-interval, 6x ok/agree/pulse-not-excluded]
+ok micprobe-slow-transfer[cpld45575]: exit=4 edges=0 [3x too-slow/no-direct/no-interval]
+ok open-with-a-holder-keeps-the-loss[cpld45575]: exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded] diag:8r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok first-open-restores-the-state[cpld45575]: evdev 0 -> 1, diag:0r/0w driver:0r/0w keys:2r/0w other:0r/0w
+ok micprobe-first-open-hides-the-loss[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]
+ok totals[cpld45575]: not zero: []; diag_reads=2711 diag_writes=0 driver_reads=591 driver_writes=388 keys_reads=145 keys_writes=0 unknown=0
+ok attribute[cpld45165]: mode=400 uid=0 writable=false
+ok boot[cpld45165]: driver_writes=2 diag_reads=0 before anything read the diagnostic
+ok one-transfer-per-read[cpld45165]: 20 reads, diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok quiet-reads-write-nothing[cpld45165]: diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w regs 5e200000000000000000000000000000 -> 5e200000000000000000000000000000
+ok reads-the-register-now[cpld45165]: levels 0 1 0 1 without an interrupt read as [Some(0), Some(1), Some(0), Some(1)]
+ok micprobe-steady[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded] diag:6r/0w driver:0r/0w keys:2r/0w other:0r/0w
+ok micprobe-announced-edges[cpld45165]: exit=0 edges=2 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 5x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/agree/pulse-not-excluded]
+ok writes-belong-to-the-driver[cpld45165]: diag:16r/0w driver:12r/8w keys:4r/0w other:0r/0w windows=4
+ok busy-in-window-status[cpld45165]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok busy-in-window-set[cpld45165]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok busy-in-window-reread[cpld45165]: window held=true, read gave Err(16) after 1 us, transfers=0, after the window ok=true
+ok micprobe-busy[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 3x busy/no-direct/no-interval, 4x ok/agree/pulse-not-excluded]
+ok limit-gpio-keys-reads-in-window[cpld45165]: opening the input made 1 reads of F1 inside the window; the lock does not cover gpio_get
+ok busy-for-a-second-reader[cpld45165]: second=Ok(Err(16)) first ok=true
+ok window-waits-for-the-reader[cpld45165]: windows opened during the read: 0, after it: 2
+ok edge-inside-window-recovered[cpld45165]: dropped=1 evdev 0 -> 1
+ok concurrent-reads[cpld45165]: ok=2436 busy=130 other=0 inside_window=0 windows=80 diag:2436r/0w driver:240r/160w keys:40r/0w other:0r/0w
+ok lost-edge-no-interrupt[cpld45165]: exit=4 edges=1 [1x ok/no-evdev/no-interval, 2x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 6x ok/mismatch/pulse-not-excluded, 6x ok/agree/pulse-not-excluded]; the last interrupt was real
+ok lost-edge-gpio-keys-read-fails[cpld45165]: exit=4 edges=1 [1x ok/no-evdev/no-interval, 2x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 6x ok/mismatch/pulse-not-excluded, 6x ok/agree/pulse-not-excluded]; the last interrupt was real
+ok window-transfer-1-fails[cpld45165]: press lost, clear bit left at 0, kernel messages 0, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-2-fails[cpld45165]: press lost, clear bit left at 0, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-3-fails[cpld45165]: press lost, clear bit left at 0, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-4-fails[cpld45165]: press lost, clear bit left at 1, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok window-transfer-5-fails[cpld45165]: press lost, clear bit left at 1, kernel messages 1, exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded]
+ok limit-clear-bit-stuck-4-allows-interrupts[cpld45165]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=0 edges=1 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 11x ok/agree/pulse-not-excluded]; healed=true
+ok limit-clear-bit-stuck-4-masks-interrupts[cpld45165]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=4 edges=0 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 7x ok/mismatch/pulse-not-excluded]; healed=false
+ok limit-clear-bit-stuck-5-allows-interrupts[cpld45165]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=0 edges=1 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 11x ok/agree/pulse-not-excluded]; healed=true
+ok limit-clear-bit-stuck-5-masks-interrupts[cpld45165]: clear bit=1 kernel messages=1, at rest exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]; next press exit=4 edges=0 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/settling/pulse-not-excluded, 7x ok/mismatch/pulse-not-excluded]; healed=false
+ok pulse-without-interrupt[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded]
+ok pulse-shorter-than-debounce[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded] windows=2
+ok pulse-reported-by-evdev[cpld45165]: exit=4 edges=2 [1x ok/no-evdev/no-interval, 1x ok/agree/pulse-not-excluded, 1x ok/agree/pulse-seen, 1x ok/agree/pulse-not-excluded]
+ok i2c-error-5[cpld45165]: Err(5) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-6[cpld45165]: Err(6) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-110[cpld45165]: Err(110) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok i2c-error-121[cpld45165]: Err(121) after 1 transfer, then level Some(1), diag:2r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok limit-bus-ebusy-looks-like-the-window[cpld45165]: Err(16) after 1 transfer
+ok micprobe-i2c-timeout[cpld45165]: exit=4 edges=0 [1x ok/no-evdev/no-interval, 3x ok/agree/pulse-not-excluded, 2x read-failed:errno-110/no-direct/no-interval, 6x ok/agree/pulse-not-excluded]
+ok micprobe-slow-transfer[cpld45165]: exit=4 edges=0 [3x too-slow/no-direct/no-interval]
+ok open-with-a-holder-keeps-the-loss[cpld45165]: exit=4 edges=0 [1x ok/no-evdev/no-interval, 5x ok/settling/pulse-not-excluded, 2x ok/mismatch/pulse-not-excluded] diag:8r/0w driver:0r/0w keys:0r/0w other:0r/0w
+ok first-open-restores-the-state[cpld45165]: evdev 0 -> 1, diag:0r/0w driver:0r/0w keys:2r/0w other:0r/0w
+ok micprobe-first-open-hides-the-loss[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 7x ok/agree/pulse-not-excluded]
+ok totals[cpld45165]: not zero: []; diag_reads=2715 diag_writes=0 driver_reads=592 driver_writes=388 keys_reads=145 keys_writes=0 unknown=0
+ok input-of-the-other-cpld[cpld45575]: exit=4 edges=0 [3x not-wired-to-input/no-direct/no-interval] transfers=0
+ok input-of-the-other-cpld[cpld45165]: exit=4 edges=0 [3x not-wired-to-input/no-direct/no-interval] transfers=0
+ok kernel-log-and-lock-checking: lockdep active=true warnings=[]
+ok open-file-after-unbind[cpld45575]: Err(Some(19))
+ok open-file-after-unbind[cpld45165]: Err(Some(19))
+result: 90 checks, 0 failed
+reboot: Power down
+mutant diag-cached caught: limit-clear-bit-stuck-4-allows-interrupts[cpld45165] limit-clear-bit-stuck-4-allows-interrupts[cpld45575] limit-clear-bit-stuck-4-masks-interrupts[cpld45165] limit-clear-bit-stuck-4-masks-interrupts[cpld45575] limit-clear-bit-stuck-5-allows-interrupts[cpld45165] limit-clear-bit-stuck-5-allows-interrupts[cpld45575] limit-clear-bit-stuck-5-masks-interrupts[cpld45165] limit-clear-bit-stuck-5-masks-interrupts[cpld45575] lost-edge-gpio-keys-read-fails[cpld45165] lost-edge-gpio-keys-read-fails[cpld45575] lost-edge-no-interrupt[cpld45165] lost-edge-no-interrupt[cpld45575] micprobe-announced-edges[cpld45165] micprobe-announced-edges[cpld45575] micprobe-first-open-hides-the-loss[cpld45165] micprobe-first-open-hides-the-loss[cpld45575] open-with-a-holder-keeps-the-loss[cpld45165] open-with-a-holder-keeps-the-loss[cpld45575] reads-the-register-now[cpld45165] reads-the-register-now[cpld45575] window-transfer-1-fails[cpld45165] window-transfer-1-fails[cpld45575] window-transfer-2-fails[cpld45165] window-transfer-2-fails[cpld45575] window-transfer-3-fails[cpld45165] window-transfer-3-fails[cpld45575] window-transfer-4-fails[cpld45165] window-transfer-4-fails[cpld45575] window-transfer-5-fails[cpld45165] window-transfer-5-fails[cpld45575]
+mutant diag-hides-errors caught: i2c-error-110[cpld45165] i2c-error-110[cpld45575] i2c-error-121[cpld45165] i2c-error-121[cpld45575] i2c-error-5[cpld45165] i2c-error-5[cpld45575] i2c-error-6[cpld45165] i2c-error-6[cpld45575] limit-bus-ebusy-looks-like-the-window[cpld45165] limit-bus-ebusy-looks-like-the-window[cpld45575] micprobe-i2c-timeout[cpld45165] micprobe-i2c-timeout[cpld45575]
+mutant diag-waits caught: busy-for-a-second-reader[cpld45165] busy-for-a-second-reader[cpld45575] busy-in-window-reread[cpld45165] busy-in-window-reread[cpld45575] busy-in-window-set[cpld45165] busy-in-window-set[cpld45575] busy-in-window-status[cpld45165] busy-in-window-status[cpld45575] concurrent-reads[cpld45165] concurrent-reads[cpld45575] micprobe-busy[cpld45165] micprobe-busy[cpld45575]
+mutant diag-wakes-driver caught: i2c-error-110[cpld45165] i2c-error-121[cpld45165] i2c-error-5[cpld45165] i2c-error-6[cpld45165] limit-clear-bit-stuck-4-masks-interrupts[cpld45165] limit-clear-bit-stuck-4-masks-interrupts[cpld45575] limit-clear-bit-stuck-5-masks-interrupts[cpld45165] limit-clear-bit-stuck-5-masks-interrupts[cpld45575] lost-edge-gpio-keys-read-fails[cpld45165] lost-edge-gpio-keys-read-fails[cpld45575] lost-edge-no-interrupt[cpld45165] lost-edge-no-interrupt[cpld45575] micprobe-steady[cpld45165] micprobe-steady[cpld45575] open-with-a-holder-keeps-the-loss[cpld45165] open-with-a-holder-keeps-the-loss[cpld45575] quiet-reads-write-nothing[cpld45165] quiet-reads-write-nothing[cpld45575] reads-the-register-now[cpld45165] reads-the-register-now[cpld45575] window-transfer-1-fails[cpld45165] window-transfer-1-fails[cpld45575] window-transfer-2-fails[cpld45165] window-transfer-2-fails[cpld45575] window-transfer-3-fails[cpld45165] window-transfer-3-fails[cpld45575] window-transfer-4-fails[cpld45165] window-transfer-4-fails[cpld45575] window-transfer-5-fails[cpld45165] window-transfer-5-fails[cpld45575]
+mutant diag-writes caught: concurrent-reads[cpld45165] concurrent-reads[cpld45575] i2c-error-110[cpld45165] i2c-error-110[cpld45575] i2c-error-121[cpld45165] i2c-error-121[cpld45575] i2c-error-5[cpld45165] i2c-error-5[cpld45575] i2c-error-6[cpld45165] i2c-error-6[cpld45575] micprobe-i2c-timeout[cpld45165] micprobe-i2c-timeout[cpld45575] micprobe-steady[cpld45165] micprobe-steady[cpld45575] quiet-reads-write-nothing[cpld45165] quiet-reads-write-nothing[cpld45575] totals[cpld45165] totals[cpld45575] window-transfer-1-fails[cpld45165] window-transfer-1-fails[cpld45575] window-transfer-2-fails[cpld45165] window-transfer-2-fails[cpld45575] window-transfer-3-fails[cpld45165] window-transfer-3-fails[cpld45575] window-transfer-4-fails[cpld45165] window-transfer-4-fails[cpld45575] window-transfer-5-fails[cpld45165] window-transfer-5-fails[cpld45575] writes-belong-to-the-driver[cpld45165] writes-belong-to-the-driver[cpld45575]
+mutant level-read-writes caught: first-open-restores-the-state[cpld45165] first-open-restores-the-state[cpld45575] lost-edge-gpio-keys-read-fails[cpld45165] lost-edge-gpio-keys-read-fails[cpld45575] micprobe-steady[cpld45165] micprobe-steady[cpld45575] totals[cpld45165] totals[cpld45575] writes-belong-to-the-driver[cpld45165] writes-belong-to-the-driver[cpld45575]
+mutant no-bogus-event caught: edge-inside-window-recovered[cpld45165] edge-inside-window-recovered[cpld45575]
+mutant no-window-lock caught: busy-in-window-reread[cpld45165] busy-in-window-reread[cpld45575] busy-in-window-set[cpld45165] busy-in-window-set[cpld45575] busy-in-window-status[cpld45165] busy-in-window-status[cpld45575] concurrent-reads[cpld45165] concurrent-reads[cpld45575] micprobe-busy[cpld45165] micprobe-busy[cpld45575] totals[cpld45165] totals[cpld45575] window-waits-for-the-reader[cpld45165] window-waits-for-the-reader[cpld45575]
+PASS

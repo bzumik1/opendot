@@ -1,0 +1,163 @@
+Subject: [PATCH] gpio: amzncpld: add an optional mute state diagnostic
+
+GPIO_AMZNCPLD_MUTE_DIAG, off by default, adds the root-only, read-only sysfs
+attribute mute_diag to the CPLD's I2C device. Each read makes one SMBus read
+of the mute state register, the same one gpio-keys makes on every mute event,
+and returns the raw bit with the CLOCK_MONOTONIC times around the transfer
+and a sequence number, or the error of the transfer. Nothing is cached and no
+register is written.
+
+The CPLD drops interrupts raised between the status read and the clear, so a
+transfer in between would widen that window. With the option on, a mutex
+covers the window and the attribute returns EBUSY instead of waiting for it.
+With the option off the object code is unchanged.
+
+---
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 2612bb9..a88e874 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1937,3 +1937,15 @@ config GPIO_AMZNCPLD
+ 	select GPIOLIB_IRQCHIP
+ 	help
+ 	  GPIO and IRQ expander driver for the CPLD on MT8519 Echo boards.
++
++config GPIO_AMZNCPLD_MUTE_DIAG
++	bool "Amazon CPLD mute state diagnostic"
++	depends on GPIO_AMZNCPLD && SYSFS
++	help
++	  Adds the root-only, read-only sysfs attribute mute_diag to the CPLD's
++	  I2C device. Each read asks the CPLD for its mute state register once
++	  and returns the raw bit with the CLOCK_MONOTONIC times around the
++	  transfer, or the error of the transfer. It returns EBUSY instead of
++	  delaying the driver while that reads and clears the interrupt status.
++
++	  For bench measurements only. If unsure, say N.
+diff --git a/drivers/gpio/gpio-amzncpld.c b/drivers/gpio/gpio-amzncpld.c
+index 1d3195e..feac95f 100644
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -21,6 +21,8 @@
+ #include <linux/pm.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/property.h>
++#include <linux/sysfs.h>
++#include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
+ 
+ #define AMZ_CPLD_INTERRUPT_POLLING_INTERVAL_MS	50
+@@ -154,8 +156,33 @@ struct amzncpld_data {
+ 	bool wakeup_capable;
+ 	enum cpld_model model_id;
+ 	const struct amzncpld_regs *regs;
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	struct mutex irq_window_lock;
++	u64 mute_diag_seq;
++#endif
+ };
+ 
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++static void amzncpld_irq_window_init(struct amzncpld_data *data)
++{
++	mutex_init(&data->irq_window_lock);
++}
++
++static void amzncpld_irq_window_begin(struct amzncpld_data *data)
++{
++	mutex_lock(&data->irq_window_lock);
++}
++
++static void amzncpld_irq_window_end(struct amzncpld_data *data)
++{
++	mutex_unlock(&data->irq_window_lock);
++}
++#else
++static inline void amzncpld_irq_window_init(struct amzncpld_data *data) { }
++static inline void amzncpld_irq_window_begin(struct amzncpld_data *data) { }
++static inline void amzncpld_irq_window_end(struct amzncpld_data *data) { }
++#endif
++
+ /* Returns 0/1 for the masked bit, or a negative error code. */
+ static int amzncpld_read_bit(struct amzncpld_data *data, u8 reg, u8 mask)
+ {
+@@ -506,16 +533,20 @@ static int amzncpld_irq_status_read_and_clear(struct amzncpld_data *data, u8 *st
+ {
+ 	int ret;
+ 
++	amzncpld_irq_window_begin(data);
+ 	ret = i2c_smbus_read_byte_data(data->client, data->regs->reg_interrupt);
+ 	if (unlikely(ret < 0))
+-		return ret;
++		goto out;
+ 	*status = ret;
+ 
+ 	/*
+ 	 * The CPLD drops any interrupt raised between the status read and the
+ 	 * clear; the work function compensates with a bogus mute-state event.
+ 	 */
+-	return amzncpld_clear_irqs(data);
++	ret = amzncpld_clear_irqs(data);
++out:
++	amzncpld_irq_window_end(data);
++	return ret;
+ }
+ 
+ static void amzncpld_irq_work_func(struct work_struct *work)
+@@ -639,6 +670,7 @@ static int amzncpld_probe(struct i2c_client *client)
+ 
+ 	mutex_init(&data->irq_lock);
+ 	mutex_init(&data->i2c_lock);
++	amzncpld_irq_window_init(data);
+ 	INIT_DELAYED_WORK(&data->work, amzncpld_irq_work_func);
+ 
+ 	if (device_property_read_u32(dev, "swdebounce-interval", &data->sw_debounce_ms))
+@@ -736,11 +768,49 @@ static const struct of_device_id amzncpld_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, amzncpld_of_match);
+ 
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++static ssize_t mute_diag_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct amzncpld_data *data = dev_get_drvdata(dev);
++	const struct amzncpld_regs *regs = data->regs;
++	u64 begin, end, seq;
++	int raw;
++
++	if (!mutex_trylock(&data->irq_window_lock))
++		return -EBUSY;
++
++	seq = ++data->mute_diag_seq;
++	begin = ktime_get_ns();
++	raw = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++	end = ktime_get_ns();
++	mutex_unlock(&data->irq_window_lock);
++
++	if (raw < 0)
++		return raw;
++
++	return sysfs_emit(buf,
++			  "v1 model=%s reg=0x%02x mask=0x%02x raw=%d begin_ns=%llu end_ns=%llu seq=%llu\n",
++			  data->client->name, regs->reg_mute_l,
++			  regs->mask_mute_state_l, raw, begin, end, seq);
++}
++static DEVICE_ATTR_ADMIN_RO(mute_diag);
++
++static struct attribute *amzncpld_attrs[] = {
++	&dev_attr_mute_diag.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(amzncpld);
++#endif
++
+ static struct i2c_driver amzncpld_driver = {
+ 	.driver = {
+ 		.name = "amzn_cpld",
+ 		.of_match_table = amzncpld_of_match,
+ 		.pm = pm_sleep_ptr(&amzncpld_pm_ops),
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++		.dev_groups = amzncpld_groups,
++#endif
+ 	},
+ 	.probe = amzncpld_probe,
+ 	.id_table = amzncpld_id,

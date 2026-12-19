@@ -1,13 +1,21 @@
+#[cfg(feature = "simulated-peripherals")]
+use crate::diagnostics::{self, Diagnostics};
+#[cfg(feature = "simulated-output")]
+use crate::output::{self, Output};
+#[cfg(feature = "announce-https")]
+use crate::session_time::{self, Clock};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
+    sensors::{self, Sensors},
     voice::{self, Outlet, Voice, Wait},
 };
 use std::{
+    collections::VecDeque,
     fmt, fs,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -16,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "simulated-output")]
+pub const OUTPUT_NEEDS_KEY: &str = "refusing --output without --encryption-key-file";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:6053";
 pub const DEFAULT_INTERFACE: &str = "wlan0";
 
@@ -23,8 +33,9 @@ const API_VERSION_MAJOR: u64 = 1;
 const API_VERSION_MINOR: u64 = 12;
 const MANUFACTURER: &str = "OpenDot";
 const MODEL: &str = "Echo Dot (5th Gen)";
-const PROJECT_NAME: &str = "opendot.agent";
+pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
+const MAX_WAITING_BYTES: usize = 4096;
 
 const HELLO_REQUEST: u32 = 1;
 const HELLO_RESPONSE: u32 = 2;
@@ -40,8 +51,9 @@ const LIST_ENTITIES_DONE_RESPONSE: u32 = 19;
 const SUBSCRIBE_STATES_REQUEST: u32 = 20;
 const SENSOR_STATE_RESPONSE: u32 = 25;
 
+pub(crate) const STATE_CLASS_MEASUREMENT: u64 = 1;
 const STATE_CLASS_TOTAL_INCREASING: u64 = 2;
-const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
+pub(crate) const ENTITY_CATEGORY_DIAGNOSTIC: u64 = 2;
 const UPTIME_OBJECT_ID: &str = "uptime";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,8 +139,16 @@ pub struct Config {
     pub idle_timeout: Duration,
     pub hello_timeout: Duration,
     pub handshake_timeout: Duration,
+    pub write_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
+    pub sensors: Option<Arc<Sensors>>,
+    #[cfg(feature = "simulated-output")]
+    pub output: Option<Arc<Output>>,
+    #[cfg(feature = "simulated-output")]
+    pub player: Option<Arc<dyn output::Playback>>,
+    #[cfg(feature = "simulated-peripherals")]
+    pub diagnostics: Option<Arc<Diagnostics>>,
 }
 
 impl Config {
@@ -141,8 +161,16 @@ impl Config {
             idle_timeout: Duration::from_secs(90),
             hello_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(10),
             encryption: None,
             voice: None,
+            sensors: None,
+            #[cfg(feature = "simulated-output")]
+            output: None,
+            #[cfg(feature = "simulated-output")]
+            player: None,
+            #[cfg(feature = "simulated-peripherals")]
+            diagnostics: None,
         }
     }
 }
@@ -158,6 +186,10 @@ impl Server {
         check_listen(listen, config.encryption.is_some())?;
         if config.voice.is_some() && config.encryption.is_none() {
             return Err("refusing --voice without --encryption-key-file".into());
+        }
+        #[cfg(feature = "simulated-output")]
+        if config.output.is_some() && config.encryption.is_none() {
+            return Err(OUTPUT_NEEDS_KEY.into());
         }
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
@@ -182,6 +214,14 @@ impl Server {
                     continue;
                 }
             };
+            if self
+                .config
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.closing().is_some())
+            {
+                continue;
+            }
             let accepted = Instant::now();
             let Some(slot) = ClientSlot::acquire(&self.clients) else {
                 eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
@@ -231,19 +271,63 @@ impl Drop for ClientSlot {
     }
 }
 
+#[cfg(feature = "announce-https")]
+struct Timekeeper {
+    clock: Arc<Clock>,
+    wake: UnixStream,
+}
+
+#[cfg(feature = "announce-https")]
+impl Drop for Timekeeper {
+    fn drop(&mut self) {
+        self.clock.close();
+    }
+}
+
 enum Flow {
     Continue,
     Close(&'static str),
 }
 
+#[derive(Default)]
+struct Outbox {
+    started: Vec<u8>,
+    started_stop: bool,
+    waiting: VecDeque<(u32, Vec<u8>)>,
+    blocked: Option<Instant>,
+}
+
+impl Outbox {
+    fn is_empty(&self) -> bool {
+        self.started.is_empty() && self.waiting.is_empty()
+    }
+
+    fn holds_stop(&self) -> bool {
+        (self.started_stop && !self.started.is_empty())
+            || self.waiting.iter().any(|(k, p)| voice::is_stop(*k, p))
+    }
+
+    fn is_full(&self) -> bool {
+        self.waiting.iter().map(|(_, p)| p.len() + 4).sum::<usize>() > MAX_WAITING_BYTES
+    }
+}
+
 struct Connection<'a> {
-    stream: TcpStream,
     voice: Option<voice::Link<'a>>,
+    #[cfg(feature = "simulated-output")]
+    output: Option<output::Link<'a>>,
+    #[cfg(feature = "simulated-peripherals")]
+    diagnostics: Option<diagnostics::Link<'a>>,
+    stream: TcpStream,
+    outbox: Outbox,
+    #[cfg(feature = "announce-https")]
+    time: Option<Timekeeper>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
     greeted: bool,
     next_state: Option<Instant>,
+    sensors: Option<sensors::Link<'a>>,
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
@@ -253,8 +337,15 @@ struct Connection<'a> {
 impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
-            stream,
             voice: None,
+            #[cfg(feature = "simulated-output")]
+            output: None,
+            #[cfg(feature = "simulated-peripherals")]
+            diagnostics: None,
+            stream,
+            outbox: Outbox::default(),
+            #[cfg(feature = "announce-https")]
+            time: None,
             config,
             noise: config
                 .encryption
@@ -263,6 +354,7 @@ impl<'a> Connection<'a> {
             buffer: Vec::new(),
             greeted: false,
             next_state: None,
+            sensors: config.sensors.as_deref().map(Sensors::attach),
             accepted,
             last_received: accepted,
             ping_sent: false,
@@ -271,12 +363,34 @@ impl<'a> Connection<'a> {
     }
 
     fn run(mut self) -> io::Result<&'static str> {
+        let result = self.serve();
+        if let Some(link) = &self.voice {
+            link.voice.leave(
+                link.id,
+                self.outbox.holds_stop(),
+                unacknowledged(&self.stream),
+            );
+        }
+        result
+    }
+
+    fn serve(&mut self) -> io::Result<&'static str> {
         self.stream.set_nodelay(true)?;
         self.stream
-            .set_write_timeout(Some(Duration::from_secs(10)))?;
+            .set_write_timeout(Some(self.config.write_timeout))?;
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
+        }
+        #[cfg(feature = "simulated-output")]
+        if let Some(output) = self.config.output.as_deref() {
+            self.output = Some(output.attach()?);
+        }
+        #[cfg(feature = "announce-https")]
+        self.keep_time()?;
+        #[cfg(feature = "simulated-peripherals")]
+        if let Some(diagnostics) = self.config.diagnostics.as_deref() {
+            self.diagnostics = Some(diagnostics.attach()?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -320,18 +434,49 @@ impl<'a> Connection<'a> {
                 }
                 wait = wait.min(due - now);
             }
+            if let Some(due) = self.report_sensors(now)? {
+                wait = wait.min(due - now);
+            }
+            #[cfg(feature = "announce-https")]
+            self.ask_time()?;
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
-            if let Some((voice, id)) = voice {
-                let step = voice.step(id, &mut self)?;
-                if let Some(until) = step.until {
-                    wait = wait.min(until.saturating_duration_since(Instant::now()));
+            let mut step = match voice {
+                Some((voice, id)) => voice.step(id, self)?,
+                None => Wait::default(),
+            };
+            self.flush()?;
+            step.writable |= self.report_output()?;
+            step.writable |= self.report_diagnostics()?;
+            self.flush()?;
+            if let Some((voice, id)) = voice
+                && let Some(deadline) = voice.closing()
+            {
+                if voice.is_done(id) && self.outbox.is_empty() {
+                    return Ok("the agent stops");
                 }
-                if !self.poll(wait, step)? {
-                    continue;
+                if Instant::now() >= deadline {
+                    return Ok("the agent stops without waiting longer");
                 }
-            } else {
+                step = step.or(Wait::until(deadline));
+            }
+            if let Some(blocked) = self.outbox.blocked {
+                let deadline = blocked + self.config.write_timeout;
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the client takes no data",
+                    ));
+                }
+                step = step.or(Wait::writable(deadline));
+            }
+            if let Some(until) = step.until {
+                wait = wait.min(until.saturating_duration_since(Instant::now()));
+            }
+            if self.wakes().next().is_none() {
                 self.stream
                     .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            } else if !self.poll(wait, step)? {
+                continue;
             }
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok("peer closed"),
@@ -354,22 +499,120 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
-        let Some(link) = &self.voice else {
+    fn wakes(&self) -> impl Iterator<Item = &UnixStream> {
+        let voice = self.voice.iter().map(|link| &link.wake);
+        #[cfg(feature = "simulated-output")]
+        let voice = voice.chain(self.output.iter().map(|link| &link.wake));
+        #[cfg(feature = "announce-https")]
+        let voice = voice.chain(self.time.iter().map(|time| &time.wake));
+        #[cfg(feature = "simulated-peripherals")]
+        let voice = voice.chain(self.diagnostics.iter().map(|link| &link.wake));
+        voice
+    }
+
+    fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        while let Some((index, value)) = self.sensors.as_mut().and_then(|link| link.pending(now)) {
+            if !self.writable()? {
+                break;
+            }
+            self.send(SENSOR_STATE_RESPONSE, &sensors::state(index, value))?;
+            if let Some(link) = &mut self.sensors {
+                link.reported(index, value);
+            }
+        }
+        Ok(self.sensors.as_mut().and_then(|link| link.next_look(now)))
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn keep_time(&mut self) -> io::Result<()> {
+        if self.noise.is_none() || self.config.player.is_none() {
+            return Ok(());
+        }
+        let (clock, wake) = Clock::pair(session_time::PATIENCE)?;
+        let clock = Arc::new(clock);
+        if let Some(link) = &mut self.voice {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        if let Some(link) = &mut self.output {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        self.time = Some(Timekeeper { clock, wake });
+        Ok(())
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn ask_time(&mut self) -> io::Result<()> {
+        if self.time.as_ref().is_some_and(|t| t.clock.take_request()) {
+            self.send(session_time::REQUEST, &[])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "simulated-output"))]
+    fn report_output(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "simulated-output")]
+    fn report_output(&mut self) -> io::Result<bool> {
+        let Some((reports, report)) = self.output.as_ref().and_then(output::Link::pending) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
             return Ok(true);
+        }
+        let state = output::state(fnv1_hash(output::OBJECT_ID), report);
+        self.send(output::STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.output {
+            link.reported(reports);
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "simulated-peripherals"))]
+    fn report_diagnostics(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    fn report_diagnostics(&mut self) -> io::Result<bool> {
+        let Some((revision, report)) = self
+            .diagnostics
+            .as_ref()
+            .and_then(diagnostics::Link::pending)
+        else {
+            return Ok(false);
         };
-        let events = if step.writable {
-            libc::POLLIN | libc::POLLOUT
-        } else {
-            libc::POLLIN
-        };
-        let mut fds = [
-            poll_fd(self.stream.as_raw_fd(), events),
-            poll_fd(link.wake.as_raw_fd(), libc::POLLIN),
-        ];
+        if !self.writable()? {
+            return Ok(true);
+        }
+        for (kind, state) in diagnostics::states(fnv1_hash, report) {
+            self.send(kind, &state)?;
+        }
+        if let Some(link) = &mut self.diagnostics {
+            link.reported(revision);
+        }
+        Ok(false)
+    }
+
+    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
+        let mut events = 0;
+        if !self.outbox.is_full() {
+            events |= libc::POLLIN;
+        }
+        if step.writable {
+            events |= libc::POLLOUT;
+        }
+        let mut fds = vec![poll_fd(self.stream.as_raw_fd(), events)];
+        fds.extend(
+            self.wakes()
+                .map(|wake| poll_fd(wake.as_raw_fd(), libc::POLLIN)),
+        );
         poll_all(&mut fds, wait)?;
-        if fds[1].revents != 0 {
-            link.clear_wake();
+        for (fd, wake) in fds[1..].iter().zip(self.wakes()) {
+            if fd.revents != 0 {
+                voice::clear_wake(wake);
+            }
         }
         Ok(fds[0].revents & !libc::POLLOUT != 0)
     }
@@ -425,14 +668,58 @@ impl<'a> Connection<'a> {
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
             PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
             DEVICE_INFO_REQUEST => {
-                let response = device_info(&self.config.identity, self.voice.is_some());
+                let features = self.voice.as_ref().map_or(0, |link| link.voice.features());
+                let response = device_info(&self.config.identity, features);
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
             LIST_ENTITIES_REQUEST => {
                 self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                if self.sensors.is_some() {
+                    for entity in sensors::entities() {
+                        self.send(LIST_ENTITIES_SENSOR_RESPONSE, &entity)?;
+                    }
+                }
+                #[cfg(feature = "simulated-output")]
+                if self.output.is_some() {
+                    let plays = self.config.player.is_some();
+                    let entity = output::entity(fnv1_hash(output::OBJECT_ID), plays);
+                    self.send(output::LIST_ENTITIES_RESPONSE, &entity)?;
+                }
+                #[cfg(feature = "simulated-peripherals")]
+                if self.diagnostics.is_some() {
+                    for (kind, entity) in diagnostics::entities(fnv1_hash) {
+                        self.send(kind, &entity)?;
+                    }
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
-            SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
+            SUBSCRIBE_STATES_REQUEST => {
+                self.next_state = Some(Instant::now());
+                if let Some(link) = &mut self.sensors {
+                    link.subscribe();
+                }
+                #[cfg(feature = "simulated-output")]
+                if let Some(link) = &mut self.output {
+                    link.subscribe();
+                }
+                #[cfg(feature = "simulated-peripherals")]
+                if let Some(link) = &mut self.diagnostics {
+                    link.subscribe();
+                }
+            }
+            #[cfg(feature = "simulated-output")]
+            output::COMMAND_REQUEST => {
+                if let Some(link) = &mut self.output {
+                    let player = self.config.player.as_deref();
+                    link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
+                }
+            }
+            #[cfg(feature = "announce-https")]
+            session_time::RESPONSE => {
+                if let Some(time) = &self.time {
+                    time.clock.receive(&frame.payload);
+                }
+            }
             kind => {
                 let reply = match &self.voice {
                     Some(link) => link.receive(kind, &frame.payload)?,
@@ -451,17 +738,53 @@ impl<'a> Connection<'a> {
         self.send(SENSOR_STATE_RESPONSE, &state)
     }
 
+    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
+        match &mut self.noise {
+            None => Ok(encode_frame(kind, payload)),
+            Some(session) => session.seal(kind, payload),
+        }
+    }
+
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
-        let bytes = match &mut self.noise {
-            None => encode_frame(kind, payload),
-            Some(session) => session.seal(kind, payload)?,
-        };
-        self.stream.write_all(&bytes)
+        if self.voice.is_none() {
+            let bytes = self.seal(kind, payload)?;
+            return self.stream.write_all(&bytes);
+        }
+        self.outbox.waiting.push_back((kind, payload.to_vec()));
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            if self.outbox.started.is_empty() {
+                let Some((kind, payload)) = self.outbox.waiting.pop_front() else {
+                    self.outbox.blocked = None;
+                    return Ok(());
+                };
+                self.outbox.started_stop = voice::is_stop(kind, &payload);
+                self.outbox.started = self.seal(kind, &payload)?;
+            }
+            match send_now(&self.stream, &self.outbox.started) {
+                Ok(sent) => {
+                    self.outbox.started.drain(..sent);
+                    self.outbox.blocked = None;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.outbox.blocked.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
 impl Outlet for Connection<'_> {
     fn writable(&self) -> io::Result<bool> {
+        if !self.outbox.is_empty() {
+            return Ok(false);
+        }
         let mut fds = [poll_fd(self.stream.as_raw_fd(), libc::POLLOUT)];
         poll_all(&mut fds, Duration::ZERO)?;
         Ok(fds[0].revents != 0)
@@ -470,6 +793,24 @@ impl Outlet for Connection<'_> {
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
         Connection::send(self, kind, payload)
     }
+
+    fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        self.outbox.waiting.push_front((kind, payload.to_vec()));
+        self.flush()
+    }
+}
+
+fn send_now(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            flags,
+        )
+    };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
 fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
@@ -480,7 +821,7 @@ fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 
-fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+pub fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     let wait = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
     if ready >= 0 {
@@ -492,6 +833,12 @@ fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     }
     fds.iter_mut().for_each(|fd| fd.revents = 0);
     Ok(())
+}
+
+fn unacknowledged(stream: &TcpStream) -> bool {
+    let mut bytes: libc::c_int = 0;
+    let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    result != 0 || bytes != 0
 }
 
 fn limit_send_buffer(stream: &TcpStream) -> io::Result<()> {
@@ -515,13 +862,13 @@ fn server_info() -> String {
     format!("opendot-agent {}", env!("CARGO_PKG_VERSION"))
 }
 
-fn fnv1_hash(text: &str) -> u32 {
+pub(crate) fn fnv1_hash(text: &str) -> u32 {
     text.bytes().fold(2_166_136_261u32, |hash, byte| {
         hash.wrapping_mul(16_777_619) ^ u32::from(byte)
     })
 }
 
-fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
+fn device_info(identity: &Identity, voice_features: u64) -> Vec<u8> {
     Message::default()
         .string(2, &identity.name)
         .string(3, &identity.mac.to_string())
@@ -530,7 +877,7 @@ fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
         .string(9, env!("CARGO_PKG_VERSION"))
         .string(12, MANUFACTURER)
         .string(13, &identity.name)
-        .uint(17, if voice { voice::FEATURES } else { 0 })
+        .uint(17, voice_features)
         .into_bytes()
 }
 
@@ -661,7 +1008,7 @@ pub(crate) mod tests {
         start_counted(config).0
     }
 
-    fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
+    pub(crate) fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
         let clients = Arc::clone(&server.clients);
@@ -669,7 +1016,7 @@ pub(crate) mod tests {
         (addr, clients)
     }
 
-    fn wait_for_free_slots(clients: &AtomicUsize) {
+    pub(crate) fn wait_for_free_slots(clients: &AtomicUsize) {
         wait_for_clients(clients, 0);
     }
 
@@ -853,6 +1200,15 @@ pub(crate) mod tests {
             assert_eq!(result, 0);
         }
 
+        pub(crate) fn is_quiet(&self, time: Duration) -> bool {
+            self.stream.set_read_timeout(Some(time)).unwrap();
+            let result = self.stream.peek(&mut [0]);
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+        }
+
         fn frame(&mut self) -> Option<Vec<u8>> {
             let mut chunk = [0u8; 512];
             loop {
@@ -979,7 +1335,7 @@ pub(crate) mod tests {
             self.send(DEVICE_INFO_REQUEST as u16, &[]);
             assert_eq!(
                 self.expect(DEVICE_INFO_RESPONSE),
-                device_info(&identity(), false)
+                device_info(&identity(), 0)
             );
             self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
             assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));
@@ -994,9 +1350,11 @@ pub(crate) mod tests {
         client.send(DISCONNECT_REQUEST as u16, &[]);
         client.expect(DISCONNECT_RESPONSE);
         assert!(client.frame().is_none());
+        wait_for_free_slots(&slots);
 
         let mut client = NoiseClient::connect(addr);
         client.session();
+        assert_eq!(slots.load(Ordering::SeqCst), 1);
         drop(client);
         wait_for_free_slots(&slots);
 
@@ -1147,7 +1505,7 @@ pub(crate) mod tests {
         let mut config = noise_config();
         config.hello_timeout = Duration::from_secs(10);
         config.handshake_timeout = Duration::from_millis(300);
-        let addr = start(config);
+        let (addr, slots) = start_counted(config);
 
         let holders: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| {
@@ -1165,11 +1523,113 @@ pub(crate) mod tests {
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 
-        thread::sleep(Duration::from_millis(100));
+        wait_for_free_slots(&slots);
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
         thread::sleep(Duration::from_millis(600));
         client.send(HELLO_REQUEST as u16, &[]);
         client.expect(HELLO_RESPONSE);
+    }
+
+    #[test]
+    fn a_full_socket_keeps_whole_frames_and_lets_the_stop_go_first() {
+        const SIZE: usize = 10_000;
+        const STOP: u32 = 90;
+        let mut config = noise_config();
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut client = NoiseClient::connect(addr);
+            client.limit_receive_buffer();
+            client.handshake(KEY).unwrap();
+            wait.recv().unwrap();
+            client.send(PING_REQUEST as u16, &[]);
+            wait.recv().unwrap();
+            let mut received = Vec::new();
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                if kind == DISCONNECT_RESPONSE {
+                    return received;
+                }
+                if kind != STOP {
+                    assert_eq!(payload, vec![kind as u8; SIZE]);
+                }
+                received.push(kind);
+            }
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        limit_send_buffer(&stream).unwrap();
+        let mut connection = Connection::new(stream, &config, Instant::now());
+        connection.voice = Some(config.voice.as_deref().unwrap().attach().unwrap());
+        let mut chunk = [0u8; 1024];
+        while !connection.noise.as_ref().unwrap().ready() {
+            let read = connection.stream.read(&mut chunk).unwrap();
+            connection.buffer.extend_from_slice(&chunk[..read]);
+            assert!(connection.next_frame().unwrap().is_none());
+        }
+        let mut started = 100;
+        loop {
+            connection
+                .send(started, &vec![started as u8; SIZE])
+                .unwrap();
+            if !connection.outbox.is_empty() {
+                break;
+            }
+            started += 1;
+            assert!(started < 200);
+        }
+        assert!(connection.outbox.started.len() < SIZE);
+        assert!(connection.outbox.waiting.is_empty());
+        assert!(!connection.writable().unwrap());
+        for kind in [started + 1, started + 2] {
+            connection.send(kind, &vec![kind as u8; SIZE]).unwrap();
+        }
+        connection.send_first(STOP, &[]).unwrap();
+        connection.send(DISCONNECT_RESPONSE, &[]).unwrap();
+        assert!(connection.outbox.is_full());
+        go.send(()).unwrap();
+        let mut fds = [poll_fd(connection.stream.as_raw_fd(), libc::POLLIN)];
+        poll_all(&mut fds, Duration::from_secs(5)).unwrap();
+        assert_eq!(fds[0].revents, libc::POLLIN);
+        let brief = Duration::from_millis(50);
+        assert!(!connection.poll(brief, Wait::default()).unwrap());
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !connection.outbox.is_empty() {
+            assert!(Instant::now() < deadline);
+            connection
+                .poll(Duration::from_secs(1), Wait::writable(deadline))
+                .unwrap();
+            connection.flush().unwrap();
+        }
+        assert!(connection.outbox.blocked.is_none());
+        assert!(connection.poll(brief, Wait::default()).unwrap());
+        let mut wanted: Vec<_> = (100..=started).collect();
+        wanted.extend([STOP, started + 1, started + 2]);
+        assert_eq!(reader.join().unwrap(), wanted);
+    }
+
+    #[test]
+    fn a_client_that_never_reads_is_closed() {
+        let mut config = noise_config();
+        config.write_timeout = Duration::from_millis(500);
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let (addr, clients) = start_counted(config);
+        let mut client = NoiseClient::connect(addr);
+        client.limit_receive_buffer();
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        let started = Instant::now();
+        thread::spawn(
+            move || {
+                while client.try_send(DEVICE_INFO_REQUEST as u16, &[]).is_ok() {}
+            },
+        );
+        wait_for_free_slots(&clients);
+        assert!(started.elapsed() >= Duration::from_millis(500));
     }
 }

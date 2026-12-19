@@ -189,6 +189,7 @@ if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
 	chmod 0600 "$keys"
 	take "$DATA/techo5-linux/dropbear/dropbear_ed25519_host_key" "$NEWROOT/etc/dropbear/dropbear_ed25519_host_key" 0600
 	take "$DATA/techo5-linux/wlan-mac" "$NEWROOT/etc/opendot/wlan-mac" 0644
+	[ -L "$DATA/opendot" ] || take "$DATA/opendot/api.key" "$NEWROOT/etc/opendot/api.key" 0600
 	umount "$DATA" || fail "userdata did not unmount"
 else
 	log "userdata did not mount read-only; using the image's own settings"

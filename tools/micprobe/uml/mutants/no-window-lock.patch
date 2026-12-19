@@ -1,0 +1,18 @@
+The driver does not hold the lock over the status read and clear.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -170,12 +170,10 @@
+ 
+ static void amzncpld_irq_window_begin(struct amzncpld_data *data)
+ {
+-	mutex_lock(&data->irq_window_lock);
+ }
+ 
+ static void amzncpld_irq_window_end(struct amzncpld_data *data)
+ {
+-	mutex_unlock(&data->irq_window_lock);
+ }
+ #else
+ static inline void amzncpld_irq_window_init(struct amzncpld_data *data) { }
