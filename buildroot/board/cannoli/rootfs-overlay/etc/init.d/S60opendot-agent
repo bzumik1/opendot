@@ -1,0 +1,86 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+SUPERVISE=${OPENDOT_SUPERVISE:-/usr/sbin/opendot-agent-supervise}
+LOCKFILE=${OPENDOT_LOCKFILE:-/run/opendot-agent.lock}
+
+lock() {
+	exec 9> "$LOCKFILE"
+	tries=0
+	until flock -n 9; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 300 ]; then
+			echo "opendot-agent: another start or stop holds $LOCKFILE" >&2
+			exit 1
+		fi
+		sleep 0.1
+	done
+}
+
+running() {
+	"$SUPERVISE" status
+}
+
+start() {
+	printf "Starting opendot-agent: "
+	running
+	case $? in
+	0)
+		echo "already running"
+		return 0
+		;;
+	3)
+		echo "FAIL (still stopping)"
+		return 1
+		;;
+	esac
+	("$SUPERVISE" 2>&1 | logger -t opendot-agent -p daemon.info) < /dev/null > /dev/null 2>&1 9>&- &
+	tries=0
+	until running || [ "$tries" -ge 60 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	if running; then
+		echo "OK"
+	else
+		echo "FAIL"
+		return 1
+	fi
+}
+
+stop() {
+	printf "Stopping opendot-agent: "
+	if ! "$SUPERVISE" stop; then
+		echo "FAIL"
+		return 1
+	fi
+	echo "OK"
+}
+
+check() {
+	printf "Checking opendot-agent: "
+	tries=0
+	until mode=$("$SUPERVISE" ready); do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 50 ]; then
+			echo "FAIL (no agent is serving; see /var/log/messages)"
+			return 1
+		fi
+		sleep 0.1
+	done
+	case "$mode" in
+	encrypted) echo "OK, encrypted on the network" ;;
+	*)
+		echo "OK, without a key on loopback only"
+		[ "${1:-}" != encrypted ]
+		;;
+	esac
+}
+
+case "$1" in
+start) lock; start ;;
+stop) lock; stop ;;
+restart | reload) lock; stop && start ;;
+check) check "${2:-}" ;;
+*) echo "Usage: $0 {start|stop|restart|reload|check [encrypted]}"; exit 1 ;;
+esac

@@ -1,3 +1,6 @@
+#[cfg(not(test))]
+#[macro_use]
+mod log;
 #[cfg(feature = "announce")]
 mod announce;
 mod api;
@@ -5,6 +8,7 @@ mod api;
 mod console;
 #[cfg(feature = "announce")]
 mod http_source;
+mod mdns;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -14,6 +18,7 @@ mod panel;
 mod pcm;
 mod proto;
 mod sensors;
+mod stop;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
@@ -29,9 +34,12 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic] [--sensors SYSFS]";
+const MDNS_RETRY: Duration = Duration::from_secs(30);
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]\n                            [--mdns IFACE [--mdns-listen ADDR]] [--voice synthetic] [--sensors SYSFS]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -134,12 +142,15 @@ fn ignore(input: &mut dyn BufRead) {
 }
 
 fn serve(args: &[OsString]) -> Result<(), String> {
+    let signals = stop::Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
     let mut interface = None;
     let mut mac = None;
     let mut key_file = None;
     let mut voice = None;
+    let mut mdns_interface = None;
+    let mut mdns_listen = None;
     let mut sensors = None;
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
@@ -170,6 +181,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                     panel::PROFILES
                 ))?);
             }
+            "--mdns" => mdns_interface = Some(value),
+            "--mdns-listen" => mdns_listen = Some(value),
             #[cfg(feature = "simulated-output")]
             "--output" if value == "simulated" => {
                 output = Some(Arc::new(output::Output::default()));
@@ -186,6 +199,28 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let listen: SocketAddr = listen
         .parse()
         .map_err(|_| format!("invalid listen address {listen:?}"))?;
+    let mdns_listen = match (&mdns_interface, mdns_listen) {
+        (None, Some(_)) => return Err("--mdns-listen needs --mdns".into()),
+        (None, None) => None,
+        (Some(_), text) => {
+            let text = text.unwrap_or_else(|| mdns::DEFAULT_LISTEN.into());
+            let addr: SocketAddr = text
+                .parse()
+                .map_err(|_| format!("invalid mDNS listen address {text:?}"))?;
+            if key_file.is_none() {
+                return Err(
+                    "--mdns advertises the API on the network and needs --encryption-key-file"
+                        .into(),
+                );
+            }
+            if listen.ip().is_loopback() && !addr.ip().is_loopback() {
+                return Err(format!(
+                    "--mdns would advertise {listen}, which only this host can reach"
+                ));
+            }
+            Some(addr)
+        }
+    };
     let mac = match (mac, interface) {
         (Some(_), Some(_)) => return Err("use --interface or --mac, not both".into()),
         (Some(text), None) => api::Mac::parse(&text).ok_or(format!("invalid MAC {text:?}"))?,
@@ -208,6 +243,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
     };
     let (voice, console) = voice.map(|(source, _)| source).unzip();
+    let stopping = voice.clone();
     config.voice = voice;
     #[cfg(feature = "simulated-output")]
     {
@@ -234,10 +270,39 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         "plaintext"
     };
     let server = api::Server::bind(listen, config)?;
+    signals
+        .watch(stopping)
+        .map_err(|e| format!("cannot wait for signals: {e}"))?;
+    let bound = server.local_addr().map_err(|e| e.to_string())?;
+    if let (Some(interface), Some(addr)) = (mdns_interface, mdns_listen) {
+        let advert = mdns::Advert::new(&identity, bound.port());
+        eprintln!(
+            "advertising {} over mDNS on {interface} ({addr})",
+            advert.instance()
+        );
+        thread::Builder::new()
+            .name("mdns".into())
+            .spawn(move || {
+                loop {
+                    let watched = interface.clone();
+                    match mdns::Responder::bind(
+                        addr,
+                        advert.clone(),
+                        Box::new(move || mdns::interface_network(&watched)),
+                    ) {
+                        Ok(responder) => responder.run(),
+                        Err(e) => {
+                            eprintln!("mDNS: {e}; trying again in 30 s");
+                            thread::sleep(MDNS_RETRY);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the mDNS thread: {e}"))?;
+    }
     eprintln!(
-        "serving the ESPHome native API as {} on {} with {mode}",
-        identity.name,
-        server.local_addr().map_err(|e| e.to_string())?
+        "serving the ESPHome native API as {} on {bound} with {mode}",
+        identity.name
     );
     #[cfg(feature = "simulated-peripherals")]
     let console = match (console, panel) {
@@ -253,7 +318,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         None => console,
     };
     if let Some(console) = console {
-        std::thread::Builder::new()
+        thread::Builder::new()
             .name("voice".into())
             .spawn(move || console(&mut io::stdin().lock()))
             .map_err(|e| format!("cannot start the voice console: {e}"))?;
@@ -302,6 +367,25 @@ mod tests {
         );
         assert_eq!(json_number(Some(0)), "0");
     }
+    #[test]
+    fn mdns_needs_a_key_and_a_reachable_api() {
+        let run = |args: &[&str]| {
+            let mut all: Vec<OsString> = vec!["--mac".into(), "02:00:00:00:00:01".into()];
+            all.extend(args.iter().map(OsString::from));
+            serve(&all).unwrap_err()
+        };
+        assert!(run(&["--mdns-listen", "127.0.0.1:5353"]).contains("needs --mdns"));
+        assert!(run(&["--mdns", "wlan0"]).contains("needs --encryption-key-file"));
+        assert!(
+            run(&["--mdns", "wlan0", "--encryption-key-file", "/nonexistent"])
+                .contains("only this host can reach")
+        );
+        assert!(
+            run(&["--mdns", "wlan0", "--mdns-listen", "nowhere"])
+                .contains("invalid mDNS listen address")
+        );
+    }
+
     #[test]
     fn invalid_input() {
         assert_eq!(memory_kib("MemTotal: 100 MB", "MemTotal"), None);

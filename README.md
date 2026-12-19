@@ -16,7 +16,12 @@ total and available memory in KiB. Missing Linux procfs metrics appear as
 `opendot-agent serve` speaks the ESPHome native API with a device identity
 and an uptime sensor. It listens on loopback by default and in plaintext only
 there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
-listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
+listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)). In the image,
+`S60opendot-agent` keeps it running: on loopback without a key, and on the LAN
+with Noise and mDNS discovery once a per-device key has been provisioned into
+`userdata`. Wi-Fi setup from Home Assistant over Bluetooth (Improv) is only a
+design so far ([docs/improv-ble.md](docs/improv-ble.md)).
+
 `--voice synthetic` adds an opt-in Assist satellite that streams generated test
 audio and opens no microphone or speaker
 ([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
@@ -24,7 +29,8 @@ by default feeds it from the microphone pipeline with simulated frames
 ([docs/voice-input.md](docs/voice-input.md)), and another adds simulated buttons,
 mute switch, LED ring and output volume ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third
 plays Home Assistant's announcements to a software output that makes no sound
-([docs/announcements.md](docs/announcements.md)).
+([docs/announcements.md](docs/announcements.md)). The service never turns any of
+them on.
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 

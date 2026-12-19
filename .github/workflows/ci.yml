@@ -16,6 +16,10 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      - name: Agent service and key tool
+        run: |
+          sh tools/test-agent-service.sh
+          sh tools/test-agent-init.sh
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -48,6 +52,7 @@ jobs:
           pip install aioesphomeapi==46.35.1
           python -I tools/ha-api-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }} --expect-uptime
           python -I tools/ha-voice-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
+          python -I tools/ha-stop-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
   home-assistant-api:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -60,8 +65,12 @@ jobs:
           python-version: "3.13"
       - run: |
           cargo build --locked
+          python -I tools/check_run_test.py
           pip install aioesphomeapi==46.35.1
           python -I tools/ha-api-check.py target/debug/opendot-agent --expect-uptime
           python -I tools/ha-voice-check.py target/debug/opendot-agent
+          python -I tools/ha-stop-check.py target/debug/opendot-agent
           pip install aioesphomeapi==46.30.0
           python -I tools/ha-voice-check.py target/debug/opendot-agent
+      - name: Network changes in a private network namespace
+        run: sudo unshare --net python3 -I tools/sim-network-change.py target/debug/opendot-agent

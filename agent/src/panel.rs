@@ -568,6 +568,10 @@ mod tests {
         fn send(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
             Ok(())
         }
+
+        fn send_first(&mut self, _: u32, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     fn panel(name: &str) -> Panel {

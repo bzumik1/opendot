@@ -7,6 +7,7 @@ use crate::{
     voice::{self, Outlet, Voice, Wait},
 };
 use std::{
+    collections::VecDeque,
     fmt, fs,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -28,8 +29,9 @@ const API_VERSION_MAJOR: u64 = 1;
 const API_VERSION_MINOR: u64 = 12;
 const MANUFACTURER: &str = "OpenDot";
 const MODEL: &str = "Echo Dot (5th Gen)";
-const PROJECT_NAME: &str = "opendot.agent";
+pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
+const MAX_WAITING_BYTES: usize = 4096;
 
 const HELLO_REQUEST: u32 = 1;
 const HELLO_RESPONSE: u32 = 2;
@@ -133,6 +135,7 @@ pub struct Config {
     pub idle_timeout: Duration,
     pub hello_timeout: Duration,
     pub handshake_timeout: Duration,
+    pub write_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
@@ -152,6 +155,7 @@ impl Config {
             idle_timeout: Duration::from_secs(90),
             hello_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(10),
             encryption: None,
             voice: None,
             sensors: None,
@@ -202,6 +206,14 @@ impl Server {
                     continue;
                 }
             };
+            if self
+                .config
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.closing().is_some())
+            {
+                continue;
+            }
             let accepted = Instant::now();
             let Some(slot) = ClientSlot::acquire(&self.clients) else {
                 eprintln!("{peer}: rejected, {MAX_CLIENTS} clients already connected");
@@ -256,11 +268,35 @@ enum Flow {
     Close(&'static str),
 }
 
+#[derive(Default)]
+struct Outbox {
+    started: Vec<u8>,
+    started_stop: bool,
+    waiting: VecDeque<(u32, Vec<u8>)>,
+    blocked: Option<Instant>,
+}
+
+impl Outbox {
+    fn is_empty(&self) -> bool {
+        self.started.is_empty() && self.waiting.is_empty()
+    }
+
+    fn holds_stop(&self) -> bool {
+        (self.started_stop && !self.started.is_empty())
+            || self.waiting.iter().any(|(k, p)| voice::is_stop(*k, p))
+    }
+
+    fn is_full(&self) -> bool {
+        self.waiting.iter().map(|(_, p)| p.len() + 4).sum::<usize>() > MAX_WAITING_BYTES
+    }
+}
+
 struct Connection<'a> {
-    stream: TcpStream,
     voice: Option<voice::Link<'a>>,
     #[cfg(feature = "simulated-output")]
     output: Option<output::Link<'a>>,
+    stream: TcpStream,
+    outbox: Outbox,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -276,10 +312,11 @@ struct Connection<'a> {
 impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
-            stream,
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
+            stream,
+            outbox: Outbox::default(),
             config,
             noise: config
                 .encryption
@@ -297,9 +334,21 @@ impl<'a> Connection<'a> {
     }
 
     fn run(mut self) -> io::Result<&'static str> {
+        let result = self.serve();
+        if let Some(link) = &self.voice {
+            link.voice.leave(
+                link.id,
+                self.outbox.holds_stop(),
+                unacknowledged(&self.stream),
+            );
+        }
+        result
+    }
+
+    fn serve(&mut self) -> io::Result<&'static str> {
         self.stream.set_nodelay(true)?;
         self.stream
-            .set_write_timeout(Some(Duration::from_secs(10)))?;
+            .set_write_timeout(Some(self.config.write_timeout))?;
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
@@ -355,10 +404,32 @@ impl<'a> Connection<'a> {
             }
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
             let mut step = match voice {
-                Some((voice, id)) => voice.step(id, &mut self)?,
+                Some((voice, id)) => voice.step(id, self)?,
                 None => Wait::default(),
             };
             step.writable |= self.report_output()?;
+            self.flush()?;
+            if let Some((voice, id)) = voice
+                && let Some(deadline) = voice.closing()
+            {
+                if voice.is_done(id) && self.outbox.is_empty() {
+                    return Ok("the agent stops");
+                }
+                if Instant::now() >= deadline {
+                    return Ok("the agent stops without waiting longer");
+                }
+                step = step.or(Wait::until(deadline));
+            }
+            if let Some(blocked) = self.outbox.blocked {
+                let deadline = blocked + self.config.write_timeout;
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the client takes no data",
+                    ));
+                }
+                step = step.or(Wait::writable(deadline));
+            }
             if let Some(until) = step.until {
                 wait = wait.min(until.saturating_duration_since(Instant::now()));
             }
@@ -431,11 +502,13 @@ impl<'a> Connection<'a> {
     }
 
     fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
-        let events = if step.writable {
-            libc::POLLIN | libc::POLLOUT
-        } else {
-            libc::POLLIN
-        };
+        let mut events = 0;
+        if !self.outbox.is_full() {
+            events |= libc::POLLIN;
+        }
+        if step.writable {
+            events |= libc::POLLOUT;
+        }
         let mut fds = vec![poll_fd(self.stream.as_raw_fd(), events)];
         fds.extend(
             self.wakes()
@@ -554,17 +627,53 @@ impl<'a> Connection<'a> {
         self.send(SENSOR_STATE_RESPONSE, &state)
     }
 
+    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
+        match &mut self.noise {
+            None => Ok(encode_frame(kind, payload)),
+            Some(session) => session.seal(kind, payload),
+        }
+    }
+
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
-        let bytes = match &mut self.noise {
-            None => encode_frame(kind, payload),
-            Some(session) => session.seal(kind, payload)?,
-        };
-        self.stream.write_all(&bytes)
+        if self.voice.is_none() {
+            let bytes = self.seal(kind, payload)?;
+            return self.stream.write_all(&bytes);
+        }
+        self.outbox.waiting.push_back((kind, payload.to_vec()));
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            if self.outbox.started.is_empty() {
+                let Some((kind, payload)) = self.outbox.waiting.pop_front() else {
+                    self.outbox.blocked = None;
+                    return Ok(());
+                };
+                self.outbox.started_stop = voice::is_stop(kind, &payload);
+                self.outbox.started = self.seal(kind, &payload)?;
+            }
+            match send_now(&self.stream, &self.outbox.started) {
+                Ok(sent) => {
+                    self.outbox.started.drain(..sent);
+                    self.outbox.blocked = None;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.outbox.blocked.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
 impl Outlet for Connection<'_> {
     fn writable(&self) -> io::Result<bool> {
+        if !self.outbox.is_empty() {
+            return Ok(false);
+        }
         let mut fds = [poll_fd(self.stream.as_raw_fd(), libc::POLLOUT)];
         poll_all(&mut fds, Duration::ZERO)?;
         Ok(fds[0].revents != 0)
@@ -573,6 +682,24 @@ impl Outlet for Connection<'_> {
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
         Connection::send(self, kind, payload)
     }
+
+    fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        self.outbox.waiting.push_front((kind, payload.to_vec()));
+        self.flush()
+    }
+}
+
+fn send_now(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            flags,
+        )
+    };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
 fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
@@ -583,7 +710,7 @@ fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
     }
 }
 
-fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+pub fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     let wait = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
     if ready >= 0 {
@@ -595,6 +722,12 @@ fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
     }
     fds.iter_mut().for_each(|fd| fd.revents = 0);
     Ok(())
+}
+
+fn unacknowledged(stream: &TcpStream) -> bool {
+    let mut bytes: libc::c_int = 0;
+    let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    result != 0 || bytes != 0
 }
 
 fn limit_send_buffer(stream: &TcpStream) -> io::Result<()> {
@@ -761,7 +894,7 @@ pub(crate) mod tests {
         start_counted(config).0
     }
 
-    fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
+    pub(crate) fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
         let clients = Arc::clone(&server.clients);
@@ -769,11 +902,22 @@ pub(crate) mod tests {
         (addr, clients)
     }
 
-    fn wait_for_free_slots(clients: &AtomicUsize) {
+    pub(crate) fn wait_for_free_slots(clients: &AtomicUsize) {
+        settle(clients, 0);
+    }
+
+    fn settle(clients: &AtomicUsize, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while clients.load(Ordering::SeqCst) != 0 {
-            assert!(Instant::now() < deadline, "client slots are still held");
-            thread::sleep(Duration::from_millis(1));
+        loop {
+            let held = clients.load(Ordering::SeqCst);
+            if held == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server still holds {held} client slots after 5 s, expected {expected}"
+            );
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -949,6 +1093,15 @@ pub(crate) mod tests {
             assert_eq!(result, 0);
         }
 
+        pub(crate) fn is_quiet(&self, time: Duration) -> bool {
+            self.stream.set_read_timeout(Some(time)).unwrap();
+            let result = self.stream.peek(&mut [0]);
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            result.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+        }
+
         fn frame(&mut self) -> Option<Vec<u8>> {
             let mut chunk = [0u8; 512];
             loop {
@@ -1078,9 +1231,11 @@ pub(crate) mod tests {
         client.send(DISCONNECT_REQUEST as u16, &[]);
         client.expect(DISCONNECT_RESPONSE);
         assert!(client.frame().is_none());
+        wait_for_free_slots(&slots);
 
         let mut client = NoiseClient::connect(addr);
         client.session();
+        assert_eq!(slots.load(Ordering::SeqCst), 1);
         drop(client);
         wait_for_free_slots(&slots);
 
@@ -1100,6 +1255,7 @@ pub(crate) mod tests {
         assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
         let mut extra = NoiseClient::connect(addr);
         assert!(extra.frame().is_none());
+        settle(&slots, MAX_CLIENTS);
         for client in &mut clients {
             client.send(PING_REQUEST as u16, &[]);
             client.expect(PING_RESPONSE);
@@ -1169,7 +1325,7 @@ pub(crate) mod tests {
         let mut config = noise_config();
         config.hello_timeout = Duration::from_secs(10);
         config.handshake_timeout = Duration::from_millis(300);
-        let addr = start(config);
+        let (addr, slots) = start_counted(config);
 
         let holders: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| {
@@ -1187,11 +1343,113 @@ pub(crate) mod tests {
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 
-        thread::sleep(Duration::from_millis(100));
+        wait_for_free_slots(&slots);
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
         thread::sleep(Duration::from_millis(600));
         client.send(HELLO_REQUEST as u16, &[]);
         client.expect(HELLO_RESPONSE);
+    }
+
+    #[test]
+    fn a_full_socket_keeps_whole_frames_and_lets_the_stop_go_first() {
+        const SIZE: usize = 10_000;
+        const STOP: u32 = 90;
+        let mut config = noise_config();
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut client = NoiseClient::connect(addr);
+            client.limit_receive_buffer();
+            client.handshake(KEY).unwrap();
+            wait.recv().unwrap();
+            client.send(PING_REQUEST as u16, &[]);
+            wait.recv().unwrap();
+            let mut received = Vec::new();
+            loop {
+                let (kind, payload) = client.receive().unwrap();
+                if kind == DISCONNECT_RESPONSE {
+                    return received;
+                }
+                if kind != STOP {
+                    assert_eq!(payload, vec![kind as u8; SIZE]);
+                }
+                received.push(kind);
+            }
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        limit_send_buffer(&stream).unwrap();
+        let mut connection = Connection::new(stream, &config, Instant::now());
+        connection.voice = Some(config.voice.as_deref().unwrap().attach().unwrap());
+        let mut chunk = [0u8; 1024];
+        while !connection.noise.as_ref().unwrap().ready() {
+            let read = connection.stream.read(&mut chunk).unwrap();
+            connection.buffer.extend_from_slice(&chunk[..read]);
+            assert!(connection.next_frame().unwrap().is_none());
+        }
+        let mut started = 100;
+        loop {
+            connection
+                .send(started, &vec![started as u8; SIZE])
+                .unwrap();
+            if !connection.outbox.is_empty() {
+                break;
+            }
+            started += 1;
+            assert!(started < 200);
+        }
+        assert!(connection.outbox.started.len() < SIZE);
+        assert!(connection.outbox.waiting.is_empty());
+        assert!(!connection.writable().unwrap());
+        for kind in [started + 1, started + 2] {
+            connection.send(kind, &vec![kind as u8; SIZE]).unwrap();
+        }
+        connection.send_first(STOP, &[]).unwrap();
+        connection.send(DISCONNECT_RESPONSE, &[]).unwrap();
+        assert!(connection.outbox.is_full());
+        go.send(()).unwrap();
+        let mut fds = [poll_fd(connection.stream.as_raw_fd(), libc::POLLIN)];
+        poll_all(&mut fds, Duration::from_secs(5)).unwrap();
+        assert_eq!(fds[0].revents, libc::POLLIN);
+        let brief = Duration::from_millis(50);
+        assert!(!connection.poll(brief, Wait::default()).unwrap());
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !connection.outbox.is_empty() {
+            assert!(Instant::now() < deadline);
+            connection
+                .poll(Duration::from_secs(1), Wait::writable(deadline))
+                .unwrap();
+            connection.flush().unwrap();
+        }
+        assert!(connection.outbox.blocked.is_none());
+        assert!(connection.poll(brief, Wait::default()).unwrap());
+        let mut wanted: Vec<_> = (100..=started).collect();
+        wanted.extend([STOP, started + 1, started + 2]);
+        assert_eq!(reader.join().unwrap(), wanted);
+    }
+
+    #[test]
+    fn a_client_that_never_reads_is_closed() {
+        let mut config = noise_config();
+        config.write_timeout = Duration::from_millis(500);
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let (addr, clients) = start_counted(config);
+        let mut client = NoiseClient::connect(addr);
+        client.limit_receive_buffer();
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        let started = Instant::now();
+        thread::spawn(
+            move || {
+                while client.try_send(DEVICE_INFO_REQUEST as u16, &[]).is_ok() {}
+            },
+        );
+        wait_for_free_slots(&clients);
+        assert!(started.elapsed() >= Duration::from_millis(500));
     }
 }
