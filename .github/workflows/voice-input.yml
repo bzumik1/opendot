@@ -6,6 +6,9 @@ on:
       - "agent/**"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
+      - "tools/announce*.py"
+      - "buildroot/board/cannoli/post-build.sh"
+      - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
       - "Cargo.*"
@@ -17,6 +20,9 @@ on:
       - "agent/**"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
+      - "tools/announce*.py"
+      - "buildroot/board/cannoli/post-build.sh"
+      - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
       - "Cargo.*"
@@ -49,6 +55,11 @@ jobs:
         run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
       - name: Whole chain, real time
         run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part real-time
+      - name: Every function at once and the stop of the service
+        run: |
+          cargo build --locked -p opendot-agent --target-dir target/default
+          cargo build --locked -p opendot-agent --target-dir target/all --all-features
+          python -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
       - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
         run: |
           pip install aioesphomeapi==46.30.0

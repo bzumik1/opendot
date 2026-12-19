@@ -49,6 +49,8 @@ The voice input has priority, so that the agent never plays into a listening mic
 - while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`);
 - once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
 
+When the agent stops (SIGTERM or SIGINT, [voice-satellite.md](voice-satellite.md#stopping-the-agent)), the running announcement ends first (`stopped`) and every later one is refused (`the agent is stopping`). Otherwise an announcement would go on, or a new one start, for up to 2.75 s while the agent waits for the client to end the run. The agent does not wait for the player's thread before it exits: the software output loses nothing by it, but a real output will need that wait.
+
 Announcements never start a run, and the answer of a run is not played by itself: the satellite does not advertise `SPEAKER` or `ANNOUNCE` ([voice-satellite.md](voice-satellite.md)).
 
 ## Formats and Home Assistant's own conversions
@@ -108,6 +110,20 @@ It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks N
 - the voice input: interruption, refusal, the STT stream unchanged and a single voice client;
 - a reconnection in the middle without a lost sample, and no URL, path, token or key in the log.
 
+### Everything at once
+
+```sh
+cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
+cargo build --locked -p opendot-agent --all-features
+python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build ./default-agent
+```
+
+The other checks cover one function each. This one runs one agent with the voice input, buttons, mute and ring, output volume, announcements, sensors and mDNS together, with the source `synthetic` and with the simulated microphone array, over files and loopback only. It needs aioesphomeapi; `--runner qemu-aarch64` runs an ARM build. It checks:
+- nothing turns itself on: with the options of the service both builds offer the uptime sensor only, each option turns on only its own function, the default build refuses the gated options, and the supervisor and the image build pass no such option or feature;
+- an agent with everything on starts no run, fetches nothing and plays nothing until it is asked;
+- an announcement while a button changes the volume and the sensors change; a run that takes over from it; an announcement refused during the run; the mute switch; an announcement while muted;
+- SIGTERM when idle, SIGTERM and SIGINT then SIGTERM during an announcement, SIGTERM during a run, and SIGTERM while a run waits for its answer and an announcement plays: status 0 within 1.5 s, one abort at most, no sample, frame or request afterwards, and the ring released.
+
 ### Home Assistant itself
 
 ```sh
@@ -129,6 +145,10 @@ The script calls Home Assistant's own actions and compares its entity and the ca
 | `announce-check.py --runs 10`, release build, without it | PASS, 239 checks |
 | `ha-core-check.sh … announcements` | PASS, 158 checks, twice |
 | `ha-core-check.sh … synthetic`, the same agent | PASS, 169 checks |
+| `ha-combined-check.py`, debug and release build, and release aarch64 under QEMU | PASS, 174 checks each |
+| the same on an agent that stops only the voice | fails twice of two: an announcement is accepted while the agent stops |
+
+The rows with `ha-core-check.sh` are from before the announcements were joined with the sensors and the service; that combination has not run against Home Assistant itself.
 
 In the release run volume changes were exact again after 20.0 ms and mute at once, both starting with the next captured samples; the output kept real time (1.000), resident memory stayed at 2.8 MiB, and stop was reported after 3 ms. Times in milliseconds, median [range] of 10:
 
