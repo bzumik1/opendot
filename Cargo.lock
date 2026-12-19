@@ -407,6 +407,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendot-peripherals"
+version = "0.1.0"
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

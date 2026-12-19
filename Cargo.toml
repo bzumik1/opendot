@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "voice-input"]
+members = ["agent", "peripherals", "voice-input"]
 exclude = ["tools/micprobe"]
 resolver = "3"
 

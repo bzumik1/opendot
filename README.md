@@ -25,6 +25,10 @@ by default feeds it from the microphone pipeline with simulated frames
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 
+`opendot-peripherals` reads the LED ring, buttons, light sensor and CPU
+temperature and simulates the ring states. It writes nothing to the hardware
+([docs/peripherals.md](docs/peripherals.md)).
+
 ## Development
 
 Use a current stable Rust toolchain with rustup.
