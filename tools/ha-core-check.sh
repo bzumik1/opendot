@@ -7,10 +7,11 @@ source=${2:-synthetic}
 case $source in
 synthetic) check=ha-core-check.py ;;
 simulated-ul9 | simulated-ul9:stepped) check=ha-core-input-check.py ;;
+simulated-lp5036 | simulated-is31fl3246) check=ha-core-output-check.py ;;
 *) check= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt 2 ] || [ ! -f "$1" ] || [ -z "$check" ]; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|simulated-ul9|simulated-ul9:stepped]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246]" >&2
 	exit 2
 fi
 [ "$source" = synthetic ] && set -- "$1" || set -- "$1" --source "$source"

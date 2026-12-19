@@ -109,12 +109,13 @@ def free_port():
 class Agent:
     log = []
     source = "synthetic"
+    options = ()
 
     def __init__(self, binary, port, key_file):
         self.lines = []
         self.process = check_run.Process(
             [binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC,
-             "--encryption-key-file", key_file, "--voice", self.source],
+             "--encryption-key-file", key_file, "--voice", self.source, *self.options],
             self.heard,
             stdin=subprocess.PIPE,
         )
@@ -495,7 +496,8 @@ def run(binary, scenario=scenario):
     loop = runner.create_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(main(binary, *prepared, scenario))
+        with check_run.plain_exit():
+            loop.run_until_complete(main(binary, *prepared, scenario))
     finally:
         check_run.stop_all()
     check_run.finish(f"PASS: {checks} checks")

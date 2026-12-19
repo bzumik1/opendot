@@ -49,7 +49,7 @@ async def wait_listening(agent, mode, since):
             await asyncio.sleep(0.005)
     line = "".join(AGENT_LOG[since : since + 1])
     if "serving" not in line:
-        raise SystemExit(f"agent did not start: {line!r}")
+        raise SystemExit("FAIL: the agent did not start, its first line does not say that it serves")
     check(line.rstrip().endswith(f"with {mode}"), f"agent serves with {mode}")
 
 

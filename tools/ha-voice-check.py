@@ -45,8 +45,8 @@ def synthetic(frames):
 
 
 class Agent:
-    def __init__(self, binary, port, key_file, source="synthetic"):
-        extra = ["--voice", source] if source else []
+    def __init__(self, binary, port, key_file, source="synthetic", options=()):
+        extra = [*(["--voice", source] if source else []), *options]
         self.lines = asyncio.Queue()
         self.loop = asyncio.get_running_loop()
         self.process = check_run.Process(
