@@ -504,11 +504,14 @@ mkimage "$real; fdtput -t s \"\$fit\" /configurations default cannoli-hvt"
 refused "the default is moved after signing, where every signature still verifies" "the signed FIT does not fit the profile" profile "$in" "$o"
 mkimage "$real; head -c $LIMIT /dev/zero >>\"\$fit\""
 refused "the signed file is padded over the limit" "over the $LIMIT B" profile "$in" "$o"
+script='$(sed "s/.*) //" "/proc/$PPID/stat" | cut -d" " -f2)'
 for s in HUP:129 INT:130 TERM:143; do
-	mkimage "$real; kill -${s%:*} \$PPID"
-	refused "SIG${s%:*} while mkimage runs" "" profile "$in" "$o"
-	profile "$in" "$o" >"$log" 2>&1 && got=0 || got=$?
-	is "SIG${s%:*} gives exit status ${s#*:}" "${s#*:}" "$got"
+	for target in "the helper:\$PPID" "the script:$script"; do
+		mkimage "$real; kill -${s%:*} ${target#*:}"
+		refused "SIG${s%:*} to ${target%%:*} while mkimage runs" "" profile "$in" "$o"
+		profile "$in" "$o" >"$log" 2>&1 && got=0 || got=$?
+		is "SIG${s%:*} to ${target%%:*} gives exit status ${s#*:}" "${s#*:}" "$got"
+	done
 done
 bin=$tools
 
