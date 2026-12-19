@@ -20,6 +20,9 @@ mod nand;
 mod net;
 #[path = "guest/resets.rs"]
 mod resets;
+#[path = "../../src/scrub.rs"]
+#[allow(dead_code)]
+mod scrub;
 #[path = "guest/spec.rs"]
 mod spec;
 #[path = "../../../out/ubi-lab/transfer/supervision.rs"]
@@ -113,7 +116,7 @@ fn run() {
     let only = wanted();
     let skip = |name: &str| match &only {
         Some(list) => !list.iter().any(|w| w == name),
-        None => name == groups::ONLY_BY_NAME,
+        None => groups::ONLY_BY_NAME.contains(&name),
     };
     if !resets::resuming() {
         println!(
