@@ -105,7 +105,45 @@ Home Assistant keys a config entry on the MAC address, so the identity comes fro
 
 **A light count of 0 is sent as 0.** Two passive snapshots of the bench Echo (6.12.120, 2026-12-19, 12.78 s apart) had both channels at 0 with `calibscale` 256 and 0.721 s, and the CPU zone at 33120 and 32984. That shows the files can be read, not that the sensor reacts to light: 0 can be darkness, the cover, or a sensor that measures nothing, and the agent cannot tell them apart.
 
-`tools/ha-sensors-check.py AGENT` runs this against aioesphomeapi on a synthetic sysfs with the bench values: the metadata, repeated reading, invalid and limit values, removal and return under other numbers, both reads hanging during a paced voice run, going stale, recovery, an agent restart under `ReconnectLogic` with a sensor missing, and a new session. Nothing of it has run on an Echo or with a Home Assistant Core.
+`tools/ha-sensors-check.py AGENT` runs this against aioesphomeapi on a synthetic sysfs with the bench values: the metadata, repeated reading, invalid and limit values, removal and return under other numbers, both reads hanging during a paced voice run, going stale, recovery, an agent restart under `ReconnectLogic` with a sensor missing, and a new session.
+
+#### With a real Home Assistant Core
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --target x86_64-unknown-linux-gnu
+tools/ha-core-sensors-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent [SNAPSHOT_DIR]
+```
+
+The script runs `tools/ha-core-sensors-check.py` in the official Home Assistant 2026.12.2 image. It never pulls the image, so the pinned digest has to be there already. Isolation is as in [voice-satellite.md](voice-satellite.md#real-home-assistant-core): an internal network with no way out and no DNS, a read-only root file system, no capabilities, throwaway keys in a `tmpfs`. In addition an empty `tmpfs` covers `/sys`, so nothing in the container can read the host's. It runs at nice 19 on one CPU (the last one, or `CHECK_CPU`), takes about 5 minutes and is not part of CI because the image has 3.7 GB.
+
+`SNAPSHOT_DIR` holds the two raw snapshots of the bench Echo. They are not in the repository; the check finds them by SHA-256, fails if one is missing and replays their `/sys` lines into a temporary directory. Without the argument it uses the same values from `ha-sensors-check.py` and says so.
+
+| Real | Replaced |
+|---|---|
+| Home Assistant Core: start-up, config flow and entries, device and entity registry, state machine | the Echo, its drivers and its sysfs: regular files with the content of the snapshots, then made-up values; a FIFO stands for a read that hangs |
+| the `esphome` integration and aioesphomeapi 46.30.0 over Noise | the network: loopback in one container |
+| the agent's x86-64 debug build as a separate process, with its 10 s, 30 s and 1 s timing | the person: the test calls the config flow in-process |
+
+| Situation | CPU temperature | Light channels 0 and 1 |
+|---|---|---|
+| `--sensors` not given, or dropped later | no entity in the registry or the state machine | the same |
+| snapshots 1 and 2 | 33.12 and 32.984 °C, shown with one decimal | 0 and 0, not "unknown" |
+| -274000 in the zone, then 65535 in channel 0 | unknown | 0 and 0, then unknown and 0 |
+| both devices removed, then back under other numbers | unknown, then the value | the same |
+| one device's read hangs | unknown once the sample is older than 30 s; light goes on | the same the other way round |
+| agent killed | unavailable | unavailable |
+| agent back without a light sensor | the new value | unknown, then the new values once it appears |
+| agent stopped with its connection open | unavailable after about 2 minutes, then only the new value | the same |
+| entry disabled and enabled, Home Assistant restarted | only the new value | the same |
+
+Every change of state is recorded, and distinct values in the three sensors show that none is swapped or repeated from before a reconnect. The registry entries keep their ids, so nothing is duplicated. Home Assistant is restarted as a new process on the same configuration.
+
+- **A stopped agent is noticed late.** Home Assistant finds a silent connection by its own pings, which took about 2 minutes; until then it shows the last value, older than the 30 s the agent allows. The agent cannot change that while it does not run.
+- The state machine has `33.1199989318848` for 33.12, because ESPHome sends a float32. The interface rounds it to the suggested decimals.
+
+Result on 2026-12-19, x86-64 debug build: PASS with the snapshots (76 checks, then 34 after the restart of Home Assistant) and without them (75 and 34). As a control, three agents broken on purpose each failed the check: the channels swapped, 0 sent as missing, and no age limit.
+
+Not covered: an Echo with its drivers and timing, a light sensor that reacts to light, Jakub's Home Assistant, its web interface, mDNS, a network with loss, and voice at the same time (`ha-sensors-check.py` has that, without Home Assistant).
 
 ## Reconnection
 
@@ -142,4 +180,4 @@ Buildroot: `post-build.sh` builds the agent with the build container's Rust (`bu
 
 **Limit: the image build needs crates.io.** `tools/build-image.sh` runs each build in a fresh `docker run --rm` container whose `CARGO_HOME` (`/usr/local/cargo`) starts empty and is discarded afterwards; only the repository and the output directory are mounted. A `cargo fetch` on the host fills the host's `CARGO_HOME`, not the container's, so it does not help. Checked 2026-12-18: the same command in that container with `--network none` fails with `Could not resolve host: index.crates.io`. The first slice had no dependencies and built offline; with this PR the build host must reach crates.io, which the HP Prodesk build host and GitHub Actions do. An offline image build would need the crates vendored or a cache mounted into the container; neither is part of this PR.
 
-The voice satellite is tested with a real Home Assistant Core in a container, the config flow and the entities included ([voice-satellite.md](voice-satellite.md)). Not tested: Jakub's Home Assistant, an Echo (its kernel's `getrandom`, its Wi-Fi), a LAN listener, and handshake cost on the Echo's CPU. One known difference from ESPHome firmware: a plaintext agent closes the connection of an encrypted client without ESPHome's plaintext error frame, so aioesphomeapi reports a closed connection instead of `EncryptionPlaintextAPIError`; the connection fails either way.
+The voice satellite ([voice-satellite.md](voice-satellite.md)) and the [sensors](#with-a-real-home-assistant-core) are tested with a real Home Assistant Core in a container, the config flow and the entities included. Not tested: Jakub's Home Assistant, an Echo (its kernel's `getrandom`, its Wi-Fi), a LAN listener, and handshake cost on the Echo's CPU. One known difference from ESPHome firmware: a plaintext agent closes the connection of an encrypted client without ESPHome's plaintext error frame, so aioesphomeapi reports a closed connection instead of `EncryptionPlaintextAPIError`; the connection fails either way.
