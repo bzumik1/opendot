@@ -123,11 +123,21 @@ fn finds_the_cpu_zone_by_type() {
     assert!(cpu.device.ends_with("thermal_zone1"));
     sysfs.put("class/thermal/thermal_zone1/temp", "-1500");
     assert_eq!(thermal::read(&sysfs.tree()).unwrap().millidegrees, -1500);
-    sysfs.put("class/thermal/thermal_zone1/temp", "warm");
-    assert!(matches!(
-        thermal::read(&sysfs.tree()),
-        Err(Error::Invalid(..))
-    ));
+    for bad in [
+        "warm",
+        "",
+        "33.391",
+        "-274000",
+        "-2147483648",
+        "-20001",
+        "150001",
+    ] {
+        sysfs.put("class/thermal/thermal_zone1/temp", bad);
+        assert!(
+            matches!(thermal::read(&sysfs.tree()), Err(Error::Invalid(..))),
+            "{bad:?}"
+        );
+    }
     sysfs.zone(2, "cpu-thermal", "1");
     assert!(matches!(
         thermal::read(&sysfs.tree()),
