@@ -22,14 +22,56 @@ cd bootctl-ubi/pair
 nice -n 19 cargo --config VENDOR_TOML test --locked --target aarch64-unknown-linux-musl --test guest --no-run
 ```
 
-`lab/build-pair-guest.sh` then makes `out/ubi-lab/root-pair` with `init`, `oracle` and `supervisor`; `lab/run.sh` starts it as before.
+`lab/build-pair-guest.sh` then makes `init`, `oracle` and `supervisor` in the pair profile's own output directory (below), and `lab/run-net.sh` starts it.
 
-## Limit: the guest kernel cannot run a trial
+## The two kernel profiles
 
-`opendot-watchdogd` opens an `AF_INET` datagram socket for its interface ioctls and an `AF_UNIX` datagram socket for the `check` questions of the updater, and the Rust side talks to it over the same Unix socket. The lab kernel is built with `CONFIG_NET` off on purpose (`lab/build-kernel.sh` refuses it and the guest asserts that `/sys/class/net` is empty). Without those sockets the supervisor cannot report alive, and the trial commit is refused with `Refused-Supervisor-NotAlive--` (read from the code and seen in the guest log; the missing sockets are the inferred cause, not a measured one). Every group of the pair guest starts with such a trial, so none can pass on that kernel.
+| | standard (record guest) | pair (supervised trial guest) |
+|---|---|---|
+| kernel config | `lab/kernel.config`, built by `lab/build-kernel.sh` | `lab/kernel.config` without its version line, plus `lab/kernel-net.config`, built by `lab/build-kernel-net.sh` |
+| network | `CONFIG_NET` off, `/sys/class/net` empty | `NET`, `INET` and `UNIX` on, `lo` only |
+| guest | `bootctl-ubi/tests/guest.rs`, `lab/build-guest.sh`, `lab/run.sh` | `bootctl-ubi/pair/tests/guest.rs`, `lab/build-pair-guest.sh`, `lab/run-net.sh` |
+| outputs | `out/ubi-lab/` | `out/ubi-lab-net/` |
 
-A kernel for the integrated updater needs `CONFIG_NET`, `CONFIG_INET` and `CONFIG_UNIX`, a guest check that allows the loopback device, and `lab/build-kernel.sh` without the `NET` refusal. That changes what the lab guarantees about the guest and was not done here; the container and QEMU keep `--network=none` and `-nic none` either way.
+The standard profile is unchanged. The pair profile is opt-in and never writes into `out/ubi-lab/`; it reads the sources and inputs from there (`kernel/tree`, `transfer/`, `pairs/`) and `lab/net-out.sh` refuses an output directory inside it. A pair guest started on a standard kernel stops at its network check.
+
+`opendot-watchdogd` opens an `AF_INET` datagram socket for its interface ioctls and an `AF_UNIX` datagram socket for the `check` questions of the updater, and the Rust side talks to it over the same Unix socket. Without them the supervisor cannot report alive and every trial is refused with `Refused-Supervisor-NotAlive--` (the missing sockets are the inferred cause, not a measured one). That is why the standard kernel cannot run the pair groups.
+
+### What the pair kernel allows
+
+`lab/kernel-net.config` adds `CONFIG_NET=y`, `CONFIG_INET=y` and `CONFIG_UNIX=y`, sets `CONFIG_LOCALVERSION="-ubilab-net"`, and turns off `NETDEVICES`, `IPV6` and `WIRELESS`, which `olddefconfig` would otherwise default to on (`IPV6` and `WIRELESS` did in the resolution described below). The only network device is the loopback device: in 6.12 `drivers/net/loopback.c` is built by `CONFIG_NET` alone, and `NETDEVICES`, with `NET_CORE` and every NIC driver under it, stays off. `lo` is not configured or brought up; the supervisor shim answers the interface ioctls.
+
+`lab/check-net-config.sh DOTCONFIG` enforces this on any resolved `.config`, including one built elsewhere. It requires every line of `kernel.config` (except the version) and of `kernel-net.config`, and fails on any of these set to `y` or `m`: `NETDEVICES`, `NET_CORE`, `ETHERNET`, `NET_VENDOR_*`, `PHYLIB`, `PHYLINK`, `MDIO*`, `WLAN`, `WIRELESS`, `CFG80211`, `MAC80211`, `RFKILL`, `BT`, `NFC`, `CAN`, `WAN`, `ATM`, `HAMRADIO`, `TUN`, `VETH`, `DUMMY`, `IFB`, `MACVLAN`, `MACSEC`, `BONDING`, `WIREGUARD`, `PPP`, `SLIP`, `NETCONSOLE`, `NETPOLL`, `VIRTIO` and `VIRTIO_*`, `USB_SUPPORT`, `USB`, `USB_COMMON`, `USB_GADGET`, `PCI`, `MODULES`, `IPV6`, `NETFILTER`, `BRIDGE`, `VLAN_8021Q`, `PACKET`, `XFRM`, and on any `=m` line. It is a denylist: a NIC driver outside this list cannot be set without `NETDEVICES`, `PCI`, `USB` or `VIRTIO`, which are on it. `lab/test-check-net-config.sh` runs it against good and bad configs.
+
+### Build and run
+
+```sh
+. /workspace/opendot-toolchain/env.sh
+LAB_KERNEL_TREE=/path/to/clean/linux-6.12.120 sh bootctl-ubi/lab/build-kernel-net.sh
+sh bootctl-ubi/lab/build-pair-guest.sh
+sh bootctl-ubi/lab/run-net.sh [groups]
+```
+
+- `build-kernel-net.sh` mounts the source tree read-only (default `out/ubi-lab/kernel/tree`, which `build-kernel.sh` prepares), builds into `out/ubi-lab-net/kernel/out`, runs `check-net-config.sh` on the resolved config before it compiles, requires the tree to carry the current `synthnand.c` and its Makefile line instead of patching it, and refuses to run when that directory already holds an `Image`. `LAB_NET_CONFIG_ONLY=1` stops after the check. The container has `--network=none`.
+- `build-pair-guest.sh` now writes `init`, `oracle` and `supervisor` to `out/ubi-lab-net/root-pair` with its own cargo target directory. `out/ubi-lab/root-pair`, `target-pair` and `build-pair.json` from earlier runs are not touched and are stale.
+- `run-net.sh` takes the `Image` from `out/ubi-lab-net` (or `LAB_NET_IMAGE`), runs `check-net-config.sh` on the `.config` beside it (or `LAB_NET_CONFIG`) and stops if it fails, refuses to overwrite an existing log, and starts QEMU with `--network=none` and `-nic none`, otherwise like `run.sh`. The check proves the config, not that the `Image` was built from it; the guest check below is the run-time backstop.
+
+### What the pair guest requires
+
+At every boot, resumed ones after a power cut included, before any group, `pair/tests/guest/net.rs` requires:
+
+- `/sys/class/net` readable (a missing sysfs fails; the old check counted it as zero interfaces) and its entries exactly `lo`, so an extra interface, another name or none fails;
+- `lo/type` is `772` (`ARPHRD_LOOPBACK`), and a missing or other value fails;
+- `lo` has no `device` link to a bus device, and resolves to `devices/virtual/net/lo`.
+
+`pair/tests/netcheck.rs` runs the check against sysfs fixtures on the host (`cargo test --test netcheck` in `bootctl-ubi/pair`); the guest itself is built with `harness = false`.
 
 ## What was run
 
-The guest builds. In QEMU on the unchanged lab kernel it boots, `check_ordering` passes against the C oracle, and the group `watch` stops at the first trial with the refusal above. No other group, no fault run and no hardware were involved.
+Here, on x86-64 without a kernel build and without QEMU:
+
+- The pair guest builds with `lab/build-pair-guest.sh` into `out/ubi-lab-net/root-pair`; nothing under `out/ubi-lab/` was written.
+- `cargo test --test netcheck` passes its 12 cases; `lab/test-check-net-config.sh` passes its cases; all scripts pass `sh -n`.
+- `lab/build-kernel-net.sh` with `LAB_NET_CONFIG_ONLY=1` resolved the configuration (`allnoconfig`, the fragments, `olddefconfig`) on a clean 6.12.120 source mounted read-only, in a scratch directory, and `check-net-config.sh` accepted it. No kernel was compiled. That tree was not the one with `synthnand`, so the `synthnand` checks of the build step did not run.
+
+Not done: no pair kernel `Image` was built and no pair guest was run, so whether the supervisor then reports alive, whether `lo` appears as the guest expects, and whether any group passes are all unmeasured. The earlier QEMU result on the standard kernel (`check_ordering` passes, group `watch` refused at its first trial) is from before this change and unaffected.

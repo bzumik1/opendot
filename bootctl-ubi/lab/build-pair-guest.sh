@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
-repo=$(cd "$(dirname "$0")/../.." && pwd)
-work=$repo/out/ubi-lab
+. "$(dirname "$0")/net-out.sh"
 root=$work/root-pair
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$work/target-pair"
-[ -s "$work/pairs/approved" ] && [ -s "$work/transfer/ORIGIN" ]
+[ -s "$base/pairs/approved" ] && [ -s "$base/transfer/ORIGIN" ]
+mkdir -p "$work"
 rm -rf "$root"
 mkdir -p "$root/dev" "$root/proc" "$root/sys" "$root/tmp" "$root/inputs"
 cd "$repo/bootctl-ubi/pair"
@@ -17,6 +17,6 @@ aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
 aarch64-linux-gnu-strip "$root/oracle"
 CC=aarch64-linux-gnu-gcc "$repo/tools/build-ota-sim-supervisor.sh" "$root/supervisor" -static
 aarch64-linux-gnu-strip "$root/supervisor"
-cp -r "$work/pairs/approved" "$work/pairs/builds" "$root/inputs/"
+cp -r "$base/pairs/approved" "$base/pairs/builds" "$root/inputs/"
 find "$root" -exec touch -h -d @0 {} +
 sha256sum "$root/init" "$root/oracle" "$root/supervisor"

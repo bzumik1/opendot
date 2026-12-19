@@ -13,6 +13,8 @@ mod faults;
 mod groups;
 #[path = "guest/lab.rs"]
 mod lab;
+#[path = "guest/net.rs"]
+mod net;
 #[path = "../../tests/guest/nand.rs"]
 #[allow(dead_code)]
 mod nand;
@@ -93,6 +95,7 @@ fn wanted() -> Option<Vec<String>> {
 
 fn run() {
     volumes::refuse_everything_but_the_lab().unwrap();
+    net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
     let only = wanted();
     let skip = |name: &str| only.as_ref().is_some_and(|l| !l.iter().any(|w| w == name));
     if !resets::resuming() {
@@ -104,8 +107,7 @@ fn run() {
             "LAB kernel {}",
             fs::read_to_string("/proc/version").unwrap().trim()
         );
-        let network = fs::read_dir("/sys/class/net").map_or(0, Iterator::count);
-        assert_eq!(network, 0, "the guest has a network device");
+        println!("LAB network: lo only");
         lab::check_ordering();
         println!("LAB record ordering matches C");
         for (name, group) in groups::GROUPS {
