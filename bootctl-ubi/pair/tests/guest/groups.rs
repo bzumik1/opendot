@@ -12,7 +12,7 @@ use otactl::approved::{MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
 use otactl::measure::digest;
 
 use crate::lab::{
-    BUILDS, Held, LAYOUT, Outcome, Rig, marker, outage, real, records, running, small, trial,
+    BUILDS, Flash, Held, LAYOUT, Outcome, Rig, marker, outage, real, records, running, small, trial,
 };
 use crate::nand;
 use crate::spec::{Shape, Spec};
@@ -22,7 +22,7 @@ use crate::wire::{Fault, Stage, Wire};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 8] = [
+pub const GROUPS: [Group; 9] = [
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
@@ -31,7 +31,11 @@ pub const GROUPS: [Group; 8] = [
     ("cuts", cuts),
     ("real", both_ways),
     ("points", points),
+    ("rounds", rounds),
 ];
+
+pub const ONLY_BY_NAME: &str = "rounds";
+const INSTALLS: u32 = 50;
 
 pub const TORN: [&str; 4] = ["none", "part", "parity", "full"];
 pub const PAGE: u32 = 4096;
@@ -627,6 +631,152 @@ fn both_ways() -> String {
         }
     }
     format!("installs={installs} trials_confirmed=4")
+}
+
+fn outside_the_records() -> BTreeMap<usize, (u32, u32, u64)> {
+    let mut map = Flash::scan().map;
+    map.retain(|_, (volume, lnum, _)| *volume != nand::CACHE || *lnum >= 2);
+    map
+}
+
+fn bad_blocks() -> u32 {
+    let text = fs::read_to_string("/sys/class/ubi/ubi0/bad_peb_count").unwrap();
+    text.trim().parse().unwrap()
+}
+
+fn rewrite(rig: &mut Rig, new: Package) -> bool {
+    let target = rig.target;
+    let same = rig.old == new;
+    let mut dev = rig.power_on();
+    nand::settle();
+    let before = records()[0].seq;
+    let last = Flash::scan().map.values().map(|v| v.2).max().unwrap();
+    let mut seen = [false; 2];
+    let seq = rig
+        .install_with(&mut dev, &new, Fault::None, &mut |stage| match stage {
+            Stage::Ready => {
+                unmarked_target(target);
+                seen[0] = true;
+            }
+            Stage::Written => {
+                unmarked_target(target);
+                seen[1] = true;
+            }
+            Stage::At(..) => {}
+        })
+        .unwrap();
+    assert_eq!(seen, [true; 2]);
+    assert_eq!(seq, before + 2);
+    drop(dev);
+    outage();
+    let outcome = rig.check(&new);
+    let held = if same { "Old/Old" } else { "New/New" };
+    assert_eq!(outcome.name(), format!("{held}/bootable"));
+    assert!(!outcome.diverged);
+    let map = outside_the_records();
+    for part in Part::ALL {
+        let id = part.id(target);
+        let lebs: Vec<u64> = map.values().filter(|v| v.0 == id).map(|v| v.2).collect();
+        assert_eq!(lebs.len(), part.bytes(&new).div_ceil(LEB) as usize);
+        assert!(
+            lebs.iter().all(|sqnum| *sqnum > last),
+            "{part:?} of slot {target} was not written again"
+        );
+    }
+    rig.old = new;
+    same
+}
+
+fn switch(rig: &mut Rig) {
+    let (from, target) = (rig.target.other(), rig.target);
+    let (previous, next) = (rig.active, rig.old);
+    let trials = || fs::read_to_string(rig.dir.join("trials")).unwrap_or_default();
+    let before = outside_the_records();
+    let tried = trials();
+    let mut dev = rig.power_on();
+    assert_eq!(running(&dev), from);
+    assert_eq!(*dev.running().unwrap().build(), previous.identity);
+    let boot = dev.boot_id();
+    let seq = dev.retained(&boot, target, &next.identity).unwrap();
+    assert_eq!(records()[0].seq, seq);
+    trial(&mut dev, target, seq, &next);
+    drop(dev);
+    outage();
+    let now = trials();
+    let added: Vec<&str> = now.strip_prefix(&tried).unwrap().lines().collect();
+    assert!(
+        added.len() == 1 && added[0].ends_with(" committed yes"),
+        "{added:?}"
+    );
+    assert!(
+        outside_the_records() == before,
+        "a trial wrote outside the records"
+    );
+    let all = records();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], all[1]);
+    assert_eq!((all[0].seq, all[0].active), (seq + 1, target));
+    for (slot, package) in [(from, previous), (target, next)] {
+        assert!(all[0].is_bootable(slot));
+        assert_eq!(
+            all[0].build_id[usize::from(slot.index())],
+            package.identity.system.build_id()
+        );
+    }
+    rig.target = from;
+    rig.active = next;
+    rig.old = previous;
+    rig.freeze();
+    let outcome = rig.check(&previous);
+    assert_eq!(outcome.name(), "Old/Old/bootable");
+    assert!(!outcome.diverged);
+    rig.finish();
+    let dev = rig.power_on();
+    assert_eq!(running(&dev), target);
+    assert_eq!(*dev.running().unwrap().build(), next.identity);
+}
+
+fn rounds() -> String {
+    let [old, new] = ["old", "new"].map(real);
+    assert_ne!(old.identity.system.sha256, new.identity.system.sha256);
+    assert_ne!(old.identity.fit_sha256, new.identity.fit_sha256);
+    let filler = small(7, LEB + PAGE, 5000, Shape::Sparse);
+    let mut rig = Rig::new(old, filler, Slot::B);
+    let bad = bad_blocks();
+    let first = records()[0].seq;
+    let mut installs = [0; 2];
+    let mut rollbacks = 0;
+    let mut identical = 0;
+    let start = Instant::now();
+    for number in 1..=INSTALLS {
+        let package = if rig.active == old { new } else { old };
+        installs[usize::from(rig.target.index())] += 1;
+        identical += u32::from(rewrite(&mut rig, package));
+        switch(&mut rig);
+        assert!(rig.active == package);
+        if number % 2 == 0 {
+            let previous = rig.old;
+            switch(&mut rig);
+            assert!(rig.active == previous);
+            rollbacks += 1;
+        }
+        assert!(!ubi_ro());
+        assert_eq!(bad_blocks(), bad, "a block went bad");
+        println!(
+            "LAB rounds install {number} rollbacks {rollbacks}: runs {} from slot {}, seq {}, {} s",
+            if rig.active == old { "old" } else { "new" },
+            rig.target.other(),
+            records()[0].seq,
+            start.elapsed().as_secs()
+        );
+    }
+    assert_eq!(installs, [INSTALLS / 2; 2]);
+    assert_eq!(rollbacks, INSTALLS / 2);
+    assert_eq!(records()[0].seq - first, 3 * INSTALLS + rollbacks);
+    format!(
+        "installs={INSTALLS} rollbacks={rollbacks} trials_confirmed={} identical_rewrites={identical} bad_blocks={bad}",
+        INSTALLS + rollbacks
+    )
 }
 
 fn points() -> String {

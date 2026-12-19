@@ -97,7 +97,10 @@ fn run() {
     volumes::refuse_everything_but_the_lab().unwrap();
     net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
     let only = wanted();
-    let skip = |name: &str| only.as_ref().is_some_and(|l| !l.iter().any(|w| w == name));
+    let skip = |name: &str| match &only {
+        Some(list) => !list.iter().any(|w| w == name),
+        None => name == groups::ONLY_BY_NAME,
+    };
     if !resets::resuming() {
         println!(
             "LAB groups {}",
