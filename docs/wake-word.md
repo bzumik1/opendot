@@ -150,6 +150,15 @@ With Home Assistant Core 2026.12.2 in a network without a route out, `tools/ha-c
 
 A press right after the word gives the STT no audio, and the next run is whole. There is no such measurement of the old version with Home Assistant. The checks with Home Assistant are not part of CI.
 
+`tools/ha-core-wake-media-check.py` (`wake-media` and `wake-media:stepped` in `tools/ha-core-check.sh`, the same arguments as `wake`; the agent needs `--features announce,simulated-voice-input`) runs the same Home Assistant with the approved proxy and `--output simulated-dl2`, in one agent:
+
+- the word without music starts one run, and the STT audio is located in the synthetic UL9 capture;
+- the word while a 30 s plain media plays starts no wake decision, input, request, STT call or pipeline run, and the word is not heard after `media_stop` either;
+- the next whole word starts a run again with located PCM;
+- a manual start while plain media plays ends the playback with `interrupted by the voice input` before `voice: run N requested` (and before `waits for the playback to release the output`, if the agent logs it), the STT audio matches the capture with no frame before `input: started at frame` (the tap can start later than that command instant, so the check searches the following seconds), and media sent during the run is refused with `output: refused, the voice input is open`.
+
+The check has not been run by the agent that wrote it; it is not part of CI.
+
 ### Memory and speed
 
 | x86-64 host | |
