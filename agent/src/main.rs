@@ -1,10 +1,11 @@
 mod api;
 mod noise;
 mod proto;
+mod voice;
 
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
-const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH]";
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC] [--encryption-key-file PATH] [--voice synthetic]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -51,6 +52,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut interface = None;
     let mut mac = None;
     let mut key_file = None;
+    let mut voice = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -65,6 +67,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
+            "--voice" if value == "synthetic" => {
+                voice = Some(Arc::new(voice::Voice::synthetic()));
+            }
+            "--voice" => return Err(format!("unknown voice source {value:?}: use synthetic")),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -83,6 +89,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(path) = key_file {
         config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
     }
+    config.voice = voice.clone();
     let mode = if config.encryption.is_some() {
         "Noise encryption"
     } else {
@@ -94,6 +101,16 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         identity.name,
         server.local_addr().map_err(|e| e.to_string())?
     );
+    if let Some(voice) = voice {
+        eprintln!(
+            "voice: synthetic source, no microphone; commands on stdin: {}",
+            voice::COMMANDS
+        );
+        std::thread::Builder::new()
+            .name("voice".into())
+            .spawn(move || voice::console(&voice, &mut std::io::stdin().lock()))
+            .map_err(|e| format!("cannot start the voice console: {e}"))?;
+    }
     server.run()
 }
 

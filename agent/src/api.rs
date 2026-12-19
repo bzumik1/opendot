@@ -1,11 +1,13 @@
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
+    voice::{self, Outlet, Voice, Wait},
 };
 use std::{
     fmt, fs,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -126,6 +128,7 @@ pub struct Config {
     pub hello_timeout: Duration,
     pub handshake_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
+    pub voice: Option<Arc<Voice>>,
 }
 
 impl Config {
@@ -139,6 +142,7 @@ impl Config {
             hello_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
             encryption: None,
+            voice: None,
         }
     }
 }
@@ -152,6 +156,9 @@ pub struct Server {
 impl Server {
     pub fn bind(listen: SocketAddr, config: Config) -> Result<Self, String> {
         check_listen(listen, config.encryption.is_some())?;
+        if config.voice.is_some() && config.encryption.is_none() {
+            return Err("refusing --voice without --encryption-key-file".into());
+        }
         let listener =
             TcpListener::bind(listen).map_err(|e| format!("cannot bind {listen}: {e}"))?;
         Ok(Self {
@@ -230,6 +237,7 @@ enum Flow {
 
 struct Connection<'a> {
     stream: TcpStream,
+    voice: Option<voice::Link<'a>>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -244,6 +252,7 @@ impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
             stream,
+            voice: None,
             config,
             noise: config
                 .encryption
@@ -262,6 +271,10 @@ impl<'a> Connection<'a> {
         self.stream.set_nodelay(true)?;
         self.stream
             .set_write_timeout(Some(Duration::from_secs(10)))?;
+        if let Some(voice) = self.config.voice.as_deref() {
+            limit_send_buffer(&self.stream)?;
+            self.voice = Some(voice.attach()?);
+        }
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
@@ -303,8 +316,19 @@ impl<'a> Connection<'a> {
                 }
                 wait = wait.min(due - now);
             }
-            self.stream
-                .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
+            if let Some((voice, id)) = voice {
+                let step = voice.step(id, &mut self)?;
+                if let Some(until) = step.until {
+                    wait = wait.min(until.saturating_duration_since(Instant::now()));
+                }
+                if !self.poll(wait, step)? {
+                    continue;
+                }
+            } else {
+                self.stream
+                    .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+            }
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok("peer closed"),
                 Ok(read) => {
@@ -324,6 +348,26 @@ impl<'a> Connection<'a> {
                 }
             }
         }
+    }
+
+    fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
+        let Some(link) = &self.voice else {
+            return Ok(true);
+        };
+        let events = if step.writable {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        let mut fds = [
+            poll_fd(self.stream.as_raw_fd(), events),
+            poll_fd(link.wake.as_raw_fd(), libc::POLLIN),
+        ];
+        poll_all(&mut fds, wait)?;
+        if fds[1].revents != 0 {
+            link.clear_wake();
+        }
+        Ok(fds[0].revents & !libc::POLLOUT != 0)
     }
 
     fn next_frame(&mut self) -> io::Result<Option<Frame>> {
@@ -376,7 +420,7 @@ impl<'a> Connection<'a> {
             DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
             DEVICE_INFO_REQUEST => {
-                let response = device_info(&self.config.identity);
+                let response = device_info(&self.config.identity, self.voice.is_some());
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
             LIST_ENTITIES_REQUEST => {
@@ -384,7 +428,15 @@ impl<'a> Connection<'a> {
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
-            _ => {}
+            kind => {
+                let reply = match &self.voice {
+                    Some(link) => link.receive(kind, &frame.payload)?,
+                    None => None,
+                };
+                if let Some((kind, payload)) = reply {
+                    self.send(kind, &payload)?;
+                }
+            }
         }
         Ok(Flow::Continue)
     }
@@ -403,6 +455,57 @@ impl<'a> Connection<'a> {
     }
 }
 
+impl Outlet for Connection<'_> {
+    fn writable(&self) -> io::Result<bool> {
+        let mut fds = [poll_fd(self.stream.as_raw_fd(), libc::POLLOUT)];
+        poll_all(&mut fds, Duration::ZERO)?;
+        Ok(fds[0].revents != 0)
+    }
+
+    fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        Connection::send(self, kind, payload)
+    }
+}
+
+fn poll_fd(fd: i32, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+fn poll_all(fds: &mut [libc::pollfd], wait: Duration) -> io::Result<()> {
+    let wait = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+    if ready >= 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != ErrorKind::Interrupted {
+        return Err(error);
+    }
+    fds.iter_mut().for_each(|fd| fd.revents = 0);
+    Ok(())
+}
+
+fn limit_send_buffer(stream: &TcpStream) -> io::Result<()> {
+    let size: libc::c_int = voice::SEND_BUFFER;
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn server_info() -> String {
     format!("opendot-agent {}", env!("CARGO_PKG_VERSION"))
 }
@@ -413,7 +516,7 @@ fn fnv1_hash(text: &str) -> u32 {
     })
 }
 
-fn device_info(identity: &Identity) -> Vec<u8> {
+fn device_info(identity: &Identity, voice: bool) -> Vec<u8> {
     Message::default()
         .string(2, &identity.name)
         .string(3, &identity.mac.to_string())
@@ -422,6 +525,7 @@ fn device_info(identity: &Identity) -> Vec<u8> {
         .string(9, env!("CARGO_PKG_VERSION"))
         .string(12, MANUFACTURER)
         .string(13, &identity.name)
+        .uint(17, if voice { voice::FEATURES } else { 0 })
         .into_bytes()
 }
 
@@ -448,11 +552,11 @@ fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
-    fn identity() -> Identity {
+    pub(crate) fn identity() -> Identity {
         Identity::new(None, Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap()
     }
 
@@ -545,7 +649,7 @@ mod tests {
         }
     }
 
-    fn start(config: Config) -> SocketAddr {
+    pub(crate) fn start(config: Config) -> SocketAddr {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
         thread::spawn(move || server.run());
@@ -670,7 +774,7 @@ mod tests {
         assert_eq!(clients.load(Ordering::SeqCst), 0);
     }
 
-    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    pub(crate) const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const OTHER_KEY: &str = "HxwdHhscGxoZGBcWFRQTEhEQDw4NDAsKCQgHBgUEAwI=";
 
     fn decode_key(text: &str) -> [u8; 32] {
@@ -682,21 +786,21 @@ mod tests {
             .unwrap()
     }
 
-    fn noise_config() -> Config {
+    pub(crate) fn noise_config() -> Config {
         let mut config = Config::new(identity(), Arc::new(|| Some(7)));
         let line = format!("02:00:00:ab:cd:ef {KEY}");
         config.encryption = Some(Arc::new(NoiseKey::parse(&line, &identity().mac).unwrap()));
         config
     }
 
-    struct NoiseClient {
+    pub(crate) struct NoiseClient {
         stream: TcpStream,
         buffer: Vec<u8>,
         transport: Option<snow::TransportState>,
     }
 
     impl NoiseClient {
-        fn connect(addr: SocketAddr) -> Self {
+        pub(crate) fn connect(addr: SocketAddr) -> Self {
             let stream = TcpStream::connect(addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -706,6 +810,20 @@ mod tests {
                 buffer: Vec::new(),
                 transport: None,
             }
+        }
+
+        pub(crate) fn limit_receive_buffer(&self) {
+            let size: libc::c_int = 4096;
+            let result = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0);
         }
 
         fn frame(&mut self) -> Option<Vec<u8>> {
@@ -736,7 +854,7 @@ mod tests {
             }
         }
 
-        fn handshake(&mut self, key: &str) -> Result<Vec<u8>, Vec<u8>> {
+        pub(crate) fn handshake(&mut self, key: &str) -> Result<Vec<u8>, Vec<u8>> {
             let mut initiator =
                 snow::Builder::new("Noise_NNpsk0_25519_ChaChaPoly_SHA256".parse().unwrap())
                     .psk(0, &decode_key(key))
@@ -762,7 +880,7 @@ mod tests {
             Ok(hello)
         }
 
-        fn send(&mut self, kind: u16, payload: &[u8]) {
+        pub(crate) fn send(&mut self, kind: u16, payload: &[u8]) {
             let mut plain = kind.to_be_bytes().to_vec();
             plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             plain.extend_from_slice(payload);
@@ -779,7 +897,7 @@ mod tests {
             self.stream.write_all(&bytes).unwrap();
         }
 
-        fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
+        pub(crate) fn receive(&mut self) -> Option<(u32, Vec<u8>)> {
             let frame = self.frame()?;
             let mut plain = vec![0u8; frame.len()];
             let length = self
@@ -794,7 +912,7 @@ mod tests {
             Some((kind, plain[4..length].to_vec()))
         }
 
-        fn expect(&mut self, kind: u32) -> Vec<u8> {
+        pub(crate) fn expect(&mut self, kind: u32) -> Vec<u8> {
             let (received, payload) = self.receive().expect("connection closed");
             assert_eq!(received, kind);
             payload
@@ -806,7 +924,10 @@ mod tests {
             self.send(HELLO_REQUEST as u16, &[]);
             self.expect(HELLO_RESPONSE);
             self.send(DEVICE_INFO_REQUEST as u16, &[]);
-            assert_eq!(self.expect(DEVICE_INFO_RESPONSE), device_info(&identity()));
+            assert_eq!(
+                self.expect(DEVICE_INFO_RESPONSE),
+                device_info(&identity(), false)
+            );
             self.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
             assert_eq!(self.expect(SENSOR_STATE_RESPONSE), uptime_state(Some(7)));
         }
