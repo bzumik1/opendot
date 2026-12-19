@@ -165,7 +165,7 @@ For each announcement the agent logs the times since the command was decoded: `c
 
 ## The DL2 format
 
-`--output simulated-dl2` is the same software output with one more stage in front of it: the decoded, volume-scaled samples of the cue and of the speech become 96000 Hz, 16-bit little-endian, two identical channels (dual mono) before they reach the capture and the paced sink. TECHO5 plays S16 at DL2 on the Cannoli and lets the hardware (big-endian) widen it ([docs/upstream.md](upstream.md)); this stage only produces a stream of that shape. It is off unless named, and `--output simulated` is unchanged.
+`--output simulated-dl2` is the same software output with one more stage in front of it: the decoded, volume-scaled samples of the cue and of the speech become 96000 Hz, 16-bit little-endian, two identical channels (dual mono) before they reach the capture and the paced sink. TECHO5 plays S16 at DL2 on the Cannoli and lets the hardware (big-endian) widen it ([docs/upstream.md](upstream.md)); this stage only produces a stream of that shape. It is off unless named, and `--output simulated` is unchanged. When both names are given, the last `--output` wins.
 
 ```sh
 opendot-agent serve --encryption-key-file PATH --output simulated-dl2 --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/ --announce-source http://127.0.0.1:8123/api/tts_proxy/ [--announce-capture FILE]
@@ -175,9 +175,9 @@ The order is decoder → volume and mute → DL2 stage → capture → paced sin
 
 - **Rates and channels.** Mono and stereo at any rate the stream format allows (8000 to 192000 Hz; the WAV decoder itself takes 8000 to 96000 Hz). Stereo becomes `(L+R)/2`, written to both channels. 96000 Hz mono is only duplicated.
 - **Resampling.** A polyphase windowed-sinc filter (Kaiser window, 24 lobes on each side, cutoff at 0.9 of the lower Nyquist frequency of source and target), with the exact rational ratio and the filter weights normalised per output sample. A constant level therefore keeps its value exactly, there is no gain, and a source above 96000 Hz is low-passed before it is decimated, so it does not alias. The output does not depend on how the input was cut into writes, down to one byte.
-- **Length.** `ceil(input frames × 96000 / rate)` frames for each stream: the filter's tail is flushed at the end of a stream and also when the next one begins, so the cue is followed by the speech without a gap or a join of two streams.
+- **Length.** `ceil(input frames × 96000 / rate)` frames for each stream: the filter's tail is flushed at the end of a stream and, when the next one begins, at its first write or end, so the cue is followed by the speech without a gap or a join of two streams. That flush uses the caller's cancel and its failure fails the next stream; a cancel drops the old tail.
 - **Overflow.** Samples are rounded and saturated to the 16-bit range.
-- **Mute and volume** are the ones applied before the stage; the stage reads the mute flag for every write and drops the filter's memory while muted, so nothing is heard late after an unmute and the stage adds no gain.
+- **Mute and volume** are the ones applied before the stage; the stage reads the mute flag for every write and before it flushes a tail, and drops the filter's memory while muted, so nothing is heard late after an unmute or from a mute set after the last write, and the stage adds no gain.
 - **Cancel, discard, replace, a new format.** A cancel ends the stream at the next piece of at most 240 input frames and nothing of it is written afterwards; a discard or a drain of a cancelled stream drops the tail instead of playing it, and a format change or a new announcement never plays the old stream's memory. A write or drain failure of the sink, and a stop, reach the caller as they do without the stage; a format the output does not support plays nothing and reports the failure.
 - **Memory.** One 3840-byte output block (10 ms of 96000 Hz dual mono) and a few thousand input samples, whatever the length of a write.
 

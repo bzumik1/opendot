@@ -151,6 +151,7 @@ struct Stream {
     rest: Vec<u8>,
     block: Vec<u8>,
     dead: bool,
+    started: bool,
 }
 
 impl Stream {
@@ -161,6 +162,7 @@ impl Stream {
             rest: Vec::new(),
             block: Vec::new(),
             dead: false,
+            started: false,
         }
     }
 
@@ -207,6 +209,7 @@ pub struct Dl2<S> {
     sink: S,
     output: Arc<Output>,
     stream: Option<Stream>,
+    old: Option<Stream>,
 }
 
 impl<S: Sink> Dl2<S> {
@@ -215,30 +218,52 @@ impl<S: Sink> Dl2<S> {
             sink,
             output,
             stream: None,
+            old: None,
         }
+    }
+
+    fn settle(&mut self, cancel: &AtomicBool) -> bool {
+        let Some(mut old) = self.old.take() else {
+            return true;
+        };
+        if self.output.level().muted {
+            old.filter.silence();
+        }
+        !cancel.load(Ordering::SeqCst) && emit(&mut self.sink, &mut old, true, cancel)
+    }
+}
+
+fn start<S: Sink>(sink: &mut S, stream: &mut Stream) {
+    if !stream.started {
+        stream.started = true;
+        sink.begin(FORMAT);
     }
 }
 
 impl<S: Sink> Sink for Dl2<S> {
     fn begin(&mut self, format: Format) {
-        if let Some(mut old) = self.stream.take()
+        if let Some(old) = self.stream.take()
+            && old.started
             && !old.dead
         {
-            let _ = emit(&mut self.sink, &mut old, true, &AtomicBool::new(false));
+            self.old = Some(old);
         }
         self.stream = format.supported().then(|| Stream::new(format));
-        if self.stream.is_some() {
-            self.sink.begin(FORMAT);
-        }
     }
 
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        let settled = self.settle(cancel);
         let Some(stream) = &mut self.stream else {
             return false;
         };
         if stream.dead {
             return false;
         }
+        if !settled {
+            stream.stop();
+            return false;
+        }
+        start(&mut self.sink, stream);
         let muted = self.output.level().muted;
         if muted {
             stream.filter.silence();
@@ -265,20 +290,23 @@ impl<S: Sink> Sink for Dl2<S> {
     }
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        let settled = self.settle(cancel);
         let Some(mut stream) = self.stream.take() else {
             return false;
         };
-        if stream.dead
-            || cancel.load(Ordering::SeqCst)
-            || !emit(&mut self.sink, &mut stream, true, cancel)
-        {
+        if stream.dead || !settled || cancel.load(Ordering::SeqCst) {
             return false;
         }
-        self.sink.drain(cancel)
+        start(&mut self.sink, &mut stream);
+        if self.output.level().muted {
+            stream.filter.silence();
+        }
+        emit(&mut self.sink, &mut stream, true, cancel) && self.sink.drain(cancel)
     }
 
     fn discard(&mut self) {
         self.stream = None;
+        self.old = None;
         self.sink.discard();
     }
 }
@@ -707,6 +735,138 @@ mod tests {
         assert!(dl2.write(&bytes(&vec![0; 480]), &cancel) && dl2.drain(&cancel));
         assert_eq!(dl2.sink.segments[1].len(), 960 * 2);
         assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn a_mute_after_the_last_write_silences_the_flushed_tail() {
+        let cancel = AtomicBool::new(false);
+        let loud = bytes(&vec![12_000; 4_000]);
+        let expected = 2 * frames_out(4_000, 8_000);
+
+        let (mut dl2, output) = adapter();
+        dl2.begin(format(8_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let before = dl2.sink.segments[0].len();
+        assert!(before > 0 && before < expected);
+        output.set_muted(true, "test");
+        assert!(dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[0].len(), expected);
+        assert!(dl2.sink.segments[0][before..].iter().all(|s| *s == 0));
+
+        let (mut dl2, output) = adapter();
+        dl2.begin(format(8_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let before = dl2.sink.segments[0].len();
+        output.set_muted(true, "test");
+        dl2.begin(format(8_000, 1));
+        assert!(dl2.write(&bytes(&[0; 800]), &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments[0].len(), expected);
+        assert!(dl2.sink.segments[0][before..].iter().all(|s| *s == 0));
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn the_old_tail_waits_for_the_next_write_and_obeys_its_cancel() {
+        let loud = bytes(&vec![12_000; 480]);
+        let quiet = bytes(&vec![0; 160]);
+
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let (writes, delivered) = (dl2.sink.writes, dl2.sink.segments[0].len());
+        dl2.begin(format(16_000, 1));
+        dl2.begin(format(16_000, 1));
+        assert_eq!(
+            (
+                dl2.sink.writes,
+                dl2.sink.segments.len(),
+                dl2.sink.segments[0].len()
+            ),
+            (writes, 1, delivered)
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!dl2.write(&quiet, &cancel));
+        cancel.store(false, Ordering::SeqCst);
+        assert!(!dl2.write(&quiet, &cancel) && !dl2.drain(&cancel));
+        assert_eq!(
+            (
+                dl2.sink.writes,
+                dl2.sink.segments.len(),
+                dl2.sink.segments[0].len()
+            ),
+            (writes, 1, delivered)
+        );
+        assert_eq!(dl2.sink.drains, 0);
+        dl2.begin(format(16_000, 1));
+        assert!(dl2.write(&quiet, &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments.len(), 2);
+        assert_eq!(dl2.sink.segments[0].len(), delivered);
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let (writes, delivered) = (dl2.sink.writes, dl2.sink.segments[0].len());
+        dl2.begin(format(16_000, 1));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!dl2.drain(&cancel));
+        assert_eq!(
+            (
+                dl2.sink.writes,
+                dl2.sink.segments.len(),
+                dl2.sink.segments[0].len()
+            ),
+            (writes, 1, delivered)
+        );
+        assert_eq!(dl2.sink.drains, 0);
+
+        let (mut dl2, _) = adapter();
+        let cancel = AtomicBool::new(false);
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        dl2.begin(format(16_000, 1));
+        dl2.discard();
+        assert!(!dl2.write(&quiet, &cancel) && !dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_old_tail_fails_the_next_stream() {
+        let cancel = AtomicBool::new(false);
+        let loud = bytes(&vec![12_000; 480]);
+        let quiet = bytes(&vec![0; 160]);
+
+        let (mut dl2, _) = adapter();
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let (writes, delivered) = (dl2.sink.writes, dl2.sink.segments[0].len());
+        dl2.sink.fail_after = Some(writes);
+        dl2.begin(format(16_000, 1));
+        assert!(!dl2.write(&quiet, &cancel));
+        assert_eq!(dl2.sink.writes, writes + 1);
+        assert_eq!(
+            (dl2.sink.segments.len(), dl2.sink.segments[0].len()),
+            (1, delivered)
+        );
+        assert!(!dl2.write(&quiet, &cancel) && !dl2.drain(&cancel));
+        assert_eq!((dl2.sink.writes, dl2.sink.drains), (writes + 1, 0));
+        dl2.sink.fail_after = None;
+        dl2.begin(format(16_000, 1));
+        assert!(dl2.write(&quiet, &cancel) && dl2.drain(&cancel));
+        assert_eq!(dl2.sink.segments.len(), 2);
+        assert!(dl2.sink.segments[1].iter().all(|s| *s == 0));
+
+        let (mut dl2, _) = adapter();
+        dl2.begin(format(48_000, 1));
+        assert!(dl2.write(&loud, &cancel));
+        let writes = dl2.sink.writes;
+        dl2.sink.fail_after = Some(writes);
+        dl2.begin(format(16_000, 1));
+        assert!(!dl2.drain(&cancel));
+        assert_eq!((dl2.sink.writes, dl2.sink.drains), (writes + 1, 0));
+        assert_eq!(dl2.sink.segments.len(), 1);
     }
 
     #[test]

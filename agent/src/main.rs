@@ -183,6 +183,21 @@ fn announcer(
     Ok(player)
 }
 
+#[cfg(feature = "simulated-output")]
+fn named_output(name: &str) -> Result<(Arc<output::Output>, bool), String> {
+    match name {
+        "simulated" => Ok((Arc::new(output::Output::default()), false)),
+        #[cfg(feature = "announce")]
+        "simulated-dl2" => Ok((Arc::new(output::Output::default()), true)),
+        #[cfg(feature = "announce")]
+        _ => Err(format!(
+            "unknown output {name:?}: use simulated or simulated-dl2"
+        )),
+        #[cfg(not(feature = "announce"))]
+        _ => Err(format!("unknown output {name:?}: use simulated")),
+    }
+}
+
 #[cfg(feature = "announce-https")]
 #[derive(Default)]
 struct Secure {
@@ -274,21 +289,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--mdns" => mdns_interface = Some(value),
             "--mdns-listen" => mdns_listen = Some(value),
             #[cfg(feature = "simulated-output")]
-            "--output" if value == "simulated" => {
-                output = Some(Arc::new(output::Output::default()));
-            }
-            #[cfg(feature = "announce")]
-            "--output" if value == "simulated-dl2" => {
-                output = Some(Arc::new(output::Output::default()));
-                dl2 = true;
-            }
-            #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
-            "--output" => return Err(format!("unknown output {value:?}: use simulated")),
-            #[cfg(feature = "announce")]
             "--output" => {
-                return Err(format!(
-                    "unknown output {value:?}: use simulated or simulated-dl2"
-                ));
+                let (named, adapted) = named_output(&value)?;
+                output = Some(named);
+                #[cfg(feature = "announce")]
+                {
+                    dl2 = adapted;
+                }
+                #[cfg(not(feature = "announce"))]
+                let _ = adapted;
             }
             #[cfg(feature = "announce-https")]
             "--announce-source" if value.starts_with("https://") => {
@@ -396,7 +405,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
         let output = output
             .clone()
-            .ok_or("--announce-source needs --output simulated")?;
+            .ok_or("--announce-source needs --output simulated or simulated-dl2")?;
         if config.encryption.is_none() {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
@@ -665,7 +674,7 @@ mod tests {
         let device = ["--mac", "02:00:00:00:00:01"];
         assert_eq!(
             refusal(&[&device[..], &["--announce-source", source]].concat()),
-            "--announce-source needs --output simulated"
+            "--announce-source needs --output simulated or simulated-dl2"
         );
         assert_eq!(
             refusal(&[&device[..], &["--announce-capture", "/nowhere/x"]].concat()),
@@ -686,6 +695,20 @@ mod tests {
         let refused = refusal(&["--output", "simulated-dl3"]);
         assert_eq!(
             refused,
+            "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
+        );
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_last_output_flag_decides_the_adaptation() {
+        assert!(!named_output("simulated").unwrap().1);
+        assert!(named_output("simulated-dl2").unwrap().1);
+        let named = ["simulated-dl2", "simulated", "simulated-dl2", "simulated"]
+            .map(|name| named_output(name).unwrap().1);
+        assert_eq!(named, [true, false, true, false]);
+        assert_eq!(
+            named_output("simulated-dl3").unwrap_err(),
             "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
         );
     }
