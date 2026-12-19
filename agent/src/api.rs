@@ -650,10 +650,23 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn start(config: Config) -> SocketAddr {
+        start_counted(config).0
+    }
+
+    fn start_counted(config: Config) -> (SocketAddr, Arc<AtomicUsize>) {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
         let addr = server.local_addr().unwrap();
+        let clients = Arc::clone(&server.clients);
         thread::spawn(move || server.run());
-        addr
+        (addr, clients)
+    }
+
+    fn wait_for_free_slots(clients: &AtomicUsize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while clients.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "client slots are still held");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -935,7 +948,7 @@ pub(crate) mod tests {
 
     #[test]
     fn noise_session_reconnect_and_concurrency() {
-        let addr = start(noise_config());
+        let (addr, slots) = start_counted(noise_config());
         let mut client = NoiseClient::connect(addr);
         client.session();
         client.send(DISCONNECT_REQUEST as u16, &[]);
@@ -945,6 +958,7 @@ pub(crate) mod tests {
         let mut client = NoiseClient::connect(addr);
         client.session();
         drop(client);
+        wait_for_free_slots(&slots);
 
         let mut clients: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| NoiseClient::connect(addr))
@@ -959,6 +973,7 @@ pub(crate) mod tests {
             })
             .collect();
         let mut clients: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(slots.load(Ordering::SeqCst), MAX_CLIENTS);
         let mut extra = NoiseClient::connect(addr);
         assert!(extra.frame().is_none());
         for client in &mut clients {
@@ -966,7 +981,7 @@ pub(crate) mod tests {
             client.expect(PING_RESPONSE);
         }
         drop(clients);
-        thread::sleep(Duration::from_millis(200));
+        wait_for_free_slots(&slots);
         NoiseClient::connect(addr).session();
     }
 
