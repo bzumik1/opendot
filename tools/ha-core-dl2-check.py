@@ -48,16 +48,16 @@ class Place(answerer.Place):
         check(begin % dl2.FRAME_BYTES == 0, f"{label}: the answer starts on a frame")
         return begin
 
-    def whole(self, label):
+    async def whole(self, label):
         begin = self.sound(label)
         check(
             self.satellite.size_at_end() == self.player.capture.size,
             f"{label}: the last sample is out before the satellite turns idle",
         )
-        return begin, self.player.capture.read(begin)
+        return begin, await self.player.capture.aread(begin)
 
-    def judged(self, label, results):
-        for ok, text in results:
+    async def judged(self, label, judge, *arguments):
+        for ok, text in await asyncio.to_thread(judge, *arguments):
             check(ok, f"{label}: {text}")
 
     async def whole_answer(self, label, percent=70, muted=False, seconds=1):
@@ -67,8 +67,8 @@ class Place(answerer.Place):
         await self.reported(True, label)
         check(self.satellite.states == answerer.WHOLE, f"{label}: listening, processing, responding, idle")
         check(len(self.heard()) == 1, f"{label}: one sound and no cue")
-        _, samples = self.whole(label)
-        self.judged(label, dl2.judge_tone(samples, seconds, FREQUENCY, percent, muted))
+        _, samples = await self.whole(label)
+        await self.judged(label, dl2.judge_tone, samples, seconds, FREQUENCY, percent, muted)
 
 
 async def levels(place):
@@ -90,8 +90,8 @@ async def changes(place, before, after, label, seconds=3):
     run = core.event_names(core.pipeline_runs(place.hass)[-1])
     check(run[-1] == "run-end", f"{label}: the pipeline ended long before")
     await place.reported(True, label)
-    _, samples = place.whole(label)
-    place.judged(label, dl2.judge_change(samples, seconds, FREQUENCY, before, after, issued))
+    _, samples = await place.whole(label)
+    await place.judged(label, dl2.judge_change, samples, seconds, FREQUENCY, before, after, issued)
     await place.player.level(70)
 
 
@@ -113,7 +113,7 @@ async def stops(place):
             place.satellite.size_at_end() == place.player.capture.size,
             f"{label}: the satellite turns idle after the last sample",
         )
-        place.judged(label, dl2.judge_part(place.player.capture.read(begin), FREQUENCY, 70))
+        await place.judged(label, dl2.judge_part, await place.player.capture.aread(begin), FREQUENCY, 70)
         await place.whole_answer(f"the answer after {name}")
 
 

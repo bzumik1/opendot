@@ -97,7 +97,7 @@ async def whole(agent, player, start, percent, muted, label, frequency=440):
     await ended(agent, mark, "finished", label)
     await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
     begins = await stream_start(agent, mark, label)
-    samples = player.capture.read(begins)
+    samples = await player.capture.aread(begins)
     expected = audio.scaled(audio.tone(RATE, 1, frequency), percent, muted)
     check(samples == expected, f"{label}: the output gets the speech sample for sample, scaled ({len(samples)} samples)")
 
@@ -115,7 +115,7 @@ async def volumes(agent, player):
         mark, label = agent.mark(), f"tts.speak in Home Assistant's default format at {percent} %"
         await player.speak("tone 440 1", {})
         await ended(agent, mark, "finished", label)
-        captured.append(player.capture.read(await stream_start(agent, mark, label)))
+        captured.append(await player.capture.aread(await stream_start(agent, mark, label)))
     check(len(captured[0]) >= RATE and max(captured[0]) > audio.AMPLITUDE * 0.9, "the default format plays the whole speech")
     check(captured[1] == audio.scaled(captured[0], 25), "the default format: the same samples, scaled")
 
@@ -133,7 +133,7 @@ async def changes(agent, player):
         await player.level(percent, muted)
         size = player.capture.size
         await until(lambda: player.capture.size > size + RATE, f"{label}: the speech goes on")
-        captured = player.capture.read(start)[position:]
+        captured = (await player.capture.aread(start))[position:]
         part = original[position : position + len(captured)]
         found = audio.change(captured, audio.scaled(part, *level), audio.scaled(part, percent, muted))
         check(found and position + found[0] >= before, f"{label}: the samples change after the command")
@@ -201,7 +201,7 @@ async def reconnection(hass, agent, player, entry):
     await ended(agent, mark, "finished", "the speech over the reconnection")
     await until(lambda: player.state == "idle", "the speech over the reconnection: idle at its end")
     expected = audio.scaled(audio.tone(RATE, 8), 70)
-    check(player.capture.read(start) == expected, "the speech over the reconnection: no sample is lost")
+    check(await player.capture.aread(start) == expected, "the speech over the reconnection: no sample is lost")
 
 
 async def restart(hass, agent, player, make_agent):

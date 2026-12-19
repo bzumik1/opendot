@@ -143,6 +143,8 @@ jobs:
       - run: |
           cargo build --locked
           python -I tools/check_run_test.py
+          python -I tools/announce_audio_test.py
+          python -I tools/dl2_audio_test.py
           pip install aioesphomeapi==46.35.1
           python -I tools/ha-api-check.py target/debug/opendot-agent --expect-uptime
           python -I tools/ha-voice-check.py target/debug/opendot-agent
