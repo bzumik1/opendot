@@ -132,7 +132,7 @@ A clean probe exit does not check the number or spacing of presses. `tools/mute-
 
 ```
 ./bench-supervise-mute quiet > mute.log 2> mute.err; echo $? > mute.rc
-python3 tools/mute-log-check.py quiet mute.log --exit-code "$(cat mute.rc)" --stderr mute.err
+python3 tools/mute-log-check.py quiet mute.log --exit-code "$(cat mute.rc)" --stderr mute.err --kernel kernel.before kernel.after
 ```
 
 It fails, and exits 1, unless all of this holds:
@@ -143,6 +143,8 @@ It fails, and exits 1, unless all of this holds:
 - the raw value of a sample is the level after the edges up to and including that sample, and every edge changes the level;
 - `quiet`: no edge and one constant raw value;
 - `presses`: exactly two edges, in different samples, from the first sample's level A to B and back to A, the first in sample 5 or later (5 stable samples first), at least 3 samples after the second, all of them at A.
+
+For supervised `quiet`, supply `--stderr` and `--kernel` together. Save the complete timestamped kernel log in two distinct private files before launch and at least ten seconds after reap. Use the same command for both snapshots. The checker requires a nonempty baseline, complete lines and an exact prefix match. It rejects new GPIO, I²C, CPLD, watchdog and kernel fault messages without printing their contents. An earlier watchdog startup message in the baseline is allowed. Continue to compare boot IDs and interrupt counters independently. A probe-only check without `--stderr` is insufficient for a board result.
 
 With `--stderr`, the supervisor's stderr must be exactly its two lines (the start line with the lifetime of the mode and `child N reaped: exit status: 0`), so anything `micprobe` wrote to stderr, a TERM or a KILL fails.
 
@@ -160,7 +162,7 @@ The check says which raw levels were seen and when they changed. It makes no cla
 
 It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; for the fixed build that it starts the agent with exactly its arguments and a lifetime of 300 s; for the mute build everything under "Mute build"; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
 
-`tools/mute_log_check_test.py` (stdlib `unittest`, 47 tests) covers the log check with simulated outputs: both quiet levels, presses in both directions at their limits, the exit statuses, a log of failed reads with exit status 0, every status but the expected two, other headers and last lines, wrong counts and numbering, readings and names, edges out of place, the stderr check and the command line. Thirteen conditions of the check (the exit status, the footer, the readings, the name, the status, the numbering, the level rules, the head and tail limits and the two-edge rule) were switched off one at a time in a copy, and a test failed every time.
+`tools/mute_log_check_test.py` (stdlib `unittest`, 49 tests) covers the log check with simulated outputs: both quiet levels, presses in both directions at their limits, the exit statuses, a log of failed reads with exit status 0, every status but the expected two, other headers and last lines, wrong counts and numbering, readings and names, edges out of place, the stderr check and the command line. Thirteen conditions of the check (the exit status, the footer, the readings, the name, the status, the numbering, the level rules, the head and tail limits and the two-edge rule) were switched off one at a time in a copy, and a test failed every time.
 
 On 20 December 2026 both ARM64 programs ran under QEMU user emulation on an HP host without /dev/input, with a shell wrapper invoking QEMU for the probe. Each mode emitted one failed sample, zero successful opens and one failure. The supervisor reaped the child and returned 4. The checker rejected both logs. No switch was exercised.
 

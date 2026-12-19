@@ -3,6 +3,6 @@ diag-hides-errors i2c-error-5 i2c-error-6 i2c-error-110 i2c-error-121 micprobe-i
 diag-waits busy-in-window-status busy-in-window-set busy-in-window-reread busy-for-a-second-reader
 diag-wakes-driver quiet-reads-write-nothing
 diag-writes quiet-reads-write-nothing concurrent-reads totals
-level-read-writes first-open-restores-the-state totals
+level-read-writes first-open-restores-the-state totals guarded-first-open guarded-failed-refresh
 no-bogus-event edge-inside-window-recovered
 no-window-lock busy-in-window-status busy-in-window-set busy-in-window-reread window-waits-for-the-reader concurrent-reads

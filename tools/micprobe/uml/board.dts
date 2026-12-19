@@ -28,6 +28,7 @@
 
 	keys0 {
 		compatible = "gpio-keys";
+		label = "gpio-keys";
 
 		button-1 {
 			debounce-interval = <50>;
@@ -68,6 +69,7 @@
 
 	keys1 {
 		compatible = "gpio-keys";
+		label = "gpio-keys";
 
 		button-1 {
 			debounce-interval = <50>;

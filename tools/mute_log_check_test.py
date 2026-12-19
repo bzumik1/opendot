@@ -388,11 +388,50 @@ class Command(unittest.TestCase):
     def test_stderr_file(self):
         log = self.path("log", text(quiet()))
         err = self.path("err", START.format(20) + "\n" + END + "\n")
-        self.assertEqual(self.run_main(["quiet", log, "--exit-code", "0", "--stderr", err])[0], 0)
+        kernel = self.path("kernel", "boot\n")
+        after = self.path("after", "boot\n")
+        args = ["quiet", log, "--exit-code", "0", "--kernel", kernel, after, "--stderr"]
+        self.assertEqual(self.run_main(args + [err])[0], 0)
         err = self.path("err2", START.format(20) + "\n")
-        self.assertEqual(self.run_main(["quiet", log, "--exit-code", "0", "--stderr", err])[0], 1)
+        self.assertEqual(self.run_main(args + [err])[0], 1)
         missing = os.path.join(self.dir.name, "none")
-        self.assertEqual(self.run_main(["quiet", log, "--exit-code", "0", "--stderr", missing])[0], 1)
+        self.assertEqual(self.run_main(args + [missing])[0], 1)
+
+    def test_supervised_quiet_requires_full_kernel_logs(self):
+        log = self.path("log", text(quiet()))
+        err = self.path("err", START.format(20) + "\n" + END + "\n")
+        args = ["quiet", log, "--exit-code", "0", "--stderr", err]
+        code, out = self.run_main(args)
+        self.assertEqual(code, 1)
+        self.assertIn("--kernel", out)
+        before = self.path("before", "[ 1.0] watchdog enabled\n")
+        for after in ("", "different\n", "[ 1.0] watchdog enabled\nincomplete"):
+            with self.subTest(after=after):
+                code, _ = self.run_main(args + ["--kernel", before, self.path("after", after)])
+                self.assertEqual(code, 1)
+        blank = self.path("blank", "\n")
+        self.assertEqual(self.run_main(args + ["--kernel", blank, self.path("empty", "\n")])[0], 1)
+        self.assertEqual(self.run_main(args + ["--kernel", before, before])[0], 1)
+
+    def test_clean_probe_cannot_hide_new_kernel_errors(self):
+        baseline = "[ 1.0] watchdog enabled\n"
+        before = self.path("before", baseline)
+        log = self.path("log", text(quiet()))
+        err = self.path("err", START.format(20) + "\n" + END + "\n")
+        args = ["quiet", log, "--exit-code", "0", "--stderr", err, "--kernel", before]
+        for message in (
+            "gpio-keys keys0: failed to get gpio state: -110", "failed to get GPIO state",
+            "CPLD", "i2c timeout", "failed to clear irq", "watchdog", "Oops:",
+            "hung task", "task stuck blocked for more than 120 seconds", "kernel panic",
+        ):
+            with self.subTest(message=message):
+                after = self.path("after", baseline + "[ 5.0] " + message + " private\n")
+                code, out = self.run_main(args + [after])
+                self.assertEqual(code, 1)
+                self.assertIn("kernel", out)
+                self.assertNotIn("private", out)
+        after = self.path("after", baseline + "[ 5.0] unrelated notice\n")
+        self.assertEqual(self.run_main(args + [after])[0], 0)
 
     def test_output_is_capped(self):
         lines = [HEADER] + [f"junk {n}" for n in range(100)] + [FOOTER]

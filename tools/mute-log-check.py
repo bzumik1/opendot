@@ -1,4 +1,5 @@
 import argparse
+import os
 import re
 import sys
 
@@ -15,6 +16,11 @@ HEAD_STABLE = 5
 TAIL_STABLE = 3
 MAX_BYTES = 1 << 20
 MAX_SHOWN = 20
+KERNEL_ALERT = re.compile(
+    r"i2c|cpld|gpio[-_]keys|failed to get gpio state|failed to clear irq|watchdog|"
+    r"hung.task|blocked for more than|oops|panic|warning:|bug:|call trace|out of memory|oom-kill",
+    re.IGNORECASE,
+)
 NUMBER = r"(0|[1-9][0-9]*)"
 EDGE = re.compile(rf"edge sample={NUMBER} raw=([01]) age_us={NUMBER}")
 SAMPLE = re.compile(rf"sample={NUMBER} readings=(\[[^\]]*\]) raw=(\S+) status=(\S+) name=(.*)")
@@ -175,6 +181,26 @@ def check(mode, text, exit_code, stderr=None):
     return errors, summary
 
 
+def check_kernel(paths, errors):
+    before = read_text(paths[0], errors, "kernel baseline")
+    after = read_text(paths[1], errors, "kernel log after the probe")
+    if before is None or after is None:
+        return
+    try:
+        if os.path.samefile(*paths):
+            errors.append("kernel snapshots must be separate files")
+            return
+    except OSError:
+        errors.append("cannot verify the kernel snapshot files")
+        return
+    if not before.strip() or not before.endswith("\n") or not after.endswith("\n") or not after.startswith(before):
+        errors.append("missing, incomplete or rotated kernel log baseline")
+        return
+    for number, line in enumerate(after[len(before):].splitlines(), 1):
+        if KERNEL_ALERT.search(line):
+            errors.append(f"new kernel message requires investigation at delta line {number}")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Checks the output of micprobe mute --source events-once from bench-supervise built with bench_mute"
@@ -183,10 +209,15 @@ def main(argv):
     parser.add_argument("log")
     parser.add_argument("--exit-code", type=int, required=True)
     parser.add_argument("--stderr")
+    parser.add_argument("--kernel", nargs=2, metavar=("BEFORE", "AFTER"))
     args = parser.parse_args(argv)
     errors = []
+    if args.kernel:
+        check_kernel(args.kernel, errors)
+    elif args.mode == "quiet" and args.stderr is not None:
+        errors.append("supervised quiet needs --kernel BEFORE AFTER")
     text = read_text(args.log, errors, "the log")
-    stderr = read_text(args.stderr, errors, "the stderr file") if args.stderr else None
+    stderr = read_text(args.stderr, errors, "the stderr file") if args.stderr is not None else None
     summary = None
     if text is not None and (stderr is not None or not args.stderr):
         found, summary = check(args.mode, text, args.exit_code, stderr)
@@ -198,6 +229,10 @@ def main(argv):
             print(f"FAIL: and {len(errors) - MAX_SHOWN} more")
         return 1
     print(f"PASS: {args.mode}: {summary}")
+    if args.stderr is None:
+        print("probe output only, supervisor unchecked")
+    if not args.kernel:
+        print("kernel log unchecked")
     print("raw levels only: this says nothing about which level is muted")
     return 0
 

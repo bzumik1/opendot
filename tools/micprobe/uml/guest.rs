@@ -849,6 +849,71 @@ fn evdev_open(bus: &Bus, report: &mut Report) {
     );
 }
 
+fn guarded_open(bus: &Bus, report: &mut Report) {
+    for (name, held, fail, expected) in [
+        ("guarded-first-open", false, false, 1),
+        ("guarded-held-cache", true, false, 0),
+        ("guarded-failed-refresh", false, true, 0),
+    ] {
+        bus.reset();
+        let input = bus.hold_input();
+        let initial = input.muted();
+        let holder = held.then_some(input);
+        bus.ctl("silent 0");
+        pause(300);
+        if fail {
+            bus.ctl("fail keys 110 0 2");
+        }
+        let before = bus.stats();
+        let log = kernel_log();
+        let out = Command::new("/micprobe")
+            .args(["mute", "--source", "events-once", "--input", &bus.event])
+            .args(["--samples", "50", "--interval-ms", "100"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("guarded probe");
+        let after = bus.stats();
+        let messages = kernel_log();
+        let delta = messages.strip_prefix(&log);
+        let errors = delta.map(|d| d.matches("failed to get gpio state: -110").count());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let header = format!(
+            "input={} polarity=unverified source=events-once state=kernel-cache",
+            bus.event
+        );
+        let constant = lines.next() == Some(header.as_str())
+            && (0..50).all(|n| {
+                let status = if n == 0 { "verifying" } else { "polarity-unverified" };
+                lines.next() == Some(format!("sample={n} readings=[Unknown] raw={expected} status={status} name=gpio-keys").as_str())
+            })
+            && lines.next() == Some("opens=1 failures=0")
+            && lines.next().is_none();
+        let fresh = level(&bus.read());
+        report.check(
+            &bus.name(name),
+            initial == 0
+                && out.status.success()
+                && out.stderr.is_empty()
+                && constant
+                && fresh == Some(0)
+                && !log.is_empty()
+                && errors == Some(if fail { 2 } else { 0 })
+                && after.since(&before, "keys_reads") == if held { 0 } else { 2 }
+                && after.since(&before, "keys_mute_reads") == i64::from(!held)
+                && after.since(&before, "diag_reads") == 0
+                && after.writes(&before) == 0,
+            format!(
+                "exit={:?} first={:?} line={fresh:?} errors={errors:?} {}",
+                out.status.code(),
+                text.lines().nth(1),
+                after.origins(&before),
+            ),
+        );
+        drop(holder);
+    }
+}
+
 fn wrong_input(buses: &[Bus; 2], report: &mut Report) {
     for (cpld, input) in [(0, 1), (1, 0)] {
         let mixed = Bus {
@@ -979,6 +1044,7 @@ fn run(report: &mut Report) {
             pulses,
             transfer_errors,
             evdev_open,
+            guarded_open,
             totals,
         ] {
             test(bus, report);
