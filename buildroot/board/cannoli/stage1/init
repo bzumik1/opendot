@@ -33,22 +33,40 @@ take() {
 	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
 }
 
+ca_writable() {
+	ca_found=$(find "$1" -maxdepth 0 -perm /022 2> /dev/null) || return 0
+	[ -n "$ca_found" ]
+}
+
+ca_clear() {
+	rm -f "$1" 2> /dev/null
+	[ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+ca_copy() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
+	ca_writable "$1" && return 1
+	ca_writable "$ca_dir" && return 1
+	[ ! -d "$2" ] || return 1
+	ca_clear "$ca_new" && ca_clear "$ca_probe" || return 1
+	mkdir -p "$(dirname "$2")" || return 1
+	dd if="$1" of="$ca_probe" bs=1 skip="$4" count=1 2> /dev/null && [ ! -s "$ca_probe" ] || return 1
+	dd if="$1" of="$ca_new" bs=1 count="$4" 2> /dev/null && [ -s "$ca_new" ] || return 1
+	chmod "$3" "$ca_new" && [ ! -d "$2" ] && mv "$ca_new" "$2"
+}
+
 take_ca() {
 	ca_dir=$(dirname "$1")
 	[ -d "$ca_dir" ] && [ ! -L "$ca_dir" ] || return 0
 	[ -e "$1" ] || [ -L "$1" ] || return 0
 	ca_new=$2.new
 	ca_probe=$2.probe
-	rm -rf "$ca_new" "$ca_probe"
-	if [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] && mkdir -p "$(dirname "$2")" &&
-		dd if="$1" of="$ca_probe" bs=1 skip="$4" count=1 2> /dev/null && [ ! -s "$ca_probe" ] &&
-		dd if="$1" of="$ca_new" bs=1 count="$4" 2> /dev/null && [ -s "$ca_new" ] &&
-		chmod "$3" "$ca_new" && rm -rf "$2" && mv "$ca_new" "$2"; then
-		rm -f "$ca_probe"
+	if ca_copy "$@"; then
+		rm -f "$ca_probe" 2> /dev/null
 		log "copied $1"
 	else
-		rm -rf "$ca_new" "$ca_probe"
-		log "not copying $1: it is not a plain file of 1 to $4 bytes or could not be copied"
+		rm -f "$ca_new" "$ca_probe" 2> /dev/null
+		log "not copying $1: it is not a plain file of 1 to $4 bytes, or it or its folder is writable by group or others, or it could not be copied"
 	fi
 	return 0
 }

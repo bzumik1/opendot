@@ -56,7 +56,7 @@ base_tree() {
 		mkdir -p "$BASE$(dirname "$lib")"
 		cp -L "$lib" "$BASE$lib"
 	done
-	for a in sh awk cat chmod dirname grep mkdir mv rm sort tr touch cp ln kill head; do
+	for a in sh awk cat chmod dirname grep mkdir rm sort tr touch cp ln kill head; do
 		ln -s busybox "$BASE/bin/$a"
 	done
 	printf 'dev:    size   erasesize  name\nmtd7: 1f000000 00020000 "ubi0"\n' > "$BASE/proc/mtd"
@@ -113,6 +113,22 @@ if [ -e /nand/late_error ]; then
 	exit 1
 fi
 exec /bin/busybox dd "$@"
+S
+	stub find <<'S'
+#!/bin/sh
+[ ! -e /nand/find_fails ] || exit 1
+[ ! -e /nand/find_missing ] || exit 127
+exec /bin/busybox find "$@"
+S
+	stub mv <<'S'
+#!/bin/sh
+case "$*" in
+*ha-ca.pem.new*)
+	echo "rename $*" >> /events
+	[ ! -e /nand/ca_rename_fails ] || exit 1
+	;;
+esac
+exec /bin/busybox mv "$@"
 S
 	stub sha256sum <<'S'
 #!/bin/sh
@@ -472,6 +488,31 @@ ca_ignored() {
 	ca_api_intact "$1"
 }
 
+ca_rejected() {
+	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ] || [ -L "$T/newroot/etc/opendot/ha-ca.pem" ] || [ -d "$T/newroot/etc/opendot/ha-ca.pem" ] || [ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
+	verdict $? "no CA bundle is imported: $1"
+	! grep -qF "$CA_MARK" "$T/newroot/etc/opendot/ha-ca.pem" 2> /dev/null
+	verdict $? "no CA contents are written to the destination: $1"
+	! grep -qF "$CA_MARK" "$T/log" "$T/events" "$T/out"
+	verdict $? "no CA contents reach the log, the events or the output: $1"
+	grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
+	verdict $? "the refusal is logged by path only: $1"
+	ca_api_intact "$1"
+}
+
+ca_unwritable_log() {
+	! grep -q '^copy ' "$T/events"
+	verdict $? "nothing of the CA input is copied: $1"
+	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem.new" ] && [ ! -L "$T/newroot/etc/opendot/ha-ca.pem.new" ] &&
+		[ ! -e "$T/newroot/etc/opendot/ha-ca.pem.probe" ] && [ ! -L "$T/newroot/etc/opendot/ha-ca.pem.probe" ]
+	verdict $? "no CA temporary file is created: $1"
+}
+
+ca_dir_kept() {
+	[ -d "$1" ] && [ "$(cat "$1/inner")" = keep ] && [ "$(ls -A "$1")" = inner ]
+	verdict $? "$2 and its contents are kept"
+}
+
 ca_tests() {
 	for slot in a b; do
 		ca_case "$slot" "slot $slot with a CA bundle, source mode 644" 1500 'chmod 644 $D/ha-ca.pem'
@@ -542,8 +583,83 @@ ca_tests() {
 	ca_imported "over a temporary link in the image"
 	[ ! -e "$T/newroot/target" ]
 	verdict $? "the target of the temporary link in the image is not written"
-	ca_case b "an image that ships a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem/inner" > $T/nand/at_overlay'
-	ca_imported "over a folder in the image"
+	ca_case b "an image that ships a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem; echo keep > /newroot/etc/opendot/ha-ca.pem/inner" > $T/nand/at_overlay'
+	ca_rejected "over a folder in the image"
+	ca_dir_kept "$T/newroot/etc/opendot/ha-ca.pem" "the folder where the CA bundle goes"
+	ca_case b "an image that ships a link to a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot /newroot/realdir; echo keep > /newroot/realdir/inner; ln -s /newroot/realdir /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	ca_rejected "over a link to a folder in the image"
+	ca_dir_kept "$T/newroot/realdir" "the folder the CA link points to"
+	[ -L "$T/newroot/etc/opendot/ha-ca.pem" ]
+	verdict $? "the link to a folder is not replaced"
+	ca_case b "an image that ships a link to a file where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	ca_imported "over a link to a file in the image"
+	[ "$(cat "$T/newroot/target")" = keep ]
+	verdict $? "the file the CA link points to is not written"
+	ca_case b "an image that ships a dangling link where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	ca_imported "over a dangling link in the image"
+	[ ! -e "$T/newroot/nowhere" ] && [ ! -L "$T/newroot/nowhere" ]
+	verdict $? "the target of the dangling link is not created"
+	ca_case b "an image that ships the CA temporary name as a link to a file" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
+	ca_imported "over a temporary link to a file in the image"
+	[ "$(cat "$T/newroot/target")" = keep ]
+	verdict $? "the file the temporary link points to is not written"
+	ca_case b "an image that ships the CA temporary name as a dangling link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
+	ca_imported "over a temporary dangling link in the image"
+	[ ! -e "$T/newroot/nowhere" ] && [ ! -L "$T/newroot/nowhere" ]
+	verdict $? "the target of the temporary dangling link is not created"
+	ca_case b "an image that ships the CA probe name as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.probe" > $T/nand/at_overlay'
+	ca_imported "over a probe link in the image"
+	[ "$(cat "$T/newroot/target")" = keep ]
+	verdict $? "the file the probe link points to is not written"
+	for name in new probe; do
+		ca_case b "an image that ships a folder named like the CA $name file" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem.'$name'; echo keep > /newroot/etc/opendot/ha-ca.pem.'$name'/inner" > $T/nand/at_overlay'
+		ca_rejected "a folder where the $name file goes"
+		ca_dir_kept "$T/newroot/etc/opendot/ha-ca.pem.$name" "the folder named like the CA $name file"
+	done
+
+	for mode in 660 664 620 602 606 666 622 662 060 002 020; do
+		ca_case b "a CA bundle with source mode $mode" 1500 'chmod '$mode' $D/ha-ca.pem'
+		ca_rejected "source mode $mode"
+		ca_unwritable_log "source mode $mode"
+	done
+	for mode in 640 604 400 440 404 444; do
+		ca_case b "a CA bundle with source mode $mode" 1500 'chmod '$mode' $D/ha-ca.pem'
+		ca_imported "source mode $mode"
+	done
+	for mode in 775 757 770 707 777 1777 2775 722 702 720; do
+		ca_case b "a CA folder with mode $mode" 1500 'chmod '$mode' $D'
+		ca_rejected "folder mode $mode"
+		ca_unwritable_log "folder mode $mode"
+	done
+	for mode in 755 750 700 2755 1755; do
+		ca_case b "a CA folder with mode $mode" 1500 'chmod '$mode' $D'
+		ca_imported "folder mode $mode"
+	done
+	ca_case b "a writable CA bundle and one the image ships" 1500 'chmod 664 $D/ha-ca.pem; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
+	verdict $? "the CA bundle of the image is kept when the one in userdata is writable"
+	ca_case b "a writable CA folder and a CA bundle the image ships" 1500 'chmod 777 $D; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
+	verdict $? "the CA bundle of the image is kept when the folder in userdata is writable"
+
+	ca_case b "a permission check that fails" 1500 ': > $T/nand/find_fails'
+	ca_rejected "find fails"
+	ca_unwritable_log "find fails"
+	ca_case b "a permission check that is missing" 1500 ': > $T/nand/find_missing'
+	ca_rejected "find is missing"
+	ca_unwritable_log "find is missing"
+
+	ca_case b "a rename that fails" 1500 ': > $T/nand/ca_rename_fails'
+	grep -q '^rename ' "$T/events" && grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
+	verdict $? "the failed CA rename was attempted and is logged as not copied"
+	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ]
+	verdict $? "no CA bundle is left after the failed rename"
+	ca_quiet "the rename fails"
+	ca_api_intact "the rename fails"
+	ca_case b "a failed rename over a bundle the image ships" 1500 ': > $T/nand/ca_rename_fails; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
+	verdict $? "the CA bundle of the image survives a failed rename"
+	ca_quiet "the rename fails over a bundle of the image"
 }
 
 init_tests() {
