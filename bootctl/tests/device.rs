@@ -1,8 +1,14 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "device/selection.rs"]
+mod selection;
 
+use bootctl::supervisor::Moment;
+use bootctl::{SupervisorCheck, SupervisorLink, SupervisorReport};
+use common::board::{Board, Round, eventually};
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bootctl::txn::{CommitLink, HealthCheck};
@@ -35,16 +41,11 @@ fn local_agent_health() {
     assert!(elapsed < Duration::from_secs(3));
     let expected = std::env::var("OPENDOT_EXPECT").unwrap();
     match expected.as_str() {
-        "trial" => {
+        "trial" | "expired" | "lost" => {
             result.unwrap();
-            return trial(running, link);
+            return trial(running, link, &expected);
         }
-        "ok" => {
-            result.unwrap();
-            let health = link.health(&running).unwrap();
-            assert!(health.agent && health.boot_completed);
-            assert_eq!(health.supervisor.boot_id(), running.boot_id());
-        }
+        "ok" => result.unwrap(),
         "boot" => assert_eq!(result, Err(HealthCheck::BootCompleted)),
         "agent" => assert_eq!(result, Err(HealthCheck::Agent)),
         _ => panic!("unknown expected result"),
@@ -55,7 +56,7 @@ fn local_agent_health() {
 fn signal_guest(request: &str, reply: &str) {
     fs::write(format!("/run/{request}"), []).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !std::path::Path::new("/run").join(reply).exists() {
+    while !Path::new("/run").join(reply).exists() {
         assert!(
             Instant::now() < deadline,
             "guest did not acknowledge {request}"
@@ -64,74 +65,189 @@ fn signal_guest(request: &str, reply: &str) {
     }
 }
 
-fn trial(running: RunningSystem, mut link: DeviceLink) {
-    use bootctl::link::SUPERVISOR_SOCKET;
+struct Watched {
+    device: DeviceLink,
+    board: Board,
+    checks: usize,
+    settlements: usize,
+    lose_message: bool,
+}
+
+impl Watched {
+    fn start(running: &RunningSystem, mut device: DeviceLink) -> Self {
+        let first = device.now().unwrap().uptime.as_millis() as u64 / 10;
+        let board = Board::boot(
+            Path::new("/tmp/board"),
+            running.boot(),
+            running.boot_id(),
+            Round::at(first),
+            |dir| {
+                fs::write(
+                    dir.join("sys/firmware/devicetree/base/chosen/opendot,fit-sha256"),
+                    running.build().fit_sha256,
+                )
+                .unwrap()
+            },
+            "",
+            (
+                Path::new("/supervisor"),
+                bootctl::link::SUPERVISOR_SOCKET.into(),
+            ),
+        );
+        board.mark_reachable();
+        let mut watched = Self {
+            device,
+            board,
+            checks: 0,
+            settlements: 0,
+            lose_message: false,
+        };
+        watched.round_now().unwrap();
+        eventually("the watchdog latches reachability", || {
+            SupervisorReport::read()
+                .is_ok_and(|r| r.confirmed().is_some() && r.boot_id() == running.boot_id())
+        });
+        watched
+    }
+
+    fn round_now(&mut self) -> Result<(), SupervisorCheck> {
+        let at = self.device.now()?.uptime.as_millis() as u64 / 10;
+        self.board.round(Round::at(at));
+        Ok(())
+    }
+
+    fn check_deadline(&mut self, committed: bool) {
+        let from = self.board.uptime().as_secs() + 1;
+        assert!(from < 895);
+        for at in (from.div_ceil(5) * 5..=930).step_by(5) {
+            self.board.round(Round::at(at * 100));
+            if matches!(at, 895 | 900 | 930) {
+                self.check_report(at, committed);
+            }
+        }
+        let events = self.board.events();
+        assert!(!events.iter().any(|e| e.starts_with("reboot ")));
+        assert_eq!(self.settlements, usize::from(committed));
+        assert_eq!(self.checks, 1 + self.settlements);
+    }
+    fn check_report(&self, at: u64, committed: bool) {
+        let read =
+            || SupervisorReport::read_from(&self.board.report(), &self.board.path("proc/uptime"));
+        eventually("watchdog report at the sampled time", || {
+            read().is_ok_and(|r| r.checked() == Duration::from_secs(at))
+        });
+        let report = read().unwrap();
+        let expired = !committed && at >= 900;
+        assert_eq!(report.committed().is_some(), committed);
+        assert_eq!(report.expired(), expired, "expiry at {at}s");
+        assert_eq!(report.feed(), !expired);
+        assert_eq!(report.keepalive_failures(), 0);
+        let last = if expired { 895 } else { at };
+        assert_eq!(report.fed(), Some(Duration::from_secs(last)));
+        let events = self.board.events();
+        let feed = events
+            .iter()
+            .rev()
+            .find(|e| e.starts_with("keepalive "))
+            .unwrap();
+        assert_eq!(feed, &format!("keepalive {} 0", last * 100));
+    }
+}
+
+impl SupervisorLink for Watched {
+    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
+        self.device.now()
+    }
+
+    fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+        if request.starts_with("committed ") && self.lose_message {
+            self.lose_message = false;
+            return Err(SupervisorCheck::Unreachable);
+        }
+        self.device.ask(request)?;
+        match request.split_once(' ').unwrap().0 {
+            "check" => {
+                self.checks += 1;
+                if self.checks == 1 {
+                    signal_guest("pause-agent", "paused");
+                }
+            }
+            "committed" => self.settlements += 1,
+            _ => panic!("unexpected supervisor request"),
+        }
+        self.round_now()
+    }
+
+    fn answer(&mut self, timeout: Duration) -> Result<String, SupervisorCheck> {
+        self.device.answer(timeout)
+    }
+}
+
+impl CommitLink for Watched {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck> {
+        self.device.check_local(running)
+    }
+}
+
+fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
     use bootctl::mem::{MemStore, OpKind};
     use bootctl::txn::{Proof, Refusal, TxnError, commit_trial};
-    use bootctl::{Slot, Snapshot};
-    use std::os::linux::net::SocketAddrExt as _;
-    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use bootctl::{RepairReport, Snapshot};
 
-    assert_eq!(running.boot().slot, Slot::A);
-    let initial = common::record(
-        running.boot().record_seq,
-        Slot::B,
-        [running.build().system.build_id(), common::build(2)],
-    )
-    .encode()
-    .unwrap();
+    let slot = running.boot().slot;
+    let initial = selection::initial(&running);
     let mut store = MemStore::with_copies(initial.clone(), initial.clone());
-    let socket =
-        UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(SUPERVISOR_SOCKET).unwrap())
-            .unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
-    let responder = std::thread::spawn(move || {
-        for (i, request) in ["check", "check", "committed"].into_iter().enumerate() {
-            let mut buf = [0; 128];
-            let (n, from) = socket.recv_from(&mut buf).unwrap();
-            let (kind, nonce) = std::str::from_utf8(&buf[..n])
-                .unwrap()
-                .split_once(' ')
-                .unwrap();
-            assert_eq!(kind, request);
-            if i == 0 {
-                signal_guest("pause-agent", "paused");
-            }
-            let uptime = fs::read_to_string("/proc/uptime").unwrap();
-            let at = uptime.split_whitespace().next().unwrap();
-            let mut text = common::supervisor_text(&running)
-                .replace("200.00", at)
-                .replace("200.01", at)
-                .replace("26.10", "0.00");
-            if kind == "committed" {
-                text = text.replace("committed never", &format!("committed {at}"));
-            }
-            socket
-                .send_to_addr(format!("reply {nonce}\n{text}").as_bytes(), &from)
-                .unwrap();
-        }
-    });
-    let mut attempt = |store: &mut MemStore| {
-        let health = link.health(&running).unwrap();
+    let mut link = Watched::start(&running, device);
+    let attempt = |store: &mut MemStore, link: &mut Watched| {
+        let health = link.device.health(&running).unwrap();
         let proof = Proof {
             health,
             remote: common::remote_at(&running, Instant::now()),
         };
-        commit_trial(store, &running, &proof, &mut link, 0)
+        commit_trial(store, &running, &proof, link, 0)
     };
     assert_eq!(
-        attempt(&mut store),
+        attempt(&mut store, &mut link),
         Err(TxnError::Refused(Refusal::Unhealthy(HealthCheck::Agent)))
     );
     assert!(store.log.iter().all(|op| op.kind == OpKind::Read));
     assert_eq!(store.lebs, [initial.clone(), initial]);
+    if scenario == "expired" {
+        link.check_deadline(false);
+        selection::verify(&store, &running, false);
+        signal_guest("resume-agent", "resumed");
+        println!(
+            "LAB trial stalled_writes=0 last_feed=895 expired=yes watchdog_slot={}",
+            slot.other()
+        );
+        return;
+    }
     signal_guest("resume-agent", "resumed");
-    let done = attempt(&mut store).unwrap();
-    done.settled.unwrap();
-    responder.join().unwrap();
-    assert_eq!(done.record.active, Slot::A);
+    link.lose_message = scenario == "lost";
+    let done = attempt(&mut store, &mut link).unwrap();
+    if scenario == "lost" {
+        assert_eq!(done.settled, Err(SupervisorCheck::Unreachable));
+        assert_eq!(link.settlements, 0);
+        let saved = store.lebs.clone();
+        let before = store.log.len();
+        assert_eq!(
+            bootctl::txn::repair(&mut store, running.boot()).unwrap(),
+            RepairReport::Consistent { seq: 3 }
+        );
+        let recovered = bootctl::txn::settle_trial(&mut store, &running, &mut link).unwrap();
+        recovered.settled.unwrap();
+        assert_eq!(recovered.record, done.record);
+        assert!(store.log[before..].iter().all(|op| op.kind == OpKind::Read));
+        assert_eq!(store.lebs, saved);
+    } else {
+        done.settled.unwrap();
+    }
+    link.check_deadline(true);
+    assert_eq!(done.record.active, slot);
+    assert_eq!(
+        done.record.build_id[usize::from(slot.index())],
+        running.build().system.build_id()
+    );
     assert_eq!(
         store
             .log
@@ -143,5 +259,8 @@ fn trial(running: RunningSystem, mut link: DeviceLink) {
     let snapshot = Snapshot::load(&mut store);
     assert!(snapshot.consistent());
     assert_eq!(snapshot.newest(), Some(&done.record));
-    println!("LAB trial stalled_writes=0 retry_writes=2 settled=yes");
+    selection::verify(&store, &running, true);
+    println!(
+        "LAB trial stalled_writes=0 retry_writes=2 settled=yes last_feed=930 watchdog_slot={slot} scenario={scenario}"
+    );
 }

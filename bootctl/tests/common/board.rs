@@ -71,6 +71,7 @@ impl Round {
 pub struct Board {
     dir: PathBuf,
     parent: Child,
+    socket: String,
     commands: Option<ChildStdin>,
     rounds: BufReader<ChildStdout>,
 }
@@ -116,7 +117,15 @@ impl Board {
         first: Round,
         change: impl FnOnce(&Path),
     ) -> Board {
-        Board::boot(dir, boot, id, first, change, "")
+        Board::boot(
+            dir,
+            boot,
+            id,
+            first,
+            change,
+            "",
+            (supervisor(), socket_name(dir)),
+        )
     }
 
     pub fn start_closed(
@@ -126,26 +135,43 @@ impl Board {
         first: Round,
         closed: &str,
     ) -> Board {
-        Board::boot(dir, boot, id, first, |_| {}, closed)
+        Board::boot(
+            dir,
+            boot,
+            id,
+            first,
+            |_| {},
+            closed,
+            (supervisor(), socket_name(dir)),
+        )
     }
 
     pub fn start_refused(dir: &Path, boot: &BootInfo, first: Round, closed: &str) -> String {
-        let mut child = Board::spawn(dir, boot, &super::boot_id(1), first, |_| {}, closed);
+        let mut child = Board::spawn(
+            dir,
+            boot,
+            &super::boot_id(1),
+            first,
+            |_| {},
+            closed,
+            (supervisor(), &socket_name(dir)),
+        );
         assert_eq!(child.wait().unwrap().code(), Some(1));
         let log = fs::read_to_string(dir.join("kmsg")).unwrap();
         fs::remove_dir_all(dir).unwrap();
         log
     }
 
-    fn boot(
+    pub fn boot(
         dir: &Path,
         boot: &BootInfo,
         id: &BootId,
         first: Round,
         change: impl FnOnce(&Path),
         closed: &str,
+        (program, socket): (&Path, String),
     ) -> Board {
-        let mut parent = Board::spawn(dir, boot, id, first, change, closed);
+        let mut parent = Board::spawn(dir, boot, id, first, change, closed, (program, &socket));
         let commands = parent.stdin.take();
         let rounds = BufReader::new(parent.stdout.take().unwrap());
         assert!(
@@ -156,6 +182,7 @@ impl Board {
         let mut board = Board {
             dir: dir.to_owned(),
             parent,
+            socket,
             commands,
             rounds,
         };
@@ -170,6 +197,7 @@ impl Board {
         first: Round,
         change: impl FnOnce(&Path),
         closed: &str,
+        (program, socket): (&Path, &str),
     ) -> Child {
         let _ = fs::remove_dir_all(dir);
         let chosen_dir = dir.join("sys/firmware/devicetree/base/chosen");
@@ -206,11 +234,11 @@ impl Board {
             fs::write(dir.join(name), text).unwrap();
         }
         change(dir);
-        Command::new(supervisor())
+        Command::new(program)
             .env("OD_BOARD", dir)
             .env("OD_START", first.line())
             .env("OD_CLOSED", closed)
-            .env("OD_SOCKET", socket_name(dir))
+            .env("OD_SOCKET", socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -250,7 +278,7 @@ impl Board {
     }
 
     pub fn socket(&self) -> String {
-        socket_name(&self.dir)
+        self.socket.clone()
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

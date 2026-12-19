@@ -88,9 +88,26 @@ The final init script `S99opendot-boot` atomically publishes the current kernel 
 
 A Linux updater can call `DeviceLink::health(&running)` on its link to collect the initial `LocalHealth`. The same link provides the supervisor exchange and the mandatory final probe. Each local probe requires a single regular marker for this boot, runs [the encrypted service check](home-assistant.md#checking-the-local-encrypted-service) with a clean environment and a two-second helper budget, then rereads the running system identity and marker. A device without a provisioned API key cannot pass. This does not start an updater, expose a write interface, set `R` or change the watchdog policy. There is still no deployed caller.
 
-**ARM64 guest test.** Build `opendot-agent` and the `opendot-bootctl` integration test `device` for `aarch64-unknown-linux-musl` in release mode. In a disposable initramfs use `tools/agent-health-guest.sh` as `/init`, the test executable as `/test-device`, the agent as `/usr/bin/opendot-agent`, and the overlay's supervisor script and completion script at their image paths. Include BusyBox and its libraries, shell, core utilities, awk, grep, base64, mount, ifconfig and poweroff. Provide empty mount points for proc, sys, dev, tmp and run, and an empty `/etc/opendot`. Use a QEMU virt kernel with device tree, procfs, sysfs, tmpfs, IPv4 and Unix sockets, `-nic none`, the single kernel argument `opendot.health=1` alongside the console settings, and a host timeout. The test generates its own key and synthetic boot inputs. It uses only loopback, with a synthetic MAC file.
+**ARM64 guest test.** Build `opendot-agent` and the `opendot-bootctl` integration test `device` for `aarch64-unknown-linux-musl` in release mode. In a disposable initramfs use `tools/agent-health-guest.sh` as `/init`, the test executable as `/test-device`, the agent as `/usr/bin/opendot-agent`, and the overlay's supervisor script and completion script at their image paths. Include BusyBox and its libraries, shell, core utilities, awk, grep, base64, ln, mount, ifconfig and poweroff. Provide empty mount points for proc, sys, dev, tmp and run, and an empty `/etc/opendot`. Use a QEMU virt kernel with device tree, procfs, sysfs, tmpfs, IPv4 and Unix sockets, `-nic none`, the single kernel argument `opendot.health=1` alongside the console settings, and a host timeout. The test generates its own key and synthetic boot inputs. It uses only loopback, with a synthetic MAC file.
 
-The guest pauses the actual agent after the first supervisor request and before the reply. The test requires zero record changes, then resumes the agent and requires two writes and a successful settlement on retry. The record store is in memory and the watchdog replies are scripted. Both image profiles passed. Omitting the final local probe in a scratch build produced an incorrect commit and failed the test. This exercise counts as zero hardware trials and zero power cuts.
+Add two static ARM64 executables to the disposable initramfs. From the repository root, with `ROOT` pointing to its staging directory, build the watchdog daemon with the board simulator and the U-Boot selection driver.
+
+```sh
+CC=aarch64-linux-gnu-gcc sh tools/build-ota-sim-supervisor.sh "$ROOT/supervisor" -static
+board=bootloader/u-boot/src/board/opendot/cannoli
+aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
+    bootctl/tests/oracle/driver.c "$board/opendot_ab.c" -o "$ROOT/oracle"
+```
+
+For each trial slot the guest pauses the agent after the first supervisor request and before the reply. The final encrypted probe must fail with both record copies unchanged. The daemon exchanges messages over its Unix socket. The test advances the simulated board clock in five-second steps after the exchange and compares the daemon's report with watchdog keepalive calls.
+
+| Scenario | Expected result |
+|---|---|
+| Agent remains paused | Last feed at 895 s, trial expired at 900 s and still expired at 930 s. U-Boot selects the previous slot with `trial-failed` on a simulated watchdog reset. |
+| Agent resumes before retry | Two record writes and a successful settlement. Feeding continues through 930 s. U-Boot selects the new slot on both watchdog and orderly resets. |
+| First `committed` message lost after both writes | Repair finds consistent copies and a second settlement succeeds without another write. The same feed and slot checks apply. |
+
+The C selection code reads the resulting in-memory records. The test models the warm reset register, assumes both slots load and uses synthetic reachability and remote confirmation. It does not reboot the guest, exercise physical watchdog hardware, write NAND or verify FIT signatures. These cases count as zero hardware trials and zero power cuts. Both agent profiles passed all six trial cases in ARM64 QEMU. Delaying expiry by five seconds in a scratch daemon failed the 900 s assertion. A scratch build omitting the final local probe incorrectly committed the trial and failed the earlier guest check.
 
 **Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s, up to 900 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 

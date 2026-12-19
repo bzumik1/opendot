@@ -17,7 +17,9 @@ set -- /sys/class/net/*
 trap 'echo LAB-FAIL; poweroff -f' EXIT
 /bin/busybox ifconfig lo up
 mount -t tmpfs none /sys/class/net
-mkdir /sys/class/net/wlan0 /run/wifi /run/opendot
+mkdir /sys/class/net/wlan0 /run/wifi
+ln -s /tmp/board/proc/1/root/run/opendot /run/opendot
+export OPENDOT_ORACLE=/oracle
 mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 2 0 0 0 0 1)
 echo "$mac" >/sys/class/net/wlan0/address
 : >/run/wifi/address-set
@@ -32,25 +34,6 @@ printf '%032d' 1 >opendot,fit-sha256
 cd /
 id=$(cat /proc/sys/kernel/random/boot_id)
 printf 'format 1\nboot-id %s\nslot a\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" 1 >/etc/opendot/running-system
-cat >/run/opendot/supervisor <<EOF
-format 2
-boot-id $id
-slot a
-trial 1
-checked 0.00
-alive 1
-network 1
-feed 1
-keepalive ok
-keepalive-failures 0
-fed 0.00
-deadline 300
-confirmed 0.00
-commit-deadline 900
-committed never
-expired 0
-end
-EOF
 check() {
     echo "LAB case $1"
     OPENDOT_EXPECT="$2" /test-device --ignored --exact local_agent_health --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
@@ -91,18 +74,25 @@ check changed-key agent
 cp /tmp/key "$key"
 check restored ok
 agent=$(cat /run/opendot-agent.child)
-(
-    while [ ! -e /run/pause-agent ]; do sleep 0.02; done
-    kill -STOP "$agent"
-    while ! grep -q '^State:.*T ' "/proc/$agent/status"; do sleep 0.02; done
-    : >/run/paused
-    while [ ! -e /run/resume-agent ]; do sleep 0.02; done
-    kill -CONT "$agent"
-    : >/run/resumed
-) &
-pauser=$!
-check mid-commit trial
-wait "$pauser"
+for slot in a b; do
+    printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
+    printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
+    for scenario in expired trial lost; do
+        rm -f /run/pause-agent /run/paused /run/resume-agent /run/resumed
+        (
+            while [ ! -e /run/pause-agent ]; do sleep 0.02; done
+            kill -STOP "$agent"
+            while ! grep -q '^State:.*T ' "/proc/$agent/status"; do sleep 0.02; done
+            : >/run/paused
+            while [ ! -e /run/resume-agent ]; do sleep 0.02; done
+            kill -CONT "$agent"
+            : >/run/resumed
+        ) &
+        pauser=$!
+        check "mid-commit-$slot-$scenario" "$scenario"
+        wait "$pauser"
+    done
+done
 kill -STOP "$agent"
 "$s" ready
 check stopped agent
