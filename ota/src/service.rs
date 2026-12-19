@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::BootReason;
-use bootctl::confirm::SigningKey;
+use bootctl::confirm::{SIGNED_STATEMENT_BYTES, SigningKey};
 use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome, Reply, Seen};
 use bootctl::identity::BuildIdentity;
 
@@ -548,7 +548,7 @@ impl Service {
         &self,
         device: &Device,
         link: &Link,
-    ) -> Result<Result<[u8; 256], LinkError>, Fatal> {
+    ) -> Result<Result<[u8; SIGNED_STATEMENT_BYTES], LinkError>, Fatal> {
         let nonce = self.lock().control.query(&device.key, Instant::now())?;
         let answer = link.statement(&nonce);
         self.heard(device, !matches!(answer, Err(LinkError::Silent)));

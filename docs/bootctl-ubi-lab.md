@@ -4,9 +4,11 @@ The [subsequent QEMU run](ubi-current-results.md) covers the supervised pair pro
 
 `bootctl-ubi/` holds the lab that runs the A/B record code on real UBI in a QEMU guest with a synthetic NAND (`lab/synthnand.c`), plus the pair guest that drives the updater of `ota-sim` over that UBI. It was imported unchanged from `t3-hp/require-bootable-trials` (632db5c) in its own commit. The second commit adapts only the transfer extraction and the pair guest to the integrated updater of `t3-hp/cannoli-integration-evidence` (09126f0). Nothing under `bootctl/`, `ota/` or `ota-sim/` is changed.
 
+Current builds extract the eight transfer sources at `38ac3a1`. Its device code uses `repair_trial` during an update trial. The earlier revisions below identify historical runs.
+
 ## What was adapted
 
-- `lab/extract-transfer.sh` pins 09126f02fbff231dc7cb77d13148fa48bead8208 and extracts eight files by blob ID instead of five: `conditions.rs`, `device.rs`, `faults.rs`, `supervision.rs` and `volumes.rs` of `ota-sim`, and `approved.rs`, `files.rs` and `measure.rs` of `ota`.
+- `lab/extract-transfer.sh` originally pinned 09126f02fbff231dc7cb77d13148fa48bead8208 and extracted eight files by blob ID instead of five: `conditions.rs`, `device.rs`, `faults.rs`, `supervision.rs` and `volumes.rs` of `ota-sim`, and `approved.rs`, `files.rs` and `measure.rs` of `ota`.
 - `pair/model` and `pair/tests/guest.rs` mount the three new modules next to `device.rs`.
 - `pair/store` implements what the new `FileStore` callers use. `ops` counts reads and changes, `reattach` and `clear_faults` do nothing, `powered` is always true, and `inject` panics: record faults do not exist on UBI, the NAND faults of the lab replace them. `FileError` is `UbiError`, which already has `Busy`.
 - `pair/tests/guest/trust.rs` makes the signed approved list (`opendot-ota-approved 2`, sequence, Ed25519 signature) with a fixed lab approver key, and the `Bench` of the new `power_on`. The old unsigned list of `prepare-pairs.sh` is still read, for its builds only.

@@ -199,7 +199,7 @@ pub fn controller_key() -> SigningKey {
 }
 
 pub fn confirm_by_hand(key: &SigningKey, signed_statement: &[u8]) -> [u8; 64] {
-    let mut message = b"opendot trial confirmation 1\0".to_vec();
+    let mut message = b"opendot trial confirmation 2\0".to_vec();
     message.extend_from_slice(&signed_statement[..STATEMENT_BYTES]);
     key.sign(&message).to_bytes()
 }
@@ -288,8 +288,19 @@ impl SupervisorLink for HealthyLink {
 }
 
 pub fn remote_at(running: &RunningSystem, now: Instant) -> RemoteConfirmation {
+    let boot = running.boot();
+    let mut builds = [build(1), build(2)];
+    builds[usize::from(boot.slot.index())] = running.build().system.build_id();
+    let mut store = match record(boot.record_seq, boot.slot.other(), builds).encode() {
+        Ok(raw) => MemStore::with_copies(raw.clone(), raw),
+        Err(_) => MemStore::erased(),
+    };
+    remote_with(running, now, &mut store)
+}
+
+fn remote_with(running: &RunningSystem, now: Instant, store: &mut MemStore) -> RemoteConfirmation {
     let mut confirmer = Confirmer::new(device_key(1), controller_key().verifying_key());
-    let record = Snapshot::load(&mut MemStore::erased());
+    let record = Snapshot::load(store);
     let statement = confirmer.statement(running, &record, [7; 32], now).unwrap();
     let confirmation = confirm_by_hand(&controller_key(), &statement);
     confirmer.accept(&confirmation, now).unwrap()
@@ -304,6 +315,19 @@ pub fn proof_of(running: &RunningSystem) -> Proof {
 
 pub fn proof(boot: &BootInfo, id: &BootId, build: BuildId) -> Proof {
     proof_of(&running(boot, id, build))
+}
+
+pub fn proof_before(boot: &BootInfo, id: &BootId, before: &Record) -> Proof {
+    let raw = before.encode().unwrap();
+    let running = running(boot, id, before.build_id[usize::from(boot.slot.index())]);
+    Proof {
+        health: health(&running, epoch()),
+        remote: remote_with(
+            &running,
+            epoch(),
+            &mut MemStore::with_copies(raw.clone(), raw),
+        ),
+    }
 }
 
 pub fn commit_trial(
@@ -509,7 +533,12 @@ impl<S: SimStore> Device<S> {
 
     pub fn proof(&self) -> Proof {
         let boot = self.boot.unwrap();
-        proof(&boot, &boot_id(self.boots), self.running_build())
+        let running = running(&boot, &boot_id(self.boots), self.running_build());
+        let mut snapshot = MemStore::with_copies(self.store.raw(0), self.store.raw(1));
+        Proof {
+            health: health(&running, epoch()),
+            remote: remote_with(&running, epoch(), &mut snapshot),
+        }
     }
 
     pub fn running(&self) -> Slot {

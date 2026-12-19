@@ -9,7 +9,7 @@ use bootctl::record::{
 use bootctl::seq;
 use bootctl::slot::Slot;
 use bootctl::txn::{self, Refusal, RepairReport, TxnError};
-use common::{boot_id, build, info, proof, record, running};
+use common::{boot_id, build, info, proof_before, record, running};
 
 const BOOT_SEQS: [u32; 5] = [1, 6, 0x7fff_ffff, SEQ_LAST - 1, SEQ_LAST];
 const BOOT_SEQ: u32 = 6;
@@ -202,7 +202,7 @@ fn a_commit_cut_at_its_first_write_is_repaired() {
                     &mut store,
                     &boot,
                     &id,
-                    &proof(&boot, &id, build_of(slot)),
+                    &proof_before(&boot, &id, &old),
                     build_of(slot),
                     COMMIT_TIME,
                 )

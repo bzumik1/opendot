@@ -6,7 +6,7 @@ use bootctl::store::RecordStore;
 use bootctl::txn::{self, TxnError};
 
 use super::updater::idx;
-use super::{boot_id, build, evidence, info, proof, record};
+use super::{boot_id, build, evidence, info, proof_before, record};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
@@ -69,7 +69,7 @@ pub fn case(step: Step, seq: u32, x: Slot) -> Case {
 pub fn apply(step: Step, vol: &mut dyn RecordStore, c: &Case) -> Result<(), TxnError> {
     let id = boot_id(3);
     let running = c.before.build_id[idx(c.boot.slot)];
-    let p = proof(&c.boot, &id, running);
+    let p = proof_before(&c.boot, &id, &c.before);
     let target = c.boot.slot.other();
     match step {
         Step::Disable | Step::Disarm => txn::begin_update(vol, &c.boot, target).map(drop),

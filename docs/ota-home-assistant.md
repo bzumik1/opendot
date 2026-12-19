@@ -185,11 +185,15 @@ The simulated clock stops at every supervisor round (5 s), so a busy host slows 
 
 Two more files in the device's directory belong to this. `supervisor-fault` holds `lose-request|lose-reply check|committed N` and loses the next `N` messages of that kind. `trials` is written by the simulator, one line per finished trial: `boot 2 uptime 925.00 fed 895.00 committed no`.
 
+## Statement compatibility
+
+The simulator and controller use [version 2 statements](bootctl.md#remote-confirmation). A signed statement is 320 bytes. The local socket response occupies 644 bytes including the prefix, hexadecimal encoding and newline. Both peers must use the same version. Finish any open attempt before changing versions. A version 1 response has the wrong length and appears as a silent link. There is no downgrade path.
+
 ## When the result of a commit is unclear
 
 A commit writes two copies of the record. The device can lose its power between them, a write or a read can fail, and the answer can get lost. [bootctl.md](bootctl.md) lists what the copies then hold. The rules across the three parts:
 
-- **`Committed` needs two copies that were read, are valid and identical, and name the running slot.** The device says so in a signed statement with a fresh nonce. A missing answer, the newest copy alone or an earlier statement is never enough.
+- **`Committed` needs two copies that were read, are valid and identical, and name the running slot.** The signed statement includes the agreed record and a fresh nonce. The controller checks the current sequence and ordered build before closing the attempt. A missing answer, the newest copy alone or an earlier statement is never enough.
 - **`Failed` needs a decided record too.** While the copies differ or one cannot be read, the job stays open with `commit_undecided` in `note`, and `record_undecided` is true in the entity.
 - **Nothing is repeated blindly.** A device writes the commit at most once per boot, whatever confirmations arrive. The controller orders one trial per attempt and after an unclear answer only asks for a statement.
 - **The device repairs first.** `repair` runs in every boot before any statement, and after an uncertain error before any other operation. Its write is tried once per boot. In a trial boot `settle_trial` follows, so a commit that turns out to be complete also lifts the supervisor's 900 s limit.

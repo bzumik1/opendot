@@ -411,6 +411,21 @@ impl Controller {
         }
     }
 
+    fn check_record(statement: &Statement, order: &Order, seq: u32) -> Result<(), ControlError> {
+        let rec = statement.current().ok_or(ControlError::BadStatement)?;
+        if rec.seq != seq {
+            return Err(ControlError::Mismatch(Item::Seq));
+        }
+        if !rec.is_bootable(order.slot) {
+            return Err(ControlError::Mismatch(Item::Slot));
+        }
+        let build = rec.build_id[usize::from(order.slot.index())];
+        if build == [0; 8] || build != order.build.system.build_id() {
+            return Err(ControlError::Mismatch(Item::Build));
+        }
+        Ok(())
+    }
+
     fn judge(
         &mut self,
         index: usize,
@@ -431,7 +446,10 @@ impl Controller {
         if elsewhere {
             match statement.standing {
                 Standing::Undecided => return Ok(Reply::Undecided),
-                Standing::OtherSlot if !fell_back => return Ok(Reply::CommittedNotRunning),
+                Standing::OtherSlot if !fell_back => {
+                    Self::check_record(statement, order, crate::seq::next(order.seq))?;
+                    return Ok(Reply::CommittedNotRunning);
+                }
                 Standing::OtherSlot | Standing::Committed => {}
             }
         }
@@ -451,6 +469,7 @@ impl Controller {
                 if boot.record_seq != expected {
                     return Err(ControlError::Mismatch(Item::Seq));
                 }
+                Self::check_record(statement, order, crate::seq::next(order.seq))?;
                 self.ledger.set(index, Outcome::Committed)?;
                 return Ok(Reply::Committed);
             }
@@ -461,6 +480,7 @@ impl Controller {
         if boot.record_seq != order.seq {
             return Err(ControlError::Mismatch(Item::Seq));
         }
+        Self::check_record(statement, order, order.seq)?;
         Ok(Reply::Confirm(statement.confirm(&self.key)))
     }
 

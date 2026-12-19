@@ -61,6 +61,7 @@ pub enum Refusal {
     Supervisor(SupervisorCheck),
     ConfirmationFromAnotherBoot,
     ConfirmationForAnotherSystem,
+    ConfirmationForAnotherRecord,
     ConfirmationExpired,
     ApprovalFromAnotherBoot,
     AlreadyCommitted,
@@ -688,6 +689,9 @@ pub fn commit_trial(
         return Err(Refusal::TargetNotBootable.into());
     }
     require_build(&rec, slot, running_build)?;
+    if !proof.remote.matches_record(&snap) {
+        return Err(Refusal::ConfirmationForAnotherRecord.into());
+    }
     let mut next = successor(&rec);
     next.active = slot;
     next.flags |= slot.bootable_flag() | slot.other().bootable_flag();

@@ -215,6 +215,25 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
         [initial.clone(), initial.clone()]
     );
     println!("LAB controller previous_boot=refused writes=0");
+    let mut other = bootctl::record::parse(&initial).unwrap();
+    other.max_fail = 4;
+    let raw = other.encode().unwrap();
+    assert_ne!(raw, initial);
+    let mut fixture = bootctl::mem::MemStore::with_copies(raw.clone(), raw);
+    let changed = Proof {
+        remote: remote::confirm(&running, &mut fixture),
+        health: link.device.health(&running).unwrap(),
+    };
+    assert_eq!(
+        commit_trial(&mut store, &running, &changed, &mut link, 0),
+        Err(TxnError::Refused(Refusal::ConfirmationForAnotherRecord))
+    );
+    assert_eq!(link.checks, 0);
+    assert_eq!(
+        checkpoint(&mut store, 0),
+        [initial.clone(), initial.clone()]
+    );
+    println!("LAB controller other_record=refused same_seq=yes writes=0");
     let attempt = |store: &mut dyn bootctl::store::RecordStore, link: &mut Watched| {
         let health = link.device.health(&running).unwrap();
         let proof = Proof {

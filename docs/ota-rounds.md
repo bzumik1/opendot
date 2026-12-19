@@ -18,7 +18,21 @@ Start with 1.0 in A. Install the other version 50 times. After each even-numbere
 - Home Assistant checks both file timestamps and sizes, hashes both pairs, checks the approval, and requires one new attempt and commit per operation. Both target file stamps must change on install and neither may change on rollback. At the end it checks the supervisor trial log independently. It stops the controller, waits for the entity to become unavailable, then stops the simulated device. After restart it requires both processes to recover the same selection, slots, records, approvals and ledger on one fresh simulated boot.
 - The guest formats once and seeds B with a small filler before counting installs. Each target eraseblock must have a newer UBI sequence number after the install. The guest checks the bootable markers, both record copies, build identities, payload hashes and unmapped tails. It checks which blocks change during a trial, requires one successful supervisor report and reopens the device after UBI reattachment. The original C selection oracle checks record ordering. No new bad block or read-only transition is allowed.
 
-## Results
+## Checking the order across reboots
+
+The current guest uses the [version 2 statement](bootctl.md#remote-confirmation) and a controller ledger in the guest filesystem. The rig saves the device public key returned at creation. For each trial it records an order from the running boot ID, the target package identity, slot and sequence. A query before the restart must return `NotYet`. The rig reopens the ledger after the simulated trial boot and the device receives a confirmation only through the controller. Signing leaves the order open. A fresh signed statement after the commit must close it.
+
+After an orderly simulated reboot the boot ID must change, the boot reason must be normal and the record must have advanced once. The guest reopens the ledger again, checks for one new committed order and asks the running device for another statement. The controller and simulator exchange messages in process. The ledger survives these simulated restarts within the same kernel boot. The test makes no claim about persistence across loss of guest power.
+
+The comparison requires the controller result for every trial in order, including the install immediately before each rollback. Each line identifies the slot, the sequence ordered before the trial and the previous number of ledger entries. Earlier guest logs containing only round endpoints cannot pass this comparison.
+
+## Version 2 replay on 19 December 2026
+
+The two paths used the four payloads listed above. Home Assistant Core passed 177 checks in the series and 338 in the separate fault suite. The series took 58 seconds including process restarts. The fault suite preserved the active pair across 20 interrupted transfers, detected four changed bytes in separate transfers and fell back in both trials without confirmation.
+
+The ARM64 guest completed the series in 382 seconds. All 75 trial slots and all 50 round endpoints agreed across the two paths. The final state was 1.1 in B with record sequence 177, 49 identical rewrites and no bad blocks. The comparison rejected a wrong intermediate slot, trial sequence, ledger index or restart result, a reversed pair of trials, a missing trial, a duplicate, a log without controller events and a reported bad block. These were isolated tests with simulated devices. No physical power cuts were performed.
+
+## Original results
 
 Home Assistant Core 2026.12.2 passed 177 checks in each of two runs with independently generated test keys. Both loops including process restart took 59 seconds each. Peak resident memory across the two runs was 1916 KiB for the controller and 1812 KiB for the device. Both ended on 1.1 in B. The separate `real` suite passed 338 checks. It killed the device or controller at five transfer points in both directions, 20 interruptions in total. The active pair survived every case. The four single-byte write faults were detected and both trials without confirmation fell back.
 

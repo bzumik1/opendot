@@ -37,10 +37,11 @@ def compare_logs(ha, guest):
                r"identical_rewrites=49 bad_blocks=0 seconds=\d+$")
     require(guest.count("LAB rounds ok") == 1 and re.search(summary, guest, re.M), "guest summary")
     steps = [line for line in ha.splitlines() if line.startswith("ok: install ")]
-    rounds = [line for line in guest.splitlines() if line.startswith("LAB rounds install ")]
-    require(len(steps) == 75 and len(rounds) == 50, "wrong operation count")
+    events = [line for line in guest.splitlines()
+              if line.startswith(("LAB rounds install ", "LAB controller trial "))]
+    require(len(steps) == 75 and len(events) == 125, "wrong operation count")
     slot, previous, rollbacks = "a", "b", 0
-    for index, line in enumerate(rounds, 1):
+    for index in range(1, 51):
         for op in (["install", "rollback"] if index % 2 == 0 else ["install"]):
             slot, previous = previous, slot
             version = "1.1" if slot == "b" else "1.0"
@@ -49,11 +50,16 @@ def compare_logs(ha, guest):
                         f"both pairs are the approved files, slot {previous} is untouched, "
                         "one committed attempt (wrong: [])")
             require(steps.pop(0) == expected, f"Home Assistant round {index} {op}")
+            before = index + rollbacks - 1
+            trial_seq = 2 + 3 * index + rollbacks - 1
+            expected = (f"LAB controller trial slot={slot} seq={trial_seq} "
+                        f"before={before} reboot=committed")
+            require(events.pop(0) == expected, f"guest trial {index} {op}")
         build = "new" if slot == "b" else "old"
         seq = 2 + 3 * index + rollbacks
         expected = f"LAB rounds install {index} rollbacks {rollbacks}: runs {build} from slot {slot}, seq {seq}"
-        require(re.fullmatch(re.escape(expected) + r", \d+ s", line), f"guest round {index}")
-    print("50/50 round endpoints agree, 75 trials per path, final slot B, sequence 177")
+        require(re.fullmatch(re.escape(expected) + r", \d+ s", events.pop(0)), f"guest round {index}")
+    print("50/50 round endpoints and 75/75 trial slots agree, final slot B, sequence 177")
 
 
 if __name__ == "__main__":

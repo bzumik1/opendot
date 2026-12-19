@@ -5,6 +5,7 @@ pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 
 use crate::chosen::{BootInfo, BootReason};
 use crate::identity::{BuildIdentity, RunningSystem, SystemId};
+use crate::record::{self, RECORD_LEN, Record};
 use crate::slot::Slot;
 use crate::snapshot::Snapshot;
 use crate::uboot::FAIL_COUNT_MAX;
@@ -14,11 +15,11 @@ pub type DeviceKey = [u8; 32];
 
 pub const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 pub const SIGNATURE_BYTES: usize = 64;
-pub const STATEMENT_BYTES: usize = 192;
+pub const STATEMENT_BYTES: usize = 192 + RECORD_LEN;
 pub const SIGNED_STATEMENT_BYTES: usize = STATEMENT_BYTES + SIGNATURE_BYTES;
 
-const STATEMENT_CONTEXT: &[u8] = b"opendot device statement 1\0";
-const CONFIRMATION_CONTEXT: &[u8] = b"opendot trial confirmation 1\0";
+const STATEMENT_CONTEXT: &[u8] = b"opendot device statement 2\0";
+const CONFIRMATION_CONTEXT: &[u8] = b"opendot trial confirmation 2\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmError {
@@ -42,8 +43,8 @@ impl Standing {
         Standing::Undecided,
     ];
 
-    fn of(record: &Snapshot, running: &RunningSystem) -> Standing {
-        let Some(current) = record.newest().filter(|_| record.consistent()) else {
+    fn of(raw: &[u8; RECORD_LEN], running: &RunningSystem) -> Standing {
+        let Ok(current) = record::parse(raw) else {
             return Standing::Undecided;
         };
         let slot = running.boot().slot;
@@ -67,6 +68,7 @@ pub(crate) struct Statement {
     pub controller_nonce: Nonce,
     pub device_nonce: Nonce,
     pub standing: Standing,
+    raw: [u8; RECORD_LEN],
     pub running: RunningSystem,
 }
 
@@ -92,7 +94,21 @@ fn verified(
     })
 }
 
+fn agreed_header(snapshot: &Snapshot) -> [u8; RECORD_LEN] {
+    if snapshot.consistent()
+        && let Some(raw) = snapshot.newest_raw()
+        && let Some((header, _)) = raw.split_first_chunk::<RECORD_LEN>()
+    {
+        return *header;
+    }
+    [0; RECORD_LEN]
+}
+
 impl Statement {
+    pub fn current(&self) -> Option<Record> {
+        record::parse(&self.raw).ok()
+    }
+
     pub fn encode(&self) -> [u8; STATEMENT_BYTES] {
         let boot = self.running.boot();
         let build = self.running.build();
@@ -114,6 +130,7 @@ impl Statement {
             &build.fit_sha256,
             &build.system.sha256,
             &[0; 4],
+            &self.raw,
         ] {
             out[at..at + part.len()].copy_from_slice(part);
             at += part.len();
@@ -138,6 +155,8 @@ impl Statement {
         let bytes = u32::from_le_bytes(take(4).try_into().ok()?);
         let fit_sha256 = take(32).try_into().ok()?;
         let sha256 = take(32).try_into().ok()?;
+        take(4);
+        let header = take(RECORD_LEN).try_into().ok()?;
         let reason = *BootReason::ALL.get(usize::from(flags[1]))?;
         if flags[2] > FAIL_COUNT_MAX {
             return None;
@@ -146,6 +165,7 @@ impl Statement {
             device,
             controller_nonce,
             device_nonce,
+            raw: header,
             standing: *Standing::ALL.get(usize::from(flags[3]))?,
             running: RunningSystem::claimed(
                 BootInfo {
@@ -162,7 +182,13 @@ impl Statement {
                 },
             ),
         };
-        (statement.encode() == *raw && statement.running.build().is_complete()).then_some(statement)
+        if header != [0; RECORD_LEN] && statement.current().is_none() {
+            return None;
+        }
+        (statement.encode() == *raw
+            && statement.running.build().is_complete()
+            && statement.standing == Standing::of(&header, &statement.running))
+        .then_some(statement)
     }
 
     pub fn open(key: &VerifyingKey, signed: &[u8]) -> Option<Statement> {
@@ -183,10 +209,15 @@ impl Statement {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemoteConfirmation {
     seen: RunningSystem,
+    raw: [u8; RECORD_LEN],
     valid_until: Instant,
 }
 
 impl RemoteConfirmation {
+    pub(crate) fn matches_record(&self, snapshot: &Snapshot) -> bool {
+        self.raw != [0; RECORD_LEN] && self.raw == agreed_header(snapshot)
+    }
+
     pub fn seen(&self) -> &RunningSystem {
         &self.seen
     }
@@ -226,11 +257,13 @@ impl Confirmer {
         now: Instant,
     ) -> Result<[u8; SIGNED_STATEMENT_BYTES], ConfirmError> {
         self.pending = None;
+        let header = agreed_header(record);
         let statement = Statement {
             device: self.device.verifying_key().to_bytes(),
             controller_nonce,
             device_nonce: fresh_nonce()?,
-            standing: Standing::of(record, running),
+            standing: Standing::of(&header, running),
+            raw: header,
             running: *running,
         };
         let raw = statement.encode();
@@ -265,6 +298,7 @@ impl Confirmer {
         }
         let confirmed = RemoteConfirmation {
             seen: pending.statement.running,
+            raw: pending.statement.raw,
             valid_until: pending.valid_until,
         };
         self.pending = None;

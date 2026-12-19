@@ -633,7 +633,7 @@ fn both_ways() -> String {
             );
             let mut dev = rig.power_on();
             let seq = records()[0].seq;
-            trial(&mut dev, target, seq, &other);
+            trial(&rig, &mut dev, target, seq, &other);
             drop(dev);
             outage();
             let dev = Rig::power_on(&rig);
@@ -710,7 +710,7 @@ fn switch(rig: &mut Rig) {
     let boot = dev.boot_id();
     let seq = dev.retained(&boot, target, &next.identity).unwrap();
     assert_eq!(records()[0].seq, seq);
-    trial(&mut dev, target, seq, &next);
+    trial(rig, &mut dev, target, seq, &next);
     drop(dev);
     outage();
     let now = trials();

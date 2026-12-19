@@ -1405,3 +1405,223 @@ fn committed_requires_the_ordered_transition_and_current_agreement() {
         }
     }
 }
+
+#[test]
+fn a_changed_record_between_confirmation_and_commit_never_gets_written() {
+    for active in Slot::ALL {
+        let (_, mut unit, mut control, _) = trial("changed-after-answer", active);
+        let now = Instant::now();
+        let remote = unit.confirmed(&mut control, now);
+        let mut changed = bootctl::record::parse(&unit.files()[0]).unwrap();
+        changed.max_fail = if changed.max_fail == 3 { 4 } else { 3 };
+        let raw = changed.encode().unwrap();
+        for n in 0..2 {
+            unit.dev.store.change(n, &raw).unwrap();
+        }
+        let before = unit.files();
+        let ops = unit.dev.store.ops();
+        assert!(matches!(
+            unit.commit(remote, now),
+            Err(TxnError::Refused(_))
+        ));
+        assert_eq!(unit.dev.store.ops(), ops + 2);
+        assert_eq!(unit.files(), before);
+        assert_eq!(last(&control), Outcome::Started);
+        let fresh = unit.confirmed(&mut control, now);
+        assert_eq!(
+            unit.commit(fresh, now).unwrap().record.max_fail,
+            changed.max_fail
+        );
+    }
+}
+
+#[test]
+fn the_current_record_must_match_the_order_even_with_a_correct_handoff() {
+    for active in Slot::ALL {
+        let (_, mut unit, mut control, order) = trial("wrong-current", active);
+        let mut rec = bootctl::record::parse(&unit.files()[0]).unwrap();
+        let next = bootctl::seq::next(order.seq);
+        let mut report = |control: &mut Controller, rec: &bootctl::Record| {
+            for n in 0..2 {
+                unit.dev.store.change(n, &rec.encode().unwrap()).unwrap();
+            }
+            unit.exchange(control, Link::Up, Instant::now())
+        };
+        for (slot, seq) in [
+            (active, next),
+            (order.slot, order.seq),
+            (order.slot, bootctl::seq::next(next)),
+        ] {
+            rec.active = slot;
+            rec.seq = seq;
+            let response = report(&mut control, &rec);
+            assert!(
+                matches!(
+                    response,
+                    Exchange::Refused(ControlError::Mismatch(Item::Seq))
+                ),
+                "{response:?}"
+            );
+            assert_eq!(last(&control), Outcome::Started);
+        }
+        rec.active = active;
+        rec.seq = order.seq;
+        let index = usize::from(order.slot.index());
+        let build = rec.build_id[index];
+        rec.build_id[index] = [0; 8];
+        assert!(matches!(
+            report(&mut control, &rec),
+            Exchange::Refused(ControlError::Mismatch(Item::Build))
+        ));
+        rec.build_id[index] = build;
+        rec.flags &= !order.slot.bootable_flag();
+        assert!(matches!(report(&mut control, &rec), Exchange::Refused(_)));
+        rec.flags |= order.slot.bootable_flag();
+        assert!(matches!(report(&mut control, &rec), Exchange::Confirmed(_)));
+        assert_eq!(last(&control), Outcome::Started);
+    }
+}
+
+#[test]
+fn the_controller_checks_repaired_copies_before_requesting_a_reboot() {
+    for active in Slot::ALL {
+        let (_, _, mut control, order) = trial("repaired-order", active);
+        let next = bootctl::seq::next(order.seq);
+        let report = |control: &mut Controller, slot, at, seq, target| {
+            let mut builds = [build(1); 2];
+            builds[usize::from(order.slot.index())] = target;
+            let raw = record(seq, order.slot, builds).encode().unwrap();
+            let running = running_as(
+                &info(slot, BootReason::Normal, at),
+                &boot_id(99),
+                &identity(builds[usize::from(slot.index())]),
+            );
+            let snap = Snapshot::load(&mut MemStore::with_copies(raw.clone(), raw));
+            let now = Instant::now();
+            let nonce = control.query(&order.device, now).unwrap();
+            let message = confirmer(&device_key(1))
+                .statement(&running, &snap, nonce, now)
+                .unwrap();
+            control.receive(&order.device, &message, now)
+        };
+        for at in [order.seq, next] {
+            assert!(matches!(
+                report(&mut control, active, at, order.seq, build(9)),
+                Err(ControlError::Mismatch(Item::Seq))
+            ));
+            assert!(matches!(
+                report(&mut control, active, at, next, build(8)),
+                Err(ControlError::Mismatch(Item::Build))
+            ));
+            assert_eq!(
+                report(&mut control, active, at, next, build(9)).unwrap(),
+                Reply::CommittedNotRunning
+            );
+            assert_eq!(last(&control), Outcome::Started);
+        }
+        assert_eq!(
+            report(&mut control, order.slot, next, next, build(9)).unwrap(),
+            Reply::Committed
+        );
+        assert_eq!(
+            report(
+                &mut control,
+                order.slot,
+                next,
+                bootctl::seq::next(next),
+                build(9)
+            )
+            .unwrap(),
+            Reply::Committed
+        );
+    }
+}
+
+#[test]
+fn version_two_requires_consistent_signed_record_bytes() {
+    use ed25519_dalek::Signer;
+    let (_, mut unit, mut control, order) = trial("version-two", Slot::A);
+    let now = Instant::now();
+    let nonce = control.query(&order.device, now).unwrap();
+    let signed = unit.statement(nonce, now);
+    assert_eq!(signed.len(), 320);
+    assert_eq!(&signed[192..256], &unit.files()[0][..64]);
+    let sign = |body: &[u8], context: &[u8]| {
+        let signature = device_key(1).sign(&[context, body].concat());
+        [body, signature.to_bytes().as_slice()].concat()
+    };
+    let rejected = |control: &mut Controller, bytes: &[u8]| {
+        assert!(matches!(
+            control.receive(&order.device, bytes, now),
+            Err(ControlError::BadStatement)
+        ));
+        assert_eq!(last(control), Outcome::Started);
+    };
+    let body = &signed[..256];
+    let legacy = b"opendot device statement 1\0";
+    rejected(&mut control, &sign(&body[..192], legacy));
+    rejected(&mut control, &sign(body, legacy));
+    for at in [115, 188, 192, 252] {
+        let mut bad = body.to_vec();
+        bad[at] ^= 1;
+        rejected(&mut control, &sign(&bad, b"opendot device statement 2\0"));
+    }
+    let mut missing = body.to_vec();
+    missing[192..].fill(0);
+    rejected(
+        &mut control,
+        &sign(&missing, b"opendot device statement 2\0"),
+    );
+    let old = controller_key().sign(&[b"opendot trial confirmation 1\0".as_slice(), body].concat());
+    assert_eq!(
+        unit.confirmer.accept(&old.to_bytes(), now),
+        Err(ConfirmError::BadSignature)
+    );
+    let Reply::Confirm(answer) = control.receive(&order.device, &signed, now).unwrap() else {
+        panic!()
+    };
+    unit.confirmer.accept(&answer, now).unwrap();
+}
+
+#[test]
+fn an_absent_record_allows_explicit_recovery_but_never_a_trial_commit() {
+    let (_, mut unit, mut control, order) = trial("missing-record", Slot::A);
+    let now = Instant::now();
+    let empty = Snapshot::load(&mut MemStore::erased());
+    let mut device = confirmer(&device_key(1));
+    let nonce = control.query(&order.device, now).unwrap();
+    let trial = device
+        .statement(&unit.running(), &empty, nonce, now)
+        .unwrap();
+    assert_eq!(&trial[192..256], &[0; 64]);
+    assert_eq!(
+        control.receive(&order.device, &trial, now).unwrap(),
+        Reply::Undecided
+    );
+    let unbound = device
+        .accept(&confirm_by_hand(&controller_key(), &trial), now)
+        .unwrap();
+    let before = unit.files();
+    assert_eq!(
+        refused(unit.commit(unbound, now)),
+        Refusal::ConfirmationForAnotherRecord
+    );
+    assert_eq!(unit.files(), before);
+    let recovery = Recovery {
+        boot_id: boot_id(99),
+        slot: Slot::A,
+        build: identity(build(1)),
+    };
+    let running = running_as(
+        &info(Slot::A, BootReason::NoRecord, 0),
+        &recovery.boot_id,
+        &recovery.build,
+    );
+    let nonce = control.query(&order.device, now).unwrap();
+    let statement = device.statement(&running, &empty, nonce, now).unwrap();
+    let reply = control
+        .confirm_recovery(&order.device, &recovery, &statement, now)
+        .unwrap();
+    assert_eq!(device.accept(&reply, now).unwrap().seen(), &running);
+    assert_eq!(last(&control), Outcome::Started);
+}

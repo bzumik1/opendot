@@ -7,16 +7,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::{BootInfo, BootReason};
+use bootctl::control::Outcome as LedgerOutcome;
 use bootctl::file::{FileStore, VOLUME_LEB_BYTES};
-use bootctl::identity::hex;
+use bootctl::identity::{hex, unhex};
 use bootctl::record::{self, Record};
 use bootctl::slot::Slot;
 use bootctl::txn::{self, Refusal, TxnError};
 use bootctl::uboot::{self, Key, Kind};
+use bootctl::{Controller, Ledger, Order, Reply};
 use otactl::approved::Package;
 
+use crate::common::controller_key;
 use crate::common::oracle::c_boot;
-use crate::common::{confirm_by_hand, controller_key};
 use crate::device::Device;
 use crate::nand;
 use crate::spec::{Shape, Spec};
@@ -219,7 +221,10 @@ impl Rig {
         let keys = keys();
         announce(&first, false);
         let list = signed(&[first, second]);
-        Device::create(&dir, &trust(&keys, &list), "", Path::new(BUILDS), &first).unwrap();
+        let device =
+            Device::create(&dir, &trust(&keys, &list), "", Path::new(BUILDS), &first).unwrap();
+        fs::write(dir.join("device.pub"), hex(&device.to_bytes())).unwrap();
+        Ledger::create(&dir.join("ledger")).unwrap();
         configure(&dir, &[first, second]);
         let mut rig = Rig {
             dir,
@@ -231,7 +236,7 @@ impl Rig {
         let mut dev = rig.power_on();
         let seq = rig.put(&mut dev, Slot::B, &second).unwrap();
         if target == Slot::A {
-            trial(&mut dev, Slot::B, seq, &second);
+            trial(&rig, &mut dev, Slot::B, seq, &second);
         }
         assert_eq!(running(&dev), target.other());
         drop(dev);
@@ -562,10 +567,31 @@ pub fn running(dev: &Device) -> Slot {
     dev.running().unwrap().boot().slot
 }
 
-pub fn trial(dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
+pub fn trial(rig: &Rig, dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
+    let device = unhex(&fs::read_to_string(rig.dir.join("device.pub")).unwrap()).unwrap();
+    let ledger = rig.dir.join("ledger");
+    let open = || Controller::new(controller_key(), Ledger::open(&ledger).unwrap());
+    let ask = |control: &mut Controller, dev: &mut Device| {
+        let nonce = control.query(&device, Instant::now()).unwrap();
+        let signed = dev.statement(nonce).unwrap();
+        control.receive(&device, &signed, Instant::now()).unwrap()
+    };
     let from = dev.boot_id();
+    let order = Order {
+        device,
+        from_boot: from,
+        slot,
+        seq,
+        build: package.identity,
+    };
+    let mut control = open();
+    let before = control.ledger().attempts().len();
+    control.begin(&order).unwrap();
+    assert_eq!(ask(&mut control, dev), Reply::NotYet);
+    drop(control);
     dev.try_slot(&from, slot, seq, &package.identity).unwrap();
     let now = dev.running().unwrap();
+    assert_ne!(now.boot_id(), &from);
     assert!(now.boot().trial && now.boot().slot == slot);
     assert_eq!(*now.build(), package.identity);
     let end = Instant::now() + Duration::from_millis(1500);
@@ -573,13 +599,32 @@ pub fn trial(dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
         dev.tick().unwrap();
         thread::sleep(Duration::from_millis(5));
     }
-    let statement = dev.statement([7; 32]).unwrap();
-    dev.confirm(&confirm_by_hand(&controller_key(), &statement))
-        .unwrap();
+    let mut control = open();
+    let Reply::Confirm(answer) = ask(&mut control, dev) else {
+        panic!("trial not confirmed")
+    };
+    dev.confirm(&answer).unwrap();
+    assert_eq!(
+        control.ledger().attempts()[before].outcome,
+        LedgerOutcome::Started
+    );
+    assert_eq!(ask(&mut control, dev), Reply::Committed);
+    drop(control);
     let from = dev.boot_id();
     dev.reboot(&from).unwrap();
     let now = dev.running().unwrap();
-    assert!(!now.boot().trial && now.boot().slot == slot);
+    assert_ne!(now.boot_id(), &from);
+    assert_eq!(now.boot().reason, BootReason::Normal);
+    assert_eq!(now.boot().record_seq, bootctl::seq::next(seq));
+    assert_eq!(now.boot().slot, slot);
+    assert_eq!(*now.build(), package.identity);
+    let mut control = open();
+    let attempts = control.ledger().attempts();
+    assert_eq!(attempts.len(), before + 1);
+    assert_eq!(attempts[before].order, order);
+    assert_eq!(attempts[before].outcome, LedgerOutcome::Committed);
+    assert_eq!(ask(&mut control, dev), Reply::Committed);
+    println!("LAB controller trial slot={slot} seq={seq} before={before} reboot=committed");
 }
 
 pub fn outage() {

@@ -17,7 +17,7 @@ use bootctl::uboot::Key;
 use common::oracle::{CBoot, c_boot};
 use common::updater::{Interrupted, Outcome, assert_final, drive, idx, plan};
 use common::{
-    Content, Device, SimStore, boot_id, build, evidence, info, open_again, proof, record,
+    Content, Device, SimStore, boot_id, build, evidence, info, open_again, proof_before, record,
 };
 
 struct Volume {
@@ -375,7 +375,7 @@ fn case(step: Step, seq: u32, x: Slot) -> Case {
 fn apply(step: Step, vol: &mut Volume, c: &Case) -> Result<(), TxnError> {
     let id = boot_id(3);
     let running = c.before.build_id[idx(c.boot.slot)];
-    let p = proof(&c.boot, &id, running);
+    let p = proof_before(&c.boot, &id, &c.before);
     let target = c.boot.slot.other();
     match step {
         Step::Disable | Step::Disarm => txn::begin_update(vol, &c.boot, target).map(drop),

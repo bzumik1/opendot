@@ -106,7 +106,7 @@ aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
 
 **Controller in the guest.** The guest starts with a synthetic trial already running. It creates one order using a fixture for the previous boot ID and the running build as the target. For every exchange a controller thread opens the ledger and sends a fresh challenge over loopback TCP. The device reads both records from the test store and signs its statement. The test reopens the ledger after the reply. A request to confirm must produce a valid signature while leaving the order open. A final report must close that same order only after both records agree. The controller and device use test keys. This checks neither issuance of the order before a reboot nor reachability from a different machine.
 
-Before each agent stall case the guest obtains a valid confirmation for a different boot ID with the same build, slot and sequence. The commit must refuse it before asking the supervisor and without writing either copy. The guest then obtains a fresh confirmation for its own boot. For each trial slot the guest pauses the agent after the first supervisor request and before the reply. The final encrypted probe must fail with both record copies unchanged. The daemon exchanges messages over its Unix socket. The test advances the simulated board clock in five-second steps after the exchange and compares the daemon's report with watchdog keepalive calls.
+Before each agent stall case the guest obtains a valid confirmation for a different boot ID with the same build, slot and sequence. The commit must refuse it before asking the supervisor and without writing either copy. It also obtains a confirmation for its own boot using an in-memory copy with a different failure limit but the same sequence. Presenting that proof against the original store must fail before the live check with zero writes. The guest then obtains a fresh confirmation using the original store. For each trial slot the guest pauses the agent after the first supervisor request and before the reply. The final encrypted probe must fail with both record copies unchanged. The daemon exchanges messages over its Unix socket. The test advances the simulated board clock in five-second steps after the exchange and compares the daemon's report with watchdog keepalive calls.
 
 | Scenario | Expected result |
 |---|---|
@@ -171,15 +171,19 @@ Ed25519 (`ed25519-dalek`, strict verification) and nonces from the kernel (`getr
 | Step | Direction | Bytes |
 |---|---|---|
 | query | controller to device | 32, a nonce |
-| statement | device to controller | 192 + a 64-byte signature by the device |
-| confirmation | controller to device | 64, a signature by the controller over the same 192 bytes |
+| statement | device to controller | 256 + a 64-byte signature by the device |
+| confirmation | controller to device | 64, a signature by the controller over the same 256 bytes |
 
-The statement has fixed offsets, integers little-endian: device public key 32, controller nonce 32, device nonce 32, `boot_id` 16, slot 1, boot reason 1, fail count 1, standing 1, record `seq` 4, SquashFS length 4, FIT SHA-256 32, SquashFS SHA-256 32, zero 4. The two signatures start with different contexts (`opendot device statement 1\0`, `opendot trial confirmation 1\0`), so neither passes for the other.
+Version 2 uses little-endian integers. The first 192 bytes retain the previous layout. In order they hold the device public key (32 bytes), controller nonce (32), device nonce (32), `boot_id` (16), slot (1), boot reason (1), fail count (1), standing (1), sequence at boot (4), SquashFS length (4), FIT SHA-256 (32), SquashFS SHA-256 (32) and four zero bytes.
+
+Bytes 192–255 contain the exact 64-byte record header, including the CRC and reserved bytes, when both complete 4096-byte copies are valid and identical. Otherwise all 64 bytes are zero. The receiver checks the record format and CRC for any nonzero header and derives the expected standing from the header and the running identity. A contradiction invalidates the statement. A zero header requires `Undecided`. It allows a separate operator-approved recovery of a system with no record.
+
+Both signatures cover the full body. Their respective prefixes are `opendot device statement 2\0` and `opendot trial confirmation 2\0`. Version 1 peers cannot participate. Change the simulator and controller together with no open attempt. The ledger and NAND formats are unchanged.
 
 - The confirmation names every item because it signs all of them, and the device parses nothing from the network: it checks one signature against the statement it holds in memory.
 - A statement is valid for 60 s on the monotonic clock, for one confirmation. A new query replaces it. A wrong signature does not consume it, so garbage cannot block a real confirmation; a flood of queries can, which costs the trial and never commits it.
 - It is held only in the updater's memory. A restarted updater has no pending statement, and a restarted device has another `boot_id`.
-- `standing` says what the two copies of the record say about the running slot: `Committed` (1) only when both copies were read, are valid and identical, name it and hold its nonzero system build ID; `OtherSlot` (0) when both are identical and name the other slot; `Undecided` (2) for everything else, such as one unreadable copy or two different ones. Any other value does not parse. It is information for the controller, not a condition for anything on the device.
+- `standing` says what the two copies of the record say about the running slot: `Committed` (1) only when both copies were read, are valid and identical, name it and hold its nonzero system build ID; `OtherSlot` (0) when both are identical and name the other slot; `Undecided` (2) for everything else, such as one unreadable copy or two different ones. Any other value does not parse. Before a trial commit the device requires its freshly read, agreed header to match the confirmed header byte for byte. A change at the same sequence also requires fresh confirmation. The bytes after the header must agree between copies but are outside the signature.
 - The transport needs no secrecy or integrity of its own.
 
 ## The controller and failed builds
@@ -190,7 +194,7 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 
 | The device reports | Answer |
 |---|---|
-| the ordered slot, `seq` and build, reason `trial`, a new `boot_id` | the confirmation |
+| the ordered slot and build, ordered sequence at boot and in storage, standing `OtherSlot`, reason `trial`, a new `boot_id` | the confirmation |
 | the ordered slot and build after a new `boot_id`, standing `Committed`, either the ordered trial with its original sequence or a normal boot with the next sequence (including wrap) | `Committed`, attempt closed |
 | the ordered slot and build, or the old slot, after a new `boot_id`, standing `Undecided` | `Undecided`: no confirmation, the attempt stays open |
 | the old slot while both copies name the ordered one, reason other than `fallback` and `both-failing` | `CommittedNotRunning`: the attempt stays open, and an orderly reboot boots the committed slot |
@@ -199,7 +203,9 @@ The statement has fixed offsets, integers little-endian: device public key 32, c
 | another boot on the old slot while both copies name the old slot, or a `fallback` or `both-failing` boot there with a decided record, or another build in the ordered slot (a wrong FIT and system pair) | `Failed`, attempt closed |
 | after `Committed`: `fallback` or `both-failing` on the other slot | the build counts as failed after all |
 
-After the ledger records success, a fresh report for the same slot and build must still show that both copies agree on that slot and its build ID. Otherwise the controller answers `Undecided` and preserves the historical outcome. It refuses a `both-failing` boot of that slot. The signed sequence comes from the boot handoff. The statement does not carry the current raw record or its sequence. The guest checks the exact successor bytes independently after reattachment.
+After the ledger records success, a fresh report for the same slot and build must still show that both copies agree on that slot and its build ID. Otherwise the controller answers `Undecided` and preserves the historical outcome. It refuses a `both-failing` boot of that slot. A subsequent install can advance the record before the next order, so this historical check does not pin the sequence.
+
+While the order is open, a confirmation requires the current sequence to equal the ordered sequence. Both `Committed` and `CommittedNotRunning` require its immediate successor, including wrap. All three require the ordered slot to be bootable with the expected nonzero system build ID in storage. The boot sequence of the old slot can predate a repair, so it does not gate `CommittedNotRunning`. A mismatch leaves the order open. The guest checks the exact successor bytes independently after reattachment.
 
 **An unclear commit.** The commit writes one copy, checks it, writes the other and reads both again. Whoever did not get its answer knows nothing, so neither side concludes anything from the silence, and neither repeats the commit or the trial. The next signed statement decides:
 
