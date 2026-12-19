@@ -26,6 +26,58 @@ LOCAL_MANIFESTS = {
     "opendot-peripherals": "/src/peripherals/Cargo.toml",
 }
 HTTPS_FEATURES = ["announce", "announce-https", "simulated-output"]
+MIT_TERMS = """Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHOR OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE."""
+SLASHED_MIT = "\n".join(f"// {line}".rstrip() for line in MIT_TERMS.split("\n")) + "\n\nmod as_chunks;\n"
+ISC_BODY = "// Permission to use, copy, modify, and/or distribute this software for any\n// purpose with or without fee is hereby granted.\n"
+SEED = {
+    "ring 0.17.14": {
+        "crypto/poly1305.c": "/* Copyright (c) 2014, Google Inc.\n *\n * Permission to use, copy, modify.\n * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. */\n\n#include <x.h>\n",
+        "crypto/p256_shared.h": "// Copyright 2014-2016 The OpenSSL Project Authors. All Rights Reserved.\n// Copyright (c) 2014, Intel Corporation. All Rights Reserved.\n//\n// Originally written by Shay Gueron\n",
+        "crypto/ecp_nistz384.inl": "/* Copyright (c) 2014, Intel Corporation.\n *\n * Licensed under the ISC. */\n",
+        "crypto/asm/p256-x86_64-asm.pl": "#!/usr/bin/env perl\n\n# Copyright (c) 2014, Intel Corporation. All Rights Reserved.\n# Copyright (c) 2015 CloudFlare, Inc.\n#\n# Written by Andy Polyakov <appro@openssl.org>\n",
+        "crypto/asm/chacha20_poly1305_armv8.pl": "#!/usr/bin/env perl\n\n# Copyright (c) 2020, CloudFlare Ltd.\n",
+        "crypto/asm/aesv8-gcm-armv8.pl": "#!/usr/bin/env perl\n\n# Copyright (c) 2022, ARM Inc.\n",
+        "pregenerated/sha256-armv8-linux64.S": "#include <x>\n#if defined(X)\n// Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.\n",
+        "pregenerated/sha256-armv4-linux32.S": "@ Copyright 2007-2016 The OpenSSL Project Authors. All Rights Reserved.\n",
+        "pregenerated/aesni-x86_64-nasm.asm": "; Copyright 2009-2016 The OpenSSL Project Authors. All Rights Reserved.\n",
+        "src/polyfill/slice.rs": SLASHED_MIT,
+        "src/polyfill/mod.rs": "// Copyright 2016 David Judd.\n\npub mod slice;\n",
+        "src/aead/chacha.rs": "// Copyright 2016 Brian Smith.\n// Portions Copyright (c) 2016, Google Inc.\n",
+        "src/aead/gcm.rs": "// Copyright 2020 The BoringSSL Authors\n",
+    },
+    "rustls-webpki 0.103.17": {
+        "src/lib.rs": "// Copyright 2015 Brian Smith.\n\n#![no_std]\n",
+        "src/error.rs": "// Copyright 2022 Rafael Fern\u00e1ndez L\u00f3pez.\n",
+        "src/time.rs": "// Copyright 2023 Daniel McCarney.\n",
+    },
+    "untrusted 0.9.0": {
+        "src/lib.rs": "// Copyright 2015-2021 Brian Smith.\n",
+        "tests/tests.rs": "// Copyright 2015-2019 Brian Smith.\n",
+        "mk/cargo.sh": "#!/usr/bin/env bash\n#\n# Copyright 2020 Brian Smith.\n",
+    },
+}
 
 
 def split(key):
@@ -71,6 +123,10 @@ class Fixture:
             path = directory / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"Notice of {name} {version} from {relative}\n\nSecond paragraph.\n", encoding="utf-8")
+        for relative, content in SEED.get(f"{name} {version}", {}).items():
+            path = directory / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
 
     def write_lock(self):
         lines = ["version = 4", ""]
@@ -464,6 +520,267 @@ class Notices(Base):
         fixture = self.fixture()
         (fixture.crate("aead", "0.6.1") / "LICENSE-MIT").write_bytes(b"a" * (notices.MAX_NOTICE + 1))
         self.refuse(fixture, "larger than")
+
+
+def section(text, name):
+    start = text.index(f"Package: {name}\n")
+    end = text.find(notices.RULE, start)
+    return text[start : end if end >= 0 else len(text)]
+
+
+def attribution(text, name):
+    body = section(text, name).split(f"Source copyright lines\n{notices.THIN}\n", 1)[1]
+    return body.split(f"\n{notices.THIN}\n", 1)[0].rstrip("\n").split("\n")
+
+
+class Attribution(Base):
+    def test_every_reviewed_marker_is_required_and_present_in_the_fixture(self):
+        text = self.fixture("1").generate()
+        for key, expected in notices.SOURCES.items():
+            lines = attribution(text, key.split(" ")[0])
+            for line in expected["lines"]:
+                self.assertIn(line, lines)
+
+    def test_vendor_holders_are_listed_with_the_package_wide_licence(self):
+        text = self.fixture("1").generate()
+        ring = section(text, "ring")
+        self.assertLess(ring.index("File: third_party/fiat/LICENSE"), ring.index("Source copyright lines"))
+        lines = attribution(text, "ring")
+        for expected in (
+            "Copyright (c) 2015 CloudFlare, Inc.",
+            "Copyright (c) 2020, CloudFlare Ltd.",
+            "Copyright (c) 2022, ARM Inc.",
+            "Copyright (c) 2014, Intel Corporation. All Rights Reserved.",
+            "Copyright (c) 2014, Intel Corporation.",
+            "Copyright 2016 David Judd.",
+            "Copyright 2020 The BoringSSL Authors",
+            "Portions Copyright (c) 2016, Google Inc.",
+            "Copyright 2014-2016 The OpenSSL Project Authors. All Rights Reserved.",
+            "Copyright 2007-2016 The OpenSSL Project Authors. All Rights Reserved.",
+            "Copyright 2009-2016 The OpenSSL Project Authors. All Rights Reserved.",
+        ):
+            self.assertIn(expected, lines)
+        self.assertIn("Copyright 2022 Rafael Fern\u00e1ndez L\u00f3pez.", attribution(text, "rustls-webpki"))
+        self.assertEqual(attribution(text, "untrusted"), ["Copyright 2015-2019 Brian Smith.", "Copyright 2015-2021 Brian Smith.", "Copyright 2020 Brian Smith."])
+
+    def test_lines_are_distinct_and_sorted(self):
+        fixture = self.fixture("1")
+        extra = fixture.crate("ring", "0.17.14") / "src" / "again.rs"
+        extra.write_text("// Copyright 2016 David Judd.\n//   Copyright   2016   David   Judd.\n", encoding="utf-8")
+        lines = attribution(fixture.generate(), "ring")
+        self.assertEqual(lines, sorted(set(lines)))
+        self.assertEqual(lines.count("Copyright 2016 David Judd."), 1)
+
+    def test_creation_order_does_not_change_the_output(self):
+        holders = (("src/zz.rs", "Zed"), ("src/aa.rs", "Ann"), ("crypto/mm.c", "Max"))
+        outputs = []
+        for name, order in (("one", holders), ("two", holders[::-1])):
+            fixture = self.fixture("1", name)
+            for relative, holder in order:
+                path = fixture.crate("ring", "0.17.14") / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"// Copyright 2024 {holder}.\n")
+            outputs.append(fixture.generate())
+        self.assertEqual(outputs[0], outputs[1])
+        lines = attribution(outputs[0], "ring")
+        self.assertLess(lines.index("Copyright 2024 Ann."), lines.index("Copyright 2024 Max."))
+        self.assertLess(lines.index("Copyright 2024 Max."), lines.index("Copyright 2024 Zed."))
+
+    def test_the_first_profile_does_not_scan_or_list_anything(self):
+        text = self.fixture("0").generate()
+        self.assertNotIn("Source copyright lines", text)
+        self.assertNotIn("CloudFlare", text)
+
+    def test_only_the_three_reviewed_packages_are_scanned(self):
+        fixture = self.fixture("1")
+        path = fixture.crate("libc", "0.2.191") / "src" / "x.rs"
+        path.write_text("// Copyright 2099 Somebody Else.\n")
+        text = fixture.generate()
+        self.assertNotIn("Somebody Else", text)
+        self.assertEqual(text.count("Source copyright lines"), 3)
+
+    def test_the_licence_files_are_not_scanned_again(self):
+        fixture = self.fixture("1")
+        path = fixture.crate("untrusted", "0.9.0") / "LICENSE.txt"
+        path.write_text("// Copyright 2099 Notice Holder.\n// Permission to use.\n")
+        text = fixture.generate()
+        self.assertIn("Copyright 2099 Notice Holder.", section(text, "untrusted"))
+        self.assertNotIn("Copyright 2099 Notice Holder.", attribution(text, "untrusted"))
+
+    def test_comment_leaders_and_trailing_markers_are_removed(self):
+        fixture = self.fixture("1")
+        crate = fixture.crate("untrusted", "0.9.0")
+        (crate / "src" / "a.rs").write_text("/// Copyright 2001 Triple.\n//! Copyright 2002 Bang.\n")
+        (crate / "src" / "b.rs").write_text("  /* Copyright 2003 Block. */\n /** Copyright 2004 Doc.\n  * Copyright 2005 Star.\n  **/\n")
+        (crate / "src" / "c.rs").write_text("\t#  Copyright (C) 2006 Upper.\n;; Copyright (c) 2007 Semi.\n@\tCopyright 2008 At.\n")
+        lines = attribution(fixture.generate(), "untrusted")
+        for expected in (
+            "Copyright 2001 Triple.",
+            "Copyright 2002 Bang.",
+            "Copyright 2003 Block.",
+            "Copyright 2004 Doc.",
+            "Copyright 2005 Star.",
+            "Copyright (C) 2006 Upper.",
+            "Copyright (c) 2007 Semi.",
+            "Copyright 2008 At.",
+        ):
+            self.assertIn(expected, lines)
+
+    def test_code_prose_and_authorship_lines_are_not_pulled(self):
+        fixture = self.fixture("1")
+        crate = fixture.crate("untrusted", "0.9.0")
+        (crate / "src" / "a.rs").write_text(
+            "let x = 1; // Copyright 2099 Trailing.\n"
+            'let s = "Copyright 2098 String";\n'
+            "// copyright notice and this permission notice appear in all copies.\n"
+            "// THE COPYRIGHT HOLDERS BE LIABLE.\n"
+            "// Written by Andy Polyakov <appro@openssl.org> for the OpenSSL\n"
+            "// Originally written by Shay Gueron\n"
+        )
+        text = fixture.generate()
+        self.assertEqual(len(attribution(text, "untrusted")), 3)
+        for fragment in ("Trailing", "String", "Polyakov", "Gueron", "appro@"):
+            self.assertNotIn(fragment, text)
+        self.assertNotIn("let x", text)
+
+    def test_the_output_has_no_paths_for_the_lines(self):
+        fixture = self.fixture("1")
+        text = fixture.generate()
+        for fragment in (str(self.base), "crypto/asm", "p256-x86_64-asm", "pregenerated", "src/aead"):
+            self.assertNotIn(fragment, text)
+
+    def test_unicode_is_kept_and_not_normalised(self):
+        fixture = self.fixture("1")
+        crate = fixture.crate("rustls-webpki", "0.103.17")
+        composed = "Copyright 2024 Ren\u00e9 \u0160ebesta."
+        decomposed = "Copyright 2024 Rene\u0301 S\u030cebesta."
+        (crate / "src" / "u.rs").write_text(f"// {composed}\n// {decomposed}\n", encoding="utf-8")
+        lines = attribution(fixture.generate(), "rustls-webpki")
+        self.assertIn(composed, lines)
+        self.assertIn(decomposed, lines)
+        self.assertEqual(lines, sorted(lines))
+
+    def test_an_unrecognised_copyright_line_is_refused(self):
+        for line in ("Copyright Brian Smith", "Copyright (c) Google Inc.", "Portions Copyright Someone", "Copyright [yyyy] [owner]"):
+            fixture = self.fixture("1")
+            (fixture.crate("untrusted", "0.9.0") / "src" / "x.rs").write_text(f"// {line}\n")
+            self.refuse(fixture, "unrecognised copyright line")
+
+    def test_a_control_character_or_a_long_line_is_refused(self):
+        for tail in ("\x01 x", "x" * notices.MAX_LINE):
+            fixture = self.fixture("1")
+            (fixture.crate("untrusted", "0.9.0") / "src" / "x.rs").write_text(f"// Copyright 2020 {tail}\n")
+            self.refuse(fixture, "unusable copyright line")
+
+    def test_a_reviewed_copyright_line_that_disappears_is_refused(self):
+        for key, expected in notices.SOURCES.items():
+            for line in expected["lines"]:
+                fixture = self.fixture("1")
+                name, version = key.split(" ")
+                crate = fixture.crate(name, version)
+                for path in crate.rglob("*"):
+                    if path.is_file() and path.suffix in notices.SOURCE_SUFFIXES:
+                        text = path.read_text(encoding="utf-8")
+                        path.write_text("\n".join(l for l in text.split("\n") if line not in l), encoding="utf-8")
+                self.refuse(fixture, "lacks the reviewed copyright lines")
+
+    def test_named_vendors_are_each_required(self):
+        for relative in (
+            "crypto/asm/p256-x86_64-asm.pl",
+            "crypto/asm/chacha20_poly1305_armv8.pl",
+            "crypto/asm/aesv8-gcm-armv8.pl",
+            "src/polyfill/mod.rs",
+        ):
+            fixture = self.fixture("1")
+            (fixture.crate("ring", "0.17.14") / relative).write_text("// nothing\n")
+            self.refuse(fixture, "lacks the reviewed copyright lines")
+
+    def test_a_symlinked_source_file_is_refused(self):
+        fixture = self.fixture("1")
+        path = fixture.crate("ring", "0.17.14") / "src" / "aead" / "chacha.rs"
+        target = fixture.base / "elsewhere.rs"
+        target.write_text("// Copyright 2016 Brian Smith.\n")
+        path.unlink()
+        os.symlink(target, path)
+        self.refuse(fixture, "symlink")
+
+    def test_a_symlinked_source_directory_is_refused(self):
+        fixture = self.fixture("1")
+        crate = fixture.crate("untrusted", "0.9.0")
+        real = fixture.base / "real-mk"
+        shutil.move(crate / "mk", real)
+        os.symlink(real, crate / "mk")
+        self.refuse(fixture, "symlink")
+
+    def test_a_source_that_is_not_a_regular_file_is_refused(self):
+        fixture = self.fixture("1")
+        os.mkfifo(fixture.crate("untrusted", "0.9.0") / "src" / "pipe.rs")
+        self.refuse(fixture, "not a regular file")
+
+    def test_a_source_that_is_not_utf8_or_holds_nul_is_refused(self):
+        fixture = self.fixture("1")
+        path = fixture.crate("untrusted", "0.9.0") / "src" / "bad.rs"
+        path.write_bytes(b"// Copyright 2020 \xff\xfe\n")
+        self.refuse(fixture, "not UTF-8")
+        path.write_bytes(b"// Copyright 2020 A\x00B\n")
+        self.refuse(fixture, "NUL")
+
+    def test_an_oversized_source_is_refused(self):
+        fixture = self.fixture("1")
+        (fixture.crate("untrusted", "0.9.0") / "src" / "big.rs").write_bytes(b"a" * (notices.MAX_SOURCE + 1))
+        self.refuse(fixture, "larger than")
+
+    def test_an_empty_source_and_other_suffixes_are_ignored(self):
+        fixture = self.fixture("1")
+        crate = fixture.crate("untrusted", "0.9.0")
+        (crate / "src" / "empty.rs").write_bytes(b"")
+        (crate / "README.md").write_text("// Copyright 2099 Readme.\n")
+        (crate / "blob.bin").write_bytes(b"\xff\x00")
+        text = fixture.generate()
+        self.assertNotIn("Readme", text)
+
+    def test_missing_mit_terms_are_refused(self):
+        fixture = self.fixture("1")
+        (fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "slice.rs").write_text("// Copyright 2024 Nobody.\n")
+        self.refuse(fixture, r"lacks the reviewed terms in \['src/polyfill/slice.rs'\]")
+
+    def test_mit_terms_that_the_package_does_not_carry_are_added(self):
+        text = self.fixture("1").generate()
+        ring = section(text, "ring")
+        self.assertIn(f"{notices.THIN}\nSource terms: src/polyfill/slice.rs\n{notices.THIN}\n{MIT_TERMS}", ring)
+        self.assertNotIn("//", ring.split("Source terms:")[1])
+        self.assertLess(ring.index("Source copyright lines"), ring.index("Source terms:"))
+
+    def test_mit_terms_that_a_licence_file_already_holds_are_not_repeated(self):
+        fixture = self.fixture("1")
+        (fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "once_cell" / "LICENSE-MIT").write_text(MIT_TERMS.replace("\n", "\r\n") + "\n")
+        text = fixture.generate()
+        self.assertNotIn("Source terms:", text)
+        self.assertEqual(section(text, "ring").count("Permission is hereby granted, free of charge"), 1)
+
+    def test_mit_terms_with_a_holder_are_added_even_when_a_licence_file_has_the_text(self):
+        fixture = self.fixture("1")
+        (fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "once_cell" / "LICENSE-MIT").write_text(MIT_TERMS + "\n")
+        path = fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "slice.rs"
+        path.write_text("// Copyright 2018 Example Holder.\n" + SLASHED_MIT)
+        ring = section(fixture.generate(), "ring")
+        self.assertIn("Source terms: src/polyfill/slice.rs", ring)
+        self.assertIn("Copyright 2018 Example Holder.\nPermission is hereby granted", ring)
+        self.assertIn("Copyright 2018 Example Holder.", attribution(fixture.generate(), "ring"))
+
+    def test_an_incomplete_mit_grant_is_refused(self):
+        fixture = self.fixture("1")
+        path = fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "slice.rs"
+        path.write_text("// Permission is hereby granted, free of charge, to any\n// person.\n")
+        self.refuse(fixture, "not a complete MIT grant")
+
+    def test_two_files_with_the_same_terms_are_listed_once(self):
+        fixture = self.fixture("1")
+        other = fixture.crate("ring", "0.17.14") / "src" / "polyfill" / "other.rs"
+        other.write_text(SLASHED_MIT)
+        ring = section(fixture.generate(), "ring")
+        self.assertEqual(ring.count("Permission is hereby granted, free of charge"), 1)
+        self.assertIn("Source terms: src/polyfill/other.rs, src/polyfill/slice.rs", ring)
 
 
 class Command(Base):
