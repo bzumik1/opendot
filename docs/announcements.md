@@ -1,6 +1,6 @@
 # Announcements from Home Assistant (software output)
 
-Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` with `announce: true` sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). The output keeps the stream's clock and discards the samples. No build opens ALSA, a speaker, a microphone or any other device, and no result below says anything about the Echo's sound.
+Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` (with `announce: true` for an announcement, without it for plain media) sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). The output keeps the stream's clock and discards the samples. No build opens ALSA, a speaker, a microphone or any other device, and no result below says anything about the Echo's sound.
 
 It is off by default, and nothing in the image, init or CI turns it on:
 - it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
@@ -32,20 +32,21 @@ There is one media player, as before: object id `announcer`, name `Announcer`, t
 |---|---|---|
 | `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose |
 | `MediaPlayerStateResponse` | 64 | `IDLE` or `PLAYING`, volume, mute |
-| `MediaPlayerCommandRequest` | 65 | volume, mute, stop, or one media URL with `announcement` |
+| `MediaPlayerCommandRequest` | 65 | volume, mute, stop, or one media URL, with `announcement` true (an announcement) or unset or false (plain media) |
 
 - An announcement is reported as `PLAYING`, not `ANNOUNCING`: the ESPHome integration of Home Assistant 2026.12.2 has no mapping for `ANNOUNCING`, so reading the entity's state would raise a `KeyError` (read in its source, not provoked).
-- Refused with a fixed reason: media without `announce` (music), an announcement mixed with a volume or a command, pause and other commands. After a refusal the agent sends the state again, so Home Assistant does not keep an assumed one.
+- Refused with a fixed reason: a media URL mixed with a volume or a command (`media comes alone in its command`), pause and other commands, a URL that is not approved. After a refusal the agent sends the state again, so Home Assistant does not keep an assumed one.
+- The same player, origins, key and options serve both kinds; there is no second switch. A build or start without a player refuses media of either kind (`media and announcements are not supported`).
 - Any authenticated API client may announce, stop and set the volume. This does not touch the voice satellite, which still has exactly one subscribed client.
 
 ## The path
 
 Command (API thread) → the URL is checked against the approved source → a worker thread writes a local cue and reports `PLAYING` → HTTP GET → WAV header → 4 KiB blocks → volume and mute → software output → the output plays out → `IDLE`.
 
-- **Local cue.** Every accepted announcement starts with a cue generated in memory (880 Hz for 70 ms, 1320 Hz for 90 ms, −12 dBFS), before the source answers, so even a slow or failing source has an audible start. Volume and mute apply to it as well.
+- **Local cue.** Every accepted announcement (`announcement` true) starts with a cue generated in memory (880 Hz for 70 ms, 1320 Hz for 90 ms, −12 dBFS), before the source answers, so even a slow or failing source has an audible start. Volume and mute apply to it as well.
 - **Volume and mute** are applied to the decoded samples immediately before the output, in pieces of 5 ms that each read the current level. 100 % passes them unchanged, any other level is the linear fraction truncated to 16 bits, and 0 % and mute are zeros. While something plays, a change of volume ramps over 20 ms; mute is immediate and unmute ramps. A muted announcement still runs for its whole length.
 - **Software output.** A write returns when the output's clock is within 50 ms of the end of what was written, and the end waits for the last sample. So `PLAYING` lasts as long as the audio, the stream is read at the audio rate and TCP holds the rest at the source.
-- **One at a time.** A new announcement ends the running one (`replaced`) and stop ends it (`stopped`); what was queued is discarded.
+- **One at a time.** A new announcement, plain media or spoken answer ends the running one (`replaced`) and stop ends it (`stopped`); what was queued is discarded.
 - **Reconnection.** The announcement and the level belong to the agent, not to a connection. If Home Assistant disconnects, the announcement plays on as long as its HTTP source does; a new connection gets the current state, volume and mute first. A restarted agent is idle and resumes nothing.
 
 ### Together with Assist
@@ -58,7 +59,21 @@ The voice input has priority, so that the agent never plays into a listening mic
 
 When the agent stops (SIGTERM or SIGINT, [voice-satellite.md](voice-satellite.md#stopping-the-agent)), the running announcement or spoken answer ends first (`stopped`) and every later one is refused (`the agent is stopping`, for the voice satellite `the agent stops`), also the answer of a command that is already complete. Message 120 then says not played. Otherwise an announcement would go on, or a new one start, for up to 2.75 s while the agent waits for the client to end the run. The agent does not wait for the player's thread before it exits: the software output loses nothing by it, but a real output will need that wait.
 
-Announcements never start a run.
+Announcements and plain media never start a run.
+
+## Plain media
+
+`media_player.play_media` without `announce: true` (the field left out or false) plays a media URL through the same checked player, with these differences from an announcement and no others:
+
+- **No cue.** The first sample at the output is the first sample of the stream, and the log has no cue time.
+- **Alone in its command.** A media URL with `announcement` unset or false is accepted only without a volume or a command; with one it is refused whole and changes nothing.
+- **Same source policy.** The URL must be under an approved origin and path with the same key and the same rules ([below](#source-policy-and-logs)): no other scheme, no redirect, and no URL, path or token in the log. A media that Home Assistant resolves to a URL outside the approved origins is refused.
+- **Volume and mute** are live, as for an announcement; a muted track runs on in silence.
+- **Replacement and stop.** Plain media, an announcement and a spoken answer replace each other, and `media_stop` ends it (`stopped`). A spoken answer or an announcement over music ends the music for good: nothing is queued, paused or resumed afterwards.
+- **The voice input.** Plain media is refused while a run is starting, requested or streaming (`the voice input is open`), and a run that starts from the console or a button ends it (`interrupted by the voice input`). The wake word is not listened for while it plays, so by voice nothing but a button, the console or `stop` ends it and a run cannot start by itself over the music; the satellite does not hear its own music as a wake word.
+- **Reported state.** The same as for an announcement: the state follows the player job and returns to `IDLE` when it ends, however it ends.
+
+Not supported: pause, resume, seek, a playlist or queue, a second stream at the same time, ducking, or picking the music up again after a spoken response. The decoder takes the same WAV only (a Home Assistant media that its proxy cannot turn into WAV fails as `WAV header truncated`), and the output is the same software output: nothing of this says how music would sound on the Echo.
 
 ## The voice satellite
 
@@ -225,7 +240,8 @@ It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks N
 - changes of volume and mute in a running stream: exact before, exact again at most 20 ms later;
 - an endless stream: real time, steady memory, stop; replacement by a new announcement;
 - a cut body, a stall, a reset, 404, a redirect, no WAV and 24-bit WAV, each followed by an announcement that plays;
-- unapproved URLs and music: no request reaches the source;
+- unapproved URLs, with an announcement and with plain media, and a media URL mixed with a volume or a command: no request reaches the source and the level does not change;
+- plain media (announcement unset and false): exact samples at 100, 35 and 80 % muted, with no cue; volume and mute in a running stream; stop; replacement by an announcement and the other way round; a failing source; interruption by a voice run and refusal during one;
 - the voice input: interruption, refusal, the STT stream unchanged and a single voice client;
 - a reconnection in the middle without a lost sample, and no URL, path, token or key in the log.
 
@@ -269,7 +285,7 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent annou
 
 This is the isolated Home Assistant of [voice-satellite.md](voice-satellite.md#real-home-assistant-core): the official 2026.12.2 image in an `--internal` Docker network with no route out, no capabilities and no published port. With `HA_IMAGE=IMAGE_ID HA_PULL=never` it uses only an image that is already there. The test TTS engine returns a 48 kHz tone for the message `tone FREQUENCY SECONDS`. The agent is approved for Home Assistant's ffmpeg proxy on loopback and nothing else.
 
-The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source, the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech, `media_stop`, music and unreadable media, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
+The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source with `announce` and without it (false and left out: the capture is the tone scaled, with no cue), the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech and during plain media, `media_stop` in both, plain media that Home Assistant cannot read, a run that interrupts plain media and plain media refused during a run, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
 
 `answers` instead of `announcements` approves both proxies and runs `tools/ha-core-answer-check.py`. The STT always hears "what time is it", Home Assistant's own conversation agent answers, and the test TTS engine speaks a tone in place of that answer, on request late or not at all. The script counts every message 120 that Home Assistant receives and notes the size of the capture when the satellite's state changes. It checks:
 - answers at 100 and 35 % and muted, sample for sample; *responding* until the last sample is out, then *idle*, long after `run-end`; a change of volume in an answer;
@@ -322,5 +338,6 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
-- Music, pause and resume, and announcements over music.
+- Pause and resume, a queue, a second stream, ducking, and music that comes back after a spoken response. Plain media is the same WAV over the software output: no MP3 or other decoder, and no real output.
+- The plain-media checks have only run as unit tests: `announce-check.py` and the Home Assistant check were changed for them but not run in the container that made the change (no aioesphomeapi and no Home Assistant image). The Results table is from before.
 - CI does not run these scripts.

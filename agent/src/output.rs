@@ -82,6 +82,7 @@ impl Order {
 
 pub trait Playback: Send + Sync {
     fn announce(&self, url: &str, order: Order) -> Result<(), String>;
+    fn play(&self, url: &str, order: Order) -> Result<(), String>;
     fn stop(&self);
 }
 
@@ -214,7 +215,6 @@ enum Refused {
     Volume(f32),
     Command(u64),
     Playback,
-    Music,
     Mixed,
     Url,
     Player(String),
@@ -226,8 +226,7 @@ impl fmt::Display for Refused {
             Self::Volume(volume) => write!(f, "volume {volume} is not within 0-1"),
             Self::Command(command) => write!(f, "command {command} is not supported"),
             Self::Playback => f.write_str("media and announcements are not supported"),
-            Self::Music => f.write_str("only announcements are played"),
-            Self::Mixed => f.write_str("an announcement comes alone in its command"),
+            Self::Mixed => f.write_str("media comes alone in its command"),
             Self::Url => f.write_str("the media address is not text"),
             Self::Player(reason) => f.write_str(reason),
         }
@@ -280,8 +279,7 @@ impl Request {
             (None, None) => {}
             _ if !plays => return Err(Refused::Playback),
             (None, Some(_)) if stops => {}
-            (Some(_), Some(true)) if self.command.is_none() && self.volume.is_none() => {}
-            (Some(_), None | Some(false)) => return Err(Refused::Music),
+            (Some(_), _) if self.command.is_none() && self.volume.is_none() => {}
             _ => return Err(Refused::Mixed),
         }
         if let Some(command) = self.command
@@ -380,7 +378,12 @@ impl Link<'_> {
         request.check(player.is_some())?;
         if let (Some(player), Some(url)) = (player, &request.media) {
             let url = std::str::from_utf8(url).map_err(|_| Refused::Url)?;
-            return player.announce(url, order).map_err(Refused::Player);
+            let started = if request.announcement == Some(true) {
+                player.announce(url, order)
+            } else {
+                player.play(url, order)
+            };
+            return started.map_err(Refused::Player);
         }
         if let (Some(player), Some(COMMAND_STOP)) = (player, request.command) {
             player.stop();
@@ -776,13 +779,23 @@ mod tests {
     #[derive(Default)]
     struct Calls(Mutex<Vec<String>>);
 
-    impl Playback for Calls {
-        fn announce(&self, url: &str, _: Order) -> Result<(), String> {
-            self.0.lock().unwrap().push(url.into());
+    impl Calls {
+        fn record(&self, kind: &str, url: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("{kind} {url}"));
             if url.ends_with("busy") {
                 return Err("busy".into());
             }
             Ok(())
+        }
+    }
+
+    impl Playback for Calls {
+        fn announce(&self, url: &str, _: Order) -> Result<(), String> {
+            self.record("announce", url)
+        }
+
+        fn play(&self, url: &str, _: Order) -> Result<(), String> {
+            self.record("play", url)
         }
 
         fn stop(&self) {
@@ -797,6 +810,13 @@ mod tests {
             .bytes(7, url)
             .bool(8, announcement)
             .bool(9, announcement)
+    }
+
+    fn plain(url: &[u8]) -> Message {
+        Message::default()
+            .fixed32(1, key())
+            .bool(6, true)
+            .bytes(7, url)
     }
 
     #[test]
@@ -846,19 +866,37 @@ mod tests {
             [13, 122, 76, 220, 29, 16, 1, 24, 2].to_vec(),
             media(b"busy", true).into_bytes(),
             media(b"music", false).into_bytes(),
+            plain(b"plain").into_bytes(),
+            plain(b"plain-busy").into_bytes(),
             media(b"\xff", true).into_bytes(),
+            plain(b"\xff").into_bytes(),
             media(b"loud", true)
                 .bool(4, true)
                 .float(5, 1.0)
                 .into_bytes(),
             media(b"mixed", true).bool(2, true).uint(3, 2).into_bytes(),
+            plain(b"loud").bool(4, true).float(5, 1.0).into_bytes(),
+            plain(b"mixed").bool(2, true).uint(3, 3).into_bytes(),
+            media(b"mixed", false).bool(2, true).uint(3, 2).into_bytes(),
+            Message::default()
+                .fixed32(1, key())
+                .bool(8, true)
+                .bool(9, false)
+                .into_bytes(),
         ] {
             client.send(COMMAND_REQUEST as u16, &payload);
             assert_eq!(client.expect(STATE_RESPONSE), idle, "{payload:?}");
         }
         assert_eq!(
             *calls.0.lock().unwrap(),
-            ["http://127.0.0.1:8123/announce/x.wav", "stop", "busy"]
+            [
+                "announce http://127.0.0.1:8123/announce/x.wav",
+                "stop",
+                "announce busy",
+                "play music",
+                "play plain",
+                "play plain-busy",
+            ]
         );
         assert_eq!(output.level(), level(50, false));
     }

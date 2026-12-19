@@ -247,5 +247,55 @@ class Helpers(unittest.TestCase):
         self.assertIsNone(dl2.edges(samples, 10))
 
 
+class Mutes(unittest.TestCase):
+    CUTS = range(0, 175, 7)
+
+    def cut(self, at, frequency=FREQUENCY, length=0.0):
+        return direct(0.5, frequency, gains=ramp(1.0, 0.0, at, length))
+
+    def judge(self, values):
+        return failed(dl2.judge_change(stereo(values), 0.5, FREQUENCY, (100, False), (0, True), 23_000))
+
+    def test_a_cut_at_any_phase_passes(self):
+        for offset in self.CUTS:
+            with self.subTest(offset=offset):
+                self.assertEqual(self.judge(self.cut(0.25 + offset / dl2.RATE)), [])
+
+    def test_a_fade_at_any_phase_passes(self):
+        for offset in self.CUTS:
+            with self.subTest(offset=offset):
+                self.assertEqual(self.judge(self.cut(0.25 + offset / dl2.RATE, length=0.0005)), [])
+
+    def test_the_pitch_ignores_the_silence_after_a_cut(self):
+        for offset in self.CUTS:
+            with self.subTest(offset=offset):
+                values = direct(1)[: 48_000 + offset] + [0] * 48_000
+                self.assertAlmostEqual(dl2.pitch(array.array("h", values)), FREQUENCY, delta=0.05)
+
+    def test_the_pitch_after_a_cut_at_a_negative_sample(self):
+        values = direct(1)
+        end = next(index for index in range(24_000, 25_000) if values[index - 1] < -4000 and values[index] < -4000)
+        padded = array.array("h", values[:end] + [0] * 1000)
+        self.assertAlmostEqual(dl2.pitch(padded), FREQUENCY, delta=0.05)
+
+    def test_a_wrong_pitch_before_a_cut_fails(self):
+        for offset in self.CUTS:
+            with self.subTest(offset=offset):
+                failures = self.judge(self.cut(0.25 + offset / dl2.RATE, frequency=551))
+                self.assertTrue(any(text.startswith("pitch") for text in failures))
+
+    def test_a_wrong_pitch_before_a_fade_fails(self):
+        for offset in self.CUTS:
+            with self.subTest(offset=offset):
+                failures = self.judge(self.cut(0.25 + offset / dl2.RATE, frequency=549, length=0.0005))
+                self.assertTrue(any(text.startswith("pitch") for text in failures))
+
+    def test_a_wrong_pitch_is_still_measured_with_silence_after_it(self):
+        values = direct(1, 560)[:60_000] + [0] * 36_000
+        measured = dl2.pitch(array.array("h", values))
+        self.assertAlmostEqual(measured, 560, delta=0.05)
+        self.assertGreater(abs(measured / FREQUENCY - 1), dl2.PITCH)
+
+
 if __name__ == "__main__":
     unittest.main()
