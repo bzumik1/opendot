@@ -41,6 +41,8 @@ fail() {
 	exit 1
 }
 
+. "$repo/tools/sandbox-run.sh"
+
 for f in "$prod_dtb" "$dev_dtb" "$keydir/$name.key" "$keydir/$name.crt" "$board/cannoli.c" "$board/fit_boot.c" "$board/opendot_fit.c" "$sandbox_test"; do
 	[ -f "$f" ] || fail "$f is missing"
 done
@@ -145,6 +147,11 @@ open(sys.argv[2], "wb").write(data.replace(marker, b"OPENDOT-KERNEL-MARKES"))
 }
 
 patch_marker "$t/signed.itb" "$t/data-flip.itb"
+
+head -c 4096 /dev/zero | tr '\0' 'x' >"$t/not-a-dtb"
+sed 's/"test\.dtb"/"not-a-dtb"/' "$t/test.its" >"$t/not-a-dtb.its"
+(cd "$t" && "$tools/mkimage" -f not-a-dtb.its not-a-dtb.unsigned.itb >not-a-dtb.log 2>&1) || fail "mkimage not-a-dtb failed: $(cat "$t/not-a-dtb.log")"
+"$repo/tools/sign-fit.sh" "$tools" "$keydir" "$name" "$t/not-a-dtb.unsigned.itb" "$t/not-a-dtb.itb" >>"$t/not-a-dtb.log" 2>&1 || fail "signing not-a-dtb failed: $(cat "$t/not-a-dtb.log")"
 
 patch_marker "$t/Image" "$t/Image-flipped"
 patch_marker "$t/signed.itb" "$t/data-rehash.itb"
@@ -279,6 +286,7 @@ host_check production "$prod_dtb" data-rehash.itb reject
 host_check production "$prod_dtb" load-addr.itb reject
 host_check production "$prod_dtb" default-unsigned.itb reject
 host_check production "$prod_dtb" default-moved.itb reject
+host_check production "$prod_dtb" not-a-dtb.itb accept
 host_check development "$dev_dtb" unsigned.itb accept
 host_check development "$dev_dtb" signed.itb accept
 
@@ -342,14 +350,16 @@ CONFIG_SYS_BOOTM_LEN=0x8000000
 CONFIG_OF_BOARD_SETUP=y
 CONFIG_CMD_BOOTI=y
 CONFIG_GZIP=y
+# CONFIG_WDT_ALARM_SANDBOX is not set
 EOF
 make -C "$sb" olddefconfig >>"$t/sandbox.log" 2>&1 || fail "sandbox olddefconfig failed: $(tail -20 "$t/sandbox.log")"
 for s in SANDBOX_RAM_SIZE_MB=1536 SYS_BOOTM_LEN=0x8000000; do
 	grep -qx "CONFIG_$s" "$sb/.config" || fail "sandbox: CONFIG_$s is not set"
 done
-for s in FIT FIT_SIGNATURE RSA RSA_VERIFY CMD_BOOTM CMD_BOOTI OF_BOARD_SETUP SYS_BOOT_RAMDISK_HIGH LMB GZIP SANDBOX; do
+for s in FIT FIT_SIGNATURE RSA RSA_VERIFY CMD_FDT CMD_BOOTM CMD_BOOTI OF_BOARD_SETUP SYS_BOOT_RAMDISK_HIGH LMB GZIP SANDBOX; do
 	grep -qx "CONFIG_$s=y" "$sb/.config" || fail "sandbox: CONFIG_$s is not y"
 done
+! grep -q "^CONFIG_WDT_ALARM_SANDBOX=" "$sb/.config" || fail "sandbox: CONFIG_WDT_ALARM_SANDBOX is set"
 make -C "$sb" -j"$jobs" NO_SDL=1 u-boot u-boot.dtb >>"$t/sandbox.log" 2>&1 || {
 	tail -40 "$t/sandbox.log" >&2
 	fail "sandbox build failed"
@@ -382,11 +392,7 @@ fi
 boot=${bootcmd%%;*}
 
 sandbox() {
-	{ (cd "$t" && timeout 120 "$sb/u-boot" -d "$1" -c "load hostfs - $LOAD $2; $3") >"$t/sb.raw" 2>&1 || true; } 2>/dev/null
-	sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g; s/$(printf '\r')\$//" "$t/sb.raw" >"$t/sb.log"
-}
-value() {
-	sed -n "s/^$1=\(.*\)\$/\1/p" "$t/sb.log" | tail -1
+	sandbox_run "$t/sb.log" 120 "$sb/u-boot" "$1" "if load hostfs - $LOAD $2; then $3; fi"
 }
 
 sandbox_check() {
@@ -397,9 +403,9 @@ sandbox_check() {
 	expect_bootm=$5
 	sandbox "$dtb" "$t/$fit" "if bootm start $LOAD; then echo BOOTM=accept; else echo BOOTM=reject; fi"
 	cp "$t/sb.log" "$t/sb-bootm.log"
-	bm=$(value BOOTM)
+	bm=$(sandbox_bootm)
 	sandbox "$dtb" "$t/$fit" "od_fit_select $LOAD \${filesize}"
-	od=$(value SELECT)
+	od=$(sandbox_errno SELECT)
 	if [ "$od" = "$expect_od" ] && [ "$bm" = "$expect_bootm" ]; then
 		ok "sandbox $what: $fit od_fit_select=$od bootm $bm"
 	else
@@ -421,6 +427,7 @@ ESTALE=-116
 ENOKEY=-126
 prod=$t/sandbox-prod.dtb
 dev=$t/sandbox-dev.dtb
+sandbox_broken_runs "$t/broken.log" "$sb/u-boot" "$prod"
 sandbox_check production "$prod" signed.itb 0 accept
 for l in sb-bootm sb; do
 	grep -q "$ALGO:$name+" "$t/$l.log" &&
@@ -435,6 +442,12 @@ sandbox_check production "$prod" data-rehash.itb "$EPERM" reject
 sandbox_check production "$prod" load-addr.itb "$EPERM" reject
 sandbox_check production "$prod" default-unsigned.itb "$EPERM" reject
 sandbox_check production "$prod" default-moved.itb "$EPERM" reject
+sandbox_check production "$prod" not-a-dtb.itb "$ENOEXEC" reject
+for l in sb-bootm sb; do
+	grep -q "$ALGO:$name+" "$t/$l.log" &&
+		ok "sandbox production: not-a-dtb.itb is refused for its DTB, not its signature ($l)" ||
+		not_ok "sandbox production: not-a-dtb.itb is refused for its DTB, not its signature ($l)" "$(grep -v '^$' "$t/$l.log" | tail -12)"
+done
 sandbox_check development "$dev" unsigned.itb 0 accept
 sandbox_check development "$dev" signed.itb 0 accept
 sandbox_check development "$dev" data-flip.itb "$EBADMSG" reject
@@ -518,14 +531,14 @@ path_boots() {
 	model=$7
 	initrd=$8
 	sandbox "$dtb" "$s/$fit" "od_fit_select $LOAD \${filesize} && echo VERIFIED=yes; $between $boot; echo RETURNED=\$?"
-	if [ "$(value VERIFIED)" = yes ] && [ "$(value SELECT)" = 0 ] &&
+	if [ "$(sandbox_value VERIFIED)" = yes ] && [ "$(sandbox_value SELECT)" = 0 ] &&
 		grep -qF "OpenDot: handing $LOAD#$conf to bootm" "$t/sb.log" &&
 		grep -qF "Using '$conf' configuration" "$t/sb.log" &&
 		grep -qF "OpenDot: bootm loaded verified $conf" "$t/sb.log" &&
 		grep -qF "LOADED conf=$conf kernel=$marker model=$model initrd=$initrd" "$t/sb.log" &&
 		grep -qF "Transferring control to Linux (at address 40200000)" "$t/sb.log" &&
 		[ "$(grep '^STAGE=' "$t/sb.log" | tr '\n' ' ')" = "STAGE=bootm h STAGE=bootm-returned H " ] &&
-		grep -qF "OpenDot: kernel not started: 0" "$t/sb.log" && [ "$(value RETURNED)" = 1 ]; then
+		grep -qF "OpenDot: kernel not started: 0" "$t/sb.log" && [ "$(sandbox_value RETURNED)" = 1 ]; then
 		ok "$what: verified $conf, bootm handed over $conf with its own kernel and DTB, and the return is a failed boot"
 	else
 		not_ok "$what: $conf from the selection to the handoff" "$(grep -v '^$' "$t/sb.log" | tail -40)"
@@ -537,8 +550,8 @@ path_refuses() {
 	fit=$3
 	expect=$4
 	sandbox "$dtb" "$s/$fit" "od_fit_select $LOAD \${filesize}; $boot; echo RETURNED=\$?"
-	if [ "$(value SELECT)" = "$expect" ] && grep -qF "OpenDot: kernel not started: $ENOENT" "$t/sb.log" &&
-		[ "$(value RETURNED)" = 1 ] && ! grep -q 'STAGE=\|Transferring control' "$t/sb.log"; then
+	if [ "$(sandbox_value SELECT)" = "$expect" ] && grep -qF "OpenDot: kernel not started: $ENOENT" "$t/sb.log" &&
+		[ "$(sandbox_value RETURNED)" = 1 ] && ! grep -q 'STAGE=\|Transferring control' "$t/sb.log"; then
 		ok "$what is refused with $expect, and opendot_boot has nothing to boot"
 	else
 		not_ok "$what is refused with $expect" "$(grep -v '^$' "$t/sb.log" | tail -20)"
@@ -552,7 +565,7 @@ path_stops() {
 	expect=$5
 	stages=$6
 	sandbox "$dtb" "$s/$fit" "od_fit_select $LOAD \${filesize} && echo VERIFIED=yes; $between; $boot; echo RETURNED=\$?"
-	if [ "$(value VERIFIED)" = yes ] && grep -qF "$expect" "$t/sb.log" && [ "$(value RETURNED)" = 1 ] &&
+	if [ "$(sandbox_value VERIFIED)" = yes ] && grep -qF "$expect" "$t/sb.log" && [ "$(sandbox_value RETURNED)" = 1 ] &&
 		grep -qF "OpenDot: kernel not started: " "$t/sb.log" &&
 		[ "$(grep -c '^STAGE=' "$t/sb.log")" = "$stages" ] && ! grep -q 'Transferring control' "$t/sb.log"; then
 		ok "$what: verified, then stopped before the handoff"
@@ -690,13 +703,13 @@ for x in conf kernel fdt entry end ramdisk verify; do
 		"OpenDot: bootm loaded something other than verified conf-a" 2
 done
 sandbox "$prod" "$s/two-signed.itb" "od_fit_select $LOAD \${filesize}; od_fit_select $LOAD 0; $boot; echo RETURNED=\$?"
-if grep -qx "SELECT=0" "$t/sb.log" && [ "$(value SELECT)" = "$ENODATA" ] && grep -qF "kernel not started: $ENOENT" "$t/sb.log" && ! grep -q '^STAGE=' "$t/sb.log"; then
+if [ "$(sandbox_value RETURNED)" = 1 ] && [ "$(sandbox_values SELECT)" = "0 $ENODATA" ] && grep -qF "kernel not started: $ENOENT" "$t/sb.log" && ! grep -q '^STAGE=' "$t/sb.log"; then
 	ok "a failed load after a good one leaves nothing to boot"
 else
 	not_ok "a failed load after a good one leaves nothing to boot" "$(grep -v '^$' "$t/sb.log" | tail -20)"
 fi
 sandbox "$dev" "$s/two.itb" "setenv od_test_tamper conf; bootm $LOAD; echo RETURNED=\$?"
-if grep -q 'Transferring control' "$t/sb.log"; then
+if [ "$(sandbox_value RETURNED)" = 0 ] && [ "$(grep -c 'Transferring control' "$t/sb.log")" = 1 ]; then
 	ok "a manual bootm outside opendot_boot is not checked against a selection"
 else
 	not_ok "a manual bootm outside opendot_boot is not checked against a selection" "$(grep -v '^$' "$t/sb.log" | tail -20)"

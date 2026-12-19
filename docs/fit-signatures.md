@@ -302,6 +302,8 @@ Nothing here applies to `echo1`.
 
 ## 6. Verified, and not
 
+[Section 6.3](#63-what-counts-as-a-sandbox-result) says what the tests below accept as a result of a sandbox run.
+
 `tools/test-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME` runs after a build with a throwaway key (CI: `bootloader.yml`). It makes a FIT with #9's layout (`kernel-1`, `fdt-1`, SHA-256 hashes, default `cannoli-pvt-aluminum`, three configurations), signs it with `sign-fit.sh`, and derives the bad cases from it:
 
 | Case | Host: `fit_check_sign` against `u-boot-signed.dtb` | Sandbox: `od_fit_select()` | Sandbox: `bootm start` |
@@ -315,8 +317,9 @@ Nothing here applies to `echo1`.
 | kernel `load` address changed | reject | `-EPERM` | reject |
 | default configuration's signature removed | reject | `-EPERM` | reject |
 | `default` moved to a configuration without signature | reject | `-EPERM` | reject |
+| signed with the build's key, but the FDT image is not a DTB | accept | `-ENOEXEC` | reject |
 
-and with the development DTBs: unsigned and signed accepted, changed data rejected. It also checks that signing is reproducible, adds only the signature nodes, signs every configuration, refuses an already signed FIT and never overwrites its output.
+and with the development DTBs: unsigned and signed accepted, changed data rejected. In the last row of the table the signature is right and checked (the host tool looks at nothing else); E9 refuses the header of the DTB, and `bootm` refuses to load it. It also checks that signing is reproducible, adds only the signature nodes, signs every configuration, refuses an already signed FIT and never overwrites its output.
 
 It checks the configuration gate:
 - this build's `.config` and `u-boot-nodtb.bin` pass it, and that code is the code of `u-boot-signed.bin`;
@@ -495,9 +498,31 @@ Also: an EIO that ends within UBI's four attempts loads; a missing volume, an un
 
 The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but hold no node, hash or signature.
 
-**Real and substitute data.** The cases above use substitute FITs: a generated kernel behind a valid `Image` header and a two-property DTB. Two optional inputs add real ones, each on both slots, with the SHA-256 of the whole loaded window compared with the file padded by `0xFF` on the host:
+**Real and substitute data.** The cases above use substitute FITs: a generated kernel behind a valid `Image` header and a two-property DTB. Optional inputs add real ones, each on both slots, with the SHA-256 of the whole loaded window compared with the file padded by `0xFF` on the host:
 - `OPENDOT_LINUX_FIT`: a real Linux FIT signed with the test key, such as `linux-fit-test/signed.itb` of section 6.1.
 - `OPENDOT_DEPLOYED_FIT`: the development FIT of #22 deployed on the bench, 5,697,536 B, SHA-256 `0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`, checked before use. It is unsigned, so it runs with the development DTB. It is not the 15-configuration FIT of section 6.1, and one says nothing about the other. Without it the test prints `UNVERIFIED`.
+- `OPENDOT_TRIO_INPUTS`: the local input cache of section 6.1. It adds the trio below.
+- `OPENDOT_OTHER_SYSTEM`: the SquashFS of another real build, which signing the trio must refuse.
+
+**A real kernel, DTB and system through the production profile.** The trio is the `uboot` build that section 6 uses as `BOUND_DIR`; the test pins all three files:
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `cannoli-612-Image` | 11,317,256 B | `e2c291cae9361b2ac9f47445f23a9dfb5a153d7fd070fbbcb6be15eb89805949` |
+| `mt8519-amazon-cannoli-ro.dtb` | 24,009 B | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
+| `system-cannoli-base.sqfs` | 6,520,832 B | `6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e33e5dda75947290` |
+
+1. #9's `build-fit.sh` packs the kernel and the DTB, and `sign-fit.sh --profile cannoli-612 --image --dtb --system` signs. It must refuse the system with one bit changed, the system of another build and the `stock-loader` kernel, and write nothing.
+2. The signed FIT goes into `boot_a`, then into `boot_b`, 53 dynamic LEBs each, and its system into the same slot. `od_load_slot()` must take it.
+3. `board_late_init()` and `opendot_boot` then run up to the jump. The loaded window must be the file padded with `0xFF`, and the kernel at `0x40200000` the `Image`, both by SHA-256.
+4. With the FIT in both slots and one of them damaged, the other one boots, with the reason `fallback`.
+5. Unsigned, the same FIT is refused by the production DTB.
+
+**The system is checked when signing, not when booting.** The same run puts a wrong system next to the right FIT and requires that U-Boot boots all the same and reads exactly as much flash as with the right one: U-Boot never reads `system_X`. The refusal belongs to stage 1 in the kernel (section 3.1.1), which this test does not run.
+
+**The loader's limit is above the package's.** `sign-fit.sh` signs nothing over 12,697,600 B, while the loader takes up to 13,676,544 B. The FIT of exactly 13,676,544 B is therefore signed by `mkimage` directly, and the test also requires `sign-fit.sh` to refuse it.
+
+**Limits of the model.** It has no `mtk-snand`, no ECC engine, no bad blocks, no NAND timing and no real registers; the caches, the 15 s watchdog and the speed of the Cortex-A53 are not there either. It stops where U-Boot would jump, so no kernel, no stage 1 and no system starts.
 
 **Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand: **unverified**.
 
@@ -507,6 +532,29 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 - The result of `ubi_leb_read()` ignored: 13 runs change, all on dynamic volumes. On a static volume UBI checks every LEB when it is opened, so a read error there never reaches the loop.
 
 **Not shown:** the real `mtk-snand` driver, its timing and its ECC; bad blocks; a kernel that runs.
+
+### 6.3 What counts as a sandbox result
+
+A refusal is the easy result to fake: a sandbox that crashes, hangs or prints nothing also does not boot. `bootm start` copies the DTB to `0x46000000`, and until the sandbox had RAM there, that copy ended in SIGABRT right after the verification; the tests took the verdict from the output and ignored the exit status. `tools/sandbox-run.sh` now runs the sandbox for all four tests and gives a result only when:
+- the sandbox ended by itself, within the time limit, with the exit status that belongs to the result (0, or 1 for a negative errno);
+- the result was printed exactly once, also when it is a refusal;
+- an accepted `bootm` really placed the DTB at `0x46000000`.
+
+Anything else becomes `unfinished(exit N, result '...')`, which matches no expected value. `test-load-slot.sh` also requires the last command of a boot path to be reached, and one line each of the flash counters and the guard areas.
+
+`test-sandbox-run.sh` (CI too) checks this on a stand-in for the sandbox, so it needs no build. The three tests that judge `bootm` (`test-fit-signatures.sh`, `test-linux-fit-signatures.sh` and `test-load-slot.sh`) first make their real sandbox crash on purpose (a read outside its RAM, exit 134), hang, print nothing, print twice and accept without a DTB, and require each to be no result.
+
+Only in the sandbox: 1.5 GiB of RAM, so that the real addresses exist, and `CONFIG_WDT_ALARM_SANDBOX` off, because its 5 s alarm kills a slow run on a busy machine. The limit from outside stays (120 s, 300 s for `test-load-slot.sh`). The target's configuration and its 15 s watchdog are unchanged.
+
+Core dumps of the sandbox are off, with a limit of 1 and not 0, for the reason in section 3.2. Where the hard limit is already 0 it stays 0; then a `core_pattern` with a pipe can still receive one. `replay-fit-offline.sh` starts its container with `--ulimit core=1`.
+
+### 6.4 All of it offline
+
+```
+OPENDOT_DEPLOYED_FIT=/path/boot.itb OPENDOT_OTHER_SYSTEM=/path/other.sqfs tools/replay-fit-offline.sh CACHE WORK [CPU]
+```
+
+It clones the commit that is checked out, builds U-Boot from the sources in the cache and runs `test-sandbox-run.sh`, `test-fit-signatures.sh`, `test-sign-key.sh`, `test-cannoli-fit.sh` with `BOUND_DIR`, `test-linux-fit-signatures.sh` and `test-load-slot.sh` with all its optional inputs. The container has no network, one CPU and `nice` 19. The throwaway key is made on a tmpfs of the container and goes with it. WORK must be new and outside the repository; the logs are in `WORK/log`. Both variables are optional.
 
 ## 7. Taken from WallView, and what differs
 

@@ -63,10 +63,12 @@ step() {
 	echo "$log exit $rc: $(tail -1 "/log/$log")"
 	[ "$rc" = 0 ] || failed=1
 }
+step sandbox-run.log tools/test-sandbox-run.sh
 step build.log env OPENDOT_FIT_PUBKEY=$crt OPENDOT_FIT_PUBKEY_SHA256="$(tools/fit-key.sh fingerprint $crt)" tools/build-bootloader.sh /out
 [ "$failed" = 0 ] || exit 1
 grep '^reused verified' /log/build.log
 step fit-signatures.log tools/test-fit-signatures.sh /out /private/key opendot-test
+step sign-key.log tools/test-sign-key.sh /out
 step cannoli-fit.log tools/test-cannoli-fit.sh /out /private/key opendot-test /cache/bound
 step linux-fit-signatures.log tools/test-linux-fit-signatures.sh /out /private/key opendot-test /cache/linux
 export OPENDOT_LINUX_FIT=/out/linux-fit-test/signed.itb OPENDOT_TRIO_INPUTS=/cache
@@ -86,7 +88,7 @@ trap 'exit 143' TERM
 set --
 [ -z "$deployed" ] || set -- "$@" -v "$deployed:/extra/deployed.itb:ro" -e OPENDOT_DEPLOYED_FIT=/extra/deployed.itb
 [ -z "$other" ] || set -- "$@" -v "$other:/extra/other.sqfs:ro" -e OPENDOT_OTHER_SYSTEM=/extra/other.sqfs
-docker run --rm --name "$container" --network none --tmpfs /private:rw,nosuid,nodev,mode=0700,size=512m \
+docker run --rm --name "$container" --network none --ulimit core=1 --tmpfs /private:rw,exec,nosuid,nodev,mode=0700,size=512m \
 	-v "$work/src:/src:ro" -v "$work/out:/out" -v "$work/log:/log" -v "$cache:/cache:ro" -v "$work/run.sh:/run.sh:ro" "$@" \
 	"$IMAGE" nice -n 19 taskset -c "$cpu" sh /run.sh >"$work/log/replay.log" 2>&1 && rc=0 || rc=$?
 cat "$work/log/replay.log"

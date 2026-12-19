@@ -6,7 +6,7 @@ usage() {
 	echo "OUT_DIR is the output of tools/build-bootloader.sh; KEY_DIR holds the throwaway KEY_NAME.key and KEY_NAME.crt." >&2
 	echo "OPENDOT_LINUX_FIT names a real Linux FIT signed with that key, OPENDOT_DEPLOYED_FIT the deployed development FIT of #22." >&2
 	echo "OPENDOT_TRIO_INPUTS names the local input cache: bound/uboot and bound/stock-loader, each the Image, DTB and SquashFS of one build," >&2
-	echo "and linux/packaging of #9. OPENDOT_OTHER_SYSTEM adds the SquashFS of another build, which signing must refuse." >&2
+	echo "and linux/packaging of #9. OPENDOT_OTHER_SYSTEM adds the older SquashFS cfdd9b69, which signing must refuse." >&2
 	exit 2
 }
 
@@ -34,6 +34,8 @@ uboot/system-cannoli-base.sqfs 6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e
 stock-loader/cannoli-612-Image 78fbf54c8ec66d0a69f1b41414a046fd3e2bbfb1a6e3c2d9115d9978aab331fa
 stock-loader/mt8519-amazon-cannoli-ro.dtb 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
 stock-loader/system-cannoli-base.sqfs 6adb260b0ac1b0bdb5c1466f79610e70880a06f979455991e33e5dda75947290"
+OTHER_SYSTEM_SHA256=cfdd9b6941cebc821b274220ad91c9768637ddcd527f1df488c490081894a1f5
+PACKAGE_MAX=12697600
 DEFAULT=cannoli-pvt-aluminum
 LEB=258048
 BOOT_LEBS=53
@@ -65,6 +67,8 @@ fail() {
 	exit 1
 }
 
+. "$repo/tools/sandbox-run.sh"
+
 for f in "$keydir/$name.key" "$keydir/$name.crt" "$board/cannoli.c" "$tests/opendot_load_slot_test.c" "$tests/opendot_load_slot_test.h" "$dts" "$out/work/src/u-boot/Makefile"; do
 	[ -f "$f" ] || fail "$f is missing"
 done
@@ -75,6 +79,7 @@ for f in "$linux_fit" "$deployed_fit" "$other_system"; do
 	[ -z "$f" ] || [ -f "$f" ] || fail "$f is missing"
 done
 [ -n "$inputs" ] || [ -z "$other_system" ] || fail "OPENDOT_OTHER_SYSTEM needs OPENDOT_TRIO_INPUTS"
+[ -z "$other_system" ] || [ "$(sha256sum <"$other_system" | cut -d' ' -f1)" = $OTHER_SYSTEM_SHA256 ] || fail "$other_system is not $OTHER_SYSTEM_SHA256"
 if [ -n "$inputs" ]; then
 	echo "$TRIO" | while read -r f sum; do
 		[ "$(sha256sum <"$inputs/bound/$f" | cut -d' ' -f1)" = "$sum" ] || fail "$inputs/bound/$f is not $sum"
@@ -137,12 +142,13 @@ CONFIG_MTD_UBI_BEB_LIMIT=20
 # CONFIG_CMD_MTDPARTS is not set
 # CONFIG_CMD_RKMTD is not set
 # CONFIG_RKMTD is not set
+# CONFIG_WDT_ALARM_SANDBOX is not set
 EOF
 make -C "$sb" olddefconfig >>"$t/sandbox.log" 2>&1 || fail "sandbox olddefconfig failed: $(tail -20 "$t/sandbox.log")"
-for s in SANDBOX_RAM_SIZE_MB=1536 SYS_LOAD_ADDR=0x48200000 SYS_BOOTM_LEN=0x8000000 MTD_UBI=y MTD_UBI_WL_THRESHOLD=4096 MTD_UBI_BEB_LIMIT=20 FIT_SIGNATURE=y RSA_VERIFY=y OF_BOARD_SETUP=y CMD_BOOTI=y GZIP=y; do
+for s in SANDBOX_RAM_SIZE_MB=1536 SYS_LOAD_ADDR=0x48200000 SYS_BOOTM_LEN=0x8000000 MTD_UBI=y MTD_UBI_WL_THRESHOLD=4096 MTD_UBI_BEB_LIMIT=20 FIT_SIGNATURE=y RSA_VERIFY=y OF_BOARD_SETUP=y CMD_FDT=y CMD_BOOTI=y GZIP=y; do
 	grep -qx "CONFIG_$s" "$sb/.config" || fail "sandbox: CONFIG_$s is not set"
 done
-for s in MTD_UBI_FASTMAP MTD_RAW_NAND RKMTD CMD_IOTRACE IO_TRACE; do
+for s in MTD_UBI_FASTMAP MTD_RAW_NAND RKMTD CMD_IOTRACE IO_TRACE WDT_ALARM_SANDBOX; do
 	! grep -q "^CONFIG_$s=" "$sb/.config" || fail "sandbox: CONFIG_$s is set"
 done
 make -C "$sb" -j"$jobs" NO_SDL=1 u-boot u-boot.dtb >>"$t/sandbox.log" 2>&1 || {
@@ -250,7 +256,20 @@ open(out, "wb").write(body[:length])
 };
 EOF
 	(cd "$t" && "$tools/mkimage" -f "$1.its" "$1.unsigned.itb" >"$1.log" 2>&1) || fail "mkimage $1 failed: $(cat "$t/$1.log")"
-	"$repo/tools/sign-fit.sh" "$tools" "${4:-$keydir}" "$name" "$t/$1.unsigned.itb" "$t/$1.itb" >>"$t/$1.log" 2>&1 || fail "signing $1 failed: $(tail -5 "$t/$1.log")"
+}
+
+sign_made() {
+	"$repo/tools/sign-fit.sh" "$tools" "${2:-$keydir}" "$name" "$t/$1.unsigned.itb" "$t/$1.itb" >>"$t/$1.log" 2>&1 || fail "signing $1 failed: $(tail -5 "$t/$1.log")"
+}
+
+sign_oversized() {
+	cp "$t/$1.unsigned.itb" "$t/$1.itb"
+	node=/configurations/conf-$1/signature-1
+	fdtput -c "$t/$1.itb" "$node"
+	fdtput -t s "$t/$1.itb" "$node" algo sha256,rsa4096
+	fdtput -t s "$t/$1.itb" "$node" key-name-hint "$name"
+	fdtput -t s "$t/$1.itb" "$node" sign-images kernel fdt
+	"$tools/mkimage" -F -k "$keydir" "$t/$1.itb" >>"$t/$1.log" 2>&1 || fail "mkimage cannot sign $1: $(tail -5 "$t/$1.log")"
 }
 
 size_of() {
@@ -259,14 +278,26 @@ size_of() {
 
 make_fit a SLOT-A 2000000
 make_fit b SLOT-B 2300000
-make_fit foreign FOREIGN 2000000 "$keys/foreign"
+make_fit foreign FOREIGN 2000000
+sign_made a
+sign_made b
+sign_made foreign "$keys/foreign"
 make_fit try MAXIMUM 13000000
+sign_oversized try
 make_fit max MAXIMUM $((13000000 + MAX - $(size_of "$t/try.itb")))
+sign_oversized max
 size_a=$(size_of "$t/a.itb")
 if [ "$(size_of "$t/max.itb")" -eq $MAX ]; then
 	ok "a signed FIT of exactly $MAX B, the limit, is made"
 else
 	not_ok "a signed FIT of exactly $MAX B, the limit, is made" "$(size_of "$t/max.itb") B"
+fi
+if "$repo/tools/sign-fit.sh" "$tools" "$keydir" "$name" "$t/max.unsigned.itb" "$t/max.refused.itb" >"$t/max.refused.log" 2>&1 || [ -e "$t/max.refused.itb" ]; then
+	not_ok "sign-fit.sh refuses that FIT, which only the loader would take"
+elif grep -qF "the signed FIT is $MAX B, over the $PACKAGE_MAX B" "$t/max.refused.log"; then
+	ok "sign-fit.sh refuses that FIT, which only the loader would take"
+else
+	not_ok "sign-fit.sh refuses that FIT, which only the loader would take" "$(tail -3 "$t/max.refused.log")"
 fi
 {
 	cat "$t/max.itb"
@@ -307,27 +338,50 @@ run() {
 	run_no=$((run_no + 1))
 	log=$t/runs/$run_no.log
 	echo "$2" >"$t/runs/$run_no.cmd"
-	rc=0
-	timeout 300 "$sb/u-boot" -d "$t/$1.dtb" -c "$2" >"$log" 2>&1 </dev/null || rc=$?
-	[ "$rc" -lt 124 ] || echo "TEST-RUN-DIED $rc" >>"$log"
+	sandbox_run "$log" 300 "$sb/u-boot" "$t/$1.dtb" "$2"
 }
 
-check() {
-	what=$1
-	shift
+defects() {
 	missing=
+	result=
 	for want in "$@" "writes=0" "GUARD outside=kept"; do
 		case $want in
+		SLOT=*)
+			result=$(sandbox_errno SLOT)
+			case $want:$result in
+			"SLOT=-:-"* | "SLOT=$result:$result") ;;
+			*) missing="$missing
+SLOT is $result, not ${want#SLOT=}" ;;
+			esac
+			;;
+		LATE=*)
+			result=$(sandbox_value LATE)
+			[ "$result" = "${want#LATE=}" ] && [ "$(sandbox_value FINISHED)" = yes ] || missing="$missing
+LATE is $result, not ${want#LATE=}, FINISHED is $(sandbox_value FINISHED)"
+			;;
 		!*) ! grep -qF -- "${want#!}" "$log" || missing="$missing
 unwanted: ${want#!}" ;;
 		*) grep -qF -- "$want" "$log" || missing="$missing
 absent: $want" ;;
 		esac
 	done
-	for bad in NAND-SETUP-FAILED UNEXPECTED TEST-RUN-DIED; do
+	[ -n "$result" ] || missing="$missing
+no result is checked"
+	for line in "NAND reads" "GUARD outside"; do
+		n=$(grep -c "^$line=" "$log") || true
+		[ "$n" = 1 ] || missing="$missing
+$n lines $line="
+	done
+	for bad in NAND-SETUP-FAILED UNEXPECTED; do
 		! grep -q "$bad" "$log" || missing="$missing
 $(grep -m1 "$bad" "$log")"
 	done
+}
+
+check() {
+	what=$1
+	shift
+	defects "$@"
 	if [ -z "$missing" ]; then
 		ok "$what"
 	else
@@ -339,6 +393,40 @@ $(grep -E '^(OpenDot|SLOT|NAND|GUARD|VOLUME|REG|ATTACH)' "$log" | tail -12)"
 slot() {
 	run prod "$1 od_nand seal && od_slot $2"
 }
+
+broken() {
+	what=$1
+	unmet=$2
+	shift 2
+	defects "$@"
+	case $missing in
+	*"$unmet"*) ok "broken run: $what is no result" ;;
+	*) not_ok "broken run: $what is no result" "expected: $unmet
+got:$missing" ;;
+	esac
+}
+
+echo "# runs that must not count"
+sandbox_broken_runs "$t/runs/broken.log" "$sb/u-boot" "$t/prod.dtb"
+crash="md.b 70000000 1"
+g="$(geometry 53 53 dynamic)$(put boot_a "$t/a.itb" $A)"
+for end in "a:0" "b:-8"; do
+	run prod "$g od_nand seal && od_slot ${end%:*}"
+	check "control: boot_${end%:*} gives ${end#*:}" "SLOT=${end#*:}"
+	run prod "$g od_nand seal && od_slot ${end%:*}; $crash"
+	broken "a crash after SLOT=${end#*:}" "SLOT is unfinished(exit 134, result '${end#*:}')" "SLOT=${end#*:}"
+done
+run prod "$g od_nand seal && od_slot b"
+broken "the errno -8 where -80 is expected" "SLOT is -8, not -80" "SLOT=-80"
+broken "a check that asks for no result" "no result is checked" "reads="
+run prod "$g od_nand seal && od_slot b; od_slot b"
+broken "a second od_slot" "SLOT is unfinished(exit 1, result '-8 -" "SLOT=-8"
+run prod "$g od_nand seal"
+broken "a run without od_slot" "SLOT is unfinished(exit 0, result '')" "SLOT=-"
+run prod "$g od_nand seal && od_late 0; echo FINISHED=yes; $crash"
+broken "a crash after od_late" "LATE is unfinished(exit 134, result '0')" "LATE=0"
+run prod "$g od_nand seal && od_late 0"
+broken "a boot path that does not reach its end" "FINISHED is unfinished(exit 0, result '')" "LATE=0"
 
 echo "# od_load_slot(), substitute FITs signed with the throwaway key"
 for s in a b; do
@@ -363,7 +451,7 @@ for s in a b; do
 		v="boot_$s, $type"
 		slot "$g" $s
 		check "$v: a valid FIT loads, used_bytes $used" "SLOT=0" "VOLUME boot_$s $type lebs=53 leb=$LEB used=$used marker=0 corrupted=0" "(key required)" "PEBs: 2027" "read-only mode"
-		[ $type = static ] || check "$v: the $((last + 1)) written LEBs are read and no more" "bytes=$(((last + 1) * LEB)) "
+		[ $type = static ] || check "$v: the $((last + 1)) written LEBs are read and no more" "SLOT=0" "bytes=$(((last + 1) * LEB)) "
 		slot "$empty$(put boot_$other "$t/$other.itb" $B)" $s
 		if [ $type = dynamic ]; then
 			check "$v: a never written volume is refused as no FIT" "SLOT=-8"
@@ -410,9 +498,9 @@ done
 empty=$(geometry 53 53 dynamic)
 g="$empty$(put boot_a "$t/a.itb" $A)"
 slot "$g od_nand fault boot_a 4 $DATA eio 3 &&" a
-check "an EIO gone at UBI's third retry loads" "SLOT=0" "faults=3"
+check "an EIO gone at UBI's third retry loads" "SLOT=0" "faults=3 "
 slot "$g od_nand fault boot_a 4 $DATA eio 4 &&" a
-check "an EIO that lasts for UBI's four attempts is refused" "SLOT=-5" "faults=4"
+check "an EIO that lasts for UBI's four attempts is refused" "SLOT=-5" "faults=4 "
 slot "$(geometry 0 53 dynamic)" a
 check "a missing boot_a is refused" "SLOT=-19" "reads=0 " "window=untouched"
 slot "$empty$(put boot_a "$t/a.unsigned.itb" $A)" a
@@ -438,7 +526,7 @@ slot "$(geometry 53 53 static)$(put boot_a "$t/max.cut1.itb" $A)" a
 check "static, 53 LEBs: a limit-sized FIT 1 B short is refused" "SLOT=-" "used=$((MAX - 1))"
 
 late() {
-	run prod "$2 od_nand seal && od_late $1; printenv bootcmd bootargs; opendot_boot; fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason"
+	run prod "$2 od_nand seal && od_late $1; printenv bootcmd bootargs; opendot_boot; fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason; echo FINISHED=yes"
 }
 
 booted() {
@@ -504,7 +592,7 @@ real() {
 	kernel_sum=${5:-}
 	echo "# $(sha256sum "$2" | cut -c1-64) $(size_of "$2") B, padded to $MAX B $sum"
 	for s in a b; do
-		run "$3" "$empty$(put boot_$s "$2" $A)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; fdt addr 46000000; fdt print /chosen opendot,slot${kernel:+; hash sha256 40200000 $(printf '%x' "$kernel")}"
+		run "$3" "$empty$(put boot_$s "$2" $A)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; fdt addr 46000000; fdt print /chosen opendot,slot${kernel:+; hash sha256 40200000 $(printf '%x' "$kernel")}; echo FINISHED=yes"
 		check "$1: boot_$s loads it from 53 dynamic LEBs, padded as on the host, and bootm loads $conf${kernel:+ and the kernel $(echo "$kernel_sum" | cut -c1-8)}" "LATE=0" "OpenDot: load boot_$s: 0" "$sum" "OpenDot: bootm loaded verified $conf" "opendot,slot = \"$s\"" "$kernel_sum"
 	done
 }
@@ -522,7 +610,7 @@ pack_trio() {
 	d=$t/trio/$1
 	mkdir -p "$d"
 	for f in cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs; do
-		cp "$inputs/bound/$1/$f" "$d/$f"
+		cp "$2/$f" "$d/$f"
 		chmod u+w "$d/$f"
 	done
 	PATH="$tools:$PATH" sh "$t/trio/packaging/tools/build-fit.sh" "$d" >"$d/pack.log" 2>&1 || fail "build-fit.sh $1 failed: $(cat "$d/pack.log")"
@@ -545,14 +633,10 @@ unpaired() {
 }
 
 trio() {
-	mkdir "$t/trio"
-	cp -R "$inputs/linux/packaging" "$t/trio/packaging"
-	chmod -R u+w "$t/trio/packaging"
-	pack_trio stock-loader
-	unpaired "the stock-loader build is refused by the production profile, with its own system" "$d/system-cannoli-base.sqfs" "slot-policy stock-loader"
-	pack_trio uboot
+	trio=$1
+	pack_trio "$2" "$3"
 	good=$d/system-cannoli-base.sqfs
-	wrong=$t/trio/wrong.sqfs
+	wrong=$d/wrong.sqfs
 	cp "$good" "$wrong"
 	python3 -I -c '
 import sys
@@ -562,37 +646,43 @@ with open(sys.argv[1], "r+b") as f:
     f.seek(4000000)
     f.write(bytes([byte ^ 1]))
 ' "$wrong"
-	unpaired "its system with one bit changed is refused by the production profile, and nothing is written" "$wrong" "bound to another system"
+	unpaired "$trio: its system with one bit changed is refused by the production profile, and nothing is written" "$wrong" "bound to another system"
 	if [ -n "$other_system" ]; then
 		echo "# other system $(sha256sum "$other_system" | cut -c1-64) $(size_of "$other_system") B"
-		unpaired "the real system of another build is refused by the production profile, and nothing is written" "$other_system" "bound to another system"
+		unpaired "$trio: the older real system $(echo $OTHER_SYSTEM_SHA256 | cut -c1-8) is refused by the production profile, and nothing is written" "$other_system" "bound to another system"
 	else
 		skipped=$((skipped + 1))
 		echo "skip - the real system of another build: OPENDOT_OTHER_SYSTEM is not set"
 	fi
-	fit=$t/trio/signed.itb
+	fit=$d/signed.itb
 	if sign_trio "$good" "$fit"; then
-		ok "the real trio is signed with the production profile"
+		ok "$trio is signed with the production profile"
 	else
-		not_ok "the real trio is signed with the production profile" "$(tail -3 "$t/trio/sign.log")"
+		not_ok "$trio is signed with the production profile" "$(tail -3 "$t/trio/sign.log")"
 		return
 	fi
 	if [ "$(fdtget -t s "$fit" /configurations default)" = $DEFAULT ]; then
-		ok "its default is $DEFAULT"
+		ok "$trio: its default is $DEFAULT"
 	else
-		not_ok "its default is $DEFAULT"
+		not_ok "$trio: its default is $DEFAULT"
 	fi
 	kernel=$(size_of "$d/cannoli-612-Image")
 	kernel_sum=$(sha256sum <"$d/cannoli-612-Image" | cut -d' ' -f1)
 	sum=$(padded_sha "$fit")
 	echo "# $(sha256sum "$fit" | cut -c1-64) $(size_of "$fit") B, padded to $MAX B $sum"
+	bytes=$(size_of "$fit")
+	if [ "$bytes" -le $PACKAGE_MAX ]; then
+		ok "$trio: the signed FIT is $bytes B, $((PACKAGE_MAX - bytes)) B under the package limit and $((MAX - bytes)) B under OD_BOOT_MAX"
+	else
+		not_ok "$trio: the signed FIT fits the package limit" "$bytes B"
+	fi
 	for s in a b; do
 		slot "$empty$(put boot_$s "$fit" $A)" $s
-		check "the real trio: od_load_slot() takes boot_$s, dynamic, used_bytes $MAX" "SLOT=0" "VOLUME boot_$s dynamic lebs=53 leb=$LEB used=$MAX marker=0 corrupted=0" "(key required)"
+		check "$trio: od_load_slot() takes boot_$s, dynamic, used_bytes $MAX" "SLOT=0" "VOLUME boot_$s dynamic lebs=53 leb=$LEB used=$MAX marker=0 corrupted=0" "(key required)"
 		for system in "$good" "$wrong"; do
-			run prod "$empty$(put boot_$s "$fit" $A)$(put system_$s "$system" $S)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; hash sha256 40200000 $(printf '%x' "$kernel"); fdt addr 46000000; fdt print / compatible; fdt print /chosen opendot,slot"
+			run prod "$empty$(put boot_$s "$fit" $A)$(put system_$s "$system" $S)$(record rec-$s) od_nand seal && od_late 0; hash sha256 48200000 $(printf '%x' $MAX); opendot_boot; hash sha256 40200000 $(printf '%x' "$kernel"); fdt addr 46000000; fdt print / compatible; fdt print /chosen opendot,slot; echo FINISHED=yes"
 			if [ "$system" = "$good" ]; then
-				what="the real trio: boot_$s and its system_$s, bootm loads $DEFAULT, the kernel and the DTB byte for byte up to the jump"
+				what="$trio: boot_$s and its system_$s, bootm loads $DEFAULT, the kernel and the DTB byte for byte up to the jump"
 				reads=$(grep '^NAND reads=' "$log")
 			else
 				what="limit: a wrong system_$s does not stop U-Boot, which reads exactly as much NAND as with the right one"
@@ -602,10 +692,10 @@ with open(sys.argv[1], "r+b") as f:
 	done
 	g="$empty$(put boot_a "$fit" $A)$(put boot_b "$fit" $A)"
 	late 0 "$g$(record rec-a) $bad_a"
-	check "the real trio in both slots, A corrupt: B boots" "LATE=0" "REG=0000b400" "OpenDot: bootm loaded verified $DEFAULT" "opendot,slot = \"b\"" "opendot,boot-reason = \"fallback\""
+	check "$trio in both slots, A corrupt: B boots" "LATE=0" "REG=0000b400" "OpenDot: bootm loaded verified $DEFAULT" "opendot,slot = \"b\"" "opendot,boot-reason = \"fallback\""
 	late 0 "$g$(record rec-b) $bad_b"
-	check "the real trio in both slots, B corrupt: A boots" "LATE=0" "REG=0000a400" "OpenDot: bootm loaded verified $DEFAULT" "opendot,slot = \"a\"" "opendot,boot-reason = \"fallback\""
-	unsigned_real "the real trio, unsigned" "$d/cannoli-612-unsigned.itb"
+	check "$trio in both slots, B corrupt: A boots" "LATE=0" "REG=0000a400" "OpenDot: bootm loaded verified $DEFAULT" "opendot,slot = \"a\"" "opendot,boot-reason = \"fallback\""
+	unsigned_real "$trio, unsigned" "$d/cannoli-612-unsigned.itb"
 }
 
 echo "# real data"
@@ -616,7 +706,12 @@ else
 	echo "skip - the real signed Linux FIT: OPENDOT_LINUX_FIT is not set, UNVERIFIED here"
 fi
 if [ -n "$inputs" ]; then
-	trio
+	mkdir "$t/trio"
+	cp -R "$inputs/linux/packaging" "$t/trio/packaging"
+	chmod -R u+w "$t/trio/packaging"
+	pack_trio stock-loader "$inputs/bound/stock-loader"
+	unpaired "the stock-loader build is refused by the production profile, with its own system" "$d/system-cannoli-base.sqfs" "slot-policy stock-loader"
+	trio "the real trio" uboot "$inputs/bound/uboot"
 else
 	skipped=$((skipped + 1))
 	echo "skip - the real trio through the production profile: OPENDOT_TRIO_INPUTS is not set, UNVERIFIED here"

@@ -24,6 +24,8 @@ on:
       - tools/test-fit-signatures.sh
       - tools/test-linux-fit-signatures.sh
       - tools/test-load-slot.sh
+      - tools/sandbox-run.sh
+      - tools/test-sandbox-run.sh
       - tools/replay-fit-offline.sh
       - .github/workflows/bootloader.yml
   pull_request:
@@ -48,6 +50,8 @@ on:
       - tools/test-fit-signatures.sh
       - tools/test-linux-fit-signatures.sh
       - tools/test-load-slot.sh
+      - tools/sandbox-run.sh
+      - tools/test-sandbox-run.sh
       - tools/replay-fit-offline.sh
       - .github/workflows/bootloader.yml
 permissions:
@@ -67,14 +71,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends bc bison build-essential ca-certificates device-tree-compiler efitools flex gcc-aarch64-linux-gnu git libssl-dev python3 python3-dev python3-setuptools shellcheck swig uuid-dev libgnutls28-dev
       - name: Check the scripts
         run: |
-          for f in build-bootloader.sh make-ram-linux-fit.sh fit-key.sh sign-fit.sh check-cannoli-fit.sh test-cannoli-fit.sh linux-fit-inputs.sh test-fit-signatures.sh test-sign-key.sh test-linux-fit-signatures.sh test-load-slot.sh replay-fit-offline.sh check-uboot-fit-signature.sh fetch-pinned-source.sh test-fetch-pinned-source.sh; do
+          for f in build-bootloader.sh make-ram-linux-fit.sh fit-key.sh sign-fit.sh check-cannoli-fit.sh test-cannoli-fit.sh linux-fit-inputs.sh test-fit-signatures.sh sandbox-run.sh test-sandbox-run.sh test-sign-key.sh test-linux-fit-signatures.sh test-load-slot.sh replay-fit-offline.sh check-uboot-fit-signature.sh fetch-pinned-source.sh test-fetch-pinned-source.sh; do
             sh -n "tools/$f"
           done
           python3 -I -c 'compile(open("tools/check-system-binding.py").read(), "check-system-binding.py", "exec")'
           python3 -I -c 'compile(open("tools/sign-with-key.py").read(), "sign-with-key.py", "exec")'
-          shellcheck -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/test-sign-key.sh tools/test-linux-fit-signatures.sh tools/test-load-slot.sh tools/replay-fit-offline.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh
+          shellcheck -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/sandbox-run.sh tools/test-sandbox-run.sh tools/test-sign-key.sh tools/test-linux-fit-signatures.sh tools/test-load-slot.sh tools/replay-fit-offline.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh
       - name: Test the source fetch against a failing server
         run: tools/test-fetch-pinned-source.sh
+      - name: Test that a crashed, cut or unclear sandbox run is no result
+        run: tools/test-sandbox-run.sh
       - name: Make a throwaway FIT test key
         run: tools/fit-key.sh new "$RUNNER_TEMP/fit-test-key" opendot-test --temporary
       - name: Build and run the gates

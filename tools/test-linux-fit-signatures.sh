@@ -84,6 +84,8 @@ size() {
 	wc -c <"$1" | tr -d ' '
 }
 
+. "$repo/tools/sandbox-run.sh"
+
 for f in "$prod_dtb" "$dev_dtb" "$sb_prod" "$keydir/$name.key" "$keydir/$name.crt" "$board/opendot_fit.h" "$sb/cmd/opendot_fit_test.c"; do
 	[ -f "$f" ] || fail "$f is missing"
 done
@@ -312,23 +314,22 @@ is "the sandbox control DTB has the key of the production control DTB" \
 	"$(fdtget -t x "$sb_prod" "/signature/key-$name" rsa,modulus) $(fdtget -t s "$sb_prod" "/signature/key-$name" required)"
 
 sandbox() {
-	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - $LOAD $1; $2") >"$t/sb.raw" 2>&1 || true; } 2>/dev/null
-	sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g; s/$(printf '\r')\$//" "$t/sb.raw" >"$t/sb.log"
+	sandbox_run "$t/sb.log" 120 "$sb/u-boot" "$sb_prod" "if load hostfs - $LOAD $1; then $2; fi"
 }
 bootm() {
 	sandbox "$1" "if bootm start $LOAD$2; then echo BOOTM=accept; else echo BOOTM=reject; fi"
-	sed -n 's/^BOOTM=\([a-z]*\)$/\1/p' "$t/sb.log"
+	sandbox_bootm
 }
 used() {
 	grep -q "Using '$1' configuration" "$t/sb.log" && grep -q "Verifying Hash Integrity \.\.\. $ALGO:$name+ OK" "$t/sb.log"
 }
 od_check() {
 	sandbox "$1" "od_fit_select $LOAD \${filesize}"
-	sed -n 's/^SELECT=\(-*[0-9]*\)$/\1/p' "$t/sb.log"
+	sandbox_errno SELECT
 }
 handed() {
-	sandbox "$1" "od_fit_select $LOAD \${filesize}; opendot_boot"
-	grep -qx "SELECT=0" "$t/sb.log" &&
+	sandbox "$1" "od_fit_select $LOAD \${filesize}; opendot_boot; echo RETURNED=\$?"
+	[ "$(sandbox_value SELECT)" = 0 ] && [ "$(sandbox_value RETURNED)" = 1 ] &&
 		grep -qF "OpenDot: verified $2 (key required)" "$t/sb.log" &&
 		grep -qxF "OpenDot: handing $LOAD#$2 to bootm" "$t/sb.log" &&
 		grep -qF "Using '$2' configuration" "$t/sb.log" &&
@@ -336,6 +337,12 @@ handed() {
 		grep -qF "LOADED conf=$2 " "$t/sb.log" &&
 		grep -qF "Transferring control to Linux (at address 40200000)" "$t/sb.log"
 }
+
+for s in SANDBOX_RAM_SIZE_MB=1536 CMD_FDT=y; do
+	grep -qx "CONFIG_$s" "$sb/.config" || fail "sandbox: CONFIG_$s is not set"
+done
+! grep -q "^CONFIG_WDT_ALARM_SANDBOX=" "$sb/.config" || fail "sandbox: CONFIG_WDT_ALARM_SANDBOX is set"
+sandbox_broken_runs "$t/broken.log" "$sb/u-boot" "$sb_prod"
 
 got=$(bootm "$signed" "")
 if [ "$got" = accept ] && used "$DEFAULT"; then

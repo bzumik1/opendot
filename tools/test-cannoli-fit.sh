@@ -57,6 +57,8 @@ not_ok() {
 	[ -z "${2:-}" ] || echo "$2" | sed 's/^/#   /'
 }
 
+. "$repo/tools/sandbox-run.sh"
+
 fail() {
 	echo "test-cannoli-fit: $*" >&2
 	exit 1
@@ -116,6 +118,7 @@ fi
 cat >"$private/make.py" <<'EOF'
 import ctypes
 import hashlib
+import struct
 import sys
 
 zstd = ctypes.CDLL("libzstd.so.1")
@@ -228,7 +231,8 @@ if kind == "system":
     open(path, "wb").write(sqfs)
 else:
     size, variant, sqfs = int(sys.argv[3]), sys.argv[4], open(sys.argv[5], "rb").read()
-    body = bytes(56) + b"ARMdbase" + bytes(4032) + image(variant, sqfs)
+    head = struct.pack("<IIQQQQQQ", 0, 0, 0, 0x2000000, 0xa, 0, 0, 0)
+    body = head + b"ARMdbase" + bytes(4032) + image(variant, sqfs)
     assert len(body) <= size
     open(path, "wb").write(body.ljust(size, b"\0"))
 EOF
@@ -801,8 +805,8 @@ for f in fit_boot.c opendot_fit.c opendot_fit.h; do
 done
 is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
 od_check() {
-	{ (cd "$t" && "$sb/u-boot" -d "$sb_prod" -c "load hostfs - 48200000 $1; od_fit_select 48200000 \${filesize}") >"$t/sb.log" 2>&1 || true; } 2>/dev/null
-	sed -n 's/^SELECT=\(-*[0-9]*\)$/\1/p' "$t/sb.log"
+	sandbox_run "$t/sb.log" 120 "$sb/u-boot" "$sb_prod" "if load hostfs - 48200000 $1; then od_fit_select 48200000 \${filesize}; fi"
+	sandbox_errno SELECT
 }
 package() {
 	if "$check" --signed "$name" "$1" "$base/Image" "$base/board.dtb" "$base/system.sqfs" >"$log" 2>&1; then
