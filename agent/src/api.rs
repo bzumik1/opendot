@@ -1,3 +1,8 @@
+#[cfg(feature = "announce")]
+use crate::{
+    announce::Player,
+    media_player::{self, MediaLink},
+};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
@@ -126,6 +131,8 @@ pub struct Config {
     pub hello_timeout: Duration,
     pub handshake_timeout: Duration,
     pub encryption: Option<Arc<NoiseKey>>,
+    #[cfg(feature = "announce")]
+    pub media: Option<Arc<Player>>,
 }
 
 impl Config {
@@ -139,6 +146,8 @@ impl Config {
             hello_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
             encryption: None,
+            #[cfg(feature = "announce")]
+            media: None,
         }
     }
 }
@@ -238,6 +247,8 @@ struct Connection<'a> {
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
+    #[cfg(feature = "announce")]
+    media: Option<MediaLink>,
 }
 
 impl<'a> Connection<'a> {
@@ -255,6 +266,11 @@ impl<'a> Connection<'a> {
             accepted,
             last_received: accepted,
             ping_sent: false,
+            #[cfg(feature = "announce")]
+            media: config
+                .media
+                .as_ref()
+                .map(|player| MediaLink::new(Arc::clone(player), media_player::key(fnv1_hash))),
         }
     }
 
@@ -302,6 +318,16 @@ impl<'a> Connection<'a> {
                     continue;
                 }
                 wait = wait.min(due - now);
+            }
+            #[cfg(feature = "announce")]
+            if let Some(media) = &mut self.media {
+                if let Some(state) = media.pending_state() {
+                    self.send(media_player::MEDIA_PLAYER_STATE_RESPONSE, &state)?;
+                    continue;
+                }
+                if let Some(poll) = media.poll() {
+                    wait = wait.min(poll);
+                }
             }
             self.stream
                 .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
@@ -381,9 +407,25 @@ impl<'a> Connection<'a> {
             }
             LIST_ENTITIES_REQUEST => {
                 self.send(LIST_ENTITIES_SENSOR_RESPONSE, &uptime_entity())?;
+                #[cfg(feature = "announce")]
+                if let Some(entity) = self.media.as_ref().map(MediaLink::entity) {
+                    self.send(media_player::LIST_ENTITIES_MEDIA_PLAYER_RESPONSE, &entity)?;
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
-            SUBSCRIBE_STATES_REQUEST => self.next_state = Some(Instant::now()),
+            SUBSCRIBE_STATES_REQUEST => {
+                self.next_state = Some(Instant::now());
+                #[cfg(feature = "announce")]
+                if let Some(media) = &mut self.media {
+                    media.subscribe();
+                }
+            }
+            #[cfg(feature = "announce")]
+            media_player::MEDIA_PLAYER_COMMAND_REQUEST => {
+                if let Some(media) = &self.media {
+                    media.handle(&frame.payload, Instant::now());
+                }
+            }
             _ => {}
         }
         Ok(Flow::Continue)

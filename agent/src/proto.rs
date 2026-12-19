@@ -22,7 +22,7 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-fn get_varint(input: &[u8]) -> Result<Option<(u64, usize)>, FrameError> {
+pub fn get_varint(input: &[u8]) -> Result<Option<(u64, usize)>, FrameError> {
     let mut value = 0u64;
     for (index, byte) in input.iter().enumerate() {
         if index >= 10 {
@@ -95,11 +95,15 @@ impl Message {
         self.uint(field, u64::from(value))
     }
 
-    pub fn string(mut self, field: u32, value: &str) -> Self {
+    pub fn string(self, field: u32, value: &str) -> Self {
+        self.bytes(field, value.as_bytes())
+    }
+
+    pub fn bytes(mut self, field: u32, value: &[u8]) -> Self {
         if !value.is_empty() {
             self.tag(field, 2);
             put_varint(&mut self.0, value.len() as u64);
-            self.0.extend_from_slice(value.as_bytes());
+            self.0.extend_from_slice(value);
         }
         self
     }

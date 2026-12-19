@@ -1,6 +1,14 @@
+#[cfg(feature = "announce")]
+mod announce;
 mod api;
+#[cfg(feature = "announce")]
+mod http_source;
+#[cfg(feature = "announce")]
+mod media_player;
 mod noise;
 mod proto;
+#[cfg(feature = "announce")]
+mod wav;
 
 use std::{env, ffi::OsString, fs, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -51,6 +59,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut interface = None;
     let mut mac = None;
     let mut key_file = None;
+    #[cfg(feature = "announce")]
+    let mut announce_source = None;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -65,6 +75,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
+            #[cfg(feature = "announce")]
+            "--announce-source" => announce_source = Some(http_source::Origin::parse(&value)?),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -82,6 +94,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut config = api::Config::new(identity.clone(), Arc::new(read_uptime));
     if let Some(path) = key_file {
         config.encryption = Some(Arc::new(noise::NoiseKey::load(&path, &identity.mac)?));
+    }
+    #[cfg(feature = "announce")]
+    if let Some(origin) = announce_source {
+        config.media = Some(Arc::new(announce::Player::new(
+            origin,
+            http_source::Limits::default(),
+            announce::SoftwareSink::factory(),
+        )));
+        eprintln!("announcements enabled from the approved loopback source, software output only");
     }
     let mode = if config.encryption.is_some() {
         "Noise encryption"
