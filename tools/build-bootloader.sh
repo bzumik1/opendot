@@ -11,7 +11,9 @@ usage() {
 
 UBOOT_TAG=v2026.10
 UBOOT_COMMIT=5508406582f6f7120dce0c4b3059819a41788db2
+UBOOT_TREE=c54aa18f1c43c1b8b292434cc74cdc11e002f851
 SNAND_COMMIT=99042fe2c08ef835b088e906d07495ab74324ed0
+SNAND_TREE=d8c47b5348c8a0b8d4faccab0fda9fa952b97aa6
 
 TEXT_BASE=0x44e00000
 SIZE_LIMIT=921600
@@ -112,18 +114,13 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 "$work/test_opendot_diag"
 
 step "fetch U-Boot $UBOOT_TAG"
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$UBOOT_TAG" "$uboot_git" "$work/src/u-boot"
-[ "$(git -C "$work/src/u-boot" rev-parse HEAD)" = "$UBOOT_COMMIT" ] ||
-	fail "U-Boot $UBOOT_TAG is not $UBOOT_COMMIT"
+"$repo/tools/fetch-pinned-source.sh" "$out/sources" "$work/src/u-boot" "$uboot_git" \
+	"refs/tags/$UBOOT_TAG" "$UBOOT_COMMIT" "$UBOOT_TREE"
 
 step "fetch mtk-snand $SNAND_COMMIT"
 snand=$work/src/mtk-openwrt
-git init -q "$snand"
-git -C "$snand" remote add origin "$snand_git"
-git -C "$snand" fetch -q --depth 1 --filter=blob:none origin "$SNAND_COMMIT"
-[ "$(git -C "$snand" rev-parse FETCH_HEAD)" = "$SNAND_COMMIT" ] ||
-	fail "mtk-snand is not $SNAND_COMMIT"
-git -C "$snand" checkout -q FETCH_HEAD -- drivers/mtd/mtk-snand
+"$repo/tools/fetch-pinned-source.sh" "$out/sources" "$snand" "$snand_git" \
+	"$SNAND_COMMIT" "$SNAND_COMMIT" "$SNAND_TREE" drivers/mtd/mtk-snand
 
 SOURCE_DATE_EPOCH=$(git -C "$work/src/u-boot" log -1 --format=%ct)
 export SOURCE_DATE_EPOCH
