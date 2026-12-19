@@ -107,7 +107,19 @@ For each trial slot the guest pauses the agent after the first supervisor reques
 | Agent resumes before retry | Two record writes and a successful settlement. Feeding continues through 930 s. U-Boot selects the new slot on both watchdog and orderly resets. |
 | First `committed` message lost after both writes | Repair finds consistent copies and a second settlement succeeds without another write. The same feed and slot checks apply. |
 
-The C selection code reads the resulting in-memory records. The test models the warm reset register, assumes both slots load and uses synthetic reachability and remote confirmation. It does not reboot the guest, exercise physical watchdog hardware, write NAND or verify FIT signatures. These cases count as zero hardware trials and zero power cuts. Both agent profiles passed all six trial cases in ARM64 QEMU. Delaying expiry by five seconds in a scratch daemon failed the 900 s assertion. A scratch build omitting the final local probe incorrectly committed the trial and failed the earlier guest check.
+In this configuration the C selection code reads the resulting in-memory records. The test models the warm reset register, assumes both slots load and uses synthetic reachability and remote confirmation. It does not reboot the guest, exercise physical watchdog hardware, write NAND or verify FIT signatures. These cases count as zero hardware trials and zero power cuts. Both agent profiles passed all six trial cases in ARM64 QEMU. Delaying expiry by five seconds in a scratch daemon failed the 900 s assertion. A scratch build omitting the final local probe incorrectly committed the trial and failed the earlier guest check.
+
+**Repeat on synthetic NAND.** The `health` integration test in `bootctl-ubi` runs the same six cases against Linux UBI. It uses a separate initramfs and the lab's loopback kernel. Use an empty absolute output directory, the kernel from `build-kernel-net.sh` with its matching configuration, the Buildroot target tree and a staged ARM64 agent. The builder copies only the BusyBox binary and two libraries from that tree. It takes the service scripts from the overlay and generates no persistent keys. It requires the ARM64 musl Rust target, cached crates, jq and the ARM64 GNU C cross compiler.
+
+```sh
+export LAB_NET_OUT="$WORK" LAB_NET_IMAGE="$KERNEL" LAB_ROOT=root-health
+sh bootctl-ubi/lab/build-health-guest.sh "$BUILDROOT_TARGET" "$AGENT"
+LAB_LOG=health.log LAB_TIMEOUT=420 sh bootctl-ubi/lab/run-net.sh health
+```
+
+Run `health` alone. Each case formats the synthetic device, seeds two copies in the first two logical eraseblocks of `cache` and clears the operation log. The first stalled probe must leave the log empty. A successful retry must change each copy exactly once. Each change produces a volume identifier header, a 4096-byte data write, an erase and an erase counter header. Recovery of a lost settlement must add no operations. The test compares the live records with the bytes read after detaching and reattaching UBI, then feeds those bytes to the U-Boot C selection code. It checks all 124,803 other data pages per case and detaches the device. A scratch build that rewrote an identical copy after the failed probe was caught by the extra header write even though the bytes still matched.
+
+Both the default and HTTPS agents passed all six cases on synthetic NAND. The kernel, UBI implementation, agent and watchdog policy run in QEMU. The storage medium, watchdog device, network conditions, boot identity and remote approval are simulated. No firmware is installed, and this test contributes zero physical power cuts.
 
 **Reachability (`R`) is not a commit.** `/run/opendot/reachable` is an empty marker that only `opendot-watchdogd` reads; it keeps the trial fed past 300 s, up to 900 s (section 5.5). This crate neither reads nor writes it, and learns from the report when the supervisor saw it. `R` alone commits nothing, a signed confirmation does not set it, and `commit_trial` needs both. The 300 s deadline is the supervisor's, the 60 s are the confirmation's.
 

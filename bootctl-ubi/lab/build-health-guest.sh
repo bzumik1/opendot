@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+. "$(dirname "$0")/net-out.sh"
+[ "$#" -eq 2 ] || { echo "usage: $0 BUILDROOT_TARGET AGENT" >&2; exit 2; }
+target=$(realpath "$1")
+agent=$(realpath "$2")
+root=$work/root-health
+mkdir -p "$work"
+mkdir "$root"
+mkdir -p "$root/bin" "$root/dev" "$root/etc/opendot" "$root/etc/init.d" "$root/lib" \
+    "$root/proc" "$root/run" "$root/sbin" "$root/sys" "$root/tmp" "$root/usr/bin" "$root/usr/sbin"
+install -m 755 "$target/bin/busybox" "$root/bin/"
+for cmd in awk base64 cat chmod cp cut dd grep head ln ls mkdir mount mv rm seq sh sleep tail touch tr; do
+    ln -s busybox "$root/bin/$cmd"
+done
+ln -s ../bin/busybox "$root/sbin/poweroff"
+install -m 755 "$target/lib/libc.so" "$target/lib/libgcc_s.so.1" "$root/lib/"
+ln -s libc.so "$root/lib/ld-musl-aarch64.so.1"
+overlay=$repo/buildroot/board/cannoli/rootfs-overlay
+install -m 755 "$overlay/etc/init.d/S99opendot-boot" "$root/etc/init.d/"
+install -m 755 "$overlay/usr/sbin/opendot-agent-supervise" "$root/usr/sbin/"
+install -m 755 "$agent" "$root/usr/bin/opendot-agent"
+install -m 755 "$repo/tools/agent-health-guest.sh" "$root/init"
+root=$(realpath "$root")
+export CARGO_TARGET_DIR="$root/../target-health"
+cd "$repo"
+cargo test --frozen --manifest-path bootctl-ubi/Cargo.toml --release --no-run \
+    --target aarch64-unknown-linux-musl --test health --message-format=json-render-diagnostics >"$root/../health.json"
+testbin=$(jq -ser '[.[] | select(.target.name? == "health") | .executable | strings] | if length == 1 then .[0] else error("expected one health test") end' "$root/../health.json")
+install -m 755 "$testbin" "$root/test-device"
+board=bootloader/u-boot/src/board/opendot/cannoli
+aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
+    bootctl/tests/oracle/driver.c "$board/opendot_ab.c" -o "$root/oracle"
+CC=aarch64-linux-gnu-gcc sh tools/build-ota-sim-supervisor.sh "$root/supervisor" -static
+sha256sum "$root/init" "$root/test-device" "$root/supervisor" "$root/oracle" "$root/usr/bin/opendot-agent"

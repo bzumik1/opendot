@@ -19,6 +19,10 @@ log=$work/${LAB_LOG:-serial-net.txt}
 sh "$(dirname "$0")/check-net-config.sh" "$config"
 [ ! -e "$log" ] || { echo "$log exists; set LAB_LOG" >&2; exit 1; }
 groups=${1:+lab.groups=$1}
+case ",${1-}," in
+,health,) groups="$groups opendot.health=1" ;;
+*,health,*) echo "run health separately" >&2; exit 2 ;;
+esac
 raw=$(mktemp "$work/.serial.XXXXXXXX")
 trap 'rm -f "$raw"' EXIT
 result=0

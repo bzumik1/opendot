@@ -1,5 +1,4 @@
 use bootctl::chosen::BootReason;
-use bootctl::mem::MemStore;
 use bootctl::uboot::{self, Action, Decision, Key, Kind, Reason};
 use bootctl::{RunningSystem, Slot};
 
@@ -52,7 +51,7 @@ pub fn initial(running: &RunningSystem) -> Vec<u8> {
     record(2, slot.other(), builds).encode().unwrap()
 }
 
-pub fn verify(store: &MemStore, running: &RunningSystem, committed: bool) {
+pub fn verify(copies: &[Vec<u8>; 2], running: &RunningSystem, committed: bool) {
     let slot = running.boot().slot;
     let initial = initial(running);
     let initial = [initial.clone(), initial];
@@ -62,34 +61,13 @@ pub fn verify(store: &MemStore, running: &RunningSystem, committed: bool) {
     let trial = boot(reboot(old.reg, request), &initial);
     expect(&trial, slot, BootReason::Trial, 2, 0);
 
-    let watchdog = boot(warm_reset(trial.reg), &store.lebs);
+    let watchdog = boot(warm_reset(trial.reg), copies);
     if committed {
         expect(&watchdog, slot, BootReason::Normal, 3, 1);
-        let orderly = boot(reboot(trial.reg, uboot::STATE_ORDERLY), &store.lebs);
+        let orderly = boot(reboot(trial.reg, uboot::STATE_ORDERLY), copies);
         expect(&orderly, slot, BootReason::Normal, 3, 0);
     } else {
-        assert_eq!(store.lebs, initial);
+        assert_eq!(copies, &initial);
         expect(&watchdog, slot.other(), BootReason::TrialFailed, 2, 0);
-    }
-}
-
-#[test]
-fn the_watchdog_follows_the_record_in_both_trial_directions() {
-    for slot in [Slot::A, Slot::B] {
-        let running = crate::common::running(
-            &info(slot, BootReason::Trial, 2),
-            &crate::common::boot_id(1),
-            build(1),
-        );
-        let before = initial(&running);
-        verify(
-            &MemStore::with_copies(before.clone(), before),
-            &running,
-            false,
-        );
-        let mut builds = [build(2); 2];
-        builds[usize::from(slot.index())] = build(1);
-        let after = record(3, slot, builds).encode().unwrap();
-        verify(&MemStore::with_copies(after.clone(), after), &running, true);
     }
 }

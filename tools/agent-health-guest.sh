@@ -14,6 +14,11 @@ tr '\0' '\n' </proc/device-tree/compatible | grep -Fxq linux,dummy-virt || exit 
 set -- /sys/class/net/*
 [ "$#" = 1 ] && [ "$1" = /sys/class/net/lo ] || exit 2
 [ -x /test-device ] && [ ! -e /etc/opendot/api.key ] || exit 2
+ubi=0
+if tr -s '[:space:]' '\n' </proc/cmdline | grep -Fxq lab.groups=health; then
+    [ -e /proc/synthnand ] || exit 2
+    ubi=1
+fi
 trap 'echo LAB-FAIL; poweroff -f' EXIT
 /bin/busybox ifconfig lo up
 mount -t tmpfs none /sys/class/net
@@ -34,11 +39,21 @@ printf '%032d' 1 >opendot,fit-sha256
 cd /
 id=$(cat /proc/sys/kernel/random/boot_id)
 printf 'format 1\nboot-id %s\nslot a\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" 1 >/etc/opendot/running-system
+trials=0
 check() {
     echo "LAB case $1"
-    OPENDOT_EXPECT="$2" /test-device --ignored --exact local_agent_health --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
+    OPENDOT_EXPECT="$2" /test-device --ignored --exact health::local_agent_health --nocapture > /tmp/test 2>&1 || { cat /tmp/test;exit 1; }
     grep -E 'LAB (health|trial)' /tmp/test
     grep -q '1 passed' /tmp/test
+    if [ "$ubi" = 1 ]; then
+        case "$2" in
+            expired) changes=0 ;;
+            trial|lost) changes=2 ;;
+            *) return 0 ;;
+        esac
+        grep -E "LAB nand changes=$changes other_data_pages=[1-9][0-9]* detached=yes$" /tmp/test
+        trials=$((trials + 1))
+    fi
 }
 s=/usr/sbin/opendot-agent-supervise
 b=/etc/init.d/S99opendot-boot
@@ -106,6 +121,12 @@ check current-boot ok
 check shutdown boot
 "$s" stop
 wait "$pid"
-echo LAB-PASS
+if [ "$ubi" = 1 ]; then
+    [ "$trials" -eq 6 ]
+    echo "LAB health ok trials=$trials"
+    echo 'LAB PASSED'
+else
+    echo LAB-PASS
+fi
 trap - EXIT
 poweroff -f

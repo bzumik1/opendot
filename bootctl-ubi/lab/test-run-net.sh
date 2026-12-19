@@ -8,17 +8,21 @@ printf 'init\n' >"$dir/root-pair/init"
 printf 'kernel\n' >"$dir/Image"
 grep -v '^CONFIG_LOCALVERSION=' "$lab/kernel.config" >"$dir/config"
 cat "$lab/kernel-net.config" >>"$dir/config"
-export LAB_NET_OUT=$dir LAB_NET_IMAGE=$dir/Image LAB_NET_CONFIG=$dir/config
+export LAB_NET_OUT="$dir" LAB_NET_IMAGE="$dir/Image" LAB_NET_CONFIG="$dir/config"
 export PATH="$dir:$PATH"
 cat >"$dir/docker" <<'STUB'
 #!/bin/sh
+case "$LAB_LOG" in
+health.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1"*) ;; *) exit 2 ;; esac ;;
+*) case "$*" in *opendot.health*) exit 2 ;; esac ;;
+esac
 printf '%b' "$TRANSCRIPT"
 exit "$RESULT"
 STUB
 chmod +x "$dir/docker"
 run() {
 	expected=$1
-	export LAB_LOG=$2.log RESULT=$3 TRANSCRIPT=$4
+	export LAB_LOG="$2.log" RESULT="$3" TRANSCRIPT="$4"
 	shift 4
 	if sh "$lab/run-net.sh" "$@" >"$dir/result" 2>&1; then
 		got=pass
@@ -33,6 +37,9 @@ run() {
 }
 pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
+run pass health 0 "LAB health ok trials=6\n$pass" health
+run fail mixed 0 "LAB health ok trials=6\n$ok$pass" health,rounds
+run fail wrongroot 0 "$pass" health
 run pass single 0 "$ok$pass" rounds
 grep -qx 'LAB rounds ok installs=50' "$dir/single.log"
 run pass multi 0 "LAB watch ok installs=4\n$ok$pass" rounds,watch
