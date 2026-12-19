@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from importlib.metadata import version
 
 from aioesphomeapi import (
@@ -26,6 +28,7 @@ FRAME_SAMPLES = 512
 FRAME_BYTES = FRAME_SAMPLES * 2
 FRAME_SECONDS = FRAME_SAMPLES / 16000
 SECRET = "open the secret door"
+PROBE_SECONDS = 0.5 + 1
 
 
 def synthetic(frames):
@@ -86,9 +89,13 @@ class Assist:
     def __init__(self, client):
         self.client = client
         self.port = 0
+        self.delay = 0
         self.reset()
         self.unsubscribe = client.subscribe_voice_assistant(
-            handle_start=self.start, handle_stop=self.stopped, handle_audio=self.audio
+            handle_start=self.start,
+            handle_stop=self.stopped,
+            handle_audio=self.audio,
+            handle_announcement_finished=self.response_finished,
         )
 
     def reset(self):
@@ -97,6 +104,7 @@ class Assist:
         self.request = None
         self.frames = []
         self.stops = []
+        self.finished = []
 
     async def start(self, conversation_id, flags, audio_settings, wake_word_phrase):
         self.request = (conversation_id, flags, audio_settings, wake_word_phrase)
@@ -104,7 +112,9 @@ class Assist:
         if self.port == 0:
             self.event("VOICE_ASSISTANT_RUN_START")
             self.event("VOICE_ASSISTANT_STT_START")
-        return self.port
+        port = self.port
+        await asyncio.sleep(self.delay)
+        return port
 
     async def stopped(self, abort):
         self.stops.append(abort)
@@ -113,6 +123,9 @@ class Assist:
     async def audio(self, data, data2=None):
         assert not data2
         self.frames.append(bytes(data))
+
+    async def response_finished(self, message):
+        self.finished.append(message.success)
 
     def event(self, name, data=None):
         self.client.send_voice_assistant_event(VoiceAssistantEventType[name], data)
@@ -159,6 +172,8 @@ async def full_run(agent, assist, frames):
     assist.finish()
     await agent.idle()
     check(len(assist.frames) == frames and assist.stops == [False], "RUN_END leaves the satellite idle")
+    await assist.client.device_info()
+    check(assist.finished == [False], "the answer is reported finished once, as not played")
 
 
 async def cut_run(agent, assist, line):
@@ -191,6 +206,129 @@ async def events_cut_run(agent, assist, name, stops):
     check(len(assist.frames) == count and assist.stops == stops, f"{name} stops the audio")
     assist.event("VOICE_ASSISTANT_RUN_END")
     await agent.idle()
+
+
+def blocked_command(agent, line):
+    mark = len(api.AGENT_LOG)
+    agent.process.stdin.write(line + "\n")
+    agent.process.stdin.flush()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for answer in api.AGENT_LOG[mark:]:
+            if answer.startswith("voice: mute "):
+                return int(answer.strip().rsplit(", ", 1)[1].split()[0])
+        time.sleep(0.005)
+    raise SystemExit(f"FAIL: no answer to {line!r}")
+
+
+async def blocked_run(agent, assist, seconds, line):
+    assist.reset()
+    await agent.command("start 900")
+    await assist.received(10)
+    taken = len(assist.frames)
+    time.sleep(seconds)
+    sent = blocked_command(agent, line)
+    time.sleep(0.5)
+    check(len(assist.frames) == taken, f"{line!r}: the client is blocked after {taken} frames")
+    await asyncio.wait_for(assist.ended.wait(), 10)
+    await assist.client.device_info()
+    await asyncio.sleep(0.5)
+    await assist.client.device_info()
+    check(len(assist.frames) == sent and assist.stops == [True], f"{line!r}: then it gets the {sent} frames sent and the abort")
+    check(b"".join(assist.frames) == synthetic(sent), f"{line!r}: no later sample is among them")
+    assist.event("VOICE_ASSISTANT_RUN_END")
+    await agent.idle()
+    return sent - taken
+
+
+async def blocked_client(agent, assist):
+    late = await blocked_run(agent, assist, 4, "status")
+    allowed = int((PROBE_SECONDS + 0.5) / FRAME_SECONDS)
+    check(late <= allowed, f"a client blocked for 4 s is sent {late} more frames, at most {allowed}")
+    check(any("the client does not answer" in line for line in api.AGENT_LOG), "the agent names the reason")
+    late = await blocked_run(agent, assist, 0.5, "mute on")
+    check(late > 5, f"mute cannot take back the {late} frames already in the socket")
+    await agent.command("mute off")
+    await full_run(agent, assist, 94)
+
+
+async def second_client(agent, assist, port, key):
+    assist.reset()
+    await agent.command("start 94")
+    await assist.received(5)
+    others = []
+    for _ in range(3):
+        client = await connect(port, key)
+        others.append(Assist(client))
+        await client.device_info()
+        await agent.wait_for("subscription refused")
+    await others.pop().client.disconnect()
+    await asyncio.wait_for(assist.ended.wait(), 15)
+    check(b"".join(assist.frames) == synthetic(94), "other clients that subscribe take nothing from a run")
+    assist.finish()
+    await agent.idle()
+    await full_run(agent, assist, 10)
+    for other in others:
+        await other.client.device_info()
+        check(not other.started.is_set() and not other.frames, "a refused client gets no request and no audio")
+        await other.client.disconnect()
+    await full_run(agent, assist, 10)
+
+
+async def dead_client(agent, port, key):
+    subscribed, hung, over = asyncio.Event(), asyncio.Event(), threading.Event()
+    notify = asyncio.get_running_loop().call_soon_threadsafe
+
+    async def hang():
+        dead = Assist(await connect(port, key))
+        await dead.client.device_info()
+        notify(subscribed.set)
+        await dead.received(5)
+        notify(hung.set)
+        over.wait()
+
+    thread = threading.Thread(target=lambda: asyncio.run(hang()), daemon=True)
+    thread.start()
+    await asyncio.wait_for(subscribed.wait(), 10)
+    await agent.command("start 900")
+    await asyncio.wait_for(hung.wait(), 10)
+    client = await connect(port, key)
+    new = Assist(client)
+    await client.device_info()
+    async with asyncio.timeout(15):
+        await agent.wait_for("the waiting client is subscribed")
+    check(" idle, " in await agent.command("status"), "a dead client loses the subscription and its run is over")
+    await asyncio.sleep(0.5)
+    await client.device_info()
+    check(not new.started.is_set() and not new.frames, "the run does not move to the waiting client")
+    await full_run(agent, new, 10)
+    over.set()
+    await asyncio.to_thread(thread.join)
+    return client, new
+
+
+async def late_answer(agent, port, key):
+    client = api.make_client(port, key)
+    gone = asyncio.Event()
+
+    async def on_stop(expected):
+        gone.set()
+
+    await asyncio.wait_for(client.connect(on_stop=on_stop, login=True), 10)
+    assist = Assist(client)
+    assist.delay = 4
+    await client.device_info()
+    await agent.command("start 900")
+    await asyncio.wait_for(assist.started.wait(), 10)
+    await agent.command("stop")
+    await asyncio.wait_for(gone.wait(), 3.5)
+    check(not assist.frames and assist.stops == [True], "no answer within 2 s of the stop: the connection is closed")
+    check("no Assist client" in await agent.command("start"), "the answer that comes later finds no run")
+    client = await connect(port, key)
+    assist = Assist(client)
+    await client.device_info()
+    await full_run(agent, assist, 10)
+    return client, assist
 
 
 def refused_start(binary, arguments, reason, message):
@@ -298,6 +436,9 @@ async def suite(binary, port, directory):
         await events_cut_run(agent, assist, "VOICE_ASSISTANT_STT_VAD_END", [])
         await events_cut_run(agent, assist, "VOICE_ASSISTANT_ERROR", [True])
 
+        await blocked_client(agent, assist)
+        await second_client(agent, assist, port, key)
+
         for answer, stops in ((None, []), (4242, [True])):
             assist.reset()
             assist.port = answer
@@ -313,8 +454,10 @@ async def suite(binary, port, directory):
         assist.unsubscribe()
         await client.device_info()
         check("no Assist client" in await agent.command("start"), "unsubscribing is honoured")
-        assist = Assist(client)
-        await client.device_info()
+        await client.disconnect()
+        client, assist = await late_answer(agent, port, key)
+        await client.disconnect()
+        client, assist = await dead_client(agent, port, key)
         await reconnection(binary, port, key, key_file, agent, assist)
     finally:
         agent.stop()
