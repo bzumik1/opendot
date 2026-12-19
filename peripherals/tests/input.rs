@@ -1,0 +1,350 @@
+mod common;
+
+use common::{BENCH_KEYS, Sysfs};
+use opendot_peripherals::{
+    Error,
+    input::{
+        self, Action, Button, EVENT_BYTES, EVIOCGBIT_KEY, EVIOCGBIT_SW, EVIOCGID, EVIOCGKEY,
+        EVIOCGNAME, EVIOCGPHYS, EVIOCGSW, Event, EventDevice, InputInfo, Inputs, Polarity,
+        SW_MUTE_DEVICE, request_bytes,
+    },
+    scene::{Mute, Volume},
+};
+use std::{collections::VecDeque, io};
+
+const KEY: u16 = 1;
+const SW: u16 = 5;
+const REPORT: (u16, u16, i32) = (0, 0, 0);
+const DROPPED: (u16, u16, i32) = (0, 3, 0);
+
+enum Step {
+    Data(Vec<u8>),
+    Errno(i32),
+}
+
+struct Synthetic {
+    number: (u32, u32),
+    name: &'static str,
+    phys: &'static str,
+    id: [u16; 4],
+    keys: Vec<u16>,
+    switches: Vec<u16>,
+    pressed: Vec<u16>,
+    set: bool,
+    state_error: Option<i32>,
+    steps: VecDeque<Step>,
+}
+
+impl Synthetic {
+    fn new() -> Self {
+        Synthetic {
+            number: (13, 64),
+            name: "gpio-keys",
+            phys: "gpio-keys/input0",
+            id: [0x19, 1, 1, 0x100],
+            keys: vec![113, 114, 115, 138],
+            switches: vec![SW_MUTE_DEVICE],
+            pressed: Vec::new(),
+            set: false,
+            state_error: None,
+            steps: VecDeque::new(),
+        }
+    }
+
+    fn send(&mut self, events: &[(u16, u16, i32)]) {
+        let mut data = Vec::new();
+        for (kind, code, value) in events {
+            data.extend(vec![0xa5; EVENT_BYTES - 8]);
+            data.extend(kind.to_ne_bytes());
+            data.extend(code.to_ne_bytes());
+            data.extend(value.to_ne_bytes());
+        }
+        self.steps.push_back(Step::Data(data));
+    }
+}
+
+fn set_bits(buf: &mut [u8], codes: &[u16]) {
+    buf.fill(0);
+    for code in codes {
+        buf[usize::from(code / 8)] |= 1 << (code % 8);
+    }
+}
+
+impl EventDevice for Synthetic {
+    fn device_number(&self) -> io::Result<(u32, u32)> {
+        Ok(self.number)
+    }
+
+    fn query(&self, request: u32, buf: &mut [u8]) -> io::Result<usize> {
+        assert_eq!(buf.len(), request_bytes(request));
+        match request {
+            EVIOCGID => {
+                for (bytes, value) in buf.chunks_mut(2).zip(self.id) {
+                    bytes.copy_from_slice(&value.to_ne_bytes());
+                }
+                return Ok(0);
+            }
+            EVIOCGNAME | EVIOCGPHYS => {
+                let text = if request == EVIOCGNAME {
+                    self.name
+                } else {
+                    self.phys
+                };
+                buf[..text.len()].copy_from_slice(text.as_bytes());
+                return Ok(text.len() + 1);
+            }
+            EVIOCGBIT_KEY => set_bits(buf, &self.keys),
+            EVIOCGBIT_SW => set_bits(buf, &self.switches),
+            EVIOCGKEY | EVIOCGSW => {
+                if let Some(errno) = self.state_error {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                if request == EVIOCGKEY {
+                    set_bits(buf, &self.pressed);
+                } else if self.set {
+                    set_bits(buf, &[SW_MUTE_DEVICE]);
+                }
+            }
+            _ => return Err(io::Error::from_raw_os_error(25)),
+        }
+        Ok(buf.len())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.steps.pop_front() {
+            None => Err(io::ErrorKind::WouldBlock.into()),
+            Some(Step::Errno(errno)) => Err(io::Error::from_raw_os_error(errno)),
+            Some(Step::Data(data)) => {
+                buf[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            }
+        }
+    }
+}
+
+fn info() -> InputInfo {
+    let sysfs = Sysfs::new();
+    sysfs.bench_input(0);
+    input::discover(&sysfs.tree()).unwrap()
+}
+
+fn open(device: Synthetic, polarity: Polarity) -> Inputs<Synthetic> {
+    Inputs::new(device, &info(), polarity).unwrap()
+}
+
+#[test]
+fn decodes_the_bitmap_of_the_bench() {
+    let codes = input::parse_bitmap("400 e000000000000 0", 64).unwrap();
+    assert_eq!(codes, [113, 114, 115, 138]);
+    assert_eq!(
+        input::parse_bitmap("400 e0000 0 0 0", 32).unwrap(),
+        [113, 114, 115, 138]
+    );
+    assert_eq!(input::parse_bitmap("4000", 64).unwrap(), [14]);
+    assert_eq!(input::parse_bitmap("0", 64).unwrap(), []);
+    assert_eq!(input::parse_bitmap("", 64), None);
+    assert_eq!(input::parse_bitmap("xyz", 64), None);
+    assert_eq!(input::parse_bitmap("100000000", 32), None);
+}
+
+#[test]
+fn finds_the_input_by_identity_not_by_number() {
+    let sysfs = Sysfs::new();
+    assert!(matches!(
+        input::discover(&sysfs.tree()),
+        Err(Error::Absent(_))
+    ));
+    sysfs.input(0, "usb-1/input0", BENCH_KEYS, "4000");
+    sysfs.input(1, "gpio-keys/input0", "0", "4000");
+    match input::discover(&sysfs.tree()) {
+        Err(Error::Invalid(place, reason)) => {
+            assert!(place.ends_with("event1"));
+            assert!(reason.contains("volume-up, volume-down, action, mute"));
+        }
+        other => panic!("{other:?}"),
+    }
+    sysfs.bench_input(3);
+    let info = input::discover(&sysfs.tree()).unwrap();
+    assert_eq!((info.event.as_str(), info.device), ("event3", (13, 67)));
+    sysfs.bench_input(4);
+    assert!(matches!(
+        input::discover(&sysfs.tree()),
+        Err(Error::Ambiguous(..))
+    ));
+}
+
+#[test]
+fn refuses_another_device_behind_the_node() {
+    let changes: [fn(&mut Synthetic); 6] = [
+        |d| d.number = (13, 65),
+        |d| d.name = "other",
+        |d| d.phys = "gpio-keys/input1",
+        |d| d.id[2] = 2,
+        |d| d.keys = vec![113, 114, 115],
+        |d| d.switches = vec![0],
+    ];
+    for change in changes {
+        let mut device = Synthetic::new();
+        change(&mut device);
+        assert!(matches!(
+            Inputs::new(device, &info(), Polarity::Unverified),
+            Err(Error::Changed(_))
+        ));
+    }
+}
+
+#[test]
+fn reports_presses_repeats_and_releases() {
+    let mut inputs = open(Synthetic::new(), Polarity::Unverified);
+    assert!(inputs.read().unwrap().is_empty());
+    inputs.device_mut().send(&[(KEY, 115, 1)]);
+    assert!(inputs.read().unwrap().is_empty());
+    inputs.device_mut().send(&[
+        REPORT,
+        (KEY, 115, 2),
+        REPORT,
+        (KEY, 115, 0),
+        (KEY, 30, 1),
+        (4, 4, 115),
+        REPORT,
+    ]);
+    let up = |a| Event::Button(Button::VolumeUp, a);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [up(Action::Press), up(Action::Repeat), up(Action::Release)]
+    );
+}
+
+#[test]
+fn mute_needs_a_measured_polarity() {
+    for (polarity, clear, set) in [
+        (Polarity::Unverified, Mute::Unknown, Mute::Unknown),
+        (Polarity::SetIsMuted, Mute::Off, Mute::On),
+        (Polarity::SetIsUnmuted, Mute::On, Mute::Off),
+    ] {
+        let mut inputs = open(Synthetic::new(), polarity);
+        assert_eq!(inputs.switch(), Some(false));
+        assert_eq!(inputs.mute(), clear);
+        inputs.device_mut().send(&[(SW, SW_MUTE_DEVICE, 1), REPORT]);
+        assert_eq!(inputs.read().unwrap(), [Event::MuteSwitch(true)]);
+        assert_eq!(inputs.mute(), set);
+    }
+}
+
+#[test]
+fn the_mute_button_alone_does_not_change_the_mute_state() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs.device_mut().send(&[(KEY, 113, 1), REPORT]);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Button(Button::Mute, Action::Press)]
+    );
+    assert_eq!(inputs.mute(), Mute::Off);
+}
+
+#[test]
+fn reads_the_state_at_the_start() {
+    let mut device = Synthetic::new();
+    device.pressed = vec![138];
+    device.set = true;
+    let inputs = open(device, Polarity::SetIsMuted);
+    assert!(inputs.held(Button::Action));
+    assert_eq!(inputs.mute(), Mute::On);
+}
+
+#[test]
+fn a_dropped_packet_hides_mute_until_the_state_is_read_again() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs.device_mut().send(&[(KEY, 115, 1), REPORT]);
+    inputs.read().unwrap();
+    inputs.device_mut().send(&[
+        (KEY, 114, 1),
+        DROPPED,
+        (KEY, 138, 1),
+        (SW, SW_MUTE_DEVICE, 0),
+    ]);
+    assert_eq!(inputs.read().unwrap(), [Event::Lost]);
+    assert_eq!(inputs.mute(), Mute::Unknown);
+    inputs.device_mut().set = true;
+    inputs.device_mut().pressed = vec![138];
+    inputs.device_mut().send(&[REPORT]);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [
+            Event::Button(Button::VolumeUp, Action::Release),
+            Event::Button(Button::Action, Action::Press),
+            Event::MuteSwitch(true),
+        ]
+    );
+    assert_eq!(inputs.mute(), Mute::On);
+}
+
+#[test]
+fn an_endless_packet_is_dropped() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    for _ in 0..4 {
+        inputs.device_mut().send(&[(KEY, 30, 1); 64]);
+        assert!(inputs.read().unwrap().is_empty());
+    }
+    inputs.device_mut().send(&[(KEY, 30, 1), REPORT]);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Lost, Event::MuteSwitch(false)]
+    );
+}
+
+#[test]
+fn errors_close_the_input_and_mute_becomes_unknown() {
+    let faults: [fn(&mut Synthetic); 4] = [
+        |d| d.steps.push_back(Step::Errno(19)),
+        |d| d.steps.push_back(Step::Data(Vec::new())),
+        |d| d.steps.push_back(Step::Data(vec![0; EVENT_BYTES - 1])),
+        |d| {
+            d.state_error = Some(5);
+            d.send(&[DROPPED, REPORT]);
+        },
+    ];
+    for fault in faults {
+        let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+        assert_eq!(inputs.mute(), Mute::Off);
+        fault(inputs.device_mut());
+        assert!(inputs.read().is_err());
+        assert_eq!(inputs.mute(), Mute::Unknown);
+        assert!(matches!(inputs.read(), Err(Error::Closed)));
+    }
+    let mut device = Synthetic::new();
+    device.state_error = Some(5);
+    assert!(Inputs::new(device, &info(), Polarity::SetIsMuted).is_err());
+}
+
+#[test]
+fn an_interrupted_read_is_not_an_error() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs.device_mut().steps.push_back(Step::Errno(4));
+    assert!(inputs.read().unwrap().is_empty());
+    assert_eq!(inputs.mute(), Mute::Off);
+}
+
+#[test]
+fn volume_follows_the_buttons_within_its_range() {
+    let press = |b| Event::Button(b, Action::Press);
+    let volume = Volume::new(98).unwrap();
+    let up = volume.after(press(Button::VolumeUp)).unwrap();
+    assert_eq!(up.percent(), 100);
+    let down = up
+        .after(Event::Button(Button::VolumeDown, Action::Repeat))
+        .unwrap();
+    assert_eq!(down.percent(), 95);
+    let low = Volume::new(3).unwrap();
+    assert_eq!(low.after(press(Button::VolumeDown)).unwrap().percent(), 0);
+    for event in [
+        Event::Button(Button::VolumeUp, Action::Release),
+        press(Button::Mute),
+        press(Button::Action),
+        Event::MuteSwitch(true),
+        Event::Lost,
+    ] {
+        assert_eq!(low.after(event), None);
+    }
+    assert_eq!(Volume::new(101), None);
+}
