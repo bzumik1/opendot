@@ -334,13 +334,13 @@ static struct model reference(const struct od_inputs *in)
 		m.reason = OD_REASON_MANUAL;
 		m.slot = x;
 		m.kind = 2;
-	} else if (in->key == OD_KEY_SHORT) {
+	} else if (in->key == OD_KEY_SHORT && y_bootable) {
 		m.action = OD_ACTION_BOOT;
 		m.reason = OD_REASON_KEY;
 		m.slot = y;
 		m.trial = 1;
 		m.kind = 3;
-	} else if (trial_request >= 0) {
+	} else if (trial_request >= 0 && ((flags >> trial_request) & 1)) {
 		m.action = OD_ACTION_BOOT;
 		m.reason = OD_REASON_TRIAL;
 		m.slot = trial_request;
@@ -428,6 +428,8 @@ static void check_decision(const struct od_inputs *in,
 	      "committed slot");
 	CHECK(d->trial == ((d->state & 0x0f) == OD_KIND_TRIAL),
 	      "trial flag matches the state kind");
+	CHECK(od_slot_bootable(d->flags, d->slot),
+	      "selection requires a bootable slot");
 	if (d->reason == OD_REASON_FALLBACK ||
 	    (d->reason == OD_REASON_BOTH_FAILING && d->slot != d->committed))
 		CHECK(od_slot_bootable(d->flags, d->slot) &&
@@ -604,8 +606,28 @@ static void test_failure_modes(void)
 	      "manual from OpenDot Linux wins over Vol+ short");
 
 	d = decide(reg_of(0xa2, 0, 0), OD_KEY_SHORT, OD_SLOT_A, 0x01);
+	CHECK(d.slot == OD_SLOT_A && !d.trial && d.reason == OD_REASON_NORMAL &&
+		      d.fail_count == 1 && d.state == 0xa2,
+	      "Vol+ short skips an unmarked B and counts the crash");
+
+	d = decide(reg_of(0xb1, 4, 0), OD_KEY_NONE, OD_SLOT_A, 0x05);
+	CHECK(d.slot == OD_SLOT_A && !d.trial && d.state == 0xa2 &&
+		      d.fail_count == 0 && d.reason == OD_REASON_NORMAL,
+	      "try-b cannot start an unmarked B even with fallback allowed");
+	od_load_failed(&d);
+	CHECK(d.action == OD_ACTION_STOP, "a failed A cannot load unmarked B");
+
+	d = decide(reg_of(0xa1, 4, 0), OD_KEY_SHORT, OD_SLOT_B, 0x06);
+	CHECK(d.slot == OD_SLOT_B && !d.trial && d.state == 0xb2,
+	      "neither Vol+ nor try-a can start an unmarked A");
+
+	d = decide(reg_of(0xb1, 0, 0), OD_KEY_SHORT, -1, 0);
+	CHECK(d.slot == OD_SLOT_A && !d.trial && d.reason == OD_REASON_NO_RECORD,
+	      "without a record only A is eligible");
+
+	d = decide(reg_of(0xc0, 0, 0), OD_KEY_SHORT, OD_SLOT_A, 0x03);
 	CHECK(d.slot == OD_SLOT_B && d.trial && d.reason == OD_REASON_KEY,
-	      "Vol+ short tries the other slot even when not bootable");
+	      "Vol+ can try a marked B without automatic fallback");
 
 	d = decide(reg_of(0xa2, 0, 0), OD_KEY_LONG, OD_SLOT_A, 0x07);
 	CHECK(d.action == OD_ACTION_MANUAL, "Vol+ long is manual");

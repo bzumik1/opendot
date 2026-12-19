@@ -214,7 +214,7 @@ pub fn decide(input: &Inputs) -> Decision {
             BootReason::Manual,
             Kind::Committed,
         );
-    } else if input.key == Key::Short {
+    } else if input.key == Key::Short && bootable(d.flags, x.other()) {
         set(
             &mut d,
             Action::Boot,
@@ -223,7 +223,7 @@ pub fn decide(input: &Inputs) -> Decision {
             BootReason::Key,
             Kind::Trial,
         );
-    } else if trial_request {
+    } else if trial_request && bootable(d.flags, prev_slot) {
         set(
             &mut d,
             Action::Boot,

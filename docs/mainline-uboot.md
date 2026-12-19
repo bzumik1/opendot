@@ -1351,8 +1351,10 @@ E6  classify the previous boot; X is the committed slot, Y = other(X), S any slo
 E7  choose (first match wins):
       M1 st == C1 or VolUp held ≥ 5 s → MANUAL: dev build prompt (+ boot-only fastboot), 30 s,
            then X (state X2). [3:0] is not read: BL2 leaves 3 there on its own (E2, section 5.4)
-      M2 VolUp pressed < 5 s          → TRY(Y), one-shot, reason "key"
-      T1 trial_req = S                → TRY(S)
+      M2 VolUp pressed < 5 s, Y BOOTABLE → TRY(Y), one-shot, reason "key"
+      T1 trial_req = S, S BOOTABLE       → TRY(S)
+      An ineligible request falls through to the next rule. E6 still consumes the request.
+      FALLBACK_ALLOWED only governs automatic fallback, not an explicit trial.
       F1 fc ≥ 2 · max_fail            → BOTH_FAILING, reason "both-failing"; both slots have failed:
            dev build: prompt for 30 s (+ boot-only fastboot when built in), then as production
            production, if FALLBACK_ALLOWED and Y BOOTABLE: alternate, one slot per reset:
@@ -1457,7 +1459,7 @@ E11 watchdog at its maximum; opendot_boot: SHA-256 of the FIT in RAM for /chosen
 - **Commit** only after `R`. The design's commit is one record update made in the confirmed trial boot itself, while `/chosen` still says `opendot,slot` = Y and `opendot,trial` = 1 (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`. The Linux side also requires a fresh supervisor report, an answer of the running supervisor (above) and a signed confirmation of exactly this trial and build, which `R` does not replace ([`bootctl`](bootctl.md), "Remote confirmation"). Linux cannot write `cache` yet (`bootctl` has no UBI backend), so on the USB test unit the commit is a flasher session in a later boot. That is the exception: the session is run only when the trial boot's log shows `R` (`confirmed`) and the trial stayed up past 300 s, and the flasher checks that `system_Y` and `boot_Y` still hold the trialed images. Such a trial ends at 900 s by itself, so its log is read before that or from the pstore of the next boot.
 - **No commit:** an orderly reboot (`C0`, the record still says X), one of the deadlines above, or any abnormal end (`Y3`) brings back X.
 - **Access-point outage during a trial:** no confirmation, or after `R` no commit, so the trial falls back to X once. That costs one retry of the update, never the committed slot.
-- **Vol+ (M2)** starts a key trial of Y under OpenDot U-Boot; without a commit it lasts until the next reset. It does not help when the cause is in `userdata` (stage 1 copies the same Wi-Fi settings and keys into either slot). A committed slot that runs but cannot be reached is left to fixing the network, or to USB on the test unit; on `echo1` under the stock loader the case does not arise, because OpenDot never becomes the default there.
+- **Vol+ (M2)** starts a key trial of Y only if Y is marked BOOTABLE; without a commit it lasts until the next reset. It does not help when the cause is in `userdata` (stage 1 copies the same Wi-Fi settings and keys into either slot). A committed slot that runs but cannot be reached is left to fixing the network, or to USB on the test unit; on `echo1` under the stock loader the case does not arise, because OpenDot never becomes the default there.
 
 **After a fallback boot (`opendot,boot-reason` = `fallback`, or `both-failing` on slot Y):**
 - Linux runs slot Y, the older image, normally, and clears `FAIL_COUNT` once locally healthy, as on every boot.
@@ -1512,10 +1514,10 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Agent or its health supervisor crashes or hangs | under `NOWAYOUT` the watchdog keeps running unfed and resets the board | counted as abnormal: `X2` → fc + 1; in a trial `Y3` → X |
 | Cold power loss during a trial | power-on reset clears the scratch [A] | X; the agent reports "trial not committed" |
 | Power loss during a commit | the two copies are written one after the other, each by an atomic LEB change, so the copies are old and old, new and old, or new and new | X or Y, both healthy; the agent repairs the stale copy at the next boot |
-| Power loss while Linux writes slot Y | update marker set; Y not `BOOTABLE` (W1) | X. A forced Y (Vol+) fails the FIT check and falls back in the same boot |
+| Power loss while Linux writes slot Y | Y not `BOOTABLE` (W1), provided at least one valid record remains readable | X. Vol+ and a request for Y skip Y before loading its FIT |
 | The fallback slot Y fails to load or verify (FALLBACK or BOTH_FAILING chose it) | E9 loads X in the same boot, state `X2`, reason `fallback-load-failed` | X boots if it loads; a crash of X still counts. STOP only when both FITs fail to load or verify in the same boot |
-| One record copy corrupt | the other copy is used; the agent rewrites the corrupt one | no change |
-| Both copies corrupt or missing | slot A, reason `no-record`; Linux rewrites both | safe if A boots |
+| One record copy corrupt | the other copy is used; Linux can repair the stale one if the chosen record agrees with the boot handoff | a commit interrupted between copies can leave only the previous record readable |
+| Both copies corrupt or missing | only A is eligible, even if B was committed and A was being updated. An incomplete A may stop in U-Boot or repeatedly fail in stage 1 | No automatic return to B. Recreating the record requires a healthy A with reason `no-record`, proof of health and confirmation, and two readable but invalid copies. A persistent read error prevents recreation |
 | Committed slot crashes repeatedly (`max_fail` = 3) | fc 1, 2 → X; fc 3 → Y if `FALLBACK_ALLOWED` and Y `BOOTABLE` (`Y4`, reason `fallback`) | degraded, reported to Home Assistant; section 5.5 says what Linux does next |
 | The fallback slot crashes too | `Y4` counts like `X2`: fc 4, 5 → Y again; fc 6 = 2 · `max_fail` → `both-failing` | see the next row |
 | Both slots keep crashing (fc ≥ 2 · `max_fail`) | development builds wait 30 s at the prompt (boot-only fastboot when built in). Then, and at once in production, U-Boot alternates one slot per reset: the slot the previous boot did not run, X ↔ Y. fc saturates at 15 and never wraps | bounded alternation, never a loop on one slot while the other is bootable. With Y not `BOOTABLE` or `FALLBACK_ALLOWED` clear there is nothing else to boot, and X is retried on every reset; getting out needs a healthy boot, UART or USB |

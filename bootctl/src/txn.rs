@@ -437,6 +437,15 @@ fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal
             now: rec.seq,
         });
     }
+    if boot.record_seq != 0
+        && rec.seq != boot.record_seq
+        && !seq::is_newer(rec.seq, boot.record_seq)
+    {
+        return Err(Refusal::RecordChangedSinceBoot {
+            at_boot: boot.record_seq,
+            now: rec.seq,
+        });
+    }
     let booted_active = matches!(
         boot.reason,
         BootReason::Normal

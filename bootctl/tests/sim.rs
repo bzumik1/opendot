@@ -215,9 +215,27 @@ fn committed_slot_crashing_while_inactive_slot_is_partial_never_falls_back() {
     assert_eq!(
         d.slot,
         Slot::A,
-        "a requested trial of a partial slot falls back in the same boot"
+        "a requested trial skips the partial slot entirely"
     );
-    assert_eq!(d.boot_info().unwrap().reason, BootReason::TrialLoadFailed);
+    assert_eq!(d.boot_info().unwrap().reason, BootReason::Normal);
+}
+
+#[test]
+fn an_unmarked_slot_is_skipped_even_with_a_loadable_fit() {
+    for active in Slot::ALL {
+        let target = active.other();
+        let request = uboot::state(target, uboot::Kind::TrialRequest);
+        for (state, key) in [(request, Key::None), (0, Key::Short), (request, Key::Short)] {
+            let mut dev = fresh(5, active);
+            let boot = dev.boot.unwrap();
+            txn::begin_update(&mut dev.store, &boot, target).unwrap();
+            dev.reg = uboot::reg_compose(0, state, 0);
+            let d = dev.boot(key);
+            assert_eq!(d.slot, active);
+            assert!(!d.trial);
+            assert_eq!(d.boot_info().unwrap().reason, BootReason::Normal);
+        }
+    }
 }
 
 #[test]
@@ -456,6 +474,92 @@ fn interrupted_recreate_leaves_no_record_or_the_new_one() {
             let d = dev.boot(Key::None);
             assert_eq!(d.slot, Slot::A);
             assert_eq!(d.seq, 1);
+        }
+    }
+}
+
+#[test]
+fn repair_with_asymmetric_reads_respects_the_boot_sequence() {
+    use bootctl::txn::{Refusal, TxnError};
+
+    for old in Slot::ALL {
+        let new = old.other();
+        for seq in [1, 0xffff_fffe] {
+            let next = bootctl::seq::next(seq);
+            for k in [0, 1] {
+                let mut dev = fresh(seq, old);
+                let committed = record(next, new, [build(1), build(2)]).encode().unwrap();
+                dev.store.lebs[k] = committed.clone();
+                dev.power_cut();
+                let mut linux_missed = dev.clone();
+                dev.uboot_unreadable = Some(k);
+                assert_eq!(dev.boot(Key::None).slot, old);
+                let boot = dev.boot.unwrap();
+                assert_eq!(boot.record_seq, seq);
+                assert_eq!(
+                    txn::repair(&mut dev.store, &boot),
+                    Ok(RepairReport::Repaired {
+                        lnum: 1 - k,
+                        seq: next
+                    })
+                );
+                assert!(dev.store.lebs.iter().all(|raw| raw == &committed));
+                assert!(matches!(
+                    txn::begin_update(&mut dev.store, &boot, new),
+                    Err(TxnError::Refused(Refusal::NotRunningCommitted { .. }))
+                ));
+                dev.reboot_orderly();
+                assert_eq!(dev.boot(Key::None).slot, new);
+                assert_eq!(dev.boot.unwrap().record_seq, next);
+
+                assert_eq!(linux_missed.boot(Key::None).slot, new);
+                let boot = linux_missed.boot.unwrap();
+                assert_eq!(boot.record_seq, next);
+                let store = &mut linux_missed.store;
+                let before = store.lebs.clone();
+                store.inject(store.ops() + k as u64, Fault::ReadFails);
+                let start = store.ops();
+                assert_eq!(
+                    txn::repair(store, &boot),
+                    Err(TxnError::Refused(Refusal::RecordOlderThanBoot {
+                        at_boot: next,
+                        now: seq
+                    }))
+                );
+                assert_eq!(store.ops(), start + 2);
+                assert_eq!(store.lebs, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn repair_refuses_a_sequence_incomparable_to_the_boot_sequence() {
+    for old in Slot::ALL {
+        for seq in [1u32, 0x8000_0001] {
+            let mut dev = fresh(seq, old);
+            let other = seq ^ 0x8000_0000;
+            dev.store.lebs[0] = record(other, old.other(), [build(1), build(2)])
+                .encode()
+                .unwrap();
+            dev.power_cut();
+            dev.uboot_unreadable = Some(0);
+            assert_eq!(dev.boot(Key::None).slot, old);
+            let boot = dev.boot.unwrap();
+            assert_eq!(boot.record_seq, seq);
+            let before = dev.store.lebs.clone();
+            let start = dev.store.ops();
+            assert_eq!(
+                txn::repair(&mut dev.store, &boot),
+                Err(txn::TxnError::Refused(
+                    txn::Refusal::RecordChangedSinceBoot {
+                        at_boot: seq,
+                        now: other
+                    }
+                ))
+            );
+            assert_eq!(dev.store.ops(), start + 2);
+            assert_eq!(dev.store.lebs, before);
         }
     }
 }

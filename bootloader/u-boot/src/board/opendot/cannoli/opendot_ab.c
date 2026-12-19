@@ -233,10 +233,10 @@ void od_decide(const struct od_inputs *in, struct od_decision *d)
 	if (st == OD_STATE_ORDERLY_BOOTLOADER || in->key == OD_KEY_LONG)
 		od_set(d, OD_ACTION_MANUAL, x, false, OD_REASON_MANUAL,
 		       OD_KIND_COMMITTED);
-	else if (in->key == OD_KEY_SHORT)
+	else if (in->key == OD_KEY_SHORT && od_slot_bootable(d->flags, od_other(x)))
 		od_set(d, OD_ACTION_BOOT, od_other(x), true, OD_REASON_KEY,
 		       OD_KIND_TRIAL);
-	else if (trial_request)
+	else if (trial_request && od_slot_bootable(d->flags, prev_slot))
 		od_set(d, OD_ACTION_BOOT, prev_slot, true, OD_REASON_TRIAL,
 		       OD_KIND_TRIAL);
 	else if (fc >= 2 * max_fail && fallback_ok && prev_slot == x)
