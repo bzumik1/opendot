@@ -82,7 +82,9 @@ export OPENDOT_LINUX_FIT=/out/linux-fit-test/signed.itb OPENDOT_TRIO_INPUTS=/cac
 step load-slot.log tools/test-load-slot.sh /out /private/key opendot-test
 sha256sum /out/u-boot.bin
 echo "left in TMPDIR: $(find /private/tmp -mindepth 1 | wc -l)"
-echo "private keys in OUT: $(find /out -name '*.key' -path '*test*' | wc -l)"
+kept=$(find /out /log -name 'opendot-test*.key' | wc -l)
+echo "throwaway private keys in OUT: $kept"
+[ "$kept" = 0 ] || failed=1
 [ "$failed" = 0 ]
 echo "replay passed"
 INNER
