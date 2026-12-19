@@ -532,10 +532,11 @@ impl Task {
             if self.job.cancelled() {
                 return Ok(());
             }
-            if std::mem::take(pending) && !sink.drain(&self.job.cancel) {
-                return Err(output_failed());
-            }
-            let opened = self.open(report, target)?;
+            let opened = if *pending {
+                self.drained(sink, report, target, pending)?
+            } else {
+                self.open(report, target)?
+            };
             *pending = true;
             self.stream(shared, sink, report, opened)?;
         }
@@ -570,6 +571,46 @@ impl Task {
         *pending = !written;
         let opened = opened?;
         drained.then_some(opened).ok_or_else(output_failed)
+    }
+
+    fn drained(
+        &self,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        target: &Target,
+        pending: &mut bool,
+    ) -> Result<Opened, String> {
+        let cancel = &*self.job.cancel;
+        let first = Mutex::new(None::<String>);
+        let note = |reason: String| {
+            first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(reason);
+        };
+        let opened = thread::scope(|scope| {
+            let draining = thread::Builder::new()
+                .name("drain".into())
+                .spawn_scoped(scope, || {
+                    if !sink.drain(cancel) {
+                        note(output_failed());
+                    }
+                })
+                .map_err(|_| "cannot start a thread")?;
+            let opened = self.open(report, target);
+            if let Err(reason) = &opened {
+                note(reason.clone());
+            }
+            if draining.join().is_err() {
+                note(output_failed());
+            }
+            Ok::<_, String>(opened)
+        })?;
+        *pending = false;
+        match first.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(reason) => Err(reason),
+            None => opened,
+        }
     }
 
     fn stream(
@@ -1854,6 +1895,8 @@ mod tests {
         log: Arc<Log>,
         fail: usize,
         hang: usize,
+        hold: usize,
+        released: Arc<AtomicBool>,
     }
 
     impl Logged {
@@ -1862,7 +1905,28 @@ mod tests {
                 log: Arc::clone(log),
                 fail,
                 hang,
+                hold: 0,
+                released: Arc::default(),
             })
+        }
+
+        fn held(log: &Arc<Log>, fail: usize, hold: usize) -> (Box<Self>, Arc<AtomicBool>) {
+            let released = Arc::new(AtomicBool::new(false));
+            let sink = Box::new(Self {
+                log: Arc::clone(log),
+                fail,
+                hang: 0,
+                hold,
+                released: Arc::clone(&released),
+            });
+            (sink, released)
+        }
+
+        fn wait(&self, until: impl Fn() -> bool) {
+            let started = Instant::now();
+            while !until() && started.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -1879,14 +1943,19 @@ mod tests {
         fn drain(&mut self, cancel: &AtomicBool) -> bool {
             self.log.push("drain");
             let number = self.log.count("drain");
-            if number == self.hang {
-                let started = Instant::now();
-                while !cancel.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(3) {
-                    thread::sleep(Duration::from_millis(1));
+            let ok = if number == self.hang {
+                self.wait(|| cancel.load(Ordering::SeqCst));
+                false
+            } else {
+                if number == self.hold {
+                    self.wait(|| {
+                        self.released.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst)
+                    });
                 }
-                return false;
-            }
-            number != self.fail && !cancel.load(Ordering::SeqCst)
+                number != self.fail && !cancel.load(Ordering::SeqCst)
+            };
+            self.log.push("drained");
+            ok
         }
 
         fn discard(&mut self) {
@@ -1933,6 +2002,17 @@ mod tests {
         (script, receiver)
     }
 
+    fn refused() -> crate::http_source::tests::Script {
+        serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        })
+    }
+
+    const FIRST: [&str; 4] = ["begin", "write", "drain", "drained"];
+    const TWICE: [&str; 8] = [
+        "begin", "write", "drain", "drained", "begin", "write", "drain", "drained",
+    ];
+
     #[test]
     fn the_cue_is_drained_while_a_slow_source_is_still_opening() {
         let log = Arc::new(Log::default());
@@ -1940,40 +2020,85 @@ mod tests {
         let script = slow(held, pcm(960));
         let player = logged_player(&[script.addr], Logged::new(&log, 0, 0));
         player.announce(&url(script.addr), Order::now()).unwrap();
-        log.wait_for("drain", 1);
-        assert_eq!(log.events(), ["begin", "write", "drain"]);
+        log.wait_for("drained", 1);
+        assert_eq!(log.events(), FIRST);
         release.send(()).unwrap();
         assert_eq!(settle(&player).outcome, Outcome::Finished);
-        assert_eq!(
-            log.events(),
-            ["begin", "write", "drain", "begin", "write", "drain"]
-        );
+        assert_eq!(log.events(), TWICE);
         assert_eq!(log.count("drain"), 2);
     }
 
     #[test]
-    fn each_target_is_drained_before_the_next_one_is_opened() {
+    fn the_next_target_is_opened_while_the_previous_one_drains() {
         let log = Arc::new(Log::default());
         let first = wav(pcm(960));
         let (second, opened) = seen(&log, pcm(960));
+        let (sink, release) = Logged::held(&log, 0, 1);
+        let player = logged_player(&[first.addr, second.addr], sink);
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert_eq!(
+            opened.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ["begin", "write", "drain"]
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(log.events(), ["begin", "write", "drain"]);
+        release.store(true, Ordering::SeqCst);
+        assert!(played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        assert_eq!(log.events(), TWICE);
+        assert_eq!(log.count("drain"), 2);
+        assert_eq!(log.count("discard"), 0);
+    }
+
+    #[test]
+    fn the_next_target_waits_for_a_slow_open_after_its_predecessor_has_drained() {
+        let log = Arc::new(Log::default());
+        let first = wav(pcm(960));
+        let (release, held) = mpsc::channel();
+        let second = slow(held, pcm(960));
         let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 0, 0));
         let ticket = ticket();
         let urls = [&*url(first.addr), &*url(second.addr)];
         player
             .speak(&urls, Order::now(), ticket.completion())
             .unwrap();
+        log.wait_for("drained", 1);
+        assert_eq!(log.events(), FIRST);
+        release.send(()).unwrap();
         assert!(played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        assert_eq!(log.events(), TWICE);
+        assert_eq!(log.count("drain"), 2);
+    }
+
+    #[test]
+    fn at_most_one_target_is_opened_ahead_of_the_one_playing() {
+        let log = Arc::new(Log::default());
+        let first = wav(pcm(960));
+        let second = wav(pcm(960));
+        let (third, opened) = seen(&log, pcm(960));
+        let player = logged_player(
+            &[first.addr, second.addr, third.addr],
+            Logged::new(&log, 0, 0),
+        );
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr), &*url(third.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        let at_open = opened.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(
-            opened.recv_timeout(Duration::from_secs(1)).unwrap(),
-            ["begin", "write", "drain"]
+            at_open[..6],
+            ["begin", "write", "drain", "drained", "begin", "write"]
         );
         assert_eq!(settle(&player).outcome, Outcome::Finished);
-        assert_eq!(
-            log.events(),
-            ["begin", "write", "drain", "begin", "write", "drain"]
-        );
-        assert_eq!(log.count("drain"), 2);
-        assert_eq!(log.count("discard"), 0);
+        assert_eq!(log.events(), [TWICE.as_slice(), &FIRST].concat());
+        assert_eq!(log.count("drain"), 3);
     }
 
     #[test]
@@ -1985,15 +2110,15 @@ mod tests {
         let report = settle(&player);
         assert_eq!(report.outcome, Outcome::Failed(output_failed()));
         assert_eq!(report.frames, 0);
-        assert_eq!(log.events(), ["begin", "write", "drain"]);
+        assert_eq!(log.events(), FIRST);
         assert_eq!(log.count("drain"), 1);
     }
 
     #[test]
-    fn a_failed_drain_between_targets_opens_nothing_further_and_is_not_repeated() {
+    fn a_failed_drain_between_targets_begins_nothing_further_and_is_not_repeated() {
         let log = Arc::new(Log::default());
         let first = wav(pcm(960));
-        let (second, opened) = seen(&log, pcm(960));
+        let second = wav(pcm(960));
         let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 1, 0));
         let ticket = ticket();
         let urls = [&*url(first.addr), &*url(second.addr)];
@@ -2001,9 +2126,54 @@ mod tests {
             .speak(&urls, Order::now(), ticket.completion())
             .unwrap();
         assert!(!played(&ticket));
+        let report = settle(&player);
+        assert_eq!(report.outcome, Outcome::Failed(output_failed()));
+        assert_eq!(report.frames, 480);
+        assert_eq!(log.events(), FIRST);
+        assert_eq!(log.count("drain"), 1);
+        assert_eq!(log.count("discard"), 0);
+    }
+
+    #[test]
+    fn a_failed_drain_is_kept_when_the_next_open_finishes_later() {
+        let log = Arc::new(Log::default());
+        let first = wav(pcm(960));
+        let (release, held) = mpsc::channel();
+        let second = slow(held, pcm(960));
+        let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 1, 0));
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        log.wait_for("drained", 1);
+        release.send(()).unwrap();
         assert_eq!(settle(&player).outcome, Outcome::Failed(output_failed()));
-        assert!(opened.try_recv().is_err());
+        assert!(!played(&ticket));
+        assert_eq!(log.events(), FIRST);
+        assert_eq!(log.count("drain"), 1);
+    }
+
+    #[test]
+    fn a_failed_open_is_kept_when_the_drain_finishes_later_and_is_not_repeated() {
+        let log = Arc::new(Log::default());
+        let first = wav(pcm(960));
+        let second = refused();
+        let (sink, release) = Logged::held(&log, 0, 1);
+        let player = logged_player(&[first.addr, second.addr], sink);
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        log.wait_for("drain", 1);
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(log.events(), ["begin", "write", "drain"]);
+        release.store(true, Ordering::SeqCst);
+        let report = settle(&player);
+        assert!(matches!(&report.outcome, Outcome::Failed(r) if *r != output_failed()));
+        assert!(!played(&ticket));
+        assert_eq!(log.events(), FIRST);
         assert_eq!(log.count("drain"), 1);
         assert_eq!(log.count("discard"), 0);
     }
@@ -2020,13 +2190,13 @@ mod tests {
         let report = settle(&player);
         assert_eq!(report.outcome, Outcome::Interrupted);
         assert_eq!(report.frames, 0);
-        assert_eq!(log.events(), ["begin", "write", "drain", "discard"]);
+        assert_eq!(log.events(), [FIRST.as_slice(), &["discard"]].concat());
         assert_eq!(log.count("drain"), 1);
         drop(release);
     }
 
     #[test]
-    fn a_cancel_during_the_drain_between_targets_discards_once_and_opens_nothing_further() {
+    fn a_cancel_during_the_drain_between_targets_discards_once_and_begins_nothing_further() {
         let log = Arc::new(Log::default());
         let first = wav(pcm(960));
         let (second, opened) = seen(&log, pcm(960));
@@ -2036,12 +2206,14 @@ mod tests {
         let id = player
             .speak(&urls, Order::now(), ticket.completion())
             .unwrap();
-        log.wait_for("drain", 1);
+        assert_eq!(
+            opened.recv_timeout(Duration::from_secs(3)).unwrap(),
+            ["begin", "write", "drain"]
+        );
         player.hush(id);
         assert_eq!(settle(&player).outcome, Outcome::Stopped);
         assert!(!played(&ticket));
-        assert!(opened.try_recv().is_err());
-        assert_eq!(log.events(), ["begin", "write", "drain", "discard"]);
+        assert_eq!(log.events(), [FIRST.as_slice(), &["discard"]].concat());
         assert_eq!(log.count("drain"), 1);
     }
 }
