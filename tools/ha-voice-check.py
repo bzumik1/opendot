@@ -380,8 +380,11 @@ async def reconnection(binary, port, key, key_file, agent, assist):
     check(not sessions[-1].started.is_set() and not sessions[-1].frames, "the lost run does not resume")
     await full_run(agent, sessions[-1], 10)
 
+    sessions[-1].reset()
     await agent.command("start 900")
+    await sessions[-1].received(5)
     connected.clear()
+    disconnected.clear()
     agent.stop()
     await asyncio.wait_for(disconnected.wait(), 15)
     await asyncio.sleep(1)
