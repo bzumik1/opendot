@@ -15,6 +15,12 @@ struct Calm {
     last: Instant,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct History {
+    pub held: bool,
+    pub faults: Vec<Duration>,
+}
+
 #[derive(Debug, Default)]
 pub struct Health {
     verified: bool,
@@ -26,6 +32,41 @@ pub struct Health {
 }
 
 impl Health {
+    pub fn restore(history: &History, now: Instant) -> Self {
+        let faults: Vec<_> = history
+            .faults
+            .iter()
+            .filter(|age| **age < WINDOW)
+            .map(|age| now.checked_sub(*age).unwrap_or(now))
+            .collect();
+        let held = history.held || faults.len() >= FAULTS;
+        Self {
+            held,
+            faults,
+            problem: held.then_some(true),
+            ..Self::default()
+        }
+    }
+
+    pub fn history(&self, now: Instant) -> History {
+        History {
+            held: self.held,
+            faults: self
+                .faults
+                .iter()
+                .map(|at| now.saturating_duration_since(*at))
+                .filter(|age| *age < WINDOW)
+                .collect(),
+        }
+    }
+
+    pub fn hold(&mut self) {
+        self.verified = false;
+        self.held = true;
+        self.problem = Some(true);
+        self.calm = None;
+    }
+
     pub fn verified(&self) -> bool {
         self.verified
     }
@@ -73,6 +114,8 @@ impl Health {
         self.faults
             .retain(|at| now.saturating_duration_since(*at) < WINDOW);
         self.faults.push(now);
+        self.faults
+            .drain(..self.faults.len().saturating_sub(FAULTS));
         self.held |= self.faults.len() >= FAULTS;
         true
     }
@@ -177,6 +220,58 @@ mod tests {
         for fault in 0..6 {
             repaired(&mut health, start + WINDOW / 2 * fault);
         }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_faults_and_the_hold_but_nothing_verified() {
+        let start = Instant::now();
+        let mut health = Health::default();
+        repaired(&mut health, start);
+        let restart = start + STABLE + CHECK;
+        let mut health = Health::restore(&health.history(restart), restart);
+        assert!(!health.verified() && !health.held());
+        assert_eq!(health.problem(), None);
+        assert_eq!(until_verified(&mut health, restart, STABLE), Some(STABLE));
+        repaired(&mut health, start + WINDOW / 2);
+        let third = start + WINDOW - CHECK;
+        assert!(health.failed(third) && health.held());
+        for restart in 1..3 {
+            let restart = third + QUIET / 2 * restart;
+            let history = health.history(restart);
+            health = Health::restore(&history, restart);
+            assert!(health.blocked() && !health.verified());
+            assert_eq!(until_verified(&mut health, restart, QUIET - CHECK), None);
+        }
+        let long = third + QUIET * 100;
+        health = Health::restore(&health.history(long), long);
+        assert!(health.history(long).faults.is_empty() && health.held());
+        assert_eq!(until_verified(&mut health, long, QUIET), Some(QUIET));
+        assert_eq!(health.history(long + QUIET), History::default());
+    }
+
+    #[test]
+    fn faults_before_a_restart_count_for_ten_minutes_only() {
+        let start = Instant::now();
+        let mut health = Health::default();
+        repaired(&mut health, start);
+        repaired(&mut health, start + WINDOW / 2);
+        for (third, held) in [(WINDOW - CHECK, true), (WINDOW, false)] {
+            let third = start + third;
+            let mut health = Health::restore(&health.history(third), third);
+            assert!(health.failed(third));
+            assert_eq!(health.held(), held);
+        }
+    }
+
+    #[test]
+    fn a_hold_takes_back_the_verification() {
+        let start = Instant::now();
+        let mut health = Health::default();
+        assert_eq!(until_verified(&mut health, start, STABLE), Some(STABLE));
+        health.hold();
+        assert!(!health.verified() && health.blocked());
+        let again = start + STABLE + CHECK;
+        assert_eq!(until_verified(&mut health, again, QUIET), Some(QUIET));
     }
 
     #[test]

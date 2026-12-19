@@ -49,6 +49,10 @@ MEDIA = "http://media.invalid/answer.wav?token=not-for-any-log"
 HARDWARE = ("/dev/input", "/dev/snd", "/dev/i2c", "/sys/")
 
 
+def ring_history():
+    return tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm")
+
+
 class Panel:
     def __init__(self, line):
         match = STATUS.match(line)
@@ -65,11 +69,13 @@ class Panel:
 
 
 class Agent(voice.Agent):
-    def __init__(self, binary, port, key_file, chip, source, polarity=POLARITY, output=True):
+    def __init__(self, binary, port, key_file, chip, source, polarity=POLARITY, output=True, history=None):
         options = [chip, str(CEILING), *([polarity] if polarity else [])]
         self.since = len(LOG)
         self.source = source
-        extra = ["--peripherals", "simulated-" + ":".join(options), *(["--output", "simulated"] if output else [])]
+        self.history = history or ring_history()
+        self.panel_options = ["--peripherals", "simulated-" + ":".join(options), "--ring-history", self.history.name]
+        extra = [*self.panel_options, *(["--output", "simulated"] if output else [])]
         super().__init__(binary, port, key_file, SOURCES[source], *extra)
 
     async def logged(self, text, since):
@@ -719,7 +725,7 @@ async def chain(binary, port, key, key_file, chip, source):
         await begin(agent, assist)
         agent.stop()
         await assist.client.disconnect(force=True)
-        agent = Agent(binary, port, key_file, chip, source)
+        agent = Agent(binary, port, key_file, chip, source, history=agent.history)
         await agent.wait_for("panel: input open")
         assist = voice.Assist(await voice.connect(port, key))
         await assist.client.device_info()
@@ -768,8 +774,53 @@ async def extra(binary, port, key, key_file, chip, source):
         await faults(agent, assist)
         mute_wins(agent.since)
         await assist.client.disconnect()
+        await held(binary, port, key, key_file, chip, source, agent)
     finally:
         agent.stop()
+
+
+async def held(binary, port, key, key_file, chip, source, agent):
+    say("-- the agent is killed while the ring is held and starts again")
+    options = ["--encryption-key-file", key_file, "--voice", SOURCES[source], *agent.panel_options]
+    voice.refused_start(binary, options, "is used by another agent", "a second agent cannot take the history of a running one")
+    agent.stop()
+    agent = Agent(binary, port, key_file, chip, source, history=agent.history)
+    try:
+        await agent.wait_for("panel: input open")
+        check(any("too many faults before the start" in line for line in LOG[agent.since:]), "the new agent knows of the three faults")
+        assist = voice.Assist(await voice.connect(port, key))
+        await assist.client.device_info()
+        if source == "synthetic":
+            agent.send("mute off")
+        await agent.until(lambda status: status.mute == "off")
+        end = time.monotonic() + STABLE + 1.5
+        while time.monotonic() < end:
+            status = await agent.panel("tap action")
+            if status.control != "blocked" or status.wake or status.lit or not status.faulty:
+                raise SystemExit("FAIL: a restart opened a held ring")
+            await asyncio.sleep(0.2)
+        check("panel: action refused, the signalling is not verified\n" in LOG[agent.since:], "a restart does not shorten the hold, every start is refused")
+        check(not assist.started.is_set() and not assist.frames, "and no audio leaves")
+        check(not any(LIT.match(line) for line in rings(agent.since)), "nothing lights the held ring")
+        await assist.client.disconnect()
+    finally:
+        agent.stop()
+    record = pathlib.Path(agent.history.name, "ring-faults")
+    check(record.stat().st_size == 256, "the history is one small record")
+    record.write_bytes(record.read_bytes()[:100])
+    for directory, control, message in (
+        (agent.history, "blocked", "a damaged history holds the ring"),
+        (ring_history(), "verifying", "an agent with its own directory is not held by the others"),
+    ):
+        other = Agent(binary, port, key_file, chip, source, history=directory)
+        try:
+            await other.wait_for("panel: input open")
+            if source == "synthetic":
+                other.send("mute off")
+            status = await other.until(lambda status: status.mute == "off")
+            check(status.control == control and not status.wake, message)
+        finally:
+            other.stop()
 
 
 async def unverified(binary, port, key, key_file, chip):
@@ -802,6 +853,10 @@ def refusals(binary, key_file):
     for profile in ("lp5036:20", "simulated-lp5036", "simulated-lp5036:0", "simulated-other:20", "/sys", "/dev/input/event0"):
         voice.refused_start(binary, [*encrypted, "--voice", "synthetic", "--peripherals", profile], "unknown peripherals", f"{profile}: refused")
     voice.refused_start(binary, [*encrypted, "--peripherals", "simulated-lp5036:20"], "needs a simulated --voice", "refused without a simulated voice")
+    panel = [*encrypted, "--voice", "synthetic", "--peripherals", "simulated-lp5036:20"]
+    voice.refused_start(binary, panel, "--peripherals needs --ring-history DIRECTORY", "refused without a place for the history of faults")
+    for place, reason in (("/proc/self", "is not on a tmpfs"), ("/dev/shm/opendot-missing/ring", "No such file"), ("/dev/null", "cannot use --ring-history")):
+        voice.refused_start(binary, [*panel, "--ring-history", place], reason, f"refused with the history in {place}")
     for sink in ("alsa", "hw:0,0", "/dev/snd/pcmC0D0p", "simulated:loud"):
         voice.refused_start(binary, [*encrypted, "--output", sink], "unknown output", f"{sink}: refused, there is no real output")
     voice.refused_start(binary, ["--output", "simulated"], "refusing --output without --encryption-key-file", "no output without encryption")

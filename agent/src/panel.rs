@@ -2,6 +2,7 @@ use crate::{
     Console,
     console::Split,
     diagnostics::{Control, Diagnostics, Report},
+    history::Store,
     output::{self, Level, Output},
     voice::{self, MAX_FRAMES, Voice},
 };
@@ -15,6 +16,7 @@ use opendot_peripherals::{
 };
 use std::{
     io::BufReader,
+    mem,
     num::NonZeroU8,
     sync::{
         Arc,
@@ -189,6 +191,8 @@ pub struct Panel {
     shown: Option<State>,
     lit: bool,
     health: Health,
+    store: Store,
+    saved: bool,
     failure: String,
     check: Option<Instant>,
     confirmed: u32,
@@ -204,6 +208,8 @@ impl Panel {
         voice: Arc<Voice>,
         output: Arc<Output>,
         diagnostics: Arc<Diagnostics>,
+        health: Health,
+        store: Store,
     ) -> Result<Panel, String> {
         voice.set_ring(false);
         voice.set_switch(voice::Mute::Unknown);
@@ -222,6 +228,11 @@ impl Panel {
         }
         let ring = simulate::ring(profile.chip);
         let leds = SimulatedLeds::new(&ring);
+        if health.held() {
+            eprintln!(
+                "panel: too many faults before the start, no run until ten quiet minutes have passed"
+            );
+        }
         Ok(Panel {
             closings: voice.status().closings,
             voice,
@@ -234,7 +245,9 @@ impl Panel {
             volume_until: None,
             shown: None,
             lit: false,
-            health: Health::default(),
+            health,
+            store,
+            saved: true,
             failure: String::new(),
             check: None,
             confirmed: 0,
@@ -478,10 +491,25 @@ impl Panel {
         if self.health.failed(now) {
             self.voice.set_ring(false);
             eprintln!("panel: signalling faulty, no run until it is verified");
+            self.save(now);
             if self.health.held() {
                 eprintln!("panel: too many faults, no run until ten quiet minutes have passed");
             }
         }
+    }
+
+    fn save(&mut self, now: Instant) -> bool {
+        let result = self.store.save(&self.health.history(now));
+        let saved = mem::replace(&mut self.saved, result.is_ok());
+        if let Err(e) = result {
+            self.health.hold();
+            if saved {
+                eprintln!(
+                    "panel: history of faults not saved, {e}; no run until ten quiet minutes after it is"
+                );
+            }
+        }
+        self.saved
     }
 
     fn verify(&mut self, now: Instant) -> bool {
@@ -498,7 +526,11 @@ impl Panel {
                 }
                 self.indicator.leds_mut().take_writes();
                 self.check = Some(now + CHECK);
-                if !self.health.passed(now) {
+                let passed = self.health.passed(now);
+                if (passed || !self.saved) && !self.save(now) {
+                    return false;
+                }
+                if !passed {
                     return false;
                 }
                 self.check = None;
@@ -661,6 +693,7 @@ impl Drop for Panel {
 mod tests {
     use super::*;
     use crate::{
+        history::tests::Directory,
         proto::Message as Payload,
         voice::{EVENT_RESPONSE, Link, Outlet, RUN_RESPONSE, SUBSCRIBE_REQUEST, Timing},
     };
@@ -672,7 +705,7 @@ mod tests {
         cell::Cell,
         io::{self, Read},
         sync::{
-            Mutex,
+            Mutex, OnceLock,
             atomic::{AtomicUsize, Ordering},
         },
     };
@@ -686,6 +719,55 @@ mod tests {
 
     thread_local! {
         static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static FULL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn boottime() -> io::Result<Duration> {
+        static START: OnceLock<Instant> = OnceLock::new();
+        if FULL.get() {
+            return Err(io::Error::other("simulated storage error"));
+        }
+        let start = *START.get_or_init(Instant::now);
+        Ok(QUIET + clock().saturating_duration_since(start))
+    }
+
+    fn store() -> Store {
+        Directory::new().store(boottime).unwrap().0
+    }
+
+    fn started(name: &str, directory: &Directory) -> Result<Panel, String> {
+        let (store, history) = directory.store(boottime)?;
+        let mut panel = Panel::new(
+            profile(name).unwrap(),
+            silent(),
+            Arc::default(),
+            Arc::default(),
+            Health::restore(&history, clock()),
+            store,
+        )?;
+        panel.voice.set_mute(voice::Mute::Off);
+        panel.step(clock());
+        Ok(panel)
+    }
+
+    fn fault(panel: &mut Panel) {
+        act(panel, "fail 5 1");
+        act(panel, "tap volume-up");
+        assert!(!panel.health.verified());
+    }
+
+    fn closed_for(panel: &mut Panel, duration: Duration) {
+        let end = clock() + duration;
+        while clock() < end {
+            let left = end.saturating_duration_since(clock());
+            pass(panel, left.min(STABLE));
+            assert_eq!(control(panel), "blocked");
+            assert!(!panel.voice.status().ready && !panel.voice.status().wake());
+            assert_eq!(
+                panel.voice.start(MAX_FRAMES),
+                Err(voice::Refused::Signalling)
+            );
+        }
     }
 
     fn clock() -> Instant {
@@ -760,6 +842,8 @@ mod tests {
             silent(),
             Arc::default(),
             Arc::default(),
+            Health::default(),
+            store(),
         )
         .unwrap();
         panel.step(clock());
@@ -958,6 +1042,8 @@ mod tests {
             Arc::clone(&voice),
             Arc::default(),
             Arc::default(),
+            Health::default(),
+            store(),
         )
         .unwrap();
         voice.set_mute(voice::Mute::Off);
@@ -1073,6 +1159,8 @@ mod tests {
                 Arc::clone(&voice),
                 Arc::default(),
                 Arc::default(),
+                Health::default(),
+                store(),
             )
             .unwrap();
             voice.set_mute(voice::Mute::Off);
@@ -1596,6 +1684,96 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_does_not_shorten_the_ten_minutes_after_three_faults() {
+        for name in BOTH {
+            let directory = Directory::new();
+            let mut panel = started(name, &directory).unwrap();
+            verified(&mut panel);
+            for number in 1..=3 {
+                fault(&mut panel);
+                if number < 3 {
+                    verified(&mut panel);
+                }
+            }
+            closed_for(&mut panel, QUIET / 2);
+            for _ in 0..2 {
+                drop(panel);
+                panel = started(name, &directory).unwrap();
+                closed_for(&mut panel, QUIET - MARGIN);
+            }
+            pass(&mut panel, MARGIN * 2);
+            assert_eq!(control(&panel), "ready");
+            drop(panel);
+            panel = started(name, &directory).unwrap();
+            assert_eq!(control(&panel), "verifying");
+            assert!(!panel.voice.status().ready && dark(&panel));
+            verified(&mut panel);
+        }
+    }
+
+    #[test]
+    fn faults_on_both_sides_of_a_restart_count_together() {
+        for name in BOTH {
+            let (directory, other) = (Directory::new(), Directory::new());
+            let mut panel = started(name, &directory).unwrap();
+            let mut apart = started(name, &other).unwrap();
+            for _ in 0..2 {
+                verified(&mut panel);
+                fault(&mut panel);
+                drop(panel);
+                panel = started(name, &directory).unwrap();
+                assert_eq!(control(&panel), "verifying");
+            }
+            verified(&mut panel);
+            fault(&mut panel);
+            assert!(panel.health.held());
+            verified(&mut apart);
+            assert!(started(name, &directory).is_err());
+        }
+    }
+
+    #[test]
+    fn a_storage_error_never_opens_the_microphone_early() {
+        for name in BOTH {
+            let directory = Directory::new();
+            let mut panel = started(name, &directory).unwrap();
+            verified(&mut panel);
+            FULL.set(true);
+            fault(&mut panel);
+            closed_for(&mut panel, QUIET + MARGIN);
+            FULL.set(false);
+            closed_for(&mut panel, QUIET - MARGIN);
+            pass(&mut panel, MARGIN * 2);
+            assert_eq!(control(&panel), "ready");
+            FULL.set(true);
+            fault(&mut panel);
+            drop(panel);
+            assert!(started(name, &directory).is_err());
+            FULL.set(false);
+            let mut panel = started(name, &directory).unwrap();
+            closed_for(&mut panel, QUIET - MARGIN);
+            pass(&mut panel, MARGIN * 2);
+            assert_eq!(control(&panel), "ready");
+        }
+    }
+
+    #[test]
+    fn a_verification_that_cannot_be_saved_is_none() {
+        for name in BOTH {
+            let directory = Directory::new();
+            let mut panel = started(name, &directory).unwrap();
+            FULL.set(true);
+            pass(&mut panel, STABLE + MARGIN);
+            assert!(!panel.health.verified());
+            closed_for(&mut panel, STABLE * 2);
+            FULL.set(false);
+            closed_for(&mut panel, QUIET - MARGIN);
+            pass(&mut panel, MARGIN * 2);
+            assert_eq!(control(&panel), "ready");
+        }
+    }
+
+    #[test]
     fn the_waiting_ring_changes_its_brightness_once_a_second_at_most() {
         on_both(|panel, link| {
             event(link, STT_VAD_END);
@@ -1765,6 +1943,8 @@ mod tests {
             Arc::clone(&voice),
             Arc::default(),
             Arc::default(),
+            Health::default(),
+            store(),
         )
         .unwrap();
         voice.set_mute(voice::Mute::Off);

@@ -4,6 +4,7 @@ import importlib.util
 import math
 import pathlib
 import re
+import tempfile
 
 import probatio
 from aioesphomeapi import APIClient, MediaPlayerInfo
@@ -299,6 +300,9 @@ if __name__ == "__main__":
     parser.add_argument("agent")
     parser.add_argument("--source", choices=[f"simulated-{chip}" for chip in CHIPS], required=True)
     arguments = parser.parse_args()
-    core.Agent.options = ("--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted")
     core.ENTITIES.update((PLAYER, *DIAGNOSTICS))
-    core.run(arguments.agent, scenario)
+    with tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm") as history:
+        core.Agent.options = (
+            "--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history
+        )
+        core.run(arguments.agent, scenario)

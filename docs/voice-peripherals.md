@@ -4,7 +4,7 @@ With the feature `simulated-peripherals` the agent connects the crate `periphera
 
 ```sh
 cargo build --locked -p opendot-agent --features simulated-peripherals
-opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --peripherals simulated-lp5036:20:set-is-muted --output simulated
+opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --peripherals simulated-lp5036:20:set-is-muted --ring-history /dev/shm/opendot-ring-1 --output simulated
 ```
 
 | `--peripherals` (feature build only) | Meaning |
@@ -16,6 +16,10 @@ opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --periphera
 | `--output` (feature `simulated-output`) | Meaning |
 |---|---|
 | `simulated` | a `media_player` entity for the volume and mute of a software output; it needs `--encryption-key-file`, and neither `--voice` nor `--peripherals` |
+
+| `--ring-history` (feature build only) | Meaning |
+|---|---|
+| `DIRECTORY` | required with `--peripherals`, refused without it: where the [history of the ring's faults](#the-history-of-faults-over-a-restart) is kept. It has to be on a tmpfs, and every agent needs its own |
 
 - Nothing is on by default: without `--peripherals` there is no panel, without `--output` no media player, and the default build refuses both options. The Buildroot image builds the agent without features.
 - With `--peripherals` but without `--output` the buttons change a volume that only the panel knows.
@@ -102,9 +106,34 @@ Limits:
 - Up to 250 ms of audio can leave after the ring broke and before the check finds it. Sent frames cannot be recalled.
 - A frame whose transmission has begun is finished: the rest of at most one frame can leave after the limit.
 - An idle ring is not tested once it is verified. A fault is then found at the next write, before the first frame. `ring_problem` is the result of the last check.
-- The history of faults is in memory. A restart of the agent ends the 10 min hold, but mute and ring are verified again.
+- The history of faults ends with the boot; see [below](#the-history-of-faults-over-a-restart) for what it does not cover.
 - A module whose writes keep failing cannot be darkened; it stays as it is.
 - The read-back is the state of the simulated LED. On the hardware this check does not work as it is; see the ring under [What real wiring still needs](#what-real-wiring-still-needs).
+
+### The history of faults over a restart
+
+A killed and restarted agent must not open a ring that was held a second ago. `DIRECTORY/ring-faults` keeps, for the same boot, whether the ring is held and when the last three faults were. **It keeps neither a verified ring nor a mute state nor audio**: after every start both are unverified as before.
+
+| When the agent starts | What happens |
+|---|---|
+| no file, or one of another boot | a clean history |
+| one or two faults in the last 10 min | they count together with new ones |
+| a held ring | it stays held, and the 10 quiet minutes start again |
+| the file is damaged, cut off or has a fault in the future | the ring is held |
+| the directory cannot be read or written, is not on a tmpfs, or another agent uses it | the agent does not start |
+
+- The times are from `CLOCK_BOOTTIME`, the boot is the kernel's `boot_id`. The time of day and its corrections play no part.
+- The agent creates the last part of the path with mode 0700; the parent has to exist. A lock on the directory keeps a second agent out and ends with the process. There is no default path, so two simulations cannot meet by accident.
+- The file has a fixed 256 bytes with a checksum and is overwritten in place, so a full tmpfs does not stop it.
+- A fault closes the microphone first and is written then. The ring counts as verified only after the state was written.
+- When a write fails, the ring is held, and the 10 quiet minutes count only from a write that worked. The file is emptied, so a restart finds it damaged and holds the ring too.
+
+It does not cover:
+
+- A kill in the moment between closing the microphone and writing: that fault is lost for the next agent.
+- A tmpfs on which neither the write nor the emptying works, and which works again just when the agent restarts: the old record is then believed.
+- Somebody who deletes the file or starts the agent with another directory. A service has to name one fixed directory; no init script does that yet, because none starts the panel.
+- Systems other than Linux: there the agent refuses `--ring-history`, so the panel and its Python checks run only on Linux. The unit tests have their own clock and do not need a tmpfs.
 
 "At once" means: before any other state is shown, as soon as the panel thread runs. Audio stops earlier, in the same locked step that changes the mute state.
 
@@ -154,10 +183,10 @@ A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 1
 
 | Test | Covers |
 |---|---|
-| `cargo test -p opendot-agent --features simulated-peripherals` | panel, strictest mute, observer, refused options |
+| `cargo test -p opendot-agent --features simulated-peripherals` | panel, strictest mute, observer, refused options, the history of faults over restarts and storage errors |
 | `cargo test -p opendot-agent --features simulated-output` | shared state, messages, reports to several connections, amplitude, saturation, ramp and mute of the PCM |
 | `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, the three diagnostics, a disabled entry, a killed and restarted agent |
-| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run and while muted, a blue that comes too late, the hold after three faults, the diagnostics and that no client can change them, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, unverified polarity, refused live inputs |
+| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run and while muted, a blue that comes too late, the hold after three faults, the diagnostics and that no client can change them, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, also while the ring is held, a damaged history, a directory in use, unverified polarity, refused live inputs |
 
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
@@ -192,7 +221,18 @@ After the merge with the wake word, on 2026-12-19, x86-64 debug, without network
 
 Home Assistant Core, QEMU and the Arm builds were not run again after this merge.
 
-The times of 5 s, 10 min and 250 ms are tested in the unit tests on a virtual clock; `ha-peripherals-check.py` waits for the 5 s in real time and only sees that the third fault holds the ring longer.
+With the history of faults over a restart, the same day and the same setup:
+
+| Check | Result |
+|---|---|
+| `cargo test`, whole workspace with all features; `opendot-agent` default and with each feature | PASS |
+| `ha-peripherals-check.py`, both chips, both sources, agents killed with SIGKILL | PASS, 918 checks |
+| `ha-wake-latency-check.py --repeat 0`, both chips | PASS, 394 checks |
+| `cargo check` for aarch64 and armv7 musl | PASS, nothing was run there |
+
+`ha-core-output-check.py` got the new option but was not run with it. Five deliberate faults were each caught by the unit tests: a restored history that does not hold, a fault that is not saved, a failed write that does not hold the ring, a ring verified without a saved state, and a failed write that leaves the older record.
+
+The times of 5 s, 10 min and 250 ms are tested in the unit tests on a virtual clock, the 10 min also over restarts; `ha-peripherals-check.py` waits for the 5 s in real time and only sees that the third fault holds the ring longer, before and after a restart.
 
 Seven deliberate faults were each caught: frames sent before the blue, no check while nothing changes, a fault that ends a pending answer, 1 s instead of 5 s, a wake that stays on, no hold after three faults, and a ring tested while muted. No test caught the last one at first; the unit test now looks at the writes.
 

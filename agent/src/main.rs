@@ -3,6 +3,8 @@ mod api;
 mod console;
 #[cfg(feature = "simulated-peripherals")]
 mod diagnostics;
+#[cfg(feature = "simulated-peripherals")]
+mod history;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -17,6 +19,10 @@ mod voice_input;
 #[cfg(feature = "simulated-voice-input")]
 mod wake;
 
+#[cfg(feature = "simulated-peripherals")]
+use opendot_peripherals::health::Health;
+#[cfg(feature = "simulated-peripherals")]
+use std::time::Instant;
 use std::{
     env,
     ffi::OsString,
@@ -119,6 +125,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut options = Options::default();
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
+    #[cfg(feature = "simulated-peripherals")]
+    let mut ring_history = None;
     #[cfg(feature = "simulated-output")]
     let mut output = None;
     let mut args = args.iter();
@@ -145,6 +153,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                     panel::PROFILES
                 ))?);
             }
+            #[cfg(feature = "simulated-peripherals")]
+            "--ring-history" => ring_history = Some(PathBuf::from(value)),
             #[cfg(feature = "simulated-output")]
             "--output" if value == "simulated" => {
                 output = Some(Arc::new(output::Output::default()));
@@ -178,8 +188,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     #[cfg(feature = "simulated-peripherals")]
     let panel = match (peripherals, &voice) {
+        (None, _) if ring_history.is_some() => {
+            return Err("--ring-history needs --peripherals".into());
+        }
         (None, _) => None,
         (Some(profile), Some(((voice, _), source))) if panel::allows(source) => {
+            let directory = ring_history
+                .as_deref()
+                .ok_or("--peripherals needs --ring-history DIRECTORY")?;
+            let (store, history) = history::Store::open(directory)?;
             let output = output.clone().unwrap_or_default();
             let diagnostics = Arc::new(diagnostics::Diagnostics::default());
             config.diagnostics = Some(Arc::clone(&diagnostics));
@@ -188,6 +205,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                 Arc::clone(voice),
                 output,
                 diagnostics,
+                Health::restore(&history, Instant::now()),
+                store,
             )?)
         }
         (Some(_), _) => return Err("--peripherals needs a simulated --voice".into()),
@@ -345,6 +364,24 @@ mod tests {
                 "simulated-lp5036:20"
             ]),
             "--peripherals needs a simulated --voice"
+        );
+        let simulated = [
+            "--mac",
+            "02:00:00:00:00:01",
+            "--voice",
+            "synthetic",
+            "--peripherals",
+            "simulated-lp5036:20",
+        ];
+        assert_eq!(
+            refusal(&simulated),
+            "--peripherals needs --ring-history DIRECTORY"
+        );
+        let refused = refusal(&[&simulated[..], &["--ring-history", "/proc/self"]].concat());
+        assert!(refused.contains("--ring-history /proc/self"), "{refused}");
+        assert_eq!(
+            refusal(&["--mac", "02:00:00:00:00:01", "--ring-history", "/dev/shm"]),
+            "--ring-history needs --peripherals"
         );
     }
 }

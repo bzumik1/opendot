@@ -409,8 +409,9 @@ async def main():
             await start("simulated-ul9", options, numbers, samples, lambda bench: on_the_clock_of_the_host(bench, args.repeat))
         for chip in args.chip or CHIPS:
             say(f"== boundaries, {chip}")
-            panel = ["--peripherals", f"simulated-{chip}:20:set-is-muted"]
-            await start("simulated-ul9:stepped", [*options, *panel], numbers, samples, lambda bench: boundaries(bench, chip, args.only))
+            with tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm") as history:
+                panel = ["--peripherals", f"simulated-{chip}:20:set-is-muted", "--ring-history", history]
+                await start("simulated-ul9:stepped", [*options, *panel], numbers, samples, lambda bench: boundaries(bench, chip, args.only))
     finally:
         shutil.rmtree(directory)
 
