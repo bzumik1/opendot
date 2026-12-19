@@ -984,6 +984,12 @@ fn guarded_open(bus: &Bus, report: &mut Report) {
         );
         drop(holder);
         if fail {
+            let flag = fs::read_to_string(bus.dev.join("mute_gpio_fault")).expect("GPIO fault");
+            report.check(
+                &bus.name("gpio-fault-before-refresh"),
+                flag == "1\n",
+                format!("gpio_fault={}", flag.trim()),
+            );
             let input = bus.hold_input();
             pause(300);
             let p = bus.probe(8, 200, || {});

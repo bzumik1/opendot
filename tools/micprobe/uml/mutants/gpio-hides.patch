@@ -1,0 +1,12 @@
+A failed mute read returns a low level to gpio-keys.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -339,5 +339,5 @@
+ 			WRITE_ONCE(data->mute_gpio_fault, true);
+ #endif
+-		return ret;
++		return ret < 0 ? 0 : ret;
+ 	case AMZ_CPLD_GPIO_INT_STATUS:
+ 		return amzncpld_read_bit(data, regs->reg_interrupt_1, regs->mask_ext_int_l);

@@ -1,0 +1,12 @@
+A failed GPIO read leaves the mute flag clear.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -337,5 +337,5 @@
+ #ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
+ 		if (ret < 0)
+-			WRITE_ONCE(data->mute_gpio_fault, true);
++			WRITE_ONCE(data->mute_gpio_fault, false);
+ #endif
+ 		return ret;
