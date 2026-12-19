@@ -84,7 +84,14 @@ The first matching row wins.
 
 `cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
 
-On 2026-12-19 the tests except `cli` also passed as aarch64 and armv7 programs under QEMU. The `inputs` command ran against the real `gpio-keys` and evdev of 6.12.120 in User Mode Linux: an incomplete `gpio-keys` at `event0` was skipped, switch changes arrived, and unbinding the driver ended the command with an error. The LED, IIO and thermal drivers were not exercised.
+On 2026-12-19 all 43 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The four CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
+
+```sh
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 cargo test --locked -p opendot-peripherals --target aarch64-unknown-linux-musl
+CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER=qemu-arm cargo test --locked -p opendot-peripherals --target armv7-unknown-linux-musleabihf
+```
+
+The `inputs` command ran against the real `gpio-keys` and evdev of 6.12.120 in User Mode Linux: an incomplete `gpio-keys` at `event0` was skipped, switch changes arrived, and unbinding the driver ended the command with an error. The LED, IIO and thermal drivers were not exercised.
 
 ## Measurements still needed
 

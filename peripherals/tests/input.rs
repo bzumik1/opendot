@@ -350,7 +350,6 @@ fn volume_follows_the_buttons_within_its_range() {
     assert_eq!(Volume::new(101), None);
 }
 
-#[cfg(target_pointer_width = "64")]
 #[test]
 fn takes_the_parameters_of_the_usb_bench() {
     let sysfs = Sysfs::new();
@@ -368,7 +367,7 @@ fn takes_the_parameters_of_the_usb_bench() {
     }
     for (kind, value, codes) in [
         ("ev", "100023", vec![0, 1, 5, 20]),
-        ("key", "400 e000000000000 0", vec![113, 114, 115, 138]),
+        ("key", BENCH_KEYS, vec![113, 114, 115, 138]),
         ("sw", "4000", vec![14]),
         ("abs", "0", vec![]),
         ("ff", "0", vec![]),
@@ -378,7 +377,11 @@ fn takes_the_parameters_of_the_usb_bench() {
         ("snd", "0", vec![]),
     ] {
         sysfs.put(&format!("{device}/capabilities/{kind}"), value);
-        assert_eq!(input::parse_bitmap(value, 64), Some(codes), "{kind}");
+        assert_eq!(
+            input::parse_bitmap(value, usize::BITS as u16),
+            Some(codes),
+            "{kind}"
+        );
     }
     let info = input::discover(&sysfs.tree()).unwrap();
     assert_eq!(info, simulate::input_info());

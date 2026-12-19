@@ -9,11 +9,29 @@ use std::{
     time::SystemTime,
 };
 
+fn cli() -> Command {
+    let binary = env!("CARGO_BIN_EXE_opendot-peripherals");
+    let variable = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "aarch64") if cfg!(target_env = "musl") => {
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER"
+        }
+        ("linux", "arm") if cfg!(all(target_env = "musl", target_abi = "eabihf")) => {
+            "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER"
+        }
+        _ => return Command::new(binary),
+    };
+    let runner = std::env::var(variable).unwrap_or_default();
+    let mut args = runner.split_whitespace();
+    let Some(executable) = args.next() else {
+        return Command::new(binary);
+    };
+    let mut command = Command::new(executable);
+    command.args(args).arg(binary);
+    command
+}
+
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_opendot-peripherals"))
-        .args(args)
-        .output()
-        .unwrap()
+    cli().args(args).output().unwrap()
 }
 
 fn snapshot(dir: &Path, into: &mut BTreeMap<PathBuf, (String, SystemTime)>) {
@@ -114,7 +132,7 @@ fn a_closed_pipe_is_an_error_not_a_crash() {
         (&["simulate"], 2),
     ] {
         let closed = || Stdio::from(std::io::pipe().unwrap().1);
-        let status = Command::new(env!("CARGO_BIN_EXE_opendot-peripherals"))
+        let status = cli()
             .args(args)
             .stdout(closed())
             .stderr(closed())
