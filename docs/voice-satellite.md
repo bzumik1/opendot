@@ -116,7 +116,7 @@ Results on 2026-12-19 (Debian 12 container, Rust 1.100.0, Python 3.11.2, QEMU 7.
 
 | Where | aioesphomeapi | Result |
 |---|---|---|
-| `cargo test`, all 49 tests, 20 runs pinned to one CPU | none | no failure |
+| `cargo test`, all 49 tests of that time, 20 runs pinned to one CPU | none | no failure |
 | `tools/ha-voice-check.py`, x86-64 debug build | 46.35.1 and 46.30.0 | PASS |
 | the same, release `armv7-unknown-linux-musleabihf` under `qemu-arm` and `aarch64-unknown-linux-musl` under `qemu-aarch64` | 46.35.1 | PASS |
 | `tools/ha-api-check.py` (88 checks, voice off), all three builds | 46.35.1 | PASS |
@@ -138,7 +138,19 @@ The rules are checked first on made-up timelines. Two agents changed on purpose,
 
 `noise_session_reconnect_and_concurrency` was flaky up to commit 7681068: it opened four connections right after closing another one, while the server had not yet read that close and so rightly still counted the client. One of the four was then rejected as the fifth. The server is correct; the test now waits until the server's own slot count is zero, with a 5 s limit, instead of assuming or sleeping. The limit of four and the rejection of the fifth client are still checked. Pinned to one CPU, the old test failed in 191 of 200 runs and the new one in 0 of 500; unpinned, 15 of 200 and 0 of 500; with two more busy processes on the same CPU the new one failed in 0 of 200.
 
+That test could still miss a wrong limit. Its extra client sent nothing and only waited for the end of the connection, and a server that accepts a silent client closes it too, when the handshake deadline of 5 s passes. The client gave up after the same 5 s, so the result was a race. With `MAX_CLIENTS` set to five and one CPU it failed in 19 of 40 runs. `fifth_client_is_refused_until_a_slot_is_free` now decides it without timing: four clients hold their sessions behind a barrier, the fifth sends a valid Noise opening and must see the connection end without an answer, and after one client leaves, politely or abruptly, a new one gets its slot. The deadlines of the server are an hour there, so none of them can free a slot. `noise_session_reconnect_and_concurrency` uses the same refusal check. Pinned to one CPU, half of the runs with three more busy processes on it:
+
+| Server | New test failed | Reconnect test failed |
+|---|---|---|
+| correct | 0 of 200 | 0 of 200 |
+| limit of five | 100 of 100 | 60 of 60 |
+| limit of three | 20 of 20 | not run |
+| slot never released | 10 of 10 | not run |
+| slot released 350 ms late, which is allowed | 0 of 20 | not run |
+
 `tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
+
+`tools/ha-voice-check.py` of commit 4ea672d let messages of a finished run reach the next one and failed on one CPU in 22 of 24 runs. The fix was made for the voice input work (commit 4666f38) and is taken over here; it changes no condition or limit.
 
 ### Real Home Assistant Core
 
