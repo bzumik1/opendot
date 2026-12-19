@@ -1,0 +1,88 @@
+/dts-v1/;
+
+/ {
+	compatible = "opendot,cpldsim-board";
+	model = "OpenDot CPLD simulation";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	bus0: i2c@0 {
+		compatible = "opendot,cpldsim";
+		reg = <0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+
+		cpld0: cpld@8 {
+			compatible = "amzn,cpld45575";
+			reg = <0x08>;
+			interrupt-parent = <&bus0>;
+			interrupts = <0>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+	};
+
+	keys0 {
+		compatible = "gpio-keys";
+
+		button-1 {
+			debounce-interval = <50>;
+			label = "vol_up";
+			linux,input-type = <1>;
+			linux,code = <115>;
+			gpios = <&cpld0 1 1>;
+		};
+
+		button-4 {
+			debounce-interval = <50>;
+			label = "mute_state";
+			linux,input-type = <5>;
+			linux,code = <14>;
+			gpios = <&cpld0 4 1>;
+		};
+	};
+
+	bus1: i2c@1 {
+		compatible = "opendot,cpldsim";
+		reg = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+
+		cpld1: cpld@8 {
+			compatible = "amzn,cpld45165";
+			reg = <0x08>;
+			interrupt-parent = <&bus1>;
+			interrupts = <0>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+	};
+
+	keys1 {
+		compatible = "gpio-keys";
+
+		button-1 {
+			debounce-interval = <50>;
+			label = "vol_up";
+			linux,input-type = <1>;
+			linux,code = <115>;
+			gpios = <&cpld1 1 1>;
+		};
+
+		button-4 {
+			debounce-interval = <50>;
+			label = "mute_state";
+			linux,input-type = <5>;
+			linux,code = <14>;
+			gpios = <&cpld1 4 1>;
+		};
+	};
+};

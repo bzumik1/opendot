@@ -1,0 +1,15 @@
+The diagnostic waits for the window instead of returning EBUSY.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -777,8 +777,7 @@
+ 	u64 begin, end, seq;
+ 	int raw;
+ 
+-	if (!mutex_trylock(&data->irq_window_lock))
+-		return -EBUSY;
++	mutex_lock(&data->irq_window_lock);
+ 
+ 	seq = ++data->mute_diag_seq;
+ 	begin = ktime_get_ns();

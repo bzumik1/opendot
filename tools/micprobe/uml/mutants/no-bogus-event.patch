@@ -1,0 +1,13 @@
+The driver no longer raises a mute event when the interrupt status is empty.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -572,7 +572,6 @@
+ 		 * event. A lost mute-state change misreports privacy state, so
+ 		 * always raise it; consumers re-read the state on each event.
+ 		 */
+-		pending = regs->mask_mute_state_delta;
+ 		goto rising_edge;
+ 	}
+ 

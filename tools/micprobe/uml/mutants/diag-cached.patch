@@ -1,0 +1,24 @@
+The diagnostic returns the first level it read forever.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -775,6 +775,7 @@
+ 	struct amzncpld_data *data = dev_get_drvdata(dev);
+ 	const struct amzncpld_regs *regs = data->regs;
+ 	u64 begin, end, seq;
++	static int cached = -1;
+ 	int raw;
+ 
+ 	if (!mutex_trylock(&data->irq_window_lock))
+@@ -783,6 +784,10 @@
+ 	seq = ++data->mute_diag_seq;
+ 	begin = ktime_get_ns();
+ 	raw = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++	if (cached < 0)
++		cached = raw;
++	if (raw >= 0)
++		raw = cached;
+ 	end = ktime_get_ns();
+ 	mutex_unlock(&data->irq_window_lock);
+ 

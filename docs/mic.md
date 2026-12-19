@@ -341,15 +341,38 @@ The command exits 4 on any fault, mismatch or pulse, and when nothing agreed; `b
 Checked by hand, not in CI:
 
 - `gpio-amzncpld.o` compiles for arm64 with the image's kernel configuration and `W=1` without warnings: unpatched, with the option off and with it on. The code of the first two is identical.
-- A User Mode Linux build of the same 6.12.120 tree ran the patched driver, `gpio-keys`, evdev and the real `micprobe` against a simulated CPLD on a simulated I2C bus, for both models, with lock checking on. The simulator and three small changes that let it build (interrupt numbers, `OF_GPIO` without `HAS_IOMEM`, `IRQ_SIM`) are not in the repository.
+- `tools/micprobe/uml/` runs the patched driver, `gpio-keys`, evdev and the real `micprobe` in User Mode Linux built from the same 6.12.120 tree, against a simulated CPLD on a simulated I2C bus, for both models, with lock checking on. What it shows and where it stops is in "The driver against a simulated CPLD" below.
 - In it, each read of `mute_diag` made exactly one read of `0xF1`. No process reading it or the input caused a register write. With 40 interrupts during about 500 reads, none fell into the status-and-clear window and 11 got `EBUSY`.
 - A level change without an interrupt became a `mismatch` after 1 s and agreed again after the next interrupt. A pulse without an interrupt stayed `pulse-not-excluded`. `ENXIO`, `ETIMEDOUT` and `EIO` reached the output, a 30 ms transfer was `too-slow`, the wrong input was refused, an unprivileged reader was refused, and an open file returned `ENODEV` after an unbind.
 
 That proves the software against a model written from the driver, not the CPLD's behaviour, the MediaTek I2C controller or real timing.
 
+### The driver against a simulated CPLD
+
+`tools/micprobe/uml/run.sh all` builds the tree Buildroot builds (echo64's patches, then `buildroot/patches/linux/`) for User Mode Linux, boots it and runs a guest that presses the simulated switch. It takes about two minutes after the first build, uses one CPU at `nice 19`, and runs in its own network namespace with no host device or file system. How to run it and what each file does is in `tools/micprobe/uml/README.md`; the output of the last run is `tools/micprobe/uml/evidence.txt`.
+
+The simulator sorts every transfer by the kernel function that asked for it (the diagnostic, the driver's interrupt work and probe, `gpio-keys`, anything else), so the driver's own writes cannot hide a write by the diagnostic, and an unknown caller fails the run.
+
+| Question | What the run shows, for both models |
+| --- | --- |
+| Does reading write? | One read is one transfer. Thousands of reads, errors and races included, made no write, and quiet reads left every register as it was; every write came from the driver's interrupt clear, two per window |
+| A read while the driver clears the interrupt | `EBUSY` after no transfer, at each of three places in the window (after the status read, after the clear bit is set, after it is read back). A driver that comes during a read waits for it. `EBUSY` also goes to a second reader, with no window open |
+| What the lock does not cover | `gpio_get`: opening the input reads the mute register inside the window. An `EBUSY` from the bus itself looks the same as the one from the lock |
+| A lost edge | With no interrupt, or with a failed read in `gpio-keys`, the next direct reads differ from evdev until the next interrupt, and `micprobe` ends with code 4 |
+| I2C errors 5, 6, 110, 121 | Passed on after one transfer, nothing repeated, and the next read works |
+| A failed transfer inside the window | Each of the five: the press is lost, seen as a mismatch. After the 4th or 5th the clear bit stays at 1, see below |
+| A short pulse between two reads | Not seen, with or without an interrupt, when it is shorter than the debounce; `absence_of_pulses=not-proven` is all `micprobe` says |
+| Opening evdev | With no other holder the open makes `gpio-keys` read the line again and repairs the lost state, so `micprobe` as the only reader finds nothing wrong. With a holder the loss stays visible |
+
+**The clear bit left at 1.** The driver sets bit 0 of the control register and then clears it; if the 4th or 5th transfer fails, it stays set. `micprobe` cannot see the bit: at rest the line and evdev agree and the run ends with 0. Whether it shows later depends on what the real CPLD does with the bit set, which no source says. The test runs both guesses: if interrupts still come, the next press clears the bit and nothing is ever noticed; if they are masked, the next press is lost and `micprobe` reports the mismatch. The only certain sign is the driver's error line in the kernel log.
+
+**Is the test sensitive?** Eight changed drivers must each fail named checks: one that writes, one that wakes the driver's work, one that returns an old level, one that hides errors, one that waits where it should give `EBUSY`, one without the lock, one that writes in `gpio_get`, and one without the driver's bogus event. The run fails if any of them passes.
+
+**What it does not prove.** The CPLD model was written from the driver, so a wrong idea in the driver about the hardware is also in the model. Time is simulated, there is one CPU and no preemption, the interrupt is a simulated edge, and the architecture is x86_64.
+
 ### CI
 
-`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself or `.cargo/config.toml` change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run). Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, and a check that the binary is a static aarch64 ELF.
+`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself, `.cargo/config.toml`, `buildroot/patches/linux/` or echo64's GPIO driver change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run), then `uml/check.sh`: lints of the simulated-CPLD test, and that the driver patches and the mutants still apply. The User Mode Linux run itself is not in CI. Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, and a check that the binary is a static aarch64 ELF.
 
 ## Proposed tests, not implemented
 
