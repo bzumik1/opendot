@@ -1,0 +1,48 @@
+Subject: [PATCH] um: build the amzncpld driver against a simulated CPLD
+
+Test only, applied by tools/micprobe/uml/run.sh and never by Buildroot.
+User Mode Linux has no spare interrupt numbers for irq_sim and the CPLD, and
+no HAS_IOMEM, which OF_GPIO asks for although the driver needs no mapped
+registers.
+
+---
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -29,7 +29,6 @@
+ config OF_GPIO
+ 	def_bool y
+ 	depends on OF
+-	depends on HAS_IOMEM
+ 
+ config GPIO_ACPI
+ 	def_bool y
+@@ -1949,3 +1948,11 @@
+ 	  delaying the driver while that reads and clears the interrupt status.
+ 
+ 	  For bench measurements only. If unsure, say N.
++
++config GPIO_CPLDSIM
++	bool "Simulated Amazon CPLD on a simulated I2C bus"
++	depends on UML && OF && I2C
++	select IRQ_SIM
++	select STACKTRACE
++	help
++	  Test-only I2C adapter with a model of the CPLD behind GPIO_AMZNCPLD.
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -206,3 +206,4 @@
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
+ 
+ obj-$(CONFIG_GPIO_AMZNCPLD) += gpio-amzncpld.o
++obj-$(CONFIG_GPIO_CPLDSIM)		+= cpldsim.o
+--- a/arch/um/include/asm/irq.h
++++ b/arch/um/include/asm/irq.h
+@@ -32,7 +32,7 @@
+ #ifdef CONFIG_PCI_MSI
+ #define NR_IRQS			(UM_LAST_SIGNAL_IRQ + 64)
+ #else
+-#define NR_IRQS			UM_LAST_SIGNAL_IRQ
++#define NR_IRQS			(UM_LAST_SIGNAL_IRQ + 64)
+ #endif /* CONFIG_PCI_MSI */
+ 
+ #include <asm-generic/irq.h>

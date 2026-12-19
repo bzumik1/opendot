@@ -1,0 +1,13 @@
+The diagnostic writes the mute register back after reading it.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -783,6 +783,7 @@
+ 	seq = ++data->mute_diag_seq;
+ 	begin = ktime_get_ns();
+ 	raw = amzncpld_read_bit(data, regs->reg_mute_l, regs->mask_mute_state_l);
++	i2c_smbus_write_byte_data(data->client, regs->reg_mute_l, raw ? regs->mask_mute_state_l : 0);
+ 	end = ktime_get_ns();
+ 	mutex_unlock(&data->irq_window_lock);
+ 

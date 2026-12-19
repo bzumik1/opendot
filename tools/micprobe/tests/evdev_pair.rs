@@ -1,8 +1,10 @@
 mod common;
 
 use common::open_at;
+use micprobe::cpld_sysfs::EventNode;
 use micprobe::evdev::{
-    CLOCK_MONOTONIC, EvdevPair, EvdevPairOpener, Node, O_NONBLOCK, Syscalls, request_bytes,
+    BoundPairOpener, CLOCK_MONOTONIC, EvdevPair, EvdevPairOpener, Node, O_NONBLOCK, Syscalls,
+    request_bytes,
 };
 use micprobe::frame::{FULL_SCALE, Layout, Sku};
 use micprobe::mute::{Closed, Event, Evidence, MuteReading, Policy};
@@ -10,7 +12,7 @@ use micprobe::mute_events::{EVENT_BYTES, EVIOCSCLOCKID, InputEvent, MuteEvents, 
 use micprobe::mute_sensor::{Opener, Polarity, ReadingQueue, Status};
 use micprobe::split::Pipeline;
 use micprobe::timeline::{Anchor, TimedReading};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroU32;
@@ -536,6 +538,82 @@ fn another_input_after_a_reopen_is_never_trusted() {
     }
 }
 
+fn bound<F: FnMut() -> io::Result<()>>(sim: &Sim, check: F) -> MuteEvents<BoundPairOpener<Sim, F>> {
+    let opener = BoundPairOpener {
+        pair: sim.opener(),
+        input: EventNode {
+            major: 13,
+            minor: 65,
+        },
+        bound: check,
+    };
+    MuteEvents::new(opener, Polarity::Unverified)
+}
+
+const NODE_65: Input = Input {
+    rdev: 0x0d41,
+    ..GPIO_KEYS
+};
+const NODE_66: Input = Input {
+    rdev: 0x0d42,
+    ..GPIO_KEYS
+};
+
+#[test]
+fn another_node_with_the_same_identity_is_refused_by_the_direct_diagnostic() {
+    let refused = Status::OpenFailed(io::ErrorKind::InvalidData);
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_65];
+    let mut s = bound(&sim, || Ok(()));
+    let mut poll = || s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(poll().status, Status::Verifying);
+    assert_eq!(poll().status, Status::PolarityUnverified);
+    sim.edit().unplug();
+    assert!(matches!(poll().status, Status::QueryFailed(_)));
+    sim.edit().inputs = vec![NODE_66];
+    for _ in 0..3 {
+        let p = poll();
+        assert_eq!((p.status, p.raw), (refused, None));
+        assert_eq!(sim.get().live(), 0, "both descriptors are closed");
+    }
+    sim.edit().inputs = vec![NODE_65];
+    assert_eq!(poll().status, Status::Verifying);
+
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_66];
+    let mut s = bound(&sim, || Ok(()));
+    let first = s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(first.status, refused, "also at the first open");
+}
+
+#[test]
+fn the_binding_to_the_cpld_is_checked_with_both_descriptors_open_at_every_open() {
+    let sim = Sim::new(CLEAN);
+    sim.edit().inputs = vec![NODE_65];
+    let wired = Cell::new(true);
+    let checks = RefCell::new(Vec::new());
+    let mut s = bound(&sim, || {
+        checks.borrow_mut().push(sim.get().live());
+        match wired.get() {
+            true => Ok(()),
+            false => Err(io::ErrorKind::InvalidData.into()),
+        }
+    });
+    let mut poll = || s.poll(|| sim.monotonic_ns().unwrap());
+    assert_eq!(poll().status, Status::Verifying);
+    poll();
+    assert_eq!(*checks.borrow(), [2]);
+    sim.edit().unplug();
+    poll();
+    wired.set(false);
+    let p = poll();
+    assert_eq!(p.status, Status::OpenFailed(io::ErrorKind::InvalidData));
+    assert_eq!(p.raw, None);
+    wired.set(true);
+    assert_eq!(poll().status, Status::Verifying);
+    assert_eq!(*checks.borrow(), [2, 2, 2]);
+}
+
 #[test]
 fn two_descriptors_of_different_inputs_are_refused() {
     let sim = Sim::new(CLEAN);
@@ -693,7 +771,7 @@ impl Trial {
                 pipe.observe(r);
             }
             for r in confirmations {
-                pipe.confirm_hardware(r);
+                pipe.confirm_simulated(r);
             }
             let channel: Vec<i32> = (first..first + BLOCK)
                 .map(|i| match (self.loud, self.muted(i)) {
@@ -841,8 +919,8 @@ fn limit_a_lost_transfer_hides_the_whole_press_from_the_cache() {
     }
 }
 
-fn live(bound_ms: u32) -> Policy {
-    Policy::live(
+fn simulated(bound_ms: u32) -> Policy {
+    Policy::simulated(
         96_000,
         Evidence {
             polarity: Polarity::SetMeansMuted,
@@ -852,13 +930,13 @@ fn live(bound_ms: u32) -> Policy {
 }
 
 #[test]
-fn the_live_profile_closes_when_the_hardware_disagrees_with_a_lost_event() {
+fn the_live_rules_close_when_the_hardware_disagrees_with_a_lost_event() {
     for cpld in [true, false] {
         let trial = Trial {
             hardware: true,
             lose_cpld_status: cpld,
             lose_line_read: !cpld,
-            ..Trial::new(live(110), CLEAN)
+            ..Trial::new(simulated(110), CLEAN)
         };
         let o = trial.run();
         assert!(o.before > 100 * FRAMES_PER_MS && o.after > 100 * FRAMES_PER_MS);
@@ -872,16 +950,16 @@ fn the_live_profile_closes_when_the_hardware_disagrees_with_a_lost_event() {
 }
 
 #[test]
-fn the_live_profile_stays_closed_without_proof_and_closes_when_it_stops() {
+fn the_live_rules_stay_closed_without_proof_and_close_when_it_stops() {
     let none = Trial {
         hardware: true,
-        ..Trial::new(Policy::live(96_000, Evidence::NONE), CLEAN)
+        ..Trial::new(Policy::simulated(96_000, Evidence::NONE), CLEAN)
     }
     .run();
     assert!(none.wide.iter().all(|&v| v == 0.0));
     assert_eq!(none.state, Some(Closed::Unproven));
 
-    let cache_only = Trial::new(live(110), CLEAN).run();
+    let cache_only = Trial::new(simulated(110), CLEAN).run();
     assert!(cache_only.wide.iter().all(|&v| v == 0.0));
     assert_eq!(cache_only.state, Some(Closed::HardwareUnconfirmed));
 
@@ -889,7 +967,7 @@ fn the_live_profile_stays_closed_without_proof_and_closes_when_it_stops() {
         hardware: true,
         hardware_until_ms: PRESS_MS - 10,
         lose_cpld_status: true,
-        ..Trial::new(live(110), CLEAN)
+        ..Trial::new(simulated(110), CLEAN)
     }
     .run();
     assert!(stops.open_at_press && stops.before > 0);
