@@ -2,14 +2,17 @@
 set -eu
 
 usage() {
-	echo "usage: $0 UBOOT_TOOLS_DIR KEY_DIR KEY_NAME IN.itb OUT.itb" >&2
+	echo "usage: $0 [--profile cannoli-612 --image IMAGE --dtb DTB] UBOOT_TOOLS_DIR KEY_DIR KEY_NAME IN.itb OUT.itb" >&2
 	echo "UBOOT_TOOLS_DIR holds mkimage, fit_check_sign and fdt_add_pubkey of U-Boot $UBOOT_VERSION." >&2
+	echo "--profile also holds the FIT to the production profile, with the kernel IMAGE and DTB it must carry;" >&2
+	echo "a key named opendot-release-* signs nothing without it." >&2
 	echo "PASS_FILE names a file with the key's passphrase; without it openssl asks." >&2
 	exit 2
 }
 
 UBOOT_VERSION=2026.10
 FIT_ALGO=sha256,rsa4096
+MAX_BOOT_A_BYTES=12697600
 OPENSSL=${OPENSSL:-openssl}
 
 fail() {
@@ -17,6 +20,25 @@ fail() {
 	exit 1
 }
 
+repo=$(cd "$(dirname "$0")/.." && pwd)
+profile=
+profile_image=
+profile_dtb=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--profile | --image | --dtb)
+		[ $# -ge 2 ] && [ -n "$2" ] || usage
+		case $1 in
+		--profile) profile=$2 ;;
+		--image) profile_image=$2 ;;
+		--dtb) profile_dtb=$2 ;;
+		esac
+		shift 2
+		;;
+	-*) usage ;;
+	*) break ;;
+	esac
+done
 [ $# -eq 5 ] || usage
 tools=$1
 keydir=$2
@@ -27,6 +49,18 @@ out=$5
 case $name in
 '' | *[!A-Za-z0-9_-]*) fail "KEY_NAME must match [A-Za-z0-9_-]+" ;;
 esac
+case $profile in
+'')
+	[ -z "$profile_image$profile_dtb" ] || fail "--image and --dtb need --profile"
+	case $name in
+	opendot-release-*) fail "the release key $name signs only with --profile" ;;
+	esac
+	;;
+cannoli-612)
+	[ -n "$profile_image" ] && [ -n "$profile_dtb" ] || fail "--profile $profile needs --image and --dtb"
+	;;
+*) fail "unknown profile '$profile'" ;;
+esac
 for t in mkimage fit_check_sign fdt_add_pubkey; do
 	[ -x "$tools/$t" ] || fail "$tools/$t is not executable"
 done
@@ -35,11 +69,23 @@ version=$("$tools/mkimage" -V)
 [ -f "$keydir/$name.key" ] || fail "$keydir/$name.key is not a file"
 [ -f "$keydir/$name.crt" ] || fail "$keydir/$name.crt is not a file"
 [ -f "$in" ] || fail "$in is not a file"
-[ ! -e "$out" ] || fail "$out exists, not overwriting"
+[ ! -e "$out" ] && [ ! -L "$out" ] || fail "$out exists, not overwriting"
+outdir=$(dirname "$out")
+[ -d "$outdir" ] && [ -w "$outdir" ] || fail "$outdir is not a writable directory"
 
 umask 077
+tmp=
+stage=
+cleanup() {
+	[ -z "$tmp" ] || rm -rf "$tmp"
+	[ -z "$stage" ] || rm -f "$stage"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sign-fit.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT INT TERM
 mkdir "$tmp/keys"
 "$OPENSSL" pkey -in "$keydir/$name.key" ${PASS_FILE:+-passin "file:$PASS_FILE"} -out "$tmp/keys/$name.key"
 "$OPENSSL" pkey -in "$tmp/keys/$name.key" -noout -text | head -1 | grep -q '(4096 bit' ||
@@ -50,6 +96,11 @@ cp "$keydir/$name.crt" "$tmp/keys/$name.crt"
 
 fit=$tmp/fit.itb
 cp "$in" "$fit"
+chmod 0600 "$fit"
+in_report="$(sha256sum <"$fit" | cut -d' ' -f1)  $(wc -c <"$fit" | tr -d ' ') B"
+if [ -n "$profile" ]; then
+	"$repo/tools/check-cannoli-fit.sh" "$fit" "$profile_image" "$profile_dtb" || fail "$in does not fit the profile $profile"
+fi
 timestamp=$(fdtget -t u "$fit" / timestamp) || fail "$in has no /timestamp"
 configs=$(fdtget -l "$fit" /configurations) || fail "$in has no /configurations"
 [ -n "$configs" ] || fail "$in has no configuration"
@@ -108,6 +159,9 @@ SOURCE_DATE_EPOCH=$timestamp "$tools/mkimage" -F -k "$tmp/keys" "$fit" >"$tmp/mk
 	fail "mkimage could not sign $in"
 }
 rm -f "$tmp/keys/$name.key"
+bytes=$(wc -c <"$fit" | tr -d ' ')
+[ "$bytes" -le "$MAX_BOOT_A_BYTES" ] ||
+	fail "the signed FIT is $bytes B, over the $MAX_BOOT_A_BYTES B the vendor loader reads from boot_a; $out is not written"
 
 printf '/dts-v1/;\n/ {\n};\n' | dtc -q -I dts -O dtb -p 4096 -o "$tmp/key.dtb" -
 "$tools/fdt_add_pubkey" -a "$FIT_ALGO" -k "$tmp/keys" -n "$name" -r conf "$tmp/key.dtb"
@@ -120,7 +174,22 @@ for conf in $configs; do
 		fail "configuration $conf: no $FIT_ALGO:$name signature check in fit_check_sign's output"
 done
 
-cp "$fit" "$out"
+if [ -n "$profile" ]; then
+	"$repo/tools/check-cannoli-fit.sh" --signed "$name" "$fit" "$profile_image" "$profile_dtb" ||
+		fail "the signed FIT does not fit the profile $profile"
+fi
+out_report="$(sha256sum <"$fit" | cut -d' ' -f1)  $bytes B"
+
+stage=$(mktemp "$outdir/.sign-fit.XXXXXX") || fail "cannot write to $outdir"
+cp "$fit" "$stage" || fail "cannot write the signed FIT to $outdir"
+sync "$stage" || fail "cannot sync the signed FIT"
+cmp -s "$fit" "$stage" || fail "the copy in $outdir differs from the signed FIT"
+ln -T "$stage" "$out" || fail "cannot publish $out; nothing is overwritten"
+rm -f "$stage"
+stage=
+sync "$outdir" || fail "$out is complete, but $outdir could not be synced"
+
 echo "signed $(echo $configs | wc -w | tr -d ' ') configurations with $name ($FIT_ALGO), timestamp $timestamp"
-echo "in  $(sha256sum "$in" | cut -d' ' -f1)  $(wc -c <"$in" | tr -d ' ') B"
-echo "out $(sha256sum "$out" | cut -d' ' -f1)  $(wc -c <"$out" | tr -d ' ') B"
+echo "profile ${profile:-none: configuration names, default, kernel and DTB are not checked}"
+echo "in  $in_report"
+echo "out $out_report"

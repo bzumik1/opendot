@@ -4,7 +4,7 @@ set -eu
 usage() {
 	echo "usage: $0 OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR" >&2
 	echo "OUT_DIR and KEY_DIR/KEY_NAME are those of a finished tools/test-fit-signatures.sh run with a throwaway key;" >&2
-	echo "INPUTS_DIR holds the opendot-cannoli artifacts of PRs #9, #14 and #22 as pr9/, pr14/ and pr22/." >&2
+	echo "INPUTS_DIR is made by tools/linux-fit-inputs.sh fetch; nothing here needs the network." >&2
 	echo "PYTHON names a python3 with pylibfdt, for the FIT checker of PR #9; without pylibfdt those checks fail." >&2
 	echo "docs/fit-signatures.md, section 6.1, says where the inputs come from." >&2
 	exit 2
@@ -24,7 +24,6 @@ sb=$out/fit-test/sandbox
 sb_prod=$out/fit-test/sandbox-prod.dtb
 cannoli=$repo/bootloader/u-boot/src/board/opendot/cannoli/cannoli.c
 ALGO=sha256,rsa4096
-PACKAGING=b5a6c709caf2dcee6bd4cb65a33048623afe14a3
 EPOCH=1781643700
 DEFAULT="cannoli-pvt-aluminum"
 CONFIGS="conf-1
@@ -98,36 +97,20 @@ trap 'rm -rf "$keys"' EXIT INT TERM
 
 echo "# origin of the inputs"
 
-pinned() {
-	[ -f "$2" ] || fail "$2 is missing"
-	[ "$(sha "$2")" = "$1" ] || fail "$2 has SHA-256 $(sha "$2"), not the pinned $1"
-}
-pinned 10f9066864381209878b6219d2a71f1501682a7b74e0e1f22d79def2c5e48326 "$inputs/pr9/$IMAGE"
-pinned 60bde479ff52892aa3c961eb74e905e9e89a875f3100da975e224c84e68002e3 "$inputs/pr9/$DTB"
-pinned e6850cc5e65b84e55ce301de68a5aa3cea2db92d053eaaf66fb8f6cd60fece28 "$inputs/pr9/$FIT"
-pinned 2eb566c14f820da5af808a0933bfbb0f6b77d88f6cd23300cb90b040ee8ea9fb "$inputs/pr14/$IMAGE"
-pinned 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1 "$inputs/pr14/$DTB"
-pinned 9e5c6cf3a06b5dcc62f0482c169a2570f2e5850997d562665779661b91c402d0 "$inputs/pr22/$IMAGE"
-pinned 5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1 "$inputs/pr22/$DTB"
-ok "the CI artifacts of #9, #14 and #22 have the pinned SHA-256"
+"$repo/tools/linux-fit-inputs.sh" verify "$inputs" >"$t/inputs.log" 2>&1 || fail "$(cat "$t/inputs.log")"
+ok "the CI artifacts of #9, #14 and #22 and the packaging of #9 have the pinned SHA-256"
 
 pack=$t/packaging
-mkdir -p "$pack/tools" "$pack/buildroot/board/cannoli"
-for f in tools/build-fit.sh tools/check_boot_a.py tools/test_check_boot_a.py buildroot/board/cannoli/cannoli-612.its; do
-	git -C "$repo" show "$PACKAGING:$f" >"$pack/$f" 2>"$t/git.log" ||
-		fail "no $f at $PACKAGING; git fetch origin pull/9/head: $(cat "$t/git.log")"
-done
-pinned 34e6c9f74937ff1059ae961372d06ef3c6923164f3aabee411cbc0d612649b2c "$pack/tools/build-fit.sh"
-pinned 517f47914b954478974345199e84ec63d9abc2c6e6b5d0311d111ecd91c18553 "$pack/buildroot/board/cannoli/cannoli-612.its"
-ok "the packaging of #9 at $PACKAGING has the pinned SHA-256"
+cp -R "$inputs/packaging" "$pack"
+chmod -R u+w "$pack"
 
 pack_fit() {
 	SOURCE_DATE_EPOCH=$EPOCH PATH="$tools:$PATH" sh "$pack/tools/build-fit.sh" "$1" >"$1.log" 2>&1
 }
 stage() {
 	mkdir "$t/$1"
-	cp "$2" "$t/$1/$IMAGE"
-	cp "$3" "$t/$1/$DTB"
+	cat "$2" >"$t/$1/$IMAGE"
+	cat "$3" >"$t/$1/$DTB"
 	pack_fit "$t/$1" || fail "build-fit.sh $1 failed: $(cat "$t/$1.log")"
 }
 stage repack9 "$inputs/pr9/$IMAGE" "$inputs/pr9/$DTB"
@@ -137,12 +120,13 @@ stage main "$inputs/pr22/$IMAGE" "$inputs/pr22/$DTB"
 unsigned=$t/main/$FIT
 
 sign() {
-	"$repo/tools/sign-fit.sh" "$tools" "$1" "$name" "$2" "$3" >"$3.log" 2>&1 || fail "sign-fit.sh $3 failed: $(cat "$3.log")"
+	"$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$4/$IMAGE" --dtb "$4/$DTB" \
+		"$tools" "$1" "$name" "$2" "$3" >"$3.log" 2>&1 || fail "sign-fit.sh $3 failed: $(cat "$3.log")"
 }
 signed=$t/signed.itb
-sign "$keydir" "$unsigned" "$signed"
-sign "$keys/foreign" "$unsigned" "$t/foreign.itb"
-sign "$keydir" "$inputs/pr9/$FIT" "$t/signed9.itb"
+sign "$keydir" "$unsigned" "$signed" "$inputs/pr22"
+sign "$keys/foreign" "$unsigned" "$t/foreign.itb" "$inputs/pr22"
+sign "$keydir" "$inputs/pr9/$FIT" "$t/signed9.itb" "$inputs/pr9"
 for f in "$unsigned" "$signed" "$t/signed9.itb"; do
 	echo "# $(sha "$f")  $(size "$f") B  ${f#"$t"/}"
 done
@@ -159,6 +143,20 @@ if cmp -s "$t/kernel.out" "$inputs/pr22/$IMAGE" && cmp -s "$t/fdt.out" "$inputs/
 else
 	not_ok "dumpimage takes out the Image and the DTB of #22 unchanged"
 fi
+
+for f in "$signed pr22" "$t/signed9.itb pr9"; do
+	set -- $f
+	if "$repo/tools/check-cannoli-fit.sh" --signed "$name" "$1" "$inputs/$2/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
+		ok "check-cannoli-fit.sh accepts ${1##*/} with the Image and the DTB of $2"
+	else
+		not_ok "check-cannoli-fit.sh accepts ${1##*/} with the Image and the DTB of $2" "$(cat "$t/check-cannoli-fit.log")"
+	fi
+	if "$repo/tools/check-cannoli-fit.sh" --signed "$name" "$1" "$inputs/pr14/$IMAGE" "$inputs/$2/$DTB" >"$t/check-cannoli-fit.log" 2>&1; then
+		not_ok "check-cannoli-fit.sh refuses ${1##*/} with the Image of pr14"
+	else
+		ok "check-cannoli-fit.sh refuses ${1##*/} with the Image of pr14"
+	fi
+done
 
 if "$PYTHON" -c 'import libfdt' 2>/dev/null; then
 	for f in "main $unsigned pr22" "pr9-ci $inputs/pr9/$FIT pr9"; do
@@ -403,15 +401,22 @@ else
 	not_ok "synthetic: 4 B more are refused and nothing is published" "$(cat "$t/synthetic-over.log")"
 fi
 if [ -f "$t/synthetic-max/$FIT" ]; then
-	sign "$keydir" "$t/synthetic-max/$FIT" "$t/synthetic-max-signed.itb"
-	echo "# note: sign-fit.sh checks no size: the synthetic FIT of $limit B is $(size "$t/synthetic-max-signed.itb") B once signed"
+	over=$((limit + $(size "$signed") - $(size "$unsigned")))
+	if "$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$t/synthetic-max/$IMAGE" --dtb "$t/synthetic-max/$DTB" \
+		"$tools" "$keydir" "$name" "$t/synthetic-max/$FIT" "$t/synthetic-max-signed.itb" >"$t/synthetic-max-sign.log" 2>&1 ||
+		[ -e "$t/synthetic-max-signed.itb" ] ||
+		! grep -q "the signed FIT is $over B, over the $limit B" "$t/synthetic-max-sign.log"; then
+		not_ok "synthetic: sign-fit.sh refuses the FIT of $limit B, which is $over B once signed" "$(cat "$t/synthetic-max-sign.log")"
+	else
+		ok "synthetic: sign-fit.sh refuses the FIT of $limit B, which is $over B once signed"
+	fi
 fi
 
 echo "# reproducibility"
 
 stage again "$inputs/pr22/$IMAGE" "$inputs/pr22/$DTB"
 is "packing again gives identical bytes" "$(sha "$unsigned")" "$(sha "$t/again/$FIT")"
-sign "$keydir" "$t/again/$FIT" "$t/signed-again.itb"
+sign "$keydir" "$t/again/$FIT" "$t/signed-again.itb" "$inputs/pr22"
 is "signing again gives identical bytes" "$(sha "$signed")" "$(sha "$t/signed-again.itb")"
 for f in "$unsigned" "$signed"; do
 	cp "$f" "$t/one.itb"

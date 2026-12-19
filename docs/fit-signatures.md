@@ -74,14 +74,67 @@ tools/build-bootloader.sh out/bootloader
 Sign the unsigned FIT of #9 (`cannoli-612-unsigned.itb`) with the tools built from the pinned U-Boot, inside the pinned build container, so mkimage is exactly `v2026.10`:
 
 ```
-tools/sign-fit.sh out/bootloader/work/main-a/tools KEY_DIR opendot-release-1 cannoli-612-unsigned.itb cannoli-612.itb
+tools/sign-fit.sh --profile cannoli-612 --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb \
+  out/bootloader/work/main-a/tools KEY_DIR opendot-release-1 cannoli-612-unsigned.itb cannoli-612.itb
 ```
+
+- `--profile cannoli-612` also holds the FIT to the production profile ([section 3.1](#31-the-production-profile-cannoli-612)), before and after signing. `--image` and `--dtb` name the kernel and DTB it must carry. Without the profile the script signs any FIT that passes the rules below, as the tests need, and says so in its output. A key named `opendot-release-*` signs only with the profile. That rule goes by the name, so it stops a mistake, not someone who renames the key.
 
 - It decrypts the key into a private temporary directory (`umask 077`, removed on exit; mkimage cannot read an encrypted key itself, since it passes the key path as the passphrase), reads the passphrase from `PASS_FILE` or asks.
 - It refuses an output that exists, a FIT that is already signed, a configuration name with `@` (U-Boot refuses them), a configuration without a kernel or with any property other than `description`, `kernel`, `fdt`, `ramdisk` and `loadables`, an image without a SHA-256 hash, a key that is not RSA-4096 and a key that does not match its certificate.
 - It adds `signature-1` (`sha256,rsa4096`, `key-name-hint`, `sign-images` = the configuration's image properties) to every configuration, so every configuration verifies with `fit_check_sign` (all 15 in #9's FIT), although at boot E9 and `bootm` check only the `default` one; then `mkimage -F -k` signs.
 - The signature timestamp is the FIT's own `/timestamp` (from `SOURCE_DATE_EPOCH` when #9 built it), and PKCS#1 v1.5 is deterministic, so the same FIT and key always give the same bytes.
+- **Size.** In every mode the signed file itself must be at most 12,697,600 B, the most the stock 8349 loader reads from `boot_a` (#9, `docs/boot-a-check.md`). Signing adds about 17 KB, so `build-fit.sh`'s check of the unsigned file is not enough. The size is measured on the private copy right after `mkimage`, before any output exists.
+- **Input.** It is only read: the script signs a private copy. The `in` line of the report is the SHA-256 of that copy, so of the bytes that were signed.
+- **Output.** OUT appears complete or not at all, and nothing is overwritten:
+  1. An existing OUT is refused at the start: a file, a directory, a link (also a dangling one) or the input itself.
+  2. After all checks the signed file is copied to `.sign-fit.XXXXXX` next to OUT, synced and compared with the checked file.
+  3. `ln` gives it the name OUT. That is atomic, and it fails if OUT has appeared meanwhile. Then the temporary name is removed and the directory synced.
+
+  On any failure, and on HUP, INT, PIPE and TERM, the temporary files are removed and the exit status is not 0. If only the last sync of the directory fails, OUT is complete and the script still exits with an error. OUT has mode 0600.
+- **What that does not cover.** SIGKILL or a power cut can leave `.sign-fit.*` next to OUT and, worse, the temporary directory with the decrypted key in `TMPDIR`: look for `sign-fit.*` there after such an end. OUT must be on a filesystem with hard links; elsewhere publishing fails and writes nothing.
 - Before writing the output it checks every configuration with `fit_check_sign` against a DTB holding only the public key, and requires the `sha256,rsa4096:<name>+` line in its output.
+
+### 3.1 The production profile cannoli-612
+
+`tools/check-cannoli-fit.sh [--signed KEY_NAME] FIT IMAGE DTB` holds a FIT to the layout that #9 builds. The sources are #9 at `b5a6c70`: `buildroot/board/cannoli/cannoli-612.its`, `tools/check_boot_a.py` and `docs/boot-a-check.md`. #9 is not merged, so the script carries its own copy of the names and addresses; a change there must be made here too.
+
+| What | Required | Source |
+|---|---|---|
+| size | at most 12,697,600 B, and the length in the FIT's header | `boot-a-check.md`: `bootimage_size` `0xc1c000` of the 8349 loader |
+| configurations | exactly 15: `conf-1`, `cannoli-hvt`, and `cannoli-{evt,dvt,pvt}-{aluminum,plastic}`, each of those seven `cannoli-` names also with `-recovery` | `cannoli-612.its`, `check_boot_a.py` |
+| `default` | `cannoli-pvt-aluminum` | the same |
+| every configuration | `kernel = "kernel-1"`, `fdt = "fdt-1"`, no other image | the same |
+| images | exactly `kernel-1` (arm64 Linux, uncompressed, load and entry `0x40200000`) and `fdt-1` (arm64, uncompressed, load `0x46000000`), each with one SHA-256 hash | the same |
+| kernel and DTB | `data` is byte for byte the given `--image` and `--dtb`, and the hash is theirs | `check_boot_a.py --image --dtb` |
+| target | the kernel is an arm64 `Image`; the DTB's `compatible` is exactly `amazon,cannoli`, `mediatek,mt8519` | `post-image.sh` |
+| with `--signed` | one `signature-1` per configuration: `sha256,rsa4096`, the key name, `sign-images` `kernel`, `fdt`, the expected `hashed-nodes`, a 512-byte value | `sign-fit.sh` |
+
+Unknown nodes and properties are refused. Descriptions are not compared. All 15 names lead to the same kernel and DTB. Which name the stock loader asks for is not shown here.
+
+**It is a check of the package, not of the boot.** It does not guarantee what a device selects or runs. Each check sees things the other does not:
+
+| | Package: `check-cannoli-fit.sh` | Boot: E9, `od_fit_check()` | Boot: `bootm` without a name |
+|---|---|---|---|
+| when | on the host, before and after signing | at each boot, on the bytes read from `boot_<slot>` | right after E9, on the same copy in RAM |
+| size | 12,697,600 B | `OD_BOOT_MAX`, 13,676,544 B | none of its own |
+| configuration names and count | exactly the 15 | not checked | not checked |
+| `default` | must be `cannoli-pvt-aluminum` | whatever it names is used | whatever it names is used |
+| the other 14 configurations | checked | ignored | ignored |
+| which kernel and DTB | byte for byte the given files | not checked: any that the signature covers | the same |
+| load and entry addresses, types | the fixed values | only as part of the signed nodes | used, as signed |
+| image hashes | SHA-256, of all images | of the images `default` uses | the same |
+| signature | only its form; **not verified** | verified with the key in the control DTB (production build) | the same |
+
+`sign-fit.sh` adds the cryptographic check of all 15 configurations with `fit_check_sign`. `test-cannoli-fit.sh` shows the difference in both directions, with `od_fit_check()` as committed:
+
+- `default` moved to another signed configuration: the package check refuses, E9 accepts. `default` is not covered by the signature.
+- A signed FIT with three configurations and another kernel: the package check refuses, E9 accepts.
+- A damaged signature value: the package check alone accepts, E9 refuses.
+
+So a FIT that was changed after signing, or that was signed without the profile by the same key, can still boot. Selection on the device is unchanged by this work; making E9 stricter would be a change to the boot path with its own review. Nor does a pass show that the stock loader or BL2 accepts the FIT, that the kernel boots, or that `system_*` matches.
+
+### 3.2 Release flow
 
 Release flow (taken from WallView, below): CI builds the unsigned FIT, and Jakub signs exactly that file on the Mac, checking its SHA-256 against the CI run first. The signature says who released an image, not what CI built. Running a FIT on any unit is a separate, approved step outside this work (section 5).
 
@@ -163,6 +216,25 @@ It checks the build outputs too:
 
 CI then rebuilds without a key into the same `OUT_DIR` and requires that no `production/` and no signed file remain, and that `SHA256SUMS` is unchanged.
 
+`tools/test-cannoli-fit.sh OUT_DIR KEY_DIR KEY_NAME` runs after it on the same `OUT_DIR` (CI: `bootloader.yml`). It tests `sign-fit.sh` and the production profile with a synthetic kernel and DTB, so it needs no CI artifact. 151 cases:
+- **The limit**, the same number in `sign-fit.sh`, `check-cannoli-fit.sh` and `post-image.sh`. FIT sizes of this layout move in steps of 4 B:
+
+  | Input | Signed | Result |
+  |---|---|---|
+  | 12,680,592 B | 12,697,598 B | accepted, the largest |
+  | 12,680,596 B, valid by itself | 12,697,602 B | refused, only because of the signatures |
+  | 12,697,600 B, valid by itself | 12,714,606 B | refused, the same |
+  | 12,697,604 B | - | refused before signing |
+  | without the profile | exactly 12,697,600 B | accepted |
+  | without the profile | 12,697,601 B | refused |
+
+- **The output:** every kind of existing OUT, one that appears while the script signs, and failures of `mkimage`, the copy, `sync` and `ln`, and the signals. After each refusal the input, the existing output and the directory listing must be unchanged and no temporary file left.
+- **The profile:** names, count, default, references, payloads, addresses, hashes, extra nodes and properties, wrong targets, and the arguments.
+- **Package against boot:** the differences of section 3.1.
+- **The input cache** of section 6.1: what `verify` and `fetch` refuse, on a small manifest of its own.
+
+As a check of the test itself, nine deliberately broken copies of the scripts were run through it on 2026-12-19: no size check after signing, the limit one byte too low, `cp` instead of `ln`, the old signal handling, no profile check after signing, no comparison of the copy, and no check of the default, of the kernel reference and of the payloads. It failed on every one.
+
 - **Host** uses `fit_check_sign` built from the pinned U-Boot `v2026.10`, the same `image-fit-sig.c` and RSA code as the target, compiled for the host, against the production build's real control DTB.
 - **Sandbox** builds U-Boot `v2026.10` `sandbox_defconfig` with a test command around `od_fit_check()`, cut verbatim from `cannoli.c` by the test, so it tests the board's code as committed. The sandbox control DTB gets the same key node (checked property by property against `u-boot-signed.dtb`). For the accepted FITs, the test also requires `sha256,rsa4096:<name>+` in the output of `od_fit_check()` and of `bootm`. `bootm start` on the sandbox passes every check and then aborts copying the fdt to `0x46000000`, outside the sandbox's 256 MiB of RAM; the test counts reaching `Loading fdt … to 0x46000000` as accepted, and a `bootm` that returns an error as rejected.
 - **Packages.** The build needs only `bootloader/u-boot/Containerfile`, which has `openssl` since this work. The sandbox part of the test needs more than that Containerfile has: `swig`, `python3-dev`, `python3-setuptools`, `uuid-dev`, `libgnutls28-dev` (and `efitools` for `sandbox_defconfig`'s EFI capsule key, and `pkg-config`). CI installs them in `bootloader.yml`; the local runs used a scratch container with them added.
@@ -183,7 +255,7 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 
 `tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR` runs after `test-fit-signatures.sh` on the same `OUT_DIR` with the same throwaway key. It uses the production control DTB (`production/u-boot-signed.dtb`), the host tools and the sandbox of that run, and the Linux kernels and DTBs that CI built.
 
-**Inputs.** The artifact `opendot-cannoli` of three `image.yml` runs, unpacked as `pr9/`, `pr14/` and `pr22/`. The script pins the SHA-256 of every file it uses and stops on any other.
+**Inputs.** The artifact `opendot-cannoli` of three `image.yml` runs and the packaging of #9. `tools/linux-fit-inputs.txt` pins the SHA-256 of each artifact's zip and of every file the test uses. `tools/linux-fit-inputs.sh verify` checks them before anything else runs, and the test stops on any difference.
 
 | Directory | Run | Built from | File | SHA-256 |
 |---|---|---|---|---|
@@ -196,16 +268,18 @@ CI then rebuilds without a key into the same `OUT_DIR` and requires that no `pro
 | | | | `mt8519-amazon-cannoli-ro.dtb` | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
 
 ```
-gh run download 50259665153 -n opendot-cannoli -D inputs/pr9
-gh run download 50306517235 -n opendot-cannoli -D inputs/pr14
-gh run download 50412696503 -n opendot-cannoli -D inputs/pr22
-git fetch origin pull/9/head
-PYTHON=venv/bin/python tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR opendot-test inputs
+tools/linux-fit-inputs.sh fetch INPUTS_DIR
+tools/linux-fit-inputs.sh verify INPUTS_DIR
+PYTHON=venv/bin/python tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR opendot-test INPUTS_DIR
 ```
 
-GitHub keeps these artifacts for 14 days. After that the test needs a saved copy, or new runs and new pins; that is why CI only lints the script. `PYTHON` needs `pylibfdt` (used: 1.7.2.post2) for #9's checker.
+- `fetch` needs `gh`, the network and the artifacts, which GitHub keeps for 14 days. It refuses a directory inside the repository or one that exists, checks every digest, and leaves a read-only directory with the original zips, the files, `PROVENANCE` (run, commit, branch, dates, digest), `MANIFEST` and `SHA256SUMS`.
+- `verify` and the test need no network, no `gh` and no git history. After the artifacts expire the test therefore repeats from a saved `INPUTS_DIR`, and only from one: without it, new runs and new pins are needed.
+- The saved copy is on the home server in `~/.local/share/opendot-fit-inputs/linux/`, private, not in the repository and not backed up elsewhere. Next to it are the pinned U-Boot sources, the test container image and `pylibfdt`; `replay.sh REPO WORK [CPU]` there repeats the build and all three tests with `--network none`, on one CPU, with a new throwaway key. It holds public inputs only, no keys.
+- `PYTHON` needs `pylibfdt` (used: 1.7.2.post2) for #9's checker.
+- CI does not run this test, because it must not depend on artifacts that expire. CI lints it, and covers `verify`, the refusals of `fetch`, the profile and the limit through `test-cannoli-fit.sh`. The download itself is not covered by CI.
 
-The packaging (`build-fit.sh`, `cannoli-612.its`, `check_boot_a.py` and its tests) comes from #9 at `b5a6c709caf2dcee6bd4cb65a33048623afe14a3` through `git show`, because #9 is not merged.
+The packaging (`build-fit.sh`, `cannoli-612.its`, `check_boot_a.py` and its tests) is #9 at `b5a6c709caf2dcee6bd4cb65a33048623afe14a3`, because #9 is not merged.
 
 **What is real, composed or synthetic.**
 - **Real:** the FIT that #9's CI built, signed as it is.
@@ -245,10 +319,12 @@ Three controls show that the edits themselves are not the cause: the same DTB or
 | DTB | 24,009 B | 8,388,608 B | 8,364,599 B |
 
 **Findings.**
-- Signing adds 17,006 B, and `build-fit.sh` checks the size before signing. `sign-fit.sh` checks no size, so a FIT just under the limit can pass the build and exceed it once signed: the synthetic FIT of exactly 12,697,600 B becomes 12,714,606 B. Today's FITs are far from it; the check belongs after signing too.
-- `default` is not covered by the signature. Moving it to another validly signed configuration is accepted. It is harmless while all 15 name the same kernel and DTB; it would matter if they ever differ.
+- Signing adds 17,006 B, and `build-fit.sh` checks the size before signing, so a FIT just under the limit passes the build and would exceed it once signed: the synthetic FIT of exactly 12,697,600 B would become 12,714,606 B. `sign-fit.sh` now refuses it and writes nothing (section 3). Today's FITs are far from the limit.
+- `default` is not covered by the signature. Moving it to another validly signed configuration is accepted. It is harmless while all 15 name the same kernel and DTB; it would matter if they ever differ. `sign-fit.sh --profile` checks the default of the file it writes; nothing checks it at boot (section 3.1).
 
-**Local run** (2026-12-19, home server, x86-64 container, two cores, a new throwaway key): `test-fit-signatures.sh` 48 of 48, `test-linux-fit-signatures.sh` 246 of 246, `u-boot.bin` again `ca32e53b…`. As a check of the test itself, the same run with DTBs that carry no key failed 168 of 246, and swapped inputs were refused.
+**Local runs** (2026-12-19, home server, x86-64 container, throwaway keys, `u-boot.bin` again `ca32e53b…`):
+- before the production profile, on two cores: `test-fit-signatures.sh` 48 of 48, this test 246 of 246. With DTBs that carry no key 168 of the 246 failed, and swapped inputs were refused;
+- with it, from the saved inputs, on one CPU and with `--network none`: this test 250 of 250, `test-cannoli-fit.sh` 151 of 151.
 
 **Not shown:** anything on hardware; that BL2 8349 or the stock U-Boot accepts such a FIT; that the kernel boots (the sandbox stops before it); that `system_*` matches the FIT; the exact kernel that will come from merging #9 and #22.
 
