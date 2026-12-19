@@ -61,7 +61,7 @@ While the helper has not reaped the child, the pid cannot belong to another proc
 
 ## Mute build
 
-**Do not press any button or run either mute probe while the USB wires are attached.** Wait for the owner to confirm disconnection. Review access and recovery without USB before a separate trial.
+**Do not press any button or run either mute probe while the USB wires are attached.** The owner confirmed disconnection on 19 December 2026. This does not approve any button or microphone test. A separate trial needs owner approval and the Echo lock. Review access and recovery without USB before a separate trial.
 
 `--cfg bench_mute` builds the same supervisor for a future mute test. It supervises a bounded run of a static `micprobe` for aarch64, nothing else. It takes exactly one argument and starts `./micprobe` in its working directory with fixed arguments:
 

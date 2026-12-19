@@ -430,7 +430,7 @@ The simulator assumes what Design A assumes and has not been measured here:
 - U-Boot reads only the first 64 bytes of each LEB, and an error reads as an invalid copy.
 - `NONRST_REG2` is cleared by a power cut and kept by a crash (section 5.4, `[P]` for the register; the simulator only follows that).
 
-Only cuts of real power on the USB test unit while Linux runs `UBI_IOCEBCH` can confirm these.
+Confirmation requires real power cuts while Linux runs `UBI_IOCEBCH` on a recoverable bench. This campaign is on hold with [USB disconnected](recovery-limits.md#current-bench-access).
 
 ## Open dependencies
 

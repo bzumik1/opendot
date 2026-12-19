@@ -96,7 +96,7 @@ The `inputs` command ran against the real `gpio-keys` and evdev of 6.12.120 in U
 
 ## Measurements still needed
 
-All on a bench unit with a USB way back. Steps 1 to 4 are read-only.
+All on a bench unit with a USB way back. The [current bench](recovery-limits.md#current-bench-access) no longer meets this condition. Steps 1 to 4 are read-only.
 
 1. `inventory` on an LP5036 and on an IS31FL3246 unit; compare with the table above.
 2. `inputs` while each button is pressed, held and released, and while the mute button is pressed: the codes, the repeat, and which switch value means muted (proved by the microphones going silent, not by the light).

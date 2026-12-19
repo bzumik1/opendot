@@ -2,11 +2,25 @@
 
 **There is no supported installation for an Echo.** This guide describes the evidence available on 19 December 2026. A successful build, a signed test image or a passing simulator run does not qualify a device for migration. The [production checklist](https://github.com/bzumik1/opendot/issues/21) remains open.
 
+## Current bench access
+
+On 19 December 2026 the owner disconnected the USB wiring. The [subsequent read-only check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7874071366) authenticated the bench over Wi-Fi using its previously pinned SSH host key. It reported kernel `6.12.120-echo64` and slot A. That observation does not establish a working slot B, a persistent SSH key across future boots, a working rollback or a repair path. Neither this unit nor `echo1` has an available USB recovery path. Only `echo1` has the intended TECHO5 fallback.
+
+For an approved read-only check, use a single address from a trusted DHCP record and the existing per-unit files kept outside the repository.
+
+```sh
+python3 -I -B tools/bench-status.py "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+The pin file must contain one entry of the form `opendot-bench ssh-ed25519 PUBLIC_KEY`. The client uses the supplied identity file without an agent, ignores SSH configuration and other host databases, and never saves a new host key. A timeout or mismatch is a reason to stop and check the address and provisioning records independently. Never replace the pin with an unverified key from the network. The check reads kernel release, uptime and the boot handoff. The sequence and failure count describe the handoff, which can differ from the current record. No reachability marker is set. The command does not acquire a lock, confirm a trial, or authorize a write.
+
+A failure before Wi-Fi, a broken SSH key or two unusable slots can leave the unit unreachable. Do not rely on the historical flasher procedure, USB console or UART. Do not change boot metadata, loaders, untrialled images, Wi-Fi or SSH settings on the strength of the old bench results. A procedure that depends on USB requires renewed and tested physical recovery or a separately reviewed way back without USB.
+
 ## Which system was tested?
 
 | Environment | Evidence | What remains unknown |
 | --- | --- | --- |
-| USB test unit, development bootloader | On 18 December, both OpenDot OS slots reached userspace. Both bootloader slots held OpenDot. The bench showed fallback after a bad hash, an unconfirmed trial and real watchdog expiry. See [boot records](mainline-uboot.md), sections 3.12–3.16, including the kernel at `a9b18fe` in 3.16. | There was no TECHO5 fallback in those slots. These runs did not exercise release signatures or Linux committing the slot record on NAND. |
+| Former USB bench, development bootloader | On 18 December, both OpenDot OS slots reached userspace. Both bootloader slots held OpenDot. The bench showed fallback after a bad hash, an unconfirmed trial and real watchdog expiry. See [boot records](mainline-uboot.md), sections 3.12–3.16, including the kernel at `a9b18fe` in 3.16. | There was no TECHO5 fallback in those slots. These runs did not exercise release signatures or Linux committing the slot record on NAND. |
 | No-USB unit (`echo1`), vendor loader | TECHO5 in B is the intended default and must remain usable. The [stock-loader proposal](buildroot.md) depends on a one-time A boot. | No OpenDot boot or return to TECHO5 after a failed OpenDot trial has been demonstrated here. A reset proves nothing about which slot the vendor loader will select. |
 | Integrated Buildroot image | The [integration record](cannoli-integration-20261219.md) covers an offline build of `04a71a7`. The [signing tests](fit-signatures.md) use temporary keys. | No production key or signed boot chain has been demonstrated on an Echo. |
 | Home Assistant Core and ARM64 QEMU | The [update trials](ota-rounds.md) at `bee1e71` exercised 50 installs and 25 rollbacks on each of two paths. Core controlled a file-backed simulator. A separate guest used [Linux UBI on synthetic NAND](ubi-current-results.md). | Core did not control the NAND guest. Neither path booted the delivered kernel on hardware. [Weekly reads](weekly-boot-reads.md) also remain a lab feature. |
@@ -22,7 +36,7 @@
 ## Before any migration
 
 - Preserve the original per-unit backups and a working return path. Establish board, storage, firmware and loader compatibility separately for each unit. Bench logs are historical observations, never a sequence to replay on a different unit.
-- Rehearse the entire no-USB migration and restoration on the USB bench under independent risk review. The no-USB unit needs a separate inventory, explicit written acceptance of the risk of loss and approval for the specific operation. Neither is implied by this guide.
+- Rehearse the entire no-USB migration and restoration on a bench with tested recovery under independent risk review. This rehearsal and the power-cut campaign are on hold while that recovery path is unavailable. `echo1` needs a separate inventory, explicit written acceptance of the risk of loss and approval for the specific operation. Neither is implied by this guide.
 - Prove both signed slots and recovery on hardware, including the case where neither slot verifies. Retest USB recovery after the bootloader change. Resolve bootloader updates, release-key custody and rotation, rollback protection and trust below U-Boot.
 - Record 20 consecutive cold boots, 200 physical power cuts during commit with zero unbootable outcomes, and 50 alternating updates with rollback from Home Assistant on hardware. Section 7.2 of the boot record documents five consecutive cold boots in one development run. The [simulated cuts](bootctl.md#simulation-is-not-a-power-cut-test) count toward none of the 200.
 - Verify microphones, amplifier routing and safe levels, mute, buttons, both ring variants, sensors, wake word, Assist and network recovery on the target hardware. The [virtual player](player-loop.md) tests audio samples on a loopback cable. The installed service has no live voice session.

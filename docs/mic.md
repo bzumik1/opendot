@@ -427,7 +427,7 @@ Passive first: the wideband tap and `micprobe`'s probes show whether anything ab
 
 ## Before any device step
 
-**Do not press any button or run either mute probe while the USB wires are attached.** Wait for the owner to confirm disconnection. Review access and recovery without USB before a separate trial.
+**Do not press any button or run either mute probe while the USB wires are attached.** The owner confirmed disconnection on 19 December 2026. This does not approve any button or microphone test. A separate trial needs owner approval and the Echo lock. Review access and recovery without USB before a separate trial.
 
 The [passive inventory](https://github.com/bzumik1/opendot/issues/1#issuecomment-7864813638) confirmed UL9 registration and `gpio-keys`. It did not open an input or a PCM device. Each trial below is for the bench unit only, never `echo1`. It needs independent review, approval from the owner and the Echo lock. Any approved capture goes through a pipe into `micprobe analyze`. Keep only its text report.
 

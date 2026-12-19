@@ -294,7 +294,7 @@ Nothing here applies to `echo1`.
 
 **Never write `u-boot*.bin` directly.** `u-boot.bin` and `u-boot-signed.bin` are payloads. BL2 loads `uboot_a`/`uboot_b` only as the FIT container that `pack-uboot-fit.sh` builds around a payload ([section 3.5](mainline-uboot.md#35-the-bl2-fit-container)). Writing a payload into `uboot_a`, `uboot_b` or any other volume is wrong on every unit. A U-Boot write of any kind is one of the very risky steps of `CLAUDE.md`.
 
-**When a slot fails E9** (an invalid, unsigned or foreign FIT). The same-boot fallback of section 1 needs a valid record and a `BOOTABLE` other slot whose FIT passes E9; otherwise U-Boot stops at its prompt. On the USB bench unit only a RAM boot over USB gets out of that.
+**When a slot fails E9** (an invalid, unsigned or foreign FIT). The same-boot fallback of section 1 needs a valid record and a `BOOTABLE` other slot whose FIT passes E9; otherwise U-Boot stops at its prompt. The proposed recovery requires a RAM boot over USB. With the bench wiring disconnected there is no demonstrated remote recovery from that prompt.
 
 **When a `system_*` is broken.** E9 passes, Linux starts, and the failure appears only in Linux. Recovery then rests on Design A's failure counting over later boots (section 1), not on the FIT check. A valid signed FIT does not show that its rootfs works.
 

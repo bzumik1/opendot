@@ -268,7 +268,7 @@ The check uses `simulated-ul9:stepped`, whose clock follows the capture. On a lo
 
 ## What real wiring still needs
 
-Each of these needs a bench unit with a USB way back, the Echo lock and a review; the measurements are listed in [peripherals.md](peripherals.md).
+The [current bench](recovery-limits.md#current-bench-access) lacks USB recovery. Each of these needs a bench unit with a USB way back, the Echo lock and a review; the measurements are listed in [peripherals.md](peripherals.md).
 
 1. **The switch:** its polarity, proved by silent microphones; which button sends which code; how the hardware shows mute and whether it uses these LEDs.
 2. **The ring:** LED currents and from them a ceiling, the order of the modules, and a `Leds` that writes to sysfs. The crate has none. Writes run later in a work queue and I2C errors reach only the kernel log, while reading the brightness back returns the cached value. So neither a write nor a release is confirmed, and the check above would report a dead I2C bus as good. It needs support in the driver that returns the result of the transfer, and even that says nothing about light. The check also adds I2C traffic every 200 ms, not measured.

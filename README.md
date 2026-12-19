@@ -9,8 +9,9 @@ agent and recoverable system updates.
 ## Current status
 
 **No supported installation is available.** Start with [project status and recovery limits](docs/recovery-limits.md).
-Earlier development builds booted both OS slots on the USB test unit.
-The signed chain and a return to TECHO5 on the no-USB unit remain unproven.
+The bench unit booted both development slots during earlier USB tests.
+USB is now disconnected. The bench and `echo1` both lack cable recovery.
+The signed chain and a return to TECHO5 on `echo1` remain unproven.
 
 ## Agent and image service
 

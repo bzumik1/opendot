@@ -35,6 +35,7 @@ jobs:
         run: |
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
+          python3 -I -B tools/test-bench-status.py
   wifi-recover:
     runs-on: ubuntu-latest
     timeout-minutes: 30

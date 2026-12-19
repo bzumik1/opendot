@@ -1,8 +1,8 @@
 # Mainline U-Boot for cannoli (MT8519)
 
-Development results on the USB test unit include NAND boot, both Linux slots, both bootloader slots, trials and watchdog fallback (sections 3.12–3.16, December 2026). Later sections also describe planned behavior. See [project status and recovery limits](recovery-limits.md) for the distinction. The no-USB unit remains outside these tests.
+Development results on the USB test unit include NAND boot, both Linux slots, both bootloader slots, trials and watchdog fallback (sections 3.12–3.16, December 2026). Later sections also describe planned behavior. See [project status and recovery limits](recovery-limits.md) for the distinction. The earlier tests did not involve `echo1`.
 
-Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units, with USB access. Do not assume UART access. Section 3.7 records the wiring used for bring-up. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
+Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units. This is a historical label. Its USB wiring was disconnected on 19 December 2026. [Current access and recovery limits](recovery-limits.md#current-bench-access) apply throughout this document. Do not assume UART access. Section 3.7 records the wiring used for bring-up. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
 Tracking issue: #6.
 
@@ -1124,7 +1124,7 @@ One run on 2026-12-18, on the USB test unit only, never on `echo1`, with PR #22'
 
 **Watchdog behaviour versus the Wi-Fi fault.** Everything the supervisor and Design A had to do was shown: trials fall back unless confirmed (R2, R3), hangs before the kernel fall back by U-Boot's watchdog (H1, H2), the committed slot is not reset by a lost network (C1b), `FAIL_COUNT` is cleared only after 600 s of network (C1a, H2), and a stack that stays down is rebooted once after an hour (NET_LOST). The scan that never finds an access point again after a long scan for a missing SSID is a separate, unexplained Wi-Fi fault. The next slot after a vendor-loader reset on the no-USB unit is unverified.
 
-**End state.** `uboot_a` = `uboot_b` unchanged; `boot_a` = `boot_b` = FIT_NEW; `system_a` = PR #14, `system_b` = PR #20; `cache` = `a`, seq 7. Way back: a RAM flasher session writes `boot_b` ← the Phase 5b FIT, `cache` ← `b` seq 4, then `boot_a` ← the Phase 5b FIT (in that order, so the active slot always boots).
+**End state.** `uboot_a` = `uboot_b` unchanged; `boot_a` = `boot_b` = FIT_NEW; `system_a` = PR #14, `system_b` = PR #20; `cache` = `a`, seq 7. Historical recovery (now unavailable without USB) used a RAM flasher session to write `boot_b` ← the Phase 5b FIT, `cache` ← `b` seq 4, then `boot_a` ← the Phase 5b FIT (in that order, so the active slot always boots).
 
 **Not shown for `echo1`.** The stock loader path (no `/chosen`, trial semantics on every OpenDot boot); whether anything arms a watchdog at kernel entry under the stock loader (H1 and H2 show only OpenDot U-Boot's own watchdog); a confirmation by Home Assistant; a real access-point outage, DHCP lease expiry, and the cause of the Wi-Fi fault above. Linux still cannot commit a record (`cache` is written only by the USB flasher).
 
@@ -1459,7 +1459,7 @@ E11 watchdog at its maximum; opendot_boot: SHA-256 of the FIT in RAM for /chosen
 - **Commit** only after `R`. The design's commit is one record update made in the confirmed trial boot itself, while `/chosen` still says `opendot,slot` = Y and `opendot,trial` = 1 (section 5.3, both copies): `active = Y`, both slots `BOOTABLE`. The Linux side also requires a fresh supervisor report, an answer of the running supervisor (above) and a signed confirmation of exactly this trial and build, which `R` does not replace ([`bootctl`](bootctl.md), "Remote confirmation"). The [UBI backend](bootctl.md#device-health-before-a-write) only opens synthetic NAND in the lab. The image has no installed slot writer. On the USB test unit the commit was a flasher session in a later boot. That is the exception: the session is run only when the trial boot's log shows `R` (`confirmed`) and the trial stayed up past 300 s, and the flasher checks that `system_Y` and `boot_Y` still hold the trialed images. Such a trial ends at 900 s by itself, so its log is read before that or from the pstore of the next boot.
 - **No commit:** an orderly reboot (`C0`, the record still says X), one of the deadlines above, or any abnormal end (`Y3`) brings back X.
 - **Access-point outage during a trial:** no confirmation, or after `R` no commit, so the trial falls back to X once. That costs one retry of the update, never the committed slot.
-- **Vol+ (M2)** starts a key trial of Y only if Y is marked BOOTABLE; without a commit it lasts until the next reset. It does not help when the cause is in `userdata` (stage 1 copies the same Wi-Fi settings and keys into either slot). A committed slot that runs but cannot be reached is left to fixing the network, or to USB on the test unit; on `echo1` under the stock loader the case does not arise, because OpenDot never becomes the default there.
+- **Vol+ (M2)** starts a key trial of Y only if Y is marked BOOTABLE; without a commit it lasts until the next reset. It does not help when the cause is in `userdata` (stage 1 copies the same Wi-Fi settings and keys into either slot). A committed slot that runs but cannot be reached is left to fixing the network, or to physical recovery, currently unavailable on the bench; on `echo1` under the stock loader the case does not arise, because OpenDot never becomes the default there.
 
 **After a fallback boot (`opendot,boot-reason` = `fallback`, or `both-failing` on slot Y):**
 - Linux runs slot Y, the older image, normally, and clears `FAIL_COUNT` once locally healthy, as on every boot.
@@ -1521,13 +1521,13 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Both copies corrupt or missing | only A is eligible, even if B was committed and A was being updated. An incomplete A may stop in U-Boot or repeatedly fail in stage 1 | No automatic return to B. Recreating the record requires a healthy A with reason `no-record`, proof of health and confirmation, and two readable but invalid copies. A persistent read error prevents recreation |
 | Committed slot crashes repeatedly (`max_fail` = 3) | fc 1, 2 → X; fc 3 → Y if `FALLBACK_ALLOWED` and Y `BOOTABLE` (`Y4`, reason `fallback`) | degraded, reported to Home Assistant; section 5.5 says what Linux does next |
 | The fallback slot crashes too | `Y4` counts like `X2`: fc 4, 5 → Y again; fc 6 = 2 · `max_fail` → `both-failing` | see the next row |
-| Both slots keep crashing (fc ≥ 2 · `max_fail`) | development builds wait 30 s at the prompt (boot-only fastboot when built in). Then, and at once in production, U-Boot alternates one slot per reset: the slot the previous boot did not run, X ↔ Y. fc saturates at 15 and never wraps | bounded alternation, never a loop on one slot while the other is bootable. With Y not `BOOTABLE` or `FALLBACK_ALLOWED` clear there is nothing else to boot, and X is retried on every reset; getting out needs a healthy boot, UART or USB |
+| Both slots keep crashing (fc ≥ 2 · `max_fail`) | development builds wait 30 s at the prompt (boot-only fastboot when built in). Then, and at once in production, U-Boot alternates one slot per reset: the slot the previous boot did not run, X ↔ Y. fc saturates at 15 and never wraps | bounded alternation, never a loop on one slot while the other is bootable. With Y not `BOOTABLE` or `FALLBACK_ALLOWED` clear there is nothing else to boot, and X is retried on every reset; getting out needs a healthy boot, UART or USB. There is no demonstrated remote recovery on the disconnected bench. |
 | Isolated crashes weeks apart | each locally healthy run clears `FAIL_COUNT` | every crash counts from 1; no spurious fallback |
 | `reboot <arg>` with an unlisted argument | `syscon-reboot-mode` writes nothing; `OD_STATE` keeps its boot value | counted as abnormal. Avoided: the agent only uses listed commands |
 | U-Boot hangs reading NAND | the 15 s watchdog fires; `OD_STATE` is already `X2`, so fc goes up | fallback after `max_fail` |
 | Vol+ stuck or misread | the other slot boots, uncommitted; a bad FIT falls back | safe |
 | BL2 or BL31 rewrites the scratch bits | caught by the Phase 1 survey; if it happens, the state reads as clean | only trial and fail-count information is lost |
-| `uboot_*` itself broken | outside Design A; depends on BL2's own slot fallback (Q5) | **needs USB**, which is why `uboot_*` writes are for the USB test unit only |
+| `uboot_*` itself broken | outside Design A; depends on BL2's own slot fallback (Q5) | **needs USB**. The former bench no longer meets this condition |
 
 ## 6. Factory calibration (`idme_nand`)
 
@@ -1563,7 +1563,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 
 **The USB test unit** is one of Jakub's other two units, never `echo1` (which `CLAUDE.md` calls the development Echo). `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so each phase on it (1–6) starts only after Jakub approves it in the thread that runs it. The recovery plan cannot depend on UART access (section 3.7). Before any NAND write on it:
 1. a full raw NAND dump including OOB, kept off-repo;
-2. the USB RAM recovery path rehearsed once (echo64 BL2 RAM boot, then rewriting stock `uboot_*` from RAM Linux);
+2. a currently available and retested USB RAM recovery path (echo64 BL2 RAM boot, then rewriting stock `uboot_*` from RAM Linux);
 3. a written way back;
 4. the Echo lock;
 5. `Start`/`Done` comments on #1.
