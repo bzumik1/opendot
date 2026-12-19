@@ -32,8 +32,10 @@ The panel takes these lines on stdin; all other lines go to the voice console as
 | `unplug`, `plug` | the input device goes away and comes back |
 | `fail MODULE TIMES` | failing LED writes |
 | `take MODULE`, `give MODULE` | somebody else uses an LED module |
+| `slow MS` | every LED write takes this long, up to 1000 ms |
+| `wake` | a detected wake word |
 | `output-mute on`, `off`, `toggle` | a way to mute the output at the panel; no gesture for it is decided |
-| `status` | prints ring, output volume and mute, switch, microphone mute, phase and whether the signalling works |
+| `status` | prints ring, output volume and mute, switch, microphone mute, phase, voice control, ring problem, wake and the highest duty cycle so far |
 
 With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output status` and `output measure` work on the console without a panel too.
 
@@ -54,16 +56,48 @@ With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output sta
 
 Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. A ring whose modules somebody else uses is refused and left alone.
 
-### When the ring fails: provisional
+### When the ring fails
 
-**This is a provisional decision for the simulation.** Whether a real satellite should go on listening when it cannot show it is open and the owner's to decide.
+This is the decision of the project's UX specialist of 2026-12-19, implemented **in the simulation only**. The times are UX proposals; nothing here was measured on an Echo.
 
-- A module that cannot be written, or that somebody else uses, is a **fault**. The run is aborted, audio that was not handed to the socket is dropped, and no run starts, whoever asks: `refused, the signalling is faulty`.
-- The fault ends when the panel has written and read back every module and released them again, which it tries every 100 ms. A run never starts by itself then; it takes a new request.
-- A fault is not a mute: the microphone's mute state, the output and the media player stay as they are.
-- A release because of a mute is normal and no fault. If that release fails, it is one. While the microphone is muted only the release is repeated and nothing is lit, so the fault ends only after the unmute.
+**What counts as a fault.** A module that cannot be written or read back as written, that holds something OpenDot did not write, or a check that comes too late. "Written" never means that a light is on, and no message says so.
 
-A fault is found only at a write. During a run that shows nothing new, a ring that breaks goes unnoticed until the next change, and the frames sent until then cannot be recalled. The read-back is the state of the simulated LED, not light.
+| When | What happens |
+|---|---|
+| the microphone's mute is `on` or `unknown` | this comes first and stops everything. The ring is only released, never tested |
+| after the start of the agent | mute and ring are both unverified. The ring counts as verified after 5 s of good checks |
+| the ring is not verified | no run starts, whoever asks: `refused, the signalling is not verified`. The wake is off |
+| a run starts | the blue has to be written within 500 ms. Audio from before that is discarded and no frame leaves earlier |
+| while listening | the ring is written again and read back every 200 ms, also when nothing changes; without a check in the last 250 ms no further frame leaves, without one for 500 ms the run is aborted |
+| a fault while listening | the run is aborted at once, waiting audio is dropped, no frame follows, a late answer is dropped, and no run starts by itself |
+| a fault after the end of listening | the answer may finish; the next start is blocked |
+| after a fault | 5 s of good checks without a gap, then a *new* request may start a run |
+| the third fault within 10 min | 10 min of good checks instead of 5 s |
+
+- The test of an unverified ring writes the dark state of every module again and reads it back, every 200 ms. It lights nothing.
+- A fault is not a mute: the microphone's mute state, the output and the media player stay as they are. A release because of a mute is no fault, unless it fails.
+- Time spent muted counts neither as good checks nor as quiet. A ring that was verified before a mute stays verified after it.
+- **The wake is off during a fault** because there is no safe error tone yet. There is also no wake engine: `panel wake` simulates a detected word, and the panel decides whether it may start a run.
+- **A cancelled request may have had an effect.** Whenever a run with sent audio is cut short, by a fault, a mute, the stop button or a disconnection, the log says `Home Assistant may have acted on part of the request; check the result`, and the notice below says it until the next run starts.
+- **No remote bypass.** Home Assistant sees the state and has no command that changes it.
+
+With `--peripherals` the agent has three diagnostic entities, all read-only:
+
+| Entity | Values |
+|---|---|
+| binary sensor `ring_problem` | on, off, or unknown before the first result |
+| text sensor `voice_control` | the first that applies: `muted`, `mute_unknown`, `blocked` (fault, or too many of them), `verifying`, `ready` |
+| text sensor `voice_notice` | `none`, or `The last request was cancelled, check its result` |
+
+While waiting for the answer the ring is turquoise and changes its brightness once a second.
+
+Limits:
+
+- Up to 250 ms of audio can leave after the ring broke and before the check finds it. Sent frames cannot be recalled.
+- An idle ring is not tested once it is verified. A fault is then found at the next write, before the first frame. `ring_problem` is the result of the last check.
+- The history of faults is in memory. A restart of the agent ends the 10 min hold, but mute and ring are verified again.
+- A module whose writes keep failing cannot be darkened; it stays as it is.
+- The read-back is the state of the simulated LED. On the hardware this check does not work as it is; see the ring under [What real wiring still needs](#what-real-wiring-still-needs).
 
 "At once" means: before any other state is shown, as soon as the panel thread runs. Audio stops earlier, in the same locked step that changes the mute state.
 
@@ -115,8 +149,8 @@ A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 1
 |---|---|
 | `cargo test -p opendot-agent --features simulated-peripherals` | panel, strictest mute, observer, refused options |
 | `cargo test -p opendot-agent --features simulated-output` | shared state, messages, reports to several connections, amplitude, saturation, ramp and mute of the PCM |
-| `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, a disabled entry, a killed and restarted agent |
-| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, unverified polarity, refused live inputs |
+| `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, the three diagnostics, a disabled entry, a killed and restarted agent |
+| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run and while muted, a blue that comes too late, the hold after three faults, the diagnostics and that no client can change them, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, unverified polarity, refused live inputs |
 
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
@@ -124,7 +158,25 @@ cargo build --locked -p opendot-agent --features simulated-peripherals
 python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
 
-With the output volume, on 2026-12-19, without network, one shared and busy CPU core (load 10 to 22), aioesphomeapi 46.35.1:
+With the rules for a faulty ring, on 2026-12-19, without network, one shared CPU core, aioesphomeapi 46.35.1 and Home Assistant 2026.12.2:
+
+| Check | Build | Result |
+|---|---|---|
+| `cargo test`, default; `-p opendot-agent` with `simulated-output`, `simulated-peripherals` and all features | x86-64 debug | PASS |
+| `ha-peripherals-check.py` | x86-64 debug | PASS, 882 checks, three times |
+| `ha-peripherals-check.py`, without the default-build part | aarch64 release, QEMU user mode | PASS, 874 checks |
+| `ha-core-check.sh` with `simulated-lp5036` and `simulated-is31fl3246` | x86-64 static | PASS, 140 checks each; failures below |
+| `ha-core-check.sh`, synthetic, `simulated-ul9:stepped`, `simulated-ul9` | x86-64 static | PASS, 169, 305 and 305 checks; failures below |
+| `ha-api-check.py`, `ha-voice-check.py` | x86-64 debug, aarch64 and armv7 release under QEMU | PASS, 88 and 131 checks |
+| `ha-voice-input-check.py`, both parts | x86-64 debug, aarch64 release under QEMU | PASS, 465 and 71 checks |
+
+**Five of the Home Assistant runs failed** while other work on the host raised its load average, seen at 45 and 70. Three were runs without the panel: in two the connection was too slow, in one the simulated capture ran 15 s late. With the panel one run was aborted because the ring was not confirmed within 500 ms, and once Home Assistant did not show the verified ring within 15 s. No limit was changed, and every one of these checks passed when repeated. So a starved CPU ends a run as if the ring had failed, which is the safe side but has to be measured on the Echo.
+
+The times of 5 s, 10 min and 250 ms are tested in the unit tests on a virtual clock; `ha-peripherals-check.py` waits for the 5 s in real time and only sees that the third fault holds the ring longer.
+
+Seven deliberate faults were each caught: frames sent before the blue, no check while nothing changes, a fault that ends a pending answer, 1 s instead of 5 s, a wake that stays on, no hold after three faults, and a ring tested while muted. No test caught the last one at first; the unit test now looks at the writes.
+
+With the output volume, earlier on 2026-12-19, without network, one shared and busy CPU core (load 10 to 22), aioesphomeapi 46.35.1:
 
 | Check | Build | Result |
 |---|---|---|
@@ -159,12 +211,12 @@ The check uses `simulated-ul9:stepped`, whose clock follows the capture. On a lo
 Each of these needs a bench unit with a USB way back, the Echo lock and a review; the measurements are listed in [peripherals.md](peripherals.md).
 
 1. **The switch:** its polarity, proved by silent microphones; which button sends which code; how the hardware shows mute and whether it uses these LEDs.
-2. **The ring:** LED currents and from them a ceiling, the order of the modules, and a `Leds` that writes to sysfs. The crate has none. Writes run later in a work queue and their errors reach only the kernel log, so a release is not confirmed, and up to one frame of writes may still be ahead of it.
-3. **A killed agent.** The release runs in `Drop`. After SIGKILL, SIGTERM or a panic (the release profile aborts) real LEDs would stay lit, and the next agent would find the ring `Busy`. An independent reset at service stop and start is needed.
+2. **The ring:** LED currents and from them a ceiling, the order of the modules, and a `Leds` that writes to sysfs. The crate has none. Writes run later in a work queue and I2C errors reach only the kernel log, while reading the brightness back returns the cached value. So neither a write nor a release is confirmed, and the check above would report a dead I2C bus as good. It needs support in the driver that returns the result of the transfer, and even that says nothing about light. The check also adds I2C traffic every 200 ms, not measured.
+3. **A killed agent.** The release runs in `Drop`. After SIGKILL, SIGTERM or a panic (the release profile aborts) real LEDs would stay lit, and the next agent would find the ring `Busy`. The simulation's LEDs end with the process, so no test here covers this. Something independent of the agent has to switch the ring off at service stop, after a crash and before a start.
 4. **One switch.** In the simulation the gate and the panel have separate switches. On the hardware both must follow the same device, each with its own evdev client and queue.
 5. **The input loop.** The panel reads when a simulated event is pending. A real one has to wait on the descriptor.
 6. **The microphone:** a source of `HardwareReading`s that is latched or fast enough for the press that must not be missed, and everything in [mic.md](mic.md).
-7. **Decisions:** whether a run may go on when the ring cannot be shown (the simulation aborts it, provisionally), and a gesture for the output mute.
+7. **Decisions:** the times of the ring's faults, proved with real writes and people; a safe error tone, without which a fault turns the wake off; a gesture for the output mute.
 8. **The output:**
    - The volume is linear; ears are not. A curve has to be chosen with the real amplifier and speaker, with a limit that protects them.
    - The state is not saved: every start begins at 50 %, not muted.
