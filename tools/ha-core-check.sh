@@ -7,6 +7,7 @@ source=${2:-synthetic}
 case $source in
 synthetic) check=ha-core-check.py ;;
 announcements) check=ha-core-announce-check.py ;;
+output-failure) check=ha-core-output-failure-check.py ;;
 stall) check=ha-core-stall-check.py ;;
 stop) check=ha-core-stop-check.py ;;
 answers) check=ha-core-answer-check.py ;;
@@ -25,7 +26,7 @@ wake*) most=4 ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|https]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|https]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake|wake:stepped|wake-media|wake-media:stepped MODEL RECORDINGS" >&2
 	exit 2
 fi

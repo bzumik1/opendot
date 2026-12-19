@@ -397,7 +397,7 @@ impl Panel {
         let control = match state(status, None).mute {
             Mute::On => Control::Muted,
             Mute::Unknown => Control::MuteUnknown,
-            Mute::Off if self.health.blocked() => Control::Blocked,
+            Mute::Off if self.health.blocked() || !status.output_healthy => Control::Blocked,
             Mute::Off if !self.health.verified() || !status.ready => Control::Verifying,
             Mute::Off => Control::Ready,
         };
@@ -1242,12 +1242,15 @@ mod tests {
 
     #[cfg(feature = "announce")]
     #[derive(Default)]
-    struct Playback(std::sync::atomic::AtomicBool);
+    struct Playback {
+        busy: std::sync::atomic::AtomicBool,
+        failed: std::sync::atomic::AtomicBool,
+    }
 
     #[cfg(feature = "announce")]
     impl Playback {
         fn set(&self, busy: bool) {
-            self.0.store(busy, Ordering::SeqCst);
+            self.busy.store(busy, Ordering::SeqCst);
         }
     }
 
@@ -1271,11 +1274,15 @@ mod tests {
         }
 
         fn playing(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
+            self.busy.load(Ordering::SeqCst)
+        }
+
+        fn healthy(&self) -> bool {
+            !self.failed.load(Ordering::SeqCst)
         }
 
         fn quiet(&self) -> bool {
-            !self.0.load(Ordering::SeqCst)
+            !self.busy.load(Ordering::SeqCst)
         }
     }
 
@@ -1295,6 +1302,30 @@ mod tests {
         assert_eq!((status.phase, status.sent), ("starting", 0));
         assert!(!voice.is_confirmed() && dark(&panel));
         run(&mut panel, &link, &playback);
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_failed_output_blocks_voice_without_reporting_a_ring_fault() {
+        for name in BOTH {
+            let mut panel = panel(name);
+            let playback = Arc::new(Playback::default());
+            assert!(panel.voice.set_speaker(playback.clone()));
+            panel.voice.set_mute(voice::Mute::Off);
+            verified(&mut panel);
+            assert_eq!(control(&panel), "ready");
+            assert!(panel.voice.status().wake());
+            playback.failed.store(true, Ordering::SeqCst);
+            panel.step(clock());
+            assert!(!panel.voice.status().wake());
+            assert_eq!(published(&panel).control, Control::Blocked);
+            assert_eq!(published(&panel).problem, Some(false));
+            assert!(panel.health.verified());
+            panel.voice.set_mute(voice::Mute::On);
+            assert_eq!(control(&panel), "muted");
+            panel.voice.set_mute(voice::Mute::Off);
+            assert_eq!(control(&panel), "blocked");
+        }
     }
 
     #[cfg(feature = "announce")]

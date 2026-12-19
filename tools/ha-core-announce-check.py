@@ -79,9 +79,9 @@ class Problem(core.Satellite):
         items = [
             item
             for item in entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)
-            if item.domain == "binary_sensor"
+            if item.domain == "binary_sensor" and item.unique_id.endswith(self.UNIQUE_ID)
         ]
-        check(len(items) == 1, "the configured player adds exactly one binary sensor")
+        check(len(items) == 1, "the configured player has one output problem sensor")
         super().__init__(hass, items[0].entity_id)
 
     def registered(self):

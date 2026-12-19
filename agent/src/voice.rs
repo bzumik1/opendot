@@ -239,13 +239,15 @@ pub struct Status {
     #[cfg(feature = "simulated-peripherals")]
     pub ready: bool,
     #[cfg(feature = "simulated-peripherals")]
+    pub output_healthy: bool,
+    #[cfg(feature = "simulated-peripherals")]
     pub notice: bool,
 }
 
 #[cfg(feature = "simulated-peripherals")]
 impl Status {
     pub fn wake(&self) -> bool {
-        self.mute == Mute::Off && self.ready
+        self.mute == Mute::Off && self.ready && self.output_healthy
     }
 }
 
@@ -930,6 +932,8 @@ impl Voice {
             sent: inner.sent,
             #[cfg(feature = "simulated-peripherals")]
             ready: inner.ring_ready(),
+            #[cfg(feature = "simulated-peripherals")]
+            output_healthy: self.healthy(),
             #[cfg(feature = "simulated-peripherals")]
             notice: inner.notice,
         }
