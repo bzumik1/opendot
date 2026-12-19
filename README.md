@@ -19,7 +19,9 @@ there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
 listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
 `--voice synthetic` adds an opt-in Assist satellite that streams generated test
 audio and opens no microphone or speaker
-([docs/voice-satellite.md](docs/voice-satellite.md)).
+([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
+by default feeds it from the microphone pipeline with simulated frames
+([docs/voice-input.md](docs/voice-input.md)).
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 
