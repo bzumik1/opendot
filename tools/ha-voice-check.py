@@ -86,6 +86,7 @@ class Assist:
     def __init__(self, client):
         self.client = client
         self.port = 0
+        self.delay = 0
         self.reset()
         self.unsubscribe = client.subscribe_voice_assistant(
             handle_start=self.start,
@@ -108,7 +109,9 @@ class Assist:
         if self.port == 0:
             self.event("VOICE_ASSISTANT_RUN_START")
             self.event("VOICE_ASSISTANT_STT_START")
-        return self.port
+        port = self.port
+        await asyncio.sleep(self.delay)
+        return port
 
     async def stopped(self, abort):
         self.stops.append(abort)
@@ -200,6 +203,30 @@ async def events_cut_run(agent, assist, name, stops):
     check(len(assist.frames) == count and assist.stops == stops, f"{name} stops the audio")
     assist.event("VOICE_ASSISTANT_RUN_END")
     await agent.idle()
+
+
+async def late_answer(agent, port, key):
+    client = api.make_client(port, key)
+    gone = asyncio.Event()
+
+    async def on_stop(expected):
+        gone.set()
+
+    await asyncio.wait_for(client.connect(on_stop=on_stop, login=True), 10)
+    assist = Assist(client)
+    assist.delay = 4
+    await client.device_info()
+    await agent.command("start 900")
+    await asyncio.wait_for(assist.started.wait(), 10)
+    await agent.command("stop")
+    await asyncio.wait_for(gone.wait(), 3.5)
+    check(not assist.frames and assist.stops == [True], "no answer within 2 s of the stop: the connection is closed")
+    check("no Assist client" in await agent.command("start"), "the answer that comes later finds no run")
+    client = await connect(port, key)
+    assist = Assist(client)
+    await client.device_info()
+    await full_run(agent, assist, 10)
+    return client, assist
 
 
 def refused_start(binary, arguments, reason, message):
@@ -322,8 +349,8 @@ async def suite(binary, port, directory):
         assist.unsubscribe()
         await client.device_info()
         check("no Assist client" in await agent.command("start"), "unsubscribing is honoured")
-        assist = Assist(client)
-        await client.device_info()
+        await client.disconnect()
+        client, assist = await late_answer(agent, port, key)
         await reconnection(binary, port, key, key_file, agent, assist)
     finally:
         agent.stop()

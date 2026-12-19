@@ -52,6 +52,8 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 - `ERROR`, a UDP port in the response, no response within 10 s, no `RUN_END` within 60 s, more than 32 s of streaming, or a connection more than 1 s behind abort the run.
 - After an abort the agent waits up to 2 s for `RUN_END`, as ESPHome does, so the end of the old run does not end a new one. A `RUN_END` later than that, or a surplus one, ends whatever run is active then: events carry no run number, and ending a run is the safe side.
 - A response that arrives after the stop is answered with another abort, as ESPHome does.
+- Responses carry no run number either, and a late one could start the audio of a run that the client has not accepted. So every request has to be answered before the next one is sent: if the response is still missing when the 2 s after an abort are over, or when the client unsubscribes, the agent closes the connection. A run whose `RUN_END` comes before the response stays *draining* until the response is there.
+- A second response with `error` or a UDP port aborts a run that is already streaming.
 - `RUN_START` may come before or after the response. Unknown events and events without a run are ignored. A malformed voice message closes the connection.
 
 ### The end of a spoken answer
