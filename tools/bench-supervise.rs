@@ -1,7 +1,10 @@
 #![allow(unexpected_cfgs)]
 
-#[cfg(all(bench_test, bench_mute))]
-compile_error!("bench_test and bench_mute exclude each other");
+#[cfg(any(
+    all(bench_test, bench_mute),
+    all(bench_sensors, any(bench_test, bench_mute))
+))]
+compile_error!("bench_test, bench_mute and bench_sensors exclude each other");
 
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -54,14 +57,18 @@ fn plan() -> Result<Plan, String> {
     if std::env::args_os().len() != 1 {
         return Err("takes no arguments".to_string());
     }
+    #[cfg(bench_sensors)]
+    let input = ["--sensors", "/sys"];
+    #[cfg(not(bench_sensors))]
+    let input = ["--voice", "synthetic"];
     let fixed = [
         "serve",
         "--mac",
         "02:00:00:00:00:01",
         "--listen",
         "127.0.0.1:26053",
-        "--voice",
-        "synthetic",
+        input[0],
+        input[1],
         "--encryption-key-file",
         "./key",
     ];

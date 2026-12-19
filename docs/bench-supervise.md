@@ -18,7 +18,7 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise
 ```
 
-Only the standard library is used. Keep the relative source path as shown. A different path can change the binary. With rustc 1.100.0 the SHA-256 is `13455ec537db005ea679bc211e47fb70ea522583feed7a12547e94074dc5d6fe` (458592 bytes, static, stripped). This default build starts only the agent, as above, and the opt-in builds below cannot be made by accident: they need their own `--cfg`.
+Only the standard library is used. Keep the relative source path as shown. A different path can change the binary. With rustc 1.100.0 the SHA-256 is `3c6a498b48611d5a0823f791db47e6c104776c844b2bcba44e4633ee4e7b3d1a` (458592 bytes, static, stripped). This default build starts only the agent, as above, and the opt-in builds below cannot be made by accident: they need their own `--cfg`.
 
 ## Usage
 
@@ -59,6 +59,14 @@ While the helper has not reaped the child, the pid cannot belong to another proc
 - Stdin, stdout and stderr are the helper's own, not `/dev/null`. The helper never reads stdin.
 - The signal mask of the helper is restored in the child.
 
+## Temporary sensor check
+
+Adding `--cfg bench_sensors` to the build command replaces `--voice synthetic` with `--sensors /sys`. The helper takes no arguments. All other options and deadlines stay fixed. With the compiler above its SHA-256 is `dc263f7905df089f63d1a42e8ea3ad1730e5d78e751b9940e5ed823ec1f8f94b`. The default agent at 0cffd28 built with `cargo build --frozen --target aarch64-unknown-linux-musl --release -p opendot-agent` had SHA-256 `77c6c29289e455ae04af04820c85328f0c80d724aebf3392b3ada159cfc35d1a`.
+
+This check only reads CPU and light sensor files every ten seconds. Reading the light sensor causes I²C traffic. On the former USB bench, require separate owner authorization, review, the Echo lock and a pinned second SSH session. Check normal committed boot, zero failures, read-only UBI, available RAM, executable tmpfs, no existing listener on the lab port and no relevant kernel errors. Use a private RAM directory, verify both hashes, use a disposable key and forward only over loopback to an isolated lab.
+
+Stop on any new I²C, CPLD or thermal error. Verify the child and stop it as above. Require a reaped child, no remaining processes or listener, the same boot and unchanged services before removing the exact test files and releasing the lock. A stuck kernel read can survive KILL. If the helper cannot reap the child or access is lost, stop, retain the lock and files and notify the owner. Never unbind a driver or reboot remotely to clear this. The owner might have to cycle power and restore physical access.
+
 ## Mute build
 
 **Do not press any button or run either mute probe while the USB wires are attached.** The owner confirmed disconnection on 19 December 2026. This does not approve any button or microphone test. A separate trial needs owner approval and the Echo lock. Review access and recovery without USB before a separate trial.
@@ -78,7 +86,7 @@ rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-fe
 sha256sum bench-supervise-mute
 ```
 
-With rustc 1.100.0 the SHA-256 is `36c4e56b5112cd39e6184aa3fb294920310becf1ec8fb6c49d82c7595ac7fac4` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
+With rustc 1.100.0 the SHA-256 is `b94cbebaf385611495bf341444325fa8f85c055acb27c478b9107409e5bb5b7b` (459104 bytes, static, stripped). `micprobe` itself is built as in [mic.md](mic.md) and is not changed by this.
 
 ### Checking the log
 
@@ -110,7 +118,7 @@ The check says which raw levels were seen and when they changed. It makes no cla
 
 ## Tests
 
-`tools/test-bench-supervise.sh [AGENT]` builds three host variants of the helper, one with the fixed command, one with `--cfg bench_mute` and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped builds have none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
+`tools/test-bench-supervise.sh [AGENT]` builds four host variants of the helper, one with the fixed command, one with `--cfg bench_mute`, one with `--cfg bench_sensors` and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped builds have none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
 
 It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; for the fixed build that it starts the agent with exactly its arguments and a lifetime of 300 s; for the mute build everything under "Mute build"; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
 

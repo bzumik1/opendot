@@ -85,9 +85,13 @@ TEST=$WORK/test
 FIXED=$WORK/fixed
 MUTE=$WORK/mute
 
-DESC="the two opt-in builds exclude each other"
-rustc --edition 2024 --cfg bench_test --cfg bench_mute -o "$WORK/both" "$SRC" > /dev/null 2>&1
-[ "$?" != 0 ] && [ ! -e "$WORK/both" ] && pass "$DESC" || fail "$DESC"
+SENSORS=$WORK/sensors
+rustc --edition 2024 -C opt-level=1 --cfg bench_sensors -o "$SENSORS" "$SRC" || exit 1
+for pair in "test mute" "test sensors" "mute sensors"; do
+	DESC="the $pair builds exclude each other"
+	rustc --edition 2024 --cfg "bench_${pair% *}" --cfg "bench_${pair#* }" -o "$WORK/both" "$SRC" > "$WORK/conflict" 2>&1
+	[ "$?" != 0 ] && [ ! -e "$WORK/both" ] && has "$WORK/conflict" "exclude each other" && pass "$DESC" || fail "$DESC"
+done
 
 DESC="a child that obeys TERM ends at the lifetime with status 124"
 BENCH_PROGRAM=/bin/sh BENCH_LIFETIME_MS=1000 BENCH_GRACE_MS=3000 "$TEST" -c 'exec sleep 30' > /dev/null 2> "$WORK/t1.log"
@@ -196,6 +200,16 @@ chmod +x "$WORK/fx/opendot-agent"
 rc=$?
 printf 'serve\n--mac\n02:00:00:00:00:01\n--listen\n127.0.0.1:26053\n--voice\nsynthetic\n--encryption-key-file\n./key\n' > "$WORK/fx/want"
 [ "$rc" = 0 ] && cmp -s "$WORK/fx/argv" "$WORK/fx/want" && has "$WORK/fx.log" "lifetime 300 s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
+
+DESC="the sensors build refuses arguments"
+(cd "$WORK/empty" && "$SENSORS" serve > /dev/null 2> "$WORK/sensors.log")
+[ "$?" = 125 ] && has "$WORK/sensors.log" "takes no arguments" && pass "$DESC" || fail "$DESC"
+
+DESC="the sensors build only serves sensors under the fixed deadline"
+(cd "$WORK/fx" && "$SENSORS" > /dev/null 2> "$WORK/sensors.log")
+rc=$?
+sed 's/^--voice$/--sensors/;s|^synthetic$|/sys|' "$WORK/fx/want" > "$WORK/fx/sensors"
+[ "$rc" = 0 ] && cmp -s "$WORK/fx/argv" "$WORK/fx/sensors" && has "$WORK/sensors.log" "lifetime 300 s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
 
 MD=$WORK/mute-dir
 mkdir "$MD"
