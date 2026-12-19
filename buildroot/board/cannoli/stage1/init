@@ -8,6 +8,7 @@ IDENTITY=$NEWROOT/etc/opendot/running-system
 MANIFEST=/etc/opendot/system.manifest
 CHOSEN=/sys/firmware/devicetree/base/chosen
 BLOCK_BYTES=4096
+CA_LIMIT=65536
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -30,6 +31,26 @@ take() {
 	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
 	mkdir -p "$(dirname "$2")"
 	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
+}
+
+take_ca() {
+	ca_dir=$(dirname "$1")
+	[ -d "$ca_dir" ] && [ ! -L "$ca_dir" ] || return 0
+	[ -e "$1" ] || [ -L "$1" ] || return 0
+	ca_new=$2.new
+	ca_probe=$2.probe
+	rm -rf "$ca_new" "$ca_probe"
+	if [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] && mkdir -p "$(dirname "$2")" &&
+		dd if="$1" of="$ca_probe" bs=1 skip="$4" count=1 2> /dev/null && [ ! -s "$ca_probe" ] &&
+		dd if="$1" of="$ca_new" bs=1 count="$4" 2> /dev/null && [ -s "$ca_new" ] &&
+		chmod "$3" "$ca_new" && rm -rf "$2" && mv "$ca_new" "$2"; then
+		rm -f "$ca_probe"
+		log "copied $1"
+	else
+		rm -rf "$ca_new" "$ca_probe"
+		log "not copying $1: it is not a plain file of 1 to $4 bytes or could not be copied"
+	fi
+	return 0
 }
 
 read_manifest() {
@@ -190,6 +211,7 @@ if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
 	take "$DATA/techo5-linux/dropbear/dropbear_ed25519_host_key" "$NEWROOT/etc/dropbear/dropbear_ed25519_host_key" 0600
 	take "$DATA/techo5-linux/wlan-mac" "$NEWROOT/etc/opendot/wlan-mac" 0644
 	[ -L "$DATA/opendot" ] || take "$DATA/opendot/api.key" "$NEWROOT/etc/opendot/api.key" 0600
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/ha-ca.pem" "$NEWROOT/etc/opendot/ha-ca.pem" 0600 "$CA_LIMIT"
 	umount "$DATA" || fail "userdata did not unmount"
 else
 	log "userdata did not mount read-only; using the image's own settings"

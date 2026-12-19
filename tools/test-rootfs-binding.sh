@@ -90,6 +90,21 @@ ln -s "/nand/data$v" "/dev/ubiblock$v"
 S
 	stub dd <<'S'
 #!/bin/sh
+case "$1" in
+if=/dev/ubiblock*) ;;
+*)
+	case "$*" in
+	*ha-ca.pem.new*)
+		echo "copy $*" >> /events
+		[ ! -e /nand/ca_copy_fails ] || {
+			head -c 10 "${1#if=}" > "${2#of=}"
+			exit 1
+		}
+		;;
+	esac
+	exec /bin/busybox dd "$@"
+	;;
+esac
 echo "read $1" >> /events
 [ ! -e /nand/at_open ] || . /nand/at_open
 if [ -e /nand/late_error ]; then
@@ -398,6 +413,139 @@ api_key_tests() {
 	api_key_skipped "folder is a dangling link"
 }
 
+CA_MARK=opendot-synthetic-ca-fixture-not-a-secret
+CA_LIMIT=65536
+
+ca_fixture() {
+	{
+		printf '%s\n\000\377' "$CA_MARK"
+		head -c 140000 /dev/zero | tr '\0' z
+	} | head -c "$1" > "$T/nand/ca.fixture"
+}
+
+ca_case() {
+	case_tree "$1" 1
+	printf '%s\n\000\377 tail, no newline' "$API_MARK" > "$T/nand/api.fixture"
+	D=$T/mnt/data/opendot
+	mkdir -p "$D"
+	cat "$T/nand/api.fixture" > "$D/api.key"
+	ca_fixture "$3"
+	cat "$T/nand/ca.fixture" > "$D/ha-ca.pem"
+	eval "$4"
+	[ "$1" = a ] && vol=4 || vol=5
+	boots "$2" "$vol"
+}
+
+ca_quiet() {
+	left=$(ls -A "$T/newroot/etc/opendot" | grep -c '^ha-ca\.pem\.')
+	[ "$left" = 0 ] && ! grep -qF "$CA_MARK" "$T/log" "$T/events" "$T/out"
+	verdict $? "no CA temporary file is left and no CA contents reach the log, the events or the output, $1"
+}
+
+ca_api_intact() {
+	got=$T/newroot/etc/opendot/api.key
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$T/nand/api.fixture" && [ "$(stat -c %a "$got")" = 600 ]
+	verdict $? "the API key is still imported byte for byte with mode 600, $1"
+}
+
+ca_imported() {
+	got=$T/newroot/etc/opendot/ha-ca.pem
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$T/nand/ca.fixture" && [ "$(stat -c %a "$got")" = 600 ]
+	verdict $? "stage 1 imports the CA bundle byte for byte with mode 600, $1"
+	[ -f "$D/ha-ca.pem" ] && [ ! -L "$D/ha-ca.pem" ] && cmp -s "$D/ha-ca.pem" "$T/nand/ca.fixture"
+	verdict $? "the original CA bundle in userdata is unchanged, $1"
+	grep -q '^copy ' "$T/events" && grep -q "copied /mnt/data/opendot/ha-ca.pem" "$T/log"
+	verdict $? "the CA copy is logged by path only, $1"
+	ca_quiet "$1"
+}
+
+ca_skipped() {
+	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ] && [ ! -L "$T/newroot/etc/opendot/ha-ca.pem" ]
+	verdict $? "no CA bundle is imported: $1"
+	ca_quiet "$1"
+	! grep -q '^copy ' "$T/events"
+	verdict $? "nothing of the CA input is copied: $1"
+}
+
+ca_ignored() {
+	ca_skipped "$1"
+	ca_api_intact "$1"
+}
+
+ca_tests() {
+	for slot in a b; do
+		ca_case "$slot" "slot $slot with a CA bundle, source mode 644" 1500 'chmod 644 $D/ha-ca.pem'
+		ca_imported "slot $slot, source mode 644"
+		ca_api_intact "slot $slot, source mode 644"
+		ca_case "$slot" "slot $slot with a CA bundle, source mode 600" 1500 'chmod 600 $D/ha-ca.pem'
+		ca_imported "slot $slot, source mode 600"
+		ca_api_intact "slot $slot, source mode 600"
+		ca_case "$slot" "slot $slot with a CA bundle of exactly $CA_LIMIT bytes" "$CA_LIMIT" ':'
+		ca_imported "slot $slot, $CA_LIMIT bytes"
+		ca_api_intact "slot $slot, $CA_LIMIT bytes"
+		ca_case "$slot" "slot $slot with a CA bundle one byte over the limit" $((CA_LIMIT + 1)) ':'
+		ca_ignored "slot $slot, $((CA_LIMIT + 1)) bytes"
+		grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
+		verdict $? "the oversized CA bundle is logged as not copied, slot $slot"
+	done
+	ca_case b "a CA bundle of one byte" 1 ':'
+	ca_imported "one byte"
+	ca_case b "a CA bundle of $((CA_LIMIT - 1)) bytes" $((CA_LIMIT - 1)) ':'
+	ca_imported "$((CA_LIMIT - 1)) bytes"
+	ca_case b "a CA bundle far over the limit" 131072 ':'
+	ca_ignored "131072 bytes"
+	ca_case b "a CA bundle without an API key" 1500 'rm $D/api.key'
+	ca_imported "no API key"
+	[ ! -e "$T/newroot/etc/opendot/api.key" ]
+	verdict $? "no API key appears from a CA bundle alone"
+	ca_case b "no CA bundle" 1500 'rm $D/ha-ca.pem'
+	ca_ignored "no file"
+	ca_case b "an empty CA bundle" 1500 ': > $D/ha-ca.pem'
+	ca_ignored "empty file"
+	ca_case b "a CA bundle that is a link" 1500 'mv $D/ha-ca.pem $D/real.pem; ln -s real.pem $D/ha-ca.pem'
+	ca_ignored "file is a link"
+	ca_case b "a CA bundle that is a link to a device" 1500 'rm $D/ha-ca.pem; ln -s /dev/zero $D/ha-ca.pem'
+	ca_ignored "file is a link to /dev/zero"
+	ca_case b "a CA bundle that is a dangling link" 1500 'rm $D/ha-ca.pem; ln -s nowhere $D/ha-ca.pem'
+	ca_ignored "file is a dangling link"
+	ca_case b "a CA bundle that is a folder" 1500 'rm $D/ha-ca.pem; mkdir $D/ha-ca.pem; cp $T/nand/ca.fixture $D/ha-ca.pem/inner'
+	ca_ignored "file is a folder"
+	ca_case b "a CA bundle that is a named pipe" 1500 'rm $D/ha-ca.pem; mkfifo $D/ha-ca.pem'
+	ca_ignored "file is a named pipe"
+	ca_case b "a CA folder that is a link" 1500 'mv $D $T/mnt/data/elsewhere; ln -s elsewhere $D'
+	ca_skipped "folder is a link"
+	ca_case b "a CA folder that is a dangling link" 1500 'rm -r $D; ln -s nowhere $D'
+	ca_skipped "folder is a dangling link"
+	ca_case b "a CA folder that is a file" 1500 'rm -r $D; echo x > $D'
+	ca_skipped "folder is a file"
+	ca_case b "no CA folder" 1500 'rm -r $D'
+	ca_skipped "no folder"
+
+	ca_case b "a CA copy that fails after a few bytes" 1500 ': > $T/nand/ca_copy_fails'
+	grep -q '^copy ' "$T/events" && grep -q "not copying /mnt/data/opendot/ha-ca.pem" "$T/log"
+	verdict $? "the failed CA copy was attempted and is logged as not copied"
+	[ ! -e "$T/newroot/etc/opendot/ha-ca.pem" ]
+	verdict $? "no CA bundle is left after the failed copy"
+	ca_quiet "the copy fails halfway"
+	ca_api_intact "the copy fails halfway"
+
+	ca_case b "a CA bundle that replaces one the image ships" 1500 'echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	ca_imported "over a file in the image"
+	ca_case b "an image CA bundle and no CA bundle in userdata" 1500 'rm $D/ha-ca.pem; echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	[ "$(cat "$T/newroot/etc/opendot/ha-ca.pem")" = old ]
+	verdict $? "the CA bundle of the image is kept when userdata has none"
+	ca_case b "an image that ships a CA bundle as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem" > $T/nand/at_overlay'
+	ca_imported "over a link in the image"
+	[ ! -e "$T/newroot/target" ]
+	verdict $? "the target of the link in the image is not written"
+	ca_case b "an image that ships the CA temporary name as a link" 1500 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/target /newroot/etc/opendot/ha-ca.pem.new" > $T/nand/at_overlay'
+	ca_imported "over a temporary link in the image"
+	[ ! -e "$T/newroot/target" ]
+	verdict $? "the target of the temporary link in the image is not written"
+	ca_case b "an image that ships a folder where the CA bundle goes" 1500 'echo "mkdir -p /newroot/etc/opendot/ha-ca.pem/inner" > $T/nand/at_overlay'
+	ca_imported "over a folder in the image"
+}
+
 init_tests() {
 	[ -d "$WORK/base" ] || base_tree
 	case_tree a 0; boots "committed slot a" 4
@@ -421,6 +569,7 @@ init_tests() {
 	case_tree b 1; cat "$WORK/other.sqfs" > "$T/nand/data0_4"; boots "slot b while system_a holds another system" 5
 
 	api_key_tests
+	ca_tests
 
 	for trial in 0 1; do
 		case_tree b $trial; rm "${CHOSEN:?}/opendot,slot"; refuses "missing slot, trial=$trial" "no /chosen/opendot,slot"
