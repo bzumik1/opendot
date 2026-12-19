@@ -1,5 +1,7 @@
 #[cfg(feature = "simulated-output")]
 use crate::output::{self, Output};
+#[cfg(feature = "announce-https")]
+use crate::session_time::{self, Clock};
 use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
@@ -247,6 +249,19 @@ impl Drop for ClientSlot {
     }
 }
 
+#[cfg(feature = "announce-https")]
+struct Timekeeper {
+    clock: Arc<Clock>,
+    wake: UnixStream,
+}
+
+#[cfg(feature = "announce-https")]
+impl Drop for Timekeeper {
+    fn drop(&mut self) {
+        self.clock.close();
+    }
+}
+
 enum Flow {
     Continue,
     Close(&'static str),
@@ -257,6 +272,8 @@ struct Connection<'a> {
     voice: Option<voice::Link<'a>>,
     #[cfg(feature = "simulated-output")]
     output: Option<output::Link<'a>>,
+    #[cfg(feature = "announce-https")]
+    time: Option<Timekeeper>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -275,6 +292,8 @@ impl<'a> Connection<'a> {
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
+            #[cfg(feature = "announce-https")]
+            time: None,
             config,
             noise: config
                 .encryption
@@ -302,6 +321,8 @@ impl<'a> Connection<'a> {
         if let Some(output) = self.config.output.as_deref() {
             self.output = Some(output.attach()?);
         }
+        #[cfg(feature = "announce-https")]
+        self.keep_time()?;
         let mut chunk = [0u8; 1024];
         loop {
             let now = Instant::now();
@@ -344,6 +365,8 @@ impl<'a> Connection<'a> {
                 }
                 wait = wait.min(due - now);
             }
+            #[cfg(feature = "announce-https")]
+            self.ask_time()?;
             let voice = self.voice.as_ref().map(|link| (link.voice, link.id));
             let mut step = match voice {
                 Some((voice, id)) => voice.step(id, &mut self)?,
@@ -384,7 +407,34 @@ impl<'a> Connection<'a> {
         let voice = self.voice.iter().map(|link| &link.wake);
         #[cfg(feature = "simulated-output")]
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
+        #[cfg(feature = "announce-https")]
+        let voice = voice.chain(self.time.iter().map(|time| &time.wake));
         voice
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn keep_time(&mut self) -> io::Result<()> {
+        if self.noise.is_none() || self.config.player.is_none() {
+            return Ok(());
+        }
+        let (clock, wake) = Clock::pair(session_time::PATIENCE)?;
+        let clock = Arc::new(clock);
+        if let Some(link) = &mut self.voice {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        if let Some(link) = &mut self.output {
+            link.clock = Some(Arc::clone(&clock));
+        }
+        self.time = Some(Timekeeper { clock, wake });
+        Ok(())
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn ask_time(&mut self) -> io::Result<()> {
+        if self.time.as_ref().is_some_and(|t| t.clock.take_request()) {
+            self.send(session_time::REQUEST, &[])?;
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "simulated-output"))]
@@ -505,6 +555,12 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
+                }
+            }
+            #[cfg(feature = "announce-https")]
+            session_time::RESPONSE => {
+                if let Some(time) = &self.time {
+                    time.clock.receive(&frame.payload);
                 }
             }
             kind => {

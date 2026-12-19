@@ -1,12 +1,12 @@
+use crate::output::Order;
 use std::{
     io::Write,
     os::unix::net::UnixStream,
     sync::{Arc, OnceLock},
-    time::Instant,
 };
 
 pub trait Speaker: Send + Sync {
-    fn speak(&self, urls: &[&str], received: Instant, done: Completion) -> Result<u64, String>;
+    fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;
     fn hush(&self, id: u64);
     fn interrupt(&self);
 }

@@ -5,6 +5,8 @@ mod api;
 mod console;
 #[cfg(feature = "announce")]
 mod http_source;
+#[cfg(feature = "announce-https")]
+mod https_source;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -13,6 +15,8 @@ mod panel;
 #[cfg(feature = "simulated-output")]
 mod pcm;
 mod proto;
+#[cfg(feature = "announce-https")]
+mod session_time;
 #[cfg(feature = "announce")]
 mod speech;
 mod voice;
@@ -106,7 +110,8 @@ fn announcer(
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
 ) -> Result<Arc<dyn output::Playback>, String> {
-    let count = sources.len();
+    let secure = sources.iter().filter(|source| source.secured()).count();
+    let plain = sources.len() - secure;
     let sink = announce::SoftwareSink::default();
     let sink: announce::Device = match capture {
         Some(path) => Box::new(announce::Capture::create(sink, path)?),
@@ -126,8 +131,47 @@ fn announcer(
             return Err("the voice satellite already has another output".into());
         }
     }
-    eprintln!("announce: playing from {count} approved loopback source(s), software output only");
+    let extra = if secure == 0 {
+        String::new()
+    } else {
+        format!(" and {secure} approved HTTPS")
+    };
+    eprintln!(
+        "announce: playing from {plain} approved loopback{extra} source(s), software output only"
+    );
     Ok(player)
+}
+
+#[cfg(feature = "announce-https")]
+#[derive(Default)]
+struct Secure {
+    sites: Vec<https_source::Site>,
+    pins: Vec<https_source::Pin>,
+    ca: Option<PathBuf>,
+}
+
+#[cfg(feature = "announce-https")]
+impl Secure {
+    fn sources(&self) -> Result<Vec<http_source::Origin>, String> {
+        if self.sites.is_empty() {
+            return match (&self.ca, self.pins.is_empty()) {
+                (None, true) => Ok(Vec::new()),
+                _ => Err(
+                    "--announce-ca and --announce-address need an https --announce-source".into(),
+                ),
+            };
+        }
+        let ca = self
+            .ca
+            .as_deref()
+            .ok_or("an https --announce-source needs --announce-ca")?;
+        https_source::check_pins(&self.pins, &self.sites)?;
+        let trust = Arc::new(https_source::Trust::load(ca)?);
+        self.sites
+            .iter()
+            .map(|site| http_source::Origin::secure(site, &self.pins, &trust))
+            .collect()
+    }
 }
 
 #[cfg(feature = "simulated-output")]
@@ -148,6 +192,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut output = None;
     #[cfg(feature = "announce")]
     let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
+    #[cfg(feature = "announce-https")]
+    let mut secure = Secure::default();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
@@ -176,6 +222,18 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             }
             #[cfg(feature = "simulated-output")]
             "--output" => return Err(format!("unknown output {value:?}: use simulated")),
+            #[cfg(feature = "announce-https")]
+            "--announce-source" if value.starts_with("https://") => {
+                secure.sites.push(https_source::Site::parse(&value)?);
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-address" => secure.pins.push(https_source::Pin::parse(&value)?),
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" if secure.ca.is_some() => {
+                return Err("--announce-ca can be given once".into());
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" => secure.ca = Some(PathBuf::from(value)),
             #[cfg(feature = "announce")]
             "--announce-source" => announce_sources.push(http_source::Origin::parse(&value)?),
             #[cfg(feature = "announce")]
@@ -183,6 +241,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             _ => return Err(format!("unknown option {flag}")),
         }
     }
+    #[cfg(feature = "announce-https")]
+    announce_sources.extend(secure.sources()?);
     let listen: SocketAddr = listen
         .parse()
         .map_err(|_| format!("invalid listen address {listen:?}"))?;
@@ -359,6 +419,72 @@ mod tests {
         for option in ["--announce-source", "--announce-capture"] {
             assert_eq!(refusal(&[option, "x"]), format!("unknown option {option}"));
         }
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    #[test]
+    fn a_build_without_the_feature_has_no_https() {
+        for option in ["--announce-ca", "--announce-address"] {
+            assert_eq!(refusal(&[option, "x"]), format!("unknown option {option}"));
+        }
+        #[cfg(feature = "announce")]
+        assert_eq!(
+            refusal(&["--announce-source", "https://192.0.2.1:8123/api/"]),
+            "the announcement source must be http://LOOPBACK-IP:PORT/PATH/"
+        );
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn an_https_source_needs_a_ca_an_address_and_a_key() {
+        let ca = env::temp_dir().join(format!("opendot-main-ca-{}", std::process::id()));
+        fs::write(&ca, https_source::tests::authority_pem()).unwrap();
+        let with_ca = ["--announce-ca", ca.to_str().unwrap()];
+        let pin = ["--announce-address", "ha.example=192.0.2.1"];
+        let named = ["--announce-source", "https://ha.example:8123/api/"];
+        let pinned = ["--announce-source", "https://192.0.2.1:8123/api/"];
+        let rest = ["--mac", "02:00:00:00:00:01", "--output", "simulated"];
+        let cases: [(&[&[&str]], &str); 8] = [
+            (&[&pinned], "an https --announce-source needs --announce-ca"),
+            (
+                &[&with_ca],
+                "--announce-ca and --announce-address need an https --announce-source",
+            ),
+            (
+                &[&pin],
+                "--announce-ca and --announce-address need an https --announce-source",
+            ),
+            (
+                &[&named, &with_ca],
+                "an announcement source with a name needs --announce-address",
+            ),
+            (
+                &[&pinned, &with_ca, &pin],
+                "--announce-address names no announcement source",
+            ),
+            (
+                &[&named, &with_ca, &pin, &pin],
+                "--announce-address gives one name twice",
+            ),
+            (
+                &[&named, &with_ca, &with_ca, &pin],
+                "--announce-ca can be given once",
+            ),
+            (&[&named, &with_ca, &pin, &rest], api::OUTPUT_NEEDS_KEY),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(refusal(&args.concat()), expected);
+        }
+        for source in [
+            "http://192.0.2.1:8123/api/",
+            "https://192.0.2.1:443/secret/",
+        ] {
+            let refused = refusal(&["--announce-source", source]);
+            assert!(!refused.contains("192.0.2.1") && !refused.contains("secret"));
+        }
+        let missing = refusal(&[&pinned[..], &["--announce-ca", "/nowhere/secret"]].concat());
+        assert_eq!(missing, "cannot read the CA file: entity not found");
+        fs::remove_file(ca).unwrap();
     }
 
     #[cfg(feature = "announce")]

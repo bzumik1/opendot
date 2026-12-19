@@ -1,6 +1,6 @@
 use crate::{
     http_source::{self, Body, Limits, Origin, Refusal},
-    output::{Output, Playback},
+    output::{Order, Output, Playback},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
     wav::{DecodeError, Decoder},
@@ -378,7 +378,7 @@ impl Player {
 }
 
 impl Playback for Player {
-    fn announce(&self, url: &str, received: Instant) -> Result<(), String> {
+    fn announce(&self, url: &str, order: Order) -> Result<(), String> {
         let target = self.admit(url)?;
         let worker = self.worker()?;
         let job = self.replace();
@@ -390,7 +390,7 @@ impl Playback for Player {
             cue: true,
             targets: vec![target],
             limits: self.limits,
-            received,
+            order,
             job,
         };
         self.spawn(worker, task, None)
@@ -402,7 +402,7 @@ impl Playback for Player {
 }
 
 impl Speaker for Player {
-    fn speak(&self, urls: &[&str], received: Instant, done: Completion) -> Result<u64, String> {
+    fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String> {
         let targets = urls
             .iter()
             .map(|url| self.admit(url))
@@ -414,7 +414,7 @@ impl Speaker for Player {
             cue: false,
             targets,
             limits: self.limits,
-            received,
+            order,
             job,
         };
         self.spawn(worker, task, Some(done))?;
@@ -439,7 +439,7 @@ struct Task {
     cue: bool,
     targets: Vec<Target>,
     limits: Limits,
-    received: Instant,
+    order: Order,
     job: Job,
 }
 
@@ -508,7 +508,7 @@ impl Task {
     ) -> Result<Opened, String> {
         let cancel = &*self.job.cancel;
         sink.begin(CUE_FORMAT);
-        report.cue = self.received.elapsed();
+        report.cue = self.order.received.elapsed();
         shared.started(self.job.id);
         let (opened, cued) = thread::scope(|scope| {
             let cueing = thread::Builder::new()
@@ -553,9 +553,15 @@ impl Task {
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.cancel);
-        let body = http_source::fetch(&target.origin, &target.path, self.limits, cancel)
-            .map_err(Refusal::describe)?;
-        report.response = Some(body.responded - self.received);
+        let body = http_source::fetch(
+            &target.origin,
+            &target.path,
+            self.limits,
+            cancel,
+            &self.order,
+        )
+        .map_err(Refusal::describe)?;
+        report.response = Some(body.responded - self.order.received);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         report.format = Some(decoder.format());
         let first = decoder
@@ -563,7 +569,7 @@ impl Task {
             .map_err(|e| failed(DecodeError::Io(e)))?
             .ok_or("no audio in the stream")?
             .to_vec();
-        report.first_block = Some(self.received.elapsed());
+        report.first_block = Some(self.order.received.elapsed());
         log_start(report, self.cue);
         Ok((decoder, first))
     }
@@ -802,9 +808,7 @@ mod tests {
             let _ = s.write_all(b"0\r\n\r\n");
         });
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(h.output.playing());
         let started = Instant::now();
@@ -853,9 +857,7 @@ mod tests {
             let _ = s.write_all(&body);
         });
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         let report = settle(&h.player);
         assert_eq!(report.outcome, Outcome::Finished);
         let response = report.response.unwrap();
@@ -875,9 +877,7 @@ mod tests {
             let _ = release.recv_timeout(Duration::from_secs(3));
         });
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         let started = Instant::now();
         h.player.stop();
@@ -911,9 +911,9 @@ mod tests {
             let _ = release.recv_timeout(Duration::from_secs(3));
         });
         let h = harness(addr);
-        h.player.announce(&url(addr), Instant::now()).unwrap();
+        h.player.announce(&url(addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
-        h.player.announce(&url(addr), Instant::now()).unwrap();
+        h.player.announce(&url(addr), Order::now()).unwrap();
         let report = settle(&h.player);
         assert_eq!(report.outcome, Outcome::Finished);
         assert_eq!(report.frames, 100);
@@ -943,9 +943,7 @@ mod tests {
                 let _ = s.write_all(response);
             });
             let h = harness(script.addr);
-            h.player
-                .announce(&url(script.addr), Instant::now())
-                .unwrap();
+            h.player.announce(&url(script.addr), Order::now()).unwrap();
             assert_eq!(settle(&h.player).outcome, Outcome::Failed(reason.into()));
             let next = serve(|mut s| {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
@@ -953,7 +951,7 @@ mod tests {
                 let _ = s.write_all(&pcm(960));
             });
             let h = harness(next.addr);
-            h.player.announce(&url(next.addr), Instant::now()).unwrap();
+            h.player.announce(&url(next.addr), Order::now()).unwrap();
             assert_eq!(settle(&h.player).outcome, Outcome::Finished);
         }
         let script = serve(|mut s| {
@@ -962,9 +960,7 @@ mod tests {
             let _ = s.write_all(&pcm(960));
         });
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         let report = settle(&h.player);
         assert_eq!(report.outcome, Outcome::Failed("stream ended early".into()));
         assert_eq!(report.frames, 480);
@@ -976,9 +972,7 @@ mod tests {
             let _ = release.recv_timeout(Duration::from_secs(3));
         });
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         assert_eq!(
             settle(&h.player).outcome,
             Outcome::Failed("stream stalled".into())
@@ -999,7 +993,7 @@ mod tests {
             "https://example.com/announce/x.wav".to_string(),
         ] {
             assert_eq!(
-                h.player.announce(&bad, Instant::now()),
+                h.player.announce(&bad, Order::now()),
                 Err("source not approved".into())
             );
         }
@@ -1020,16 +1014,16 @@ mod tests {
             .map(|_| h.player.worker().unwrap())
             .collect();
         let refused = ticket();
-        assert_eq!(h.player.announce(&source, Instant::now()), busy);
+        assert_eq!(h.player.announce(&source, Order::now()), busy);
         assert_eq!(
             h.player
-                .speak(&[&source], Instant::now(), refused.completion()),
+                .speak(&[&source], Order::now(), refused.completion()),
             Err("busy with earlier announcements".into())
         );
         assert!(!played(&refused));
         assert!(listener.accept().is_err());
         drop(held);
-        h.player.announce(&source, Instant::now()).unwrap();
+        h.player.announce(&source, Order::now()).unwrap();
         h.player.stop();
         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
     }
@@ -1099,9 +1093,7 @@ mod tests {
             });
             let h = harness(script.addr);
             h.output.change("test", |_| Level { percent, muted });
-            h.player
-                .announce(&url(script.addr), Instant::now())
-                .unwrap();
+            h.player.announce(&url(script.addr), Order::now()).unwrap();
             assert_eq!(settle(&h.player).outcome, Outcome::Finished);
             let gain = if muted {
                 0
@@ -1120,9 +1112,7 @@ mod tests {
     fn the_volume_and_the_mute_change_a_running_announcement() {
         let (script, hold) = held(constant(10_000, 48_000));
         let h = harness(script.addr);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         assert_eq!(h.wait_for(2400)[..2400], [10_000; 2400]);
         h.output.set_percent(50, "test");
         let count = h.samples().len();
@@ -1152,15 +1142,13 @@ mod tests {
         let h = harness(script.addr);
         h.listening.store(true, Ordering::SeqCst);
         assert_eq!(
-            h.player.announce(&url(script.addr), Instant::now()),
+            h.player.announce(&url(script.addr), Order::now()),
             Err("the voice input is open".into())
         );
         assert!(!h.output.playing());
         assert!(h.record.lock().unwrap().formats.is_empty());
         h.listening.store(false, Ordering::SeqCst);
-        h.player
-            .announce(&url(script.addr), Instant::now())
-            .unwrap();
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         h.player.interrupt();
         assert!(!h.output.playing());
@@ -1251,7 +1239,7 @@ mod tests {
         let ticket = ticket();
         let started = Instant::now();
         player
-            .speak(&[&url(script.addr)], started, ticket.completion())
+            .speak(&[&url(script.addr)], Order::now(), ticket.completion())
             .unwrap();
         assert!(played(&ticket));
         assert!(started.elapsed() >= Duration::from_millis(100));
@@ -1267,7 +1255,7 @@ mod tests {
         let ended = ticket();
         let id = h
             .player
-            .speak(&[&url(script.addr)], Instant::now(), ended.completion())
+            .speak(&[&url(script.addr)], Order::now(), ended.completion())
             .unwrap();
         h.wait_playing();
         h.player.hush(id + 1);
@@ -1284,19 +1272,19 @@ mod tests {
         let (first, second, refused) = (ticket(), ticket(), ticket());
         let source = url(script.addr);
         h.player
-            .speak(&[&source], Instant::now(), first.completion())
+            .speak(&[&source], Order::now(), first.completion())
             .unwrap();
         h.wait_playing();
         let elsewhere = format!("http://{}/elsewhere/x.wav", script.addr);
         assert_eq!(
             h.player
-                .speak(&[&elsewhere], Instant::now(), refused.completion()),
+                .speak(&[&elsewhere], Order::now(), refused.completion()),
             Err("source not approved".into())
         );
         assert!(!played(&refused));
         assert_eq!(first.played(), None);
         h.player
-            .speak(&[&source], Instant::now(), second.completion())
+            .speak(&[&source], Order::now(), second.completion())
             .unwrap();
         assert!(!played(&first));
         assert!(!played(&second));
@@ -1320,7 +1308,7 @@ mod tests {
         let ticket = ticket();
         let urls = [&*url(before.addr), &*url(after.addr)];
         player
-            .speak(&urls, Instant::now(), ticket.completion())
+            .speak(&urls, Order::now(), ticket.completion())
             .unwrap();
         assert!(played(&ticket));
         let captured = std::fs::read(&path).unwrap();

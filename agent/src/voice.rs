@@ -1,6 +1,11 @@
 use crate::proto::{Fields, FrameError, Message, Value};
+#[cfg(feature = "announce-https")]
+use crate::session_time::Clock;
 #[cfg(feature = "announce")]
-use crate::speech::{Speaker, Ticket};
+use crate::{
+    output::Order,
+    speech::{Speaker, Ticket},
+};
 use std::{
     fmt,
     io::{self, BufRead, ErrorKind, Read, Write},
@@ -476,7 +481,7 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    fn answer(&self, id: u64, payload: &[u8]) -> io::Result<()> {
+    fn answer(&self, id: u64, payload: &[u8], order: Order) -> io::Result<()> {
         let mut inner = self.lock();
         let expected = matches!(inner.phase, Phase::AwaitingEnd { .. }) && !inner.unanswered;
         if !inner.owned_by(id) || !expected {
@@ -490,7 +495,7 @@ impl Voice {
             return Ok(());
         };
         let ticket = Ticket::new(Arc::clone(&owner.waker));
-        match speaker.speak(&[url], Instant::now(), ticket.completion()) {
+        match speaker.speak(&[url], order, ticket.completion()) {
             Ok(id) => {
                 inner.responding = true;
                 inner.speech = Some(Speech {
@@ -506,7 +511,7 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    fn announce(&self, id: u64, payload: &[u8]) -> io::Result<Reply> {
+    fn announce(&self, id: u64, payload: &[u8], order: Order) -> io::Result<Reply> {
         let (urls, conversation) = announcement(payload)?;
         let Some(speaker) = self.speaker.get() else {
             return Ok(None);
@@ -523,7 +528,7 @@ impl Voice {
         } else if urls.is_empty() {
             Err("it has no audio".into())
         } else {
-            speaker.speak(&urls, Instant::now(), done)
+            speaker.speak(&urls, order, done)
         };
         let id = match spoken {
             Ok(id) => {
@@ -679,6 +684,8 @@ impl Voice {
             voice: self,
             id: inner.next_id,
             wake,
+            #[cfg(feature = "announce-https")]
+            clock: None,
             waker: Arc::new(waker),
         })
     }
@@ -1001,10 +1008,21 @@ pub struct Link<'a> {
     pub voice: &'a Voice,
     pub id: u64,
     pub wake: UnixStream,
+    #[cfg(feature = "announce-https")]
+    pub clock: Option<Arc<Clock>>,
     waker: Arc<UnixStream>,
 }
 
 impl Link<'_> {
+    #[cfg(feature = "announce")]
+    fn order(&self) -> Order {
+        Order {
+            #[cfg(feature = "announce-https")]
+            clock: self.clock.clone(),
+            ..Order::now()
+        }
+    }
+
     pub fn receive(&self, kind: u32, payload: &[u8]) -> io::Result<Reply> {
         match kind {
             SUBSCRIBE_REQUEST => {
@@ -1032,7 +1050,7 @@ impl Link<'_> {
                 self.voice.event(self.id, event);
                 #[cfg(feature = "announce")]
                 if event == EVENT_TTS_END {
-                    self.voice.answer(self.id, payload)?;
+                    self.voice.answer(self.id, payload, self.order())?;
                 }
                 Ok(None)
             }
@@ -1041,7 +1059,7 @@ impl Link<'_> {
                 Ok(None)
             }
             #[cfg(feature = "announce")]
-            ANNOUNCE_REQUEST => self.voice.announce(self.id, payload),
+            ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
             _ => Ok(None),
         }
@@ -2038,7 +2056,7 @@ mod tests {
         }
 
         impl Speaker for Fake {
-            fn speak(&self, urls: &[&str], _: Instant, done: Completion) -> Result<u64, String> {
+            fn speak(&self, urls: &[&str], _: Order, done: Completion) -> Result<u64, String> {
                 self.calls.lock().unwrap().push(urls.join(" "));
                 if *self.refuse.lock().unwrap() {
                     return Err("refused".into());
