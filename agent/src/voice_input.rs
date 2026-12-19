@@ -1390,6 +1390,147 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "announce")]
+    mod release {
+        use super::*;
+        use crate::{
+            output::Order,
+            speech::{Completion, Speaker},
+        };
+        use micprobe::decimate::{Decimator, VOICE_TAPS};
+        use std::sync::atomic::AtomicBool;
+
+        const PERIOD: usize = 1920;
+        const FACTOR: usize = UL9_RATE as usize / SAMPLE_RATE;
+
+        #[derive(Default)]
+        struct Playback {
+            generation: AtomicU64,
+            busy: AtomicBool,
+        }
+
+        impl Speaker for Playback {
+            fn speak(&self, _: &[&str], _: Order, _: Completion) -> Result<u64, String> {
+                unreachable!()
+            }
+
+            fn hush(&self, _: u64) {
+                unreachable!()
+            }
+
+            fn interrupt(&self) {}
+
+            fn generation(&self) -> u64 {
+                self.generation.load(Ordering::SeqCst)
+            }
+
+            fn playing(&self) -> bool {
+                false
+            }
+
+            fn quiet(&self) -> bool {
+                !self.busy.load(Ordering::SeqCst)
+            }
+        }
+
+        fn period(capture: &mut Capture, release: Option<&Playback>, raw: &mut Vec<f64>) -> State {
+            let (mut block, stamp) = capture.microphones.block_of(PERIOD as u64);
+            let now = capture.stepped.as_ref().unwrap();
+            if let Some(output) = release {
+                let release_frame = capture.microphones.frame() - PERIOD as u64 / 2;
+                now.store(
+                    capture.microphones.timebase().ns(release_frame),
+                    Ordering::SeqCst,
+                );
+                block[0][..PERIOD / 2].fill(i32::MAX / 2);
+                output.busy.store(false, Ordering::SeqCst);
+            }
+            raw.extend(block[0].iter().map(|&v| f64::from(v) / 2_147_483_648.0));
+            now.store(stamp.mono_ns, Ordering::SeqCst);
+            capture.deliver(&Period::new(block).0, stamp)
+        }
+
+        fn boundary(draining: bool) {
+            let model = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_MODEL").unwrap());
+            let word =
+                recording(Path::new(&env::var_os("OPENDOT_WAKE_WORD_SPEECH").unwrap())).unwrap();
+            let Built {
+                voice, mut capture, ..
+            } = build(stepped(), &options(Some(model))).unwrap();
+            let output = Arc::new(Playback::default());
+            assert!(voice.set_speaker(output.clone()));
+            let _link = subscribe(&voice);
+            let mut raw = Vec::new();
+            while period(&mut capture, None, &mut raw) != State::Open {
+                assert!(raw.len() < UL9_RATE as usize);
+            }
+            capture.listener.as_mut().unwrap().trace = Some(Vec::new());
+            for _ in 0..100 {
+                assert_eq!(period(&mut capture, None, &mut raw), State::Open);
+            }
+            capture.microphones.say(Arc::clone(&word));
+            for _ in 0..(word.len() / 2 + capture.input.reference_offset()) / (PERIOD / FACTOR) {
+                assert_eq!(period(&mut capture, None, &mut raw), State::Open);
+            }
+            let trace = capture.listener.as_mut().unwrap().trace.as_mut().unwrap();
+            assert!(trace.len() > SAMPLE_RATE);
+            trace.clear();
+            output.generation.fetch_add(1, Ordering::SeqCst);
+            output.busy.store(true, Ordering::SeqCst);
+            if draining {
+                for _ in 0..20 {
+                    assert_eq!(period(&mut capture, None, &mut raw), State::Open);
+                    assert!(!capture.listener.as_ref().unwrap().is_listening());
+                }
+            }
+            raw.clear();
+            capture.microphones.say(vec![-LOUD; SAMPLE_RATE / 5].into());
+            assert_eq!(period(&mut capture, Some(&output), &mut raw), State::Open);
+            for _ in 1..30 {
+                assert_eq!(period(&mut capture, None, &mut raw), State::Open);
+            }
+            let trace = capture.listener.as_mut().unwrap().trace.take().unwrap();
+            let mut reference = Vec::new();
+            Decimator::to_voice(UL9_RATE)
+                .unwrap()
+                .process(&raw, &mut reference);
+            let first = (2 * PERIOD + VOICE_TAPS - 1).div_ceil(FACTOR);
+            let oldest = (first + 1) * FACTOR - VOICE_TAPS;
+            assert!(oldest >= PERIOD / 2);
+            let end = reference.len() - capture.input.reference_offset();
+            let expected: Vec<_> = reference[first..end]
+                .iter()
+                .map(|&v| voice_input::pcm(v as f32))
+                .collect();
+            assert!(expected.iter().any(|&v| v < -LOUD / 2));
+            assert_eq!(trace.len(), expected.len());
+            assert_eq!(trace.iter().zip(&expected).position(|(a, b)| a != b), None);
+            assert_eq!(voice.status().run, 0);
+            eprintln!(
+                "release draining={draining} first_source={oldest} release={} matched={}",
+                PERIOD / 2,
+                trace.len()
+            );
+            steps(&mut capture, 2 * u64::from(UL9_RATE));
+            assert_eq!(voice.status().run, 0);
+            capture.microphones.say(word);
+            steps(&mut capture, 2 * u64::from(UL9_RATE));
+            assert_eq!(voice.status().run, 1);
+        }
+
+        #[test]
+        #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+        fn draining_discards_retained_audio() {
+            boundary(true);
+        }
+
+        #[test]
+        #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+        fn playback_between_periods_discards_retained_audio() {
+            boundary(false);
+        }
+    }
+
     #[test]
     #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
     fn a_stalled_wake_listener_closes_the_input_before_delivery_returns() {

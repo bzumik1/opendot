@@ -56,3 +56,15 @@ These negative observations cannot distinguish suppression from a detector miss.
 The lab at ac5f9eb retains the first halt error and refuses further use of that sink. Fake PCM tests inject the failure, including during cancellation and discard. In the ARM64 Linux guest, the actual loopback driver halted successfully in both exercises. TERM during playback yielded cancellation, and pausing the process for 300 ms caused an underrun. Each process exited 1, the PCM closed, and a fresh process played all 96000 frames. Neither case injected a real driver halt failure.
 
 The ARM64 user-mode suite passed 74 selected ALSA, identity and DL2 tests. The release agent with simulated peripherals, voice input and announcements matched the executable before the lab changes byte for byte. The host passed all 379 agent tests with all features and ignored tests included. Formatting and all-feature Clippy with tests and warnings denied passed.
+
+## First detector samples after playback
+
+With the model and synthetic phrase from the voice input CI job, run:
+
+```sh
+cargo test --locked -p opendot-agent --all-features -- --ignored --nocapture voice_input::tests::release
+```
+
+The two tests start with a partial wake phrase in the detector. A simulated speaker either drains for 20 periods with the microphone gate open or starts and finishes between deliveries. Only the generation counter reveals the second case. The simulated speaker releases halfway through a 1920-frame period. Channel zero switches from a positive marker to a negative one at release. The test records the PCM going into the detector and compares it against a separate pass of the decimator over the raw microphone channel. A fresh complete phrase must start one run.
+
+On 2026-12-19, both x86-64 and ARM64 Linux in QEMU matched 3318 samples per case. Relative to the start of the crossing period, release was at frame 960 and the first filter window began at frame 3845. Without the leading skip both tests failed. Removing the playback generation from both listening and wake validation failed the between-deliveries case alone. These tests use stepped time, a simulated speaker and simulated UL9 input. They do not measure analog speaker decay or room acoustics.

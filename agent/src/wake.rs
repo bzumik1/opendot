@@ -10,6 +10,8 @@ pub struct Listener {
     detector: Detector,
     tap: Tap,
     heard: Option<Heard>,
+    #[cfg(all(test, feature = "announce"))]
+    pub(crate) trace: Option<Vec<i16>>,
 }
 
 struct Heard {
@@ -48,6 +50,8 @@ impl Listener {
             detector,
             tap,
             heard: None,
+            #[cfg(all(test, feature = "announce"))]
+            trace: None,
         }
     }
 
@@ -81,6 +85,10 @@ impl Listener {
         for part in samples[skipped..].chunks(CHUNK) {
             for (out, sample) in chunk.iter_mut().zip(part) {
                 *out = pcm(*sample);
+            }
+            #[cfg(all(test, feature = "announce"))]
+            if let Some(trace) = &mut self.trace {
+                trace.extend_from_slice(&chunk[..part.len()]);
             }
             detection = self.detector.push(&chunk[..part.len()]);
             if detection.is_some() {
