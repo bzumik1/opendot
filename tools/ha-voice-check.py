@@ -159,6 +159,12 @@ def features(info, client):
     return info.voice_assistant_feature_flags_compat(client.api_version)
 
 
+async def settled(agent, assist):
+    await assist.client.device_info()
+    await agent.idle()
+    await assist.client.device_info()
+
+
 async def full_run(agent, assist, frames):
     assist.reset()
     answer = await agent.command(f"start {frames}")
@@ -174,7 +180,7 @@ async def full_run(agent, assist, frames):
     fault = pace.pace_fault(assist.times, receiver.stalled)
     check(not fault, fault or f"paced as 16 kHz audio, one frame at a time ({assist.times[-1] - assist.times[0]:.2f} s, receiver stood still {receiver.stalled:.2f} s)")
     assist.finish()
-    await agent.idle()
+    await settled(agent, assist)
     check(len(assist.frames) == frames and assist.stops == [False], "RUN_END leaves the satellite idle")
     await assist.client.device_info()
     check(assist.finished == [False], "the answer is reported finished once, as not played")
@@ -195,7 +201,7 @@ async def cut_run(agent, assist, line):
     check(b"".join(assist.frames) == synthetic(sent), f"{line!r}: the frames before it are complete and in order")
     check(assist.stops == [True], f"{line!r}: the client is told to abort")
     assist.event("VOICE_ASSISTANT_RUN_END")
-    await agent.idle()
+    await settled(agent, assist)
 
 
 async def events_cut_run(agent, assist, name, stops):
@@ -209,7 +215,7 @@ async def events_cut_run(agent, assist, name, stops):
     await assist.client.device_info()
     check(len(assist.frames) == count and assist.stops == stops, f"{name} stops the audio")
     assist.event("VOICE_ASSISTANT_RUN_END")
-    await agent.idle()
+    await settled(agent, assist)
 
 
 def blocked_command(agent, line):
@@ -241,7 +247,7 @@ async def blocked_run(agent, assist, seconds, line):
     check(len(assist.frames) == sent and assist.stops == [True], f"{line!r}: then it gets the {sent} frames sent and the abort")
     check(b"".join(assist.frames) == synthetic(sent), f"{line!r}: no later sample is among them")
     assist.event("VOICE_ASSISTANT_RUN_END")
-    await agent.idle()
+    await settled(agent, assist)
     return sent - taken
 
 
@@ -270,7 +276,7 @@ async def second_client(agent, assist, port, key):
     await asyncio.wait_for(assist.ended.wait(), 15)
     check(b"".join(assist.frames) == synthetic(94), "other clients that subscribe take nothing from a run")
     assist.finish()
-    await agent.idle()
+    await settled(agent, assist)
     await full_run(agent, assist, 10)
     for other in others:
         await other.client.device_info()
@@ -327,6 +333,7 @@ async def late_answer(agent, port, key):
     await agent.command("stop")
     await asyncio.wait_for(gone.wait(), 3.5)
     check(not assist.frames and assist.stops == [True], "no answer within 2 s of the stop: the connection is closed")
+    await agent.wait_for("voice: client gone")
     check("no Assist client" in await agent.command("start"), "the answer that comes later finds no run")
     client = await connect(port, key)
     assist = Assist(client)
@@ -452,7 +459,7 @@ async def suite(binary, port, directory):
             await client.device_info()
             check(not assist.frames and assist.stops == stops, f"client answer {answer}: no audio")
             assist.event("VOICE_ASSISTANT_RUN_END")
-            await agent.idle()
+            await settled(agent, assist)
         assist.port = 0
 
         assist.unsubscribe()
