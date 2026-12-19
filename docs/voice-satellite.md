@@ -150,7 +150,7 @@ That test could still miss a wrong limit. Its extra client sent nothing and only
 
 `tools/ha-api-check.py` had the same race after its refused client, hidden on an idle machine: pinned to one CPU that step failed in 27 of 100 runs. It now waits until the agent has logged the end of each connection instead of sleeping, and the agent logs `closed` only after the slot is free: 0 of 500.
 
-`tools/ha-voice-check.py` of commit 4ea672d let messages of a finished run reach the next one and failed on one CPU in 22 of 24 runs. The fix was made for the voice input work (commit 4666f38) and is taken over here; it changes no condition or limit.
+`tools/ha-voice-check.py` of commit 4ea672d lets messages of a finished run reach the next one. The fix was made for the voice input work (commit 4666f38), where the old check failed on one CPU in 22 of 24 runs, and is taken over here; it changes no condition or limit. On this branch the failure did not show: on one CPU, with and without load, natively and under `qemu-aarch64`, the old check passed 24 of 24 runs and the new one 33 of 33.
 
 ### Real Home Assistant Core
 
