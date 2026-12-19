@@ -4,6 +4,7 @@ Home Assistant speaks through the agent's one media player, `Announcer`: `tts.sp
 
 It is off by default, and nothing in the image, init or CI turns it on:
 - it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
+- an `https` source on another machine needs one more Cargo feature, `announce-https`, and its own options ([below](#home-assistant-on-another-machine)); CI compiles it but never runs it with a source;
 - a feature build plays only with all three of `--output simulated`, `--encryption-key-file` and `--announce-source`.
 
 ```sh
@@ -16,6 +17,9 @@ Both sources are needed for everything: the ffmpeg proxy for `media_player` anno
 | Option | Meaning |
 |---|---|
 | `--announce-source http://LOOPBACK-IP:PORT/PATH/` | an approved origin and path prefix; can be given more than once |
+| `--announce-source https://HOST[:PORT]/PATH/` | with `announce-https` only: the same for a Home Assistant on another machine |
+| `--announce-ca FILE` | with `announce-https` only, required with an `https` source: the CA certificates it is checked against |
+| `--announce-address NAME=IP` | with `announce-https` only, required when `HOST` is a name: the fixed address of that name |
 | `--announce-capture FILE` | for tests: writes the scaled samples that reach the output as raw 16-bit little-endian PCM. The file must not exist, has mode 0600 and ends at 64 MiB; playback goes on without it. It holds whatever was spoken: use it with synthetic speech only. |
 
 The fetching, decoding and announcement control came from the branch `ha-announcements` (#21); volume, mute, the key and the simulated output from the voice satellite. The design follows WallView's media player ([docs/media-player.md](https://github.com/bzumik1/wallview/blob/main/docs/media-player.md)); no code is taken from it.
@@ -72,6 +76,72 @@ Home Assistant can also send the answer itself, as raw PCM in message 106, when 
 
 Measured with a throwaway build that advertised `SPEAKER` and sent no message 120: three answers of 3.000 s each left the satellite *idle* 2.593 s after the first chunk, at least 407 ms before the sound could have ended.
 
+## Home Assistant on another machine
+
+Speech and its token cross the network here, so the only way is HTTPS with a full certificate check. There is no plain HTTP to another machine, no redirect, no system CA store and no option that skips a check.
+
+```sh
+cargo build --locked -p opendot-agent --features announce-https
+opendot-agent serve --encryption-key-file PATH --output simulated \
+  --announce-source https://ha.example:8123/api/esphome/ffmpeg_proxy/ \
+  --announce-source https://ha.example:8123/api/tts_proxy/ \
+  --announce-address ha.example=192.0.2.10 \
+  --announce-ca /path/to/ca.pem
+```
+
+- **Source.** `HOST` is an IP address in its canonical form (IPv6 in brackets, without a zone, not link-local) or a lower-case DNS name. The port is 443 when there is none; `:443` written out is refused, because Home Assistant drops it from its URLs. The URL must match the source as in [Source policy and logs](#source-policy-and-logs).
+- **Address.** The agent does no DNS lookup. An address is used as it is; a name needs `--announce-address`, and the agent connects only there, while the certificate and the `Host` header use the name. If Home Assistant's address changes, the options must change: give it a fixed one.
+- **CA file.** PEM with 1 to 16 certificates and nothing else (a private key is refused), at most 64 KiB, a regular file, not a symbolic link, not writable by group or others. It is read once at start. Only these certificates are trusted.
+- **Check.** rustls with its standard WebPKI verifier: the chain to the chosen CA, the validity of every certificate in it, and the name or IP address in the *subject alternative name*; the common name does not count. The dates of the chosen CA certificates are checked too, which WebPKI leaves out for a trust anchor: one outside its dates is not used.
+- **Connection.** TLS 1.3 only, a new full handshake for every URL, no resumption and no early data. The request with its token is sent only after the certificate has passed. A body must end as HTTP says; a connection cut without the TLS close is an error.
+- **Noise is required**, as for every source: without `--encryption-key-file` the agent does not start with these options.
+
+### The time
+
+A certificate has dates, and the Echo has no time: on the test bench it starts at 1970-01-01, without an RTC and without an NTP client. The agent therefore never uses the system clock for a certificate and never sets it. It asks Home Assistant over the ESPHome API:
+
+1. Before each `https` URL the agent sends `GetTimeRequest` (36, empty) on the connection that gave the command. aioesphomeapi, and so Home Assistant, answers by itself with `GetTimeResponse` (37): the whole seconds of its own clock in `epoch_seconds`. The time zone in it is ignored.
+2. The answer and the monotonic clock at its arrival give rustls its time (`TimeProvider`), so the time goes on during the handshake without another look at any wall clock.
+3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it. Several URLs of one announcement ask again each.
+4. Without an answer in 5 s (`no time from Home Assistant`), or with one that cannot be read or is before 2026-12-01 (`invalid time from Home Assistant`), the agent opens no connection and the announcement fails.
+
+So the **clock of the Home Assistant machine must be synchronised** (NTP). If it is wrong, valid certificates fail as expired or not valid yet. The time used can lag behind it by the delay of the answer and the cut fraction, about 6 s at most.
+
+**What is trusted.** The time is as good as the Noise session: whoever holds the API key is believed. Such a client could already make the agent play any approved URL; with a false time it could also make an expired certificate of the *chosen CA* pass. It cannot do without a certificate from that CA for the right name, and someone on the network without the key can neither give the time nor change it. There is no revocation check (no CRL, no OCSP): if the key of a server certificate leaks, replace the CA as well, or keep certificates short.
+
+### Setting up Home Assistant
+
+Home Assistant builds the URLs it sends, so its own configuration must give exactly the approved origin. Read in the source of 2026.12.2 (`helpers/network.py`), not run:
+
+| TLS by | Use | Why |
+|---|---|---|
+| Home Assistant (`http: ssl_certificate, ssl_key`) | a DNS name and `--announce-address` | `get_url()` does not return a URL with an IP address when Home Assistant serves TLS itself |
+| a reverse proxy in front of it | a name, or `https://` with an IP address as the internal URL | Home Assistant itself is plain then, and an IP address is allowed |
+
+- Set *Settings → System → Network → Home Assistant URL*. When Home Assistant serves TLS itself, the **external** URL is preferred to the internal one, so either both have the approved origin or the external one is the approved one.
+- The URL applies to everything else that uses it, also browsers and apps: they need the CA too.
+- If the URL is another one, the agent logs `source not approved` and contacts nobody.
+
+A CA of one's own and a certificate for one year, with OpenSSL 3:
+
+```sh
+umask 077
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1825 -subj "/CN=Home CA" \
+  -addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out ca.pem
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=Home Assistant" \
+  -CA ca.pem -CAkey ca.key -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+  -addext "subjectAltName=DNS:ha.example" -keyout ha.key -out ha.pem
+```
+
+For an IP address use `subjectAltName=IP:192.0.2.10`. `ha.pem` and `ha.key` go to Home Assistant, `ca.pem` to the device; `ca.key` to neither. Nothing renews the certificate: after its last day announcements fail with `the certificate has expired`. A server that uses an intermediate CA must send it along. These files stay out of the repository.
+
+### Build and licences
+
+- `announce-https` adds rustls 0.23.49 (`default-features = false`, `std` and `ring`) with rustls-webpki, rustls-pki-types and `ring`; `Cargo.lock` gains only the first three, the others were there already. Licences are in [upstream.md](upstream.md). A distributed binary with this feature must carry their notices; the repository has no list for that yet.
+- rustls marks its `ring` provider as deprecated because it has no post-quantum key exchange. The key exchange here is X25519 or a NIST curve: a recording made today could be read by a future quantum computer. Moving to another provider is open.
+- `ring` contains C and assembly. The ARM musl builds (32 and 64 bits) need a C compiler for the target, such as `clang` with `llvm-ar`; that was shown separately on a Mac with clang 15, not by the checks below. The ARM builds in CI do not use the feature.
+- CI compiles the feature on x86_64 through `--all-features` (voice input and peripherals jobs), with clippy; its test step runs only the tests whose name contains `voice`.
+
 ## Formats and Home Assistant's own conversions
 
 Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, already as 48 kHz mono 16-bit WAV, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
@@ -82,8 +152,8 @@ When Home Assistant cannot read the media, its proxy still answers 200 with an e
 
 ## Source policy and logs
 
-- `--announce-source` must be `http://`, an IPv4 or IPv6 **loopback literal**, an explicit port and a path ending in `/`, with no user, query or fragment; anything else stops the agent at start without echoing the value.
-- A URL must have the same scheme, host spelling and port as one of the sources and a path under its prefix; a query is allowed. Refused: other hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
+- A source on loopback must be `http://`, an IPv4 or IPv6 **loopback literal**, an explicit port and a path ending in `/`, with no user, query or fragment; anything else stops the agent at start without echoing the value. `http://` to any other address is refused in every build; for `https://` see [below](#home-assistant-on-another-machine).
+- A URL must have the same scheme, host spelling and port as one of the sources and a path under its prefix; a query is allowed. Refused: other schemes, hosts or ports, `localhost`, mapped IPv4, user info, fragments, `.`/`..` segments, `//`, backslashes, encoded `.`, `/` or `\`, spaces and control characters, more than 2048 bytes. A refused URL opens no connection.
 - A 3xx response ends the announcement and its `Location` is not fetched. Only status 200 plays.
 - The agent never logs a URL, path, query, token or sample, only fixed reasons and timings.
 - **What this does not limit:** the policy covers what the agent fetches. Home Assistant fetches the media a user or automation names before its proxy passes it on, so who may call `play_media` or `announce`, and with what, is Home Assistant's decision.
@@ -97,6 +167,8 @@ For each announcement the agent logs the times since the command was decoded: `c
 | connect | 3 s |
 | response header | 10 s from the request, at most 8 KiB, status line and headers |
 | stall | 5 s without a byte once the body has started |
+| `https`: time from Home Assistant | 5 s, before the connection |
+| `https`: TLS handshake | 5 s in total, also when data drips in; the response header has its 10 s after that |
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
@@ -128,6 +200,23 @@ It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks N
 - unapproved URLs and music: no request reaches the source;
 - the voice input: interruption, refusal, the STT stream unchanged and a single voice client;
 - a reconnection in the middle without a lost sample, and no URL, path, token or key in the log.
+
+### HTTPS
+
+```sh
+cargo test --locked -p opendot-agent --features announce-https
+cargo build --locked -p opendot-agent --features announce-https
+python -I tools/announce-https-check.py target/debug/opendot-agent
+```
+
+Everything runs on loopback with a CA made for the run. The unit tests use certificates that are valid only in 2030 and take the time from the API, so they would fail if anything read the system clock. They cover:
+- a wrong CA, name or address, an expired and a not yet valid certificate, a CA outside its dates, a server without TLS, a redirect and a cut stream;
+- the handshake limit with a silent server and with one that drips bytes;
+- a stop while waiting for the time, the connection, the handshake and the body; the end is reported only after the last sample is out;
+- no time, a late, unreadable, too old or unrequested one, one from another client and one from a lost session: no connection is opened;
+- the refused options and CA files.
+
+The script needs aioesphomeapi and `cryptography`. It runs the agent against Python's TLS server (OpenSSL) and the time answer of aioesphomeapi: the media player, an announcement with its chime and a spoken answer, each by address and by a pinned name; then a redirect, another address, a wrong CA, a wrong name and wrong dates, and the log without secrets. It sends Home Assistant's kinds of URL but is **not** Home Assistant.
 
 ### Home Assistant itself
 
@@ -163,7 +252,13 @@ The script calls Home Assistant's own actions and compares its entity and the ca
 | `ha-core-check.sh … answers`, the same agent | PASS, 261 checks, twice |
 | `ha-core-check.sh … synthetic`, the same agent | PASS, 169 checks |
 
-The first row used aioesphomeapi 46.30.0 of the Home Assistant image. `ha-voice-check.py` passes all its 131 checks with that version and then fails on an exception inside aioesphomeapi's `subscribe_voice_assistant`; the agent and the scripts before this change do the same.
+| unit tests with `announce-https` | PASS, 143 tests; the same five times with the process clock at 1970-01-02 |
+| `announce-https-check.py`, static debug build | PASS, 32 checks, 40 times in a row, also with four busy processes on its core |
+| `announce-check.py --runs 1` with the `announce-https` build | PASS |
+
+The last three rows are of the change that added HTTPS; the rows with Home Assistant were not repeated for it. The clock at 1970 was a preloaded library that moves `clock_gettime`, `gettimeofday` and `time` for the test process, not a changed system clock.
+
+The first row and the `announce-https` scripts used aioesphomeapi 46.30.0 of the Home Assistant image. `ha-voice-check.py` passes all its 131 checks with that version and then fails on an exception inside aioesphomeapi's `subscribe_voice_assistant`; the agent and the scripts before this change do the same.
 
 In the release run volume changes were exact again after 20.0 ms and mute at once, both starting with the next captured samples; the output kept real time (1.000), resident memory stayed at 2.8 MiB, and stop was reported after 3 ms. Times in milliseconds, median [range] of 10:
 
@@ -177,7 +272,8 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 ## Not done
 
 - A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
-- A Home Assistant on another machine: the loopback-only policy refuses its address, also for spoken answers. Playing from it needs an approved LAN origin, and certificate checks if it uses `https`.
+- HTTPS with a real Home Assistant, on an ARM build or on an Echo: its time, its speed at TLS and its memory are not measured. No image has the feature, the options or a way to put the CA file on the device.
+- Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
 - Music, pause and resume, and announcements over music.
