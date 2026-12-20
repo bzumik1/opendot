@@ -279,6 +279,53 @@ fn other_boots_have_no_bound() {
     assert_eq!(last_fed(&board), 300_000);
 }
 
+fn key_board(name: &str) -> Board {
+    let boot = info(Slot::B, BootReason::Key, SEQ);
+    assert!(boot.trial);
+    let board = Board::start(&shm(name), &boot, &boot_id(1), Round::at(2000));
+    let log = board.log();
+    assert!(log.contains("trial boot: needs a remote confirmation within 300 s"));
+    assert!(!log.contains("unless it is committed"));
+    board
+}
+
+#[test]
+fn a_manual_trial_not_confirmed_by_300_s_ends_for_good() {
+    for (name, seen_at_the_limit) in [("missing", false), ("at-300", true)] {
+        let mut board = key_board(name);
+        rounds(&mut board, 30, 295, Round::at);
+        if seen_at_the_limit {
+            board.mark_reachable();
+        }
+        board.round(Round::at(30_000));
+        board.mark_reachable();
+        rounds(&mut board, 305, 2000, Round::at);
+        assert_eq!(last_fed(&board), 29_500, "{name}");
+        let ended = "trial not confirmed by 300 s, not feeding";
+        assert_eq!(board.log().matches(ended).count(), 1, "{name}");
+        assert_eq!(reboots(&board), 0, "{name}");
+        let last = report_of(&board, Duration::from_secs(2000));
+        assert!(last.expired(), "{name}");
+        assert_eq!(last.confirmed(), None, "{name}");
+    }
+}
+
+#[test]
+fn a_manual_trial_confirmed_at_299_99_s_is_fed_with_no_commit_deadline() {
+    let mut board = key_board("at-299-99");
+    rounds(&mut board, 30, 295, Round::at);
+    board.mark_reachable();
+    board.round(Round::at(29_999));
+    assert!(board.log().contains("confirmed at 299 s"));
+    rounds(&mut board, 300, 2000, Round::at);
+    assert_eq!(last_fed(&board), 200_000);
+    assert!(!board.log().contains("not feeding"));
+    let last = report_of(&board, Duration::from_secs(2000));
+    assert_eq!(last.confirmed(), Some(Duration::from_millis(299_990)));
+    assert_eq!(last.commit_deadline(), None);
+    assert!(!last.expired());
+}
+
 #[test]
 fn a_trial_that_cannot_name_its_boot_is_bounded_too() {
     for missing in [

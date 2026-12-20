@@ -245,6 +245,37 @@ fn volume_up_selects_the_other_slot_once_only_on_a_short_press() {
 }
 
 #[test]
+fn repeated_short_volume_up_after_a_key_trial_crash_selects_the_other_slot_again() {
+    for active in Slot::ALL {
+        let mut dev = fresh(7, active);
+        let before = dev.store.lebs.clone();
+        dev.power_cut();
+        for _ in 0..3 {
+            let short = dev.boot(Key::Short);
+            assert_eq!(short.slot, active.other());
+            assert!(short.trial);
+            assert_eq!(short.boot_info().unwrap().reason, BootReason::Key);
+            assert_eq!(uboot::reg_fail_count(dev.reg), 0);
+            dev.crash();
+        }
+        let back = dev.boot(Key::None);
+        assert_eq!(back.slot, active);
+        assert!(!back.trial);
+        assert_eq!(back.boot_info().unwrap().reason, BootReason::TrialFailed);
+        assert_eq!(uboot::reg_fail_count(dev.reg), 0);
+        let again = dev.boot(Key::Short);
+        assert_eq!(again.slot, active.other());
+        assert!(again.trial);
+        dev.crash();
+        let long = dev.boot(Key::Long);
+        assert_eq!(long.action, uboot::Action::Manual);
+        assert_eq!(long.slot, active);
+        assert!(!long.trial);
+        assert_eq!(dev.store.lebs, before);
+    }
+}
+
+#[test]
 fn an_unmarked_slot_is_skipped_even_with_a_loadable_fit() {
     for active in Slot::ALL {
         let target = active.other();
