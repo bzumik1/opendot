@@ -29,5 +29,5 @@ tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
 [ "$status" = 0 ]
 if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
-[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS listeners=3 expired=1 lost=1 closed=1 leaked=0
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
 reboot: Power down' ]

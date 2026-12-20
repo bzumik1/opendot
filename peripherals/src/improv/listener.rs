@@ -66,7 +66,7 @@ mod sys {
 
     unsafe extern "C" {
         pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
-        pub fn bind(fd: c_int, address: *const SockaddrL2, len: SockLen) -> c_int;
+        pub fn bind(fd: c_int, address: *const std::ffi::c_void, len: SockLen) -> c_int;
         pub fn listen(fd: c_int, backlog: c_int) -> c_int;
         pub fn accept4(
             fd: c_int,
@@ -98,7 +98,13 @@ impl Listener {
             )
         })?;
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        check(unsafe { sys::bind(fd.as_raw_fd(), &local, ADDRESS_LEN) })?;
+        check(unsafe {
+            sys::bind(
+                fd.as_raw_fd(),
+                std::ptr::from_ref(&local).cast(),
+                ADDRESS_LEN,
+            )
+        })?;
         check(unsafe { sys::listen(fd.as_raw_fd(), BACKLOG) })?;
         Ok(Listener(fd))
     }

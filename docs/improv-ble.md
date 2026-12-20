@@ -64,7 +64,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 - **First boot.** Stage 1 currently resets before starting userspace if there is no Wi-Fi configuration or no authorized SSH key. A first-time BLE flow needs a separate reviewed startup path that preserves recovery.
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
 - **Buttons.** The [bench](peripherals.md) reports Action as code 138. The input owner still needs to arbitrate between voice and provisioning so a long press cannot also start Assist.
-- **Bluetooth.** The `btmtksdio` driver and its firmware load in stage 1, but there is no Bluetooth stack in the image: BlueZ (`bluetoothd`, D-Bus) as WallView uses it through `bluer`, or a small HCI/GATT peripheral in Rust. Size, the Echo's Bluetooth address and coexistence with Wi-Fi on the MT7663 are unmeasured.
+- **Bluetooth.** The Rust library now drives Linux management and ATT sockets. An installed service still has to own the controller and drive the event loop. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
 - **Coordination with Wi-Fi recovery.** The recovery service already honours `/run/wifi/recover-hold`. The provisioning service still needs to coordinate with any operation already in progress and release the hold on failure.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
 
@@ -74,7 +74,7 @@ The [GATT connection](../peripherals/src/improv/gatt.rs) owns the only mutable b
 
 The legacy advertisement uses all 31 bytes for flags, the complete 128-bit service UUID and six bytes of Improv service data under UUID 0x4677. The scan response carries the complete local name. Capabilities are zero. The initial ATT MTU is 23 bytes and the local maximum is 247 bytes. The Wi-Fi characteristic accepts a write request or consecutive prepare writes from offset zero followed by execute. A complete command is at most 100 bytes. The prepare response echoes its data to the same peer as required by ATT. Treat both inbound and outbound buffers as sensitive and keep them out of logs. Cancellation, authorization expiry and disconnect discard queued bytes. The session owns no credentials after the synchronous start callback returns.
 
-Run `cargo test --locked -p opendot-peripherals --lib --test improv --test gatt` to exercise these paths with synthetic PDUs. The Linux socket adapter below still needs controller setup and shutdown and a worker for Wi-Fi trials.
+Run `cargo test --locked -p opendot-peripherals --lib --test improv --test gatt` to exercise these paths with synthetic PDUs. The Linux socket adapter and radio guard below need a worker for Wi-Fi trials.
 
 ## Linux ATT listener
 
@@ -85,3 +85,13 @@ Call `step` with a monotonic clock, process input loss before network work and k
 The socket tests use Linux `AF_UNIX` sequenced-packet pairs and a simulated trial. They cover packet boundaries, disconnection during readiness, input loss, expiry and storage failure. They do not measure controller behavior or write Wi-Fi settings. No installed program starts the listener.
 
 The voice-input workflow also boots the [listener probe](../tools/improv-probe/listen.rs) in an isolated ARM64 guest. Run `sh tools/improv-probe/run.sh` after the workflow's sysroot and kernel steps with the same `ALOOP_IMAGE`. Linux 6.12.120 with `CONFIG_BT=y` and `CONFIG_BT_LE=y` accepted three ATT binds on a synthetic address with no controller present. The guest exercised nonblocking accept without a peer, authorization expiry and closure on window timeout, lost input or a second long press. Each closure returned the descriptor count to baseline. A successful bind alone gives no evidence that a controller exists or can advertise.
+
+## Linux advertising
+
+[Radio](../peripherals/src/improv/radio.rs) checks the physical window before opening a [management socket](../peripherals/src/improv/mgmt.rs). Each command has a two-second reply deadline. An idle controller must have a public address, LE support, connectable advertising, room for both payloads and no existing advertisement. If needed, the guard enables LE on a powered-down dual-mode controller and turns on power. A powered controller with LE disabled is refused. ATT binds before the first advertisement. The guard stops advertising when the server accepts a connection and restores the settings it changed on normal closure.
+
+Use a dedicated controller with no competing Bluetooth manager. Linux MGMT offers no atomic reservation of advertising instance numbers. The checks reject visible conflicts but cannot distinguish another process replacing the same instance between commands. Before removal, the guard checks the controller address and visible instance list. It only requests removal of instance 1. An identity change or conflicting advertisement stops cleanup to avoid changing another owner’s state. Explicit closure reports errors. Drop retries cleanup on a best-effort basis. Process death can leave power or LE enabled.
+
+Each advertisement requests at most 60 seconds to avoid the [Linux 6.12.120 extended advertising duration overflow](upstream.md). With more time left the guard renews after 45 seconds. Changes of authorization state update the payload against the original deadline. The timeout is rounded down to whole seconds and a remaining fraction under one second cannot generate an unlimited request. The session stops accepting work at its absolute deadline. Actual over-the-air shutdown timing depends on the controller and the event loop.
+
+The ARM64 guest reads the controller list through the real Linux management socket, checks it is empty and verifies that opening a window with a missing controller fails and leaves no open descriptors. Tests with a simulated controller cover settings restoration, conflicts, lost replies and timed renewal. They do not prove that the MT7663 accepts an advertisement.

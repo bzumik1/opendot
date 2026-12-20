@@ -4,7 +4,11 @@ pub mod gatt;
 pub mod linux;
 #[cfg(target_os = "linux")]
 mod listener;
+#[cfg(target_os = "linux")]
+mod mgmt;
 mod packet;
+#[cfg(target_os = "linux")]
+pub mod radio;
 
 use crate::input::{Action, Button, Event};
 pub use packet::Settings;

@@ -2,6 +2,7 @@ use opendot_peripherals::{
     improv::{
         Session, State,
         linux::{Server, Trial},
+        radio::{Radio, controllers},
     },
     input::{Action, Button, Event},
 };
@@ -47,6 +48,13 @@ fn main() {
             .is_none()
     );
     let base = descriptors();
+    assert!(controllers().unwrap().is_empty());
+    let mut missing = Session::default();
+    missing.input(at(0), Event::Button(Button::Action, Action::Press));
+    missing.input(at(5), Event::Button(Button::Action, Action::Release));
+    assert!(Radio::<Unused>::open(&mut missing, 0, || at(5)).is_err());
+    assert_eq!(missing.poll(at(5)), None);
+    assert_eq!(descriptors(), base);
     let address = [1, 2, 3, 4, 5, 6];
     let mut session = Session::default();
     for round in 0..3 {
@@ -101,5 +109,7 @@ fn main() {
         assert_eq!(descriptors(), base);
     }
     assert_eq!(session.poll(at(930)), None);
-    println!("IMPROV-PASS listeners=3 expired=1 lost=1 closed=1 leaked=0");
+    println!(
+        "IMPROV-PASS controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0"
+    );
 }
