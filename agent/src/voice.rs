@@ -84,7 +84,10 @@ pub trait AudioSource: Send {
     fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply;
     fn capture(&self) -> Capture;
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn discard(&mut self);
 }
 
@@ -118,7 +121,10 @@ impl AudioSource for Synthetic {
         Supply::Frame
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn discard(&mut self) {}
 
     fn capture(&self) -> Capture {
@@ -166,7 +172,10 @@ pub enum Refused {
     Busy,
     Length,
     InputClosed,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     Signalling,
     Stopping,
     OutputFailed,
@@ -184,7 +193,10 @@ impl fmt::Display for Refused {
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             Self::Signalling => f.write_str("the signalling is not verified"),
             Self::Stopping => f.write_str("the agent stops"),
             Self::OutputFailed => f.write_str("the output failed"),
@@ -240,20 +252,38 @@ impl Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub mute: Mute,
-    #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
     pub closings: u64,
     pub subscribed: bool,
     pub reconnecting: bool,
     pub phase: &'static str,
-    #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
     pub capture: Capture,
     pub run: u32,
     pub sent: u32,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     pub ready: bool,
     #[cfg(feature = "simulated-peripherals")]
     pub output_healthy: bool,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(test, feature = "ul9-ring", opendot_ul9)
+    ))]
     pub notice: bool,
 }
 
@@ -297,9 +327,15 @@ pub struct Timing {
     pub silence: Duration,
     pub run: Duration,
     pub close: Duration,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     pub signal: Duration,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     pub fresh: Duration,
 }
 
@@ -317,9 +353,15 @@ impl Default for Timing {
             silence: Duration::from_secs(90),
             run: Duration::from_secs(32),
             close: Duration::from_millis(2500),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             signal: Duration::from_millis(500),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             fresh: Duration::from_millis(250),
         }
     }
@@ -349,7 +391,10 @@ struct Speech {
     ticket: Arc<Ticket>,
 }
 
-#[cfg(feature = "simulated-peripherals")]
+#[cfg(any(
+    feature = "simulated-peripherals",
+    all(feature = "ul9-ring", opendot_ul9)
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
     Fresh,
@@ -357,7 +402,10 @@ pub enum Confirmation {
     Refused,
 }
 
-#[cfg(feature = "simulated-peripherals")]
+#[cfg(any(
+    feature = "simulated-peripherals",
+    all(feature = "ul9-ring", opendot_ul9)
+))]
 struct Ring {
     ready: bool,
     since: Instant,
@@ -378,7 +426,10 @@ struct Inner {
     mute: Mute,
     switch: Option<Mute>,
     closings: u64,
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     ring: Option<Ring>,
     notice: bool,
     owner: Option<Client>,
@@ -456,22 +507,34 @@ impl Inner {
         }
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
+    #[cfg(not(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    )))]
     fn ring_ready(&self) -> bool {
         true
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn ring_ready(&self) -> bool {
         self.ring.as_ref().is_none_or(|ring| ring.ready)
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
+    #[cfg(not(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    )))]
     fn unlit(&self) -> bool {
         false
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn unlit(&self) -> bool {
         self.ring
             .as_ref()
@@ -526,7 +589,10 @@ impl Inner {
         }
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn capturing(&self) -> bool {
         matches!(
             self.phase,
@@ -534,7 +600,28 @@ impl Inner {
         )
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
+    fn set_ring(&mut self, ready: bool) {
+        let ring = self.ring.get_or_insert_with(|| Ring {
+            ready,
+            since: Instant::now(),
+            checked: None,
+        });
+        ring.ready = ready;
+        if ready {
+            self.epoch += 1;
+        } else {
+            self.lose_ring("the signalling failed");
+        }
+    }
+
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn lose_ring(&mut self, why: &str) {
         if let Some(ring) = &mut self.ring {
             ring.ready = false;
@@ -702,7 +789,10 @@ impl Voice {
                 mute: Mute::Unknown,
                 switch: None,
                 closings: 0,
-                #[cfg(feature = "simulated-peripherals")]
+                #[cfg(any(
+                    feature = "simulated-peripherals",
+                    all(feature = "ul9-ring", opendot_ul9)
+                ))]
                 ring: None,
                 notice: false,
                 owner: None,
@@ -956,11 +1046,17 @@ impl Voice {
             capture: inner.capture,
             run: inner.run,
             sent: inner.sent,
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             ready: inner.ring_ready(),
             #[cfg(feature = "simulated-peripherals")]
             output_healthy: self.healthy(),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(test, feature = "ul9-ring", opendot_ul9)
+            ))]
             notice: inner.notice,
         }
     }
@@ -1014,7 +1110,10 @@ impl Voice {
             Mute::On => return Err(Refused::Muted),
             Mute::Off => {}
         }
-        #[cfg(feature = "simulated-peripherals")]
+        #[cfg(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        ))]
         if !inner.ring_ready() {
             return Err(Refused::Signalling);
         }
@@ -1076,7 +1175,10 @@ impl Voice {
 
     fn open(&self, inner: &mut Inner, source: Box<dyn AudioSource>) {
         inner.source = Some(source);
-        #[cfg(feature = "simulated-peripherals")]
+        #[cfg(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        ))]
         if let Some(ring) = &mut inner.ring {
             ring.since = Instant::now();
             ring.checked = None;
@@ -1177,21 +1279,37 @@ impl Voice {
         self.change_mute(|inner| inner.switch = Some(mute));
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     pub fn set_ring(&self, ready: bool) {
         let mut inner = self.lock();
-        let ring = inner.ring.get_or_insert_with(|| Ring {
-            ready,
-            since: Instant::now(),
-            checked: None,
-        });
-        ring.ready = ready;
-        if ready {
-            inner.epoch += 1;
-        } else {
-            inner.lose_ring("the signalling failed");
+        inner.set_ring(ready);
+        if !ready {
             inner.wake();
         }
+    }
+
+    #[cfg(any(
+        all(feature = "ul9-ring", opendot_ul9),
+        all(
+            test,
+            opendot_aloop,
+            feature = "announce",
+            feature = "simulated-peripherals",
+            feature = "simulated-voice-input"
+        )
+    ))]
+    pub fn verify_ring(&self, closings: u64, passed: impl FnOnce() -> bool) -> bool {
+        let mut inner = self.lock();
+        if self.closing().is_some() || inner.mute() != Mute::Off || inner.closings != closings {
+            return false;
+        }
+        if passed() {
+            inner.set_ring(true);
+        }
+        true
     }
 
     #[cfg(all(test, feature = "simulated-peripherals"))]
@@ -1199,7 +1317,13 @@ impl Voice {
         self.lock().source.is_none()
     }
 
-    #[cfg(all(test, feature = "simulated-peripherals"))]
+    #[cfg(all(
+        test,
+        any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        )
+    ))]
     pub fn is_confirmed(&self) -> bool {
         self.lock()
             .ring
@@ -1207,7 +1331,10 @@ impl Voice {
             .is_some_and(|ring| ring.checked.is_some())
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     pub fn confirm(&self, run: u32, at: Instant) -> Confirmation {
         let mut inner = self.lock();
         if inner.run != run || !inner.capturing() {
@@ -1245,12 +1372,18 @@ impl Voice {
         confirmation
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
+    #[cfg(not(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    )))]
     fn watch(&self, _: &mut Inner) -> Wait {
         Wait::default()
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn watch(&self, inner: &mut Inner) -> Wait {
         let Some(limit) = inner
             .ring
@@ -1267,12 +1400,18 @@ impl Voice {
         Wait::default()
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
+    #[cfg(not(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    )))]
     fn unconfirmed(&self, _: &Inner, _: Instant) -> Option<Instant> {
         None
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn unconfirmed(&self, inner: &Inner, now: Instant) -> Option<Instant> {
         let ring = inner.ring.as_ref()?;
         match ring.checked {
@@ -1695,7 +1834,10 @@ impl Voice {
                         inner.abort("the input closed during delivery");
                         continue;
                     }
-                    #[cfg(feature = "simulated-peripherals")]
+                    #[cfg(any(
+                        feature = "simulated-peripherals",
+                        all(feature = "ul9-ring", opendot_ul9)
+                    ))]
                     if self.unconfirmed(inner, Instant::now()).is_some() {
                         inner.lose_ring("ring confirmation expired during input");
                         continue;
@@ -2033,9 +2175,15 @@ pub(crate) mod tests {
             silence: Duration::from_secs(5),
             run: Duration::from_secs(30),
             close: Duration::from_secs(5),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             signal: Duration::from_millis(500),
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             fresh: Duration::from_millis(250),
         }
     }
@@ -3303,7 +3451,10 @@ pub(crate) mod tests {
             self.0.pop().unwrap_or(Supply::End)
         }
 
-        #[cfg(feature = "simulated-peripherals")]
+        #[cfg(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        ))]
         fn discard(&mut self) {}
 
         fn capture(&self) -> Capture {
@@ -3322,7 +3473,10 @@ pub(crate) mod tests {
             *self.0.lock().unwrap()
         }
 
-        #[cfg(feature = "simulated-peripherals")]
+        #[cfg(any(
+            feature = "simulated-peripherals",
+            all(feature = "ul9-ring", opendot_ul9)
+        ))]
         fn discard(&mut self) {}
     }
 
@@ -3454,7 +3608,10 @@ pub(crate) mod tests {
         assert_eq!(voice.status().phase, "idle");
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     mod ring {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3491,6 +3648,32 @@ pub(crate) mod tests {
             voice.set_mute(Mute::Off);
             voice.start(1).unwrap();
             accept(&mut client);
+        }
+
+        #[cfg(all(feature = "ul9-ring", opendot_ul9))]
+        #[test]
+        fn a_ring_is_armed_only_while_unmuted_unchanged_and_open() {
+            let (voice, _, _client) = ready(timing());
+            voice.set_mute(Mute::Off);
+            voice.set_ring(false);
+            let closings = voice.status().closings;
+            assert!(voice.verify_ring(closings, || false));
+            assert!(!voice.status().ready);
+            voice.set_mute(Mute::On);
+            assert!(!voice.verify_ring(closings, || panic!()));
+            voice.set_mute(Mute::Unknown);
+            assert!(!voice.verify_ring(closings, || panic!()));
+            voice.set_mute(Mute::Off);
+            let current = voice.status().closings;
+            assert_ne!(current, closings);
+            assert!(!voice.verify_ring(closings, || panic!()));
+            assert!(!voice.status().ready);
+            assert!(voice.verify_ring(current, || true));
+            assert!(voice.status().ready);
+            voice.set_ring(false);
+            voice.close();
+            assert!(!voice.verify_ring(current, || panic!()));
+            assert!(!voice.status().ready);
         }
 
         #[test]
@@ -3760,7 +3943,10 @@ pub(crate) mod tests {
             voice.set_ring(false);
             expect_silence(&mut client);
             assert_eq!(voice.status().phase, "awaiting the end");
-            assert!(!voice.status().wake() && !voice.status().notice);
+            let status = voice.status();
+            assert!(!status.ready && !status.notice);
+            #[cfg(feature = "simulated-peripherals")]
+            assert!(!status.wake());
             voice.set_mute(Mute::Unknown);
             assert_eq!(client.expect(RUN_REQUEST), []);
             assert!(voice.status().notice);
@@ -4009,7 +4195,10 @@ pub(crate) mod tests {
                 Capture::Running
             }
 
-            #[cfg(feature = "simulated-peripherals")]
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "ul9-ring", opendot_ul9)
+            ))]
             fn discard(&mut self) {}
         }
 

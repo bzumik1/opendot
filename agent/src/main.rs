@@ -42,6 +42,17 @@ mod panel;
 #[cfg(feature = "simulated-output")]
 mod pcm;
 mod proto;
+#[cfg(any(
+    all(feature = "ul9-ring", opendot_ul9),
+    all(
+        test,
+        opendot_aloop,
+        feature = "announce",
+        feature = "simulated-peripherals",
+        feature = "simulated-voice-input"
+    )
+))]
+mod ring_monitor;
 mod sensors;
 #[cfg(feature = "announce-https")]
 mod session_time;

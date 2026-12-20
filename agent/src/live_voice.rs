@@ -1,5 +1,7 @@
 #[cfg(feature = "ul9-improv")]
 mod buttons;
+#[cfg(feature = "ul9-ring")]
+mod ring;
 
 use crate::{
     api::{Config, Identity, Mac, Server},
@@ -36,6 +38,63 @@ pub const USAGE: &str =
 Encrypted Assist with local wake detection. SKU is tlv320adc5140 or ak5704, MIC is 0, 1 or 2.
 EVENT is /dev/input/eventN and CPLD is /sys/bus/i2c/devices/N-0008.
 Requires verified mute polarity and timing. No stdin controls.";
+
+#[cfg(feature = "ul9-improv")]
+const WORKERS: std::time::Duration = std::time::Duration::from_millis(3500);
+
+#[cfg(feature = "ul9-improv")]
+struct Worker {
+    name: &'static str,
+    done: Receiver<Result<(), String>>,
+}
+
+#[cfg(feature = "ul9-improv")]
+impl Worker {
+    fn new(name: &'static str, done: Receiver<Result<(), String>>) -> Self {
+        Self { name, done }
+    }
+
+    fn joined(
+        name: &'static str,
+        handle: thread::JoinHandle<Result<(), String>>,
+    ) -> Result<Self, String> {
+        let (finished, done) = sync_channel(1);
+        thread::Builder::new()
+            .name(format!("{name} join"))
+            .spawn(move || {
+                let _ = finished.send(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(format!("{name} failed"))),
+                );
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self::new(name, done))
+    }
+
+    fn wait(&self, deadline: Instant) -> Result<(), String> {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        match self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(format!("{} did not stop in time", self.name)),
+            Err(RecvTimeoutError::Disconnected) => Err(format!("{} failed", self.name)),
+        }
+    }
+}
+
+#[cfg(feature = "ul9-improv")]
+fn settle(workers: Vec<Result<Worker, String>>, deadline: Instant) -> Result<(), String> {
+    let mut result = Ok(());
+    for worker in workers {
+        let outcome = worker.and_then(|worker| worker.wait(deadline));
+        result = result.and(outcome);
+    }
+    result
+}
 
 fn index(text: &str) -> bool {
     text.parse::<u32>()
@@ -91,7 +150,11 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
     #[cfg(feature = "ul9-improv")]
     let keys = buttons::open(Path::new(input))?;
+    #[cfg(feature = "ul9-ring")]
+    let panel = ring::open()?;
     let voice = Arc::new(tap_voice::voice(tap.clone()));
+    #[cfg(feature = "ul9-ring")]
+    voice.set_ring(false);
     #[cfg(feature = "ul9-improv")]
     voice.set_switch(Mute::Unknown);
     if capture.suspended() {
@@ -117,7 +180,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         listener.phrase()
     );
     #[cfg(feature = "ul9-improv")]
-    let worker = buttons::spawn(keys, Arc::clone(&voice));
+    let worker = buttons::spawn(keys, Arc::clone(&voice))
+        .and_then(|handle| Worker::joined("button reader", handle));
+    #[cfg(feature = "ul9-ring")]
+    let lights = ring::spawn(panel, Arc::clone(&voice));
+    #[cfg(feature = "ul9-ring")]
+    if lights.is_err() {
+        voice.close();
+    }
     #[cfg(feature = "ul9-improv")]
     let result = match &worker {
         Ok(_) => run(&voice, &mut listener, &mut capture),
@@ -125,18 +195,25 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     };
     #[cfg(not(feature = "ul9-improv"))]
     let result = run(&voice, &mut listener, &mut capture);
+    #[cfg(feature = "ul9-improv")]
+    let deadline = Instant::now() + WORKERS;
     listener.clear();
     voice.set_mute(Mute::Unknown);
+    #[cfg(feature = "ul9-ring")]
+    voice.set_ring(false);
     voice.close();
     let closed = capture
         .close()
         .map_err(|e| format!("UL9 shutdown failed: {e:?}"));
     #[cfg(feature = "ul9-improv")]
-    let result = result.and(worker.and_then(|worker| {
-        worker
-            .join()
-            .unwrap_or_else(|_| Err("button reader failed".into()))
-    }));
+    let result = {
+        let workers = vec![
+            worker,
+            #[cfg(feature = "ul9-ring")]
+            lights,
+        ];
+        result.and(settle(workers, deadline))
+    };
     let _ = done.send(result.is_ok() && closed.is_ok());
     if !voice.wait_closed() {
         return Err("Assist did not stop in time".into());
@@ -198,6 +275,68 @@ mod tests {
         }
         let (_pending, stopped) = sync_channel(1);
         assert!(!Stopped(Mutex::new(stopped)).wait_closed(Instant::now()));
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    fn stuck(name: &'static str) -> (Result<Worker, String>, std::sync::mpsc::SyncSender<()>) {
+        let (release, gate) = sync_channel::<()>(1);
+        let handle = thread::spawn(move || {
+            let _ = gate.recv();
+            Ok(())
+        });
+        (Worker::joined(name, handle), release)
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    #[test]
+    fn blocked_workers_share_one_deadline_and_the_timeout_is_an_error() {
+        let (first, _hold_first) = stuck("first worker");
+        let (second, _hold_second) = stuck("second worker");
+        let start = Instant::now();
+        let error = settle(vec![first, second], start + Duration::from_millis(300)).unwrap_err();
+        assert_eq!(error, "first worker did not stop in time");
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_millis(550));
+        assert!(WORKERS <= Duration::from_millis(3500));
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    #[test]
+    fn workers_that_stop_report_their_own_result() {
+        let finish =
+            |result: Result<(), String>| Worker::joined("worker", thread::spawn(move || result));
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            settle(vec![finish(Ok(())), finish(Ok(()))], deadline()),
+            Ok(())
+        );
+        assert_eq!(
+            settle(
+                vec![finish(Ok(())), finish(Err("broken".into()))],
+                deadline()
+            ),
+            Err("broken".into())
+        );
+        let (blocked, _hold) = stuck("blocked worker");
+        assert_eq!(
+            settle(
+                vec![blocked, finish(Err("broken".into()))],
+                Instant::now() + Duration::from_millis(100)
+            ),
+            Err("blocked worker did not stop in time".into())
+        );
+        let panicked = Worker::joined(
+            "worker",
+            thread::spawn(|| -> Result<(), String> { panic!() }),
+        );
+        assert_eq!(
+            settle(vec![panicked], deadline()),
+            Err("worker failed".into())
+        );
+        assert_eq!(
+            settle(vec![Err("cannot start".into())], deadline()),
+            Err("cannot start".into())
+        );
     }
 
     #[test]

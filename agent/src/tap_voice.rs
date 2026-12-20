@@ -27,7 +27,10 @@ impl AudioSource for TapSource {
         }
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-ring", opendot_ul9)
+    ))]
     fn discard(&mut self) {
         self.0.restart();
     }
