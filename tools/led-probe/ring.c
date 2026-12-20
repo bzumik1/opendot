@@ -1,5 +1,6 @@
 #include <linux/device.h>
 #include <linux/init.h>
+#include <linux/platform_device.h>
 #include <linux/led-class-multicolor.h>
 
 struct module_probe {
@@ -12,7 +13,7 @@ struct module_probe {
 	unsigned int fail;
 };
 
-static struct module_probe modules[2][12];
+static struct module_probe modules[3][12];
 
 static struct module_probe *probe(struct led_classdev *led)
 {
@@ -62,36 +63,57 @@ static ssize_t fail_next_store(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_WO(fail_next);
 
+static void register_bank(struct device *parent, int bank)
+{
+	bool chip = bank == 1;
+
+	for (int i = 0; i < 12; i++) {
+		struct module_probe *p = &modules[bank][i];
+		struct led_classdev *led = &p->mc.led_cdev;
+
+		snprintf(p->name, sizeof(p->name), "%s%s:ledmod_%d",
+			 bank == 2 ? "" : "lab-",
+			 chip ? "is31fl3246" : "lp5036", i);
+		led->name = p->name;
+		led->max_brightness = 255;
+		led->brightness = chip ? 255 : 0;
+		p->applied[0] = led->brightness;
+		led->flags = LED_SYSFS_SYNC;
+		led->brightness_set_blocking = transfer;
+		p->rgb[chip ? 0 : 1].color_index = LED_COLOR_ID_RED;
+		p->rgb[chip ? 1 : 0].color_index = LED_COLOR_ID_GREEN;
+		p->rgb[2].color_index = LED_COLOR_ID_BLUE;
+		p->mc.num_colors = ARRAY_SIZE(p->rgb);
+		p->mc.subled_info = p->rgb;
+		if (led_classdev_multicolor_register(parent, &p->mc) ||
+		    device_create_file(led->dev, &dev_attr_applied) ||
+		    device_create_file(led->dev, &dev_attr_fail_next))
+			panic("LED-FAIL register %s", p->name);
+	}
+}
+
+static int panel_probe(struct platform_device *pdev)
+{
+	register_bank(&pdev->dev, 2);
+	return 0;
+}
+
+static struct platform_driver panel_driver = {
+	.probe = panel_probe,
+	.driver.name = "lp50xx",
+};
+
 static int __init register_rings(void)
 {
 	struct device *parent = root_device_register("ring-lab");
 
 	if (IS_ERR(parent))
 		panic("LED-FAIL ring parent");
-	for (int chip = 0; chip < 2; chip++) {
-		for (int i = 0; i < 12; i++) {
-			struct module_probe *p = &modules[chip][i];
-			struct led_classdev *led = &p->mc.led_cdev;
-
-			snprintf(p->name, sizeof(p->name), "lab-%s:ledmod_%d",
-				 chip ? "is31fl3246" : "lp5036", i);
-			led->name = p->name;
-			led->max_brightness = 255;
-			led->brightness = chip ? 255 : 0;
-			p->applied[0] = led->brightness;
-			led->flags = LED_SYSFS_SYNC;
-			led->brightness_set_blocking = transfer;
-			p->rgb[chip ? 0 : 1].color_index = LED_COLOR_ID_RED;
-			p->rgb[chip ? 1 : 0].color_index = LED_COLOR_ID_GREEN;
-			p->rgb[2].color_index = LED_COLOR_ID_BLUE;
-			p->mc.num_colors = ARRAY_SIZE(p->rgb);
-			p->mc.subled_info = p->rgb;
-			if (led_classdev_multicolor_register(parent, &p->mc) ||
-			    device_create_file(led->dev, &dev_attr_applied) ||
-			    device_create_file(led->dev, &dev_attr_fail_next))
-				panic("LED-FAIL register %s", p->name);
-		}
-	}
+	register_bank(parent, 0);
+	register_bank(parent, 1);
+	if (platform_driver_register(&panel_driver) ||
+	    IS_ERR(platform_device_register_simple("lp50xx", -1, NULL, 0)))
+		panic("LED-FAIL panel");
 	return 0;
 }
 late_initcall(register_rings);

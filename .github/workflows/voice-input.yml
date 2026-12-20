@@ -22,6 +22,7 @@ on:
       - "tools/amp-probe/**"
       - "tools/led-probe/**"
       - "tools/input-probe/**"
+      - "tools/bench-supervise.rs"
       - "tools/light-probe/**"
       - "tools/thermal-probe/**"
       - "buildroot/board/cannoli/echo64/patches/mt8519-612/0010-thermal-mediatek-add-mt8519.patch"
@@ -253,7 +254,7 @@ jobs:
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
       - name: Check amplifier initialization and playback faults
         run: tools/amp-probe/run.sh target/linux.tar.xz
-      - name: Test amplifier shutdown, LED writes, evdev loss and IIO errors on ARM64
+      - name: Test amplifier shutdown, LED writes, Mute observations, evdev loss and IIO errors on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh

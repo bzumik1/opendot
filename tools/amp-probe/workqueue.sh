@@ -30,7 +30,9 @@ sed -n '/^#define LP50XX_DEV_CFG0/,/^static int lp50xx_set_banks(/{ /^static int
 sed -n '/^#define IS31FL3246_I2C_NAME/,/^static int is31fl3246_frame_brightness_set(/{ /^static int is31fl3246_frame_brightness_set(/!p; }' "$tree/drivers/leds/leds-is31fl3246.c" >"$tree/lib/is.inc"
 mkdir -p "$tree/root/dev" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
-cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib
+cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib --bin opendot-peripherals
+cp "$work/rust/$target/release/opendot-peripherals" "$tree/root/"
+rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings --cfg bench_ring "$here/../bench-supervise.rs" -o "$tree/root/bench-ring"
 cargo build --locked --target "$target" --target-dir "$work/rust" --release --manifest-path "$here/../micprobe/Cargo.toml" --lib
 for probe in led-probe/ring input-probe/keys light-probe/registers thermal-probe/thermal; do
 	rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
@@ -47,9 +49,10 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	cd /linux
 	export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=lab KBUILD_BUILD_HOST=lab KBUILD_BUILD_VERSION=1
 	grep -vE "^CONFIG_(MTD|LOCALVERSION)" /base.config >amp.config
-	printf "%s\n" CONFIG_ARCH_MEDIATEK=y CONFIG_THERMAL=y CONFIG_THERMAL_OF=y CONFIG_MTK_THERMAL=y CONFIG_MTK_SOC_THERMAL=y CONFIG_IIO=y CONFIG_I2C=y CONFIG_TSL2540=y CONFIG_HZ_250=y CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
+	printf "%s\n" CONFIG_ARCH_MEDIATEK=y CONFIG_THERMAL=y CONFIG_THERMAL_OF=y CONFIG_MTK_THERMAL=y CONFIG_MTK_SOC_THERMAL=y CONFIG_IIO=y CONFIG_I2C=y CONFIG_TSL2540=y CONFIG_HZ_250=y CONFIG_NET=y CONFIG_UNIX=y CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
 	make -s KCONFIG_ALLCONFIG=amp.config allnoconfig
 	grep -qx CONFIG_INPUT_EVDEV=y .config
+	grep -qx CONFIG_UNIX=y .config
 	grep -qx CONFIG_TSL2540=y .config
 	grep -qx CONFIG_MTK_SOC_THERMAL=y .config
 	grep -qx CONFIG_HZ=250 .config
@@ -57,7 +60,7 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	grep -qx CONFIG_REGMAP=y .config
 	grep -qx CONFIG_LEDS_CLASS_MULTICOLOR=y .config
 	make -s -j4 Image
-	(cd root; printf "%s\n" dev sys init ring keys registers thermal | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
+	(cd root; printf "%s\n" dev sys init ring keys registers thermal bench-ring opendot-peripherals | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
 	exec timeout -k 5 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 2 -m 256M \
 		-no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
 		-initrd initrd -kernel arch/arm64/boot/Image -append "console=ttyAMA0 loglevel=6 panic=-1"
@@ -83,3 +86,18 @@ test "$(grep -cx 'INPUT-EDGES short=1 lost=1 unverified=1' "$work/log")" = 1
 test "$(grep -cx 'LIGHT-PASS settings=16 channels=2 recovered=18' "$work/log")" = 1
 test "$(grep -cx 'LIGHT-REGISTERS gains=6 times=6 pairs=36' "$work/log")" = 1
 test "$(grep -cx 'THERMAL-PASS invalid=728 recovered=728 hot=2' "$work/log")" = 1
+test "$(grep -cx 'INPUT-RING taps=4 unchanged=1 changed=1 restored=1 probe_writes=0 refused=1' "$work/log")" = 1
+awk '
+/^bench-supervise:/ {
+	if (!child) {
+		if ($0 !~ /^bench-supervise: child [0-9]+ of supervisor [0-9]+, lifetime 75 s, then TERM, KILL after 5 s$/) exit 1
+		child = $3
+	} else {
+		status = done == 0 ? 1 : 0
+		if ($0 != "bench-supervise: child " child " reaped: exit status: " status) exit 1
+		done++
+		child = 0
+	}
+}
+END { if (child || done != 3) exit 1 }
+' "$work/log"

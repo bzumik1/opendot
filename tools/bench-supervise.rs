@@ -3,9 +3,12 @@
 #[cfg(any(
     all(bench_test, bench_mute),
     all(bench_sensors, any(bench_test, bench_mute)),
-    all(bench_wake, any(bench_test, bench_mute, bench_sensors))
+    all(bench_wake, any(bench_test, bench_mute, bench_sensors)),
+    all(bench_ring, any(bench_test, bench_mute, bench_sensors, bench_wake))
 ))]
-compile_error!("bench_test, bench_mute, bench_sensors and bench_wake exclude each other");
+compile_error!(
+    "bench_test, bench_mute, bench_sensors, bench_wake and bench_ring exclude each other"
+);
 
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -53,7 +56,7 @@ struct Plan {
     race: u32,
 }
 
-#[cfg(not(any(bench_test, bench_mute)))]
+#[cfg(not(any(bench_test, bench_mute, bench_ring)))]
 fn plan() -> Result<Plan, String> {
     if std::env::args_os().len() != 1 {
         return Err("takes no arguments".to_string());
@@ -124,6 +127,20 @@ fn plan() -> Result<Plan, String> {
         program: "./micprobe".to_string(),
         args: fixed.iter().map(|arg| arg.to_string()).collect(),
         lifetime: Duration::from_secs(seconds),
+        grace: Duration::from_secs(5),
+    })
+}
+
+#[cfg(bench_ring)]
+fn plan() -> Result<Plan, String> {
+    if std::env::args_os().len() != 1 {
+        return Err("takes no arguments".to_string());
+    }
+    let fixed = ["mute-ring"];
+    Ok(Plan {
+        program: "./opendot-peripherals".to_string(),
+        args: fixed.iter().map(|arg| arg.to_string()).collect(),
+        lifetime: Duration::from_secs(75),
         grace: Duration::from_secs(5),
     })
 }

@@ -85,6 +85,24 @@ e1ad6e7d2f887d664499b1d600340387b7852abf608036340df91a68647e06cd  bench-supervis
 8b97c98eb694c015aff097a1ad68858e4a2a5e62a7f1101fe514e619645aba14  two.pcm
 ```
 
+## Ring observation build
+
+This is a separate build for [two Mute taps and three ring snapshots](peripherals.md#comparing-mute-with-the-led-ring). It takes no arguments and starts only `./opendot-peripherals mute-ring` in the current directory. The observer has a 60 second input budget. The supervisor sends TERM at 75 seconds and KILL five seconds later if necessary. A blocked kernel transaction can outlast both signals.
+
+```sh
+cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-peripherals
+rustc --edition 2024 -O --target aarch64-unknown-linux-musl -C linker=rust-lld -C panic=abort -D warnings --cfg bench_ring tools/bench-supervise.rs -o target/bench-ring
+sha256sum target/bench-ring target/aarch64-unknown-linux-musl/release/opendot-peripherals
+```
+
+The ARM64 Linux guest exercises this exact pair with the [synthetic ring and keys](peripherals.md#tests). The launch path uses a Unix socket pair. The minimal guest failed to spawn the observer with `ENOSYS` until Unix sockets were enabled. The Cannoli base configuration already includes them. The guest has no network interface attached to QEMU. The runner requires three supervisor start and reap pairs, one refusal followed by two successful comparisons. The 60 second guest watchdog is independent of the longer bench timeout.
+
+For an attended trial on the former USB bench, use the lock text `Astra · Mute ring observation`. Confirm that only power is attached, the owner is present and the trial is authorized. Post Start in #1 and establish two pinned SSH sessions. Follow the [quiet run preflight](#one-quiet-run-on-the-former-usb-bench) for boot, services, kernel messages, the input, RAM and lock. Also check for twelve LP5036 modules and closed PCM substreams. Use a fresh private executable directory on /run tmpfs. Copy only the two static programs, verify both hashes, then run `./bench-ring` there once. Never open audio, change an LED, or intervene in the CPLD.
+
+Use the sample prompts from the observation procedure. Record interrupt counts before and after the test. The Mute key and switch interrupt counters can increase during this test. Count presses from the owner and events, since interrupt counts do not measure taps. Monitor the boot and kernel log from the second session as for the quiet run. Stop for unexpected input, new driver errors, monitor loss or a changed boot. Do not request further presses to repair a failed observation.
+
+Require a final complete line, a reaped child with status zero and an unchanged boot. Recheck services, PCM, readers and the kernel log after ten seconds. Follow the quiet procedure for verified early termination, cleanup and reporting. Remove only the two identified files and their private directory after reaping and checks. Release only this trial's lock. Report Done in #1 including any missing second tap. If the helper is stuck or access is lost, leave the lock and files in place, report the hold and alert the owner. Never reset remotely. A power cut by the owner clears RAM and may require renewed physical access. It cannot be assumed to restore the previous mute state.
+
 ## Mute build
 
 **Do not press any button or run either mute probe while the USB wires are attached.** The owner confirmed disconnection on 19 December 2026. This does not approve any button or microphone test. A separate trial needs owner approval and the Echo lock. Review access and recovery without USB before a separate trial.
@@ -164,7 +182,7 @@ The check says which raw levels were seen and when they changed. It makes no cla
 
 ## Tests
 
-`tools/test-bench-supervise.sh [AGENT]` builds five host variants of the helper, one with the fixed command, one with `--cfg bench_mute`, one with `--cfg bench_sensors`, one with `--cfg bench_wake` and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped builds have none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
+`tools/test-bench-supervise.sh [AGENT]` builds six host variants of the helper, one with the fixed command, one with `--cfg bench_mute`, one with `--cfg bench_sensors`, one with `--cfg bench_wake`, one with `--cfg bench_ring` and one with `--cfg bench_test`, which takes the program, its arguments and the times from the environment (`BENCH_PROGRAM`, `BENCH_LIFETIME_MS`, `BENCH_GRACE_MS`, `BENCH_RACE_MS`). The shipped builds have none of this. With an agent built for the host as `AGENT` the script also runs the actual agent.
 
 It checks: the lifetime and TERM; a child that ignores TERM, killed only after the grace time; status pass-through; a start failure; no arguments; the death of the helper with a polite and a stubborn child; the helper killed in the window before the exec; stdin passing and end of input; TERM, HUP and INT to the helper; for the fixed build that it starts the agent with exactly its arguments and a lifetime of 300 s; for the mute build everything under "Mute build"; and with the agent the fixed arguments, `/proc/PID/exe`, the console, TERM sent to the verified pid, end of input, the death of the helper, HUP and the lifetime, each with the listening port freed afterwards.
 

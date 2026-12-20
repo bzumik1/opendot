@@ -1,6 +1,7 @@
 mod edges;
 #[path = "../../voice-input/src/input.rs"]
 pub mod input;
+mod mute_ring;
 #[path = "../../voice-input/src/period.rs"]
 pub mod period;
 #[path = "../../voice-input/src/simulation.rs"]
@@ -38,6 +39,7 @@ fn main() {
     let node = fs::canonicalize(Path::new("/sys/class/input").join(&info.event)).unwrap();
     assert!(node.starts_with("/sys/devices/key-lab"));
     let path = Path::new("/dev/input").join(&info.event);
+    mute_ring::run();
     edges::run(&path);
     let open = |polarity| Inputs::new(Evdev::open(&path).unwrap(), &info, polarity).unwrap();
     let mut panel = open(PanelPolarity::SetIsMuted);

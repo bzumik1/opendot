@@ -89,7 +89,9 @@ SENSORS=$WORK/sensors
 rustc --edition 2024 -C opt-level=1 --cfg bench_sensors -o "$SENSORS" "$SRC" || exit 1
 WAKE=$WORK/wake
 rustc --edition 2024 -C opt-level=1 --cfg bench_wake -o "$WAKE" "$SRC" || exit 1
-for pair in "test mute" "test sensors" "mute sensors" "test wake" "mute wake" "sensors wake"; do
+RING=$WORK/ring
+rustc --edition 2024 -C opt-level=1 --cfg bench_ring -o "$RING" "$SRC" || exit 1
+for pair in "test mute" "test sensors" "mute sensors" "test wake" "mute wake" "sensors wake" "test ring" "mute ring" "sensors ring" "wake ring"; do
 	DESC="the $pair builds exclude each other"
 	rustc --edition 2024 --cfg "bench_${pair% *}" --cfg "bench_${pair#* }" -o "$WORK/both" "$SRC" > "$WORK/conflict" 2>&1
 	[ "$?" != 0 ] && [ ! -e "$WORK/both" ] && has "$WORK/conflict" "exclude each other" && pass "$DESC" || fail "$DESC"
@@ -222,6 +224,52 @@ DESC="the wake build uses the simulated input, model and four fixed clips under 
 rc=$?
 printf 'serve\n--mac\n02:00:00:00:00:01\n--listen\n127.0.0.1:26053\n--voice\nsimulated-ul9\n--wake-word\n./model\n--simulated-speech\n./one.pcm\n--simulated-speech\n./two.pcm\n--simulated-speech\n./three.pcm\n--simulated-speech\n./four.pcm\n--encryption-key-file\n./key\n' > "$WORK/fx/wake"
 [ "$rc" = 0 ] && cmp -s "$WORK/fx/argv" "$WORK/fx/wake" && has "$WORK/wake.log" "lifetime 300 s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
+
+RD=$WORK/ring-dir
+mkdir "$RD"
+cat > "$RD/opendot-peripherals" << 'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > argv
+echo started > ran
+exit "${FAKE_EXIT:-0}"
+EOF
+chmod +x "$RD/opendot-peripherals"
+
+DESC="the ring build runs opendot-peripherals with exactly mute-ring and a lifetime of 75 s"
+rm -f "$RD/argv" "$RD/ran"
+(cd "$RD" && "$RING" > /dev/null 2> "$WORK/ring.log")
+rc=$?
+printf 'mute-ring\n' > "$RD/want"
+[ "$rc" = 0 ] && cmp -s "$RD/argv" "$RD/want" && has "$WORK/ring.log" "lifetime 75 s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
+
+DESC="the exit status of opendot-peripherals passes through the ring build"
+(cd "$RD" && FAKE_EXIT=4 "$RING" > /dev/null 2>&1)
+[ "$?" = 4 ] && pass "$DESC" || fail "$DESC"
+
+for bad in "mute-ring" "serve" "mute-ring extra" "-h" "--help" "$(printf '\377')"; do
+	rm -f "$RD/ran"
+	(cd "$RD" && "$RING" $bad > /dev/null 2> "$WORK/ring-bad.log")
+	rc=$?
+	DESC="the ring build refuses the arguments '$bad' and starts nothing"
+	[ "$rc" = 125 ] && has "$WORK/ring-bad.log" "takes no arguments" && [ ! -e "$RD/ran" ] && pass "$DESC" || fail "$DESC (status $rc)"
+done
+
+DESC="the ring build takes nothing from the environment"
+rm -f "$RD/ran"
+(cd "$RD" && BENCH_PROGRAM=/bin/false BENCH_LIFETIME_MS=1 BENCH_GRACE_MS=1 "$RING" > /dev/null 2> "$WORK/ring-env.log")
+[ "$?" = 0 ] && [ -e "$RD/ran" ] && has "$WORK/ring-env.log" "lifetime 75 s" && pass "$DESC" || fail "$DESC"
+
+DESC="the ring build without ./opendot-peripherals gives status 125"
+(cd "$WORK/empty" && "$RING" > /dev/null 2> "$WORK/ring-noexe.log")
+[ "$?" = 125 ] && has "$WORK/ring-noexe.log" "cannot start ./opendot-peripherals" && pass "$DESC" || fail "$DESC"
+
+RING_PATH=$WORK/ring-pathdir
+mkdir "$RING_PATH"
+cp "$RD/opendot-peripherals" "$RING_PATH/opendot-peripherals"
+DESC="the ring build ignores an opendot-peripherals in the path"
+rm -f "$WORK/empty/ran"
+(cd "$WORK/empty" && PATH="$RING_PATH:$PATH" "$RING" > /dev/null 2> "$WORK/ring-nopath.log")
+[ "$?" = 125 ] && [ ! -e "$WORK/empty/ran" ] && has "$WORK/ring-nopath.log" "cannot start ./opendot-peripherals" && pass "$DESC" || fail "$DESC"
 
 MD=$WORK/mute-dir
 mkdir "$MD"

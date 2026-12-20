@@ -58,7 +58,10 @@ static ssize_t command_store(struct device *dev,
 		return -ENODEV;
 	}
 
-	if (sysfs_streq(buf, "mute")) {
+	if (sysfs_streq(buf, "mute-down") || sysfs_streq(buf, "mute-up")) {
+		input_report_key(key_lab_input, KEY_MUTE, sysfs_streq(buf, "mute-down"));
+		input_sync(key_lab_input);
+	} else if (sysfs_streq(buf, "mute")) {
 		input_report_switch(key_lab_input, SW_MUTE_DEVICE, 1);
 		input_sync(key_lab_input);
 	} else if (sysfs_streq(buf, "open")) {
