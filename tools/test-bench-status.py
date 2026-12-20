@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest.mock import patch
 
 
@@ -32,6 +33,13 @@ def fit(magic=b"\xd0\x0d\xfe\xed", total=bench.FIT_SIZE):
     body[0:4] = magic
     body[4:8] = total.to_bytes(4, "big")
     return bytes(body)
+
+
+def record(seq=7, active=0, flags=7, max_fail=3, commit_time=0,
+           build=(b"\0" * 8, b"\0" * 8), magic=0x5242444f, version=1, length=64):
+    body = struct.pack("<IHHIBBBxQ8s8s20x", magic, version, length, seq,
+                       active, flags, max_fail, commit_time, build[0], build[1])
+    return body + struct.pack("<I", zlib.crc32(body))
 
 
 class Status(unittest.TestCase):
@@ -259,6 +267,113 @@ class Status(unittest.TestCase):
             run("print('x' * 257)")
         with self.assertRaises(TimeoutError):
             run("import time; time.sleep(10)", 0.1)
+
+    def test_record_request_uses_only_two_record_prefixes(self):
+        attrs = {"ubi0/mtd_num": "7", "ubi0/ro_mode": "1", "ubi0_11/name": "cache",
+                 "ubi0_11/type": "dynamic", "ubi0_11/reserved_ebs": "20",
+                 "ubi0_11/usable_eb_size": "258048", "ubi0_11/upd_marker": "0",
+                 "ubi0_11/corrupted": "0"}
+        for path, value in attrs.items():
+            dest = self.directory / path
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_text(value + "\n")
+        cache = self.directory / "cache"
+        cache.write_bytes(b"a" * 64 + b"x" * (258048 - 64) + b"b" * 64 + b"x" * 64)
+        script = bench.RECORD_REQUEST.replace("/sys/class/ubi/ubi0", "./ubi0")
+        script = script.replace("/dev/ubi0_11", "./cache").replace("[ -c ", "[ -f ")
+        script = script.replace(bench.REQUEST, "printf handoff")
+
+        def run(after=""):
+            stub = 'busybox() { "$@" || exit 1; ' + after + ' }\n'
+            return subprocess.run(["sh", "-c", stub + script], cwd=self.directory,
+                                  capture_output=True, timeout=5)
+
+        good = run()
+        self.assertEqual(good.returncode, 0)
+        self.assertEqual(good.stdout, b"handoff" + b"a" * 64 + b"b" * 64)
+        for path, value in attrs.items():
+            dest = self.directory / path
+            dest.write_text("invalid\n")
+            refused = run()
+            self.assertNotEqual(refused.returncode, 0, path)
+            self.assertEqual(refused.stdout, b"")
+            dest.write_text(value + "\n")
+        self.assertNotEqual(run("echo 1 > ubi0_11/upd_marker;").returncode, 0)
+        cache.rename(self.directory / "other")
+        cache.symlink_to("other")
+        self.assertNotEqual(run().returncode, 0)
+
+    def test_records_one_request_and_full_report(self):
+        for flags, max_fail, suffix in [
+            (7, 3, " records=match bootable_a=1 bootable_b=1 fallback=1 max_fail=3"),
+            (1, 1, " records=match bootable_a=1 bootable_b=0 fallback=0 max_fail=1"),
+        ]:
+            blob = record(flags=flags, max_fail=max_fail)
+            saved = []
+
+            def exchange(args, directory, timeout=12, limit=256):
+                saved.append((args[-1], Path(directory)))
+                self.assertEqual((saved[-1][1] / "pin").read_bytes(), PIN)
+                self.assertEqual(args[-2], "root@" + self.address)
+                return reply() + blob + blob
+
+            output = io.StringIO()
+            with patch.object(bench, "exchange", exchange), contextlib.redirect_stdout(output):
+                self.assertEqual(bench.main(["--records", *self.args]), 0)
+            self.assertEqual([command for command, _ in saved], [bench.RECORD_REQUEST])
+            self.assertEqual(
+                output.getvalue(),
+                "kernel=6.12.120-echo64 uptime_s=127.11 slot=a reason=normal trial=0 "
+                "failures=0 boot_seq=7" + suffix + "\n",
+            )
+            self.assertFalse(saved[0][1].exists())
+
+    def test_records_refuses_mismatch_crc_fields_and_shape(self):
+        good = record()
+        full = reply() + good + good
+        bad_crc = good[:-1] + bytes([good[-1] ^ 1])
+        for data in [
+            reply() + good + record(max_fail=5),
+            reply() + good + record(commit_time=1),
+            reply() + good + record(build=(b"x" * 8, b"y" * 8)),
+            reply() + bad_crc * 2,
+            reply() + record(magic=0x4f424452) * 2,
+            reply() + record(version=2) * 2,
+            reply() + record(length=63) * 2,
+            full[:-1],
+            full + b"\0",
+        ]:
+            with self.subTest(data=data), patch.object(bench, "exchange", return_value=data), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--records", *self.args]), 1)
+
+    def test_records_refuses_unbootable_unknown_flags_and_handoff_skew(self):
+        for blob in [record(flags=2), record(flags=0x0f), record(seq=8),
+                     record(active=1, flags=2), record(active=2),
+                     record(max_fail=0), record(max_fail=8)]:
+            with self.subTest(blob=blob), self.assertRaises(ValueError):
+                bench.record_report(reply() + blob * 2)
+        for seq in (0, 0xffffffff):
+            with self.assertRaises(ValueError):
+                bench.record_report(reply(seq=seq) + record(seq=seq) * 2)
+        for reason in (b"trial", b"key", b"fallback", b"trial-failed"):
+            with self.assertRaises(ValueError):
+                bench.record_report(reply(reason=reason, trial=int(reason in (b"trial", b"key")))
+                                    + record() * 2)
+
+    def test_records_accepts_committed_b_at_upper_bounds(self):
+        blob = record(active=1, flags=2, max_fail=7, seq=0xfffffffe)
+        result = bench.record_report(reply(slot=b"b", seq=0xfffffffe) + blob * 2)
+        self.assertIn("slot=b reason=normal", result)
+        self.assertTrue(result.endswith("records=match bootable_a=0 bootable_b=1 fallback=0 max_fail=7"))
+
+    def test_records_no_private_output_on_failure(self):
+        output = io.StringIO()
+        with patch.object(bench, "exchange", side_effect=OSError(str(self.key))), \
+                contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--records", *self.args]), 1)
+        self.assertNotIn(str(self.directory), output.getvalue())
+        self.assertNotIn(self.address, output.getvalue())
 
     def test_no_private_output_on_failure(self):
         output = io.StringIO()
