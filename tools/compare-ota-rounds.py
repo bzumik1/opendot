@@ -3,6 +3,12 @@ import re
 import sys
 from pathlib import Path
 
+SUMMARY = (r"LAB rounds ok installs=50 rollbacks=25 trials_confirmed=75 "
+           r"identical_rewrites=49 bad_blocks=0 seconds=\d+")
+TRAILER = ("LAB physical power cuts: 0", "LAB PASSED", "reboot: Power down")
+TRAILER_MARKERS = ("LAB rounds ok", "LAB physical power cuts", "LAB PASSED", "reboot: Power down")
+KERNEL_FAULT = re.compile(r"\b(?:BUG|Oops|WARNING):")
+
 
 def require(condition, message):
     if not condition:
@@ -27,15 +33,21 @@ def compare_inputs(approvals, inputs):
                     require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "hash mismatch")
 
 
+def validate_trailer(guest):
+    require(not KERNEL_FAULT.search(guest), "guest kernel fault")
+    lines = guest.splitlines()
+    require(len(lines) >= 4 and re.fullmatch(SUMMARY, lines[-4]) and tuple(lines[-3:]) == TRAILER,
+            "guest trailer")
+    require(all(guest.count(marker) == 1 for marker in TRAILER_MARKERS), "guest trailer markers")
+
+
 def compare_logs(ha, guest):
     require(ha.splitlines().count("PASS: 177 checks") == 1 and "FAIL:" not in ha, "Home Assistant failed")
     require("ok: 75 supervised trials ended committed" in ha, "missing supervisor check")
     require("ok: both restarts preserved the approval, records, slots and ledger without another trial" in ha,
             "missing restart check")
     require(guest.splitlines().count("LAB PASSED") == 1 and not re.search("LAB FAILED|panic", guest), "guest failed")
-    summary = (r"^LAB rounds ok installs=50 rollbacks=25 trials_confirmed=75 "
-               r"identical_rewrites=49 bad_blocks=0 seconds=\d+$")
-    require(guest.count("LAB rounds ok") == 1 and re.search(summary, guest, re.M), "guest summary")
+    validate_trailer(guest)
     steps = [line for line in ha.splitlines() if line.startswith("ok: install ")]
     events = [line for line in guest.splitlines()
               if line.startswith(("LAB rounds install ", "LAB controller trial "))]
