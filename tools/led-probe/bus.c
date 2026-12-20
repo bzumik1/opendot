@@ -5,6 +5,8 @@
 #include "lp.inc"
 #include "is.inc"
 
+static struct is31fl3246 issi_chip;
+
 struct bus {
 	struct led_classdev *led;
 	unsigned int width;
@@ -24,6 +26,11 @@ static int transmit(void *context, const void *data, size_t count)
 	u8 is[][4] = { { 0x52, 2 * red, red, 3 * red }, { 7, bus->step ? level : 255 }, { 0x6d, 0 } };
 	bool ti = bus->width == 4;
 
+	if (!ti && bus->step == 1) {
+		is[0][1] = 11;
+		is[0][2] = 7;
+		is[0][3] = 17;
+	}
 	if (!mutex_is_locked(&bus->led->led_access) || bus->step >= 4 ||
 	    count != (!ti && !pos ? 4 : 2) ||
 	    memcmp(data, ti ? lp[pos] : is[pos], count))
@@ -37,6 +44,15 @@ static int transmit(void *context, const void *data, size_t count)
 		bus->pos = 0;
 		bus->fail = 0;
 		bus->step++;
+		if (!ti && bus->step == 1) {
+			issi_chip.calib_enable = true;
+			issi_chip.pwm_scaling[0] = 255;
+			issi_chip.pwm_scaling[1] = 100;
+			issi_chip.pwm_scaling[2] = 127;
+			issi_chip.pwm_limit[0] = 255;
+			issi_chip.pwm_limit[1] = 255;
+			issi_chip.pwm_limit[2] = 17;
+		}
 		if (bus->step == 4)
 			pr_notice("LED-BUS width=%u complete\n", bus->width);
 	}
@@ -71,7 +87,6 @@ static const struct regmap_bus synthetic = {
 static struct lp50xx ti_chip;
 static struct lp50xx_led ti_led;
 static struct mc_subled ti_rgb[3];
-static struct is31fl3246 issi_chip;
 static struct is31fl3246_led issi_led;
 static struct bus ti_bus = { .width = 4 };
 static struct bus issi_bus = { .width = 3 };
@@ -124,3 +139,55 @@ static int __init test_bus(void)
 	return 0;
 }
 late_initcall(test_bus);
+
+static struct is31fl3246 calib_chip;
+
+static void __init check_calib(unsigned int color, unsigned int val, bool sync, unsigned int want)
+{
+	u8 got = is31fl3246_module_pwm(&calib_chip, color, val, sync);
+
+	if (got != want)
+		panic("LED-FAIL calib enable %u color %u val %u scale %u limit %u sync %u got %u want %u",
+		      calib_chip.calib_enable, color, val, calib_chip.pwm_scaling[color],
+		      calib_chip.pwm_limit[color], sync, got, want);
+}
+
+static int __init test_calib(void)
+{
+	static const u8 limits[] = { 0, 17, 255 };
+	unsigned int color, val, scale, limit, scaled;
+
+	mutex_init(&calib_chip.lock);
+	guard(mutex)(&calib_chip.lock);
+
+	calib_chip.calib_enable = false;
+	for (color = 0; color < IS31FL3246_COLORS; color++) {
+		calib_chip.pwm_scaling[color] = 0;
+		calib_chip.pwm_limit[color] = 0;
+		for (val = 0; val <= U8_MAX; val++) {
+			check_calib(color, val, true, val);
+			check_calib(color, val, false, val);
+		}
+	}
+
+	calib_chip.calib_enable = true;
+	for (color = 0; color < IS31FL3246_COLORS; color++) {
+		for (scale = 0; scale <= U8_MAX; scale++) {
+			calib_chip.pwm_scaling[color] = scale;
+			for (limit = 0; limit < ARRAY_SIZE(limits); limit++) {
+				calib_chip.pwm_limit[color] = limits[limit];
+				for (val = 0; val <= U8_MAX; val++) {
+					scaled = min(val * scale / 127,
+						     (unsigned int)limits[limit]);
+					check_calib(color, val, true, min(val, scaled));
+					check_calib(color, val, false, scaled);
+				}
+			}
+		}
+	}
+
+	pr_notice("LED-CALIB colors=%u levels=%u scales=%u limits=%zu\n",
+		  IS31FL3246_COLORS, U8_MAX + 1, U8_MAX + 1, ARRAY_SIZE(limits));
+	return 0;
+}
+late_initcall(test_calib);

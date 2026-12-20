@@ -5,6 +5,8 @@ Cannoli RGB modules in the trigger-free kernel. Advertise this contract
 through a read-only attribute. Keep the requested values on I/O errors
 as a failed transfer may already have changed some registers. Drain
 earlier work and serialize unregistration against these stores.
+Clamp calibrated synchronous module PWM to the requested intensity on
+IS31FL3246 so a per-unit gain cannot exceed the application limit.
 
 ---
 --- a/include/linux/leds.h
@@ -219,7 +221,32 @@ earlier work and serialize unregistration against these stores.
  /* Apply the per-color PWM scaling and ceiling; caller holds priv->lock */
  static u8 is31fl3246_calib(struct is31fl3246 *priv, unsigned int color, unsigned int val)
  {
-@@ -697,6 +704,8 @@
+@@ -130,6 +137,14 @@
+ 	return min_t(unsigned int, val, priv->pwm_limit[color]);
+ }
+ 
++static u8 is31fl3246_module_pwm(struct is31fl3246 *priv, unsigned int color,
++				unsigned int val, bool sync)
++{
++	u8 pwm = is31fl3246_calib(priv, color, val);
++
++	return sync ? min_t(unsigned int, pwm, val) : pwm;
++}
++
+ static int is31fl3246_update(struct is31fl3246 *priv)
+ {
+ 	return regmap_write(priv->regmap, REG_UPDATE, IS31FL3246_UPDATE_TRIGGER);
+@@ -156,7 +171,8 @@
+ 	guard(mutex)(&priv->lock);
+ 
+ 	for (i = 0; i < IS31FL3246_COLORS; i++)
+-		lf[led->rgb_map[i]] = is31fl3246_calib(priv, i, led->subled[i].intensity);
++		lf[led->rgb_map[i]] = is31fl3246_module_pwm(priv, i,
++				led->subled[i].intensity, cdev->flags & LED_SYSFS_SYNC);
+ 
+ 	ret = regmap_bulk_write(priv->regmap, REG_LF_PWM_BASE + led->module * IS31FL3246_COLORS,
+ 				lf, IS31FL3246_COLORS);
+@@ -697,6 +713,8 @@
  	cdev->color = LED_COLOR_ID_RGB;
  	cdev->max_brightness = LED_FULL;
  	cdev->brightness_set_blocking = is31fl3246_mc_set;
@@ -228,7 +255,7 @@ earlier work and serialize unregistration against these stores.
  	cdev->brightness_get = is31fl3246_mc_get;
  
  	/* The vendor driver starts each module at full HF PWM with colors off */
-@@ -744,7 +753,7 @@
+@@ -744,7 +762,7 @@
  
  static int is31fl3246_probe(struct i2c_client *client)
  {
@@ -237,7 +264,7 @@ earlier work and serialize unregistration against these stores.
  	struct device *dev = &client->dev;
  	struct is31fl3246 *priv;
  	unsigned int count, n = 0;
-@@ -767,9 +776,9 @@
+@@ -767,9 +785,9 @@
  
  	/* Lets reads reach the hardware when something else may drive the chip */
  	if (device_property_read_bool(dev, "regmap-read-cache-disable"))
