@@ -822,6 +822,7 @@ impl Device {
         }
         self.set_state(uboot::state(slot, uboot::Kind::TrialRequest));
         self.restart()
+            .map_err(|e| Uncertain(plain(&e.to_string())).into())
     }
 
     pub fn try_slot(
@@ -858,6 +859,7 @@ impl Device {
         )?;
         self.set_state(uboot::state(request.slot(), uboot::Kind::TrialRequest));
         self.restart()
+            .map_err(|e| Uncertain(plain(&e.to_string())).into())
     }
 
     pub fn reboot(&mut self, from: &BootId) -> Result<(), Failure> {
