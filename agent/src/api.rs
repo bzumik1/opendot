@@ -1484,7 +1484,10 @@ pub(crate) mod tests {
                 .unwrap();
         let installed = PathBuf::from(std::env::var_os("OPENDOT_APPROVED").unwrap());
         let dir = root.join("schedule");
-        fs::create_dir(&dir).unwrap();
+        let phase = std::env::var("OPENDOT_SCAN_PHASE").unwrap();
+        if phase == "initial" {
+            fs::create_dir(&dir).unwrap();
+        }
         let checkpoint = dir.join("weekly");
         let mut config = noise_config();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1509,17 +1512,19 @@ pub(crate) mod tests {
                 &cancel,
             )
         };
-        let (mut client, clock) = connect();
-        thread::scope(|s| {
-            let pending = s.spawn(|| tick(&clock, &installed, 4));
-            client.expect(session_time::REQUEST);
-            drop(client);
-            assert_eq!(
-                pending.join().unwrap().unwrap_err().kind(),
-                ErrorKind::NotConnected
-            );
-        });
-        wait_for_free_slots(&slots);
+        if phase == "initial" {
+            let (mut client, clock) = connect();
+            thread::scope(|s| {
+                let pending = s.spawn(|| tick(&clock, &installed, 4));
+                client.expect(session_time::REQUEST);
+                drop(client);
+                assert_eq!(
+                    pending.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::NotConnected
+                );
+            });
+            wait_for_free_slots(&slots);
+        }
         let (mut client, clock) = connect();
         let mut poll = |list: &std::path::Path, seconds, epoch| {
             thread::scope(|s| {
@@ -1532,27 +1537,54 @@ pub(crate) mod tests {
                 pending.join().unwrap()
             })
         };
-        assert_eq!(
-            poll(&installed, 5, 0).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        let base = 1_800_000_000;
-        for name in ["missing", "ambiguous", "wrong"] {
-            let error = poll(&root.join(name), 6, base).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidData);
-            assert_eq!(error.to_string(), "missing or ambiguous maintenance build");
-        }
-        assert!(!checkpoint.try_exists().unwrap());
-        assert!(poll(&installed, 10, base).unwrap());
-        let first = fs::read(&checkpoint).unwrap();
+        let base = 1_800_000_000u32;
         let week = WEEK.as_secs();
-        assert!(!poll(&installed, 9 + week, base + 100 * week as u32).unwrap());
-        assert_eq!(fs::read(&checkpoint).unwrap(), first);
-        assert!(poll(&installed, 10 + week, base + week as u32).unwrap());
-        assert_ne!(fs::read(&checkpoint).unwrap(), first);
+        let due = 10 + 2 * week;
+        let retry = due + 3600;
+        let epoch = |at: u64| base + (at - 10) as u32;
+        match phase.as_str() {
+            "initial" => {
+                assert_eq!(
+                    poll(&installed, 5, 0).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+                for name in ["missing", "ambiguous", "wrong"] {
+                    let error = poll(&root.join(name), 6, base).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidData);
+                    assert_eq!(error.to_string(), "missing or ambiguous maintenance build");
+                }
+                assert!(!checkpoint.try_exists().unwrap());
+                assert!(poll(&installed, 10, base).unwrap());
+                let first = fs::read(&checkpoint).unwrap();
+                assert!(!poll(&installed, 9 + week, base + 100 * week as u32).unwrap());
+                assert_eq!(fs::read(&checkpoint).unwrap(), first);
+                assert!(poll(&installed, 10 + week, base + week as u32).unwrap());
+                assert_ne!(fs::read(&checkpoint).unwrap(), first);
+            }
+            "unreadable" => {
+                let success = fs::read(&checkpoint).unwrap();
+                let error = poll(&installed, due, epoch(due)).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(libc::EBADMSG));
+                assert_ne!(fs::read(&checkpoint).unwrap(), success);
+            }
+            "early" => {
+                let attempt = fs::read(&checkpoint).unwrap();
+                assert!(!poll(&installed, retry - 1, base + 100 * week as u32).unwrap());
+                assert_eq!(fs::read(&checkpoint).unwrap(), attempt);
+            }
+            "retry" => {
+                let attempt = fs::read(&checkpoint).unwrap();
+                assert!(poll(&installed, retry, epoch(retry)).unwrap());
+                let success = fs::read(&checkpoint).unwrap();
+                assert_ne!(success, attempt);
+                assert!(!poll(&installed, retry + week - 1, epoch(retry + week - 1)).unwrap());
+                assert_eq!(fs::read(&checkpoint).unwrap(), success);
+            }
+            _ => panic!("unknown scan phase"),
+        }
         drop(client);
         wait_for_free_slots(&slots);
-        println!("LAB scan {:?}", running.boot().slot);
+        println!("LAB scan {:?} {phase}", running.boot().slot);
     }
 
     #[cfg(all(feature = "announce-https", opendot_maintenance))]

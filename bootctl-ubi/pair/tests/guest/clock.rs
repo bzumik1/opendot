@@ -63,7 +63,7 @@ fn exchange(id: &[u8; 16], seconds: u64, epoch: &str) -> Option<TimeSample> {
     None
 }
 
-fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem) {
+fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
     use crate::common::{chosen, stage1, uuid};
     let slot = current.boot().slot;
     let root = Path::new("/dev/shm").join(format!("scan-{slot:?}"));
@@ -90,27 +90,49 @@ fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem) {
     )
     .unwrap();
     fs::write(root.join("wrong"), signed(&[wrong, rig.old])).unwrap();
-    let out = Command::new("/clock")
-        .args([
-            "--exact",
-            "api::tests::maintenance_guest_scan",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("OPENDOT_SCAN", root)
-        .env("OPENDOT_APPROVED", rig.dir.join("approved"))
-        .env("OPENDOT_APPROVER", hex(&keys().1.to_bytes()))
-        .output()
-        .unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "{text} {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
-    assert_eq!(text.matches(&format!("LAB scan {slot:?}")).count(), 1);
+    let run = |phase: &str| {
+        let out = Command::new("/clock")
+            .args([
+                "--exact",
+                "api::tests::maintenance_guest_scan",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OPENDOT_SCAN", &root)
+            .env("OPENDOT_SCAN_PHASE", phase)
+            .env("OPENDOT_APPROVED", rig.dir.join("approved"))
+            .env("OPENDOT_APPROVER", hex(&keys().1.to_bytes()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
+        assert_eq!(
+            text.matches(&format!("LAB scan {slot:?} {phase}")).count(),
+            1
+        );
+    };
+    let schedule = root.join("schedule");
+    run("initial");
+    let success = checkpoint(&schedule).unwrap();
+    let blocks = fit_blocks(before);
+    let fallback = &blocks[&(Part::Fit.id(slot.other()), 0)];
+    assert_eq!(fallback.len(), 1);
+    let bad = fallback[0].0 + 13;
+    nand::ctl(&format!("mark {bad} 1 127"));
+    run("unreadable");
+    let attempt = checkpoint(&schedule).unwrap();
+    assert_ne!(attempt.1, success.1);
+    run("early");
+    assert_eq!(checkpoint(&schedule).unwrap(), attempt);
+    nand::ctl(&format!("mark {bad} 1 0"));
+    run("retry");
+    assert_ne!(checkpoint(&schedule).unwrap().1, attempt.1);
 }
 
 pub(super) fn run() -> String {
@@ -140,7 +162,7 @@ pub(super) fn run() -> String {
         let id = current.boot_id();
         rig.freeze();
         let before = Flash::scan();
-        agent_scan(&rig, &current);
+        agent_scan(&rig, &current, &before);
         let check = |sample, seconds, due| {
             let mut opened = false;
             let result = poll(
@@ -196,5 +218,5 @@ pub(super) fn run() -> String {
         untouched(&before, "clock checks changed the flash");
         rig.finish();
     }
-    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=4 agent_list_refusals=6".into()
+    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=6 agent_list_refusals=6 agent_read_errors=2 agent_retry_skips=2 agent_retries=2".into()
 }
