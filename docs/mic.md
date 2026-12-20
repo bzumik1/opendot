@@ -428,7 +428,11 @@ With the per-poll checks, the HP simulation passed 110 checks. In a separate neg
 
 ### CI
 
-`.github/workflows/micprobe.yml` runs only when `tools/micprobe/`, the workflow itself, `.cargo/config.toml`, `buildroot/patches/linux/` or echo64's GPIO driver change, so it adds nothing to other branches' runs and edits no shared workflow. Job `check`: `cargo fmt --check`, `clippy --locked --all-targets -D warnings` and `cargo test --locked` on Ubuntu (this is where the Linux-only tests run), then `uml/check.sh`: lints of the simulated-CPLD test, and that the driver patches and the mutants still apply. The User Mode Linux run itself is not in CI. Job `aarch64`: clippy for `aarch64-unknown-linux-musl`, a release build with the root config's `rust-lld`, a check that the binary is a static aarch64 ELF, and all 220 tests under `qemu-aarch64`.
+[The micprobe workflow](../.github/workflows/micprobe.yml) runs on relevant pushes and pull requests and supports manual dispatch. The path filters include the full echo64 kernel overlay, the local kernel patches, micprobe, the Cargo configuration and the workflow itself.
+
+- `check` runs formatting, Clippy, native tests, patch checks and negative tests of the UML report verifier.
+- `aarch64` runs Clippy, checks the static ARM64 executable and runs the tests under user-mode QEMU.
+- `mute-driver` builds Linux 6.12.120 and runs the [simulated CPLD tests](../tools/micprobe/uml/README.md#continuous-integration) against the original and modified drivers. The workflow does not contact an Echo.
 
 ## Proposed tests, not implemented
 

@@ -105,7 +105,7 @@ boot() {
 		"${OPENDOT_UML_CLOCK:-time-travel=inf-cpu}" \
 		con=null con0=null,fd:1 console=tty0 loglevel=2 panic=-1 \
 		< /dev/null 2> "$logs/$1.host.txt" | tr -d '\r' > "$logs/$1.txt" || status=$?
-	grep -q '^result: ' "$logs/$1.txt" || {
+	[ "$status" = 0 ] && grep -q '^result: ' "$logs/$1.txt" && grep -qx 'reboot: Power down' "$logs/$1.txt" || {
 		tail -n 30 "$logs/$1.txt" "$logs/$1.host.txt" >&2
 		die "the guest did not finish ($1, status $status)"
 	}

@@ -15,7 +15,7 @@ It needs an x86_64 Linux host with a kernel toolchain (`gcc`, `make`, `flex`, `b
 | `run.sh all` | the driver as Buildroot builds it, then every mutant |
 | `run.sh driver` | the driver only |
 | `run.sh NAME` | one mutant from `mutants/` |
-| `check.sh` | no kernel: lints, and checks that the patches apply and mutants pass both git apply and GNU patch with zero fuzz. This is what CI runs. `um-build.patch` is not checked, it needs the kernel tree |
+| `check.sh` | no kernel: lints, and checks that the patches apply and mutants pass both git apply and GNU patch with zero fuzz. The separate kernel build checks `um-build.patch` |
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -26,6 +26,14 @@ It needs an x86_64 Linux host with a kernel toolchain (`gcc`, `make`, `flex`, `b
 | `OPENDOT_UML_TIMEOUT` | `600` | seconds for one boot |
 
 The last line is `PASS` or `FAIL`. `evidence.txt` is the output of `run.sh all`; replace it when the driver, `micprobe` or the test changes.
+
+## Continuous integration
+
+The `mute-driver` job in [micprobe.yml](../../../.github/workflows/micprobe.yml) downloads the kernel archive and fetches Cargo dependencies before isolation. It creates a new network namespace and drops back to the runner user with no supplementary groups and no privilege gain before executing the build. The kernel source hash must match `buildroot/patches/linux/linux.hash`. The job uses a fresh work directory.
+
+After `run.sh all` succeeds, run `python3 -IB tools/micprobe/uml/verify.py out/micprobe-uml/logs` from the repository root, substituting the log directory if you set `OPENDOT_UML_WORK`. The verifier takes only the expected check names from `evidence.txt`. It reads the live results separately. Each boot must report each named check once, a matching failure count and a final power-down line. The unchanged driver must pass every check. The modified drivers must fail the cases in `mutants/expected` on both models. Failures of isolation or kernel health invalidate the run. Changes to the set of checks require reviewing the evidence and the expected count.
+
+The CI runner uses simulated GPIO, I²C and mute events. It cannot establish physical switch polarity, microphone cut-off or a hardware latency bound.
 
 ## Files
 

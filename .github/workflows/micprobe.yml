@@ -1,19 +1,15 @@
 name: micprobe
 on:
+  workflow_dispatch:
   push:
-    paths:
+    paths: &paths
       - "tools/micprobe/**"
       - ".github/workflows/micprobe.yml"
       - ".cargo/config.toml"
       - "buildroot/patches/linux/**"
-      - "buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/gpio/**"
+      - "buildroot/board/cannoli/echo64/patches/mt8519-612/**"
   pull_request:
-    paths:
-      - "tools/micprobe/**"
-      - ".github/workflows/micprobe.yml"
-      - ".cargo/config.toml"
-      - "buildroot/patches/linux/**"
-      - "buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/gpio/**"
+    paths: *paths
 permissions:
   contents: read
 
@@ -34,6 +30,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: uml/check.sh
+      - run: python3 -IB tests/uml_report.py
   aarch64:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -55,3 +52,26 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
           MICPROBE_TEST_RUNNER: qemu-aarch64
         run: cargo test --locked --target aarch64-unknown-linux-musl
+  mute-driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the User Mode Linux build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison build-essential flex libelf-dev libssl-dev patch xz-utils
+          cargo fetch --locked
+          curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/linux.tar.xz" https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+      - name: Run both simulated CPLDs and every modified driver without networking
+        shell: bash
+        run: |
+          cpu=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
+          work=$RUNNER_TEMP/mute-uml
+          mkdir "$work"
+          sudo /usr/bin/unshare --net -- /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            /usr/bin/env PATH="$PATH" HOME="$HOME" OPENDOT_UML_ISOLATED=1 OPENDOT_UML_WORK="$work" \
+            OPENDOT_LINUX_TARBALL="$RUNNER_TEMP/linux.tar.xz" taskset -c "$cpu" nice -n 19 uml/run.sh all
+          python3 -IB uml/verify.py "$work/logs"
