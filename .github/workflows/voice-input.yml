@@ -22,6 +22,8 @@ on:
       - "tools/amp-probe/**"
       - "tools/led-probe/**"
       - "buildroot/patches/linux/0013-leds-multicolor-*.patch"
+      - "buildroot/patches/linux/0014-leds-cannoli-*.patch"
+      - "buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/leds/**"
       - "tools/od-alsactl.c"
       - "tools/ram-audio-init.sh"
       - "buildroot/patches/linux/0002-asoc-mt8519-*.patch"

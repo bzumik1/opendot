@@ -46,6 +46,7 @@ static void run(const char *path, unsigned int max)
 	check(!chdir(path), "chdir");
 	snprintf(full, sizeof(full), "%u %u %u\n", max, max, max);
 	snprintf(over, sizeof(over), "1 2 %u", max + 1);
+	check(access("opendot_sync", F_OK) == -1 && errno == ENOENT, "unexpected sync");
 	expect("calls", "0\n");
 	expect("multi_intensity", current);
 
@@ -92,6 +93,82 @@ static void run(const char *path, unsigned int max)
 	}
 }
 
+static void store(const char *file, const char *input, size_t len, int error)
+{
+	test++;
+	int fd = open(file, O_WRONLY);
+	check(fd >= 0, file);
+	ssize_t n = write(fd, input, len);
+	check(error ? n == -1 && errno == error : n == (ssize_t)len, file);
+	check(!close(fd), file);
+}
+
+static void transfers(void)
+{
+	const char *rgb = "multi_intensity";
+	const char *level = "brightness";
+	const char hidden[] = "1\0junk";
+	struct step {
+		const char *file;
+		const char *input;
+		int error;
+	} steps[] = {
+		{ rgb, "7 14 21\n", EREMOTEIO },
+		{ level, "19\n", EIO },
+		{ rgb, "0 0 0\n", EREMOTEIO },
+		{ level, "0\n", EIO },
+	};
+
+	test = 0;
+	device = "/sys/class/leds/suspended";
+	check(!chdir(device), "chdir");
+	expect("opendot_sync", "1\n");
+	store(rgb, "1 2 3", 5, EBUSY);
+	store(level, "1", 1, EBUSY);
+	expect(rgb, "0 0 0\n");
+	expect(level, "0\n");
+	expect("calls", "0\n");
+
+	device = "/sys/class/leds/sync";
+	check(!chdir(device), "chdir");
+	expect("opendot_sync", "1\n");
+	store(level, "256", 3, ERANGE);
+	store(level, hidden, sizeof(hidden) - 1, EINVAL);
+	store(rgb, "1 2 256", 7, ERANGE);
+	expect("calls", "0\n");
+	for (unsigned int i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		struct step *s = &steps[i];
+		for (unsigned int attempt = 0; attempt < 2; attempt++) {
+			char count[16];
+			store(s->file, s->input, strlen(s->input), attempt ? 0 : s->error);
+			snprintf(count, sizeof(count), "%u\n", 2 * i + attempt + 1);
+			expect("calls", count);
+			expect(s->file, s->input);
+		}
+	}
+	for (unsigned int width = 3; width <= 4; width++) {
+		device = width == 3 ? "/sys/class/leds/issi" : "/sys/class/leds/ti";
+		test = 0;
+		check(!chdir(device), "chdir");
+		expect("opendot_sync", "1\n");
+		for (unsigned int i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+			struct step *s = &steps[i];
+			for (unsigned int fault = 0; fault < width; fault++)
+				store(s->file, s->input, strlen(s->input), EREMOTEIO);
+			store(s->file, s->input, strlen(s->input), 0);
+		}
+		if (width == 3) {
+			char buf[16];
+			int fd = open(level, O_RDONLY);
+			check(fd >= 0, "open level");
+			check(read(fd, buf, sizeof(buf)) == -1 && errno == EREMOTEIO, "read error");
+			check(!close(fd), "close");
+		}
+		expect(level, "0\n");
+	}
+	dprintf(1, "LED-SYNC errors=4 retries=4 refused=5\n");
+}
+
 int main(void)
 {
 	if (getpid() != 1)
@@ -99,6 +176,7 @@ int main(void)
 	check(!mount("sysfs", "/sys", "sysfs", 0, NULL), "mount");
 	run("/sys/class/leds/probe255", 255);
 	run("/sys/class/leds/probe31", 31);
+	transfers();
 	dprintf(1, "LED-PASS max=255,31\n");
 	halt();
 	return 0;

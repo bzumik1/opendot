@@ -141,3 +141,32 @@ fn a_closed_pipe_is_an_error_not_a_crash() {
         assert_eq!(status.code(), Some(code), "{args:?}");
     }
 }
+
+#[test]
+fn inventory_requires_uniform_transfer_support() {
+    for chip in ["lp5036", "is31fl3246"] {
+        let sysfs = bench();
+        if chip == "is31fl3246" {
+            sysfs.remove("class/leds");
+            sysfs.is31fl3246();
+        }
+        let inventory = |success: bool, part: &str| {
+            let out = run(&["inventory", "--sysfs", sysfs.0.to_str().unwrap()]);
+            assert_eq!(out.status.success(), success, "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains(part), "{part} not in {text}");
+        };
+        let path = |i| format!("class/leds/{chip}:ledmod_{i}/opendot_sync");
+        inventory(true, r#""synchronous_writes":false"#);
+        for i in 0..11 {
+            sysfs.put(&path(i), "1");
+        }
+        inventory(false, "inconsistent ring capabilities");
+        sysfs.put(&path(11), "1");
+        inventory(true, r#""synchronous_writes":true"#);
+        for bad in ["0", "01", "1\n", "1 ", "1\0"] {
+            sysfs.put(&path(6), bad);
+            inventory(false, "unexpected transfer capability");
+        }
+    }
+}

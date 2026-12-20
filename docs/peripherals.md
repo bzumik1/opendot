@@ -77,8 +77,10 @@ The first matching row wins.
 ## What sysfs does not tell
 
 - `auxadc_thermal` accepts −20 to 150 °C from a sensor and replaces anything else with −274 °C, but the read of `temp` still succeeds. `thermal::read` refuses values outside that range. The zone is the hottest of the six sensors, so a single bad sensor is not visible.
-- The LP50xx and IS31FL3246 writes run later in a work queue. A write to sysfs succeeds even when the I²C transfer fails; only the kernel log has the error.
-- `brightness` of the LP5036 is the value kept by the LED core, not a reading of the chip. For the IS31FL3246 it is read from the chip, and a failed read silently gives the old value.
+- Stock Linux queues RGB writes. The brightness store waits for the work, but both stores can report success when the transfer failed.
+- [Patch 0014](../buildroot/patches/linux/0014-leds-cannoli-report-transfer-errors.patch) enables synchronous sysfs writes on Cannoli without LED triggers, for unbanked LP5036 modules and IS31FL3246 RGB modules only. It leaves the frame interface alone. A full write of `multi_intensity` or `brightness` now requires a successful blocking driver call, even for an unchanged request. A suspended or unregistering module refuses the store. A transfer error can leave some registers changed and the requested values cached. Reading them back cannot confirm light or darkness.
+- The LP5036 reports cached brightness. The Cannoli IS31FL3246 reads the register without regmap caching. On synchronous modules the read now returns a transfer error instead of the previous brightness. Both report cached intensities.
+- The read-only `inventory` reports `ring.synchronous_writes` as true only when all twelve modules expose `opendot_sync` with exactly `1` and a line feed. With no markers it reports false. Mixed, malformed or unreadable markers fail the ring section. This capability says nothing about the safe current or ownership of the ring.
 - Stock Linux 6.12.120 accepts negative and oversized `multi_intensity` values ([upstream.md](upstream.md)). OpenDot patch 0013 checks the complete whitespace-separated array against each LED's `max_brightness` before updating any component. This applies to every multicolor LED, including both ring variants. The library keeps its own 0–255 check. The register range gives no safe current ceiling.
 
 ## Tests
@@ -87,9 +89,13 @@ The [ARM64 amplifier test](amp-probe.md) also runs `tools/led-probe/` in the sam
 
 On 2026-12-20 the guest passed 32 writes (five accepted and eleven refused per device). Stock 6.12.120 accepted `1 2 256` on the first device. The test also caught three deliberate changes to the patch in separate boots. A fixed limit of 255 let `1 2 32` through on the second device, removing the NUL check accepted a valid prefix followed by hidden data, and updating components during parsing changed the readback on refusal.
 
+The same guest exercises the synchronous stores under fault injection. A blocking callback returns four errors across intensity, brightness and clearing both. Identical retries must reach it again. Two temporary kernels that discarded the intensity or brightness error each failed this test. Suspended devices refuse both attributes without a transfer.
+
+The guest also runs the LP5036 and IS31FL3246 write callbacks from the patched sources with Linux regmap and a synthetic bus. It uses hardware module 3, the first logical module in the Cannoli DTS. Four requests per chip cover setting and clearing colour and brightness. Each request fails at every transfer in turn before a successful retry. The bus checks register order and bytes, including the IS31FL3246 update command. All 16 LP5036 and 12 IS31FL3246 errors must reach PID 1. An uncached IS31FL3246 brightness read fails once and recovers. A kernel that hid the read error failed this check. The guest supplies the device structures and synchronous flag directly. It does not test device discovery, chip initialization, physical I²C or emitted light.
+
 `cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
 
-On 2026-12-20 all 56 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The four CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
+On 2026-12-20 all 57 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The five CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 cargo test --locked -p opendot-peripherals --target aarch64-unknown-linux-musl

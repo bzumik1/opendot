@@ -1,6 +1,6 @@
 use opendot_peripherals::{
     Error, Result,
-    files::Tree,
+    files::{Files, Tree},
     indicator::Indicator,
     input::{self, Action, Event, InputInfo, Polarity},
     kernel::Evdev,
@@ -90,7 +90,28 @@ fn json(text: &str) -> String {
     out
 }
 
-fn ring_json(ring: &ring::Ring) -> String {
+fn ring_json(files: &Tree) -> Result<String> {
+    let ring = ring::discover(files)?;
+    let mut supported = 0;
+    for module in &ring.modules {
+        let path = format!("class/leds/{}/opendot_sync", module.name);
+        match files.read(&path) {
+            Ok(value) if value == "1\n" => supported += 1,
+            Ok(_) => return Err(Error::invalid(path, "unexpected transfer capability")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(path, e)),
+        }
+    }
+    let synchronous = match supported {
+        0 => false,
+        ring::MODULES => true,
+        _ => {
+            return Err(Error::invalid(
+                "opendot_sync",
+                "inconsistent ring capabilities",
+            ));
+        }
+    };
     let modules: Vec<_> = ring
         .modules
         .iter()
@@ -104,11 +125,11 @@ fn ring_json(ring: &ring::Ring) -> String {
             )
         })
         .collect();
-    format!(
-        r#"{{"chip":"{}","physical_order":null,"modules":[{}]}}"#,
+    Ok(format!(
+        r#"{{"chip":"{}","physical_order":null,"synchronous_writes":{synchronous},"modules":[{}]}}"#,
         ring.chip.name(),
         modules.join(",")
-    )
+    ))
 }
 
 fn light_json(light: &light::Light) -> String {
@@ -137,7 +158,7 @@ fn input_json(info: &InputInfo) -> String {
 fn inventory(sysfs: &str) -> Result<ExitCode> {
     let files = Tree::new(sysfs);
     let sections = [
-        ("ring", ring::discover(&files).map(|r| ring_json(&r))),
+        ("ring", ring_json(&files)),
         ("light", light::read(&files).map(|l| light_json(&l))),
         (
             "cpu",

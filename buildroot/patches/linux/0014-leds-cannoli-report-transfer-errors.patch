@@ -1,0 +1,251 @@
+Subject: [PATCH] leds: return transfer errors for Cannoli ring modules
+
+Use blocking callbacks for brightness and multicolor writes on the
+Cannoli RGB modules in the trigger-free kernel. Advertise this contract
+through a read-only attribute. Keep the requested values on I/O errors
+as a failed transfer may already have changed some registers. Drain
+earlier work and serialize unregistration against these stores.
+
+---
+--- a/include/linux/leds.h
++++ b/include/linux/leds.h
+@@ -109,6 +109,7 @@
+ #define LED_INIT_DEFAULT_TRIGGER BIT(23)
+ #define LED_REJECT_NAME_CONFLICT BIT(24)
+ #define LED_MULTI_COLOR		BIT(25)
++#define LED_SYSFS_SYNC		BIT(26)
+ 
+ 	/* set_brightness_work / blink_timer flags, atomic, private. */
+ 	unsigned long		work_flags;
+--- a/drivers/leds/leds.h
++++ b/drivers/leds/leds.h
+@@ -17,6 +17,19 @@
+ 	return led_cdev->brightness;
+ }
+ 
++static inline int led_sysfs_prepare_sync(struct led_classdev *led)
++{
++	lockdep_assert_held(&led->led_access);
++	if (led_sysfs_is_disabled(led) ||
++	    (led->flags & (LED_SUSPENDED | LED_UNREGISTERING)) ||
++	    test_bit(LED_BLINK_SW, &led->work_flags) ||
++	    led->blink_delay_on || led->blink_delay_off)
++		return -EBUSY;
++
++	flush_work(&led->set_brightness_work);
++	return 0;
++}
++
+ void led_init_core(struct led_classdev *led_cdev);
+ void led_stop_software_blink(struct led_classdev *led_cdev);
+ void led_set_brightness_nopm(struct led_classdev *led_cdev, unsigned int value);
+--- a/drivers/leds/led-class.c
++++ b/drivers/leds/led-class.c
+@@ -30,9 +30,14 @@
+ {
+ 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+ 	unsigned int brightness;
++	int ret;
+ 
+ 	mutex_lock(&led_cdev->led_access);
+-	led_update_brightness(led_cdev);
++	ret = led_update_brightness(led_cdev);
++	if (ret && (led_cdev->flags & LED_SYSFS_SYNC)) {
++		mutex_unlock(&led_cdev->led_access);
++		return ret;
++	}
+ 	brightness = led_cdev->brightness;
+ 	mutex_unlock(&led_cdev->led_access);
+ 
+@@ -53,10 +58,29 @@
+ 		goto unlock;
+ 	}
+ 
++	if ((led_cdev->flags & LED_SYSFS_SYNC) && memchr(buf, '\0', size)) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
+ 	ret = kstrtoul(buf, 10, &state);
+ 	if (ret)
+ 		goto unlock;
+ 
++	if (led_cdev->flags & LED_SYSFS_SYNC) {
++		if (state > led_cdev->max_brightness) {
++			ret = -ERANGE;
++			goto unlock;
++		}
++		ret = led_sysfs_prepare_sync(led_cdev);
++		if (ret)
++			goto unlock;
++		ret = led_set_brightness_sync(led_cdev, state);
++		if (!ret)
++			ret = size;
++		goto unlock;
++	}
++
+ 	if (state == LED_OFF)
+ 		led_trigger_remove(led_cdev);
+ 	led_set_brightness(led_cdev, state);
+@@ -590,7 +614,12 @@
+ 	up_write(&led_cdev->trigger_lock);
+ #endif
+ 
+-	led_cdev->flags |= LED_UNREGISTERING;
++	if (led_cdev->flags & LED_SYSFS_SYNC) {
++		guard(mutex)(&led_cdev->led_access);
++		led_cdev->flags |= LED_UNREGISTERING;
++	} else {
++		led_cdev->flags |= LED_UNREGISTERING;
++	}
+ 
+ 	/* Stop blinking */
+ 	led_stop_software_blink(led_cdev);
+--- a/drivers/leds/led-class-multicolor.c
++++ b/drivers/leds/led-class-multicolor.c
+@@ -64,14 +64,23 @@
+ 	if (i != mcled_cdev->num_colors)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&led_cdev->led_access);
++	guard(mutex)(&led_cdev->led_access);
++	if (led_cdev->flags & LED_SYSFS_SYNC) {
++		ret = led_sysfs_prepare_sync(led_cdev);
++		if (ret)
++			return ret;
++	}
+ 
+ 	for (i = 0; i < mcled_cdev->num_colors; i++)
+ 		mcled_cdev->subled_info[i].intensity = intensity_value[i];
+ 
+-	if (!test_bit(LED_BLINK_SW, &led_cdev->work_flags))
++	if (led_cdev->flags & LED_SYSFS_SYNC) {
++		ret = led_set_brightness_sync(led_cdev, led_cdev->brightness);
++		if (ret)
++			return ret;
++	} else if (!test_bit(LED_BLINK_SW, &led_cdev->work_flags)) {
+ 		led_set_brightness(led_cdev, led_cdev->brightness);
+-	mutex_unlock(&led_cdev->led_access);
++	}
+ 	return size;
+ }
+ 
+@@ -118,12 +127,34 @@
+ }
+ static DEVICE_ATTR_RO(multi_index);
+ 
++static ssize_t opendot_sync_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "1\n");
++}
++static DEVICE_ATTR_RO(opendot_sync);
++
++static umode_t led_mc_visible(struct kobject *kobj, struct attribute *attr, int n)
++{
++	struct led_classdev *led = dev_get_drvdata(kobj_to_dev(kobj));
++
++	if (attr == &dev_attr_opendot_sync.attr && !(led->flags & LED_SYSFS_SYNC))
++		return 0;
++
++	return attr->mode;
++}
++
+ static struct attribute *led_multicolor_attrs[] = {
++	&dev_attr_opendot_sync.attr,
+ 	&dev_attr_multi_intensity.attr,
+ 	&dev_attr_multi_index.attr,
+ 	NULL,
+ };
+-ATTRIBUTE_GROUPS(led_multicolor);
++static const struct attribute_group led_multicolor_group = {
++	.attrs = led_multicolor_attrs,
++	.is_visible = led_mc_visible,
++};
++__ATTRIBUTE_GROUPS(led_multicolor);
+ 
+ int led_classdev_multicolor_register_ext(struct device *parent,
+ 				     struct led_classdev_mc *mcled_cdev,
+--- a/drivers/leds/leds-lp50xx.c
++++ b/drivers/leds/leds-lp50xx.c
+@@ -9,6 +9,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -538,6 +539,10 @@
+ 		led->mc_cdev.subled_info = mc_led_info;
+ 		led_cdev = &led->mc_cdev.led_cdev;
+ 		led_cdev->brightness_set_blocking = lp50xx_brightness_set;
++		if (!IS_ENABLED(CONFIG_LEDS_TRIGGERS) &&
++		    priv->chip_info->model_id == LP5036 && !led->ctrl_bank_enabled &&
++		    of_machine_is_compatible("amazon,cannoli"))
++			led_cdev->flags |= LED_SYSFS_SYNC;
+ 
+ 		ret = devm_led_classdev_multicolor_register_ext(priv->dev,
+ 						       &led->mc_cdev,
+--- a/drivers/leds/leds-is31fl3246.c
++++ b/drivers/leds/leds-is31fl3246.c
+@@ -23,6 +23,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/overflow.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+@@ -110,7 +111,6 @@
+ 	{ REG_RESET, 0x00 },
+ };
+ 
+-/* Never modified; probe works on a per-device copy */
+ static const struct regmap_config is31fl3246_regmap_config = {
+ 	.reg_bits = 8,
+ 	.val_bits = 8,
+@@ -120,6 +120,13 @@
+ 	.cache_type = REGCACHE_MAPLE,
+ };
+ 
++static const struct regmap_config is31fl3246_uncached = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = REG_RESET,
++	.cache_type = REGCACHE_NONE,
++};
++
+ /* Apply the per-color PWM scaling and ceiling; caller holds priv->lock */
+ static u8 is31fl3246_calib(struct is31fl3246 *priv, unsigned int color, unsigned int val)
+ {
+@@ -697,6 +704,8 @@
+ 	cdev->color = LED_COLOR_ID_RGB;
+ 	cdev->max_brightness = LED_FULL;
+ 	cdev->brightness_set_blocking = is31fl3246_mc_set;
++	if (!IS_ENABLED(CONFIG_LEDS_TRIGGERS) && of_machine_is_compatible("amazon,cannoli"))
++		cdev->flags |= LED_SYSFS_SYNC;
+ 	cdev->brightness_get = is31fl3246_mc_get;
+ 
+ 	/* The vendor driver starts each module at full HF PWM with colors off */
+@@ -744,7 +753,7 @@
+ 
+ static int is31fl3246_probe(struct i2c_client *client)
+ {
+-	struct regmap_config regmap_cfg = is31fl3246_regmap_config;
++	const struct regmap_config *regmap_cfg = &is31fl3246_regmap_config;
+ 	struct device *dev = &client->dev;
+ 	struct is31fl3246 *priv;
+ 	unsigned int count, n = 0;
+@@ -767,9 +776,9 @@
+ 
+ 	/* Lets reads reach the hardware when something else may drive the chip */
+ 	if (device_property_read_bool(dev, "regmap-read-cache-disable"))
+-		regmap_cfg.cache_type = REGCACHE_NONE;
++		regmap_cfg = &is31fl3246_uncached;
+ 
+-	priv->regmap = devm_regmap_init_i2c(client, &regmap_cfg);
++	priv->regmap = devm_regmap_init_i2c(client, regmap_cfg);
+ 	if (IS_ERR(priv->regmap))
+ 		return dev_err_probe(dev, PTR_ERR(priv->regmap), "failed to init regmap\n");
+ 
