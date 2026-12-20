@@ -221,6 +221,30 @@ fn committed_slot_crashing_while_inactive_slot_is_partial_never_falls_back() {
 }
 
 #[test]
+fn volume_up_selects_the_other_slot_once_only_on_a_short_press() {
+    for active in Slot::ALL {
+        let mut dev = fresh(7, active);
+        let before = dev.store.lebs.clone();
+        dev.power_cut();
+        let short = dev.boot(Key::Short);
+        assert_eq!(short.slot, active.other());
+        assert!(short.trial);
+        assert_eq!(short.boot_info().unwrap().reason, BootReason::Key);
+        dev.crash();
+        let back = dev.boot(Key::None);
+        assert_eq!(back.slot, active);
+        assert!(!back.trial);
+        assert_eq!(back.boot_info().unwrap().reason, BootReason::TrialFailed);
+        dev.power_cut();
+        let long = dev.boot(Key::Long);
+        assert_eq!(long.action, uboot::Action::Manual);
+        assert_eq!(long.slot, active);
+        assert!(!long.trial);
+        assert_eq!(dev.store.lebs, before);
+    }
+}
+
+#[test]
 fn an_unmarked_slot_is_skipped_even_with_a_loadable_fit() {
     for active in Slot::ALL {
         let target = active.other();

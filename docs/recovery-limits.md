@@ -8,6 +8,8 @@ On 19 December 2026 the owner disconnected the USB wiring. The [subsequent read-
 
 On 20 December the [read-only preflight](https://github.com/bzumik1/opendot/issues/1#issuecomment-7886225560) found the bench through the local resolver after the saved DHCP address became stale. The pinned host reported Linux `6.12.120-echo64`, normal slot A, trial 0, failures 0 and handoff sequence 7. Both boot FITs matched the archived image. UBI reported read-only mode. The running kernel reported MAX98396 revision 0x41 and TLV320ADC5140. The I²C device list also showed LP5036. All 12 PCM substreams were closed. The check did not run the new amplifier patches on hardware.
 
+A [passive storage check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) on the same day found both boot and both system volumes with `corrupted=0` and `upd_marker=0`. MTD 7 reported two corrected bits, zero ECC failures and zero bad blocks. UBI reported zero bad physical eraseblocks, 40 reserved for bad blocks and a maximum erase counter of four. These are sysfs observations. They neither verify the contents of the volumes nor read the bootable flags in the A/B records.
+
 For an approved read-only check, use a single address from a trusted DHCP record or the literal hostname `opendot` in place of `$BENCH_IPV4` below. The helper resolves that one name to a single distinct RFC 1918 IPv4 address. It passes the numeric result to SSH with the same mandatory host pin. Multiple distinct answers, resolution failure and public addresses stop the name lookup before SSH. Both modes use the existing per-unit files kept outside the repository.
 
 ```sh
@@ -27,6 +29,12 @@ This checks the expected kernel and boot handoff and reads 5,697,536 bytes each 
 The check trusts the running Linux system. It excludes volume padding, the two distinct system images and the live boot records. A match cannot establish successful boot, rollback or USB recovery.
 
 A failure before Wi-Fi, a broken SSH key or two unusable slots can leave the unit unreachable. Do not rely on the historical flasher procedure, USB console or UART. Do not change boot metadata, loaders, untrialled images, Wi-Fi or SSH settings on the strength of the old bench results. A procedure that depends on USB requires renewed and tested physical recovery or a separately reviewed way back without USB.
+
+## Can Volume Up recover the other system?
+
+When OpenDot U-Boot is running, a short press of Volume Up alone requests a one-shot trial of the slot opposite the committed slot, provided the target is marked bootable. If A is committed this tries B. If B is committed it tries A. The key must be detected during the bootloader's sampling window and released before its five-second hold timer expires. The timer starts after three positive samples, not at power-on. A long press selects manual mode with a 30-second delay and the committed slot selected. Neither press switches between `uboot_a` and `uboot_b`.
+
+The [selection test](../bootctl/tests/sim.rs) compares the C boot selector and the Rust model for both orientations. A reset during a key trial with the button released returned to the committed slot and left both records unchanged. The test supplies the key classification directly. Physical detection of the held button is still open ([Q10](mainline-uboot.md)). Both systems import the same Wi-Fi and SSH settings. A shared configuration failure or a failure before U-Boot runs can leave both inaccessible.
 
 ## Which system was tested?
 

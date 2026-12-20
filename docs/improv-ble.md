@@ -1,6 +1,8 @@
 # Wi-Fi from Home Assistant over Bluetooth (Improv via BLE): design
 
-Status: design only. Nothing in the image turns Bluetooth on, nothing listens on BLE, and no hardware was touched for this note. It records how a later PR can let Home Assistant hand Wi-Fi credentials to an Echo with [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/), and what that needs that OpenDot does not have yet.
+Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) is a design. The image has no provisioning service.
+
+On 20 December 2026 a [read-only check of the bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) found `hci0` bound to `btmtksdio`, with both Bluetooth rfkill flags clear. Neither `bluetoothd` nor `opendot-improv` was installed on the command path or running. The check did not change radio power or test advertising, GATT or a connection. The [combined build](audio.md#combined-build-through-patch-0016) enables `CONFIG_BT_LE` and `CONFIG_BT_MTKSDIO` and omits BlueZ. It has not booted on this bench.
 
 ## Two separate steps
 
@@ -20,7 +22,7 @@ Improv carries the Wi-Fi passphrase in plaintext over the air (it has no encrypt
 
 ## Rules for the window
 
-- **Opened only by a physical action on the Echo**: a long press (for example 5 s on the Action button). Never at boot, never because Wi-Fi is missing or lost, never from the network or from Home Assistant. Losing Wi-Fi is handled by `S41wifi`, `wpa_supplicant` and the Wi-Fi recovery service of the parallel branch, not by Improv.
+- **Opened only by a physical action on the Echo**: a long press (for example 5 s on the Action button). Never at boot, never because Wi-Fi is missing or lost, never from the network or from Home Assistant. Losing Wi-Fi is handled by `S41wifi`, `wpa_supplicant` and the Wi-Fi recovery service in this tree, not by Improv.
 - **Limited in time**: BLE advertising and the GATT service exist only while the window is open, at most 5 minutes; it closes after a success, after the time runs out or on a second long press. Bluetooth goes back to off (or to whatever it did before).
 - **Authorization by the button**: the Improv state starts at `AUTHORIZATION_REQUIRED` (0x01). A short press within the window moves it to `AUTHORIZED` (0x02) for 60 s, enough for one provisioning attempt; Home Assistant's flow waits for that and tells the user to press the button.
 - **The working network survives a failure**: the new credentials are tried at runtime, next to the current ones, and written only after they worked (below). A wrong passphrase, an access point out of reach, or a power cut during the attempt leaves the previous Wi-Fi settings in place.
@@ -28,8 +30,8 @@ Improv carries the Wi-Fi passphrase in plaintext over the air (it has no encrypt
 ## Provisioning attempt
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
-2. Hold the Wi-Fi recovery service for the attempt, so it does not reassociate or restart `wpa_supplicant` underneath it (the parallel branch has a `recover-hold` file in `/run/wifi` for this).
-3. Through `wpa_cli` on `/run/wpa_supplicant`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. 45 s keeps the attempt inside the watchdog's 60 s of tolerance for an unhealthy network (`docs/buildroot.md`); a longer attempt needs a hold in `opendot-watchdogd` first.
+2. Hold the Wi-Fi recovery service for the attempt, so it does not reassociate or restart `wpa_supplicant` underneath it (see the [recovery hold](wifi-recovery.md)).
+3. Through `wpa_cli` on `/run/wpa_supplicant`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
 4. On failure: `remove_network` the new entry, `enable_network all` and `reassociate`, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
 5. On success: write the new network block into OpenDot's persistent Wi-Fi settings (write `.new`, `fsync`, rename, keep the old file as `.prev`), release the hold, state `PROVISIONED` (0x04), and answer the RPC with an empty URL list (or a URL to a status page once there is one). The agent needs no restart: it listens on the wildcard address and its mDNS follows the new address (when it has a key).
 
@@ -49,9 +51,9 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 
 ## What is missing
 
+- **First boot.** Stage 1 currently resets before starting userspace if there is no Wi-Fi configuration or no authorized SSH key. A first-time BLE flow needs a separate reviewed startup path that preserves recovery.
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
 - **Buttons.** Whether echo64's device tree exposes the Echo's buttons as `gpio-keys`/ADC keys on this kernel, and which key codes they send, is not checked.
 - **Bluetooth.** The `btmtksdio` driver and its firmware load in stage 1, but there is no Bluetooth stack in the image: BlueZ (`bluetoothd`, D-Bus) as WallView uses it through `bluer`, or a small HCI/GATT peripheral in Rust. Size, the Echo's Bluetooth address and coexistence with Wi-Fi on the MT7663 are unmeasured.
-- **Watchdog hold.** An attempt longer than the 60 s tolerance needs a way to pause the network health rule of `opendot-watchdogd`.
-- **The Wi-Fi recovery service** (parallel branch) has to honour the hold during an attempt.
+- **Coordination with Wi-Fi recovery.** The recovery service already honours `/run/wifi/recover-hold`. The provisioning service still needs to coordinate with any operation already in progress and release the hold on failure.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
