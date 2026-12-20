@@ -63,15 +63,19 @@ TECHO5 measured the sum as 8–9 samples at 16 kHz (0.5 ms) under Amazon's 5.4 k
 
 ## `micprobe`
 
-`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so the root workspace and its CI do not build it; `.github/workflows/micprobe.yml` does, see [CI](#ci)). It builds for the host and statically for `aarch64-unknown-linux-musl` (about 450 kB).
+`tools/micprobe/` is a standalone Rust crate (std only, edition 2024, its own `[workspace]`, so it is not a member of the root workspace). `.github/workflows/micprobe.yml` tests it on its own, see [CI](#ci). `voice-input` and the agent's `simulated-voice-input` and `ul9-input` features build it as a path dependency. It builds for the host and statically for `aarch64-unknown-linux-musl` (about 450 kB).
 
 ```
 micprobe synth   --scenario idle|playback|double-talk|dropout|slot-shift|mute-cut|ultrasonic [--sku ...] [--seconds S]
 micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--expect-frames N] [--max-seconds S]
 micprobe mute    --input /dev/input/eventN [--polarity unverified|set-is-muted|set-is-unmuted] [--source poll|events] [--samples N] [--interval-ms M]
+micprobe mute    --source events-once --input /dev/input/eventN [--samples N] [--interval-ms M]
+micprobe mute    --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
 ```
 
 `synth` writes a synthetic UL9 capture (raw `S32_LE`, 6 channels, 96 kHz) to stdout. `analyze` reads raw UL9 frames from stdin, keeps them in memory only (at most `--max-seconds`, default 10, hard limit 120), writes nothing to disk and prints statistics, never samples. Exit code 2 on a usage or input error; exit code 3 when the input ends in a partial frame (the report is still printed, with `input=truncated` and the gate forced closed, `final=closed:fault`). On the bench this would one day be a pipe, `arecord … | micprobe analyze`, with no file in between; that step is not taken here (see [Before any device step](#before-any-device-step)).
+
+`mute` is read-only, opens no PCM and needs Linux on x86_64 or aarch64. `--source events-once` and `--source direct` are bounded diagnostics ([events-once](#diagnostic-without-audio), [direct](#direct-reading-of-the-mute-line-diagnostic)). `events-once` takes no polarity other than `unverified` and accepts only `gpio-keys`. `direct` reports raw levels and takes no `--polarity`. It needs `--interval-ms` of at least 20, root and a kernel with `CONFIG_GPIO_AMZNCPLD_MUTE_DIAG`, and `--cpld` is accepted only with it. Both end with exit code 4 on an invalid or faulty run.
 
 ### Pipeline
 
@@ -140,9 +144,13 @@ The gate has no default switch latency. A caller chooses one of two profiles (a 
 
 **The live profile stays closed.** The Linux reader pins `Evidence::NONE` internally. Enabling release requires a measured polarity and a latency bound that holds by construction, including during driver faults. Observing a fast response in a trial cannot establish this bound. A caller cannot supply either value to the reader.
 
+**Refusal comes first.** `HardwareSwitch::prepare` builds `Policy::live(UL9_RATE, Evidence::NONE)`, finds no switch latency and returns `Unsupported` before `HardwareSwitch::new`, so neither the input path nor the CPLD path is looked up. `Ul9::open` in `voice-input` returns that error before it creates its capture pump, so no ALSA control or PCM is opened. Two existing tests pin this: `missing_evidence_is_refused_before_any_path_lookup` (`hardware/switch.rs`, empty paths) and `missing_mute_evidence_never_opens_alsa` (`voice-input/src/alsa/tests.rs`, cfg `opendot_ul9`, which requires that the fake ALSA saw no call). `opendot-agent serve-ul9` validates its arguments and loads the Noise key and the wake model first, then stops at `Ul9::open` with `UL9 unavailable`, before it binds the API.
+
 **Hardware readings.** `HardwareSwitch::poll_into` in [hardware/switch.rs](../tools/micprobe/src/hardware/switch.rs) owns the direct CPLD sensor and the bound evdev pair. It polls both sources, checks driver health around the event poll and passes the event readings and a separate hardware confirmation to the UL9 pipeline. The hardware timestamp starts at the beginning of the direct transfer. The pipeline policy must match the reader's complete live policy. A mismatch faults the pipeline. Missing evidence always gives an unknown hardware reading. A failed clock check invalidates the reader. Construct a new reader after a latched failure.
 
 The revocation callback must invalidate any audio already queued for consumers. It runs at most once per poll, including before the first hardware read when latency evidence is absent. A successful return only means the poll completed. Check the gate and the block result before releasing samples. The [UL9 reader](voice-input.md#physical-input-admission) uses this callback to invalidate its queue. The optional [UL9 agent](voice-input.md#dedicated-ul9-agent) requires this reader and cannot start without verified evidence. Only the reader can construct a `HardwareReading` outside unit tests. Diagnostic observations have no public conversion to that type.
+
+**One observation, two uses.** `Observation::apply` is the only code outside the tests that calls `Pipeline::confirm_hardware`, and `poll_into` is the only caller of `apply`. `HardwareSwitch::diagnostic` returns the same `Observation` without applying it: `micprobe mute` prints it, and the UL9 reader uses its checked level to decide when to reopen the PCM after a mute. Neither confirms anything to a gate. With `Evidence::NONE`, `apply` gives the gate an `Unknown` hardware reading, and no `Ul9` can be opened to reach it, because `prepare` refuses first. Offline `synth` and `analyze` read no switch: `analyze` gives its gate nominal anchors and the `--mute` reading the caller supplies.
 
 **`Policy::simulated(rate, evidence)`** applies every rule of the live profile to simulated readings, for tests and models only, like the synthetic profile. They come through `confirm_simulated(TimedReading)`. On a live gate that call confirms nothing: it closes the gate (`hardware-unconfirmed`). The type keeps data from the wrong source out; it does not stop somebody from choosing a simulated or synthetic policy for real microphones, so a program that opens a real capture must check `policy.profile`.
 
@@ -370,9 +378,9 @@ Even when `checked_raw` is 0 or 1, the diagnostic runs with unverified polarity 
 
 ## Tests on the host
 
-`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 232 tests on Linux, all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+`cargo test --locked --manifest-path tools/micprobe/Cargo.toml` ran 242 tests on native x86_64 Linux, offline, with no `--target` or runner, and all passed: 7 in the library, 3 in the binary and 232 in the 20 files of `tests/` (`common.rs` has none), with none failed, ignored or filtered and no doctests. The total is the sum of the per-suite results the run printed, not a count of `#[test]` in the source. The aarch64 run below is separate and is not included. All tests use synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
-The 10 tests in `tests/cli.rs` start the built `micprobe` as a process. Cargo's own runner setting covers only the test binaries, so these tests take theirs from `MICPROBE_TEST_RUNNER`: a program that gets the path of `micprobe` as its first argument. Unset, they start `micprobe` directly. Nothing is skipped in either case, and a runner that does not run `micprobe` fails all 10. For aarch64 on an x86-64 host, without `binfmt_misc`:
+The 12 tests in `tests/cli.rs` start the built `micprobe` as a process. Cargo's own runner setting covers only the test binaries, so these tests take theirs from `MICPROBE_TEST_RUNNER`: a program that gets the path of `micprobe` as its first argument. Unset, they start `micprobe` directly. Nothing is skipped in either case, and a runner that does not run `micprobe` fails all 12. For aarch64 on an x86-64 host, without `binfmt_misc`:
 
 ```sh
 cd tools/micprobe
@@ -403,7 +411,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 MICPROBE_TEST_RUNNER
 
 ### The driver patch
 
-Checked by hand, not in CI:
+Checked by hand. Only the UML run is also in CI (the `mute-driver` job, see [CI](#ci)); the compile check is not:
 
 - `gpio-amzncpld.o` compiles for arm64 with the image's kernel configuration and `W=1` without warnings: unpatched, with the option off and with it on. The code of the first two is identical.
 - `tools/micprobe/uml/` runs the patched driver, `gpio-keys`, evdev and the real `micprobe` in User Mode Linux built from the same 6.12.120 tree, against a simulated CPLD on a simulated I2C bus, for both models, with lock checking on. What it shows and where it stops is in "The driver against a simulated CPLD" below.
@@ -445,11 +453,13 @@ The Linux guest now runs 112 checks. On each CPLD model it sends six generated b
 
 ### CI
 
-[The micprobe workflow](../.github/workflows/micprobe.yml) runs on relevant pushes and pull requests and supports manual dispatch. The path filters include the full echo64 kernel overlay, the local kernel patches, micprobe, the Cargo configuration and the workflow itself.
+[The micprobe workflow](../.github/workflows/micprobe.yml) runs on relevant pushes and pull requests and supports manual dispatch. The path filters are `tools/micprobe/**`, the workflow itself, `.cargo/config.toml`, `buildroot/patches/linux/**` (the local kernel patches) and `buildroot/board/cannoli/echo64/patches/mt8519-612/**` (echo64's patch overlay).
 
 - `check` runs formatting, Clippy, native tests, patch checks and negative tests of the UML report verifier.
 - `aarch64` runs Clippy, checks the static ARM64 executable and runs the tests under user-mode QEMU.
-- `mute-driver` builds Linux 6.12.120 and runs the [simulated CPLD tests](../tools/micprobe/uml/README.md#continuous-integration) against the original and modified drivers. The workflow does not contact an Echo.
+- `mute-driver` builds Linux 6.12.120 and runs the [simulated CPLD tests](../tools/micprobe/uml/README.md#continuous-integration) against the original and modified drivers, then verifies the logs with `uml/verify.py`. The workflow does not contact an Echo.
+
+The UL9 reader and the agent's `ul9-*` features are not in this workflow. `voice-input.yml` builds them with `--cfg opendot_ul9`, runs Clippy and the `voice-input` tests against fake ALSA and the agent's `live_voice::` tests, and checks that the cfg cannot be combined with the simulation backend. It does not contact an Echo either.
 
 ## Proposed tests, not implemented
 
@@ -503,14 +513,19 @@ The [passive inventory](https://github.com/bzumik1/opendot/issues/1#issuecomment
 - `analyze` reads the capture before the gate; its statistics are not what the agent would pass on, and it must not become an audio path.
 - Mic order is TECHO5's assumption for one unit; a capture cannot verify it.
 - Nothing is leak-free on a real device today, and the live profile therefore stays closed. The conditional property of the gate holds only if the kernel reports the press within the profile's switch latency and the anchors are not early by more than they admit; the kernel path has no upper bound and can lose a press, and a slower path or an early anchor leaks the difference.
-- The anchors are synthetic so far. Nothing here reads ALSA timestamps, and the jitter of real ones is unmeasured; above 5 ms the gate closes each time, and at a few milliseconds it stays closed for seconds after every start and xrun until the rate is qualified.
-- The crate feeds the gate no hardware readings: `confirm_hardware` has no caller outside the tests, and no code outside them can make its argument. The direct diagnostic has never read a real CPLD. It shows the register, not the circuit that cuts the microphones, it cannot exclude a pulse between two reads, and a diagnostic read can delay the driver's own work by one transfer (up to the I2C timeout), like any other traffic on that bus. The 20 ms, 100 ms and 1 s limits are engineering choices, not measurements.
+- Anchors come from two separate places, and neither has met a real UL9 capture. The offline CLI (`analyze`) and the library tests use nominal anchors on synthetic or recorded frames, and `micprobe` itself reads no ALSA timestamp. The reader in `voice-input` does: it takes the end of each period from the ALSA status timestamps with an uncertainty, but only against fake ALSA and the ARM64 guest's Loopback card (see [the timed checks](voice-input.md#six-channel-capture-and-encrypted-voice-in-arm64-qemu)), and the live profile's refusal keeps it from ever opening the UL9 PCM. The jitter of real UL9 timestamps is unmeasured; above 5 ms the gate closes each time, and at a few milliseconds it stays closed for seconds after every start and xrun until the rate is qualified.
+- No hardware reading has reached a gate on a real device. `HardwareSwitch::poll_into` is wired to `confirm_hardware` through `Observation::apply` and is called by the UL9 reader, but with `Evidence::NONE` the reader is refused before it can poll (see [Two profiles](#two-profiles)). The tests that do call it use unit-test readings or the simulated CPLD driver in the UML guest. The CLI's direct diagnostic never confirms anything. It has never read a real CPLD: the kernel option is off in the image, and the one run on a unit used `events-once`. It shows the register, not the circuit that cuts the microphones, it cannot exclude a pulse between two reads, and a diagnostic read can delay the driver's own work by one transfer (up to the I2C timeout), like any other traffic on that bus. The 20 ms, 100 ms and 1 s limits are engineering choices, not measurements.
 - The partial cut sees exact zeros only. A microphone stuck at another constant value, or one that carries only noise, does not close the gate. A microphone that is dead for good keeps it closed for good, on purpose.
 - With `--source poll` a mute and unmute between two readings are not seen. With `--source events` they are, if the kernel reports the edges; a pulse shorter than a debounce and a press lost to a failed I2C transfer are seen by neither.
-- A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
+- A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status next to the data. `micprobe` does not read it. The `voice-input` reader does (state, available frames, timestamps and pointer history, with an overrun reported as an xrun), but only against fake ALSA and the Loopback card. `--expect-frames` covers it only when the duration is known.
 - The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
-- `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.
+- `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds). `analyze` is not a streaming path; the block-by-block `split::Pipeline` behind the `voice-input` reader is.
 - The bulk delay of the echo path on OpenDot is unmeasured; 0.5 ms is TECHO5's figure under another kernel and other amplifier settings.
-- The real `EVIOCGSW` and event paths have run only against a missing path, a regular file and `/dev/null`, never against an evdev device; the rest is tested over a simulated kernel written from the source. The polarity is unverified, so on a device the gate stays closed.
-- The sensor runs in the calling thread; `ReadingQueue` is a plain struct that a threaded caller must put behind a lock. The agent will need its own wiring.
-- The CI workflow first runs on this PR; its results are the Linux evidence.
+- The evidence for the real `EVIOCGSW` and event paths comes in three kinds that must not be mixed:
+  - One quiet run on the bench unit (20 December 2026, `--source events-once`, 50 samples at 100 ms) read raw 0 every time with no edge. It shows a cached level only, with polarity unverified ([passive observation](bench-supervise.md#passive-observation-on-20-december-2026)). The kernel listed a `kbd` handler for the input, which can already hold it open, so the open may not have refreshed the cache. Before that run, `micprobe` had touched only a missing path, a regular file and `/dev/null`.
+  - The physical Mute presses and the paired button and ring check (rows above, [peripherals.md](peripherals.md#two-physical-mute-presses)) are separate tap observations. They show the key, switch and timing of real taps. No press has been taken through `micprobe`'s sensor, event reader or gate: the only `micprobe` run on a unit was the quiet one.
+  - Everything else runs over a simulated kernel or driver written from the source: the pair of descriptors, `SYN_DROPPED`, `ENODEV`, the direct CPLD read, the live pipeline, the host fakes, the UML CPLD and the ARM64 guest with a synthetic switch. These cannot show real timing or the CPLD's behaviour.
+
+  The polarity is unverified, so on a device the gate stays closed.
+- `MuteSensor` runs in the calling thread, and `ReadingQueue` is a plain struct that a threaded caller must put behind a lock; the UL9 reader and the agent do not use it. The UL9 reader polls `HardwareSwitch` in its capture loop and revokes the tap through a callback, and `opendot-agent serve-ul9` wires it, but that command cannot start without verified evidence.
+- The Linux evidence in CI is the `micprobe.yml` workflow and, for the UL9 reader and the agent's `ul9-*` features, `voice-input.yml`. Neither contacts an Echo, and neither can establish polarity, microphone cut-off or a latency bound.
