@@ -71,7 +71,31 @@ fn setup() {
     .unwrap();
 }
 
-fn relay(cut: bool) {
+fn relay(cut: bool, held: Option<&str>) {
+    let original = fs::read_to_string(AUTH).unwrap();
+    if held.is_some() {
+        fs::write(
+            "/run/hold",
+            r#"set -eu
+/usr/bin/opendot-ubi-install --receive | {
+    IFS= read -r first
+    echo "$first"
+    /bin/busybox cat >/run/receipt
+    : >/run/held
+    while [ ! -f /run/release ]; do /bin/busybox sleep 1; done
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            AUTH,
+            original.replace(
+                "/usr/bin/opendot-ubi-install --receive",
+                "/bin/sh /run/hold",
+            ),
+        )
+        .unwrap();
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (peer, remote) = listener.accept().unwrap();
@@ -96,6 +120,21 @@ fn relay(cut: bool) {
     let start = Instant::now();
     loop {
         assert!(start.elapsed() < Duration::from_secs(90));
+        if let Some(expected) = held
+            && std::path::Path::new("/run/held").exists()
+        {
+            assert_eq!(fs::read_to_string("/run/receipt").unwrap(), expected);
+            let records = lab::records();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0], records[1]);
+            assert_eq!(records[0].seq, 4);
+            assert_eq!(records[0].active, Slot::A);
+            assert!(records[0].is_bootable(Slot::B));
+            println!("ODSSH held");
+            assert_eq!(line(), "killed");
+            fs::write("/run/release", []).unwrap();
+            break;
+        }
         match local.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => println!("ODSSH io {}", hex(&buf[..n])),
@@ -144,6 +183,12 @@ fn relay(cut: bool) {
         }
         panic!("Dropbear did not authenticate the test client");
     }
+    if held.is_some() {
+        fs::write(AUTH, original).unwrap();
+        for path in ["/run/hold", "/run/held", "/run/receipt", "/run/release"] {
+            fs::remove_file(path).unwrap();
+        }
+    }
     if cut {
         assert!(count >= 96 * 1024);
     }
@@ -181,7 +226,7 @@ fn check(target: Slot) {
             hex(running.boot_id()),
             hex(&list)
         );
-        relay(mode == "cut");
+        relay(mode == "cut", None);
     };
     let before = lab::records()[0].seq;
     transfer("cut", before);
@@ -280,6 +325,14 @@ pub fn core() -> String {
     listener.set_nonblocking(true).unwrap();
     let public = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
     println!("ODSSH core {public} {pin} {}", hex(&list));
+    let receipt = bootctl::install::Install {
+        boot_id: *running.boot_id(),
+        slot: Slot::B,
+        seq: 2,
+        approval_sequence: 1,
+        package: new,
+    }
+    .receipt(4);
     let mut transfers = 0;
     let mut steps = Vec::new();
     loop {
@@ -288,23 +341,26 @@ pub fn core() -> String {
             break;
         }
         if let Some(mode) = input.strip_prefix("transfer ") {
-            assert_eq!(mode, ["cut", "install"][transfers]);
+            assert_eq!(mode, ["lost", "cut", "install"][transfers]);
             assert_eq!(dev.running().unwrap().boot_id(), running.boot_id());
             dev = dev.while_closed(|| {
                 nand::settle();
                 nand::ctl("logreset");
-                relay(mode == "cut");
+                relay(mode == "cut", (mode == "lost").then_some(receipt.as_str()));
                 if mode == "cut" {
                     lab::outage();
                     let partial = install::unmarked(&rig, &new, "HA interrupted");
                     assert_eq!(partial.system, lab::Held::Torn);
                 } else {
-                    install::ordered(Slot::B, false);
+                    install::ordered(Slot::B, mode == "lost");
+                    if mode == "lost" {
+                        lab::outage();
+                    }
                     assert_eq!(rig.check(&new).name(), "New/New/bootable");
                 }
                 let record = lab::records()[0];
                 assert_eq!(lab::records(), [record; 2]);
-                assert_eq!(record.seq, 3 + transfers as u32);
+                assert_eq!(record.seq, 4 + transfers as u32);
             });
             transfers += 1;
             continue;
@@ -328,6 +384,9 @@ pub fn core() -> String {
             kind,
             "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
         ));
+        if transfers < 3 {
+            assert_eq!(kind, "statement");
+        }
         let reply = crate::server::control(&mut dev, &listener, &rig.dir, &request);
         if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
             steps.push(kind.to_owned());
@@ -344,7 +403,7 @@ pub fn core() -> String {
         }
         println!("ODSSH answer {}", hex(&reply));
     }
-    assert_eq!(transfers, 2);
+    assert_eq!(transfers, 3);
     assert_eq!(steps, ["try", "confirm", "try-retained", "confirm"]);
     let trials = fs::read_to_string(rig.dir.join("trials")).unwrap();
     assert_eq!(trials.lines().count(), 2);
@@ -363,12 +422,12 @@ pub fn core() -> String {
     lab::outage();
     let record = lab::records()[0];
     assert_eq!(lab::records(), [record; 2]);
-    assert_eq!(record.seq, 6);
+    assert_eq!(record.seq, 8);
     assert_eq!(record.active, Slot::A);
     assert_eq!(rig.check(&new).name(), "New/New/bootable");
     rig.finish();
     let current = rig.power_on().running().unwrap();
     assert_eq!(current.boot().slot, Slot::A);
     assert_eq!(current.build(), &active.identity);
-    "interrupted=1 installs=1 rollbacks=1 seq=6".into()
+    "lost_receipt=1 interrupted=1 installs=2 rollbacks=1 seq=8".into()
 }

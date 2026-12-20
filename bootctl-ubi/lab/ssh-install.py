@@ -45,7 +45,7 @@ CONTROL_COMMANDS = ("statement", "try", "confirm", "reboot", "try-retained", "re
 TEST_CONTROLLER_KEY = b"c0" * 32 + b"\n"
 REGISTRY_HEADER = "opendot-ota-registry 2"
 DEVICE_KEY = re.compile(r"[0-9a-f]{64}")
-CORE_SUMMARY = r"LAB hassh ok interrupted=1 installs=1 rollbacks=1 seq=6 seconds=[0-9]+"
+CORE_SUMMARY = r"LAB hassh ok lost_receipt=1 interrupted=1 installs=2 rollbacks=1 seq=8 seconds=[0-9]+"
 
 
 class Failure(Exception):
@@ -232,11 +232,23 @@ def accept(listener, process):
             connection.close()
 
 
-def relay(guest, connection, deadline):
+def kill_controller(process):
+    process.kill()
+    check(process.wait(10) == -signal.SIGKILL, "the controller was not killed")
+
+
+def relay(guest, connection, deadline, crash=None):
     ended = False
     while True:
         fields = guest.odssh(deadline)
+        if fields == ["held"]:
+            check(crash is not None, "unexpected withheld receipt")
+            kill_controller(crash)
+            crash = None
+            guest.send("killed\n")
+            continue
         if fields == ["closed"]:
+            check(crash is None, "the SSH session ended before the crash")
             return
         check(len(fields) == 2 and fields[0] == "io", "unexpected ODSSH line during a transfer")
         if fields[1] != "-":
@@ -343,12 +355,12 @@ def prepare_state(controller, state, device, approved, package, device_socket):
     private_file(state / "registry", registry.encode("ascii"))
 
 
-def initial_ready(socket_path):
+def api(socket_path, command):
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(STATUS_SECONDS)
             client.connect(str(socket_path))
-            client.sendall(b"status\n")
+            client.sendall((command + "\n").encode("ascii"))
             data = b""
             while not data.endswith(b"\n") and len(data) <= LINE_LIMIT:
                 chunk = client.recv(65536)
@@ -358,9 +370,13 @@ def initial_ready(socket_path):
     except OSError:
         return False
     try:
-        status = json.loads(data)
+        return json.loads(data)
     except ValueError:
         return False
+
+
+def initial_ready(socket_path):
+    status = api(socket_path, "status")
     devices = status.get("devices") if isinstance(status, dict) and status.get("ok") is True else None
     if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], dict):
         return False
@@ -368,7 +384,7 @@ def initial_ready(socket_path):
     return devices[0].get("reachable") is True and isinstance(running, dict) and running.get("version") == "1.0"
 
 
-def control(guest, connection):
+def control(guest, connection, process, switches):
     with connection:
         connection.settimeout(WRITE_SECONDS)
         request = b""
@@ -389,7 +405,18 @@ def control(guest, connection):
               "the guest sent a malformed answer")
         answer = bytes.fromhex(fields[1])
         check(answer.endswith(b"\n") and answer.count(b"\n") == 1, "the guest sent a malformed answer")
+        command = request.split(b" ", 1)[0].decode("ascii")
+        if answer == b"ok \n" and command in ("try", "try-retained", "confirm"):
+            expected = ("try", "confirm", "try-retained", "confirm")
+            check(len(switches) < len(expected) and command == expected[len(switches)],
+                  "repeated or out-of-order trial or confirmation")
+            switches.append(command)
+            if len(switches) in (1, 4):
+                kill_controller(process)
+                print(f"ok: killed controller before delivering the {command} reply", flush=True)
+                return True
         connection.sendall(answer)
+        return False
 
 
 def accept_local(listener):
@@ -407,7 +434,9 @@ def accept_local(listener):
 def core(guest, controller, root, private, state, package):
     guest.deadline = time.monotonic() + CORE_SECONDS
     device, approver, approved = core_request(guest)
-    device_socket, control_socket = root / "device.sock", root / "control.sock"
+    shared = root / "shared"
+    shared.mkdir(mode=0o700)
+    device_socket, control_socket = root / "device.sock", shared / "control.sock"
     prepare_state(controller, state, device, approved, package, device_socket)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("SSH_")}
     repo = Path(__file__).resolve().parents[2]
@@ -421,6 +450,7 @@ def core(guest, controller, root, private, state, package):
         port = ssh.getsockname()[1]
         lab = ["--lab-install-ssh", private, "root", "127.0.0.1", str(port), approver, "1"]
         base = [controller, "serve", state, control_socket]
+
         def refused(args, reason):
             result = subprocess.run(base + args, capture_output=True, timeout=5, env=environment, cwd=root)
             check(result.returncode == 1 and reason in result.stderr and not control_socket.exists(),
@@ -437,13 +467,23 @@ def core(guest, controller, root, private, state, package):
         refused(["--simulation", *lab], b"one simulated device")
         registry.write_bytes(original)
         print("ok: seven invalid lab configurations refused", flush=True)
-        process = subprocess.Popen(
-            base + ["--simulation", "--idle-ms", "500", "--step-ms", "100", "--link-timeout-ms", "30000", *lab],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=environment, cwd=root,
-        )
+
+        def start():
+            return subprocess.Popen(
+                base + ["--simulation", "--idle-ms", "500", "--step-ms", "100", "--link-timeout-ms", "30000", *lab],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=environment, cwd=root,
+            )
+
+        request = "1" * 32
+        upload = f"install {request} one 1.1"
+        result = f"result {request}"
+        lost = {"ok": True, "state": "failed", "error": "transfer_unknown"}
+        process = start()
         home = None
         try:
-            transfers = 0
+            switches = []
+            submitted = False
+            requests = []
             checked = 0.0
             home_deadline = None
             while True:
@@ -453,10 +493,26 @@ def core(guest, controller, root, private, state, package):
                 if home is None and now - checked >= STATUS_PERIOD:
                     checked = now
                     if initial_ready(control_socket):
-                        print("ok: controller ready, starting Core", flush=True)
+                        if not submitted:
+                            check(api(control_socket, upload) == {"ok": True}, "initial upload was refused")
+                            submitted = True
+                            continue
+                        if not requests:
+                            continue
+                        check(api(control_socket, result) == lost, "the lost receipt did not survive restart")
+                        check(api(control_socket, upload) == {"ok": True} and api(control_socket, result) == lost,
+                              "repeating the request ID changed the outcome")
+                        check(api(control_socket, f"rollback {request} one") ==
+                              {"ok": False, "error": "request_reused"}, "the request ID was reused for rollback")
+                        recovered = api(control_socket, "status")["devices"][0]
+                        check(recovered["last"] == {"request": request, "op": "install", "version": "1.1",
+                                                    "error": "transfer_unknown"} and
+                              recovered["job"] is None and recovered["previous"] is None and
+                              recovered["running"]["committed"] and recovered["running"]["slot"] == "a",
+                              "the completed upload without a receipt changed the running or retained version")
+                        print("ok: controller recovered transfer_unknown, starting Core", flush=True)
                         home = subprocess.Popen(
-                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh",
-                             control_socket],
+                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh", shared],
                             stdin=subprocess.DEVNULL, env=environment, cwd=root,
                         )
                         home_deadline = now + HOME_SECONDS
@@ -470,19 +526,34 @@ def core(guest, controller, root, private, state, package):
                 ready, _, _ = select.select([unix, ssh, guest.output], [], [], 0.1)
                 if unix in ready:
                     connection = accept_local(unix)
-                    if connection is not None:
-                        control(guest, connection)
+                    if connection is not None and control(guest, connection, process, switches):
+                        process = start()
                 if ssh in ready:
                     connection = accept_local(ssh)
                     if connection is not None:
-                        transfers += 1
-                        check(transfers <= 2, "the controller opened more than two SSH transfers")
-                        guest.send(f"transfer {'cut' if transfers == 1 else 'install'}\n")
                         with connection:
+                            check(submitted and len(requests) < 3 and (not requests or home is not None),
+                                  "unexpected SSH transfer after restart")
+                            job = api(control_socket, "status")["devices"][0]["job"]
+                            check(job and job["op"] == "install" and job["version"] == "1.1" and not job["trial"],
+                                  "SSH upload has no matching pending install")
+                            check(job["request"] not in requests and (requests or job["request"] == request),
+                                  "unexpected or repeated install request ID")
+                            mode = ("lost", "cut", "install")[len(requests)]
+                            requests.append(job["request"])
+                            guest.send(f"transfer {mode}\n")
                             connection.settimeout(WRITE_SECONDS)
-                            relay(guest, connection, time.monotonic() + REQUEST_SECONDS)
-                        print(f"ok: SSH transfer {transfers}", flush=True)
-            check(transfers == 2, f"the controller opened {transfers} SSH transfers instead of two")
+                            relay(guest, connection, time.monotonic() + REQUEST_SECONDS,
+                                  process if mode == "lost" else None)
+                        if mode == "lost":
+                            process = start()
+                        print(f"ok: SSH transfer {mode}", flush=True)
+            check(len(switches) == 4, "missing trial or confirmation")
+            check(len(requests) == 3, "missing SSH transfer")
+            done = {"ok": True, "state": "done", "error": None}
+            for identifier, expected in zip(requests, (lost, lost, done), strict=True):
+                check(api(control_socket, f"result {identifier}") == expected,
+                      "a later operation changed an earlier install result")
         finally:
             if home is not None:
                 stop_gently(home)

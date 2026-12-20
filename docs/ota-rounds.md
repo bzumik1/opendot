@@ -126,7 +126,7 @@ The installation uses real SSH and Linux UBI. Trial and rollback use the in-gues
 
 ### Home Assistant recovery over SSH in the lab
 
-Use the same guest and controller as above. The additional run uses the pinned Home Assistant Core container with networking disabled. Core talks to the controller through a Unix socket and has no access to the SSH key directory.
+Use the same guest and controller as above. The additional run uses the pinned Home Assistant Core container with networking disabled. Core sees a read-only mount of a dedicated directory containing only the Unix socket. Mounting the directory lets Core reconnect when a restarted controller replaces the socket. The SSH key directory stays outside this mount.
 
 ```sh
 docker pull "$(sh tools/ha-ota-check.sh --print-image)"
@@ -135,7 +135,12 @@ sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --co
 
 The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE`. This mode supports exactly one simulated device. The controller checks that the signed list has the pinned sequence and covers both the running identity and the requested package. It measures the files before recording departure in the job journal. The receiver independently checks its local approval and running identity.
 
-Core requests 1.1 from 1.0 on A. The guest cuts the SSH connection during the system write and reattaches UBI. Both records must exclude B. Core must report `transfer_unknown` and still offer the update. The explicit retry uses sequence 3 from a fresh signed observation even though the same boot started at sequence 2. A complete upload marks B bootable at sequence 4. Core waits for confirmation on B, then requests rollback to A. Both records must agree at sequence 6 after another UBI reattach. The guest checks both trial confirmations and measures both slots.
+The test starts on A at version 1.0 and record sequence 2. It exercises two transfer failures and two further controller crashes during the same Core session.
+
+1. Before starting Core, the runner requests 1.1. A temporary forced command forwards the receiver’s readiness line and holds its final receipt inside the guest. The guest verifies the exact receipt and both records at sequence 4 with B bootable and A still active. The runner kills the controller with SIGKILL before the receipt reaches it. The guest restores the original forced command, reattaches UBI and checks both images. The restarted controller must report `transfer_unknown` even when the runner repeats the same request ID. It must leave the transfer and trial stopped. Core must show the failed install and keep offering 1.1.
+2. Core requests 1.1 again. The guest cuts the SSH connection during the system write and reattaches UBI. Both records must exclude B. Core must report `transfer_unknown` again. The explicit retry uses sequence 5 from a fresh signed observation within the same boot. A complete upload marks B bootable at sequence 6. Core waits for confirmation on B, then requests rollback to A. Both records must agree at sequence 8 after another UBI reattach. The guest checks both trial confirmations and measures both slots. The original request must still report its lost result.
+
+During the successful retry the runner kills the controller after the simulator starts the trial on B and before it returns the reply to the controller. During rollback the runner kills the controller again after the simulator accepts the confirmation on A and before the reply reaches the controller. Both Home Assistant calls must finish successfully without restarting Core. The runner requires exactly one accepted trial and confirmation per switch and rejects additional uploads.
 
 Only the upload uses SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
 

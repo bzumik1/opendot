@@ -8,20 +8,24 @@ if [ "$#" -eq 1 ] && [ "$1" = --print-image ]; then
     exit 0
 fi
 mode=${4:-all}
-if [ "$#" -eq 2 ] && [ "$1" = ubi-ssh ] && [ -S "$2" ]; then
+if [ "$#" -eq 2 ] && [ "$1" = ubi-ssh ] && [ -S "$2/control.sock" ]; then
     mode=ubi-ssh
 elif [ "$mode" = ubi-ssh ] || [ $# -lt 3 ] || [ $# -gt 6 ] || [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; then
 	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR [boot|checks|fallback|unclear|outages|rounds|all]" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR real|real-rounds APPROVALS_DIR TEST_PACKAGE_DIR" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR boot-ssh SOCKET PUBLIC_KEY_HEX" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR nand|ubi-update RELAY_VOLUME" >&2
-	echo "       $0 ubi-ssh SOCKET" >&2
+	echo "       $0 ubi-ssh SOCKET_DIR" >&2
 	exit 2
 fi
 if [ "$mode" = ubi-ssh ]; then
+    shared=$(realpath "$2")
+    [ ! -L "$shared/control.sock" ] || exit 2
+    files=$(find "$shared" -mindepth 1 -maxdepth 1 -print)
+    [ "$files" = "$shared/control.sock" ] || exit 2
     uid=$(id -u)
     if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then uid=0; fi
-    set -- --user "$uid" --mount "type=bind,src=$(realpath "$2"),dst=/bench.sock,readonly"
+    set -- --user "$uid" --mount "type=bind,src=$shared,dst=/bench,readonly"
 else
 	controller=$(realpath "$1")
 	simulator=$(realpath "$2")

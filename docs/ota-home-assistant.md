@@ -2,7 +2,7 @@
 
 Home Assistant starts an update or a rollback and shows its state. A separate controller process decides, using the `Controller` of `bootctl` ([bootctl.md](bootctl.md)). Part of roadmap issue #21.
 
-**Scope of this stage.** An install streams the real files of a build, the signed FIT and its SquashFS, from the controller to a separate device process over a local Unix socket. Every device is still a simulator over regular files: there is no install transport to an Echo in this service, nothing opens a device node or a network listener, and the OTA service refuses to start without `--simulation`. Nothing here has run on an Echo, and no result below is a hardware test of #21.
+**Scope of this stage.** By default the controller streams a FIT and SquashFS to a file-backed simulator over a Unix socket. The optional [ARM64 SSH lab](ota-rounds.md#home-assistant-recovery-over-ssh-in-the-lab) sends synthetic images through OpenSSH and Dropbear to a receiver using Linux UBI on synthetic NAND. Trial boots and confirmations still use the simulator. The OTA service requires `--simulation`. It cannot install updates on an Echo.
 
 For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor), use OpenDot Boot. It does not expose OTA operations. The controller also has a standalone [read-only slot check over SSH](bootctl.md#read-only-slot-verification-over-ssh) for comparing the stored pair with a signed approval list. This diagnostic leaves the update journal, boot records and rollback offer unchanged.
 
@@ -367,6 +367,8 @@ opendot-ota-sim run lab one "$bin/ota-sim-supervisor" /dev/shm/opendot-boards &
 opendot-ota-controller serve state "$HA/opendot_ota/control.sock" --simulation
 ```
 
+For a containerized test, share a dedicated directory containing only `control.sock` with Home Assistant at `$HA/opendot_ota`. Mount the directory read-only and use a UID that can connect to the socket (mode 0600). A bind mount of the socket file alone keeps pointing at the old socket after a controller restart. Keep controller state, builds and private keys outside that directory. The [ARM64 SSH lab](ota-rounds.md#home-assistant-recovery-over-ssh-in-the-lab) checks reconnection during both install and rollback.
+
 Then add the integration "OpenDot OTA" in Home Assistant. Keep the path of `lab` short: the absolute path of a device's socket must stay under 108 bytes, or the device is reported as silent.
 
 ## Results
@@ -415,13 +417,13 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 
 ## Remaining limitations
 
-- **No real device.** The transport to an Echo and the writer for `/dev/ubi*` are missing (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e`, which is merged here but not deployed on any device. Without it no real trial can be confirmed, by design.
+- **No real device.** The SSH upload mode permits only loopback, and the UBI writer requires the synthetic NAND guest (see "Open dependencies" in [bootctl.md](bootctl.md)). `opendot,fit-sha256` from U-Boot is implemented in commit `63a902e`, which is merged here but not deployed on any device. Without it no real trial can be confirmed, by design.
 - **End of a confirmed trial.** The limit of 840 s is in `bootctl`, the one of 900 s in the real supervisor source, here built for the host with a simulated clock and watchdog (see [Health in the simulator](#health-in-the-simulator)). That the MT8519 resets 30 s after the last keepalive, and how long the two copies take on NAND, was not measured here.
 - **Supervisor after the commit.** The simulator stops it once `committed` is answered. What it does later in that boot is tested only in `bootctl/tests`.
 - **Both readers miss the only new copy.** If the commit stopped after its first copy and then neither U-Boot nor Linux can read that copy, `repair` restores the old record. The trial counts as failed although it was confirmed. The old build runs, and the operator must allow a retry.
 - **Signature of the FIT.** The device trusts its approver. Whoever has the approver's private key can approve anything, also without `approve-package.sh`. The test signatures come from a throwaway key and say nothing about a production key, its storage or its replacement, and `fit_check_sign` is U-Boot's host tool, not the U-Boot of a board.
 - **One system for two builds.** The boot record names a build by its system only, so it cannot tell apart two builds that share a SquashFS; the FIT's hash in the signed statement and in the full readback does. The approval does not refuse such a pair of builds. The `real` run now uses two systems, so it no longer covers this case with real files.
-- **Time limit of the answer.** The answer to a transfer, including the readback, must come within the link timeout (30 s). Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
+- **Time limit of the answer.** The default Unix socket transfer uses a 30 s link timeout. The lab SSH client has a separate ten-minute deadline. Reading 18 MB back from NAND was not measured; if it takes longer, the result is `transfer_unknown`.
 - **Old state.** The formats of the registry and the journal changed to version 2. Version 1 is refused and not converted; no device uses it.
 - **Enrolment and keys.** The registry is written by hand or by the simulator. There is no pairing. The approver's key cannot be replaced or revoked on a device, and where a production key would be kept is not decided; `approve-package.sh` takes neither a key behind a passphrase nor one in a hardware token.
 - **An older list written directly.** The sequence is kept only in the list itself. Whoever can write the files of a device can put back an older signed list, or another `approver.pub`. Nothing in hardware prevents that.

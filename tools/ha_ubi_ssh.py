@@ -9,12 +9,12 @@ OPERATION_SECONDS = 450
 
 
 def prepare(config):
-    if not Path("/bench.sock").is_socket() or any(
+    if not Path("/bench/control.sock").is_socket() or any(
         Path(name).exists() for name in ("/controller", "/simulator", "/supervisor", "/private", "/identity")
     ):
         raise RuntimeError("expected the controller socket without lab binaries or SSH credentials")
     (config / "opendot_ota").mkdir(parents=True)
-    (config / "opendot_ota" / "control.sock").symlink_to("/bench.sock")
+    (config / "opendot_ota" / "control.sock").symlink_to("/bench/control.sock")
     shutil.copytree("/integration/opendot_ota", config / "custom_components" / "opendot_ota")
     (config / "configuration.yaml").write_text(
         "homeassistant:\n  name: OTA SSH lab\n  time_zone: UTC\n  country: CZ\n  unit_system: metric\n"
