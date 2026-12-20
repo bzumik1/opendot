@@ -126,10 +126,23 @@ async def exercise(home, check, config):
                   and "verify reachability for this trial boot" in summary
                   and "withholding confirmation" in summary and "transfer" not in summary,
                   "Core displays the trial reachability warning")
+            await home.until(lambda: home.state().attributes.get("note") == "approval_not_available",
+                             "Core sees that approval is unavailable during the install",
+                             seconds=OPERATION_SECONDS)
+            attributes = home.state().attributes
+            summary = attributes["release_summary"]
+            check(attributes["job"] == "install" and attributes["job_phase"] == "trial"
+                  and "withholding confirmation" in summary
+                  and "signed build list" in summary
+                  and "verify reachability for this trial boot" not in summary,
+                  "Core displays the changed approval warning during install")
         settled(home, check, "1.1", "b", "1.0", "install")
         check("withholding confirmation" not in home.state().attributes["release_summary"]
               and home.state().attributes["note"] != "commit_unreachable",
               "the reachability warning clears after confirmation")
+        check("withholding confirmation" not in home.state().attributes["release_summary"]
+              and home.state().attributes["note"] != "approval_not_available",
+              "the approval warning and note clear after the install")
 
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(operate(home, check, "rollback"))

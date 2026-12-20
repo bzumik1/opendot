@@ -493,6 +493,8 @@ pub fn core() -> String {
     .receipt(4);
     let mut transfers = 0;
     let mut steps = Vec::new();
+    let mut changed = None;
+    let mut retried = false;
     loop {
         let input = line();
         if input == "finish" {
@@ -542,7 +544,27 @@ pub fn core() -> String {
             if transfers < 3 {
                 assert_eq!(kind, "statement");
             }
+            if kind == "confirm" && steps.len() == 1 {
+                assert!(
+                    retried,
+                    "confirmation sent without a fresh reach after approval changed"
+                );
+            }
             let reply = reach.control(&mut dev, &listener, &rig.dir, request);
+            if kind == "reach"
+                && steps.len() == 1
+                && reply == format!("ok {}\n", hex(&dev.boot_id())).as_bytes()
+            {
+                if let Some((id, copies)) = &changed {
+                    assert_eq!(*id, dev.boot_id());
+                    assert!(copies == &lab::cache_copies());
+                    retried = true;
+                } else {
+                    changed = Some((dev.boot_id(), lab::cache_copies()));
+                    println!("ODSSH switch reach");
+                    assert_eq!(line(), "changed");
+                }
+            }
             if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
                 steps.push(kind.to_owned());
                 if kind == "confirm" {
@@ -567,6 +589,8 @@ pub fn core() -> String {
         };
         relay(false, None, Some(&mut handle));
     }
+    assert!(retried);
+    println!("LAB SSH approval changed=1 fresh_reach=1 same_boot=1 records=unchanged");
     reach.finish(2);
     assert_eq!(transfers, 3);
     assert_eq!(steps, ["try", "confirm", "try-retained", "confirm"]);

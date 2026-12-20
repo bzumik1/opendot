@@ -417,11 +417,16 @@ def check_pin_change(control_socket, control_dir, duplicate, commands, ssh):
         pin.write_bytes(original_pin)
 
 
-def control(guest, connection, process, events, rounds):
+def control(guest, connection, process, events, rounds, change_approval):
     killed = False
 
     def before_reply(command):
         nonlocal killed
+        if command == "reach":
+            check(not rounds and events == ["try"], "unexpected approval change during reach")
+            change_approval()
+            guest.send("changed\n")
+            return
         expected = ROUNDS_EVENTS if rounds else ("try", "confirm", "try-retained", "confirm")
         check(command in ("try", "try-retained", "confirm") and
               len(events) < len(expected) and command == expected[len(events)],
@@ -571,6 +576,26 @@ def core(guest, controller, root, private, state, packages, rounds):
             submitted = False
             approval_probe = "2" * 32
             checking_approval = False
+            changed_request = None
+            approval_recovered = False
+
+            def wait_for_warning(warning):
+                until = time.monotonic() + ANSWER_SECONDS
+                while warning not in home_log.read_bytes().splitlines():
+                    check(home.poll() is None and time.monotonic() < until,
+                          f"missing Core warning before the next SSH session: {warning.decode()}")
+                    time.sleep(0.1)
+
+            def change_approval():
+                nonlocal changed_request
+                check(reach_warning and changed_request is None and approval_path.read_bytes() == approved,
+                      "approval change was repeated or out of order")
+                job = api(control_socket, "status")["devices"][0]["job"]
+                check(job["trial"] and job["op"] == "install" and job["request"] == requests[-1],
+                      "approval change outside the expected install trial")
+                changed_request = job["request"]
+                approval_path.write_bytes(bad_signature)
+
             reach_warning = False
             withheld = False
             restored = False
@@ -650,17 +675,22 @@ def core(guest, controller, root, private, state, packages, rounds):
                         if status["note"] == "commit_unreachable":
                             check(status["job"]["trial"] and status["job"]["op"] == "install",
                                   "reachability failure lost the install order")
-                            until = time.monotonic() + ANSWER_SECONDS
-                            warning = b"ok: Core displays the trial reachability warning"
-                            while warning not in home_log.read_bytes().splitlines():
-                                check(home.poll() is None and time.monotonic() < until,
-                                      "Core did not show the reachability warning before the next SSH session")
-                                time.sleep(0.1)
+                            wait_for_warning(b"ok: Core displays the trial reachability warning")
                             reach_warning = True
+                    if changed_request is not None and not approval_recovered:
+                        status = api(control_socket, "status")["devices"][0]
+                        check(status["note"] == "approval_not_available" and events == ["try"]
+                              and status["job"]["trial"] and status["job"]["request"] == changed_request,
+                              "controller did not withhold confirmation after approval changed during reach")
+                        wait_for_warning(b"ok: Core displays the changed approval warning during install")
+                        check(approval_path.read_bytes() == bad_signature, "changed approval disappeared")
+                        approval_path.write_bytes(approved)
+                        approval_recovered = True
+                        print("ok: changed approval withheld install confirmation after reach", flush=True)
                     connection = accept_local(commands)
                     if connection is not None:
                         command_sessions += 1
-                        if control(guest, connection, process, events, rounds):
+                        if control(guest, connection, process, events, rounds, change_approval):
                             check_restart()
                             process = start()
                         if not rounds and len(events) == 3 and not withheld:
@@ -708,6 +738,7 @@ def core(guest, controller, root, private, state, packages, rounds):
                 results = [(requests[-1], done)]
             else:
                 check(reach_warning, "missing trial reachability warning")
+                check(approval_recovered, "approval did not recover during install")
                 check(restored and len(events) == 4, "missing approval recovery, trial or confirmation")
                 check(len(requests) == 3, "missing SSH transfer")
                 results = zip(requests, (lost, lost, done), strict=True)
@@ -723,6 +754,10 @@ def core(guest, controller, root, private, state, packages, rounds):
                 print(home_log.read_text(), end="", flush=True)
     guest.send("finish\n")
     guest.rest()
+    if not rounds:
+        expected = "LAB SSH approval changed=1 fresh_reach=1 same_boot=1 records=unchanged"
+        check([line for line in guest.reports if line.startswith("LAB SSH approval")] == [expected],
+              "missing or repeated approval change during reach")
     trials = 75 if rounds else 2
     expected = f"LAB SSH reach trials={trials} stale={trials} refused=1 wrong_boot=1 lost=1"
     check([line for line in guest.reports if line.startswith("LAB SSH reach ")] == [expected],
