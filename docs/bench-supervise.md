@@ -113,6 +113,12 @@ a88dbe6a3af3418fe228f1a78ea9363852f61eac3d15e8447ebe355effaa5a72  bench-supervis
 
 The first failed poll ends the probe with status 4. Do not retry. Keep the output and check the kernel log. After an input failure the original `events` mode can reopen the device, which can refresh the switch state. The supervisor now selects only [events-once](mic.md) and the checker rejects the old header. The probe cannot see all kernel errors. Continue to monitor the kernel independently and stop at any CPLD, input or I²C error.
 
+### Passive observation on 20 December 2026
+
+The former USB bench completed one owner-approved quiet run using the e350859 tools. The kernel listed `kbd event0` for gpio-keys. All 50 samples at 100 ms intervals returned raw 0 with no edges. The supervisor reaped the probe with exit 0. The log checker passed. The full kernel log and tracked interrupt counts were unchanged through 11 seconds after reap. The same normal boot on A remained at sequence 7 with zero failures. Pinned SSH confirmed that the temporary directory and lock were gone.
+
+The existing kernel handler can keep the input open. This result establishes only the cached level during the run. It cannot establish a fresh GPIO read, polarity or electrical microphone isolation. The single-run authorization is spent.
+
 ### One quiet run on the former USB bench
 
 This procedure covers only `quiet`. It does not authorize the run. Before taking the lock, confirm the owner's specific consent for this unit, USB still disconnected, the buttons untouched and the owner available to cut power. Post Start in #1 with the way back below. Use two pinned SSH sessions. Stop before opening the input if any prerequisite cannot be checked.
