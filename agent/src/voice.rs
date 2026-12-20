@@ -1347,11 +1347,12 @@ impl Voice {
         None
     }
 
-    fn pong(&self, id: u64) {
+    fn pong(&self, id: u64) -> io::Result<()> {
         let mut inner = self.lock();
         if !inner.owned_by(id) {
-            return;
+            return Ok(());
         }
+        self.check_deadlines(&mut inner, Instant::now())?;
         if let Some(probe) = &mut inner.probe
             && probe.sent
         {
@@ -1366,6 +1367,7 @@ impl Voice {
                 };
             }
         }
+        Ok(())
     }
 
     fn event(&self, id: u64, kind: u64) -> bool {
@@ -1442,8 +1444,7 @@ impl Voice {
         Ok(wait.or(alive).or(watched))
     }
 
-    fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
-        let now = Instant::now();
+    fn check_deadlines(&self, inner: &mut Inner, now: Instant) -> io::Result<Option<Instant>> {
         let waiting = inner.waiting.as_ref().map(|w| w.since + self.timing.claim);
         if waiting.is_some_and(|deadline| now >= deadline) {
             return Err(io::Error::new(
@@ -1456,6 +1457,12 @@ impl Voice {
         {
             inner.abort("the client does not answer");
         }
+        Ok(waiting)
+    }
+
+    fn probe(&self, inner: &mut Inner, outlet: &mut dyn Outlet) -> io::Result<Wait> {
+        let now = Instant::now();
+        let waiting = self.check_deadlines(inner, now)?;
         let streaming = matches!(inner.phase, Phase::Streaming { .. });
         if !streaming && waiting.is_none() {
             return Ok(Wait::default());
@@ -1604,6 +1611,10 @@ impl Voice {
                         inner.lose_ring("ring confirmation expired during input");
                         continue;
                     }
+                    self.check_deadlines(inner, Instant::now())?;
+                    if !matches!(inner.phase, Phase::Streaming { .. }) {
+                        continue;
+                    }
                     outlet.send(AUDIO, &message)?;
                     if matches!(read, Supply::Frame) {
                         inner.sent += 1;
@@ -1739,7 +1750,7 @@ impl Link<'_> {
                 Ok(None)
             }
             PING_RESPONSE => {
-                self.voice.pong(self.id);
+                self.voice.pong(self.id)?;
                 Ok(None)
             }
             #[cfg(feature = "announce")]
@@ -3630,6 +3641,131 @@ pub(crate) mod tests {
 
         fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
             self.send(kind, payload)
+        }
+    }
+
+    mod probe_deadline {
+        use super::*;
+
+        fn subscribe(voice: &Voice) -> Link<'_> {
+            let link = voice.attach().unwrap();
+            let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+            link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+            link
+        }
+
+        fn streaming(voice: &Voice) -> Link<'_> {
+            let link = subscribe(voice);
+            voice.set_mute(Mute::Off);
+            voice.start(3).unwrap();
+            let mut sent = Recorder(Vec::new());
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(sent.0, [RUN_REQUEST]);
+            link.receive(RUN_RESPONSE, &[]).unwrap();
+            link
+        }
+
+        #[test]
+        fn late_pong_before_next_step_stops_streaming() {
+            let voice = Voice::with_timing(timing());
+            let link = streaming(&voice);
+            let mut sent = Recorder(Vec::new());
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(sent.0, [PING_REQUEST, AUDIO]);
+            voice.lock().probe.as_mut().unwrap().since = Instant::now() - voice.timing.answer;
+            link.receive(PING_RESPONSE, &[]).unwrap();
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(sent.0, [PING_REQUEST, AUDIO, RUN_REQUEST, PING_REQUEST]);
+            assert!(voice.lock().source.is_none());
+            link.receive(PING_RESPONSE, &[]).unwrap();
+            let end = Message::default().uint(1, EVENT_RUN_END).into_bytes();
+            link.receive(EVENT_RESPONSE, &end).unwrap();
+            voice.start(1).unwrap();
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(sent.0.last(), Some(&RUN_REQUEST));
+        }
+
+        #[test]
+        fn late_pong_cannot_cancel_a_due_handover() {
+            let voice = Voice::with_timing(timing());
+            let old = subscribe(&voice);
+            let new = subscribe(&voice);
+            let mut sent = Recorder(Vec::new());
+            voice.step(old.id, &mut sent).unwrap();
+            assert_eq!(sent.0, [PING_REQUEST]);
+            voice.lock().waiting.as_mut().unwrap().since = Instant::now() - voice.timing.claim;
+            assert_eq!(
+                old.receive(PING_RESPONSE, &[]).unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+            drop(old);
+            assert!(voice.lock().owned_by(new.id));
+        }
+
+        #[test]
+        fn unanswered_stream_hands_over_at_default_deadlines() {
+            let (voice, addr, mut old) = ready(Timing::default());
+            voice.start(MAX_FRAMES).unwrap();
+            old.answers_pings = false;
+            let accepted = Instant::now();
+            accept(&mut old);
+            assert!(old.expect(PING_REQUEST).is_empty());
+            let first_probe = accepted.elapsed();
+            let mut frames = 0;
+            loop {
+                let (kind, payload) = old.receive().unwrap();
+                if kind == RUN_REQUEST {
+                    assert!(payload.is_empty());
+                    break;
+                }
+                assert_eq!(kind, AUDIO);
+                assert_eq!(audio(&payload).unwrap().len(), FRAME_BYTES);
+                frames += 1;
+            }
+            assert_eq!(frames, check_cut(&voice));
+            assert!(frames > 0);
+            assert!(voice.timing.frame * (frames - 1) < first_probe + voice.timing.answer);
+            let mut next = connect(addr);
+            let before = Instant::now();
+            super::subscribe(&mut next, 4);
+            expect_silence(&mut next);
+            assert!(!old.is_quiet(Duration::from_secs(13)));
+            expect_close(&mut old);
+            let elapsed = before.elapsed();
+            assert!(elapsed >= Duration::from_secs(10));
+            wait_phase(&voice, "idle");
+            expect_silence(&mut next);
+            full_run(&voice, &mut next, 3);
+            eprintln!("handover after {elapsed:?}, old frames={frames}");
+        }
+
+        struct Slow;
+        impl AudioSource for Slow {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                thread::sleep(Duration::from_millis(40));
+                frame.fill(7);
+                Supply::Frame
+            }
+
+            fn capture(&self) -> Capture {
+                Capture::Running
+            }
+
+            #[cfg(feature = "simulated-peripherals")]
+            fn discard(&mut self) {}
+        }
+
+        #[test]
+        fn deadline_during_read_discards_the_frame() {
+            let mut short = timing();
+            short.answer = Duration::from_millis(20);
+            let voice = Voice::with_source(short, Box::new(|_| Some(Box::new(Slow))));
+            let link = streaming(&voice);
+            let mut sent = Recorder(Vec::new());
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(sent.0, [PING_REQUEST, RUN_REQUEST]);
+            assert_eq!(voice.status().sent, 0);
+            assert!(voice.lock().source.is_none());
         }
     }
 
