@@ -49,7 +49,7 @@ docker run --rm --network=none --read-only --tmpfs /run:size=64m --cap-drop ALL 
 	exec timeout -k 5 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
 		-nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
 		-kernel /Image -initrd /run/root.cpio \
-		-append "console=ttyAMA0 loglevel=4 panic=-1 opendot.player_loop=1"
+		-append "console=ttyAMA0 loglevel=4 panic=-1 opendot.player_loop=1 dummy.numdummies=0"
 ' </dev/null >"$log.raw" || status=$?
 tr -d '\r' <"$log.raw" >"$log"
 cat "$log"

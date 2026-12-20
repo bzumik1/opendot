@@ -12,7 +12,7 @@ cp -R "$work/sysroot/usr/share/alsa" "$root/usr/share"
 cp "$work/sysroot/usr/bin/aplay" "$root/usr/bin"
 ln -s aplay "$root/usr/bin/arecord"
 ln -s /bin/busybox "$root/usr/bin/sha256sum"
-cp "$work/agent-ul9" "$work/opendot-agent" "$root/"
+cp "$work/agent-ul9" "$work/agent-ul9-ring" "$work/opendot-agent" "$root/"
 cp "$work/test-ul9" "$work/test-agent" "$work/word.pcm" "$work/command.pcm" "$work/okay_nabu.tflite" "$dir/init" "$dir/cases" "$root"
 chmod +x "$root/init"
 image=$work/kernel/arch/arm64/boot/Image
@@ -26,7 +26,7 @@ docker run --rm --network=none --read-only --tmpfs /run:size=64m --cap-drop ALL 
     exec timeout -k 10 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 384M \
         -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
         -kernel /Image -initrd /run/root.cpio \
-        -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.player_loop=1 opendot.ul9_loop=1"
+        -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.player_loop=1 opendot.ul9_loop=1 dummy.numdummies=0"
 ' </dev/null >"$log.raw" || status=$?
 tr -d '\r' <"$log.raw" >"$log"
 cat "$log"

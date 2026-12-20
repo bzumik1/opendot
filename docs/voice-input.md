@@ -11,7 +11,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Bounded adapter for one interleaved `S32_LE` period, `Input::period` | `voice-input/src/period.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input`; its capture feeds every generated period through `Input::period_with` | `agent/src/voice_input.rs` | no |
-| `serve-ul9`, feature `ul9-input` and cfg `opendot_ul9` | `agent/src/live_voice.rs` | no |
+| `serve-ul9`, feature `ul9-input` and cfg `opendot_ul9` | `agent/src/live_voice.rs` | no ([optional image binary](#dedicated-ul9-agent)) |
 | Shared gated session, mute reporting and 16 kHz frames | `agent/src/tap_voice.rs` | no |
 | A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
@@ -326,7 +326,7 @@ Any error clears the whole destination before requesting a halt. A timeout, shor
 
 The agent's capture handler maps an overrun to `Input::xrun` and all other capture failures to `Input::fault`. Both clear the wake listener and invalidate the switch state. The streaming and wake listener tests above also exercise all eight fault variants. The simulated console advances its own frame count on an injected xrun. A PCM fault does not advance that simulated clock.
 
-The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link libasound on 64-bit Linux (aarch64 or x86_64). Only `opendot_aloop` exposes the Loopback opener for generated data. The `opendot_ul9` build exposes [Ul9](../voice-input/src/alsa/live.rs) with a gated tap. It cannot be built with the `simulation` feature. Image builds must set neither cfg.
+The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link libasound on 64-bit Linux (aarch64 or x86_64). Only `opendot_aloop` exposes the Loopback opener for generated data. The `opendot_ul9` build exposes [Ul9](../voice-input/src/alsa/live.rs) with a gated tap. It cannot be built with the `simulation` feature. The optional image build sets `opendot_ul9` only for the separate UL9 binary.
 
 ### Physical input admission
 
@@ -346,10 +346,10 @@ The ARM64 lab builds a separate `opendot_ul9` test executable with fake ALSA fun
 
 ### Dedicated UL9 agent
 
-The agent command requires both Cargo feature `ul9-input` and Rust cfg `opendot_ul9`. The latter cannot be combined with the simulation backend. Neither default nor all-feature builds without this cfg expose the command. The image build remains unchanged.
+The agent command requires both Cargo feature `ul9-input` and Rust cfg `opendot_ul9`. The latter cannot be combined with the simulation backend. Neither default nor all-feature builds without this cfg expose the command. [`OPENDOT_UL9_RING=1`](buildroot.md) builds a separate, dynamically linked `/usr/bin/opendot-agent-ul9` with `ul9-ring` and `opendot_ul9`. The option defaults to off and requires OpenDot U-Boot. It packages a [dependency notice](agent-notices.md#standalone-ul9-ring-build) and adds no autostart, wake model or keys.
 
 ```text
-opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
+/usr/bin/opendot-agent-ul9 serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
 ```
 
 The command requires an encrypted ESPHome API key matching the MAC and a recognized wake model. It accepts `tlv320adc5140` or `ak5704`, microphone index 0–2, an explicit `/dev/input/eventN` and an explicit `/sys/bus/i2c/devices/N-0008`. It validates the key and model before requesting capture. The current reader refuses the request before opening ALSA or binding the API. There is no automatic board selection, simulated fallback, stdin control, mDNS or playback in this command.
@@ -367,6 +367,19 @@ With the `ul9-improv` Cargo feature and `opendot_ul9` cfg, the same command also
 A short Action tap toggles Assist only if the voice session and its admission conditions stayed current. A long release starts the [Improv window](improv-ble.md#linux-button-owner) when one controller is available. The worker blocks Assist and wake admission for the window. UL9 continues to service its own mute sensor and capture gate. A Bluetooth disconnect ends the window, and a fresh panel read is required before voice can resume. A failed button reader closes the voice service. Shutdown waits for the worker within the existing process shutdown limit.
 
 The worker tests use a scripted panel and synthetic voice. They exercise a switch change across a press, interrupted Assist, physical mute during the window, disconnect, input failure and shutdown while the window blocks. The ARM64 agent still rejects both microphone variants without the required evidence. These tests do not establish physical privacy, radio availability or successful Wi-Fi handover.
+
+#### Optional UL9 ring worker
+
+With cfg `opendot_ul9`, the `ul9-ring` feature adds the [ring worker](../agent/src/live_voice/ring.rs) to `serve-ul9` and enables `ul9-improv` and the sysfs writer. **Both boards remain blocked.** Neither microphone layout has verified mute polarity and timing, so startup stops before ring discovery. Independently, neither LP5036 nor IS31FL3246 has an approved LED current limit. The worker cannot open the writer without one.
+
+The production worker and the ALSA Loopback tests share [`ring_monitor`](../agent/src/ring_monitor.rs). Assist and wake detection require five seconds of successful probes while unmuted. Probe verification atomically checks mute and the gate closure count before updating ring readiness. Each run needs its own successful blue indication. The first blue confirmation discards PCM queued before confirmation and opens the delivery gate for that run. The worker refreshes blue every 200 ms during active capture and releases it on mute or cancellation. A failed transfer or one taking at least 500 ms suspends Assist. The worker retries release even while muted. Three distinct failures within ten minutes extend the required stable probe interval to ten minutes. Recovery history lasts for the process lifetime. Shutdown gives the workers a shared 3.5 s deadline and requires the final ring release to succeed in under 500 ms.
+
+The host suite passed 200 tests and Clippy passed (`target/ring-monitor-logs/{host-test,clippy}.log`). The ARM64 guest passed all 27 ordered cases in `aloop-run8.log`, including the timed ring wake test and two interruption tests. An earlier run stopped on an unrelated ALSA xrun in `timed_gate` (`aloop-run4-xrun.log`).
+
+The wake test compares every PCM sample handed off by the voice service against the reference derived from raw Loopback PCM. The delivered interval starts after blue confirmation, excludes the wake phrase and includes the whole command. The synthetic switch latency of 250 ms gives a retention of 33,612 frames at 96 kHz (about 350 ms). The interruption tests cover mute during the initial blue transfer and while streaming, plus failures of the initial transfer and of a refresh. They check that the run stops without further PCM and that a fresh run needs its own blue confirmation after recovery. These tests use a plaintext test consumer and scripted ring transfers. They exercise neither Noise transport nor physical LED output, microphone wiring or mute timing.
+
+In separate one-case guest boots (`target/ring-mutation-ogyEQM/`), the unmodified wake test passed and closed both ALSA substreams. Removing only `self.0.restart()` failed the PCM start assertion: PCM began at source frame 216882, before blue at 228480. The 27-case host checker rejected both one-case reports as expected. The guest logs record the control pass and mutant failure.
+
 
 ### ALSA identity and cleanup
 
@@ -450,15 +463,15 @@ In a negative control the switch reported after 450 ms while the policy still as
 
 ### ARM64 capture in CI
 
-The [voice-input workflow](../.github/workflows/voice-input.yml) runs [seven UL9 safety checks, twelve capture cases, agent playback, voice interruption, Assist answer playback, reconnection with local wake detection and physical input admission](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds the simulation and UL9 executables separately with the Rust musl target and ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
+The [voice-input workflow](../.github/workflows/voice-input.yml) runs [seven UL9 safety checks, twelve capture cases, three timed ring cases, agent playback, voice interruption, Assist answer playback, reconnection with local wake detection and physical input admission](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds the simulation and UL9 executables separately with the Rust musl target and ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
 
 Linux 6.12.120 runs at 250 Hz. The job checks the stock driver hash and mounts a separate copy with the [diagnostic drain fix](player-loop.md#a-separate-linux-loopback-defect) over the source file for this build only. An initial run with the stock driver failed the trailing silence assertion in `six_channel_order`. The shipped kernel and source tree are unchanged.
 
-Each exact test must run once and leave both ALSA substreams closed. The host checks the ordered results, final marker and power down, then tries thirteen altered reports. A timeout or any unexpected failure stops the job. Inspect the serial output for the failing test. The guest does not test the physical mute switch, the board clock, the production root filesystem or Home Assistant Core.
+Each exact test must run once and leave both ALSA substreams closed. The host checks all 27 results in order, the final marker and power down, then verifies rejection of sixteen altered reports. A timeout or any unexpected failure stops the job. Inspect the serial output for the failing test. The guest does not test the physical mute switch, the board clock, the production root filesystem or Home Assistant Core.
 
 ### Replay in the disposable guest
 
-Follow the [player lab](player-loop.md) for the isolated ARM64 guest and the Buildroot host and sysroot. Include the stock ALSA configuration, libasound, aplay and BusyBox. Use the diagnostic kernel with no passthrough devices, `-nic none`, only loopback up and exactly one of each kernel argument `opendot.player_loop=1` and `opendot.ul9_loop=1`. Build from the repository root.
+Follow the [player lab](player-loop.md) for the isolated ARM64 guest and the Buildroot host and sysroot. Include the stock ALSA configuration, libasound, aplay and BusyBox. Use the diagnostic kernel with no passthrough devices, `-nic none`, only loopback up and exactly one of each kernel argument `opendot.player_loop=1` and `opendot.ul9_loop=1`. On shared kernels built with `CONFIG_DUMMY=y`, add `dummy.numdummies=0` so that `lo` is the only network interface. Build from the repository root.
 
 ```sh
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$HOST/bin/aarch64-linux-gcc"

@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cases=$(dirname "$0")/cases
-[ "$(wc -l <"$cases")" -eq 24 ]
-[ "$(sort -u "$cases" | wc -l)" -eq 24 ]
+[ "$(wc -l <"$cases")" -eq 27 ]
+[ "$(sort -u "$cases" | wc -l)" -eq 27 ]
 if grep -E 'ALOOP-FAIL|panicked|Kernel panic|BUG:|WARNING:' "$1"; then exit 1; fi
 awk '
     NR == FNR { names[NR] = $0; next }
@@ -15,7 +15,7 @@ awk '
         result = 0
     }
     /^ALOOP-PASS/ {
-        if (done || n != 24 || result || $0 != "ALOOP-PASS") exit 1
+        if (done || n != 27 || result || $0 != "ALOOP-PASS") exit 1
         done = 1
     }
     /^reboot: Power down$/ { if (!done) exit 1; off++ }

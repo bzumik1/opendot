@@ -686,10 +686,12 @@ fn agent_ul9_admission() {
         changed[field] = bad;
         refuse("/agent-ul9", &changed, 1, "Usage: opendot-agent serve-ul9");
     }
-    for sku in ["tlv320adc5140", "ak5704"] {
-        let mut valid = args;
-        valid[5] = sku;
-        refuse("/agent-ul9", &valid, 1, "unverified microphone mute switch");
+    for binary in ["/agent-ul9", "/agent-ul9-ring"] {
+        for sku in ["tlv320adc5140", "ak5704"] {
+            let mut valid = args;
+            valid[5] = sku;
+            refuse(binary, &valid, 1, "unverified microphone mute switch");
+        }
     }
     std::fs::remove_file(key).unwrap();
     refuse("/agent-ul9", &args, 1, "cannot read key file");

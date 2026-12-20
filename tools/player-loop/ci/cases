@@ -17,6 +17,9 @@ voice_input::tests::encrypted_ul9_missed_period
 voice_input::tests::encrypted_ul9_periods
 voice_input::tests::encrypted_ul9_delayed_mute
 voice_input::tests::encrypted_ul9_timed_wake
+voice_input::tests::ring_wake::ul9_timed_ring_wake
+voice_input::tests::ring_interrupt::ul9_timed_ring_mute
+voice_input::tests::ring_interrupt::ul9_timed_ring_failure
 encrypted_loop::agent_cli_playback
 encrypted_loop::agent_cli_voice_handoff
 encrypted_loop::agent_cli_voice_answer

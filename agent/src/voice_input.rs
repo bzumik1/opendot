@@ -602,6 +602,16 @@ mod tests {
 
     const KINDS: [&str; 4] = ["empty", "cut frame", "stray byte", "oversized"];
 
+    #[cfg(all(opendot_aloop, feature = "announce", feature = "simulated-peripherals"))]
+    mod ring_wake {
+        include!("voice_input/ring_wake.rs");
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce", feature = "simulated-peripherals"))]
+    mod ring_interrupt {
+        include!("voice_input/ring_interrupt.rs");
+    }
+
     #[cfg(all(opendot_aloop, feature = "announce"))]
     fn aborted_client(
         mut client: crate::api::tests::NoiseClient,
