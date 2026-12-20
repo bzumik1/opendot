@@ -374,11 +374,20 @@ fn mute_needs_a_measured_polarity() {
 #[test]
 fn the_mute_button_alone_does_not_change_the_mute_state() {
     let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
-    inputs.device_mut().send(&[(KEY, 113, 1), REPORT]);
+    assert!(!inputs.mute_key_active());
+    inputs.device_mut().send(&[(KEY, 113, 1)]);
+    assert!(inputs.read().unwrap().is_empty());
+    assert!(inputs.mute_key_active());
+    inputs.device_mut().send(&[REPORT]);
     assert_eq!(
         inputs.read().unwrap(),
         [Event::Button(Button::Mute, Action::Press)]
     );
+    assert!(inputs.mute_key_active());
+    assert_eq!(inputs.mute(), Mute::Off);
+    inputs.device_mut().send(&[(KEY, 113, 0), REPORT]);
+    inputs.read().unwrap();
+    assert!(!inputs.mute_key_active());
     assert_eq!(inputs.mute(), Mute::Off);
 }
 

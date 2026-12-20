@@ -187,6 +187,7 @@ pub struct Panel {
     profile: Profile,
     input: SimulatedInput,
     inputs: Option<Inputs<SimulatedInput>>,
+    awaiting_switch: bool,
     indicator: owner::Owner,
     revision: u64,
     volume_until: Option<Instant>,
@@ -242,6 +243,7 @@ impl Panel {
             profile,
             input: SimulatedInput::default(),
             inputs: None,
+            awaiting_switch: false,
             indicator: owner::Owner::new(profile),
             volume_until: None,
             shown: None,
@@ -578,7 +580,8 @@ impl Panel {
             ) {
                 Ok(inputs) => {
                     eprintln!("panel: input open");
-                    self.voice.set_switch(voice_mute(inputs.mute()));
+                    self.awaiting_switch |= inputs.held(Button::Mute);
+                    self.publish_switch(inputs.mute(), inputs.mute_key_active());
                     self.inputs = Some(inputs);
                 }
                 Err(_) => return Some(now + RETRY),
@@ -592,7 +595,8 @@ impl Panel {
             match inputs.read() {
                 Ok(events) => {
                     let mute = inputs.mute();
-                    self.apply(&events, known, mute, now);
+                    let active = inputs.mute_key_active();
+                    self.apply(&events, known, mute, active, now);
                 }
                 Err(e) => {
                     self.voice.set_switch(voice::Mute::Unknown);
@@ -605,16 +609,38 @@ impl Panel {
         None
     }
 
-    fn apply(&mut self, events: &[Event], known: bool, mute: Mute, now: Instant) {
+    fn publish_switch(&self, mute: Mute, active: bool) -> Mute {
+        let mute = match mute {
+            Mute::Off if self.awaiting_switch || active => Mute::Unknown,
+            mute => mute,
+        };
+        self.voice.set_switch(voice_mute(mute));
+        mute
+    }
+
+    fn apply(&mut self, events: &[Event], known: bool, mute: Mute, active: bool, now: Instant) {
         let lost = events.contains(&Event::Lost);
         let switched = events.iter().any(|e| matches!(e, Event::MuteSwitch(_)));
+        let mut mute_key = false;
+        for event in events {
+            match event {
+                Event::Button(Button::Mute, action) => {
+                    mute_key = true;
+                    if *action == Action::Press {
+                        self.awaiting_switch = true;
+                    }
+                }
+                Event::MuteSwitch(_) if known && !lost => self.awaiting_switch = false,
+                _ => {}
+            }
+        }
         if lost {
             eprintln!("panel: events lost, the mute state is unknown until the next report");
             self.voice.set_switch(voice::Mute::Unknown);
         } else if switched && mute == Mute::Off {
             self.voice.set_switch(voice::Mute::On);
         }
-        self.voice.set_switch(voice_mute(mute));
+        let mute = self.publish_switch(mute, active);
         for event in events {
             if (!known || lost) && matches!(event, Event::Button(..)) {
                 eprintln!("panel: button ignored, events were lost");
@@ -635,8 +661,8 @@ impl Panel {
                 self.volume_until = Some(now + VOLUME_SHOWN);
             }
             match event {
-                Event::Button(Button::Action, Action::Press) if switched => {
-                    eprintln!("panel: action ignored, the mute switch changed");
+                Event::Button(Button::Action, Action::Press) if switched || mute_key => {
+                    eprintln!("panel: action ignored during a mute change");
                 }
                 Event::Button(Button::Action, Action::Press) => self.action(),
                 Event::MuteSwitch(set) => {
@@ -1459,6 +1485,82 @@ mod tests {
                 assert!(dark(panel));
             });
         }
+    }
+
+    #[test]
+    fn mute_key_cuts_speech_before_the_switch_and_requires_an_edge() {
+        on_both(|panel, link| {
+            act(panel, "press mute");
+            let status = panel.voice.status();
+            assert_eq!(
+                (status.mute, status.phase),
+                (voice::Mute::Unknown, "aborting")
+            );
+            assert!(dark(panel));
+            panel.voice.step(link.id, &mut Open).unwrap();
+            event(link, RUN_END);
+            for command in [
+                "repeat mute",
+                "tap action",
+                "release mute",
+                "switch 0",
+                "drop",
+                "report",
+                "tap action",
+                "wake",
+            ] {
+                act(panel, command);
+                let status = panel.voice.status();
+                assert_eq!(
+                    (status.mute, status.phase),
+                    (voice::Mute::Unknown, "idle"),
+                    "{command}"
+                );
+                assert!(panel.voice.start(MAX_FRAMES).is_err());
+            }
+            act(panel, "switch 1");
+            assert_eq!(panel.voice.status().mute, voice::Mute::On);
+            act(panel, "press mute");
+            act(panel, "switch 0");
+            act(panel, "tap action");
+            assert_eq!(panel.voice.status().mute, voice::Mute::Unknown);
+            panel.input.button(Button::Action, Action::Press);
+            panel.input.button(Button::Mute, Action::Release);
+            panel.step(clock());
+            assert_eq!(panel.voice.status().mute, voice::Mute::Off);
+            assert_eq!(panel.voice.status().phase, "idle");
+            act(panel, "release action");
+            act(panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "starting");
+        });
+    }
+
+    #[test]
+    fn mute_key_held_on_reopen_needs_a_later_switch_change() {
+        on_both(|panel, _| {
+            act(panel, "unplug");
+            act(panel, "press mute");
+            act(panel, "plug");
+            assert_eq!(panel.voice.status().mute, voice::Mute::Unknown);
+            act(panel, "release mute");
+            act(panel, "unplug");
+            act(panel, "plug");
+            assert_eq!(panel.voice.status().mute, voice::Mute::Unknown);
+            act(panel, "switch 1");
+            assert_eq!(panel.voice.status().mute, voice::Mute::On);
+            act(panel, "switch 0");
+            assert_eq!(panel.voice.status().mute, voice::Mute::Off);
+        });
+    }
+
+    #[test]
+    fn mute_key_tap_in_one_read_cannot_leave_voice_open() {
+        on_both(|panel, _| {
+            act(panel, "tap mute");
+            assert_eq!(panel.voice.status().mute, voice::Mute::Unknown);
+            assert_eq!(panel.voice.status().phase, "aborting");
+            assert!(dark(panel));
+        });
     }
 
     #[test]

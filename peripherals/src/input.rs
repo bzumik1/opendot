@@ -303,6 +303,14 @@ impl<D: EventDevice> Inputs<D> {
         Button::from_code(button.code()).is_some_and(|(i, _)| self.held[i])
     }
 
+    pub fn mute_key_active(&self) -> bool {
+        self.held(Button::Mute)
+            || self
+                .packet
+                .iter()
+                .any(|&(kind, code, _)| kind == EV_KEY && code == Button::Mute.code())
+    }
+
     pub fn switch(&self) -> Option<bool> {
         self.switch
     }

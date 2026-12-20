@@ -190,7 +190,12 @@ async def privacy(hass, agent, satellite, player, told):
         call = await core.streaming(hass, agent, command)
         mark = agent.mark()
         if command == "switch 1":
-            status = await panel(agent, "press mute", command, "repeat mute", "release mute")
+            pending = await panel(agent, "press mute")
+            await agent.wait_for(mark, "aborting, muted")
+            check(pending["mute"] == "unknown" and not pending["lit"],
+                  "Mute alone cuts speech and releases the ring before the switch changes")
+            await core.until(lambda: call.outcome == "CancelledError", "Mute alone cancels recognition")
+            status = await panel(agent, command, "repeat mute", "release mute")
         else:
             status = await panel(agent, command)
         line = await agent.wait_for(mark, "aborting, muted")
