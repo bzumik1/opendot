@@ -1371,3 +1371,96 @@ fn a_changed_running_pair_cannot_cost_the_device_its_fallback() {
         b.runs("one", &previous);
     }
 }
+
+#[test]
+fn trial_rechecks_both_pairs_after_install_before_reboot() {
+    let b = Bench::new(&["one"]);
+    let [system, fit] = b.files("1.1").map(|p| fs::read(p).unwrap());
+    let package = b.package("1.1");
+    let answers = b.raw(&package.to_string(), Slot::B, &[&system, &fit]);
+    let record = b.record("one");
+    assert_eq!(answers, ["ready".to_string(), format!("ok {}", record.seq)]);
+    let boot = *b.status("one").seen.unwrap().running.boot_id();
+    let boots = b.boots("one");
+    let dir = fs::canonicalize(b.dir.join("one")).unwrap();
+    let snapshot = b.snapshot("one");
+    let attempt = |op: &str, build: bootctl::BuildIdentity| {
+        let mut stream = UnixStream::connect(server::socket(&dir)).unwrap();
+        writeln!(
+            stream,
+            "{op} {} b {} {} {} {}",
+            hex(&boot),
+            record.seq,
+            hex(&build.fit_sha256),
+            build.system.bytes,
+            hex(&build.system.sha256)
+        )
+        .unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(
+            next_line(&mut BufReader::new(stream)).unwrap(),
+            if op == "try" {
+                "refused trial-pair-unverified"
+            } else {
+                "refused the-slot-holds-another-build"
+            }
+        );
+        assert_eq!(b.boots("one"), boots);
+        assert!(b.trials("one").is_empty());
+        assert_eq!(b.snapshot("one"), snapshot);
+    };
+    for slot in Slot::ALL {
+        for part in Part::ALL {
+            let path = dir.join("volumes").join(part.volume(slot));
+            let original = fs::read(&path).unwrap();
+            let mut damaged = original.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            fs::write(&path, damaged).unwrap();
+            attempt("try", package.identity);
+            if slot == Slot::B {
+                attempt("try-retained", package.identity);
+            }
+            fs::write(&path, original).unwrap();
+        }
+    }
+    let mut other = package.identity;
+    other.system.sha256[31] ^= 1;
+    attempt("try", other);
+    attempt("try-retained", other);
+    let list = dir.join("approved");
+    let original = fs::read(&list).unwrap();
+    for kept in ["1.0", "1.1"] {
+        fs::write(&list, b.list(2, &[kept])).unwrap();
+        attempt("try", package.identity);
+    }
+    fs::write(&list, original).unwrap();
+    assert_eq!(b.install("one", "1.1"), None);
+    b.runs("one", "1.1");
+}
+
+#[test]
+fn explicit_rollback_can_leave_a_damaged_running_pair() {
+    let mut b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    b.power_off("one");
+    b.power_on("one");
+    b.wait("one", "normal boot", |s| {
+        s.seen.is_some_and(|seen| {
+            seen.committed
+                && seen.running.boot().reason == BootReason::Normal
+                && seen.running.boot().slot == Slot::B
+        })
+    });
+    let path = b.dir.join("one/volumes").join(Part::Fit.volume(Slot::B));
+    let mut broken = fs::read(&path).unwrap();
+    broken[0] ^= 1;
+    fs::write(&path, broken).unwrap();
+    b.fault("one", "lose-request try-retained 1");
+    assert_eq!(b.rollback("one"), None);
+    assert_eq!(
+        fs::read_to_string(b.dir.join("one/fault")).unwrap(),
+        "lose-request try-retained 0"
+    );
+    b.runs("one", "1.0");
+    assert_eq!(b.record("one").active, Slot::A);
+}

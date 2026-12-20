@@ -169,9 +169,10 @@ impl Link {
         ))
     }
 
-    pub fn try_slot(&self, order: &Order) -> Result<(), LinkError> {
+    pub fn try_slot(&self, order: &Order, rollback: bool) -> Result<(), LinkError> {
         self.call(&format!(
-            "try {} {} {} {}",
+            "{} {} {} {} {}",
+            if rollback { "try-retained" } else { "try" },
             hex(&order.from_boot),
             order.slot,
             order.seq,

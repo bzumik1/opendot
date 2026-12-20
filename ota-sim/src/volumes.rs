@@ -63,6 +63,51 @@ pub struct Update {
 }
 
 impl Volumes {
+    pub fn authorize_trial(
+        &self,
+        store: &mut bootctl::file::FileStore,
+        device: &bootctl::confirm::DeviceKey,
+        running: &bootctl::RunningSystem,
+        order: &bootctl::Order,
+        approver: &bootctl::confirm::VerifyingKey,
+        list: &Path,
+    ) -> io::Result<bootctl::TrialRequest> {
+        use bootctl::{Snapshot, txn};
+        use otactl::approved::{Approved, carried};
+
+        if device != &order.device || running.boot_id() != &order.from_boot {
+            return Err(io::Error::other("another-device-or-boot"));
+        }
+        let boot = running.boot();
+        let before = Snapshot::load(store);
+        let rec = before
+            .newest()
+            .ok_or_else(|| io::Error::other("no-record"))?;
+        if !before.consistent()
+            || rec.validate().is_err()
+            || rec.build_id[usize::from(boot.slot.index())] != running.build().system.build_id()
+        {
+            return Err(io::Error::other("trial-record-mismatch"));
+        }
+        let request = txn::authorize_trial(store, boot, order.slot, &order.build)
+            .map_err(|_| io::Error::other("trial-record-refused"))?;
+        if request.seq() != order.seq || rec.seq != order.seq {
+            return Err(io::Error::other("another-seq"));
+        }
+        let bytes = carried(list)?.ok_or_else(|| io::Error::other("missing-approval"))?;
+        let approved = Approved::open(approver, &bytes).map_err(io::Error::other)?;
+        for (slot, expected) in [(boot.slot, running.build()), (order.slot, &order.build)] {
+            let actual = self.read_back(slot)?;
+            if actual.identity != *expected || !approved.builds.holds(&actual) {
+                return Err(io::Error::other("trial-pair-unverified"));
+            }
+        }
+        if carried(list)? != Some(bytes) || Snapshot::load(store) != before {
+            return Err(io::Error::other("trial-state-changed"));
+        }
+        Ok(request)
+    }
+
     pub fn create(dir: &Path) -> io::Result<Volumes> {
         fs::create_dir(dir)?;
         let volumes = Volumes::open(dir)?;

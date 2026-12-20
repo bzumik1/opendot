@@ -54,15 +54,17 @@ The socket has mode 0600. A request is one line and the answer one line of JSON:
 | 5 | Sends the FIT and closes its side | Writes the FIT and syncs it. Data after the last byte are refused |
 | 6 | | Opens both files again and reads them in full. Takes the system that belongs to this FIT from `approved`, by the hash it has just read |
 | 7 | | `mark_installed`, then `ok SEQ` |
-| 8 | Orders the trial | |
+| 8 | Orders the trial | Immediately before an install trial, checks the boot, target and sequence, hashes both pairs again, checks them against the running and ordered identities and one signed list, then rechecks both complete records and the list. A refusal starts no trial. |
 
 A running image may have changed on storage since the device booted. The device reads both running volumes before disabling the other slot, even if the target is already disabled. An unreadable volume, a changed pair or a pair missing from the signed list yields `device_refused:running-pair-unverified`. A different approved pair also fails. The record check requires the running system's nonzero build ID. A refusal at either check leaves the target intact. When the controller receives that refusal before `ready`, it restores the previous rollback offer. A signed list already accepted in step 2 stays installed. A rollback checks the retained pair independently, so it remains possible to leave a damaged system.
+
+The simulator uses `try` for installs and `try-retained` for explicit rollbacks. The controller takes that distinction from the journal even when retrying after a lost request. The latter repeats the retained target check before setting trial state, with the same boot ID, sequence, active build ID, unchanged records and signed list. It can leave damaged running files behind. Neither operation repairs the files. A refused trial after ordering leaves the attempt open. An operator can abandon it. Both endpoints must be upgraded together. The simulator socket is trusted and the operation itself is not a signed instruction to a physical device.
 
 After the target is disabled, an interrupted transfer can leave it disabled until an explicit retry. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
 
 **A failure on another device.** A request may be queued while the same build is still working elsewhere. The controller checks the block list after observing the device and again under the journal lock before starting an install or requesting the retained pair. A blocked request ends with `build_failed` and keeps the previous slot available. If another device fails after the transfer has started, the transfer can still finish. The controller checks eligibility again at step 8 before ordering a trial. An already ordered trial runs under its existing supervision.
 
-**No repetition.** Once step 2 is written, the job never sends again. If the answer is lost, or the controller or the device dies, the job ends with `transfer_unknown`, also after a restart of the controller. No trial is ordered, even if the device did finish the install. The operator starts a new install, which begins from the start. Only messages without data (`statement`, `try`, `confirm`, `reboot`, `retained`) are still repeated; each is bound to a boot, a record or a nonce.
+**No repetition.** Once step 2 is written, the job never sends again. If the answer is lost, or the controller or the device dies, the job ends with `transfer_unknown`, also after a restart of the controller. No trial is ordered, even if the device did finish the install. The operator starts a new install, which begins from the start. Only messages without data (`statement`, `try`, `try-retained`, `confirm`, `reboot`, `retained`) are still repeated; each is bound to a boot, a record or a nonce.
 
 **Files for volumes.** Each device directory has `volumes/` with four regular files named after the volumes measured in #22:
 

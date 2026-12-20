@@ -633,7 +633,7 @@ impl Service {
         let step = match own.map(|a| a.outcome) {
             None => self.prepare(device, link, job, since)?,
             Some(Outcome::Started) => match own {
-                Some(a) => self.follow(device, link, &a.order)?,
+                Some(a) => self.follow(device, link, &a.order, job.op)?,
                 None => Step::Again,
             },
             Some(Outcome::Committed) => Step::Finish(None),
@@ -787,7 +787,7 @@ impl Service {
                 return failed(code.to_owned());
             }
         }
-        self.demand(device, link, &order);
+        self.demand(device, link, &order, job.op);
         Ok(Step::Again)
     }
 
@@ -820,8 +820,8 @@ impl Service {
         Ok(Departure::Ready(kept))
     }
 
-    fn demand(&self, device: &Device, link: &Link, order: &Order) {
-        if let Err(e) = link.try_slot(order) {
+    fn demand(&self, device: &Device, link: &Link, order: &Order, op: Op) {
+        if let Err(e) = link.try_slot(order, op == Op::Rollback) {
             self.note(device, Some(format!("trial_{}", describe(&e))));
         }
     }
@@ -847,11 +847,11 @@ impl Service {
         Ok(())
     }
 
-    fn follow(&self, device: &Device, link: &Link, order: &Order) -> Result<Step, Fatal> {
+    fn follow(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<Step, Fatal> {
         match self.receive(device, link)? {
             None => Ok(Step::Again),
             Some(Reply::NotYet) => {
-                self.demand(device, link, order);
+                self.demand(device, link, order, op);
                 Ok(Step::Again)
             }
             Some(Reply::Confirm(confirmation)) => {

@@ -154,6 +154,11 @@ fn act(device: &mut Device, line: &str, transfer: &mut Incoming) -> Result<Strin
             let seq = device.retained(&from, slot(s)?, &build(fit, bytes, sha)?)?;
             seq.to_string()
         }
+        ["try-retained", from, s, seq, fit, bytes, sha] => {
+            let from = unhex(from).ok_or(MALFORMED)?;
+            device.try_retained(&from, slot(s)?, seq.parse()?, &build(fit, bytes, sha)?)?;
+            String::new()
+        }
         ["try", from, s, seq, fit, bytes, sha] => {
             let from = unhex(from).ok_or(MALFORMED)?;
             device.try_slot(&from, slot(s)?, seq.parse()?, &build(fit, bytes, sha)?)?;

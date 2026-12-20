@@ -795,7 +795,7 @@ impl Device {
         )
     }
 
-    pub fn try_slot(
+    pub fn try_retained(
         &mut self,
         from: &BootId,
         slot: Slot,
@@ -804,11 +804,58 @@ impl Device {
     ) -> Result<(), Failure> {
         self.same_boot(from)?;
         self.settle()?;
-        let request = txn::authorize_trial(&mut self.store, &self.boot, slot, build)
-            .map_err(|e| refused(&e))?;
-        if request.seq() != seq {
+        let before = Snapshot::load(&mut self.store);
+        let record = before.newest().ok_or("no-record")?;
+        if !before.consistent()
+            || record.validate().is_err()
+            || record.seq != seq
+            || record.build_id[usize::from(self.boot.slot.index())] != self.build.system.build_id()
+        {
+            return Err("trial-record-mismatch".into());
+        }
+        let list = stored(&self.dir)?;
+        if self.retained(from, slot, build)? != seq {
             return Err("another-seq".into());
         }
+        if stored(&self.dir)? != list || Snapshot::load(&mut self.store) != before {
+            return Err("trial-state-changed".into());
+        }
+        self.set_state(uboot::state(slot, uboot::Kind::TrialRequest));
+        self.restart()
+    }
+
+    pub fn try_slot(
+        &mut self,
+        from: &BootId,
+        slot: Slot,
+        seq: u32,
+        build: &BuildIdentity,
+    ) -> Result<(), Failure> {
+        self.try_order(&bootctl::Order {
+            device: self.key.verifying_key().to_bytes(),
+            from_boot: *from,
+            slot,
+            seq,
+            build: *build,
+        })
+    }
+
+    pub fn try_order(&mut self, order: &bootctl::Order) -> Result<(), Failure> {
+        self.same_boot(&order.from_boot)?;
+        let device = self.key.verifying_key().to_bytes();
+        if order.device != device {
+            return Err("another-device".into());
+        }
+        self.settle()?;
+        let running = self.running()?;
+        let request = self.volumes.authorize_trial(
+            &mut self.store,
+            &device,
+            &running,
+            order,
+            &self.approver,
+            &self.dir.join("approved"),
+        )?;
         self.set_state(uboot::state(request.slot(), uboot::Kind::TrialRequest));
         self.restart()
     }
