@@ -117,6 +117,15 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	"$bl/src/board/opendot/cannoli/opendot_fit.c"
 "$work/test_opendot_fit"
 
+board="$bl/src/board/opendot/cannoli"
+{
+	sed -n '/^#define OD_CPLD_/p' "$board/cannoli.h"
+	sed -n '/^#define OD_LONG_PRESS_MS/p; /^static int od_volume_keys(/,/^}/p; /^enum od_key od_read_key(/,/^}/p' "$board/cannoli.c"
+} > "$work/key.inc"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$board" -I "$work" \
+	-o "$work/test_opendot_key" "$bl/tests/test_opendot_key.c" "$board/opendot_ab.c"
+"$work/test_opendot_key"
+
 step "fetch U-Boot $UBOOT_TAG"
 "$repo/tools/fetch-pinned-source.sh" "$out/sources" "$work/src/u-boot" "$uboot_git" \
 	"refs/tags/$UBOOT_TAG" "$UBOOT_COMMIT" "$UBOOT_TREE"

@@ -1332,8 +1332,11 @@ E0  el = CurrentEL; el == 3 → diagnostics only, no bootm
 E1  watchdog on (15 s, the driver's cap); fed while U-Boot works
 E2  r = NONRST_REG2; st = r[15:8]; fc = r[19:16]; log WDT_STA.
     r[3:0] (the stock reboot mode) is not an input of od_decide(): BL2 leaves 3 there on its own (E7)
-E3  VolUp = I2C4 0x08 reg 0xF0, (v & 0x0c) == 0x08, three samples 20 ms apart; an error counts as released.
-    Before any I2C4 access, the clock guard (section 3.8) must pass; otherwise VolUp counts as released.
+E3  VolUp = I2C4 0x08 reg 0xF0, (v & 0x0c) == 0x08, three samples 20 ms apart.
+    After debounce, poll every 100 ms. Only both volume keys released (mask 0x0c) before 5 s means SHORT.
+    A read error, VolDown, a chord or release first seen at or after 5 s means no key request.
+    VolUp alone still held through the deadline means LONG.
+    Before any I2C4 access, the clock guard (section 3.8) must pass; otherwise there is no key request.
     No zero-length probe is sent (section 3.10)
 E4  NONRST_REG2[3:0] = 0, never read first; done by the masked write of E8 (od_reg_compose()),
     so not at EL3 (E0) and not by ab-dryrun, which writes nothing (section 3.10)

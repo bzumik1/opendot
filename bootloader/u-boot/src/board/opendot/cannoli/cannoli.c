@@ -109,11 +109,11 @@ bool od_i2c4_clocks_on(void)
 		       OD_I2C4_SRC_HZ;
 }
 
-static bool od_volup_held(struct udevice *chip)
+static int od_volume_keys(struct udevice *chip)
 {
 	int v = dm_i2c_reg_read(chip, OD_CPLD_KEYS);
 
-	return v >= 0 && (v & OD_CPLD_KEY_MASK) == OD_CPLD_VOLUP_ONLY;
+	return v < 0 ? v : v & OD_CPLD_KEY_MASK;
 }
 
 static struct udevice *od_cpld(void)
@@ -151,16 +151,22 @@ enum od_key od_read_key(void)
 	for (i = 0; i < 3; i++) {
 		if (i)
 			mdelay(20);
-		if (!od_volup_held(chip))
+		if (od_volume_keys(chip) != OD_CPLD_VOLUP_ONLY)
 			return OD_KEY_NONE;
 	}
 
 	start = get_timer(0);
 	while (get_timer(start) < OD_LONG_PRESS_MS) {
+		int keys;
+
 		schedule();
 		mdelay(100);
-		if (!od_volup_held(chip))
+		keys = od_volume_keys(chip);
+		if (keys == OD_CPLD_VOLUP_ONLY)
+			continue;
+		if (keys == OD_CPLD_KEY_MASK && get_timer(start) < OD_LONG_PRESS_MS)
 			return OD_KEY_SHORT;
+		return OD_KEY_NONE;
 	}
 
 	return OD_KEY_LONG;
