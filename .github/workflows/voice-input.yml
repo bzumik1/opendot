@@ -144,6 +144,10 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --features simulated-voice-input
           pip install aioesphomeapi==46.35.1
+      - name: Check optional Linux ring support
+        run: |
+          cargo clippy --locked -p opendot-peripherals --features ring-write --all-targets -- -D warnings
+          cargo test --locked -p opendot-peripherals --features ring-write --lib --test ring --test cli
       - name: Exercise Improv GATT, sockets and saved profiles under QEMU
         env:
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc

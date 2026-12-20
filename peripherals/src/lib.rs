@@ -10,6 +10,8 @@ pub mod light;
 pub mod ring;
 pub mod scene;
 pub mod simulate;
+#[cfg(all(target_os = "linux", feature = "ring-write"))]
+pub mod sysfs_ring;
 pub mod thermal;
 
 pub use error::{Error, Result};

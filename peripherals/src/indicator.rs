@@ -30,6 +30,10 @@ impl fmt::Display for Change {
 }
 
 pub trait Leds {
+    fn available(&self, _baseline: ModuleState, now: ModuleState) -> bool {
+        now.dark()
+    }
+
     fn state(&self, module: &str) -> io::Result<ModuleState>;
     fn write(&mut self, module: &str, change: Change) -> io::Result<()>;
 }
@@ -150,7 +154,7 @@ impl<L: Leds> Indicator<L> {
             let state = self.state(&module.name)?;
             let ours = match held {
                 Some(held) => held.owns(&state),
-                None => taking && state.dark(),
+                None => taking && self.leds.available(module.state, state),
             };
             if !ours {
                 return Err(Error::Busy(format!("{} ({state})", module.name)));

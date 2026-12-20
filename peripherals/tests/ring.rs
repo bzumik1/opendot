@@ -507,3 +507,40 @@ fn a_failed_dark_probe_requires_a_real_retry_unless_the_module_changed_owner() {
         assert!(indicator.leds_mut().take_writes().is_empty());
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "ring-write"))]
+#[test]
+fn sysfs_requires_the_full_idle_panel_and_matching_transfer_support() {
+    use opendot_peripherals::sysfs_ring::resting;
+
+    for (sys, ring) in both() {
+        let path = |i, key| format!("class/leds/{}/{}", ring.modules[i as usize].name, key);
+        let check = || resting(&sys.tree(), ring.chip);
+        for i in 0..12 {
+            assert!(check().is_err());
+            sys.put(&path(i, "opendot_sync"), "1");
+        }
+        assert_eq!(check().unwrap(), ring);
+        for other in Chip::ALL {
+            if other != ring.chip {
+                assert!(resting(&sys.tree(), other).is_err());
+            }
+        }
+        for (attr, bad) in [
+            ("opendot_sync", "1\n"),
+            ("multi_index", "blue red green"),
+            ("multi_intensity", "1 0 0"),
+            ("brightness", "3"),
+        ] {
+            let file = path(11, attr);
+            let saved = sys.get(&file);
+            sys.put(&file, bad);
+            assert!(check().is_err(), "{attr}");
+            assert_eq!(sys.get(&file), format!("{bad}\n"));
+            sys.put(&file, saved.trim_end());
+        }
+        assert_eq!(check().unwrap(), ring);
+        sys.remove(&path(10, "brightness"));
+        assert!(check().is_err());
+    }
+}

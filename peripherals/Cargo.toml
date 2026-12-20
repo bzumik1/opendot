@@ -11,6 +11,7 @@ path = "src/improv_service.rs"
 required-features = ["improv-store"]
 
 [features]
+ring-write = []
 improv-read = ["dep:sha2"]
 improv-store = ["improv-read", "dep:ring"]
 

@@ -231,3 +231,24 @@ pub fn discover(files: &dyn Files) -> Result<Ring> {
     same_controller(files, chip, &modules)?;
     Ok(Ring { chip, modules })
 }
+
+pub fn synchronous(files: &dyn Files, ring: &Ring) -> Result<bool> {
+    let mut supported = 0;
+    for module in &ring.modules {
+        let path = format!("class/leds/{}/opendot_sync", module.name);
+        match files.read(&path) {
+            Ok(value) if value == "1\n" => supported += 1,
+            Ok(_) => return Err(Error::invalid(path, "unexpected transfer capability")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(path, e)),
+        }
+    }
+    match supported {
+        0 => Ok(false),
+        MODULES => Ok(true),
+        _ => Err(Error::invalid(
+            "opendot_sync",
+            "inconsistent ring capabilities",
+        )),
+    }
+}

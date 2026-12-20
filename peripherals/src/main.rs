@@ -2,7 +2,7 @@ mod mute_ring;
 
 use opendot_peripherals::{
     Error, Result,
-    files::{Files, Tree},
+    files::Tree,
     indicator::Indicator,
     input::{self, Action, Event, InputInfo, Polarity},
     kernel::Evdev,
@@ -95,26 +95,7 @@ fn json(text: &str) -> String {
 
 fn ring_json(files: &Tree) -> Result<String> {
     let ring = ring::discover(files)?;
-    let mut supported = 0;
-    for module in &ring.modules {
-        let path = format!("class/leds/{}/opendot_sync", module.name);
-        match files.read(&path) {
-            Ok(value) if value == "1\n" => supported += 1,
-            Ok(_) => return Err(Error::invalid(path, "unexpected transfer capability")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::Io(path, e)),
-        }
-    }
-    let synchronous = match supported {
-        0 => false,
-        ring::MODULES => true,
-        _ => {
-            return Err(Error::invalid(
-                "opendot_sync",
-                "inconsistent ring capabilities",
-            ));
-        }
-    };
+    let synchronous = ring::synchronous(files, &ring)?;
     let modules: Vec<_> = ring
         .modules
         .iter()

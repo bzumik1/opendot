@@ -30,7 +30,7 @@ sed -n '/^#define LP50XX_DEV_CFG0/,/^static int lp50xx_set_banks(/{ /^static int
 sed -n '/^#define IS31FL3246_I2C_NAME/,/^static int is31fl3246_frame_brightness_set(/{ /^static int is31fl3246_frame_brightness_set(/!p; }' "$tree/drivers/leds/leds-is31fl3246.c" >"$tree/lib/is.inc"
 mkdir -p "$tree/root/dev" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
-cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib --bin opendot-peripherals --message-format=json >"$work/peripheral-build-$$.json"
+cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --features ring-write --lib --bin opendot-peripherals --message-format=json >"$work/peripheral-build-$$.json"
 deps=$(python3 "$here/../improv-probe/libc-dir.py" <"$work/peripheral-build-$$.json")
 rm "$work/peripheral-build-$$.json"
 cp "$work/rust/$target/release/opendot-peripherals" "$tree/root/"

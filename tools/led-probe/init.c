@@ -192,12 +192,12 @@ int main(void)
 	run("/sys/class/leds/probe255", 255);
 	run("/sys/class/leds/probe31", 31);
 	transfers();
-	device = "ring";
-	test = 0;
-	run_probe("/ring");
 	device = "evdev";
 	check(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL), "mount");
 	run_probe("/keys");
+	device = "ring";
+	test = 0;
+	run_probe("/ring");
 	device = "tsl2540";
 	run_probe("/registers");
 	device = "mt8519";

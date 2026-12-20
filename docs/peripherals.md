@@ -1,6 +1,6 @@
 # LED ring, buttons, light sensor and temperature
 
-The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command. Linux builds use `libc` for platform flags. The agent enables `improv-read` for profile validation using `sha2`. The separate `improv-store` feature adds `ring` for WPA2 profile storage. **It contains no code that writes to the hardware**: sysfs and evdev are opened read-only, and the ring states go to a simulation. The agent read CPU temperature and both light channels in a [temporary Echo trial](home-assistant.md#live-readings-on-the-former-usb-bench). The agent uses simulated buttons and LEDs in [voice-peripherals.md](voice-peripherals.md).
+The crate `peripherals/` is the Rust side of the "LED ring" and "Buttons, light sensor, thermal" steps of #21. It is a library for the agent and a small diagnostic command. Linux builds use `libc` for platform flags. The agent enables `improv-read` for profile validation using `sha2`. The separate `improv-store` feature adds `ring` for WPA2 profile storage. The diagnostic command reads sysfs and evdev and routes ring scenes to a simulation. The optional Linux library feature `ring-write` adds a sysfs writer. The shipping agent does not enable it. The agent read CPU temperature and both light channels in a [temporary Echo trial](home-assistant.md#live-readings-on-the-former-usb-bench). The agent uses simulated buttons and LEDs in [voice-peripherals.md](voice-peripherals.md).
 
 ```sh
 opendot-peripherals inventory
@@ -118,9 +118,17 @@ Nothing is found by its number, which depends on the probe order.
 - `opendot-agent serve --sensors` sends `thermal::read` and `light::read` to Home Assistant ([home-assistant.md](home-assistant.md#sensors)).
 - `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
 - `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
-- `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The only `Leds` in the crate is `simulate::SimulatedLeds`.
+- `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The simulated agent uses `simulate::SimulatedLeds`. The optional Linux adapter keeps its raw writes private.
 - `Voice::from_phase` takes the phase names of the voice satellite (`Status::phase`, [voice-satellite.md](voice-satellite.md)) and whether the audio of the run is not yet, being or no longer captured. An unknown name gives `None`.
 - `Volume::after` gives the new volume for a button event, in steps of 5 %. Nothing sets a real volume.
+
+### Optional Linux ring writer
+
+With `ring-write`, [PanelRing](../peripherals/src/sysfs_ring.rs) opens only the system LED class under `/sys`. The caller supplies the expected controller and a nonzero intensity ceiling. No physical ceiling has been approved. The caller must independently verify the board, current limits, mute polarity and exclusive use before enabling a physical panel.
+
+Opening checks all twelve modules, the common parent and driver, the exact channel layout and resting values above, and all twelve `opendot_sync` markers. It opens both attributes per module without creating files or following final symlinks, checks the sysfs filesystem type, takes advisory locks, repeats discovery and checks device and inode numbers. Opening sends no LED requests. Subsequent transfers use the original descriptors. A short write fails without sending a suffix. Every new claim requires the original resting state, including the values of inactive channels. A non-cooperating writer can still race an operation.
+
+Use `show` for scenes and `refresh` to repeat transfers while held. Both `probe` and `refresh` can write to the ring. Check `release` and retry on error. Dropping the owner makes one final attempt and cannot report failure. Abrupt termination can leave lights on. Neither the ceiling nor a successful write confirms electrical safety or emitted light.
 
 ### What the ring shows
 
@@ -193,6 +201,8 @@ The LP5036 test checks 96 register writes across all 12 module addresses at brig
 The guest also runs the LP5036 and IS31FL3246 write callbacks from the patched sources with Linux regmap and a synthetic bus. It uses hardware module 3, the first logical module in the Cannoli DTS. Four requests per chip cover setting and clearing colour and brightness. Each request fails at every transfer in turn before a successful retry. The bus checks register order and bytes, including the IS31FL3246 update command. All 16 LP5036 and 12 IS31FL3246 errors must reach PID 1. An uncached IS31FL3246 brightness read fails once and recovers. A kernel that hid the read error failed this check. The guest supplies the device structures and synchronous flag directly. It does not test device discovery, chip initialization, physical I²C or emitted light.
 
 [The ring test](../tools/led-probe/ring.rs) links the same Rust `Indicator` used by the agent. Its test adapter writes only to synthetic `lab-*` LEDs in this guest. Each of the 24 callbacks keeps an independent record of the last successful transfer. The test lights the full ring in the waiting colour, selects each module in turn and fails its first three attempts to clear. After each failure the sysfs cache must indicate darkness while the callback still reports the lit state. The other eleven modules must have returned to their original values. The fourth release must restore both attributes and another release must produce no more transfers. A separate write from outside the indicator must survive release and prevent a new claim. This checks the caller and the Linux LED class together. The simulated callbacks do not measure light or model a partial I²C transfer.
+
+In a second phase the same guest runs `PanelRing` against the unprefixed synthetic platform panel after the input tests. Each controller passed in its own boot. The test verifies read-only admission, contention on the last attribute, a second owner, a dark foreign state, a lit foreign state, cyan at a synthetic ceiling of 20, refresh, mute and unknown-state release, 36 failed transfers per controller, reopening and release on drop. These are Linux LED class tests with synthetic callbacks. The ceiling of 20 is only a test value.
 
 On 2026-12-20 both simulated rings recovered from 36 failed transfers each. In a separate boot, linking the guest with `opendot-peripherals` from `b36ac99` failed the assertion that release must still report an error during the injected failures.
 
