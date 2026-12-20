@@ -292,7 +292,9 @@ fn drain(dev: &mut impl EventDevice, close: &mut impl FnMut()) -> Drained {
     let mut buf = [0u8; EVENTS_PER_READ * EVENT_BYTES];
     let mut interruptions = 0;
     while out.events.len() < MAX_EVENTS_PER_POLL {
-        let n = match dev.read_events(&mut buf) {
+        let remaining = MAX_EVENTS_PER_POLL - out.events.len();
+        let buf = &mut buf[..remaining.min(EVENTS_PER_READ) * EVENT_BYTES];
+        let n = match dev.read_events(buf) {
             Ok(0) => {
                 out.doubt = Some(Status::ReadFailed(io::ErrorKind::UnexpectedEof));
                 out.gone = true;

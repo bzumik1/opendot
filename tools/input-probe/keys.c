@@ -20,6 +20,7 @@ static int key_lab_register_input(void)
 	if (!key_lab_input)
 		return -ENOMEM;
 
+	key_lab_input->dev.parent = key_lab_root;
 	key_lab_input->name = "gpio-keys";
 	key_lab_input->phys = "gpio-keys/input0";
 	key_lab_input->id.bustype = BUS_HOST;

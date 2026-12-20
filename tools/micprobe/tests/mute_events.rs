@@ -64,6 +64,8 @@ struct Kernel {
     interrupts: usize,
     reads: usize,
     endless: bool,
+    flood_events: usize,
+    first_read: Option<usize>,
     press_after_state: Option<u64>,
 }
 
@@ -162,8 +164,10 @@ impl EventDevice for Device {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         if k.endless {
-            let n = buf.len() / EVENT_BYTES * EVENT_BYTES;
-            for c in buf.as_chunks_mut::<EVENT_BYTES>().0 {
+            let count = (buf.len() / EVENT_BYTES).min(k.first_read.take().unwrap_or(usize::MAX));
+            k.flood_events += count;
+            let n = count * EVENT_BYTES;
+            for c in buf[..n].as_chunks_mut::<EVENT_BYTES>().0 {
                 c.copy_from_slice(&event(START, 0, 0, 0).encode());
             }
             return Ok(n);
@@ -504,6 +508,24 @@ fn a_flood_is_bounded_and_unknown() {
     b.kernel.borrow_mut().endless = false;
     assert_eq!(kinds(&b.poll()), [Unmuted]);
     const { assert!(MAX_EVENTS_PER_POLL >= 2 * CLIENT_EVENTS) };
+}
+
+#[test]
+fn a_short_first_read_does_not_extend_the_flood_budget() {
+    for first in 1..=64 {
+        let mut b = Bench::ready();
+        {
+            let mut k = b.kernel.borrow_mut();
+            k.endless = true;
+            k.first_read = Some(first);
+        }
+        let mut closed = false;
+        let now = b.now + MS;
+        let p = b.sensor.poll_guarded(|| now, || closed = true);
+        assert!(closed);
+        assert_eq!((kinds(&p), p.status), (vec![Unknown], Status::EventFlood));
+        assert_eq!(b.kernel.borrow().flood_events, MAX_EVENTS_PER_POLL);
+    }
 }
 
 #[test]

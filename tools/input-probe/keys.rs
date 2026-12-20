@@ -1,7 +1,22 @@
+mod edges;
+#[path = "../../voice-input/src/input.rs"]
+pub mod input;
+#[path = "../../voice-input/src/period.rs"]
+pub mod period;
+#[path = "../../voice-input/src/simulation.rs"]
+pub mod simulation;
+#[path = "../../voice-input/src/tap.rs"]
+pub mod tap;
+mod voice;
+pub use input::{Captured, Input, SimulatedSwitch, State};
+pub use micprobe::mute_sensor::Polarity;
+pub use tap::Tap;
+pub type Clock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
 use opendot_peripherals::{
     Error,
     files::Tree,
-    input::{self, Action, Button, Event, Inputs, Polarity},
+    input::{self as buttons, Action, Button, Event, Inputs, Polarity as PanelPolarity},
     kernel::Evdev,
     scene::Mute,
 };
@@ -19,12 +34,15 @@ fn events(client: &mut Inputs<Evdev>, expected: &[Event]) {
 
 fn main() {
     let sys = Tree::new("/sys");
-    let info = input::discover(&sys).unwrap();
+    let info = buttons::discover(&sys).unwrap();
+    let node = fs::canonicalize(Path::new("/sys/class/input").join(&info.event)).unwrap();
+    assert!(node.starts_with("/sys/devices/key-lab"));
     let path = Path::new("/dev/input").join(&info.event);
+    edges::run(&path);
     let open = |polarity| Inputs::new(Evdev::open(&path).unwrap(), &info, polarity).unwrap();
-    let mut panel = open(Polarity::SetIsMuted);
-    let mut gate = open(Polarity::SetIsMuted);
-    let mut unknown = open(Polarity::Unverified);
+    let mut panel = open(PanelPolarity::SetIsMuted);
+    let mut gate = open(PanelPolarity::SetIsMuted);
+    let mut unknown = open(PanelPolarity::Unverified);
     for reader in [&panel, &gate] {
         assert_eq!(reader.mute(), Mute::Off);
     }
@@ -59,7 +77,7 @@ fn main() {
         events(reader, &[pressed]);
         assert!(reader.held(Button::Action));
     }
-    send("remove");
+    voice::run(&path);
     for reader in [&mut panel, &mut gate, &mut unknown] {
         assert!(reader.device().wait(Duration::from_secs(1)).unwrap());
         assert!(matches!(reader.read(), Err(Error::Io(_, ref e)) if e.raw_os_error() == Some(19)));
@@ -67,6 +85,6 @@ fn main() {
         assert!(!reader.held(Button::Action));
         assert!(matches!(reader.read(), Err(Error::Closed)));
     }
-    assert!(matches!(input::discover(&sys), Err(Error::Absent(_))));
+    assert!(matches!(buttons::discover(&sys), Err(Error::Absent(_))));
     println!("INPUT-PASS clients=3 overflow=2 removed=3");
 }

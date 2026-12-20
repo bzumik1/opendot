@@ -27,8 +27,10 @@ sed -n '/^#define IS31FL3246_I2C_NAME/,/^static int is31fl3246_frame_brightness_
 mkdir -p "$tree/root/dev" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
 cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib
+cargo build --locked --target "$target" --target-dir "$work/rust" --release --manifest-path "$here/../micprobe/Cargo.toml" --lib
 for probe in led-probe/ring input-probe/keys; do
-	rustc --edition 2024 --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
+	rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
+		--extern micprobe="$work/rust/$target/release/libmicprobe.rlib" \
 		--extern opendot_peripherals="$work/rust/$target/release/libopendot_peripherals.rlib" \
 		"$here/../$probe.rs" -o "$tree/root/${probe##*/}"
 done
@@ -70,3 +72,5 @@ for chip in lp5036 is31fl3246; do
 	test "$(grep -cx "LED-RING chip=$chip modules=12 errors=36 recovered=12 foreign=1" "$work/log")" = 1
 done
 test "$(grep -cx 'INPUT-PASS clients=3 overflow=2 removed=3' "$work/log")" = 1
+test "$(grep -cx 'INPUT-VOICE streaming=2 lost=1 recovered=1 removed=1' "$work/log")" = 1
+test "$(grep -cx 'INPUT-EDGES short=1 lost=1 unverified=1' "$work/log")" = 1

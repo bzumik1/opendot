@@ -239,7 +239,7 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 ### Reading the events (`mute_events.rs`)
 
-`MuteEvents` is the optional second source, for Linux on x86_64 and aarch64. It joins the event queue of the same input with the state, and returns timed readings for the same gate. Nothing starts it: the only caller is `micprobe mute --source events`, and the default stays `poll`.
+`MuteEvents` is the optional second source, for Linux on x86_64 and aarch64. It joins the event queue of the same input with the state, and returns timed readings for the same gate. The diagnostic command selects it with `micprobe mute --source events`. The default remains `poll`. The voice input and `HardwareSwitch` also use its guarded poll.
 
 **Two descriptors.** `evdev::EvdevPairOpener` opens the path twice, read-only and non-blocking, the event descriptor first, and refuses the pair if the two are not the same device node, or if their names, physical paths and IDs differ. One descriptor is not enough: `EVIOCGSW` removes the queued switch events of the client that asks (`evdev_handle_get_val` in Linux 6.12), so a state query would delete the very press it should confirm; a test shows that. The event descriptor is set to `CLOCK_MONOTONIC` with `EVIOCSCLOCKID`, the clock of the anchors; if that fails, the input is refused. The readings' *T* comes from the same `CLOCK_MONOTONIC`, so edges, readings and anchors share one clock.
 
@@ -256,13 +256,15 @@ The gate then treats these as any other reading: age, anchor, 100 ms freshness a
 |---|---|
 | the first poll after every open, since events before it are not known | `verifying` |
 | `SYN_DROPPED`: the kernel's queue for this client overflowed | `events-lost` |
-| more than 1024 events in one poll | `event-flood` |
+| the poll reaches 1024 events before the queue is known to be empty | `event-flood` |
 | a read that ends inside an event (device dropped) or inside a packet | `partial-read` |
 | the same edge twice, or a value other than 0 and 1 | `bad-sequence` |
 | an edge from the future, before the previous edge, or from before the previous poll; a clock that runs backwards | `bad-timestamp` |
 | the cached state disagrees with the last edge (this finds an event lost between the kernel and the reader, not one the kernel never made) | `state-mismatch` |
 | the read fails or ends, for example `ENODEV` after an unplug; `EVIOCGSW` fails (device dropped) | `read-failed:<kind>`, `query-failed:<kind>`, `short-bitmap` |
 | open, capability check, identity or clock fails | as in the table above, `clock-failed:<kind>` |
+
+The reader requests at most 64 events at a time and limits the final read to the remaining budget. A short first read can otherwise push the total above 1024. The flood test exercises all first read sizes from 1 to 64.
 
 After any of them the source forgets what it knew. The next poll must be clean, after a reopen the one after the `verifying` poll, and the gate then waits its full 250 ms.
 
@@ -282,7 +284,7 @@ Other limits:
 - **Clock drift** within 500 ppm is covered: the latency is counted for a fast clock and a reading's place is widened by the same rate. Drift up to 480 ppm leaked nothing at the full 250 ms, and at 500 ppm and beyond the gate never opened. A rate that changes after the qualification is the exception described under [Time](#time-readings-against-the-audio).
 - **The time line.** An anchor earlier than the truth by more than its `uncertainty_ns` leaks the difference. The gate cannot detect a constant error of that kind.
 - **Events the reader lost.** After an overflow or an unplug the edges themselves are gone. The gate closes when the loss is seen and discards the retention, but what was released before that stays released. The kernel also shows `SYN_DROPPED` only with the next complete packet.
-- **The hardware.** The source has never read a real evdev device: this machine has no `/dev/input`. The kernel's behaviour is read from its source and imitated in the tests. The polarity is unverified, so on a device the source gives `Unknown` only.
+- **The hardware.** The [ARM64 guest](voice-input.md#losing-a-linux-input-queue-during-generated-speech) uses real Linux evdev queues with a synthetic switch. Echo polarity remains unverified. A cached reading cannot confirm physical mute.
 
 ### Diagnostic without audio
 

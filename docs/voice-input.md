@@ -300,6 +300,18 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent sim
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent simulated-ul9
 ```
 
+## Losing a Linux input queue during generated speech
+
+The [ARM64 Linux guest](amp-probe.md#arm64-workqueue-test) runs [a separate test executable](../tools/input-probe/keys.rs) with the input, period, simulation and tap modules compiled from this tree. Only this executable supplies a local switch adapter for the synthetic input under `/sys/devices/key-lab`. The agent cannot select this adapter. The test uses Linux evdev, including the two file descriptors used by `MuteEvents`. The UL9 periods and their clock are generated. No ALSA device is opened and no hardware reading is produced.
+
+The [edge test](../tools/input-probe/edges.rs) checks two independent pairs of descriptors against the guest monotonic clock. A short press between polls must preserve both edges and revoke access even when the cached switch is already open. After overflow both edges disappear and loss must still revoke access. A reader with unverified polarity must return only unknown readings.
+
+The [stream test](../tools/input-probe/voice.rs) delivers interleaved six-channel S32_LE periods of 960 frames. It reads nonzero 16 kHz audio, leaves a known number of samples in the session queue and sends a mute pulse followed by enough button events to overflow the kernel queue. The cached switch has already returned to open. The next period must report `EventsLost`, skip the listener callback and discard every queued sample before the second event read. After at least 250 ms of generated time a fresh session can deliver audio. The old session must remain lost. Unregistering the device during the fresh session must discard all queued samples before the first event read following the failed state query. A failed reopen keeps the tap closed.
+
+On 2026-12-20 the Linux 6.12.120 guest passed both checks. In a separate build, querying the cached state on the event descriptor erased the pulse and failed the edge check. A build that omitted immediate queue closure in the input callback failed before the second event read.
+
+This verifies revocation at the tap. It does not measure real switch latency, prove the wiring or retract a sample already read by a network client.
+
 ## Reading one UL9 period
 
 `voice_input::capture::Reader` owns one configured PCM backend and its pointer history. The caller supplies the negotiated period and buffer sizes in frames. A period must fit in the buffer and contain 1 to 4800 frames. Each destination must have exactly 24 bytes per frame. The adapter checks these sizes before waiting. The backend must enforce the six-channel interleaved S32_LE format at 96 kHz.
