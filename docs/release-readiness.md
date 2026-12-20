@@ -32,6 +32,10 @@ This page tracks the evidence behind the 21 open items of the [production checkl
   - **R2 ×3, no confirmation.** After `reboot try-a` with no confirmation (in run 3 only a key the board rejects, refused 6 times), the supervisor logged `trial not confirmed by 300 s, not feeding` each time, and the unit fell back to slot B (`b trial-failed trial=0 fc=0 seq=4`). 3 of 3.
   - **Network loss.** A simulated outage (the network pointed at a missing SSID for 900 s) left Wi-Fi scanning without recovering. After 3600 s of loss the supervisor made one orderly restart, and SSH worked on the next boot ([record](wifi-recovery.md#netlost-the-watchdogs-last-resort)). A real access-point outage was not tested, and the failure of Wi-Fi to return is unexplained.
   - Offline: [recovery supervisor tests](wifi-recovery.md#verification).
+  - **Simulated at `f2e31cb`: health guest.** The ARM64 [health guest](bootctl.md#device-health-before-a-write) passed 32 cases: 12 trials (six per slot) and 5 manual recoveries. On both slots, a trial with no reach was refused a commit at the 300 s deadline, with zero writes to the synthetic NAND. A trial that did reach by pipe refused a stale proof, withheld the signature after a lost acknowledgement and confirmed on the retry, with no write before the commit.
+  - **Simulated at `f2e31cb`: Home Assistant Core.** Two interrupted confirmation trials, one per slot, were seen from Core as `undecided` before `committed` ([Core observation](bootctl.md#observing-an-interrupted-arm64-commit-from-core)). The same Core run passed 80 checks: 13 fresh challenges gave 11 signed answers and two expected refusals.
+  - **Offline at `f2e31cb`: [supervisor tests](../bootctl/tests/supervisor.rs).** A committed boot that stays offline does not repeat the outage reboot (simulated samples through 24 h). A restored network starts a fresh hour on the next loss. A refused restart waits another hour while the watchdog keeps being fed. These use a simulated clock, and all 31 supervisor tests passed in the host baseline run.
+  - **Scope of these runs.** They used synthetic NAND, placeholder boot identities (fixed test values for the slot, FIT hash and system hash) and a loopback-only guest, with a cached lab kernel and cached lab tooling. They do not show an OTA of a real image, and no hardware was involved. All six ignored health tests were exercised, but not as six independent passes: five run directly in the guest, and `writer::interrupted_writer` runs inside `interrupted_trial`, which kills it on purpose between the two record copies, so it has no pass line of its own.
 - **Missing.** A hardware record of remote confirmation in the shipped image, and of repeated router loss without a restart loop. A persistent confirmation: the current supervisor also needs a commit acknowledgement by the 900-second boot deadline, and the commit transaction was tested only on synthetic NAND with simulated reset state, with no updater installed on the read-only image ([how a boot can fail](recovery-limits.md#how-a-boot-can-fail), points 4 and 5). The reviewed bench trial that [wifi-recovery.md](wifi-recovery.md#verification) describes has no recorded result. None of this ran on `echo1`.
 
 ### 2. Real watchdog fallback
@@ -66,7 +70,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 7. Home Assistant OTA: inactive-slot confirmation and rollback
 
-- **Evidence.** Simulated: the controller [requires `--simulation`](ota-home-assistant.md) and cannot install on an Echo. Home Assistant Core drove synthetic NAND in QEMU ([ota-rounds.md](ota-rounds.md#home-assistant-controlling-the-ubi-guest)).
+- **Evidence.** Simulated: the controller [requires `--simulation`](ota-home-assistant.md) and cannot install on an Echo. Home Assistant Core drove synthetic NAND in QEMU ([ota-rounds.md](ota-rounds.md#home-assistant-controlling-the-ubi-guest)). At `f2e31cb`, Core also observed two interrupted confirmation trials with placeholder boot identities ([item 1](#1-remote-trial-confirmation-no-loops-on-router-loss)). That run observes a commit. It does not install or roll back a real image.
 - **Missing.** An update into the inactive slot of a real unit, confirmed and rolled back from Home Assistant. U-Boot's FIT hash property is merged but not deployed on any device, so no real trial can be confirmed ([limitations](ota-home-assistant.md#remaining-limitations)).
 
 ### 8. Safe U-Boot updates
@@ -116,7 +120,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 17. 200 interrupted commits with no unbootable result
 
-- **Evidence.** Physical: none. Simulated cuts [count toward none of the 200](bootctl.md#simulation-is-not-a-power-cut-test), including the [resets during signed commits](ota-rounds.md#resets-during-signed-commits).
+- **Evidence.** Physical: none. Simulated cuts [count toward none of the 200](bootctl.md#simulation-is-not-a-power-cut-test), including the [resets during signed commits](ota-rounds.md#resets-during-signed-commits) and the writer that the `f2e31cb` health guest kills between the two record copies.
 - **Missing.** 200 physical power cuts during commit with zero unbootable outcomes. On hold without recovery.
 
 ### 18. 50 alternating updates with Home Assistant rollback
