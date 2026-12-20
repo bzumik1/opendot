@@ -377,7 +377,7 @@ use MuteReading::{Muted, Unknown, Unmuted};
 
 #[test]
 fn the_pair_refuses_a_held_or_unreadable_mute_key() {
-    for (key, bytes) in [(Some(113), 16), (None, 14), (None, 0)] {
+    for (key, bytes) in [(Some(113), 16), (None, 14), (None, 17), (None, 0)] {
         let sim = Sim::new(CLEAN);
         sim.edit().key = key;
         sim.edit().key_bytes = bytes;
@@ -517,6 +517,7 @@ fn overflow_checks_the_mute_key_on_the_state_descriptor_before_recovery() {
     for (key, bytes, blocked) in [
         (Some(113), 16, true),
         (None, 14, true),
+        (None, 17, true),
         (Some(115), 15, false),
     ] {
         let sim = Sim::new(CLEAN);

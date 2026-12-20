@@ -49,7 +49,7 @@ struct FakeOpener(Rc<RefCell<World>>);
 fn copy(src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len().min(dst.len());
     dst[..n].copy_from_slice(&src[..n]);
-    n
+    src.len()
 }
 
 impl SwitchDevice for FakeDevice {
@@ -148,6 +148,27 @@ fn input_without_switch_events_or_mute_switch_is_refused() {
     short.codes = vec![0xff];
     let (_, mut s) = sensor(short, Polarity::SetMeansMuted);
     assert_eq!(s.read().status, Status::NoMuteSwitch);
+}
+
+#[test]
+fn excessive_bitmap_lengths_never_authorize_unmuted() {
+    for index in 0..3 {
+        let mut world = World::mute_capable();
+        let reply = match index {
+            0 => &mut world.types,
+            1 => &mut world.codes,
+            _ => &mut world.state,
+        };
+        reply.resize(micprobe::mute_sensor::BITMAP_BYTES + 1, 0);
+        let (_, mut s) = sensor(world, Polarity::SetMeansMuted);
+        let r = s.read();
+        let expected = if index == 2 {
+            Status::QueryFailed(io::ErrorKind::InvalidData)
+        } else {
+            Status::CapabilityFailed(io::ErrorKind::InvalidData)
+        };
+        assert_eq!((r.reading, r.status), (MuteReading::Unknown, expected));
+    }
 }
 
 #[test]

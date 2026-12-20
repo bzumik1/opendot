@@ -173,14 +173,20 @@ pub(crate) fn verify_mute_switch(dev: &mut impl SwitchDevice) -> Result<(), Stat
     let n = dev
         .event_types(&mut buf)
         .map_err(|e| Status::CapabilityFailed(e.kind()))?;
-    if bit(&buf[..n.min(BITMAP_BYTES)], EV_SW) != Some(true) {
+    let answer = buf
+        .get(..n)
+        .ok_or(Status::CapabilityFailed(io::ErrorKind::InvalidData))?;
+    if bit(answer, EV_SW) != Some(true) {
         return Err(Status::NoSwitchEvents);
     }
     let mut buf = [0u8; BITMAP_BYTES];
     let n = dev
         .switch_codes(&mut buf)
         .map_err(|e| Status::CapabilityFailed(e.kind()))?;
-    if bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE) != Some(true) {
+    let answer = buf
+        .get(..n)
+        .ok_or(Status::CapabilityFailed(io::ErrorKind::InvalidData))?;
+    if bit(answer, SW_MUTE_DEVICE) != Some(true) {
         return Err(Status::NoMuteSwitch);
     }
     Ok(())
@@ -191,7 +197,10 @@ pub(crate) fn query_mute_switch(dev: &mut impl SwitchDevice) -> Result<bool, Sta
     let n = dev
         .cached_switch_state(&mut buf)
         .map_err(|e| Status::QueryFailed(e.kind()))?;
-    bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE).ok_or(Status::ShortBitmap)
+    let answer = buf
+        .get(..n)
+        .ok_or(Status::QueryFailed(io::ErrorKind::InvalidData))?;
+    bit(answer, SW_MUTE_DEVICE).ok_or(Status::ShortBitmap)
 }
 
 pub(crate) fn same_input(

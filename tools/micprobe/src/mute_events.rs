@@ -368,7 +368,12 @@ fn drain(dev: &mut impl EventDevice, close: &mut impl FnMut()) -> Drained {
                 out.gone = true;
                 return out;
             }
-            Ok(n) => n.min(buf.len()),
+            Ok(n) if n > buf.len() => {
+                out.doubt = Some(Status::ReadFailed(io::ErrorKind::InvalidData));
+                out.gone = true;
+                return out;
+            }
+            Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let whole = out
                     .events

@@ -52,7 +52,11 @@ impl<S: Syscalls> Evdev<S> {
     }
 
     fn query(&mut self, request: u64, buf: &mut [u8]) -> io::Result<usize> {
-        Ok(self.sys.ioctl(&self.fd, request, buf)?.min(buf.len()))
+        let n = self.sys.ioctl(&self.fd, request, buf)?;
+        if n > buf.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(n)
     }
 
     fn text(&mut self, request: u64) -> io::Result<String> {

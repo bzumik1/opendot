@@ -275,6 +275,8 @@ The gate then treats these as any other reading: age, anchor, 100 ms freshness a
 | the read fails or ends, for example `ENODEV` after an unplug; `EVIOCGSW` fails (device dropped) | `read-failed:<kind>`, `query-failed:<kind>`, `short-bitmap` |
 | open, capability check, identity or clock fails | as in the table above, `clock-failed:<kind>` |
 
+The reader rejects a returned byte count larger than the supplied buffer. This applies to evdev queries, switch bitmaps and event reads. A malformed event read closes the descriptor pair and requires fresh verification. An invalid key snapshot during overflow recovery keeps the sequence unreliable across reopens. Tests inject these impossible counts at the device interface. No such response has been observed on the Echo.
+
 The reader requests at most 64 events at a time and limits the final read to the remaining budget. A short first read can otherwise push the total above 1024. The flood test exercises all first read sizes from 1 to 64.
 
 For recoverable faults the next poll must be clean. After reopening, a clean poll must follow the `verifying` poll. The gate then waits its full 250 ms. A failed key sequence remains latched across descriptor reopens.

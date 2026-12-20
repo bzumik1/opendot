@@ -63,10 +63,13 @@ struct Kernel {
     tail: Option<Vec<u8>>,
     interrupts: usize,
     reads: usize,
+    oversized: bool,
     endless: bool,
     flood_events: usize,
     first_read: Option<usize>,
     press_after_state: Option<u64>,
+    mute_key_held: bool,
+    mute_key_unreadable: bool,
 }
 
 fn event(t: u64, kind: u16, code: u16, value: i32) -> InputEvent {
@@ -148,6 +151,10 @@ impl SwitchDevice for Device {
 
 impl EventDevice for Device {
     fn require_released_mute_key(&mut self) -> io::Result<()> {
+        let k = self.0.borrow();
+        if k.mute_key_held || k.mute_key_unreadable {
+            return Err(io::Error::other("mute key is held or unavailable"));
+        }
         Ok(())
     }
     fn use_monotonic_clock(&mut self) -> io::Result<()> {
@@ -165,6 +172,9 @@ impl EventDevice for Device {
         if k.interrupts > 0 {
             k.interrupts -= 1;
             return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if std::mem::take(&mut k.oversized) {
+            return Ok(buf.len() + 1);
         }
         if k.endless {
             let count = (buf.len() / EVENT_BYTES).min(k.first_read.take().unwrap_or(usize::MAX));
@@ -367,6 +377,12 @@ type Fault = (&'static str, fn(&mut Bench), Status, bool);
 
 fn faults() -> Vec<Fault> {
     vec![
+        (
+            "oversized event read",
+            |b| b.kernel.borrow_mut().oversized = true,
+            Status::ReadFailed(io::ErrorKind::InvalidData),
+            true,
+        ),
         (
             "queue overflow",
             |b| {
@@ -1221,4 +1237,60 @@ fn a_complete_mute_cycle_in_one_read_still_needs_a_clean_poll() {
     assert_eq!(p.status, Status::Changed);
     assert_eq!(kinds(&p), [Muted, Unknown]);
     assert_eq!(kinds(&b.poll()), [Unmuted]);
+}
+
+fn overflow(b: &mut Bench) {
+    for i in 0..80 {
+        b.kernel
+            .borrow_mut()
+            .packet(b.at(3) + i * 1_000, 1, 138, (i % 2) as i32);
+    }
+    assert!(
+        b.kernel
+            .borrow()
+            .client
+            .queue
+            .iter()
+            .all(|e| (e.kind, e.code) != (1, 113))
+    );
+    let p = b.poll();
+    assert!(p.edges.is_empty());
+    assert_eq!((kinds(&p), p.status), (vec![Unknown], Status::EventsLost));
+}
+
+#[test]
+fn an_overflow_hiding_a_held_mute_key_is_permanently_unknown() {
+    for unreadable in [false, true] {
+        let mut b = Bench::ready();
+        if unreadable {
+            b.kernel.borrow_mut().mute_key_unreadable = true;
+        } else {
+            let mut k = b.kernel.borrow_mut();
+            k.packet(b.at(1), 1, 113, 1);
+            k.mute_key_held = true;
+        }
+        overflow(&mut b);
+        b.kernel.borrow_mut().mute_key_held = false;
+        b.kernel.borrow_mut().mute_key_unreadable = false;
+        for _ in 0..4 {
+            let p = b.poll();
+            assert_eq!((kinds(&p), p.status), (vec![Unknown], Status::BadSequence));
+        }
+        assert_eq!(b.sensor.opens(), 1);
+        b.kernel.borrow_mut().gone = true;
+        assert!(matches!(b.poll().status, Status::QueryFailed(_)));
+        assert_eq!(b.poll().status, Status::Verifying);
+        assert_eq!(b.sensor.opens(), 2);
+        let p = b.poll();
+        assert_eq!((kinds(&p), p.status), (vec![Unknown], Status::BadSequence));
+    }
+}
+
+#[test]
+fn an_overflow_with_a_released_mute_key_recovers() {
+    let mut b = Bench::ready();
+    overflow(&mut b);
+    let p = b.poll();
+    assert_eq!((kinds(&p), p.status), (vec![Unmuted], Status::Ok));
+    assert_eq!(b.sensor.opens(), 1);
 }
