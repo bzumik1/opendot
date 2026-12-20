@@ -4,6 +4,7 @@ on:
   push:
     paths: &paths
       - "voice-input/**"
+      - "buildroot/board/cannoli/echo64/patches/mt8519-612/sound/**"
       - "wake-word/**"
       - "agent/**"
       - "peripherals/**"

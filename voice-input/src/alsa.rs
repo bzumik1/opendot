@@ -2,6 +2,8 @@ mod identity;
 #[cfg(opendot_ul9)]
 pub mod live;
 mod params;
+#[cfg(opendot_ul9)]
+mod routes;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,7 @@ const NO_CONVERSIONS: c_int = 0x70000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {
     NotHardware,
+    Routing,
     Card,
     Device,
     Backend(Fault),
@@ -156,8 +159,16 @@ impl Stream {
         Self::start(&identity::LOOPBACK)
     }
 
+    #[cfg(any(test, opendot_aloop))]
     fn start(target: &identity::Target) -> Result<Self, OpenError> {
-        target.check_control()?;
+        Self::start_checked(target, |_| Ok(()))
+    }
+
+    fn start_checked(
+        target: &identity::Target,
+        verify: impl Fn(*mut c_void) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        target.check_control(&verify)?;
         let mut handle = ptr::null_mut();
         check(unsafe {
             snd_pcm_open(
@@ -177,7 +188,7 @@ impl Stream {
         target.check_pcm(&pcm)?;
         unsafe { params::configure(handle) }?;
         let monitor = status::Monitor::new()?;
-        target.check_control()?;
+        target.check_control(&verify)?;
         target.check_pcm(&pcm)?;
         let reader = Reader::new(
             Backend {
@@ -227,7 +238,7 @@ impl Stream {
 }
 
 pub fn verify_ul9_control() -> Result<(), OpenError> {
-    identity::UL9.check_control()
+    identity::UL9.check_control(|_| Ok(()))
 }
 
 pub fn monotonic_ns() -> Result<u64, Fault> {

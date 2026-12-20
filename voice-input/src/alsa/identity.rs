@@ -134,7 +134,10 @@ impl Target {
         }
     }
 
-    pub(super) fn check_control(&self) -> Result<(), OpenError> {
+    pub(super) fn check_control(
+        &self,
+        verify: impl FnOnce(*mut c_void) -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
         let mut raw = std::ptr::null_mut();
         unsafe {
             check(snd_ctl_open(&raw mut raw, c"hw:0".as_ptr(), 0))?;
@@ -165,6 +168,7 @@ impl Target {
             snd_pcm_info_set_stream(info.raw, CAPTURE);
             check(snd_ctl_pcm_info(raw, info.raw))?;
             self.verify(&info)?;
+            verify(raw)?;
             ctl.0 = std::ptr::null_mut();
             check(snd_ctl_close(raw))?;
         }

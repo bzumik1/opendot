@@ -51,6 +51,10 @@ struct Params {
 
 #[derive(Default)]
 struct Fake {
+    #[cfg(opendot_ul9)]
+    routes: Vec<(&'static str, u32)>,
+    #[cfg(opendot_ul9)]
+    route: Vec<u8>,
     hardware: Option<Hardware>,
     fails: Vec<Fail>,
     hits: usize,
@@ -556,4 +560,74 @@ unsafe extern "C" fn snd_pcm_status_get_trigger_htstamp(
         f.holds("snd_pcm_status_get_trigger_htstamp", status, "status");
         unsafe { time.write(stamp(trigger(f))) };
     });
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn set_routes(sku: micprobe::frame::Sku) {
+    with(|f| f.routes = micprobe::frame::Layout::ul9(sku).routes);
+}
+
+#[cfg(opendot_ul9)]
+mod routes {
+    use super::*;
+    unsafe extern "C" {
+        fn snd_ctl_elem_info_get_interface(info: *const c_void) -> c_int;
+        fn snd_ctl_elem_info_get_name(info: *const c_void) -> *const c_char;
+        fn snd_ctl_elem_value_get_interface(value: *const c_void) -> c_int;
+        fn snd_ctl_elem_value_get_name(value: *const c_void) -> *const c_char;
+        fn snd_ctl_elem_value_set_boolean(value: *mut c_void, index: c_uint, val: c_long);
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn snd_ctl_elem_info(ctl: *mut c_void, info: *mut c_void) -> c_int {
+        with(|f| {
+            f.holds("snd_ctl_elem_info", ctl, "ctl");
+            f.require(
+                unsafe { snd_ctl_elem_info_get_interface(info) } == 2,
+                "info interface",
+            );
+            f.route = unsafe { CStr::from_ptr(snd_ctl_elem_info_get_name(info)) }
+                .to_bytes()
+                .to_vec();
+            f.code("snd_ctl_elem_info")
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn snd_ctl_elem_read(ctl: *mut c_void, value: *mut c_void) -> c_int {
+        with(|f| {
+            f.holds("snd_ctl_elem_read", ctl, "ctl");
+            f.require(
+                unsafe { snd_ctl_elem_value_get_interface(value) } == 2,
+                "value interface",
+            );
+            let name = unsafe { CStr::from_ptr(snd_ctl_elem_value_get_name(value)) }.to_bytes();
+            f.require(name == f.route, "route changed");
+            let on = f.routes.iter().any(|(route, _)| route.as_bytes() == name);
+            let invert = match f.fallible("snd_ctl_elem_read") {
+                Some(How::Code(code)) => return code,
+                Some(How::Wrong) => true,
+                _ => false,
+            };
+            unsafe { snd_ctl_elem_value_set_boolean(value, 0, c_long::from(on ^ invert)) };
+            0
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_info_get_type(_: *const c_void) -> c_int {
+        1
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_info_get_count(_: *const c_void) -> c_uint {
+        1
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_info_is_readable(_: *const c_void) -> c_int {
+        1
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_info_is_inactive(_: *const c_void) -> c_int {
+        0
+    }
 }

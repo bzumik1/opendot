@@ -47,7 +47,7 @@ impl Ul9 {
             Core::new(layout, microphone, policy, clock).ok_or(Error::Configuration)?;
         Ok((
             Self {
-                pump: Pump::start(core, level)?,
+                pump: Pump::start(core, sku, level)?,
                 switch,
             },
             tap,
@@ -118,6 +118,7 @@ enum Resume {
 }
 
 struct Pump {
+    sku: Sku,
     core: Core,
     stream: Option<Stream>,
     scratch: Scratch,
@@ -125,17 +126,21 @@ struct Pump {
 }
 
 impl Pump {
-    fn start(core: Core, level: MuteReading) -> Result<Self, Error> {
+    fn open_stream(sku: Sku) -> Result<Stream, OpenError> {
+        Stream::start_checked(&identity::UL9, |ctl| unsafe {
+            super::routes::verify(ctl, sku)
+        })
+    }
+
+    fn start(core: Core, sku: Sku, level: MuteReading) -> Result<Self, Error> {
         let (stream, resume) = match level {
             MuteReading::Muted => (None, Some(Resume::Waiting)),
-            MuteReading::Unmuted => (
-                Some(Stream::start(&identity::UL9).map_err(Error::Audio)?),
-                None,
-            ),
+            MuteReading::Unmuted => (Some(Self::open_stream(sku).map_err(Error::Audio)?), None),
             MuteReading::Unknown => return Err(Error::Configuration),
         };
         Ok(Self {
             core,
+            sku,
             stream,
             resume,
             scratch: Scratch(vec![0; PERIOD * FRAME_BYTES]),
@@ -149,7 +154,7 @@ impl Pump {
         }
         let reason = match level {
             MuteReading::Unmuted if previous == Resume::Confirming => {
-                self.stream = Some(Stream::start(&identity::UL9).map_err(|_| Fault::State)?);
+                self.stream = Some(Self::open_stream(self.sku).map_err(|_| Fault::State)?);
                 Closed::Settling
             }
             MuteReading::Unmuted => {
@@ -230,7 +235,7 @@ mod tests {
     fn muted_start_does_not_touch_alsa_until_confirmed_unmute() {
         use MuteReading::{Muted, Unknown, Unmuted};
         for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
-            super::super::tests::with_idle_ul9(|idle| {
+            super::super::tests::with_idle_ul9(sku, |idle| {
                 let setup = || {
                     Core::new(
                         Layout::ul9(sku),
@@ -241,11 +246,11 @@ mod tests {
                     .unwrap()
                 };
                 assert!(matches!(
-                    Pump::start(setup().0, Unknown),
+                    Pump::start(setup().0, sku, Unknown),
                     Err(Error::Configuration)
                 ));
                 let (core, tap) = setup();
-                let mut pump = Pump::start(core, Muted).unwrap();
+                let mut pump = Pump::start(core, sku, Muted).unwrap();
                 idle();
                 for level in [Muted, Unmuted, Unknown, Unmuted, Muted, Unmuted] {
                     pump.resume_after(level, false).unwrap();
@@ -269,7 +274,7 @@ mod tests {
         use MuteReading::{Muted, Unknown, Unmuted};
         for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
             for failed in [false, true] {
-                super::super::tests::with_ul9(false, !failed, || {
+                super::super::tests::with_ul9(sku, false, !failed, || {
                     let ns = Arc::new(AtomicU64::new(1_000_000_000));
                     let clock: Clock = Arc::new({
                         let ns = ns.clone();
@@ -277,7 +282,7 @@ mod tests {
                     });
                     let (core, tap) =
                         Core::new(Layout::ul9(sku), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
-                    let mut pump = Pump::start(core, MuteReading::Unmuted).unwrap();
+                    let mut pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
                     let block = |pump: &mut Pump, reading, allow: bool| {
                         ns.fetch_add(20_000_000, Ordering::SeqCst);
                         pump.period_with(
@@ -336,7 +341,7 @@ mod tests {
     fn faults_discard_audio_and_end_capture_for_both_layouts() {
         for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
             for reason in [Closed::Xrun, Closed::Muted, Closed::Unknown, Closed::Fault] {
-                super::super::tests::with_ul9(reason == Closed::Xrun, false, || {
+                super::super::tests::with_ul9(sku, reason == Closed::Xrun, false, || {
                     let ns = Arc::new(AtomicU64::new(1_000_000_000));
                     let clock: Clock = Arc::new({
                         let ns = ns.clone();
@@ -344,7 +349,7 @@ mod tests {
                     });
                     let (core, tap) =
                         Core::new(Layout::ul9(sku), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
-                    let mut pump = Pump::start(core, MuteReading::Unmuted).unwrap();
+                    let mut pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
                     let advance = || {
                         ns.fetch_add(20_000_000, Ordering::SeqCst);
                     };

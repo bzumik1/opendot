@@ -363,13 +363,14 @@ fn missing_mute_evidence_never_opens_alsa() {
 }
 
 #[cfg(opendot_ul9)]
-pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce()) {
+pub(super) fn with_ul9(sku: micprobe::frame::Sku, xrun: bool, resumed: bool, run: impl FnOnce()) {
     let faults = if xrun {
         vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]
     } else {
         vec![]
     };
     fake::install(TARGETS[0].1, &faults);
+    fake::set_routes(sku);
     run();
     let record = finished(&faults);
     let streams = if resumed { 2 } else { 1 };
@@ -383,12 +384,51 @@ pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce()) {
 }
 
 #[cfg(opendot_ul9)]
-pub(super) fn with_idle_ul9(run: impl FnOnce(fn())) {
+pub(super) fn with_idle_ul9(sku: micprobe::frame::Sku, run: impl FnOnce(fn())) {
     fake::install(TARGETS[0].1, &[]);
+    fake::set_routes(sku);
     run(|| assert!(fake::record().calls.is_empty()));
     let record = finished(&[]);
     for call in ["snd_pcm_start", "snd_pcm_drop", "snd_pcm_close"] {
         assert_eq!(count(&record, call), 1);
     }
     assert_eq!(count(&record, "snd_pcm_readi"), 0);
+}
+
+#[cfg(opendot_ul9)]
+#[test]
+fn ul9_rejects_every_wrong_route_before_capture() {
+    use micprobe::frame::Sku;
+    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+        let start = || {
+            Stream::start_checked(&identity::UL9, |ctl| unsafe {
+                super::routes::verify(ctl, sku)
+            })
+        };
+        for i in 1..=76 {
+            let faults = [fail("snd_ctl_elem_read", i, How::Wrong)];
+            fake::install(TARGETS[0].1, &faults);
+            fake::set_routes(sku);
+            assert_eq!(start().err(), Some(OpenError::Routing));
+            let record = finished(&faults);
+            assert_eq!(count(&record, "snd_pcm_start"), 0);
+            assert_eq!(count(&record, "snd_pcm_open"), usize::from(i > 38));
+        }
+        for call in ["snd_ctl_elem_read", "snd_ctl_elem_info"] {
+            for i in [1, 38, 39, 76] {
+                let faults = [fail(call, i, How::Code(EIO))];
+                fake::install(TARGETS[0].1, &faults);
+                fake::set_routes(sku);
+                assert!(start().is_err());
+                assert_eq!(count(&finished(&faults), "snd_pcm_start"), 0);
+            }
+        }
+        fake::install(TARGETS[0].1, &[]);
+        fake::set_routes(match sku {
+            Sku::Tlv320adc5140 => Sku::Ak5704,
+            Sku::Ak5704 => Sku::Tlv320adc5140,
+        });
+        assert_eq!(start().err(), Some(OpenError::Routing));
+        assert_eq!(count(&finished(&[]), "snd_pcm_open"), 0);
+    }
 }

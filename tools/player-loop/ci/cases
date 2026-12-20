@@ -2,6 +2,8 @@ alsa::tests::missing_mute_evidence_never_opens_alsa
 alsa::live::tests::faults_discard_audio_and_end_capture_for_both_layouts
 alsa::live::tests::resume_requires_stable_unmute_and_fresh_audio
 alsa::live::tests::muted_start_does_not_touch_alsa_until_confirmed_unmute
+alsa::routes::switches_match_driver_paths
+alsa::tests::ul9_rejects_every_wrong_route_before_capture
 capture::capture_revokes_before_waiting_for_halt
 voice_input::tests::encrypted_ul9_timed_mute
 voice_input::tests::encrypted_ul9_timed_gate
