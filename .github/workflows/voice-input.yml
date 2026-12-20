@@ -14,6 +14,8 @@ on:
       - "tools/ha-core-check.sh"
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
+      - "tools/amp-probe/**"
+      - "buildroot/patches/linux/0006-asoc-max98396-*.patch"
       - "tools/ul9-timing*"
       - "tools/ul9_timing*"
       - "tools/micprobe/**"
@@ -214,6 +216,8 @@ jobs:
           curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
           sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
+      - name: Check amplifier probe and reset errors
+        run: tools/amp-probe/run.sh target/linux.tar.xz
       - name: Check UL9 capture, mute, wake and encrypted streaming
         run: |
           sh tools/player-loop/ci/build.sh

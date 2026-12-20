@@ -1,0 +1,433 @@
+Subject: [PATCH] ASoC: max98396: propagate reset and component setup errors
+
+Stop at the first failed configuration operation. Keep the three revision
+read attempts after a successful reset write. Reuse the resume error
+path if reset fails before cache synchronization. Discard stale cached
+values on component probe so a rebind cannot skip failed writes.
+
+---
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -1348,15 +1348,17 @@
+ 	}
+ };
+ 
+-static void max98396_reset(struct max98396_priv *max98396, struct device *dev)
++static int max98396_reset(struct max98396_priv *max98396, struct device *dev)
+ {
+ 	int ret, reg, count;
+ 
+ 	/* Software Reset */
+ 	ret = regmap_write(max98396->regmap,
+ 			   MAX98396_R2000_SW_RESET, 1);
+-	if (ret)
++	if (ret) {
+ 		dev_err(dev, "Reset command failed. (ret:%d)\n", ret);
++		return ret;
++	}
+ 
+ 	count = 0;
+ 	while (count < 3) {
+@@ -1366,154 +1368,192 @@
+ 				  GET_REG_ADDR_REV_ID(max98396->device_id), &reg);
+ 		if (!ret) {
+ 			dev_info(dev, "Reset completed (retry:%d)\n", count);
+-			return;
++			return 0;
+ 		}
+ 		count++;
+ 	}
+ 	dev_err(dev, "Reset failed. (ret:%d)\n", ret);
++	return ret;
++}
++
++static int max98396_enable_slot(struct max98396_priv *max98396,
++				unsigned int slot)
++{
++	unsigned int reg;
++
++	if (max98396->device_id == CODEC_TYPE_MAX98396)
++		reg = slot < 8 ? MAX98396_R2053_PCM_TX_HIZ_CTRL_8 :
++				 MAX98396_R2052_PCM_TX_HIZ_CTRL_7;
++	else
++		reg = slot < 8 ? MAX98397_R2054_PCM_TX_HIZ_CTRL_8 :
++				 MAX98397_R2053_PCM_TX_HIZ_CTRL_7;
++
++	return regmap_update_bits(max98396->regmap, reg, BIT(slot % 8), 0);
+ }
+ 
+ static int max98396_probe(struct snd_soc_component *component)
+ {
+ 	struct max98396_priv *max98396 =
+ 		snd_soc_component_get_drvdata(component);
++	int ret;
+ 
+ 	/* Software Reset */
+-	max98396_reset(max98396, component->dev);
++	ret = max98396_reset(max98396, component->dev);
++	if (ret)
++		return ret;
++
++	ret = regcache_drop_region(max98396->regmap, MAX98396_R2000_SW_RESET,
++				   GET_REG_ADDR_REV_ID(max98396->device_id));
++	if (ret)
++		return ret;
+ 
+ 	/* L/R mix configuration */
+ 	if (max98396->device_id == CODEC_TYPE_MAX98396) {
+-		regmap_write(max98396->regmap,
+-			     MAX98396_R2055_PCM_RX_SRC1, 0x02);
+-		regmap_write(max98396->regmap,
+-			     MAX98396_R2056_PCM_RX_SRC2, 0x10);
++		ret = regmap_write(max98396->regmap,
++				   MAX98396_R2055_PCM_RX_SRC1, 0x02);
++		if (ret)
++			return ret;
++		ret = regmap_write(max98396->regmap,
++				   MAX98396_R2056_PCM_RX_SRC2, 0x10);
++		if (ret)
++			return ret;
+ 	} else {
+-		regmap_write(max98396->regmap,
+-			     MAX98397_R2056_PCM_RX_SRC1, 0x02);
+-		regmap_write(max98396->regmap,
+-			     MAX98397_R2057_PCM_RX_SRC2, 0x10);
++		ret = regmap_write(max98396->regmap,
++				   MAX98397_R2056_PCM_RX_SRC1, 0x02);
++		if (ret)
++			return ret;
++		ret = regmap_write(max98396->regmap,
++				   MAX98397_R2057_PCM_RX_SRC2, 0x10);
++		if (ret)
++			return ret;
+ 	}
+ 	/* Supply control */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R20A0_AMP_SUPPLY_CTL,
+-			   MAX98396_AMP_SUPPLY_NOVBAT,
+-			   (max98396->vbat == NULL) ?
+-				MAX98396_AMP_SUPPLY_NOVBAT : 0);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R20A0_AMP_SUPPLY_CTL,
++				 MAX98396_AMP_SUPPLY_NOVBAT,
++				 (max98396->vbat == NULL) ?
++				      MAX98396_AMP_SUPPLY_NOVBAT : 0);
++	if (ret)
++		return ret;
+ 	/* Enable DC blocker */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2092_AMP_DSP_CFG, 1, 1);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2092_AMP_DSP_CFG, 1, 1);
++	if (ret)
++		return ret;
+ 	/* Enable IV Monitor DC blocker */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R20E0_IV_SENSE_PATH_CFG,
+-			   MAX98396_IV_SENSE_DCBLK_EN_MASK,
+-			   MAX98396_IV_SENSE_DCBLK_EN_MASK);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R20E0_IV_SENSE_PATH_CFG,
++				 MAX98396_IV_SENSE_DCBLK_EN_MASK,
++				 MAX98396_IV_SENSE_DCBLK_EN_MASK);
++	if (ret)
++		return ret;
+ 	/* Configure default data output sources */
+-	regmap_write(max98396->regmap,
+-		     MAX98396_R205D_PCM_TX_SRC_EN, 3);
++	ret = regmap_write(max98396->regmap,
++			   MAX98396_R205D_PCM_TX_SRC_EN, 3);
++	if (ret)
++		return ret;
+ 	/* Enable Wideband Filter */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2092_AMP_DSP_CFG, 0x40, 0x40);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2092_AMP_DSP_CFG, 0x40, 0x40);
++	if (ret)
++		return ret;
+ 	/* Enable IV Wideband Filter */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R20E0_IV_SENSE_PATH_CFG, 8, 8);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R20E0_IV_SENSE_PATH_CFG, 8, 8);
++	if (ret)
++		return ret;
+ 
+ 	/* Enable Bypass Source */
+-	regmap_write(max98396->regmap,
+-		     MAX98396_R2058_PCM_BYPASS_SRC,
+-		     max98396->bypass_slot);
++	ret = regmap_write(max98396->regmap,
++			   MAX98396_R2058_PCM_BYPASS_SRC,
++			   max98396->bypass_slot);
++	if (ret)
++		return ret;
+ 	/* Voltage, current slot configuration */
+-	regmap_write(max98396->regmap,
+-		     MAX98396_R2044_PCM_TX_CTRL_1,
+-		     max98396->v_slot);
+-	regmap_write(max98396->regmap,
+-		     MAX98396_R2045_PCM_TX_CTRL_2,
+-		     max98396->i_slot);
+-	regmap_write(max98396->regmap,
+-		     MAX98396_R204A_PCM_TX_CTRL_7,
+-		     max98396->spkfb_slot);
+-
+-	if (max98396->v_slot < 8)
+-		if (max98396->device_id == CODEC_TYPE_MAX98396)
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98396_R2053_PCM_TX_HIZ_CTRL_8,
+-					   1 << max98396->v_slot, 0);
+-		else
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98397_R2054_PCM_TX_HIZ_CTRL_8,
+-					   1 << max98396->v_slot, 0);
+-	else
+-		if (max98396->device_id == CODEC_TYPE_MAX98396)
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98396_R2052_PCM_TX_HIZ_CTRL_7,
+-					   1 << (max98396->v_slot - 8), 0);
+-		else
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98397_R2053_PCM_TX_HIZ_CTRL_7,
+-					   1 << (max98396->v_slot - 8), 0);
+-
+-	if (max98396->i_slot < 8)
+-		if (max98396->device_id == CODEC_TYPE_MAX98396)
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98396_R2053_PCM_TX_HIZ_CTRL_8,
+-					   1 << max98396->i_slot, 0);
+-		else
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98397_R2054_PCM_TX_HIZ_CTRL_8,
+-					   1 << max98396->i_slot, 0);
+-	else
+-		if (max98396->device_id == CODEC_TYPE_MAX98396)
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98396_R2052_PCM_TX_HIZ_CTRL_7,
+-					   1 << (max98396->i_slot - 8), 0);
+-		else
+-			regmap_update_bits(max98396->regmap,
+-					   MAX98397_R2053_PCM_TX_HIZ_CTRL_7,
+-					   1 << (max98396->i_slot - 8), 0);
++	ret = regmap_write(max98396->regmap,
++			   MAX98396_R2044_PCM_TX_CTRL_1,
++			   max98396->v_slot);
++	if (ret)
++		return ret;
++	ret = regmap_write(max98396->regmap,
++			   MAX98396_R2045_PCM_TX_CTRL_2,
++			   max98396->i_slot);
++	if (ret)
++		return ret;
++	ret = regmap_write(max98396->regmap,
++			   MAX98396_R204A_PCM_TX_CTRL_7,
++			   max98396->spkfb_slot);
++	if (ret)
++		return ret;
++
++	ret = max98396_enable_slot(max98396, max98396->v_slot);
++	if (ret)
++		return ret;
++	ret = max98396_enable_slot(max98396, max98396->i_slot);
++	if (ret)
++		return ret;
+ 
+ 	/* Set interleave mode */
+-	if (max98396->interleave_mode)
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2041_PCM_MODE_CFG,
+-				   MAX98396_PCM_TX_CH_INTERLEAVE_MASK,
+-				   MAX98396_PCM_TX_CH_INTERLEAVE_MASK);
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2038_CLK_MON_CTRL,
+-			   MAX98396_CLK_MON_AUTO_RESTART_MASK,
+-			   MAX98396_CLK_MON_AUTO_RESTART_MASK);
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R203F_ENABLE_CTRLS,
+-			   MAX98396_CTRL_DMON_STUCK_EN_MASK,
+-			   max98396->dmon_stuck_enable ?
+-				MAX98396_CTRL_DMON_STUCK_EN_MASK : 0);
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R203F_ENABLE_CTRLS,
+-			   MAX98396_CTRL_DMON_MAG_EN_MASK,
+-			   max98396->dmon_mag_enable ?
+-				MAX98396_CTRL_DMON_MAG_EN_MASK : 0);
++	if (max98396->interleave_mode) {
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2041_PCM_MODE_CFG,
++					 MAX98396_PCM_TX_CH_INTERLEAVE_MASK,
++					 MAX98396_PCM_TX_CH_INTERLEAVE_MASK);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2038_CLK_MON_CTRL,
++				 MAX98396_CLK_MON_AUTO_RESTART_MASK,
++				 MAX98396_CLK_MON_AUTO_RESTART_MASK);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R203F_ENABLE_CTRLS,
++				 MAX98396_CTRL_DMON_STUCK_EN_MASK,
++				 max98396->dmon_stuck_enable ?
++				      MAX98396_CTRL_DMON_STUCK_EN_MASK : 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R203F_ENABLE_CTRLS,
++				 MAX98396_CTRL_DMON_MAG_EN_MASK,
++				 max98396->dmon_mag_enable ?
++				      MAX98396_CTRL_DMON_MAG_EN_MASK : 0);
++	if (ret)
++		return ret;
+ 
+ 	switch (max98396->dmon_duration) {
+ 	case 64:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_DURATION_MASK, 0);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_DURATION_MASK, 0);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 256:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_DURATION_MASK, 1);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_DURATION_MASK, 1);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 1024:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_DURATION_MASK, 2);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_DURATION_MASK, 2);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 4096:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_DURATION_MASK, 3);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_DURATION_MASK, 3);
++		if (ret)
++			return ret;
+ 		break;
+ 	default:
+ 		dev_err(component->dev, "Invalid DMON duration %d\n",
+@@ -1522,28 +1562,36 @@
+ 
+ 	switch (max98396->dmon_stuck_threshold) {
+ 	case 15:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_STUCK_THRESH_MASK,
+-				   0 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 0 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 13:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_STUCK_THRESH_MASK,
+-				   1 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 1 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 22:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_STUCK_THRESH_MASK,
+-				   2 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 2 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		if (ret)
++			return ret;
+ 		break;
+ 	case 9:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_STUCK_THRESH_MASK,
+-				   3 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 3 << MAX98396_DMON_STUCK_THRESH_SHIFT);
++		if (ret)
++			return ret;
+ 		break;
+ 	default:
+ 		dev_err(component->dev, "Invalid DMON stuck threshold %d\n",
+@@ -1552,11 +1600,13 @@
+ 
+ 	switch (max98396->dmon_mag_threshold) {
+ 	case 2 ... 5:
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2039_DATA_MON_CTRL,
+-				   MAX98396_DMON_STUCK_THRESH_MASK,
+-				   (5 - max98396->dmon_mag_threshold)
+-					<< MAX98396_DMON_MAG_THRESH_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2039_DATA_MON_CTRL,
++					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 (5 - max98396->dmon_mag_threshold)
++					      << MAX98396_DMON_MAG_THRESH_SHIFT);
++		if (ret)
++			return ret;
+ 		break;
+ 	default:
+ 		dev_err(component->dev, "Invalid DMON magnitude threshold %d\n",
+@@ -1564,9 +1614,11 @@
+ 	}
+ 
+ 	/* Speaker Amplifier PCM RX Enable by default */
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R205E_PCM_RX_EN,
+-			   MAX98396_PCM_RX_EN_MASK, 1);
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R205E_PCM_RX_EN,
++				 MAX98396_PCM_RX_EN_MASK, 1);
++	if (ret)
++		return ret;
+ 
+ 	return 0;
+ }
+@@ -1612,8 +1664,9 @@
+ 	}
+ 
+ 	regcache_cache_only(max98396->regmap, false);
+-	max98396_reset(max98396, dev);
+-	ret = regcache_sync(max98396->regmap);
++	ret = max98396_reset(max98396, dev);
++	if (!ret)
++		ret = regcache_sync(max98396->regmap);
+ 	if (ret < 0) {
+ 		regcache_cache_only(max98396->regmap, true);
+ 		regcache_mark_dirty(max98396->regmap);
