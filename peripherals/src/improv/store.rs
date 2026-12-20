@@ -1,3 +1,4 @@
+mod publication;
 #[cfg(feature = "improv-store")]
 use super::{Settings, packet};
 #[cfg(feature = "improv-store")]
@@ -219,7 +220,7 @@ impl Store {
         &self,
         s: Settings<'_>,
         mut checkpoint: impl FnMut(&str, bool) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<u8>> {
         let next = config(s)?;
         let active = self.read(ACTIVE);
         let previous = match self.read(OLD) {
@@ -231,7 +232,8 @@ impl Store {
         match active {
             Ok(Some(bytes)) => {
                 if bytes == next {
-                    return self.dir.sync_all();
+                    self.dir.sync_all()?;
+                    return Ok(next);
                 }
                 self.replace(OLD, &bytes, &mut checkpoint)?;
             }
@@ -239,12 +241,13 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::InvalidData && previous.is_some() => (),
             Err(e) => return Err(e),
         }
-        self.replace(ACTIVE, &next, &mut checkpoint)
+        self.replace(ACTIVE, &next, &mut checkpoint)?;
+        Ok(next)
     }
 
     #[cfg(feature = "improv-store")]
     pub fn save(&self, s: Settings<'_>) -> io::Result<()> {
-        self.update(s, |_, _| Ok(()))
+        self.update(s, |_, _| Ok(())).map(drop)
     }
 }
 

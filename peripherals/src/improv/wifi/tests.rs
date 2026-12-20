@@ -161,6 +161,21 @@ fn driver_none() {
     let before = profiles(&mut control).unwrap();
     assert_eq!(before.len(), 2);
     assert!(before[0].enabled && !before[1].enabled);
+    if Path::new("/run/commit").exists() {
+        let run = Path::new("/run/client");
+        let mut selection = Selection::begin(new_control(), run).unwrap();
+        let id = selection
+            .select(&credentials(), &AtomicBool::new(false))
+            .unwrap();
+        selection.committed().unwrap();
+        drop(selection);
+        let after = profiles(&mut control).unwrap();
+        assert!(
+            after.len() == 1 && after[0].current && after[0].id == id && after[0].name == "lab"
+        );
+        assert!(!run.join("improv-restore").exists());
+        return;
+    }
     if Path::new("/run/crash").exists() {
         let lock = fs::File::create("/run/client/recover.lock").unwrap();
         lock.try_lock().unwrap();
@@ -222,11 +237,50 @@ fn failed_reload_keeps_marker_and_blocks_another_add() {
     assert!(script.0.is_empty());
 }
 
+fn commit_sequence() -> Script {
+    let mut script = sequence();
+    script.0.truncate(8);
+    let header = b"network id / ssid / bssid / flags\n".as_slice();
+    let old = b"0\tbefore\tany\t[DISABLED]\n1\toff\tany\t[DISABLED]\n2\tsecond\tany\t[DISABLED]\n"
+        .as_slice();
+    let chosen = b"3\tlab\tany\t[CURRENT]\n".as_slice();
+    script.0.extend([
+        ("LIST_NETWORKS", Some([header, old, chosen].concat())),
+        ("REMOVE_NETWORK 0", Some(OK.to_vec())),
+        ("REMOVE_NETWORK 1", Some(OK.to_vec())),
+        ("REMOVE_NETWORK 2", Some(OK.to_vec())),
+        ("LIST_NETWORKS", Some([header, chosen].concat())),
+    ]);
+    script
+}
+
+#[test]
+fn post_commit_faults_leave_a_reload_marker_without_rolling_back() {
+    for fault in 8..=13 {
+        let run = Runtime::new();
+        let mut script = commit_sequence();
+        if fault == 13 {
+            script.0[8].1 = Some(BEFORE.to_vec());
+            script.0.truncate(9);
+        } else {
+            script.0[fault].1 = None;
+            script.0.truncate(fault + 1);
+        }
+        let mut trial = Selection::begin(&mut script, &run.0).unwrap();
+        trial
+            .select(&credentials(), &AtomicBool::new(false))
+            .unwrap();
+        assert!(trial.committed().is_err());
+        drop(trial);
+        assert!(script.0.is_empty());
+        assert!(run.0.join("improv-restore").is_file());
+    }
+}
+
 #[test]
 fn committed_selection_disarms_restore() {
     let run = Runtime::new();
-    let mut script = sequence();
-    script.0.truncate(8);
+    let mut script = commit_sequence();
     let mut trial = Selection::begin(&mut script, &run.0).unwrap();
     trial
         .select(&credentials(), &AtomicBool::new(false))
@@ -236,4 +290,20 @@ fn committed_selection_disarms_restore() {
     drop(trial);
     assert_eq!(fs::read_dir(&run.0).unwrap().count(), 0);
     assert!(script.0.is_empty());
+}
+
+#[test]
+fn interrupted_publication_defers_selection_to_recovery() {
+    let run = Runtime::new();
+    let mut script = sequence();
+    script.0.truncate(8);
+    let mut trial = Selection::begin(&mut script, &run.0).unwrap();
+    trial
+        .select(&credentials(), &AtomicBool::new(false))
+        .unwrap();
+    fs::rename(run.0.join("improv-restore"), run.0.join("improv-publish")).unwrap();
+    drop(trial);
+    assert!(script.0.is_empty());
+    assert!(run.0.join("improv-publish").is_file());
+    assert!(!run.0.join("improv-renew").exists());
 }

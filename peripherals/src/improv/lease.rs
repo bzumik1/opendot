@@ -83,8 +83,13 @@ fn reserve(run: &Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(run.join("recover.lock"))?;
     lock.try_lock()?;
-    for marker in ["recover-hold", "link-restore", "improv-restore"] {
-        if run.join(marker).try_exists()? {
+    for marker in [
+        "recover-hold",
+        "link-restore",
+        "improv-restore",
+        "improv-publish",
+    ] {
+        if run.join(marker).is_symlink() || run.join(marker).try_exists()? {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
     }
@@ -331,7 +336,12 @@ mod tests {
         let lock = reserve(&dir).unwrap();
         assert!(reserve(&dir).is_err());
         drop(lock);
-        for name in ["recover-hold", "link-restore", "improv-restore"] {
+        for name in [
+            "recover-hold",
+            "link-restore",
+            "improv-restore",
+            "improv-publish",
+        ] {
             let path = dir.join(name);
             fs::write(&path, []).unwrap();
             assert!(reserve(&dir).is_err());

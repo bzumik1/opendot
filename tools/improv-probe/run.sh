@@ -28,6 +28,15 @@ sed -n '/^take() {$/,/^}$/p; /^take_wifi() {$/,/^}$/p' "$board/stage1/init" >"$r
 sed -n '/^build_conf() {$/,/^}$/p' "$board/rootfs-overlay/etc/init.d/S41wifi" >>"$root/boot-functions"
 sed -n '/^runtime_matches_file() {$/,/^}$/p' "$board/rootfs-overlay/usr/sbin/opendot-wifi-recover" >>"$root/boot-functions"
 install -m 755 buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv "$root/lease-hook"
+aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror tools/improv-probe/volume.c -o "$root/volume"
+CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
+    cargo test --locked --target "$target" --release -p opendot-peripherals --features improv-store \
+    --lib --no-run --message-format=json >"$root/build.json"
+testbin=$(python3 -c 'import json,sys
+exe, = [r["executable"] for r in map(json.loads,sys.stdin) if r.get("executable") and r["profile"]["test"]]
+print(exe)' <"$root/build.json")
+rm "$root/build.json"
+install -m 755 "$testbin" "$root/store-test"
 touch "$root/improv-lab"
 image=${IMPROV_KERNEL:-$work/kernel/arch/arm64/boot/Image}
 test -s "$image"
@@ -39,12 +48,13 @@ docker run --rm --network=none --read-only --tmpfs /run:size=32m --cap-drop ALL 
     find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 > /run/root.cpio
     exec timeout -k 5 45 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
         -no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
-        -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1"
+        -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 mtdram.total_size=16384 ubi.mtd=0"
 ' </dev/null >"$log.raw" || status=$?
 tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
 [ "$status" = 0 ]
 if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
-[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-BOOT saved=1 country=1 matched=1 changed=refused
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-UBIFS saves=2 readonly=1 write_refused=1
+IMPROV-BOOT saved=1 country=1 matched=1 changed=refused
 IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
 reboot: Power down' ]

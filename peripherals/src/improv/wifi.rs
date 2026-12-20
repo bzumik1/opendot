@@ -207,7 +207,25 @@ impl<C: Control> Selection<C> {
     }
 
     fn committed(&mut self) -> io::Result<()> {
-        self.candidate = None;
+        let id = self.candidate.take().ok_or_else(invalid)?;
+        let current = profiles(&mut self.control)?;
+        let (chosen, old) = current.split_last().ok_or_else(invalid)?;
+        if chosen.id != id
+            || !chosen.current
+            || old.len() != self.before.len()
+            || old
+                .iter()
+                .zip(&self.before)
+                .any(|(now, then)| now.id != then.id || now.name != then.name || now.enabled)
+        {
+            return Err(invalid());
+        }
+        for profile in old {
+            self.control.ok(&format!("REMOVE_NETWORK {}", profile.id))?;
+        }
+        if profiles(&mut self.control)? != std::slice::from_ref(chosen) {
+            return Err(invalid());
+        }
         fs::remove_file(&self.marker)
     }
 
@@ -240,6 +258,14 @@ impl<C: Control> Drop for Selection<C> {
         let Some(id) = self.candidate.take() else {
             return;
         };
+        if self
+            .marker
+            .with_file_name("improv-publish")
+            .try_exists()
+            .unwrap_or(true)
+        {
+            return;
+        }
         let reloaded = self.restore(id).is_err();
         if reloaded && self.control.ok("RECONFIGURE").is_err() {
             return;
@@ -356,3 +382,9 @@ impl<F: FnOnce(Settings<'_>) -> io::Result<()>> Drop for WifiTrial<F> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "improv-store")]
+pub fn saved_trial(settings: Settings<'_>) -> io::Result<impl Trial + use<>> {
+    let store = super::store::Store::for_trial()?;
+    WifiTrial::start(settings, move |credentials| store.save_wifi(credentials))
+}

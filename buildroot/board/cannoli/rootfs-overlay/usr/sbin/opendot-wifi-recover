@@ -20,6 +20,7 @@ BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
 LINK_RESTORE=$RUN/link-restore
 IMPROV_RESTORE=$RUN/improv-restore
+IMPROV_PUBLISH=$RUN/improv-publish
 IMPROV_RENEW=$RUN/improv-renew
 WATCHDOG_MARKER="network lost for"
 
@@ -572,6 +573,15 @@ note_class() {
 
 restore_improv() {
 	[ "$watchdog" = ok ] && ! held || return 0
+	if [ -e "$IMPROV_PUBLISH" ] || [ -L "$IMPROV_PUBLISH" ]; then
+		[ -f "$IMPROV_PUBLISH" ] && [ ! -L "$IMPROV_PUBLISH" ] && [ ! -s "$IMPROV_PUBLISH" ] || return 0
+		[ ! -e "$IMPROV_RESTORE" ] && [ ! -L "$IMPROV_RESTORE" ] || return 0
+		if ! bounded "$CALL_SECONDS" opendot-agent recover-wifi > /dev/null ||
+			! mv "$IMPROV_PUBLISH" "$IMPROV_RESTORE"; then
+			log "Improv profile publication pending"
+			return 0
+		fi
+	fi
 	[ -f "$IMPROV_RESTORE" ] && [ ! -L "$IMPROV_RESTORE" ] && [ ! -d "$IMPROV_RENEW" ] || return 0
 	if reply=$(wpa reconfigure) && [ "$reply" = OK ] && mv -f "$IMPROV_RESTORE" "$IMPROV_RENEW"; then
 		log "reloaded runtime profiles after interrupted Improv"
@@ -727,7 +737,7 @@ locked_step() {
 		return 0
 	fi
 	daemons_missing=0
-	if [ -e "$IMPROV_RESTORE" ]; then
+	if [ -e "$IMPROV_RESTORE" ] || [ -e "$IMPROV_PUBLISH" ] || [ -L "$IMPROV_PUBLISH" ]; then
 		restore_improv
 		save_state
 		return 0

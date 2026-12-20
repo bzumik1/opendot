@@ -741,6 +741,14 @@ fn main() -> ExitCode {
     match args.first().and_then(|a| a.to_str()) {
         #[cfg(target_os = "linux")]
         Some("stage1-wifi") if args.len() == 1 => stage1_wifi::run(),
+        #[cfg(target_os = "linux")]
+        Some("recover-wifi") if args.len() == 1 => {
+            if opendot_peripherals::improv::store::Store::recover_wifi().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         #[cfg(feature = "simulated-peripherals")]
         Some("simulated-ring-owner") if args.len() == 2 => {
             match args[1].to_str().and_then(panel::profile) {

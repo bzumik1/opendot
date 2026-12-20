@@ -37,12 +37,12 @@ The Linux adapter must poll even when idle, close on input failure, pass complet
 
 Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [session tests](../peripherals/tests/improv.rs) use a synthetic request generated with the Home Assistant dependency `py-improv-ble-client` 2.0.1. Its protocol module decoded the six-byte service data and the three-byte empty result. The host and ARM64 user-mode QEMU tests exercise no radio, live credentials or persistent storage.
 
-## Planned provisioning attempt
+## Provisioning attempt
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
 2. Acquire the [recovery lock](wifi-recovery.md) before changing any network. Keep it through persistence or restoration.
 3. Through private datagrams to `/run/wpa_supplicant/wlan0`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
-4. On failure: `remove_network` the new entry, restore the previous selection and enabled profiles and request reassociation if any were enabled, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
+4. On failure before publication: `remove_network` the new entry, restore the previous selection and enabled profiles and request reassociation if any were enabled, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
 5. On success: write the new network block into OpenDot's persistent Wi-Fi settings (write `.new`, `fsync`, rename, keep the old file as `.prev`), release the hold, state `PROVISIONED` (0x04), and answer the RPC with an empty URL list (or a URL to a status page once there is one). The agent needs no restart: it listens on the wildcard address and its mDNS follows the new address (when it has a key).
 
 ## What Home Assistant does
@@ -55,7 +55,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 |---|---|
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
 | `opendot-improv` (new service) | started by the input service with the window length; runs the BLE peripheral and the Improv GATT service (state `…8001`, error `…8002`, RPC command `…8003`, RPC result `…8004`, capabilities `…8005` under the service UUID above), and the service-data advertisement; exits when the window closes |
-| [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. The profile store is available separately. No installed callback publishes the new settings. |
+| [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. The `saved_trial` factory supplies the callback with the `improv-store` feature. No installed service calls it. |
 | Persistent Wi-Fi settings | a file OpenDot owns, preferred at boot when valid (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
 | Agent | The boot helper imports the saved profile. The running server follows address changes. |
 
@@ -65,7 +65,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
 - **Buttons.** The [bench](peripherals.md) reports Action as code 138. The input owner still needs to arbitrate between voice and provisioning so a long press cannot also start Assist.
 - **Bluetooth.** The Rust library now drives Linux management and ATT sockets. An installed service still has to own the controller and drive the event loop. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
-- **Network worker.** The worker selects a temporary profile, checks association and DHCP, and restores the original selection on cancellation. A service still needs to connect its storage callback to the boot and runtime readers.
+- **Network worker.** The worker selects a temporary profile, checks association and DHCP, and restores the original selection on cancellation. Publication and recovery are tested in isolation. An installed service still needs to drive the worker.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
 
 ## ATT transport core
@@ -108,7 +108,7 @@ The isolated ARM64 guest signals a stand-in DHCP client and executes the real ho
 
 Run `ALOOP_IMAGE=<lab-image> sh tools/improv-probe/wpa.sh <wpa_supplicant-2.11.tar.gz>` on Linux with the image built from `bootctl-ubi/lab/ci.Dockerfile`. The script verifies the archive and builds the none driver. In a separate network namespace with loopback only, three trials select a temporary profile and drop it. The fixture checks the enabled and disabled profiles, unchanged configuration and socket cleanup. It cannot exercise wireless association or DHCP.
 
-The worker expects exclusive control and at most 16 original profiles. It requests RECONFIGURE if normal restoration fails. A pending [recovery marker](wifi-recovery.md#provisioning-and-recovery) lets the supervisor retry after a failed reload or abrupt process death. The fixture kills a fourth trial with SIGKILL and runs the recovery script against the real supplicant with simulated process metadata. It checks the recovered profiles and pending DHCP renewal. The storage callback must publish the same network to the boot reader and the runtime configuration used by RECONFIGURE. Coordinating these two readers across a crash remains open.
+The worker expects exclusive control and at most 16 original profiles. It requests RECONFIGURE if normal restoration fails. A pending [recovery marker](wifi-recovery.md#provisioning-and-recovery) lets the supervisor retry after a failed reload or abrupt process death. The fixture kills a fourth trial with SIGKILL and runs the recovery script against the real supplicant with simulated process metadata. It checks the recovered profiles and pending DHCP renewal. After persistence the worker rechecks the disabled profiles against its snapshot and removes them from memory. It requires the selected network to be the only remaining current profile. A failed cleanup leaves a reload request for the supervisor.
 
 ## Profile storage
 
@@ -118,7 +118,7 @@ The file contains one WPA2 network with a hexadecimal SSID and a derived PSK. Th
 
 A save syncs and verifies `wpa_supplicant.conf.new` before each rename, then syncs the directory. It preserves the last valid active profile in `wpa_supplicant.conf.prev` before publishing `wpa_supplicant.conf`. Loading ignores the staging file and checks the exact format and digest. Missing or corrupt active content permits fallback to the previous profile. An unsafe active file fails closed. After a directory sync error the renamed file may already be visible. Recheck the selected profile before deciding whether to restore a live connection.
 
-Run `cargo test --locked -p opendot-peripherals --features improv-store` on Linux. The isolated supplicant fixture also exits the writer immediately before and after each of the two renames. A fresh reader checks the selected bytes, Python independently derives the expected PSK and a fresh supplicant lists the selected network. These process exits on tmpfs exercise visibility of completed renames. Physical power loss and UBIFS durability remain unverified. The installed agent only enables the reader.
+Run `cargo test --locked -p opendot-peripherals --features improv-store` on Linux. The isolated supplicant fixture also exits the writer immediately before and after each of the two renames. A fresh reader checks the selected bytes, Python independently derives the expected PSK and a fresh supplicant lists the selected network. These process exits on tmpfs exercise visibility of completed renames. Physical power loss and NAND durability remain unverified. The installed agent only enables the reader.
 
 ## Reading a profile at boot
 
@@ -126,4 +126,14 @@ After verifying the selected system and mounting userdata read-only, stage 1 pre
 
 If the active profile is missing or damaged, the reader tries the previous generation. Unsafe metadata, an unavailable reader, ambiguous country settings or no usable saved generation leave the initial configuration in place. Stage 1 still resets if no configuration or SSH key is available. This fallback covers file validation. A valid profile whose network is unreachable does not automatically select a different network. No step writes userdata.
 
-The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and exercise both slots, fallback, permissions, country handling and unchanged stored profiles. The ARM64 Improv guest runs the production import and S41wifi configuration functions against read-only tmpfs, then checks the recovery script against escaped and mismatched SSIDs. These tests use synthetic profiles and no radio.
+The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and exercise both slots, fallback, permissions, country handling and unchanged stored profiles. The ARM64 Improv guest runs the production import and S41wifi configuration functions against read-only UBIFS backed by mtdram, then checks the recovery script against escaped and mismatched SSIDs. These tests use synthetic profiles and no radio.
+
+## Publishing a successful trial
+
+With `improv-store` enabled, [saved_trial](../peripherals/src/improv/wifi.rs) checks the mount ID of the locked profile directory before changing the network. The mount must be the root of `ubi0:userdata` at `/data`, with both the mount and UBIFS writable. No code in this path mounts or remounts it. The shipping image does not provide that writable mount.
+
+With the recovery lock held, the [publisher](../peripherals/src/improv/store/publication.rs) renames `improv-restore` to `improv-publish` before updating the profile. It checks the active file against the intended bytes, updates the copies in `/etc/wpa_supplicant` and `/run/wifi` and checks the active file again. It then changes the marker back to `improv-restore` until the selection cleanup finishes. While publication is pending, the supervisor must reconcile the RAM copies before asking the supplicant to reload. A failed or missing BLE reply after a rename can coincide with a committed profile. Check the resulting connection before starting another trial.
+
+The isolated supplicant test exits before the durable update, after the update, between the RAM copies and after both copies. Each case runs the recovery command with synthetic data on tmpfs, checks the selected network and compares both copies to the stored bytes. The test deliberately uses the internal publication routine after checking that the public trial preflight refuses tmpfs.
+
+The ARM64 guest sets up a 16 MiB RAM MTD device with no physical flash attached. It creates a dynamic UBI volume, saves two profiles, checks the previous generation, unmounts and mounts read-only. It verifies the new profile and refusal of a writable trial there, then remounts for the stage 1 test. This is a clean remount test. It does not simulate loss of power during a NAND operation.

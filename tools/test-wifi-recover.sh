@@ -113,6 +113,12 @@ case "$1" in *.*) ;; *) echo "sleep $1" >> "$T/calls" ;; esac
 [ "$1" = 2 ] && [ -e "$T/hook_window" ] && . "$T/hook_window"
 exit 0
 EOF
+	cat > "$WORK/bin/opendot-agent" << 'EOF'
+#!/bin/sh
+echo "opendot-agent $*" >> "$T/calls"
+[ -e "$T/publish_fails" ] && exit 1
+exit 0
+EOF
 	for cmd in reboot halt poweroff udhcpc rmmod modprobe; do
 		printf '#!/bin/sh\necho "%s $*" >> "$T/calls"\n' "$cmd" > "$WORK/bin/$cmd"
 	done
@@ -907,6 +913,100 @@ renews=$(count '^kill -USR1')
 run_until 930 1500 15
 check "no repeated renew on healthy steps" "$(count '^kill -USR1')" "$renews"
 common_checks
+
+CASE=improv-publish-fails-then-restores
+setup
+at 600
+: > "$T/run/improv-publish"
+touch "$T/publish_fails"
+at 615
+check "agent asked to publish" "$(count '^opendot-agent recover-wifi$')" 1
+check "no reconfigure or DHCP after a failed publish" "$(count '^wpa_cli reconfigure$') $(count '^kill -USR')" "0 0"
+check "publish marker retained" "$(markers)" improv-publish
+rm "$T/publish_fails"
+at 630
+check "agent retried on the next step" "$(count '^opendot-agent recover-wifi$')" 2
+check "reconfigure in the same step as the publish" "$(count '^wpa_cli reconfigure$') $(markers)" "1 improv-renew"
+check "the publish step ends without a renew" "$(count '^kill -USR1')" 0
+at 645
+check "renew after the publish" "$(count '^kill -USR1 200$') $(markers)" "1 "
+run_until 660 1200 15
+check "exactly one renew" "$(count '^kill -USR1')" 1
+check "no repeated publish" "$(count '^opendot-agent recover-wifi$')" 2
+check "no repeated reconfigure" "$(count '^wpa_cli reconfigure$')" 1
+common_checks 1
+
+CASE=improv-publish-then-reconfigure-fails
+setup
+at 600
+: > "$T/run/improv-publish"
+echo FAIL > "$T/wpa/reconfigure_reply"
+at 615
+check "agent asked to publish" "$(count '^opendot-agent recover-wifi$')" 1
+check "failed reconfigure leaves only the restore marker" "$(count '^wpa_cli reconfigure$') $(markers)" "1 improv-restore"
+check "no renew after a failed reconfigure" "$(count '^kill -USR1')" 0
+rm "$T/wpa/reconfigure_reply"
+at 630
+check "agent not asked again" "$(count '^opendot-agent recover-wifi$')" 1
+check "retried reconfigure moves the marker" "$(count '^wpa_cli reconfigure$') $(markers)" "2 improv-renew"
+at 645
+check "renew after the retried reconfigure" "$(count '^kill -USR1 200$') $(markers)" "1 "
+run_until 660 1200 15
+check "exactly one renew" "$(count '^kill -USR1')" 1
+check "no repeated publish" "$(count '^opendot-agent recover-wifi$')" 1
+common_checks 2
+
+for blocker in lock hold watchdog conflict symlink; do
+	CASE=improv-publish-blocked-by-$blocker
+	setup
+	case $blocker in
+	lock)
+		exec 8>> "$T/run/recover.lock"
+		flock -n 8
+		;;
+	hold) touch "$T/run/recover-hold" ;;
+	watchdog) printf 'ELF...healthy...' > "$T/proc/1/exe" ;;
+	esac
+	at 600
+	case $blocker in
+	conflict)
+		: > "$T/run/improv-restore"
+		: > "$T/run/improv-publish"
+		expected="improv-publish improv-restore"
+		;;
+	symlink)
+		: > "$T/publish-target"
+		ln -s "$T/publish-target" "$T/run/improv-publish"
+		expected=""
+		;;
+	*)
+		: > "$T/run/improv-publish"
+		expected=improv-publish
+		;;
+	esac
+	run_until 615 675 15
+	check "no publish, reconfigure or renew" "$(count '^opendot-agent') $(count '^wpa_cli reconfigure$') $(count '^kill -USR1')" "0 0 0"
+	check "markers unchanged" "$(markers)" "$expected"
+	if [ "$blocker" = symlink ]; then
+		check "symlink left in place" "$([ -L "$T/run/improv-publish" ] && echo link)" link
+		check "symlink target untouched" "$(wc -c < "$T/publish-target" | tr -d ' ')" 0
+	fi
+	case $blocker in
+	lock)
+		flock -u 8
+		exec 8>&-
+		;;
+	hold) rm "$T/run/recover-hold" ;;
+	esac
+	case $blocker in
+	lock | hold)
+		at 690
+		check "publish and reconfigure once the block ends" "$(count '^opendot-agent recover-wifi$') $(count '^wpa_cli reconfigure$') $(markers)" "1 1 improv-renew"
+		common_checks 1
+		;;
+	*) common_checks ;;
+	esac
+done
 
 CASE=heartbeat
 setup

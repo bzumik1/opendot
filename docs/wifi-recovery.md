@@ -119,6 +119,8 @@ Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lo
 
 Before adding a temporary profile, Improv creates an empty `improv-restore` file under the lock in `/run/wifi`. A new trial refuses to start while restoration is pending. After an interrupted trial the supervisor waits for the lock, both daemons and the watchdog check. A hold defers restoration. It asks the supplicant to reload its runtime file using `reconfigure`. A failed request leaves the marker for another step. If status also stops responding, the usual 600-second threshold and restart budgets apply. A reload discards any unrelated in-memory profile edits too, so provisioning requires exclusive control of the profiles.
 
+If a writer exits with `improv-publish` present, the supervisor runs `opendot-agent recover-wifi` under the same lock with a timeout. The command re-reads the stored profile and replaces both RAM copies. If the first save stopped before any profile was published, both original files stay in place. If the command fails, the supervisor leaves the marker for retry. Success changes it back to `improv-restore` before reloading. Conflicting markers prevent both actions. A pending publication excludes new trials.
+
 An acknowledged reload or a normal rollback after selecting a network renames the marker to `improv-renew`. On association the supervisor requests DHCP renewal even if the previous address still looks usable. It removes the marker after successfully signalling the DHCP client. Normal lease health checks still apply. The markers only survive a process restart within the same boot.
 
 ### Operational controls

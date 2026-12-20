@@ -278,7 +278,7 @@ jobs:
         run: |
           curl --fail --location --retry 3 --proto '=https' -o target/wpa.tar.gz https://sources.buildroot.net/wpa_supplicant/wpa_supplicant-2.11.tar.gz
           sh tools/improv-probe/wpa.sh target/wpa.tar.gz
-      - name: Bind and close the Improv ATT listener without a radio
+      - name: Check UBIFS profile remounts and the Improv ATT listener on ARM64
         run: sh tools/improv-probe/run.sh
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh

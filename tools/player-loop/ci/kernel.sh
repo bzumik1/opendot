@@ -12,11 +12,13 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
     make -s -C /linux O=/out allnoconfig
     grep -vE "^CONFIG_(MTD|LOCALVERSION)" /lab/kernel.config >> /out/.config
     cat /lab/kernel-net.config >> /out/.config
-    for name in SOUND SND SND_DRIVERS SND_ALOOP SND_PROC_FS SND_PCM HZ_250 BT BT_LE; do
+    echo "CONFIG_MTDRAM_TOTAL_SIZE=0" >> /out/.config
+    for name in MTD MTD_UBI MTD_MTDRAM UBIFS_FS SOUND SND SND_DRIVERS SND_ALOOP SND_PROC_FS SND_PCM HZ_250 BT BT_LE; do
         echo "CONFIG_$name=y" >> /out/.config
     done
     make -s -C /linux O=/out olddefconfig
-    for name in SND_ALOOP SND_PROC_FS SND_PCM HZ_250 INET BT BT_LE; do
+    grep -x "CONFIG_MTDRAM_TOTAL_SIZE=0" /out/.config
+    for name in MTD MTD_UBI MTD_MTDRAM UBIFS_FS SND_ALOOP SND_PROC_FS SND_PCM HZ_250 INET BT BT_LE; do
         grep -x "CONFIG_$name=y" /out/.config
     done
     make -s -C /linux O=/out -j2 Image
