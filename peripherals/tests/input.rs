@@ -5,21 +5,27 @@ use opendot_peripherals::{
     Error,
     input::{
         self, Action, Button, EVENT_BYTES, EVIOCGBIT_KEY, EVIOCGBIT_SW, EVIOCGID, EVIOCGKEY,
-        EVIOCGNAME, EVIOCGPHYS, EVIOCGSW, Event, EventDevice, InputInfo, Inputs, Polarity,
-        SW_MUTE_DEVICE, request_bytes,
+        EVIOCGNAME, EVIOCGPHYS, EVIOCGSW, EVIOCSCLOCKID, Event, EventDevice, InputInfo, Inputs,
+        Polarity, SW_MUTE_DEVICE, request_bytes,
     },
     scene::{Mute, Volume},
     simulate::{self, SimulatedInput},
 };
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
+    ffi::c_long,
     io,
+    time::Duration,
 };
 
 const KEY: u16 = 1;
 const SW: u16 = 5;
 const REPORT: (u16, u16, i32) = (0, 0, 0);
 const DROPPED: (u16, u16, i32) = (0, 3, 0);
+const CLOCK_MONOTONIC: i32 = 1;
+
+type TimedRecord = (c_long, c_long, (u16, u16, i32));
 
 enum Step {
     Data(Vec<u8>),
@@ -38,6 +44,8 @@ struct Synthetic {
     state_error: Option<i32>,
     steps: VecDeque<Step>,
     reply_bytes: HashMap<u32, usize>,
+    clock: Cell<Option<i32>>,
+    clock_reply: Result<usize, i32>,
 }
 
 impl Synthetic {
@@ -54,6 +62,8 @@ impl Synthetic {
             state_error: None,
             steps: VecDeque::new(),
             reply_bytes: HashMap::new(),
+            clock: Cell::new(None),
+            clock_reply: Ok(0),
         }
     }
 
@@ -65,6 +75,19 @@ impl Synthetic {
             data.extend(code.to_ne_bytes());
             data.extend(value.to_ne_bytes());
         }
+        self.steps.push_back(Step::Data(data));
+    }
+
+    fn send_timed(&mut self, records: &[TimedRecord]) {
+        let mut data = Vec::new();
+        for (seconds, micros, (kind, code, value)) in records {
+            data.extend(seconds.to_ne_bytes());
+            data.extend(micros.to_ne_bytes());
+            data.extend(kind.to_ne_bytes());
+            data.extend(code.to_ne_bytes());
+            data.extend(value.to_ne_bytes());
+        }
+        assert_eq!(data.len(), records.len() * EVENT_BYTES);
         self.steps.push_back(Step::Data(data));
     }
 
@@ -88,6 +111,11 @@ impl EventDevice for Synthetic {
     fn query(&self, request: u32, buf: &mut [u8]) -> io::Result<usize> {
         assert_eq!(buf.len(), request_bytes(request));
         match request {
+            EVIOCSCLOCKID => {
+                let clock = i32::from_ne_bytes(buf.try_into().unwrap());
+                self.clock.set(Some(clock));
+                return self.clock_reply.map_err(io::Error::from_raw_os_error);
+            }
             EVIOCGID => {
                 for (bytes, value) in buf.chunks_mut(2).zip(self.id) {
                     bytes.copy_from_slice(&value.to_ne_bytes());
@@ -144,6 +172,14 @@ fn info() -> InputInfo {
 
 fn open(device: Synthetic, polarity: Polarity) -> Inputs<Synthetic> {
     Inputs::new(device, &info(), polarity).unwrap()
+}
+
+fn monotonic() -> Inputs<Synthetic> {
+    Inputs::new_monotonic(Synthetic::new(), &info(), Polarity::SetIsMuted).unwrap()
+}
+
+fn at(seconds: u64, micros: u32) -> Duration {
+    Duration::new(seconds, micros * 1000)
 }
 
 #[test]
@@ -704,5 +740,177 @@ fn a_contract_breaking_snapshot_during_resync_closes_the_input() {
             assert_eq!(inputs.switch(), None);
             assert!(matches!(inputs.read(), Err(Error::Closed)));
         }
+    }
+}
+
+#[test]
+fn new_monotonic_selects_the_monotonic_clock() {
+    let inputs = monotonic();
+    assert_eq!(inputs.device().clock.get(), Some(CLOCK_MONOTONIC));
+    assert_eq!(inputs.mute(), Mute::Off);
+    let inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    assert_eq!(inputs.device().clock.get(), None);
+}
+
+#[test]
+fn new_monotonic_refuses_a_device_that_rejects_the_clock() {
+    for reply in [Err(25), Err(22), Ok(1), Ok(4)] {
+        let mut device = Synthetic::new();
+        device.clock_reply = reply;
+        assert!(Inputs::new_monotonic(device, &info(), Polarity::SetIsMuted).is_err());
+    }
+}
+
+#[test]
+fn read_timed_needs_the_monotonic_clock() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs
+        .device_mut()
+        .send_timed(&[(10, 0, (KEY, 138, 1)), (10, 0, REPORT)]);
+    assert!(inputs.read_timed().is_err());
+    assert!(!inputs.held(Button::Action));
+}
+
+#[test]
+fn timestamps_follow_each_event_through_split_packets() {
+    let records = [
+        (10, 500_000, (KEY, 138, 1)),
+        (10, 500_000, REPORT),
+        (11, 250_000, (KEY, 138, 0)),
+        (11, 250_000, REPORT),
+    ];
+    let expected = [
+        (
+            at(10, 500_000),
+            Event::Button(Button::Action, Action::Press),
+        ),
+        (
+            at(11, 250_000),
+            Event::Button(Button::Action, Action::Release),
+        ),
+    ];
+    for split in 1..records.len() {
+        let mut inputs = monotonic();
+        inputs.device_mut().send_timed(&records[..split]);
+        assert_eq!(inputs.read_timed().unwrap(), &expected[..split / 2]);
+        inputs.device_mut().send_timed(&records[split..]);
+        assert_eq!(inputs.read_timed().unwrap(), &expected[split / 2..]);
+        assert!(!inputs.held(Button::Action));
+    }
+}
+
+#[test]
+fn several_reports_in_one_read_keep_their_own_times() {
+    let mut inputs = monotonic();
+    inputs.device_mut().send_timed(&[
+        (10, 999_999, (KEY, 138, 1)),
+        (10, 999_999, REPORT),
+        (11, 0, (KEY, 115, 1)),
+        (11, 0, REPORT),
+        (11, 0, (KEY, 115, 0)),
+        (11, 0, REPORT),
+        (12, 1, (SW, SW_MUTE_DEVICE, 1)),
+        (12, 1, REPORT),
+    ]);
+    assert_eq!(
+        inputs.read_timed().unwrap(),
+        [
+            (
+                at(10, 999_999),
+                Event::Button(Button::Action, Action::Press)
+            ),
+            (at(11, 0), Event::Button(Button::VolumeUp, Action::Press)),
+            (at(11, 0), Event::Button(Button::VolumeUp, Action::Release)),
+            (at(12, 1), Event::MuteSwitch(true)),
+        ]
+    );
+    assert_eq!(inputs.mute(), Mute::On);
+    inputs
+        .device_mut()
+        .send_timed(&[(12, 1, (KEY, 138, 0)), (12, 1, REPORT)]);
+    assert_eq!(
+        inputs.read_timed().unwrap(),
+        [(at(12, 1), Event::Button(Button::Action, Action::Release))]
+    );
+}
+
+#[test]
+fn invalid_or_reversed_times_close_the_input() {
+    let press = (KEY, 138, 1);
+    let release = (KEY, 138, 0);
+    let cases: [&[&[TimedRecord]]; 8] = [
+        &[&[(-1, 0, press), (-1, 0, REPORT)]],
+        &[&[(10, -1, press), (10, -1, REPORT)]],
+        &[&[(10, 1_000_000, press), (10, 1_000_000, REPORT)]],
+        &[&[(10, 5, press), (10, 4, REPORT)]],
+        &[&[
+            (10, 5, press),
+            (10, 5, REPORT),
+            (10, 4, release),
+            (10, 4, REPORT),
+        ]],
+        &[&[
+            (11, 0, press),
+            (11, 0, REPORT),
+            (10, 999_999, release),
+            (10, 999_999, REPORT),
+        ]],
+        &[
+            &[(10, 5, press), (10, 5, REPORT)],
+            &[(10, 4, release), (10, 4, REPORT)],
+        ],
+        &[&[(10, 5, press)], &[(10, 4, REPORT)]],
+    ];
+    for reads in cases {
+        let (last, earlier) = reads.split_last().unwrap();
+        let mut inputs = monotonic();
+        for records in earlier {
+            inputs.device_mut().send_timed(records);
+            inputs.read_timed().unwrap();
+        }
+        inputs.device_mut().send_timed(last);
+        assert!(matches!(inputs.read_timed(), Err(Error::Invalid(..))));
+        assert_eq!(inputs.switch(), None);
+        assert_eq!(inputs.mute(), Mute::Unknown);
+        assert!(!inputs.held(Button::Action));
+        inputs
+            .device_mut()
+            .send_timed(&[(20, 0, release), (20, 0, REPORT)]);
+        assert!(matches!(inputs.read_timed(), Err(Error::Closed)));
+    }
+}
+
+#[test]
+fn a_timed_overflow_discards_earlier_taps_and_never_timestamps_a_snapshot() {
+    for split in [true, false] {
+        let mut inputs = monotonic();
+        inputs.device_mut().pressed.push(138);
+        inputs.device_mut().set = true;
+        let mut records = vec![
+            (1, 0, (KEY, 138, 1)),
+            (1, 1, REPORT),
+            (1, 2, (KEY, 138, 0)),
+            (1, 3, REPORT),
+            (1, 4, DROPPED),
+        ];
+        if !split {
+            records.push((1, 5, REPORT));
+        }
+        inputs.device_mut().send_timed(&records);
+        assert_eq!(inputs.read_timed().unwrap(), [(at(1, 4), Event::Lost)]);
+        if split {
+            assert_eq!(inputs.mute(), Mute::Unknown);
+            inputs.device_mut().send_timed(&[(1, 5, REPORT)]);
+            assert!(inputs.read_timed().unwrap().is_empty());
+        }
+        assert!(inputs.held(Button::Action));
+        assert_eq!(inputs.mute(), Mute::On);
+        inputs
+            .device_mut()
+            .send_timed(&[(2, 0, (KEY, 138, 0)), (2, 1, REPORT)]);
+        assert_eq!(
+            inputs.read_timed().unwrap(),
+            [(at(2, 0), Event::Button(Button::Action, Action::Release))]
+        );
     }
 }

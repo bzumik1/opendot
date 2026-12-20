@@ -3,7 +3,7 @@ use crate::{
     files::{self, Files},
     scene::Mute,
 };
-use std::{ffi::c_long, io};
+use std::{ffi::c_long, io, time::Duration};
 
 const WHAT: &str = "gpio-keys input";
 const CLASS: &str = "class/input";
@@ -29,6 +29,7 @@ const fn request(number: u32, bytes: usize) -> u32 {
     2 << 30 | (bytes as u32) << 16 | (b'E' as u32) << 8 | number
 }
 
+pub const EVIOCSCLOCKID: u32 = 0x4004_45a0;
 pub const EVIOCGID: u32 = request(0x02, 8);
 pub const EVIOCGNAME: u32 = request(0x06, TEXT_BYTES);
 pub const EVIOCGPHYS: u32 = request(0x07, TEXT_BYTES);
@@ -260,12 +261,24 @@ fn string(device: &impl EventDevice, request: u32, what: &str) -> Result<String>
     Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
 }
 
+type Timed = (Duration, Event);
+
+fn timestamp(record: &[u8; EVENT_BYTES]) -> Result<Duration> {
+    let seconds = c_long::from_ne_bytes(record[..WORD].try_into().unwrap());
+    let micros = c_long::from_ne_bytes(record[WORD..2 * WORD].try_into().unwrap());
+    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+        return Err(Error::invalid(WHAT, "invalid event timestamp"));
+    }
+    Ok(Duration::new(seconds as u64, micros as u32 * 1000))
+}
+
 pub struct Inputs<D> {
     device: D,
     polarity: Polarity,
     held: [bool; Button::ALL.len()],
     switch: Option<bool>,
-    packet: Vec<(u16, u16, i32)>,
+    packet: Vec<(Duration, u16, u16, i32)>,
+    monotonic: Option<Duration>,
     dropping: bool,
     mute_press_seen: bool,
     closed: bool,
@@ -297,11 +310,27 @@ impl<D: EventDevice> Inputs<D> {
             held: [false; Button::ALL.len()],
             switch: None,
             packet: Vec::new(),
+            monotonic: None,
             dropping: false,
             mute_press_seen: false,
             closed: false,
         };
         inputs.sync(&mut Vec::new())?;
+        Ok(inputs)
+    }
+
+    pub fn new_monotonic(device: D, info: &InputInfo, polarity: Polarity) -> Result<Self> {
+        let mut inputs = Self::new(device, info, polarity)?;
+        let mut clock = 1_i32.to_ne_bytes();
+        if inputs
+            .device
+            .query(EVIOCSCLOCKID, &mut clock)
+            .map_err(io_error("event clock"))?
+            != 0
+        {
+            return Err(Error::invalid(WHAT, "event clock not selected"));
+        }
+        inputs.monotonic = Some(Duration::ZERO);
         Ok(inputs)
     }
 
@@ -322,7 +351,7 @@ impl<D: EventDevice> Inputs<D> {
             || self
                 .packet
                 .iter()
-                .any(|&(kind, code, _)| kind == EV_KEY && code == Button::Mute.code())
+                .any(|&(_, kind, code, _)| kind == EV_KEY && code == Button::Mute.code())
     }
 
     pub fn mute_press_seen(&self) -> bool {
@@ -340,7 +369,7 @@ impl<D: EventDevice> Inputs<D> {
     fn switch_pending(&self) -> bool {
         self.packet
             .iter()
-            .any(|&(kind, code, _)| (kind, code) == (EV_SW, SW_MUTE_DEVICE))
+            .any(|&(_, kind, code, _)| (kind, code) == (EV_SW, SW_MUTE_DEVICE))
     }
 
     pub fn mute(&self) -> Mute {
@@ -354,10 +383,24 @@ impl<D: EventDevice> Inputs<D> {
     }
 
     pub fn read(&mut self) -> Result<Vec<Event>> {
+        Ok(self.batch()?.into_iter().map(|(_, event)| event).collect())
+    }
+
+    pub fn read_timed(&mut self) -> Result<Vec<Timed>> {
+        if self.monotonic.is_none() {
+            return Err(Error::invalid(WHAT, "monotonic event clock required"));
+        }
+        self.batch()
+    }
+
+    fn batch(&mut self) -> Result<Vec<Timed>> {
         if self.closed {
             return Err(Error::Closed);
         }
-        self.mute_press_seen = self.packet.contains(&(EV_KEY, Button::Mute.code(), 1));
+        self.mute_press_seen = self
+            .packet
+            .iter()
+            .any(|&(_, kind, code, value)| (kind, code, value) == (EV_KEY, Button::Mute.code(), 1));
         let events = self.read_open();
         if events.is_err() {
             self.closed = true;
@@ -368,7 +411,7 @@ impl<D: EventDevice> Inputs<D> {
         events
     }
 
-    fn read_open(&mut self) -> Result<Vec<Event>> {
+    fn read_open(&mut self) -> Result<Vec<Timed>> {
         let mut buf = [0; EVENT_BYTES * BATCH];
         let n = match self.device.read(&mut buf) {
             Ok(0) => return Err(Error::invalid("gpio-keys events", "end of file")),
@@ -390,6 +433,13 @@ impl<D: EventDevice> Inputs<D> {
         let mut events = Vec::new();
         let mut resync = false;
         for record in records {
+            if let Some(last) = &mut self.monotonic {
+                let at = timestamp(record)?;
+                if at < *last {
+                    return Err(Error::invalid(WHAT, "event clock went backwards"));
+                }
+                *last = at;
+            }
             let half = |i: usize| u16::from_ne_bytes([record[i], record[i + 1]]);
             let (kind, code) = (half(2 * WORD), half(2 * WORD + 2));
             let value = i32::from_ne_bytes([
@@ -419,38 +469,42 @@ impl<D: EventDevice> Inputs<D> {
         Ok(events)
     }
 
-    fn record(&mut self, kind: u16, code: u16, value: i32, events: &mut Vec<Event>) {
+    fn record(&mut self, kind: u16, code: u16, value: i32, events: &mut Vec<Timed>) {
         match (kind, code) {
             (EV_SYN, SYN_REPORT) => {
-                for (kind, code, value) in std::mem::take(&mut self.packet) {
-                    self.apply(kind, code, value, events);
+                for (at, kind, code, value) in std::mem::take(&mut self.packet) {
+                    self.apply(at, kind, code, value, events);
                 }
             }
             (EV_KEY | EV_SW, _) => {
                 if self.packet.len() == MAX_PACKET {
                     self.drop_packet(events);
                 } else {
-                    self.packet.push((kind, code, value));
+                    self.packet
+                        .push((self.monotonic.unwrap_or_default(), kind, code, value));
                 }
             }
             _ => {}
         }
     }
 
-    fn drop_packet(&mut self, events: &mut Vec<Event>) {
+    fn drop_packet(&mut self, events: &mut Vec<Timed>) {
         self.packet.clear();
         self.switch = None;
         if !self.dropping {
             self.dropping = true;
-            events.push(Event::Lost);
+            if self.monotonic.is_some() {
+                events.clear();
+            }
+            events.push((self.monotonic.unwrap_or_default(), Event::Lost));
         }
     }
 
-    fn apply(&mut self, kind: u16, code: u16, value: i32, events: &mut Vec<Event>) {
+    fn apply(&mut self, at: Duration, kind: u16, code: u16, value: i32, events: &mut Vec<Timed>) {
         if kind == EV_SW {
             if code == SW_MUTE_DEVICE && self.switch != Some(value != 0) {
                 self.switch = Some(value != 0);
-                events.push(Event::MuteSwitch(value != 0));
+                events.push((at, Event::MuteSwitch(value != 0)));
             }
             return;
         }
@@ -464,18 +518,22 @@ impl<D: EventDevice> Inputs<D> {
             _ => return,
         };
         self.held[i] = value != 0;
-        events.push(Event::Button(button, action));
+        events.push((at, Event::Button(button, action)));
     }
 
-    fn sync(&mut self, events: &mut Vec<Event>) -> Result<()> {
+    fn sync(&mut self, events: &mut Vec<Timed>) -> Result<()> {
         let keys: [u8; KEY_BYTES] = bits(&self.device, EVIOCGKEY, "key state")?;
         let switches: [u8; SWITCH_BYTES] = bits(&self.device, EVIOCGSW, "switch state")?;
+        let count = events.len();
         for button in Button::ALL {
             let value = i32::from(bit(&keys, button.code()));
-            self.apply(EV_KEY, button.code(), value, events);
+            self.apply(Duration::ZERO, EV_KEY, button.code(), value, events);
         }
         let set = i32::from(bit(&switches, SW_MUTE_DEVICE));
-        self.apply(EV_SW, SW_MUTE_DEVICE, set, events);
+        self.apply(Duration::ZERO, EV_SW, SW_MUTE_DEVICE, set, events);
+        if self.monotonic.is_some() {
+            events.truncate(count);
+        }
         Ok(())
     }
 }

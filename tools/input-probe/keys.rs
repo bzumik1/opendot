@@ -17,6 +17,7 @@ pub type Clock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 use opendot_peripherals::{
     Error,
     files::Tree,
+    improv::{Session, State as ImprovState},
     input::{self as buttons, Action, Button, Event, Inputs, Polarity as PanelPolarity},
     kernel::Evdev,
     scene::Mute,
@@ -33,12 +34,60 @@ fn events(client: &mut Inputs<Evdev>, expected: &[Event]) {
     assert!(!client.device().wait(Duration::ZERO).unwrap());
 }
 
+fn gestures(path: &Path, info: &buttons::InputInfo) {
+    let mut keys =
+        Inputs::new_monotonic(Evdev::open(path).unwrap(), info, PanelPolarity::SetIsMuted).unwrap();
+    let mut session = Session::default();
+    let mut tap = |hold: Duration, assist: bool, state: Option<ImprovState>| {
+        send("down");
+        std::thread::sleep(hold);
+        send("up");
+        let batch = keys.read_timed().unwrap();
+        let &[(start, press), (end, release)] = batch.as_slice() else {
+            panic!("expected both Action edges in one read");
+        };
+        assert_eq!(press, Event::Button(Button::Action, Action::Press));
+        assert_eq!(release, Event::Button(Button::Action, Action::Release));
+        assert!(end - start >= hold);
+        assert!(!session.route(start, press));
+        assert_eq!(session.route(end, release), assist);
+        assert_eq!(session.poll(end), state);
+    };
+    tap(Duration::from_millis(20), true, None);
+    tap(
+        Duration::from_millis(5100),
+        false,
+        Some(ImprovState::AuthorizationRequired),
+    );
+    tap(
+        Duration::from_millis(20),
+        false,
+        Some(ImprovState::Authorized),
+    );
+    send("flood");
+    send("down");
+    let lost = keys.read_timed().unwrap();
+    assert!(matches!(lost.as_slice(), [(_, Event::Lost)]));
+    assert!(!session.route(lost[0].0, lost[0].1));
+    assert!(keys.held(Button::Action));
+    send("up");
+    let release = keys.read_timed().unwrap();
+    assert!(matches!(
+        release.as_slice(),
+        [(_, Event::Button(Button::Action, Action::Release))]
+    ));
+    assert!(!session.route(release[0].0, release[0].1));
+    assert_eq!(session.poll(release[0].0), None);
+    println!("INPUT-TIME queued=3 assist=1 opened=1 authorized=1 lost=1 replay=0");
+}
+
 fn main() {
     let sys = Tree::new("/sys");
     let info = buttons::discover(&sys).unwrap();
     let node = fs::canonicalize(Path::new("/sys/class/input").join(&info.event)).unwrap();
     assert!(node.starts_with("/sys/devices/key-lab"));
     let path = Path::new("/dev/input").join(&info.event);
+    gestures(&path, &info);
     mute_ring::run();
     edges::run(&path);
     let open = |polarity| Inputs::new(Evdev::open(&path).unwrap(), &info, polarity).unwrap();
