@@ -82,6 +82,12 @@ The input checks the reading again under the queue lock when the listener return
 
 Tests advance the clock inside the callback to one nanosecond before the 100 ms limit, exactly to the limit and past it. They also cover an active queue and a refused start followed by clock reversal. The simulation tests delay a switch query by 100 or 150 ms with and without a session. They check the listener, queue, lost session and hold. A separate 50 ms delay tests admission one nanosecond before expiry and at expiry. These checks cover software delays after polling begins. They cannot detect an unreported physical press or bound the time before an event reaches the kernel.
 
+### Interrupting a session during a switch poll
+
+The simulated input passes a one-shot queue close to `MuteEvents::poll_guarded`. A failed, muted or inconsistent state query revokes the tap before draining events. A mute edge or lost-event marker revokes it before the next device read. A failed drain revokes it before validating timestamps. The poll still finishes so the gate and agent can report the reason. Closing the tap discards the queue and invalidates the current session independently of the voice lock.
+
+The Noise test `encrypted_audio_stops_during_switch_poll` queues generated samples and pauses the capture thread at the clock read after the drain. The client accepts the request while the poll is suspended. Before the fix a failed query could still deliver one audio frame. An unplug, lost events, a press and a pulse must now give the client only a stop request. An unchanged switch must still deliver the frame and end marker. This covers faults observed by the simulated event reader. It cannot detect an unreported hardware change or establish physical mute timing.
+
 ### Final check before handing a frame to the connection
 
 A successful queue read can become invalid before the agent hands the message to the connection. After encoding each 512-sample frame or end marker, the sender checks the source again. A lost session aborts the run, drops the remaining queue and sends the stop request without handing over the stale message. A completed capture can still have valid queued audio. The check leaves ordinary capture transitions to the existing observer and precedes the final ring check.

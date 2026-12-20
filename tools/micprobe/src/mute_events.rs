@@ -147,9 +147,22 @@ where
         Ok(())
     }
 
-    pub fn poll(&mut self, mut now_ns: impl FnMut() -> u64) -> Poll {
+    pub fn poll(&mut self, now_ns: impl FnMut() -> u64) -> Poll {
+        self.poll_guarded(now_ns, || {})
+    }
+
+    pub fn poll_guarded(&mut self, mut now_ns: impl FnMut() -> u64, revoke: impl FnOnce()) -> Poll {
+        let mut revoke = Some(revoke);
+        let mut close = || {
+            if let Some(revoke) = revoke.take() {
+                revoke();
+            }
+        };
         let taken_ns = now_ns();
         let attaching = self.device.is_none();
+        if attaching || taken_ns < self.last_poll_ns {
+            close();
+        }
         if attaching && let Err(status) = self.attach() {
             self.failures += 1;
             return self.conclude(taken_ns, Vec::new(), None, Some(status));
@@ -158,7 +171,15 @@ where
             return self.conclude(taken_ns, Vec::new(), None, Some(Status::Verifying));
         };
         let state = query_mute_switch(dev);
-        let drained = drain(dev);
+        if !matches!(state, Ok(raw) if self.polarity.reading(raw) == MuteReading::Unmuted
+            && self.folded.is_none_or(|last| raw == last))
+        {
+            close();
+        }
+        let drained = drain(dev, &mut close);
+        if drained.doubt.is_some() {
+            close();
+        }
         if drained.gone || state.is_err() {
             self.device = None;
             self.failures += 1;
@@ -266,7 +287,7 @@ where
     }
 }
 
-fn drain(dev: &mut impl EventDevice) -> Drained {
+fn drain(dev: &mut impl EventDevice, close: &mut impl FnMut()) -> Drained {
     let mut out = Drained::default();
     let mut buf = [0u8; EVENTS_PER_READ * EVENT_BYTES];
     let mut interruptions = 0;
@@ -299,7 +320,14 @@ fn drain(dev: &mut impl EventDevice) -> Drained {
             }
         };
         let (events, rest) = buf[..n].as_chunks::<EVENT_BYTES>();
-        out.events.extend(events.iter().map(InputEvent::decode));
+        for event in events.iter().map(InputEvent::decode) {
+            if (event.kind == EV_SYN && event.code == SYN_DROPPED)
+                || (usize::from(event.kind) == EV_SW && usize::from(event.code) == SW_MUTE_DEVICE)
+            {
+                close();
+            }
+            out.events.push(event);
+        }
         if !rest.is_empty() {
             out.doubt = Some(Status::PartialRead);
             out.gone = true;

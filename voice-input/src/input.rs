@@ -179,7 +179,9 @@ where
             mono_ns: captured.mono_ns,
             uncertainty_ns: captured.uncertainty_ns,
         });
-        let poll = self.events.poll(|| (self.clock)());
+        let poll = self
+            .events
+            .poll_guarded(|| (self.clock)(), || self.shared.close());
         for reading in &poll.readings {
             self.pipeline.observe(*reading);
         }

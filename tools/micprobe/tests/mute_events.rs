@@ -62,6 +62,7 @@ struct Kernel {
     short_bitmap: bool,
     tail: Option<Vec<u8>>,
     interrupts: usize,
+    reads: usize,
     endless: bool,
     press_after_state: Option<u64>,
 }
@@ -152,6 +153,7 @@ impl EventDevice for Device {
     }
     fn read_events(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut k = self.0.borrow_mut();
+        k.reads += 1;
         if k.gone {
             return Err(io::Error::from_raw_os_error(19));
         }
@@ -1066,5 +1068,49 @@ mod linux {
             s.poll(now).status,
             Status::OpenFailed(io::ErrorKind::NotFound)
         );
+    }
+}
+
+#[test]
+fn guarded_poll_revokes_before_another_device_read() {
+    for (case, expected) in [
+        ("clear", None),
+        ("unrelated", None),
+        ("state", Some(0)),
+        ("muted", Some(0)),
+        ("edge", Some(1)),
+        ("dropped", Some(1)),
+        ("partial", Some(1)),
+    ] {
+        let mut b = Bench::ready();
+        let now = b.at(10);
+        let mut kernel = b.kernel.borrow_mut();
+        kernel.reads = 0;
+        match case {
+            "clear" => {}
+            "unrelated" => kernel.packet(now, 1, 115, 1),
+            "state" => kernel.state_error = true,
+            "muted" => kernel.switch(now, true),
+            "edge" => kernel.press_after_state = Some(now),
+            "dropped" => kernel.packet(now, 0, 3, 0),
+            "partial" => kernel.tail = Some(vec![1]),
+            _ => unreachable!(),
+        }
+        drop(kernel);
+        let mut revoked_at = None;
+        let mut clocks = 0;
+        let poll = b.sensor.poll_guarded(
+            || {
+                clocks += 1;
+                now
+            },
+            || revoked_at = Some(b.kernel.borrow().reads),
+        );
+        assert_eq!(revoked_at, expected, "{case}");
+        assert_eq!(clocks, 2);
+        if expected.is_none() {
+            assert_eq!(poll.status, Status::Ok);
+            assert_eq!(poll.readings[0].reading, MuteReading::Unmuted);
+        }
     }
 }

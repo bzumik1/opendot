@@ -119,6 +119,15 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --features simulated-voice-input
           pip install aioesphomeapi==46.35.1
+      - name: Stop encrypted audio on switch faults and expiry under QEMU
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
+        run: |
+          cargo test --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --bin opendot-agent --features simulated-voice-input encrypted_audio_ | tee target/switch.log
+          grep -Fx 'test voice_input::tests::encrypted_audio_stops_during_switch_poll ... ok' target/switch.log
+          grep -Fx 'test voice_input::tests::encrypted_audio_rechecks_switch_age_after_dequeue ... ok' target/switch.log
+          grep -F 'test result: ok.' target/switch.log
+        shell: bash
       - name: Whole chain under QEMU, simulated time
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part simulated-time
       - name: Whole chain under QEMU, real time

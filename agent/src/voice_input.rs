@@ -1353,6 +1353,110 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_audio_stops_during_switch_poll() {
+        for cause in ["unplug", "lost", "press", "pulse", "clear"] {
+            let time = Arc::new(AtomicU64::new(START_NS));
+            let (paused, waiting) = channel();
+            let (resume, permit) = channel();
+            let polling = Arc::new(std::sync::OnceLock::new());
+            let clock: Clock = {
+                let time = Arc::clone(&time);
+                let polling = Arc::clone(&polling);
+                let calls = AtomicU64::new(0);
+                let permit = std::sync::Mutex::new(permit);
+                Arc::new(move || {
+                    if polling.get() == Some(&thread::current().id())
+                        && calls.fetch_add(1, Ordering::SeqCst) == 2
+                    {
+                        paused.send(()).unwrap();
+                        permit
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    time.load(Ordering::SeqCst)
+                })
+            };
+            let mut mics = Microphones::new(
+                {
+                    let time = Arc::clone(&time);
+                    Arc::new(move || time.load(Ordering::SeqCst))
+                },
+                SEED,
+            );
+            let (mut input, tap) = Input::ul9(
+                mics.switch(),
+                POLARITY,
+                0,
+                policy(SYNTHETIC_LATENCY_MS),
+                clock,
+            )
+            .unwrap();
+            let voice = Arc::new(voice(tap.clone()));
+            let mut config = noise_config();
+            config.voice = Some(Arc::clone(&voice));
+            let mut client = connect(start(config));
+            subscribe_client(&mut client, 4);
+            let mut feed = |mics: &mut Microphones| {
+                let (block, end) = mics.block_of(1920);
+                time.store(end.mono_ns, Ordering::SeqCst);
+                input.block(&block, end)
+            };
+            for _ in 0..100 {
+                if feed(&mut mics) == State::Open {
+                    break;
+                }
+            }
+            voice.set_mute(Mute::Off);
+            voice.start(1).unwrap();
+            for _ in 0..35 {
+                assert_eq!(feed(&mut mics), State::Open);
+            }
+            let now = time.load(Ordering::SeqCst);
+            match cause {
+                "unplug" => mics.switch().unplug(UNPLUGGED_NS),
+                "lost" => mics.switch().lose_events(),
+                "press" | "pulse" => {
+                    mics.switch().schedule_edge(now + 1_000_000, true);
+                    if cause == "pulse" {
+                        mics.switch().schedule_edge(now + 2_000_000, false);
+                    }
+                }
+                _ => {}
+            }
+            assert!(!client.expect(RUN_REQUEST).is_empty());
+            thread::scope(|scope| {
+                let poll = scope.spawn(|| {
+                    polling.set(thread::current().id()).unwrap();
+                    feed(&mut mics)
+                });
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                client.send(crate::voice::RUN_RESPONSE as u16, &[]);
+                if cause == "clear" {
+                    assert_eq!(audio(&client.expect(AUDIO)).unwrap().len(), FRAME_BYTES);
+                } else {
+                    assert!(client.expect(RUN_REQUEST).is_empty(), "{cause}");
+                    assert_eq!(voice.status().sent, 0, "{cause}");
+                    assert!(tap.dropped() >= FRAME_SAMPLES as u64, "{cause}");
+                    assert!(tap.start(1).is_none());
+                }
+                resume.send(()).unwrap();
+                let state = poll.join().unwrap();
+                if cause != "clear" {
+                    assert!(matches!(state, State::Closed(_)), "{cause}");
+                }
+            });
+            if cause == "clear" {
+                assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            }
+            end_run(&mut client);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+        }
+    }
+
+    #[test]
     fn encrypted_audio_rechecks_switch_age_after_dequeue() {
         for age50 in [false, true] {
             let limit = if age50 { 50_000_000 } else { 100_000_000 };
