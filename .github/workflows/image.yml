@@ -12,6 +12,11 @@ on:
         type: boolean
         default: false
         required: false
+      ul9_ring:
+        description: Include the optional UL9 ring agent without starting it or uploading the image
+        type: boolean
+        default: false
+        required: false
       boot_observer:
         description: Include the read-only boot observer without starting it or uploading the image
         type: boolean
@@ -21,6 +26,9 @@ on:
     paths:
       - buildroot/**
       - agent/**
+      - voice-input/**
+      - tools/micprobe/**
+      - wake-word/**
       - peripherals/**
       - bootctl/**
       - bootctl-ubi/src/**
@@ -36,6 +44,7 @@ on:
       - bootloader/u-boot/src/board/opendot/cannoli/**
       - bootctl-ubi/Cargo.*
       - tools/check-observer-image.sh
+      - tools/test-ul9-startup.sh
       - tools/check-ram-audio-fit.py
       - tools/test-ram-audio-board.sh
       - tools/test-ram-audio-fit.py
@@ -59,6 +68,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
+      UL9_RING: ${{ inputs.ul9_ring && '1' || '0' }}
       IMPROV: ${{ inputs.improv && '1' || '0' }}
       BOOT_OBSERVER: ${{ inputs.boot_observer && '1' || '0' }}
       AGENT_HTTPS: ${{ inputs.agent_https && '1' || '0' }}
@@ -78,6 +88,7 @@ jobs:
           restore-keys: buildroot-dl-
       - name: Build
         env:
+          OPENDOT_UL9_RING: ${{ env.UL9_RING }}
           OPENDOT_IMPROV: ${{ env.IMPROV }}
           OPENDOT_BOOT_OBSERVER: ${{ env.BOOT_OBSERVER }}
           OPENDOT_AGENT_HTTPS: ${{ env.AGENT_HTTPS }}
@@ -93,11 +104,11 @@ jobs:
           cd out/build/images
           sha256sum -c SHA256SUMS
           ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs system-cannoli-base.manifest
-      - name: Check boot observer selection in SquashFS
+      - name: Check optional components in SquashFS
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
-          sh tools/check-observer-image.sh out/build "$BOOT_OBSERVER" "$IMPROV"
+          sh tools/check-observer-image.sh out/build "$BOOT_OBSERVER" "$IMPROV" "$UL9_RING"
           if [ "$BOOT_OBSERVER" = 1 ]; then
             cp out/build/images/system-cannoli-base.sqfs "$RUNNER_TEMP/observer.sqfs"
           fi
@@ -108,22 +119,31 @@ jobs:
           aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY -o "$helper" tools/od-alsactl.c
           sh tools/test-ram-audio-board.sh out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
           python3 -IB tools/test-ram-audio-fit.py out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
-      - name: Enable Improv and the observer, then reproduce the default image
+      - name: Enable Improv, the observer and UL9 ring, then reproduce the default image
         if: github.event_name == 'pull_request'
         run: |
           cp out/build/images/SHA256SUMS "$RUNNER_TEMP/default-sums"
+          reader=out/build/host/bin/unsquashfs
+          image=out/build/images/system-cannoli-base.sqfs
+          "$reader" -cat "$image" usr/bin/opendot-agent > "$RUNNER_TEMP/default-agent"
           for observer in 1 0; do
-            OPENDOT_JOBS=$(nproc) OPENDOT_BOOT_OBSERVER=$observer OPENDOT_IMPROV=$observer tools/build-image.sh > "$RUNNER_TEMP/rebuild-$observer.log" 2>&1 || {
+            OPENDOT_JOBS=$(nproc) OPENDOT_BOOT_OBSERVER=$observer OPENDOT_IMPROV=$observer OPENDOT_UL9_RING=$observer tools/build-image.sh > "$RUNNER_TEMP/rebuild-$observer.log" 2>&1 || {
               tail -80 "$RUNNER_TEMP/rebuild-$observer.log"
               exit 1
             }
             (cd out/build/images && sha256sum -c SHA256SUMS)
-            sh tools/check-observer-image.sh out/build "$observer" "$observer"
+            sh tools/check-observer-image.sh out/build "$observer" "$observer" "$observer"
+            "$reader" -cat "$image" usr/bin/opendot-agent > "$RUNNER_TEMP/rebuilt-agent"
+            cmp "$RUNNER_TEMP/default-agent" "$RUNNER_TEMP/rebuilt-agent"
             if [ "$observer" = 1 ]; then
               cp out/build/images/system-cannoli-base.sqfs "$RUNNER_TEMP/observer.sqfs"
             fi
           done
           (cd out/build/images && sha256sum -c "$RUNNER_TEMP/default-sums")
+      - name: Test UL9 startup isolation in both image variants
+        if: github.event_name == 'pull_request'
+        run: |
+          sh tools/test-ul9-startup.sh out/build/host "$RUNNER_TEMP/observer.sqfs" out/build/images/system-cannoli-base.sqfs
       - name: Verify the packaged Dropbear with the observer and lab installer on ARM64
         if: github.event_name == 'pull_request' || env.BOOT_OBSERVER == '1'
         timeout-minutes: 105
@@ -160,9 +180,9 @@ jobs:
       - name: Summarize the build
         if: always()
         run: |
-          if [ "$IMPROV" = 1 ] || [ "$AGENT_HTTPS" = 1 ] || [ "$BOOT_OBSERVER" = 1 ]; then
+          if [ "$IMPROV" = 1 ] || [ "$AGENT_HTTPS" = 1 ] || [ "$BOOT_OBSERVER" = 1 ] || [ "$UL9_RING" = 1 ]; then
             {
-              echo "### Image variant: OPENDOT_IMPROV=$IMPROV OPENDOT_AGENT_HTTPS=$AGENT_HTTPS OPENDOT_BOOT_OBSERVER=$BOOT_OBSERVER"
+              echo "### Image variant: OPENDOT_IMPROV=$IMPROV OPENDOT_AGENT_HTTPS=$AGENT_HTTPS OPENDOT_BOOT_OBSERVER=$BOOT_OBSERVER OPENDOT_UL9_RING=$UL9_RING"
               echo
               echo "No artifacts are uploaded for this variant."
             } >> "$GITHUB_STEP_SUMMARY"
@@ -174,7 +194,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7
-        if: env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0'
+        if: env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0' && env.UL9_RING == '0'
         with:
           name: opendot-cannoli
           path: |
@@ -185,7 +205,7 @@ jobs:
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7
-        if: always() && env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0'
+        if: always() && env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0' && env.UL9_RING == '0'
         with:
           name: build-log
           path: build.log

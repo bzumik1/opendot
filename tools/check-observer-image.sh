@@ -7,12 +7,20 @@ fail() {
 	exit 1
 }
 
-improv=${3-0}
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-	echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1]" >&2
-	exit 2
+startup_only=0
+if [ "$#" = 2 ] && [ "$1" = --ul9-startup-only ]; then
+	startup_only=1
+	build=$2
+else
+	improv=${3-0}
+	ul9_ring=${4-0}
+	if [ "$#" -lt 2 ] || [ "$#" -gt 4 ] || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+		echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1] [0|1] or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
+		exit 2
+	fi
+	build=$1
+	observer=$2
 fi
-build=$1
 image=$build/images/system-cannoli-base.sqfs
 reader=$build/host/bin/unsquashfs
 work=$(mktemp -d)
@@ -28,13 +36,35 @@ if grep -E '^squashfs-root/(etc/opendot/(boot[.]seed|observe[.]key)|run/observe[
 	echo "unexpected boot seed in system image" >&2
 	exit 1
 fi
-"$reader" -no-progress -no-xattrs -d "$root" "$image" etc/init.d usr/bin usr/share/licenses/opendot-agent
-test -x "$root/etc/init.d/S99opendot-boot" || fail "missing boot completion script"
-if grep -rF opendot-boot-observe "$root/etc/init.d"; then
-	echo "unexpected observer startup in system image" >&2
-	exit 1
+set -- etc sbin usr/sbin
+if [ "$startup_only" = 0 ]; then
+	set -- "$@" usr/bin usr/share/licenses/opendot-agent
+	if [ "$ul9_ring" = 1 ]; then
+		set -- "$@" lib usr/lib
+	fi
+fi
+"$reader" -no-progress -no-xattrs -d "$root" "$image" "$@"
+(
+	cd "$root"
+	find -P . \
+		\! \( -path . -o -path ./usr \
+		-o -path ./etc -o -path './etc/*' \
+		-o -path ./sbin -o -path './sbin/*' \
+		-o -path ./usr/sbin -o -path './usr/sbin/*' \) -prune -o \
+		\( -type f -exec sh -c '
+			grep -IlE "opendot-agent-ul9|serve-ul9" "$@"
+			[ "$?" -le 1 ]
+		' sh {} + \
+		-o \( -lname opendot-agent-ul9 -o -lname '*/opendot-agent-ul9' \) -print \)
+) > "$work/startup-matches" || fail "could not scan UL9 startup"
+[ ! -s "$work/startup-matches" ] || fail "unexpected UL9 startup in system image"
+[ "$startup_only" = 0 ] || exit 0
+[ ! -L "$root/etc" ] && [ ! -L "$root/etc/init.d" ] &&
+	test -x "$root/etc/init.d/S99opendot-boot" || fail "missing boot completion script"
+if grep -rIlF --devices=skip opendot-boot-observe "$root/etc/init.d" > "$work/startup-matches"; then
+	fail "unexpected observer startup in system image"
 else
-	[ "$?" = 1 ]
+	[ "$?" = 1 ] || fail "could not scan observer startup"
 fi
 for f in usr/bin/opendot-improv etc/init.d/S43opendot-improv usr/share/licenses/opendot-agent/improv-crates.txt; do
 	if [ "$improv" = 0 ]; then
@@ -56,7 +86,43 @@ if [ "$improv" = 1 ]; then
 	qemu-aarch64 "$root/usr/bin/opendot-improv" --invalid || status=$?
 	[ "$status" = 2 ] || fail "invalid Improv argument returned $status"
 fi
-if [ "$2" = 0 ]; then
+ul9_bin=usr/bin/opendot-agent-ul9
+ul9_notice=usr/share/licenses/opendot-agent/ul9-ring-crates.txt
+if [ "$ul9_ring" = 0 ]; then
+	for f in "$ul9_bin" "$ul9_notice"; do
+		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f"
+	done
+else
+	for f in "$ul9_bin" "$ul9_notice"; do
+		mode=644
+		if [ "$f" = "$ul9_bin" ]; then mode=755; fi
+		[ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
+			[ "$(stat -c %a "$root/$f")" = "$mode" ] || fail "wrong type, size or mode for $f"
+	done
+	grep -Fxq 'OpenDot agent third-party notices, profile ul9-ring' "$root/$ul9_notice" || fail "wrong UL9 ring notice profile"
+	grep -Fxq 'wake-word 0.1.0' "$root/$ul9_notice" || fail "missing wake-word attribution"
+	for f in wake-word/NOTICE wake-word/LICENSES/Apache-2.0.txt wake-word/LICENSES/BSD-3-Clause.txt; do
+		grep -Fxq "File: $f" "$root/$ul9_notice" || fail "missing attribution for $f"
+	done
+	while IFS= read -r line; do
+		[ -z "$line" ] || grep -Fxq "$line" "$root/$ul9_notice" || fail "incomplete wake-word attribution"
+	done < wake-word/NOTICE
+
+	loader=/lib/ld-musl-aarch64.so.1
+	readelf -h "$root/$ul9_bin" > "$work/header"
+	grep -Eq 'Machine: +AArch64' "$work/header" || fail "expected an ARM64 UL9 agent"
+	readelf -lW "$root/$ul9_bin" > "$work/segments"
+	grep -Fq "[Requesting program interpreter: $loader]" "$work/segments" || fail "expected the AArch64 musl interpreter"
+	readelf -dW "$root/$ul9_bin" > "$work/dynamic"
+	for lib in libasound.so.2 libc.so; do
+		awk -v lib="[$lib]" '$2 == "(NEEDED)" && $NF == lib { found = 1 } END { exit !found }' "$work/dynamic" || fail "missing UL9 dependency $lib"
+	done
+	[ -f "$root$loader" ] || fail "missing packaged AArch64 musl loader"
+	qemu-aarch64 -L "$root" "$root$loader" --list "$root/$ul9_bin"
+	qemu-aarch64 -L "$root" "$root/$ul9_bin" serve-ul9 --help > "$work/ul9-help"
+	grep -Fq 'serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD' "$work/ul9-help" || fail "missing serve-ul9 usage"
+fi
+if [ "$observer" = 0 ]; then
 	for f in "$bin" "$notice"; do
 		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f in default image"
 	done

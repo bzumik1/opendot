@@ -13,6 +13,7 @@ stock_loader=${OPENDOT_STOCK_LOADER:-0}
 agent_https=${OPENDOT_AGENT_HTTPS-0}
 boot_observer=${OPENDOT_BOOT_OBSERVER-0}
 improv=${OPENDOT_IMPROV-0}
+ul9_ring=${OPENDOT_UL9_RING-0}
 targets=${*:-all}
 
 case "$improv" in
@@ -47,6 +48,18 @@ if [ "$boot_observer" = 1 ] && [ "$stock_loader" = 1 ]; then
 	exit 1
 fi
 
+case "$ul9_ring" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_UL9_RING must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$ul9_ring" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_UL9_RING requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+	exit 1
+fi
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -69,6 +82,7 @@ docker run --rm \
 	-e OPENDOT_AGENT_HTTPS="$agent_https" \
 	-e OPENDOT_BOOT_OBSERVER="$boot_observer" \
 	-e OPENDOT_IMPROV="$improv" \
+	-e OPENDOT_UL9_RING="$ul9_ring" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then

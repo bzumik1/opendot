@@ -59,16 +59,20 @@ cat > "$WORK/bin/cargo" <<'STUB'
 #!/bin/sh
 kind=cargo
 binary=opendot-agent
+content=
 for arg in "$@"; do
 	[ "$arg" != opendot-boot-observe ] || { kind=observer; binary=opendot-boot-observe; }
 	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
+	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
 done
+: "${content:=$binary}"
 echo "$kind" >> "@WORK@/cargo.order"
 pwd > "@WORK@/$kind.cwd"
 env > "@WORK@/$kind.env"
 printf '%s\n' "$@" > "@WORK@/$kind.args"
 mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
-echo "$binary" > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/$binary"
+echo "$content" > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/$binary"
+[ ! -e "@WORK@/$kind.nobinary" ] || rm -f "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/$binary"
 [ "$kind" = cargo ] || echo "{\"reason\":\"compiler-artifact\",\"stub\":\"$kind\"}"
 echo '{"reason":"compiler-artifact","stub":true}'
 echo "cargo stub diagnostic" >&2
@@ -98,7 +102,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -137,6 +141,8 @@ OPENDOT_AGENT_HTTPS=$2
 OPENDOT_BOOT_OBSERVER=${3:-0}
 -e
 OPENDOT_IMPROV=${5:-0}
+-e
+OPENDOT_UL9_RING=${6:-0}
 opendot-buildroot
 sh
 -euc
@@ -243,11 +249,90 @@ run_logged > "$WORK/actual"
 expected_run all 0 0 1 0 > "$WORK/expected"
 check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without improv still accepts the stock loader"
 
-mkdir -p "$WORK/host/bin" "$WORK/staging" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
-for tool in aarch64-linux-gcc aarch64-linux-ar; do
-	printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/$tool"
-	chmod 755 "$WORK/host/bin/$tool"
+for https in 0 1; do
+	for observer in 0 1; do
+		for improv in 0 1; do
+			for ul9 in 0 1; do
+				run_build_image env OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" OPENDOT_UL9_RING="$ul9" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+				status=$?
+				run_logged > "$WORK/actual"
+				expected_run all "$https" "$observer" 0 "$improv" "$ul9" > "$WORK/expected"
+				check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_UL9_RING=$ul9 right after OPENDOT_IMPROV=$improv with OPENDOT_BOOT_OBSERVER=$observer and OPENDOT_AGENT_HTTPS=$https"
+			done
+		done
+	done
 done
+
+run_build_image env OPENDOT_UL9_RING=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" linux-rebuild all
+status=$?
+run_logged > "$WORK/actual"
+expected_run "linux-rebuild all" 0 0 0 0 1 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image with the ul9 ring keeps the target arguments"
+
+for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
+	run_build_image env OPENDOT_UL9_RING="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UL9_RING must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_UL9_RING='$value' before any docker call"
+done
+
+for https in 0 1; do
+	for observer in 0 1; do
+		for improv in 0 1; do
+			run_build_image env OPENDOT_UL9_RING=1 OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+			status=$?
+			check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses the ul9 ring with the stock loader before any docker call (HTTPS=$https observer=$observer improv=$improv)"
+		done
+	done
+done
+
+run_build_image env OPENDOT_UL9_RING=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UL9_RING requires OpenDot U-Boot" "$WORK/image.out"' "build-image names the ul9 ring when it alone conflicts with the stock loader"
+
+run_build_image env OPENDOT_UL9_RING=0 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+run_logged > "$WORK/actual"
+expected_run all 0 0 1 0 0 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the ul9 ring still accepts the stock loader"
+
+run_build_image env OPENDOT_UL9_RING=2 OPENDOT_IMPROV=2 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ]' "build-image refuses simultaneous malformed values before any docker call"
+
+mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
+echo "stub library" > "$WORK/staging/usr/lib/libasound.so"
+echo "stub pkg-config" > "$WORK/staging/usr/lib/pkgconfig/alsa.pc"
+for object in Scrt1.o crti.o crtn.o libgcc.a; do
+	echo "stub $object" > "$WORK/gcc/$object"
+done
+printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/aarch64-linux-ar"
+cat > "$WORK/host/bin/aarch64-linux-gcc" <<'STUB'
+#!/bin/sh
+[ ! -e "@WORK@/gcc.fail" ] || exit 1
+case $1 in
+-print-sysroot)
+	if [ -e "@WORK@/gcc.sysroot" ]; then
+		cat "@WORK@/gcc.sysroot"
+	else
+		echo "@WORK@/staging"
+	fi
+	;;
+-print-libgcc-file-name)
+	echo "@WORK@/gcc/libgcc.a"
+	;;
+-print-file-name=*)
+	name=${1#-print-file-name=}
+	if [ -e "@WORK@/gcc/$name" ]; then
+		echo "@WORK@/gcc/$name"
+	else
+		echo "$name"
+	fi
+	;;
+esac
+exit 0
+STUB
+sed -i "s#@WORK@#$WORK#g" "$WORK/host/bin/aarch64-linux-gcc"
+chmod 755 "$WORK/host/bin/aarch64-linux-gcc" "$WORK/host/bin/aarch64-linux-ar"
 printf 'BR2_TARGET_GENERIC_HOSTNAME="testhost"\n' > "$WORK/br2-config"
 
 LICENSE_NAMES="Apache-2.0 BSD-2-Clause CC-BY-SA-4.0 GCC-exception-3.1 GPL-2.0-only GPL-3.0-or-later ISC LLVM-exception MIT NCSA OFL-1.1 Unicode-3.0"
@@ -258,7 +343,7 @@ import os
 import sys
 
 work = "@WORK@"
-prefix = {"observer": "/observer-gen", "improv": "/improv-gen"}.get(sys.argv[1], "/gen")
+prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen"}.get(sys.argv[1], "/gen")
 with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
 with open(work + prefix + ".state", "w") as handle:
@@ -294,7 +379,8 @@ KEEP_TARGET=
 prepare_target() {
 	rm -f "$WORK/cargo.order" "$WORK/observer.env" "$WORK/observer.args" "$WORK/observer.cwd" \
 		"$WORK/observer-gen.args" "$WORK/observer-gen.state" "$WORK/improv.env" "$WORK/improv.args" "$WORK/improv.cwd" \
-		"$WORK/improv-gen.args" "$WORK/improv-gen.state"
+		"$WORK/improv-gen.args" "$WORK/improv-gen.state" "$WORK/ul9.env" "$WORK/ul9.args" "$WORK/ul9.cwd" \
+		"$WORK/ul9-gen.args" "$WORK/ul9-gen.state"
 	if [ -n "$KEEP_TARGET" ]; then
 		rm -f "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" "$WORK/gen.args" "$WORK/gen.state"
 		return 0
@@ -307,6 +393,9 @@ prepare_target() {
 		printf '#!/bin/sh\n' > "$WORK/target/$f"
 		chmod 755 "$WORK/target/$f"
 	done
+	echo "stub loader" > "$WORK/target/lib/ld-musl-aarch64.so.1"
+	echo "stub libgcc_s" > "$WORK/target/lib/libgcc_s.so.1"
+	echo "stub libasound" > "$WORK/target/usr/lib/libasound.so.2"
 	echo stale-key > "$WORK/target/etc/opendot/api.key"
 	echo stale-ca > "$WORK/target/etc/opendot/ha-ca.pem"
 	echo keep > "$WORK/target/etc/opendot/keep.conf"
@@ -1009,6 +1098,361 @@ mv "$WORK/improv-init.keep" "$IMPROV_INIT_SRC"
 post_improv_toolchain 1 1 1
 status=$?
 check 'status_zero && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -s "$WORK/target/$IMPROV_TXT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 18 ]' "improv: the build passes again after the failures with every option enabled"
+
+UL9_BIN=usr/bin/opendot-agent-ul9
+UL9_TXT=$NOTICE_DIR/ul9-ring-crates.txt
+UL9_DIR=$WORK/cargo-build/opendot-agent-ul9
+UL9_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo --cfg opendot_ul9 -Ctarget-feature=-crt-static -Lnative=$WORK/staging/usr/lib -Lnative=$WORK/staging/lib -Lnative=$WORK/gcc -Clink-arg=$WORK/gcc/Scrt1.o -Clink-arg=$WORK/gcc/crti.o -Clink-arg=$WORK/gcc/crtn.o -Clink-arg=--sysroot=$WORK/staging -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
+AGENT_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo"
+
+post_ul9() {
+	ul9=$1
+	improv=$2
+	observer=$3
+	https=$4
+	shift 4
+	run_post_build OPENDOT_UL9_RING="$ul9" OPENDOT_IMPROV="$improv" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_AGENT_HTTPS="$https" "$@" \
+		"$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+post_ul9_toolchain() {
+	post_ul9 "$@" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+}
+
+ul9_args() {
+	cat <<ARGS
+build
+--release
+--locked
+--target
+aarch64-unknown-linux-musl
+-p
+opendot-agent
+--bin
+opendot-agent
+--features
+ul9-ring
+--message-format=json-render-diagnostics
+ARGS
+}
+
+ul9_order() {
+	[ "$1" = 0 ] || echo observer
+	[ "$2" = 0 ] || echo improv
+	echo ul9
+	echo cargo
+}
+
+ul9_not_run() {
+	! grep -qx ul9 "$WORK/cargo.order" && [ ! -e "$WORK/ul9.args" ] && [ ! -e "$WORK/ul9-gen.args" ]
+}
+
+ul9_not_installed() {
+	for item in "$UL9_BIN" "$UL9_TXT"; do
+		if [ -e "$WORK/target/$item" ] || [ -L "$WORK/target/$item" ]; then
+			return 1
+		fi
+	done
+}
+
+ul9_env() {
+	sed -n "s/^$1=//p" "$WORK/ul9.env"
+}
+
+ul9_refused() {
+	status_nonzero && [ ! -e "$WORK/cargo.order" ] && ul9_not_installed && grep -qF "$expect_missing" "$WORK/post.out"
+}
+
+post_default
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && [ "$(cat "$WORK/cargo.order")" = cargo ]' "ul9: the default neither builds nor installs it"
+
+post_ul9 0 0 0 0
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && [ "$(cat "$WORK/cargo.order")" = cargo ]' "ul9: explicit 0 neither builds nor installs it"
+
+post_ul9_toolchain 0 1 1 1
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && ! grep -q "opendot_ul9\|PKG_CONFIG" "$WORK/cargo.env" "$WORK/improv.env" "$WORK/observer.env"' "ul9: explicit 0 adds nothing to the other builds even with a toolchain present"
+
+for observer in 0 1; do
+	for improv in 0 1; do
+		for https in 0 1; do
+			label="observer=$observer improv=$improv HTTPS=$https"
+			extra=$((observer + improv + 17))
+			post_ul9_toolchain 1 "$improv" "$observer" "$https"
+			status=$?
+			check 'status_zero' "ul9: post-build with the ring and $label succeeds"
+			ul9_args > "$WORK/expected"
+			check 'cmp -s "$WORK/expected" "$WORK/ul9.args"' "ul9: $label uses the exact ul9 cargo command"
+			{
+				base_args
+				[ "$https" = 0 ] || printf '%s\n' --features announce-https
+			} > "$WORK/expected"
+			check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "ul9: $label leaves the agent cargo command unchanged"
+			ul9_order "$observer" "$improv" > "$WORK/expected"
+			check '[ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ]' "ul9: $label builds the ul9 agent once, after observer and improv and before the agent"
+			check '[ "$(ul9_env CARGO_TARGET_DIR)" = "$UL9_DIR" ] && [ "$(env_value CARGO_TARGET_DIR)" = "$WORK/cargo-build/opendot-agent" ] && [ "$(cat "$WORK/ul9.cwd")" = "$WORK/opendot" ]' "ul9: $label uses a separate cargo target directory and runs in the repository"
+			check '[ "$(ul9_env RUSTFLAGS)" = "$UL9_FLAGS" ]' "ul9: $label sets the ul9 cfg and the Buildroot linker flags"
+			check '[ "$(env_value RUSTFLAGS)" = "$AGENT_FLAGS" ] && ! grep -q "opendot_ul9\|PKG_CONFIG" "$WORK/cargo.env"' "ul9: $label keeps the agent RUSTFLAGS and environment free of ul9 settings"
+			check '[ "$(ul9_env CC_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-gcc" ] && [ "$(ul9_env AR_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-ar" ] && [ "$(ul9_env CFLAGS_aarch64_unknown_linux_musl)" = "--sysroot=$WORK/staging" ]' "ul9: $label uses the Buildroot cross compiler, archiver and sysroot"
+			check '[ "$(ul9_env PKG_CONFIG_ALLOW_CROSS)" = 1 ] && [ "$(ul9_env PKG_CONFIG_SYSROOT_DIR)" = "$WORK/staging" ] && [ "$(ul9_env PKG_CONFIG_LIBDIR)" = "$WORK/staging/usr/lib/pkgconfig:$WORK/staging/usr/share/pkgconfig" ]' "ul9: $label points pkg-config at the Buildroot sysroot"
+			check '[ "$(ul9_env SOURCE_DATE_EPOCH)" = 0 ] && [ "$(ul9_env HOME)" = "$WORK/home" ] && ! grep -q "^CC=\|^AR=\|^CFLAGS=\|^CARGO_BUILD_TARGET=\|^OPENDOT_\|^HOST_DIR=\|^STAGING_DIR=\|^BR2_\|^BUILD_DIR=" "$WORK/ul9.env"' "ul9: $label keeps the ul9 cargo environment clean"
+			check '[ "$(cat "$WORK/ul9-gen.args")" = "$(printf "ul9-ring\n%s\n%s" "$UL9_DIR/ul9-ring-cargo.json" "$UL9_DIR/ul9-ring-crates.txt")" ] && grep -qx "isolated=1 cwd=$WORK/opendot" "$WORK/ul9-gen.state"' "ul9: $label generates its notices with the ul9-ring profile, its own log and output under python3 -I"
+			check '[ "$(cat "$WORK/gen.args")" = "$(printf "%s\n%s\n%s" "$https" "$WORK/cargo-build/opendot-agent/cargo-messages.json" "$WORK/cargo-build/opendot-agent/crates.txt")" ]' "ul9: $label keeps the agent profile, log and output"
+			check 'grep -q "\"stub\":\"ul9\"" "$UL9_DIR/ul9-ring-cargo.json" && ! grep -q "\"stub\":\"ul9\"" "$WORK/cargo-build/opendot-agent/cargo-messages.json" && ! grep -qs "\"stub\":\"ul9\"" "$WORK/cargo-build/opendot-agent/improv-cargo.json" "$WORK/cargo-build/opendot-agent/observer-cargo.json" && ! grep -q "compiler-artifact" "$WORK/post.out"' "ul9: $label keeps the cargo logs apart"
+			check '[ "$(cat "$WORK/target/$UL9_BIN")" = opendot-agent-ul9 ] && [ "$(stat -c %a "$WORK/target/$UL9_BIN")" = 755 ] && [ ! -L "$WORK/target/$UL9_BIN" ] && [ "$(cat "$WORK/target/usr/bin/opendot-agent")" = opendot-agent ]' "ul9: $label installs a separate opendot-agent-ul9 as 0755 next to the unchanged agent"
+			check 'grep -qx "stub notices profile ul9-ring, 3 log lines" "$WORK/target/$UL9_TXT" && [ "$(stat -c %a "$WORK/target/$UL9_TXT")" = 644 ] && [ ! -L "$WORK/target/$UL9_TXT" ] && grep -qx "stub notices profile $https, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "ul9: $label installs ul9-ring-crates.txt as 0644 next to the agent notices"
+			check 'cmp -s "$WORK/opendot/agent/licenses/musl-COPYRIGHT" "$WORK/target/$NOTICE_DIR/musl-COPYRIGHT" && cmp -s "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html" "$WORK/target/$NOTICE_DIR/COPYRIGHT-library.html" && installed_texts_match' "ul9: $label keeps the Rust and musl notices"
+			check '[ "$(notice_count)" -eq "$extra" ]' "ul9: $label adds exactly one notice file"
+			check '[ "$(find "$WORK/target" -name "*ul9*" | wc -l)" -eq 2 ] && ! grep -rq "opendot-agent-ul9" "$WORK/target/etc" "$WORK/target/sbin" "$WORK/target/usr/sbin"' "ul9: $label adds exactly the binary and the notice and no startup"
+			if [ "$improv" = 1 ]; then
+				improv_args > "$WORK/expected"
+				check 'cmp -s "$WORK/expected" "$WORK/improv.args" && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -s "$WORK/target/$IMPROV_TXT" ] && grep -qx "improv" "$WORK/cargo.order"' "ul9: $label leaves the standalone improv build and install unchanged"
+			else
+				check 'improv_not_run && improv_not_installed' "ul9: $label does not build or install improv"
+			fi
+			if [ "$observer" = 1 ]; then
+				observer_args > "$WORK/expected"
+				check 'cmp -s "$WORK/expected" "$WORK/observer.args" && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ -s "$WORK/target/$OBSERVER_TXT" ]' "ul9: $label leaves the observer build and install unchanged"
+			else
+				check 'observer_not_installed && [ ! -e "$WORK/observer.args" ]' "ul9: $label does not build or install the observer"
+			fi
+
+			KEEP_TARGET=1
+			post_ul9_toolchain 0 "$improv" "$observer" "$https"
+			status=$?
+			KEEP_TARGET=
+			check 'status_zero && ul9_not_run && ul9_not_installed && [ ! -e "$UL9_DIR/ul9-ring-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ]' "ul9: $label reuse with 0 removes the binary, the notice and the build log and text"
+			check '[ -f "$WORK/target/usr/bin/opendot-agent" ] && [ "$(notice_count)" -eq "$((extra - 1))" ]' "ul9: $label reuse with 0 keeps the agent and the other notices"
+		done
+	done
+done
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR" "$UL9_DIR"
+echo stale > "$WORK/target/$UL9_BIN"
+echo stale > "$WORK/target/$UL9_TXT"
+echo stale > "$UL9_DIR/ul9-ring-cargo.json"
+echo stale > "$UL9_DIR/ul9-ring-crates.txt"
+KEEP_TARGET=1
+post_ul9 0 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && ul9_not_installed && [ ! -e "$UL9_DIR/ul9-ring-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ]' "ul9: a stale binary, notice and build files are removed when disabled"
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR"
+ln -s /nonexistent "$WORK/target/$UL9_BIN"
+ln -s /nonexistent "$WORK/target/$UL9_TXT"
+KEEP_TARGET=1
+post_ul9 0 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && ul9_not_installed' "ul9: stale symlinks are removed when disabled"
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR"
+ln -s "$WORK/outside-bin" "$WORK/target/$UL9_BIN"
+ln -s "$WORK/outside-txt" "$WORK/target/$UL9_TXT"
+KEEP_TARGET=1
+post_ul9_toolchain 1 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$WORK/outside-bin" ] && [ ! -e "$WORK/outside-txt" ] && [ -f "$WORK/target/$UL9_BIN" ] && [ ! -L "$WORK/target/$UL9_BIN" ] && [ -f "$WORK/target/$UL9_TXT" ] && [ ! -L "$WORK/target/$UL9_TXT" ]' "ul9: stale symlinks are replaced by regular files, nothing is written behind them"
+rm -f "$WORK/outside-bin" "$WORK/outside-txt"
+
+check '[ -z "$(find "$ROOT"/buildroot/board/cannoli/rootfs* -name "*ul9*" -print)" ] && ! grep -rq "opendot-agent-ul9" "$ROOT"/buildroot/board/cannoli/rootfs* "$ROOT"/buildroot/board/cannoli/S*' "ul9: no overlay file or start script starts or ships it"
+
+for value in "" 2 yes true " 1" 01 "1;0"; do
+	post_ul9_toolchain "$value" 0 0 0
+	status=$?
+	expect_missing="OPENDOT_UL9_RING must be 0 or 1"
+	check 'ul9_refused' "post-build refuses OPENDOT_UL9_RING='$value' before cargo"
+done
+
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
+for observer in 0 1; do
+	for improv in 0 1; do
+		post_ul9_toolchain 1 "$improv" "$observer" 1
+		status=$?
+		expect_missing="requires OpenDot U-Boot"
+		check 'ul9_refused && improv_not_installed && observer_not_installed' "ul9: the stock loader configuration is refused before cargo with observer=$observer improv=$improv"
+	done
+done
+post_ul9_toolchain 1 0 0 0
+status=$?
+expect_missing="OPENDOT_UL9_RING requires OpenDot U-Boot"
+check 'ul9_refused' "ul9: the stock loader refusal names the ul9 ring when it alone conflicts"
+post_ul9_toolchain 0 0 0 0
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed' "ul9: the stock loader configuration still builds without it"
+cp "$WORK/br2-config.keep" "$WORK/br2-config"
+echo "# BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER is not set" >> "$WORK/br2-config"
+post_ul9_toolchain 1 0 0 0
+status=$?
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -f "$WORK/target/$UL9_TXT" ]' "ul9: a disabled stock loader option is accepted"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+
+expect_missing="aarch64-linux-gcc is missing"
+post_ul9 1 1 1 1 STAGING_DIR="$WORK/staging"
+status=$?
+check 'ul9_refused' "ul9: without HOST_DIR it stops before any cargo"
+
+rm "$WORK/host/bin/aarch64-linux-ar"
+expect_missing="aarch64-linux-ar is missing"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: without the archiver it stops before any cargo"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/aarch64-linux-ar"
+chmod 755 "$WORK/host/bin/aarch64-linux-ar"
+
+chmod 644 "$WORK/host/bin/aarch64-linux-gcc"
+expect_missing="aarch64-linux-gcc is missing"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: with a non-executable compiler it stops before any cargo"
+chmod 755 "$WORK/host/bin/aarch64-linux-gcc"
+
+expect_missing="STAGING_DIR is not set to a directory"
+post_ul9 1 1 1 1 HOST_DIR="$WORK/host"
+status=$?
+check 'ul9_refused' "ul9: without STAGING_DIR it stops before any cargo"
+post_ul9 1 1 1 1 HOST_DIR="$WORK/host" STAGING_DIR=
+status=$?
+check 'ul9_refused' "ul9: with an empty STAGING_DIR it stops before any cargo"
+post_ul9 1 1 1 1 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/no-staging"
+status=$?
+check 'ul9_refused' "ul9: with a missing STAGING_DIR directory it stops before any cargo"
+
+touch "$WORK/gcc.fail"
+expect_missing="print-sysroot failed"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: a failing cross compiler stops before any cargo"
+rm -f "$WORK/gcc.fail"
+
+mkdir -p "$WORK/other-sysroot"
+echo "$WORK/other-sysroot" > "$WORK/gcc.sysroot"
+expect_missing="is not STAGING_DIR"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: a compiler sysroot that is not STAGING_DIR stops before any cargo"
+echo "$WORK/no-sysroot" > "$WORK/gcc.sysroot"
+expect_missing="reports no sysroot directory"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: a compiler sysroot that is not a directory stops before any cargo"
+: > "$WORK/gcc.sysroot"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: a compiler that reports no sysroot stops before any cargo"
+rm -f "$WORK/gcc.sysroot"
+rmdir "$WORK/other-sysroot"
+
+ln -s "$WORK/staging" "$WORK/staging-link"
+post_ul9 1 0 0 0 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging-link"
+status=$?
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ]' "ul9: a STAGING_DIR spelled through a symlink to the compiler sysroot is accepted"
+rm "$WORK/staging-link"
+
+mv "$WORK/gcc/libgcc.a" "$WORK/missing.keep"
+expect_missing="libgcc $WORK/gcc/libgcc.a is missing"
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'ul9_refused' "ul9: a missing libgcc stops before any cargo"
+mv "$WORK/missing.keep" "$WORK/gcc/libgcc.a"
+
+for crt in Scrt1.o crti.o crtn.o; do
+	mv "$WORK/gcc/$crt" "$WORK/missing.keep"
+	expect_missing="$crt is not provided by the cross toolchain"
+	post_ul9_toolchain 1 1 1 1
+	status=$?
+	check 'ul9_refused' "ul9: a missing $crt stops before any cargo"
+	mkdir "$WORK/gcc/$crt"
+	expect_missing="$WORK/gcc/$crt is missing"
+	post_ul9_toolchain 1 1 1 1
+	status=$?
+	check 'ul9_refused' "ul9: a $crt that is not a regular file stops before any cargo"
+	rmdir "$WORK/gcc/$crt"
+	mv "$WORK/missing.keep" "$WORK/gcc/$crt"
+done
+
+for victim in usr/lib/libasound.so usr/lib/pkgconfig/alsa.pc; do
+	mv "$WORK/staging/$victim" "$WORK/missing.keep"
+	expect_missing="$WORK/staging/$victim is missing"
+	post_ul9_toolchain 1 1 1 1
+	status=$?
+	check 'ul9_refused' "ul9: a missing $(basename "$victim") in the sysroot stops before any cargo"
+	mv "$WORK/missing.keep" "$WORK/staging/$victim"
+done
+
+for victim in lib/ld-musl-aarch64.so.1 usr/lib/libasound.so.2 lib/libgcc_s.so.1; do
+	prepare_target
+	rm "$WORK/target/$victim"
+	KEEP_TARGET=1
+	post_ul9_toolchain 1 1 1 1
+	status=$?
+	KEEP_TARGET=
+	expect_missing="$(basename "$victim") is missing from the target"
+	check 'ul9_refused' "ul9: a missing $(basename "$victim") in the target stops before any cargo"
+done
+
+prepare_target
+rm "$WORK/target/lib/ld-musl-aarch64.so.1" "$WORK/target/lib/libgcc_s.so.1" "$WORK/target/usr/lib/libasound.so.2"
+ln -s /nonexistent/libc.so "$WORK/target/lib/ld-musl-aarch64.so.1"
+echo "stub libgcc_s" > "$WORK/target/usr/lib/libgcc_s.so.1"
+echo "stub libasound" > "$WORK/target/lib/libasound.so.2"
+KEEP_TARGET=1
+post_ul9_toolchain 1 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ]' "ul9: a target loader symlink and libraries in either library directory are accepted"
+
+prepare_target
+echo stale > "$WORK/target/$UL9_BIN"
+KEEP_TARGET=1
+post_ul9 1 1 1 1 STAGING_DIR="$WORK/staging"
+status=$?
+KEEP_TARGET=
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && [ ! -e "$WORK/target/$UL9_BIN" ] && [ ! -L "$WORK/target/$UL9_BIN" ]' "ul9: a stale binary is removed even when the validation fails"
+
+touch "$WORK/ul9.fail"
+post_ul9_toolchain 1 1 1 1
+status=$?
+printf 'observer\nimprov\nul9\n' > "$WORK/expected"
+check 'status_nonzero && [ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ] && [ ! -e "$WORK/ul9-gen.args" ] && [ ! -e "$WORK/cargo.args" ] && ul9_not_installed && [ ! -e "$WORK/target/usr/bin/opendot-agent" ]' "ul9: a failing ul9 cargo stops before the notices and the agent cargo and installs nothing"
+check 'grep -q "\"success\":false" "$UL9_DIR/ul9-ring-cargo.json" && grep -q "cargo stub diagnostic" "$WORK/post.out" && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ]' "ul9: a failing ul9 cargo keeps its log and stderr and leaves no notice text"
+rm -f "$WORK/ul9.fail"
+
+touch "$WORK/ul9-gen.fail"
+post_ul9_toolchain 1 0 0 0
+status=$?
+check 'status_nonzero && grep -q "agent-notices stub failure" "$WORK/post.out" && [ -e "$WORK/ul9-gen.args" ] && [ ! -e "$WORK/cargo.args" ] && ul9_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ] && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ]' "ul9: a failing ul9 generator stops before the agent cargo and installs nothing"
+rm -f "$WORK/ul9-gen.fail"
+
+touch "$WORK/ul9-gen.empty"
+post_ul9_toolchain 1 0 0 0
+status=$?
+check 'status_nonzero && grep -q "ul9-ring-crates.txt is missing or empty" "$WORK/post.out" && ul9_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "ul9: an empty ul9 generator output prevents the installation"
+rm -f "$WORK/ul9-gen.empty"
+
+touch "$WORK/ul9.nobinary"
+post_ul9_toolchain 1 0 0 0
+status=$?
+check 'status_nonzero && grep -q "is missing, empty or a symlink" "$WORK/post.out" && ul9_not_installed' "ul9: a missing ul9 binary prevents the installation"
+rm -f "$WORK/ul9.nobinary"
+
+touch "$WORK/cargo.fail"
+post_ul9_toolchain 1 0 0 0
+status=$?
+check 'status_nonzero && [ "$(cat "$WORK/cargo.order")" = "$(printf "ul9\ncargo")" ] && ul9_not_installed && [ ! -e "$WORK/target/usr/bin/opendot-agent" ]' "ul9: a failing agent cargo after a good ul9 build installs nothing"
+rm -f "$WORK/cargo.fail"
+
+post_ul9_toolchain 1 1 1 1
+status=$?
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -s "$WORK/target/$UL9_TXT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 19 ]' "ul9: the build passes again after the failures with every option enabled"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]
