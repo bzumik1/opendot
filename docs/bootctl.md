@@ -224,7 +224,7 @@ The host suite runs under `cargo test --locked -p opendot-bootctl --test remote`
 
 For an independent check without a controller signing key or ledger, the ARM64 health guest runs two separate processes. Both use IPv4 loopback only.
 
-1. `opendot-boot-observe SEED_FILE` takes a raw 32-byte device seed from a root-owned regular file with mode 0600 and one link in a trusted directory. It rejects a final symlink. It prints an ephemeral port and waits up to 30 seconds for one connection. The guest supplies a disposable test key in RAM. The executable is absent from the shipped image.
+1. `opendot-boot-observe SEED_FILE` takes a raw 32-byte device seed from a root-owned regular file with mode 0600 and one link in a trusted directory. It rejects a final symlink. It prints an ephemeral port and waits up to 30 seconds for one connection. The guest supplies a disposable test key in RAM. The default image omits the executable.
 2. `opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT` takes the independently pinned public key in lowercase hex and a decimal port. It allows five seconds to connect. Each side then has a ten-second socket budget.
 3. The client sends `ODREAD2\n` and 32 fresh random bytes, then closes its write half. Only after a complete query and EOF does the server read the running identity, open the validated cache volume read-only, read both raw copies twice and check the target and running identity again. A short read, an I/O failure or a change aborts the exchange. This path still requires the synthetic NAND guest. Matching reads cannot exclude concurrent writes between samples.
 4. The server sends one 320-byte signed statement and closes its write half. It uses the v2 body with the separate signing context `opendot boot observation 2\0`. It never creates a pending confirmation. The trial controller refuses this signature even on a matching challenge. The client checks EOF, signature, device key and challenge before printing one JSON line.
@@ -237,7 +237,27 @@ The health guest injects both kinds of ECC fault on each record copy while runni
 
 ### Optional read-only Cannoli observer
 
-The default observer still requires the synthetic NAND guest. A separate opt-in build can read the A/B records on the read-only OpenDot Cannoli layout. Nothing installs or starts it in the image. From the repository root, build into a separate directory to keep the default artifact.
+The default observer still requires the synthetic NAND guest. A separate opt-in build can read the A/B records on the read-only OpenDot Cannoli layout. The [Buildroot option](buildroot.md) installs the executable and [notices](agent-notices.md) in the system SquashFS. It adds no init script, listener or key. The stock-loader profile cannot supply the required identity and is refused at build time. Build and verify this image on Linux with Docker and `qemu-aarch64` available.
+
+```sh
+OPENDOT_OUT="$PWD/out/observer" OPENDOT_LOCAL_DIR=/nonexistent OPENDOT_BOOT_OBSERVER=1 tools/build-image.sh
+sh tools/check-observer-image.sh out/observer/build 1
+```
+
+The check extracts the program and notices from SquashFS, compares them with the build outputs and exercises argument rejection under QEMU user mode. It checks init scripts and the reserved seed paths. A stale `etc/opendot/boot.seed`, `etc/opendot/observe.key` or `run/observe.key` in the target tree stops the image build even if it is a dangling symlink. This is not a general scan for private data. No seed belongs in the image or build inputs. An operator must supply a separate per-device seed at runtime and pin the corresponding public key independently. Never reuse an OTA approval key, API key or test fixture.
+
+On 20 December 2026 a clean offline Buildroot build at `c534671` supplied the baseline. The same output directory was reused with the new build scripts for all four profiles. The host used the cached builder image, Buildroot checkout, downloads and Cargo registry, with networking disabled and no local settings.
+
+| Profile | SquashFS bytes | SHA-256 |
+| --- | ---: | --- |
+| Default | 6782976 | `9225add4113c456355080d74c50cfff3ba5d6b3f23014d444c2eb021396435c7` |
+| Observer | 7098368 | `6a8f6d7219d04ca02ca41ce5e0955635f84318639dc5ecb41a21b83ccb90435d` |
+| HTTPS | 7274496 | `9c221d8731531fac726abae937560c62f9e97287133f287f9a3f094a3b61f166` |
+| HTTPS and observer | 7589888 | `f47be93a15e8d98785c2aa7ce326843005a9ac5e70c3d78df8cadb59d1cdf2ae` |
+
+Both returns to the default profile reproduced the baseline kernel, DTB, SquashFS and manifest checksums. Comparing the extracted system directories with and without the observer found only the executable and its notice file added. The observer binary had SHA-256 `769aff9dfc53d21b338e21d86df5d91e3af51ff59ee8dff1352384ff0868a2c7` with either agent profile. The executable extracted from SquashFS passed the [linked Core checks](#home-assistant-boot-sensor) on both slots in the synthetic NAND guest, including 80 Core assertions. This exercised the packaged executable inside the lab kernel. No complete Cannoli image was booted on an Echo.
+
+To build only the standalone program, use a separate directory to keep the default artifact.
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target/cannoli-observer" cargo build --locked --release --manifest-path bootctl-ubi/Cargo.toml --target aarch64-unknown-linux-musl --features cannoli-read-only --bin opendot-boot-observe

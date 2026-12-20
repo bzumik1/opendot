@@ -57,14 +57,21 @@ exit 0
 STUB
 cat > "$WORK/bin/cargo" <<'STUB'
 #!/bin/sh
-pwd > "@WORK@/cargo.cwd"
-env > "@WORK@/cargo.env"
-printf '%s\n' "$@" > "@WORK@/cargo.args"
+kind=cargo
+binary=opendot-agent
+for arg in "$@"; do
+	[ "$arg" != opendot-boot-observe ] || { kind=observer; binary=opendot-boot-observe; }
+done
+echo "$kind" >> "@WORK@/cargo.order"
+pwd > "@WORK@/$kind.cwd"
+env > "@WORK@/$kind.env"
+printf '%s\n' "$@" > "@WORK@/$kind.args"
 mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
-echo agent > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-agent"
+echo "$binary" > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/$binary"
+[ "$kind" = cargo ] || echo '{"reason":"compiler-artifact","stub":"observer"}'
 echo '{"reason":"compiler-artifact","stub":true}'
 echo "cargo stub diagnostic" >&2
-if [ -e "@WORK@/cargo.fail" ]; then
+if [ -e "@WORK@/$kind.fail" ]; then
 	echo '{"reason":"build-finished","success":false}'
 	exit 101
 fi
@@ -90,7 +97,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -122,9 +129,11 @@ JOBS=3
 -e
 TARGETS=$1
 -e
-STOCK_LOADER=0
+STOCK_LOADER=${4:-0}
 -e
 OPENDOT_AGENT_HTTPS=$2
+-e
+OPENDOT_BOOT_OBSERVER=${3:-0}
 opendot-buildroot
 sh
 -euc
@@ -142,7 +151,7 @@ expected_run all 0 > "$WORK/expected"
 run_logged > "$WORK/actual"
 check 'status_zero' "build-image without the variable succeeds"
 check 'grep -qx -e "-- build" "$WORK/docker.log"' "build-image builds the container image first"
-check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the variable passes OPENDOT_AGENT_HTTPS=0 and nothing else new"
+check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the variable passes OPENDOT_AGENT_HTTPS=0 and OPENDOT_BOOT_OBSERVER=0 and nothing else new"
 
 build_image 0 all
 status=$?
@@ -169,6 +178,32 @@ for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
 	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_AGENT_HTTPS must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_AGENT_HTTPS='$value' before any docker call"
 done
 
+for https in 0 1; do
+	for observer in 0 1; do
+		run_build_image env OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+		status=$?
+		run_logged > "$WORK/actual"
+		expected_run all "$https" "$observer" > "$WORK/expected"
+		check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_BOOT_OBSERVER=$observer right after OPENDOT_AGENT_HTTPS=$https"
+	done
+done
+
+for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
+	run_build_image env OPENDOT_BOOT_OBSERVER="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_BOOT_OBSERVER must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_BOOT_OBSERVER='$value' before any docker call"
+done
+
+run_build_image env OPENDOT_BOOT_OBSERVER=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -qi "stock.loader" "$WORK/image.out"' "build-image refuses the observer with the stock loader before any docker call"
+
+run_build_image env OPENDOT_BOOT_OBSERVER=0 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+run_logged > "$WORK/actual"
+expected_run all 0 0 1 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the observer still accepts the stock loader"
+
 mkdir -p "$WORK/host/bin" "$WORK/staging" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 for tool in aarch64-linux-gcc aarch64-linux-ar; do
 	printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/$tool"
@@ -184,16 +219,17 @@ import os
 import sys
 
 work = "@WORK@"
-with open(work + "/gen.args", "w") as handle:
+prefix = "/observer-gen" if sys.argv[1] == "observer" else "/gen"
+with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
-with open(work + "/gen.state", "w") as handle:
+with open(work + prefix + ".state", "w") as handle:
     handle.write("isolated=%d cwd=%s\n" % (sys.flags.isolated, os.getcwd()))
-if os.path.exists(work + "/gen.fail"):
+if os.path.exists(work + prefix + ".fail"):
     print("agent-notices stub failure", file=sys.stderr)
     sys.exit(1)
 with open(sys.argv[2], "rb") as handle:
     lines = len(handle.read().splitlines())
-if os.path.exists(work + "/gen.empty"):
+if os.path.exists(work + prefix + ".empty"):
     text = ""
 else:
     text = "stub notices profile %s, %d log lines\n" % (sys.argv[1], lines)
@@ -213,6 +249,8 @@ echo "not a licence" > "$WORK/sysroot/share/doc/rust/licenses/README.md"
 KEEP_TARGET=
 
 prepare_target() {
+	rm -f "$WORK/cargo.order" "$WORK/observer.env" "$WORK/observer.args" "$WORK/observer.cwd" \
+		"$WORK/observer-gen.args" "$WORK/observer-gen.state"
 	if [ -n "$KEEP_TARGET" ]; then
 		rm -f "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" "$WORK/gen.args" "$WORK/gen.state"
 		return 0
@@ -545,6 +583,142 @@ echo "musl stub copyright" > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
 post_default
 status=$?
 check 'status_zero && [ -s "$WORK/target/$NOTICE_DIR/crates.txt" ]' "notices: the build passes again with the inputs restored"
+
+OBSERVER_BIN=usr/bin/opendot-boot-observe
+OBSERVER_TXT=$NOTICE_DIR/observer-crates.txt
+
+post_observer() {
+	run_post_build OPENDOT_BOOT_OBSERVER="$1" OPENDOT_AGENT_HTTPS="$2" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging" \
+		"$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+observer_args() {
+	cat <<ARGS
+build
+--release
+--locked
+--target
+aarch64-unknown-linux-musl
+--manifest-path
+bootctl-ubi/Cargo.toml
+--features
+cannoli-read-only
+--bin
+opendot-boot-observe
+--message-format=json-render-diagnostics
+ARGS
+}
+
+observer_not_run() {
+	[ "$(cat "$WORK/cargo.order")" = cargo ] && [ ! -e "$WORK/observer.args" ] && [ ! -e "$WORK/observer-gen.args" ]
+}
+
+observer_not_installed() {
+	[ ! -e "$WORK/target/$OBSERVER_BIN" ] && [ ! -L "$WORK/target/$OBSERVER_BIN" ] && [ ! -e "$WORK/target/$OBSERVER_TXT" ]
+}
+
+observer_env() {
+	sed -n "s/^$1=//p" "$WORK/observer.env"
+}
+
+post_default
+status=$?
+check 'status_zero && observer_not_run && observer_not_installed' "observer: the default neither builds nor installs it"
+
+post_observer 0 0
+status=$?
+check 'status_zero && observer_not_run && observer_not_installed' "observer: explicit 0 neither builds nor installs it"
+
+for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key; do
+	prepare_target
+	mkdir -p "$WORK/target/run"
+	touch "$WORK/target/$seed"
+	KEEP_TARGET=1
+	post_observer 1 0
+	status=$?
+	check 'status_nonzero && grep -q "unexpected boot seed" "$WORK/post.out" && [ ! -e "$WORK/cargo.order" ]' "observer: rejects a seed at $seed"
+	rm "$WORK/target/$seed"
+	ln -s missing "$WORK/target/$seed"
+	post_default
+	status=$?
+	check 'status_nonzero && grep -q "unexpected boot seed" "$WORK/post.out" && [ ! -e "$WORK/cargo.order" ]' "observer: default rejects a seed symlink at $seed"
+	KEEP_TARGET=
+done
+
+for https in 0 1; do
+	post_observer 1 "$https"
+	status=$?
+	check 'status_zero' "observer: post-build with the observer and HTTPS=$https succeeds"
+	observer_args > "$WORK/expected"
+	check 'cmp -s "$WORK/expected" "$WORK/observer.args"' "observer: HTTPS=$https uses the exact observer cargo command"
+	{
+		base_args
+		[ "$https" = 0 ] || printf '%s\n' --features announce-https
+	} > "$WORK/expected"
+	check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "observer: HTTPS=$https leaves the agent cargo command unchanged"
+	check '[ "$(cat "$WORK/cargo.order")" = "$(printf "observer\ncargo")" ]' "observer: HTTPS=$https builds the observer once, before the agent"
+	check '[ "$(observer_env CARGO_TARGET_DIR)" = "$WORK/cargo-build/opendot-agent" ] && [ "$(env_value CARGO_TARGET_DIR)" = "$WORK/cargo-build/opendot-agent" ] && [ "$(cat "$WORK/observer.cwd")" = "$WORK/opendot" ]' "observer: HTTPS=$https shares the target directory and runs in the repository"
+	check '[ "$(observer_env SOURCE_DATE_EPOCH)" = 0 ] && [ "$(observer_env RUSTFLAGS)" = "$(env_value RUSTFLAGS)" ] && ! grep -q "^CC=\|^AR=\|^CFLAGS=\|^CARGO_BUILD_TARGET=\|^OPENDOT_" "$WORK/observer.env" && ! env_has OPENDOT_BOOT_OBSERVER' "observer: HTTPS=$https keeps both cargo environments clean"
+	check '[ "$(cat "$WORK/observer-gen.args")" = "$(printf "observer\n%s\n%s" "$WORK/cargo-build/opendot-agent/observer-cargo.json" "$WORK/cargo-build/opendot-agent/observer-crates.txt")" ] && grep -qx "isolated=1 cwd=.*" "$WORK/observer-gen.state"' "observer: HTTPS=$https generates its notices with the observer profile, log and output under python3 -I"
+	check '[ "$(cat "$WORK/gen.args")" = "$(printf "%s\n%s\n%s" "$https" "$WORK/cargo-build/opendot-agent/cargo-messages.json" "$WORK/cargo-build/opendot-agent/crates.txt")" ]' "observer: HTTPS=$https keeps the agent profile, log and output"
+	check 'grep -q "\"stub\":\"observer\"" "$WORK/cargo-build/opendot-agent/observer-cargo.json" && ! grep -q "\"stub\":\"observer\"" "$WORK/cargo-build/opendot-agent/cargo-messages.json" && ! grep -q "compiler-artifact" "$WORK/post.out"' "observer: HTTPS=$https keeps the two cargo logs apart"
+	check '[ "$(cat "$WORK/target/$OBSERVER_BIN")" = opendot-boot-observe ] && [ "$(stat -c %a "$WORK/target/$OBSERVER_BIN")" = 755 ] && [ "$(cat "$WORK/target/usr/bin/opendot-agent")" = opendot-agent ]' "observer: HTTPS=$https installs both binaries"
+	check 'grep -qx "stub notices profile observer, 3 log lines" "$WORK/target/$OBSERVER_TXT" && [ "$(stat -c %a "$WORK/target/$OBSERVER_TXT")" = 644 ] && grep -qx "stub notices profile $https, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "observer: HTTPS=$https installs both generated notices"
+	check '[ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 17 ]' "observer: HTTPS=$https adds exactly one notice file"
+	check '[ "$(find "$WORK/target" -name "*observe*" | wc -l)" -eq 2 ] && ! grep -rq "boot-observe" "$WORK/target/etc" "$WORK/target/sbin" "$WORK/target/usr/sbin"' "observer: HTTPS=$https adds no startup"
+
+	KEEP_TARGET=1
+	post_observer 0 "$https"
+	status=$?
+	KEEP_TARGET=
+	check 'status_zero && observer_not_run && observer_not_installed' "observer: HTTPS=$https reuse with 0 removes the installed binary and notices"
+	check '[ -f "$WORK/target/usr/bin/opendot-agent" ] && [ "$(find "$WORK/target/$NOTICE_DIR" -type f | wc -l)" -eq 16 ]' "observer: HTTPS=$https reuse with 0 keeps the agent and its notices"
+done
+
+check '! grep -rq "opendot-boot-observe" "$ROOT"/buildroot/board/cannoli/rootfs*' "observer: no overlay file starts it"
+
+for value in "" 2 yes true " 1" 01 "1;0"; do
+	post_observer "$value" 0
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && grep -q "OPENDOT_BOOT_OBSERVER must be 0 or 1" "$WORK/post.out"' "post-build refuses OPENDOT_BOOT_OBSERVER='$value' before cargo"
+done
+
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
+post_observer 1 0
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && observer_not_installed && grep -qi "stock.loader" "$WORK/post.out"' "observer: the stock loader configuration is refused before cargo"
+post_observer 0 0
+status=$?
+check 'status_zero && observer_not_run' "observer: the stock loader configuration still builds without it"
+cp "$WORK/br2-config.keep" "$WORK/br2-config"
+echo "# BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER is not set" >> "$WORK/br2-config"
+post_observer 1 0
+status=$?
+check 'status_zero && [ -f "$WORK/target/$OBSERVER_BIN" ]' "observer: a disabled stock loader option is accepted"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+
+touch "$WORK/observer.fail"
+post_observer 1 0
+status=$?
+check 'status_nonzero && [ "$(cat "$WORK/cargo.order")" = observer ] && [ ! -e "$WORK/observer-gen.args" ] && observer_not_installed' "observer: a failing observer cargo stops before the agent cargo and installs nothing"
+rm -f "$WORK/observer.fail"
+
+touch "$WORK/observer-gen.fail"
+post_observer 1 0
+status=$?
+check 'status_nonzero && grep -q "agent-notices stub failure" "$WORK/post.out" && [ -e "$WORK/observer-gen.args" ] && observer_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "observer: a failing observer generator prevents the installation"
+rm -f "$WORK/observer-gen.fail"
+
+touch "$WORK/observer-gen.empty"
+post_observer 1 0
+status=$?
+check 'status_nonzero && grep -q "observer-crates.txt is missing or empty" "$WORK/post.out" && observer_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "observer: an empty observer generator output prevents the installation"
+rm -f "$WORK/observer-gen.empty"
+
+post_observer 1 0
+status=$?
+check 'status_zero && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ -s "$WORK/target/$OBSERVER_TXT" ]' "observer: the build passes again after the failures"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]

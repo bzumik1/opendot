@@ -41,6 +41,8 @@ tools/build-image.sh
 
 It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`. `OPENDOT_STOCK_LOADER=1` makes the development build for Amazon's loader (see "System binding").
 
+Set `OPENDOT_BOOT_OBSERVER=1` to include the [read-only boot observer](bootctl.md#optional-read-only-cannoli-observer). The default is 0. Both build scripts reject other values, including an empty value. This option requires the OpenDot U-Boot handoff and can be combined with `OPENDOT_AGENT_HTTPS=1`. No observer service starts at boot. No observation seed is provisioned. The Image workflow checks the packaged files on every build. Pull requests also rebuild with the observer enabled and then disabled, checking that the final files match the original default checksums. A manual run can select `boot_observer`. The workflow skips image and log uploads for a selected optional profile.
+
 A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the four files and `SHA256SUMS` for 14 days.
 
 ### Per-device files
@@ -173,6 +175,7 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 | Audio | `alsa-utils`: `amixer`, `aplay`, `arecord` |
 | Flash | `mtd-utils` with the UBI tools; every partition is read-only under the trial DTB |
 | Agent | `opendot-agent` from `agent/`, built in `post-build.sh` with `cargo --locked` for `aarch64-unknown-linux-musl` (static); `S60opendot-agent` runs `opendot-agent-supervise`, which starts `serve` on loopback without a key and on the network with Noise and mDNS when `/etc/opendot/api.key` exists, and restarts it with a backoff (`docs/home-assistant.md`); [optional HTTPS build](agent-image-https.md) with `OPENDOT_AGENT_HTTPS=1`. Both variants carry [agent notices](agent-notices.md). |
+| Boot observer | Optional static `opendot-boot-observe` under `/usr/bin`, with [notices](agent-notices.md). It can report the signed boot state over loopback. It cannot order or confirm a trial. |
 | Logs | BusyBox `syslogd` (`S01syslogd`) and `klogd` from Buildroot's default BusyBox configuration, into `/var/log/messages` on the tmpfs `/tmp`, rotated by size; checked in the `Image` artifact of `f127b31`. The agent logs through `logger`, and `post-build.sh` fails when `logger`, `syslogd` or its start script are missing |
 
 There is no NTP, Bluetooth stack, audio daemon or update tool yet.

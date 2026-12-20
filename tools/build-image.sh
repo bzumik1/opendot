@@ -11,6 +11,7 @@ jobs=${OPENDOT_JOBS:-8}
 local_dir=${OPENDOT_LOCAL_DIR:-$repo/local}
 stock_loader=${OPENDOT_STOCK_LOADER:-0}
 agent_https=${OPENDOT_AGENT_HTTPS-0}
+boot_observer=${OPENDOT_BOOT_OBSERVER-0}
 targets=${*:-all}
 
 case "$agent_https" in
@@ -20,6 +21,18 @@ case "$agent_https" in
 	exit 1
 	;;
 esac
+
+case "$boot_observer" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_BOOT_OBSERVER must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$boot_observer" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_BOOT_OBSERVER requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+	exit 1
+fi
 
 set --
 if [ -d "$local_dir" ]; then
@@ -41,6 +54,7 @@ docker run --rm \
 	-e TARGETS="$targets" \
 	-e STOCK_LOADER="$stock_loader" \
 	-e OPENDOT_AGENT_HTTPS="$agent_https" \
+	-e OPENDOT_BOOT_OBSERVER="$boot_observer" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then

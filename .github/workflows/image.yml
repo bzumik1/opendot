@@ -7,10 +7,20 @@ on:
         type: boolean
         default: false
         required: false
+      boot_observer:
+        description: Include the read-only boot observer without starting it or uploading the image
+        type: boolean
+        default: false
+        required: false
   pull_request:
     paths:
       - buildroot/**
       - agent/**
+      - peripherals/**
+      - bootctl/**
+      - bootctl-ubi/src/**
+      - bootctl-ubi/Cargo.*
+      - tools/check-observer-image.sh
       - Cargo.toml
       - Cargo.lock
       - tools/build-image.sh
@@ -23,16 +33,17 @@ permissions:
 
 jobs:
   cannoli:
-    name: cannoli${{ inputs.agent_https && ' (agent HTTPS)' || '' }}
+    name: cannoli${{ inputs.agent_https && ' (agent HTTPS)' || '' }}${{ inputs.boot_observer && ' (boot observer)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
+      BOOT_OBSERVER: ${{ inputs.boot_observer && '1' || '0' }}
       AGENT_HTTPS: ${{ inputs.agent_https && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Test the agent HTTPS build opt-in
+      - name: Test agent HTTPS and boot observer build options
         run: sh tools/test-agent-image-https.sh
       - name: Test the agent notices generator
         run: python3 -I -B tools/agent-notices-test.py
@@ -44,6 +55,7 @@ jobs:
           restore-keys: buildroot-dl-
       - name: Build
         env:
+          OPENDOT_BOOT_OBSERVER: ${{ env.BOOT_OBSERVER }}
           OPENDOT_AGENT_HTTPS: ${{ env.AGENT_HTTPS }}
         run: |
           set -o pipefail
@@ -57,12 +69,30 @@ jobs:
           cd out/build/images
           sha256sum -c SHA256SUMS
           ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs system-cannoli-base.manifest
+      - name: Check boot observer selection in SquashFS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          sh tools/check-observer-image.sh out/build "$BOOT_OBSERVER"
+      - name: Enable the boot observer and reproduce the default image after removing it
+        if: github.event_name == 'pull_request'
+        run: |
+          cp out/build/images/SHA256SUMS "$RUNNER_TEMP/default-sums"
+          for observer in 1 0; do
+            OPENDOT_JOBS=$(nproc) OPENDOT_BOOT_OBSERVER=$observer tools/build-image.sh > "$RUNNER_TEMP/rebuild-$observer.log" 2>&1 || {
+              tail -80 "$RUNNER_TEMP/rebuild-$observer.log"
+              exit 1
+            }
+            (cd out/build/images && sha256sum -c SHA256SUMS)
+            sh tools/check-observer-image.sh out/build "$observer"
+          done
+          (cd out/build/images && sha256sum -c "$RUNNER_TEMP/default-sums")
       - name: Summarize the build
         if: always()
         run: |
-          if [ "$AGENT_HTTPS" = 1 ]; then
+          if [ "$AGENT_HTTPS" = 1 ] || [ "$BOOT_OBSERVER" = 1 ]; then
             {
-              echo "### Image variant: agent HTTPS (OPENDOT_AGENT_HTTPS=1)"
+              echo "### Image variant: OPENDOT_AGENT_HTTPS=$AGENT_HTTPS OPENDOT_BOOT_OBSERVER=$BOOT_OBSERVER"
               echo
               echo "No artifacts are uploaded for this variant."
             } >> "$GITHUB_STEP_SUMMARY"
@@ -74,7 +104,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v7
-        if: env.AGENT_HTTPS == '0'
+        if: env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0'
         with:
           name: opendot-cannoli
           path: |
@@ -85,7 +115,7 @@ jobs:
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7
-        if: always() && env.AGENT_HTTPS == '0'
+        if: always() && env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0'
         with:
           name: build-log
           path: build.log

@@ -89,11 +89,15 @@ def checksum_of(name, version):
 
 
 class Fixture:
+    lock_name = "Cargo.lock"
+    local_names = ("opendot-agent", "opendot-peripherals")
+
     def __init__(self, base, profile):
         self.base = pathlib.Path(base)
         self.profile = profile
         self.root = self.base / "repo"
         self.vendor = self.base / "vendor"
+        self.lock_path = self.root / self.lock_name
         self.root.mkdir()
         self.vendor.mkdir()
         self.packages = {split(key): files for key, files in notices.PROFILES[profile].items()}
@@ -130,19 +134,24 @@ class Fixture:
 
     def write_lock(self):
         lines = ["version = 4", ""]
-        for name, version in (("opendot-agent", "0.1.0"), ("opendot-peripherals", "0.1.0")):
-            lines += ["[[package]]", f'name = "{name}"', f'version = "{version}"', ""]
+        for name in self.local_names:
+            lines += ["[[package]]", f'name = "{name}"', 'version = "0.1.0"', ""]
         for (name, version), checksum in sorted(self.lock_entries.items()):
             lines += ["[[package]]", f'name = "{name}"', f'version = "{version}"', f'source = "{REGISTRY}"']
             if checksum:
                 lines.append(f'checksum = "{checksum}"')
             lines.append("")
-        (self.root / "Cargo.lock").write_text("\n".join(lines) + self.lock_extra, encoding="utf-8")
+        self.lock_path.parent.mkdir(exist_ok=True)
+        self.lock_path.write_text("\n".join(lines) + self.lock_extra, encoding="utf-8")
+
+    def registry_entries(self):
+        return [
+            self.artifact(f"{REGISTRY}#{name}@{version}", str(self.crate(name, version) / "Cargo.toml"))
+            for name, version in sorted(self.packages)
+        ]
 
     def default_entries(self):
-        entries = []
-        for name, version in sorted(self.packages):
-            entries.append(self.artifact(f"{REGISTRY}#{name}@{version}", str(self.crate(name, version) / "Cargo.toml")))
+        entries = self.registry_entries()
         for name, package_id in LOCAL_IDS.items():
             if name == "opendot-agent":
                 continue
@@ -189,6 +198,32 @@ class Fixture:
         return next(e for e in self.entries if e.get("executable"))
 
 
+class ObserverFixture(Fixture):
+    lock_name = "bootctl-ubi/Cargo.lock"
+    local_names = ("opendot-bootctl", "opendot-bootctl-ubi")
+
+    def local_artifact(self, directory, name, **fields):
+        path = self.root / directory
+        return self.artifact(f"path+file://{path}#{name}@0.1.0", str(path / "Cargo.toml"), **fields)
+
+    def default_entries(self):
+        features = ["cannoli-read-only"]
+        binary = self.local_artifact(
+            "bootctl-ubi",
+            "opendot-bootctl-ubi",
+            kind=["bin"],
+            executable="/out/release/opendot-boot-observe",
+            features=features,
+        )
+        binary["target"]["name"] = "opendot-boot-observe"
+        return self.registry_entries() + [
+            self.local_artifact("bootctl", "opendot-bootctl"),
+            self.local_artifact("bootctl-ubi", "opendot-bootctl-ubi", features=features),
+            binary,
+            {"reason": "build-finished", "success": True},
+        ]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -199,7 +234,7 @@ class Base(unittest.TestCase):
         self.count = getattr(self, "count", 0) + 1
         directory = self.base / (name or f"f{self.count}")
         directory.mkdir()
-        return Fixture(directory, profile)
+        return (ObserverFixture if profile == "observer" else Fixture)(directory, profile)
 
     def refuse(self, fixture, pattern, profile=None):
         with self.assertRaisesRegex(notices.Failure, pattern):
@@ -791,6 +826,132 @@ class Attribution(Base):
         self.assertIn("Source terms: src/polyfill/other.rs, src/polyfill/slice.rs", ring)
 
 
+class Observer(Base):
+    def test_every_reviewed_notice_is_rendered(self):
+        text = self.fixture("observer").generate()
+        self.assertTrue(text.startswith("OpenDot boot observer third-party notices, profile observer\n17 crates.io packages\n"))
+        for key, files in notices.OBSERVER.items():
+            name, version = split(key)
+            body = section(text, name)
+            self.assertIn(f"Version: {version}\n", body)
+            self.assertIn(f"Checksum: {checksum_of(name, version)}", body)
+            for relative in files:
+                self.assertIn(f"Notice of {name} {version} from {relative}", body)
+        self.assertEqual(text.count("\nFile: "), sum(len(files) for files in notices.OBSERVER.values()))
+        self.assertNotIn(str(self.base), text)
+
+    def test_the_agent_headers_are_unchanged(self):
+        for profile, count in (("0", 25), ("1", 36)):
+            text = self.fixture(profile).generate()
+            self.assertTrue(text.startswith(f"OpenDot agent third-party notices, profile {profile}\n{count} crates.io packages\n"))
+
+    def test_agent_and_observer_logs_are_not_interchangeable(self):
+        for profile in ("0", "1"):
+            self.refuse(self.fixture("observer"), "exactly one opendot-agent executable|cannot read Cargo.lock", profile)
+            self.refuse(self.fixture(profile), "cannot read bootctl-ubi/Cargo.lock", "observer")
+            fixture = self.fixture(profile)
+            with self.assertRaisesRegex(notices.Failure, "exactly one opendot-boot-observe executable"):
+                notices.collect(fixture.entries, "observer")
+            with self.assertRaisesRegex(notices.Failure, "exactly one opendot-agent executable"):
+                notices.collect(self.fixture("observer").entries, profile)
+
+    def test_only_the_observer_lock_is_used(self):
+        fixture = self.fixture("observer")
+        (fixture.root / "Cargo.lock").write_text("not toml [")
+        fixture.generate()
+        del fixture.lock_entries[("signature", "3.0.0")]
+        shutil.copy(fixture.lock_path, fixture.root / "Cargo.lock")
+        self.refuse(fixture, "signature 3.0.0 has no checksum")
+        fixture.lock_path.unlink()
+        with self.assertRaisesRegex(notices.Failure, "cannot read bootctl-ubi/Cargo.lock"):
+            notices.generate("observer", fixture.log(), fixture.root)
+
+    def test_a_vendored_checksum_that_differs_is_refused(self):
+        fixture = self.fixture("observer")
+        fixture.lock_entries[("ed25519", "3.0.0")] = "0" * 64
+        self.refuse(fixture, "ed25519 3.0.0 checksum differs")
+
+    def test_the_features_must_be_exact(self):
+        for features in ([], ["default"], ["cannoli-read-only", "extra"], ["cannoli-read-only"] * 2, None):
+            fixture = self.fixture("observer")
+            fixture.bin_entry()["features"] = features
+            self.refuse(fixture, "features")
+
+    def test_the_binary_must_be_exact(self):
+        fixture = self.fixture("observer")
+        fixture.bin_entry()["target"]["name"] = "other"
+        self.refuse(fixture, "binary target is not opendot-boot-observe")
+        for executable in (None, "/out/release/other"):
+            fixture = self.fixture("observer")
+            next(e for e in fixture.entries if e.get("target", {}).get("kind") == ["bin"])["executable"] = executable
+            self.refuse(fixture, "no opendot-boot-observe executable")
+
+    def test_exactly_one_binary_is_required(self):
+        fixture = self.fixture("observer")
+        fixture.entries.insert(0, dict(fixture.bin_entry()))
+        self.refuse(fixture, "exactly one opendot-boot-observe executable")
+        fixture = self.fixture("observer")
+        fixture.entries.remove(fixture.bin_entry())
+        self.refuse(fixture, "exactly one opendot-boot-observe executable")
+
+    def test_local_packages_must_come_from_this_repository(self):
+        for directory, name in (("bootctl", "opendot-bootctl"), ("bootctl-ubi", "opendot-bootctl-ubi")):
+            for field in ("package_id", "manifest_path"):
+                fixture = self.fixture("observer")
+                for entry in fixture.entries:
+                    if f"#{name}@" in entry.get("package_id", ""):
+                        entry[field] = entry[field].replace(str(fixture.root), "/elsewhere")
+                self.refuse(fixture, f"local package {name} is not built from .*/{directory}$")
+
+    def test_the_local_package_set_must_be_exact(self):
+        fixture = self.fixture("observer")
+        fixture.entries.insert(0, fixture.local_artifact("peripherals", "peripherals"))
+        self.refuse(fixture, "local packages")
+        fixture = self.fixture("observer")
+        fixture.entries = [e for e in fixture.entries if "#opendot-bootctl@" not in e.get("package_id", "")]
+        self.refuse(fixture, "local packages")
+        fixture = self.fixture("observer")
+        duplicate = fixture.local_artifact("bootctl", "opendot-bootctl")
+        duplicate["package_id"] = duplicate["package_id"].replace("@0.1.0", "@0.2.0")
+        fixture.entries.insert(0, duplicate)
+        self.refuse(fixture, "built twice")
+
+    def test_a_local_version_outside_the_lock_is_refused(self):
+        fixture = self.fixture("observer")
+        for entry in fixture.entries:
+            if "#opendot-bootctl@" in entry.get("package_id", ""):
+                entry["package_id"] = entry["package_id"].replace("@0.1.0", "@0.2.0")
+        self.refuse(fixture, "not a local package of Cargo.lock")
+
+    def test_a_repository_path_that_cargo_percent_encodes_is_accepted(self):
+        fixture = self.fixture("observer", "with space")
+        for entry in fixture.entries:
+            if entry.get("package_id", "").startswith("path+file://"):
+                entry["package_id"] = entry["package_id"].replace(" ", "%20")
+        fixture.generate()
+
+    def test_the_third_party_set_must_be_exact(self):
+        for key in notices.OBSERVER:
+            fixture = self.fixture("observer")
+            fixture.drop(key)
+            self.refuse(fixture, "differs from profile observer: missing")
+        fixture = self.fixture("observer")
+        fixture.make_crate("snow", "0.10.3", notices.DUAL)
+        fixture.lock_entries[("snow", "0.10.3")] = checksum_of("snow", "0.10.3")
+        fixture.entries.insert(0, fixture.artifact(f"{REGISTRY}#snow@0.10.3", str(fixture.crate("snow", "0.10.3") / "Cargo.toml")))
+        self.refuse(fixture, r"extra \[\('snow', '0.10.3'\)\]")
+
+    def test_the_notice_files_must_be_exact(self):
+        for key, files in notices.OBSERVER.items():
+            name, version = split(key)
+            fixture = self.fixture("observer")
+            (fixture.crate(name, version) / files[0]).unlink()
+            self.refuse(fixture, f"{name} {version} notice files")
+            fixture = self.fixture("observer")
+            (fixture.crate(name, version) / "NOTICE").write_text("x\n")
+            self.refuse(fixture, f"{name} {version} notice files")
+
+
 class Command(Base):
     def run_cli(self, fixture, *arguments):
         tools = fixture.root / "tools"
@@ -813,6 +974,13 @@ class Command(Base):
         self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
         self.assertEqual([p.name for p in output.parent.iterdir()], ["NOTICES.txt"])
         self.assertEqual(output.stat().st_mode & 0o777, 0o644)
+
+    def test_the_command_supports_the_observer(self):
+        fixture = self.fixture("observer")
+        output = fixture.base / "NOTICES.txt"
+        result = self.run_cli(fixture, "observer", str(fixture.log()), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
 
     def test_a_failure_leaves_an_existing_output_alone_and_no_temporary_file(self):
         fixture = self.fixture()

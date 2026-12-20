@@ -5,13 +5,16 @@ At `00353e9a` the Cannoli image installs the agent's third-party notices under `
 | File | Contents |
 | --- | --- |
 | `crates.txt` | Package names, versions, declared licence expressions, Cargo.lock checksums, licence texts and additional attributions |
+| `observer-crates.txt` | Separate dependency notices for the optional read-only boot observer, present only in images that include it |
 | `COPYRIGHT-library.html` | Standard library copyright document from the Rust sysroot used for the build |
 | `licenses/*.txt` | Companion Rust distribution texts, including the LLVM and GCC exceptions |
 | `musl-COPYRIGHT` | musl 1.2.5 COPYRIGHT and the Arm and Sun notices for linked string and math objects. See [the upstream register](upstream.md). |
 
 ## How the list is built
 
-The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. Only the local agent and peripherals packages are expected.
+The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. The agent profiles expect only the local agent and peripherals packages.
+
+The [optional boot observer](bootctl.md#optional-read-only-cannoli-observer) has a separate Cargo workspace. Its `observer` profile uses `bootctl-ubi/Cargo.lock`, the `opendot-bootctl` and `opendot-bootctl-ubi` packages in the build tree and exactly the `cannoli-read-only` feature on the binary. The generator checks 17 registry packages including build dependencies and 33 notice files. The Rust distribution and musl notices are shared with the agent. Keep the whole directory when distributing either executable. The observer log and generated text in the build directory are `observer-cargo.json` and `observer-crates.txt` respectively.
 
 The generator matches each registry package to the lockfile and reads its unpacked manifest and reviewed notice files. It relies on Cargo to verify the fetched package. The checksum printed in the text is the archive checksum from the lockfile. It does not authenticate a subsequently edited cache. Use trusted build inputs. Keep the Cargo log private because paths can identify the build machine.
 

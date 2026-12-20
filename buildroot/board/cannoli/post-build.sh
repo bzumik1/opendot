@@ -19,6 +19,29 @@ case "$AGENT_HTTPS" in
 	;;
 esac
 
+BOOT_OBSERVER=${OPENDOT_BOOT_OBSERVER-0}
+case "$BOOT_OBSERVER" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_BOOT_OBSERVER must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$BOOT_OBSERVER" = 1 ]; then
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_BOOT_OBSERVER requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+fi
+
+for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key; do
+	if [ -e "$TARGET/$seed" ] || [ -L "$TARGET/$seed" ]; then
+		echo "post-build: unexpected boot seed at $seed" >&2
+		exit 1
+	fi
+done
+
 set -- HOME="$HOME" PATH="$PATH" \
 	RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
 	CARGO_TARGET_DIR="$AGENT_BUILD" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}" \
@@ -37,12 +60,25 @@ cd "$OPENDOT"
 SYSROOT=$(env -i "$@" rustc --print sysroot)
 cd - > /dev/null
 [ -n "$SYSROOT" ] && [ -d "$SYSROOT" ] || { echo "post-build: rustc --print sysroot gave no directory" >&2; exit 1; }
+OBSERVER_BIN=$TARGET/usr/bin/opendot-boot-observe
+OBSERVER_LOG=$AGENT_BUILD/observer-cargo.json
+OBSERVER_TXT=$AGENT_BUILD/observer-crates.txt
+install -d "$AGENT_BUILD"
+rm -f "$OBSERVER_BIN" "$OBSERVER_LOG" "$OBSERVER_TXT"
+if [ "$BOOT_OBSERVER" = 1 ]; then
+	(
+		cd "$OPENDOT"
+		env -i "$@" cargo build --release --locked --target "$RUST_TARGET" \
+			--manifest-path bootctl-ubi/Cargo.toml --features cannoli-read-only \
+			--bin opendot-boot-observe --message-format=json-render-diagnostics > "$OBSERVER_LOG"
+		python3 -I tools/agent-notices.py observer "$OBSERVER_LOG" "$OBSERVER_TXT"
+	)
+fi
 set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent --message-format=json-render-diagnostics
 if [ "$AGENT_HTTPS" = 1 ]; then
 	set -- "$@" --features announce-https
 fi
 
-install -d "$AGENT_BUILD"
 rm -f "$CARGO_LOG" "$CRATES_TXT"
 cd "$OPENDOT"
 env -i "$@" > "$CARGO_LOG"
@@ -73,11 +109,19 @@ for f in "$RUST_LICENSES"/*.txt; do
 	notice_input "$f"
 done
 for d in "$TARGET/usr/share" "$TARGET/usr/share/licenses" "$NOTICES" "$NOTICES/licenses"; do
-	[ ! -L "$d" ] && { [ ! -e "$d" ] || [ -d "$d" ]; } || { echo "post-build: $d is not a plain directory" >&2; exit 1; }
+	if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+		echo "post-build: $d is not a plain directory" >&2
+		exit 1
+	fi
 done
 install -d -m 0755 "$NOTICES" "$NOTICES/licenses"
 find "$NOTICES" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
 find "$NOTICES/licenses" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -exec rm -f {} +
+if [ "$BOOT_OBSERVER" = 1 ]; then
+	notice_input "$OBSERVER_TXT"
+	install -T -m 0644 "$OBSERVER_TXT" "$NOTICES/observer-crates.txt"
+	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-boot-observe" "$OBSERVER_BIN"
+fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
 install -T -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"

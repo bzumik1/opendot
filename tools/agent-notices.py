@@ -7,9 +7,11 @@ import sys
 import tempfile
 import tomllib
 import unicodedata
+import urllib.parse
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
+OBSERVER_LOCAL = {"opendot-bootctl": "bootctl", "opendot-bootctl-ubi": "bootctl-ubi"}
 SPDX = re.compile(r"^[A-Za-z0-9.+() -]+$")
 NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|unlicense|patents|copyright|acknowledge?ments?|authors|credits|attribution)", re.IGNORECASE)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -74,7 +76,42 @@ HTTPS = {
     "untrusted 0.9.0": ("LICENSE.txt",),
     "zeroize 1.9.2": DUAL,
 }
-PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}}
+OBSERVER = {
+    "block-buffer 0.12.3": DUAL,
+    "cfg-if 1.0.5": DUAL,
+    "cpufeatures 0.3.2": DUAL,
+    "crypto-common 0.2.2": DUAL,
+    "curve25519-dalek 5.1.0": ("ACKNOWLEDGEMENTS.md", "LICENSE"),
+    "digest 0.11.3": DUAL,
+    "ed25519 3.0.0": DUAL,
+    "ed25519-dalek 3.0.0": ("LICENSE",),
+    "getrandom 0.4.4": DUAL,
+    "hybrid-array 0.4.16": DUAL,
+    "libc 0.2.191": DUAL,
+    "rustc_version 0.4.1": DUAL,
+    "semver 1.0.28": DUAL,
+    "sha2 0.11.3": DUAL,
+    "signature 3.0.0": DUAL,
+    "subtle 2.6.1": ("LICENSE",),
+    "typenum 1.20.1": ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"),
+}
+PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER}
+AGENT_BUILD = {
+    "title": "OpenDot agent",
+    "lock": "Cargo.lock",
+    "package": "opendot-agent",
+    "binary": "opendot-agent",
+    "local": LOCAL,
+}
+OBSERVER_BUILD = {
+    "title": "OpenDot boot observer",
+    "lock": "bootctl-ubi/Cargo.lock",
+    "package": "opendot-bootctl-ubi",
+    "binary": "opendot-boot-observe",
+    "local": OBSERVER_LOCAL,
+}
+BUILDS = {"0": AGENT_BUILD, "1": AGENT_BUILD, "observer": OBSERVER_BUILD}
+OBSERVER_FEATURES = ["cannoli-read-only"]
 SOURCES = {
     "ring 0.17.14": {
         "lines": (
@@ -135,11 +172,11 @@ def parse_log(path):
     return messages
 
 
-def load_lock(root):
+def load_lock(root, relative):
     try:
-        data = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+        data = tomllib.loads((root / relative).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        fail(f"cannot read Cargo.lock: {error}")
+        fail(f"cannot read {relative}: {error}")
     packages = {}
     for entry in data.get("package", []):
         key = (entry.get("name"), entry.get("version"), entry.get("source"))
@@ -163,11 +200,13 @@ def split_id(package_id):
 
 
 def collect(messages, profile):
+    build = BUILDS[profile]
+    package, expected = build["package"], build["binary"]
     finished = [m for m in messages if m.get("reason") == "build-finished"]
     if len(finished) != 1 or finished[0].get("success") is not True:
         fail("the build log does not hold exactly one successful build-finished")
     seen = {}
-    agent_bins = []
+    binaries = []
     for message in messages:
         if message.get("reason") != "compiler-artifact":
             continue
@@ -179,23 +218,29 @@ def collect(messages, profile):
         if seen.setdefault(package_id, manifest) != manifest:
             fail(f"{package_id} is built from two manifests")
         name = split_id(package_id)[1]
-        if name == "opendot-agent" and target.get("kind") == ["bin"]:
-            agent_bins.append(message)
-    if len(agent_bins) != 1:
-        fail("the build log does not hold exactly one opendot-agent executable")
-    binary = agent_bins[0]
+        if name == package and target.get("kind") == ["bin"]:
+            binaries.append(message)
+    if len(binaries) != 1:
+        fail(f"the build log does not hold exactly one {expected} executable")
+    binary = binaries[0]
     executable = binary.get("executable")
-    if not isinstance(executable, str) or os.path.basename(executable) != "opendot-agent":
-        fail("the opendot-agent artifact has no opendot-agent executable")
+    if not isinstance(executable, str) or os.path.basename(executable) != expected:
+        fail(f"the {package} artifact has no {expected} executable")
     features = binary.get("features")
     if not isinstance(features, list):
-        fail("the opendot-agent artifact lists no features")
-    if ("announce-https" in features) != (profile == "1"):
+        fail(f"the {package} artifact lists no features")
+    if profile == "observer":
+        if binary["target"].get("name") != expected:
+            fail(f"the {package} binary target is not {expected}")
+        if features != OBSERVER_FEATURES:
+            fail(f"the {expected} features {features} are not {OBSERVER_FEATURES}")
+    elif ("announce-https" in features) != (profile == "1"):
         fail(f"the opendot-agent features {sorted(features)} do not match profile {profile}")
     return seen
 
 
-def classify(seen, lock, profile):
+def classify(seen, lock, profile, root):
+    expected = BUILDS[profile]["local"]
     registry = {}
     local = {}
     for package_id, manifest in seen.items():
@@ -203,17 +248,24 @@ def classify(seen, lock, profile):
         if source == CRATES_IO:
             registry[(name, version)] = manifest
         elif source.startswith("path+file://"):
+            if profile == "observer":
+                if name in local:
+                    fail(f"local package {name} is built twice")
+                directory = root / expected.get(name, name)
+                located = urllib.parse.unquote(source.removeprefix("path+file://"))
+                if located != str(directory) or manifest != str(directory / "Cargo.toml"):
+                    fail(f"local package {name} is not built from {directory}")
             local[name] = (version, manifest)
         else:
             fail(f"{name} {version} comes from an unreviewed source")
-    if set(local) != set(LOCAL):
-        fail(f"local packages {sorted(local)} are not {sorted(LOCAL)}")
+    if set(local) != set(expected):
+        fail(f"local packages {sorted(local)} are not {sorted(expected)}")
     for name, (version, manifest) in local.items():
         if (name, version, None) not in lock:
             fail(f"{name} {version} is not a local package of Cargo.lock")
         parts = pathlib.PurePosixPath(manifest).parts
-        if parts[-2:] != (LOCAL[name], "Cargo.toml"):
-            fail(f"{name} is not built from {LOCAL[name]}/Cargo.toml")
+        if parts[-2:] != (expected[name], "Cargo.toml"):
+            fail(f"{name} is not built from {expected[name]}/Cargo.toml")
     wanted = {tuple(key.split(" ")) for key in PROFILES[profile]}
     missing = sorted(wanted - set(registry))
     extra = sorted(set(registry) - wanted)
@@ -340,7 +392,7 @@ def source_attribution(name, version, crate, reviewed, texts):
     return out
 
 
-def package_section(name, version, manifest, checksum):
+def package_section(name, version, manifest, checksum, notices):
     manifest_path = pathlib.Path(manifest)
     crate = manifest_path.parent
     if manifest_path.name != "Cargo.toml" or not manifest_path.is_absolute():
@@ -373,7 +425,7 @@ def package_section(name, version, manifest, checksum):
             fail(f"{name} {version} has an unreadable .cargo-checksum.json")
         if recorded != checksum:
             fail(f"{name} {version} checksum differs from Cargo.lock")
-    expected = sorted(PROFILES["1"][f"{name} {version}"])
+    expected = sorted(notices)
     found = find_notices(crate)
     if found != expected:
         fail(f"{name} {version} notice files {found} are not the reviewed {expected}")
@@ -396,16 +448,18 @@ def package_section(name, version, manifest, checksum):
 
 def generate(profile, log_path, root):
     if profile not in PROFILES:
-        fail(f"profile must be 0 or 1, not {profile}")
+        fail(f"profile must be 0 or 1 or observer, not {profile}")
     root = pathlib.Path(root)
-    lock = load_lock(root)
-    registry = classify(collect(parse_log(log_path), profile), lock, profile)
+    build = BUILDS[profile]
+    lock = load_lock(root, build["lock"])
+    registry = classify(collect(parse_log(log_path), profile), lock, profile, root)
     sections = []
     for name, version in sorted(registry):
         checksum = lock.get((name, version, CRATES_IO))
-        sections.append(package_section(name, version, registry[(name, version)], checksum))
+        notices = PROFILES[profile][f"{name} {version}"]
+        sections.append(package_section(name, version, registry[(name, version)], checksum, notices))
     header = [
-        f"OpenDot agent third-party notices, profile {profile}",
+        f"{build['title']} third-party notices, profile {profile}",
         f"{len(sections)} crates.io packages",
         "",
         "",
