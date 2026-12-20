@@ -146,3 +146,190 @@ fn stale_callbacks_after_close_never_complete_a_new_window() {
         assert!(s.active(at(17300), &b));
     }
 }
+
+const REPEAT: Event = Event::Button(Button::Action, Action::Repeat);
+
+fn routed(s: &mut Session, events: &[(u64, Event)]) -> Vec<bool> {
+    events.iter().map(|&(t, e)| s.route(at(t), e)).collect()
+}
+
+fn tap(s: &mut Session, start: u64, end: u64) -> bool {
+    assert!(!s.route(at(start), PRESS));
+    s.route(at(end), RELEASE)
+}
+
+fn opened() -> Session {
+    let mut s = Session::default();
+    assert!(!tap(&mut s, 0, 5000));
+    assert_eq!(s.poll(at(5000)), Some(State::AuthorizationRequired));
+    s
+}
+
+#[test]
+fn short_action_outside_window_routes_once_on_release() {
+    let mut s = Session::default();
+    assert_eq!(
+        routed(&mut s, &[(0, PRESS), (1000, RELEASE), (1000, RELEASE)]),
+        [false, true, false]
+    );
+    assert!(tap(&mut s, 2000, 2000));
+    assert!(tap(&mut s, 3000, 3500));
+    assert_eq!(s.poll(at(3500)), None);
+}
+
+#[test]
+fn long_action_never_routes() {
+    for held in [1001, 4999, 5000, 15000, 15001, 30000] {
+        let mut s = Session::default();
+        assert!(!tap(&mut s, 0, held));
+    }
+    let mut s = Session::default();
+    assert!(!tap(&mut s, 0, 5000));
+    assert_eq!(s.poll(at(5000)), Some(State::AuthorizationRequired));
+}
+
+#[test]
+fn release_without_press_never_routes() {
+    let mut s = Session::default();
+    assert!(!s.route(at(0), RELEASE));
+    assert!(!s.route(at(100), REPEAT));
+    assert!(!s.route(at(200), RELEASE));
+}
+
+#[test]
+fn repeat_events_do_not_invalidate_a_valid_press() {
+    let mut s = Session::default();
+    assert_eq!(
+        routed(
+            &mut s,
+            &[
+                (0, PRESS),
+                (300, REPEAT),
+                (600, REPEAT),
+                (900, REPEAT),
+                (1000, RELEASE)
+            ]
+        ),
+        [false, false, false, false, true]
+    );
+    assert_eq!(
+        routed(&mut s, &[(2000, PRESS), (2500, REPEAT), (3001, RELEASE)]),
+        [false, false, false]
+    );
+}
+
+#[test]
+fn repeated_press_cancels_the_gesture() {
+    let mut s = Session::default();
+    assert_eq!(
+        routed(&mut s, &[(0, PRESS), (200, PRESS), (400, RELEASE)]),
+        [false, false, false]
+    );
+    assert!(tap(&mut s, 1000, 1200));
+}
+
+#[test]
+fn lost_events_cancel_the_gesture() {
+    let mut s = Session::default();
+    assert_eq!(
+        routed(&mut s, &[(0, PRESS), (100, Event::Lost), (200, RELEASE)]),
+        [false, false, false]
+    );
+    assert!(tap(&mut s, 1000, 1200));
+}
+
+#[test]
+fn reversed_time_cancels_the_gesture() {
+    let mut s = Session::default();
+    assert_eq!(
+        routed(&mut s, &[(1000, PRESS), (999, RELEASE)]),
+        [false, false]
+    );
+    let mut s = Session::default();
+    assert_eq!(
+        routed(&mut s, &[(1000, PRESS), (900, REPEAT), (1200, RELEASE)]),
+        [false, false, false]
+    );
+    assert!(tap(&mut s, 2000, 2200));
+}
+
+#[test]
+fn mute_key_interrupting_the_gesture_never_routes() {
+    for mute in [
+        Event::Button(Button::Mute, Action::Press),
+        Event::Button(Button::Mute, Action::Repeat),
+        Event::Button(Button::Mute, Action::Release),
+    ] {
+        let mut s = Session::default();
+        assert_eq!(
+            routed(&mut s, &[(0, PRESS), (200, mute), (400, RELEASE)]),
+            [false, false, false]
+        );
+        assert!(tap(&mut s, 1000, 1200));
+    }
+}
+
+#[test]
+fn mute_switch_interrupting_the_gesture_never_routes() {
+    for muted in [true, false] {
+        let mut s = Session::default();
+        assert_eq!(
+            routed(
+                &mut s,
+                &[(0, PRESS), (200, Event::MuteSwitch(muted)), (400, RELEASE)]
+            ),
+            [false, false, false]
+        );
+        assert!(tap(&mut s, 1000, 1200));
+    }
+}
+
+#[test]
+fn authorization_tap_inside_window_never_routes() {
+    let mut s = opened();
+    assert!(!tap(&mut s, 5100, 5300));
+    assert_eq!(s.poll(at(5300)), Some(State::Authorized));
+    assert!(!tap(&mut s, 5400, 5600));
+    assert!(s.begin(at(5700), REQUEST).is_ok());
+    assert!(!tap(&mut s, 5800, 6000));
+}
+
+#[test]
+fn closing_gesture_never_routes() {
+    let mut s = opened();
+    assert!(!tap(&mut s, 6000, 11000));
+    assert_eq!(s.poll(at(11000)), None);
+    assert!(tap(&mut s, 12000, 12500));
+}
+
+#[test]
+fn window_expiring_mid_gesture_never_routes() {
+    let mut s = opened();
+    assert_eq!(
+        routed(&mut s, &[(304900, PRESS), (305100, RELEASE)]),
+        [false, false]
+    );
+    assert_eq!(s.poll(at(305100)), None);
+    assert!(tap(&mut s, 306000, 306500));
+}
+
+#[test]
+fn short_action_after_window_expiry_routes_again() {
+    let mut s = opened();
+    assert_eq!(s.poll(at(305000)), None);
+    assert!(tap(&mut s, 305000, 306000));
+}
+
+#[test]
+fn route_drives_the_same_session_as_input() {
+    let mut s = Session::default();
+    assert!(!tap(&mut s, 0, 5000));
+    assert!(!tap(&mut s, 5100, 5300));
+    assert_eq!(s.poll(at(5300)), Some(State::Authorized));
+    let (a, _) = s.begin(at(5400), REQUEST).unwrap();
+    assert_eq!(
+        s.finish(at(5500), a, true),
+        Ok((State::Provisioned, [1, 0, 1]))
+    );
+    assert!(tap(&mut s, 6000, 6500));
+}

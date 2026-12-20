@@ -104,10 +104,19 @@ impl Session {
     }
 
     pub fn input(&mut self, now: Duration, event: Event) {
+        let _ = self.route(now, event);
+    }
+
+    pub fn cancel_gesture(&mut self) {
+        self.pressed = None;
+    }
+
+    #[must_use]
+    pub fn route(&mut self, now: Duration, event: Event) -> bool {
         if now < self.last || event == Event::Lost {
             self.close();
             self.last = self.last.max(now);
-            return;
+            return false;
         }
         let state = self.poll(now);
         match event {
@@ -118,7 +127,7 @@ impl Session {
             }
             Event::Button(Button::Action, Action::Release) => {
                 let Some(start) = self.pressed.take() else {
-                    return;
+                    return false;
                 };
                 let held = now - start;
                 if held >= Duration::from_secs(5) {
@@ -133,6 +142,8 @@ impl Session {
                             pending: None,
                         });
                     }
+                } else if held <= Duration::from_secs(1) && state.is_none() {
+                    return true;
                 } else if held <= Duration::from_secs(1)
                     && state == Some(State::AuthorizationRequired)
                     && let Some(window) = &mut self.window
@@ -140,8 +151,10 @@ impl Session {
                     window.authorized = Some(now.saturating_add(AUTHORIZATION).min(window.end));
                 }
             }
+            Event::Button(Button::Mute, _) | Event::MuteSwitch(_) => self.cancel_gesture(),
             _ => {}
         }
+        false
     }
 
     pub fn begin<'a>(

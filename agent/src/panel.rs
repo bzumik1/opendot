@@ -9,6 +9,7 @@ use crate::{
 };
 use opendot_peripherals::{
     health::Health,
+    improv::Session,
     indicator::Outcome,
     input::{Action, Button, Event, Inputs, Polarity},
     ring::Chip,
@@ -188,6 +189,9 @@ pub struct Panel {
     input: SimulatedInput,
     inputs: Option<Inputs<SimulatedInput>>,
     awaiting_switch: bool,
+    improv: Session,
+    epoch: Instant,
+    action_run: Option<voice::ActionPress>,
     indicator: owner::Owner,
     revision: u64,
     volume_until: Option<Instant>,
@@ -244,6 +248,9 @@ impl Panel {
             input: SimulatedInput::default(),
             inputs: None,
             awaiting_switch: false,
+            improv: Session::default(),
+            epoch: Instant::now(),
+            action_run: None,
             indicator: owner::Owner::new(profile),
             volume_until: None,
             shown: None,
@@ -602,6 +609,8 @@ impl Panel {
                 }
                 Err(e) => {
                     self.voice.set_switch(voice::Mute::Unknown);
+                    self.improv.close();
+                    self.action_run = None;
                     self.inputs = None;
                     eprintln!("panel: input closed, {e}; the mute state is unknown");
                     return Some(now + RETRY);
@@ -643,6 +652,16 @@ impl Panel {
             self.voice.set_switch(voice::Mute::On);
         }
         let mute = self.publish_switch(mute, active);
+        let elapsed = now.checked_duration_since(self.epoch);
+        let safe = known && !lost && elapsed.is_some();
+        let interrupted = switched || mute_key || active || self.awaiting_switch;
+        if !safe {
+            self.improv.close();
+            self.action_run = None;
+        } else if interrupted {
+            self.improv.cancel_gesture();
+            self.action_run = None;
+        }
         for event in events {
             if (!known || lost) && matches!(event, Event::Button(..)) {
                 eprintln!("panel: button ignored, events were lost");
@@ -663,10 +682,18 @@ impl Panel {
                 self.volume_until = Some(now + VOLUME_SHOWN);
             }
             match event {
-                Event::Button(Button::Action, Action::Press) if switched || mute_key => {
-                    eprintln!("panel: action ignored during a mute change");
+                Event::Button(Button::Action, action) if safe && !interrupted => {
+                    if *action == Action::Press {
+                        self.action_run = Some(self.voice.action_press());
+                    }
+                    let assist = self.improv.route(elapsed.unwrap(), *event);
+                    if *action == Action::Release {
+                        let pressed = self.action_run.take();
+                        if assist && let Some(press) = pressed {
+                            self.action(&press);
+                        }
+                    }
                 }
-                Event::Button(Button::Action, Action::Press) => self.action(),
                 Event::MuteSwitch(set) => {
                     eprintln!("panel: switch {}, mute {}", u8::from(*set), mute_name(mute));
                 }
@@ -686,13 +713,9 @@ impl Panel {
         }
     }
 
-    fn action(&self) {
-        if self.voice.status().phase != "idle" {
-            self.voice.stop();
-            eprintln!("panel: action stops the run");
-            return;
-        }
-        match self.voice.start(MAX_FRAMES) {
+    fn action(&self, press: &voice::ActionPress) {
+        match self.voice.action_release(press) {
+            Ok(()) if !press.idle => eprintln!("panel: action stops the run"),
             Ok(()) => eprintln!("panel: action starts a run"),
             Err(reason) => eprintln!("panel: action refused, {reason}"),
         }
@@ -1658,6 +1681,64 @@ mod tests {
             assert_eq!(panel.voice.status().phase, "idle");
             assert!(dark(panel));
         });
+    }
+
+    #[test]
+    fn provisioning_gestures_never_toggle_assist() {
+        on_both(|panel, link| {
+            event(link, RUN_END);
+            panel.step(clock());
+            let run = panel.voice.status().run;
+            act(panel, "press action");
+            assert_eq!(panel.voice.status().phase, "idle");
+            pass(panel, Duration::from_secs(6));
+            act(panel, "release action");
+            let state = |panel: &mut Panel| panel.improv.poll(clock().duration_since(panel.epoch));
+            use opendot_peripherals::improv::State;
+            assert_eq!(state(panel), Some(State::AuthorizationRequired));
+            act(panel, "tap action");
+            assert_eq!(state(panel), Some(State::Authorized));
+            act(panel, "tap action");
+            act(panel, "press action");
+            pass(panel, Duration::from_secs(6));
+            act(panel, "release action");
+            assert_eq!(state(panel), None);
+            assert_eq!(panel.voice.status().run, run);
+            act(panel, "press action");
+            assert_eq!(panel.voice.status().phase, "idle");
+            act(panel, "release action");
+            assert_eq!(panel.voice.status().phase, "starting");
+        });
+    }
+
+    #[test]
+    fn releasing_a_stop_after_run_end_never_restarts_voice() {
+        on_both(|panel, link| {
+            act(panel, "press action");
+            assert_eq!(panel.voice.status().phase, "streaming");
+            event(link, RUN_END);
+            panel.step(clock());
+            act(panel, "release action");
+            assert_eq!(panel.voice.status().phase, "idle");
+        });
+    }
+
+    #[test]
+    fn an_interrupted_action_cannot_resume_after_recovery() {
+        for commands in [&["switch 1", "switch 0"][..], &["drop", "report"]] {
+            on_both(|panel, link| {
+                event(link, RUN_END);
+                panel.step(clock());
+                act(panel, "press action");
+                for cmd in commands {
+                    act(panel, cmd);
+                }
+                act(panel, "release action");
+                assert_eq!(panel.voice.status().phase, "idle");
+                act(panel, "tap action");
+                assert_eq!(panel.voice.status().phase, "starting");
+            });
+        }
     }
 
     #[test]

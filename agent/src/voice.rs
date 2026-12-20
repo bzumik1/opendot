@@ -147,6 +147,12 @@ impl Mute {
     }
 }
 
+#[cfg(feature = "simulated-peripherals")]
+pub(crate) struct ActionPress {
+    run: u32,
+    pub(crate) idle: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
     Muted,
@@ -1103,8 +1109,34 @@ impl Voice {
         }
     }
 
+    #[cfg(feature = "simulated-peripherals")]
+    pub(crate) fn action_press(&self) -> ActionPress {
+        let inner = self.lock();
+        ActionPress {
+            run: inner.run,
+            idle: inner.phase == Phase::Idle,
+        }
+    }
+
+    #[cfg(feature = "simulated-peripherals")]
+    pub(crate) fn action_release(&self, press: &ActionPress) -> Result<(), Refused> {
+        let inner = self.lock();
+        if press.run != inner.run || press.idle != (inner.phase == Phase::Idle) {
+            return Err(Refused::Outdated);
+        }
+        if press.idle {
+            self.begin(inner, MAX_FRAMES, None)
+        } else {
+            self.stop_locked(inner);
+            Ok(())
+        }
+    }
+
     pub fn stop(&self) {
-        let mut inner = self.lock();
+        self.stop_locked(self.lock());
+    }
+
+    fn stop_locked(&self, mut inner: Locked<'_>) {
         self.cut(&mut inner, "stopped");
         #[cfg(feature = "announce")]
         self.hush(&inner);
