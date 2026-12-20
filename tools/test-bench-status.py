@@ -183,11 +183,11 @@ class Status(unittest.TestCase):
         for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
             address = str(bench.ipaddress.IPv4Network(network)[17])
             row = (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
-            for audio in (False, True):
+            for mode in bench.REQUESTS:
                 with patch.object(socket, "getaddrinfo", return_value=[row, row]) as lookup:
-                    args = bench.command("opendot", self.key, audio=audio)
+                    args = bench.command("opendot", self.key, mode=mode)
                     lookup.assert_called_once_with("opendot", None, socket.AF_INET, socket.SOCK_STREAM)
-                    self.assertEqual(args, bench.command(address, self.key, audio=audio))
+                    self.assertEqual(args, bench.command(address, self.key, mode=mode))
                     self.assertIn("HostKeyAlias=opendot-bench", args)
                     self.assertIn("StrictHostKeyChecking=yes", args)
 
@@ -267,6 +267,38 @@ class Status(unittest.TestCase):
             run("print('x' * 257)")
         with self.assertRaises(TimeoutError):
             run("import time; time.sleep(10)", 0.1)
+
+    def test_button_interrupts(self):
+        rows = (b" CPU0 CPU1 CPU2 CPU3\n"
+                b" 56: 1 0 0 2 mt-eint 41 Edge action\n"
+                b"154: 0 1 2 3 cpld 1 Edge volumeup\n"
+                b"155: 0 0 0 0 cpld 0 Edge volumedown\n"
+                b"156: 0 0 1 0 cpld 3 Edge mute\n"
+                b"157: 1 1 0 0 cpld 4 Edge mute_state\n")
+        output = io.StringIO()
+        with patch.object(bench, "exchange", return_value=rows + reply()) as call, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--button-irqs", *self.args]), 0)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[0][-1], bench.BUTTON_REQUEST)
+        self.assertEqual(output.getvalue(), bench.report(reply()) + " volumeup_irqs=6 "
+                         "volumedown_irqs=0 action_irqs=3 mute_irqs=1 mute_state_irqs=2\n")
+        for old, new in [(b"CPU1", b"CPU0"), (b"CPU1", b"CPU4"), (b"0 1 2 3", b"1 2 3"),
+                         (b"0 1 2 3", b"0 -1 2 3"), (b"mt-eint", b"cpld"),
+                         (b"41 Edge", b"42 Edge"), (b"Edge", b"Level"),
+                         (b"mute_state", b"mute"), (b"155:", b"154:")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                bench.button_report(rows.replace(old, new) + reply())
+        for data in [rows + reply()[:-1], rows.split(b"157:")[0] + reply(), rows + rows + reply()]:
+            with self.assertRaises(ValueError):
+                bench.button_report(data)
+
+        path = self.directory / "interrupts"
+        path.write_bytes(rows + b"158: 1 0 0 0 cpld 2 Edge unrelated\n")
+        script = bench.BUTTON_REQUEST.replace("/proc/interrupts", "./interrupts")
+        script = script.replace(bench.REQUEST, "printf handoff")
+        self.assertEqual(subprocess.check_output(["sh", "-c", script], cwd=self.directory),
+                         rows + b"handoff")
 
     def test_record_request_uses_only_two_record_prefixes(self):
         attrs = {"ubi0/mtd_num": "7", "ubi0/ro_mode": "1", "ubi0_11/name": "cache",

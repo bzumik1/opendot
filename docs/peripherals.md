@@ -24,7 +24,23 @@ Linux 6.12.120 with the echo64 patches of this repository, and a passive listing
 | `multi_index` | `green red blue` (bench) | `red green blue`; the driver applies `rgb-map` |
 | Idle state | brightness 0, intensity `0 0 0` (bench) | brightness 255, intensity `0 0 0`: the probe sets the full PWM with the colours off |
 
-On 20 December 2026 a [read-only Linux check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888974989) found `gpio-keys` on `event0` with physical path `gpio-keys/input0`, key bits 113, 114, 115 and 138 and switch bit 14. The nonexclusive readers received no events during the observation windows. No physical press was confirmed. This establishes the advertised capabilities only. The bootloader samples the CPLD separately.
+On 20 December 2026 a [read-only Linux check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888974989) found `gpio-keys` on `event0` with physical path `gpio-keys/input0`, key bits 113, 114, 115 and 138 and switch bit 14. The initial listening windows were empty. A [follow-up on the running bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7889097747) captured three physical taps with service wiring disconnected. A nonexclusive evdev reader received one press and release for each key, each followed by `SYN_REPORT`. No repeats, dropped events or switch events appeared in that sequence.
+
+| Button | Linux key code | Press to release in evdev | Interrupt count change |
+|---|---:|---:|---:|
+| Volume Up | 115 | 120 ms | +5 |
+| Volume Down | 114 | 188 ms | +5 |
+| Action | 138 | 246 ms | +2 |
+
+The intervals come from kernel event timestamps and describe these taps only. The [input regression test](../peripherals/tests/input.rs) replays the event types, codes and values with a read boundary at each of the eleven possible splits. All 17 input tests passed on the host and under QEMU user mode for ARM64 and ARMv7. U-Boot samples the CPLD separately. This test does not establish Volume Up detection during boot.
+
+For a passive snapshot with the [pinned bench connection](recovery-limits.md#current-bench-access), run
+
+```sh
+python3 -IB tools/bench-status.py --button-irqs opendot "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+This reads the boot handoff and selected rows of `/proc/interrupts`. Compare snapshots within one boot with the same online CPUs. Interrupts do not count taps. The [CPLD driver](../buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/gpio/gpio-amzncpld.c) polls held volume keys and can dispatch a mute-state interrupt on empty status to compensate for events missed while clearing the register. During the three taps the mute-state count increased by two, the mute-key count stayed unchanged and evdev delivered no switch change. Neither the interrupt counts nor this sequence establish mute polarity or microphone silence.
 
 ## Finding the devices
 

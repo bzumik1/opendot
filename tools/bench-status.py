@@ -62,6 +62,19 @@ check
 busybox dd if=/dev/ubi0_11 bs=64 count=1
 busybox dd if=/dev/ubi0_11 bs=64 skip=4032 count=1
 check"""
+BUTTON_LINES = {
+    "volumeup": ("cpld", "1"),
+    "volumedown": ("cpld", "0"),
+    "action": ("mt-eint", "41"),
+    "mute": ("cpld", "3"),
+    "mute_state": ("cpld", "4"),
+}
+BUTTON_REQUEST = (
+    "grep -E '^[[:space:]]*CPU[0-9]|[[:space:]](volumeup|volumedown|action|mute|mute_state)$' "
+    "/proc/interrupts && " + REQUEST
+)
+REQUESTS = {"": REQUEST, "--audio-preflight": AUDIO_REQUEST, "--records": RECORD_REQUEST,
+            "--button-irqs": BUTTON_REQUEST}
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
     "fallback-load-failed", "manual", "both-failing", "no-record",
@@ -89,7 +102,7 @@ def bench_address(address):
     return ip
 
 
-def command(address, identity, *, audio=False, records=False):
+def command(address, identity, *, mode=""):
     ip = bench_address(address)
     if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved:
         raise ValueError
@@ -104,7 +117,7 @@ def command(address, identity, *, audio=False, records=False):
         "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=pin",
         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"HostKeyAlias={ALIAS}",
-        f"root@{ip}", AUDIO_REQUEST if audio else RECORD_REQUEST if records else REQUEST,
+        f"root@{ip}", REQUESTS[mode],
     ]
 
 
@@ -183,32 +196,56 @@ def record_report(data):
             f" fallback={(flags >> 2) & 1} max_fail={maximum}")
 
 
+def button_report(data):
+    header, *rows, handoff = data.split(b"\n", len(BUTTON_LINES) + 1)
+    cpus = header.split()
+    if not cpus or len(set(cpus)) != len(cpus) or not all(re.fullmatch(rb"CPU[0-3]", c) for c in cpus):
+        raise ValueError
+    counts = {}
+    seen = set()
+    for row in rows:
+        fields = row.decode("ascii").split()
+        if len(fields) != len(cpus) + 5:
+            raise ValueError
+        irq, *values, controller, line, trigger, name = fields
+        if (not re.fullmatch(r"[0-9]+:", irq) or irq in seen or name in counts
+                or BUTTON_LINES.get(name) != (controller, line) or trigger != "Edge"
+                or not all(re.fullmatch(r"[0-9]{1,10}", v) for v in values)):
+            raise ValueError
+        seen.add(irq)
+        counts[name] = sum(map(int, values))
+    if counts.keys() != BUTTON_LINES.keys():
+        raise ValueError
+    return report(handoff) + "".join(f" {name}_irqs={counts[name]}" for name in BUTTON_LINES)
+
+
 def main(argv):
-    audio = argv[:1] == ["--audio-preflight"]
-    records = argv[:1] == ["--records"]
-    if audio or records:
+    mode = argv[0] if argv and argv[0] in REQUESTS else ""
+    if mode:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight|--records] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
         pin = pinned_key(Path(hosts))
-        args = command(address, Path(key), audio=audio, records=records)
+        args = command(address, Path(key), mode=mode)
     except (OSError, ValueError, RuntimeError):
         print("Invalid address, bench pin or identity path.", file=sys.stderr)
         return 2
     try:
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "pin").write_bytes(pin)
-            if audio:
+            if mode == "--audio-preflight":
                 result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
-            elif records:
+            elif mode == "--records":
                 result = record_report(exchange(args, directory, limit=384))
+            elif mode == "--button-irqs":
+                result = button_report(exchange(args, directory, limit=1536))
             else:
                 result = report(exchange(args, directory))
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        if audio:
+        if mode == "--audio-preflight":
             print("Audio preflight failed. Stop before Session A.", file=sys.stderr)
         else:
             print("Could not verify the bench SSH session and boot report.", file=sys.stderr)

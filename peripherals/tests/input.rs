@@ -195,6 +195,45 @@ fn refuses_another_device_behind_the_node() {
 }
 
 #[test]
+fn bench_volume_and_action_taps_survive_split_reads() {
+    let packets = [
+        (KEY, 115, 1),
+        REPORT,
+        (KEY, 115, 0),
+        REPORT,
+        (KEY, 114, 1),
+        REPORT,
+        (KEY, 114, 0),
+        REPORT,
+        (KEY, 138, 1),
+        REPORT,
+        (KEY, 138, 0),
+        REPORT,
+    ];
+    let expected = [Button::VolumeUp, Button::VolumeDown, Button::Action].map(|button| {
+        [
+            Event::Button(button, Action::Press),
+            Event::Button(button, Action::Release),
+        ]
+    });
+    for split in 1..packets.len() {
+        let mut inputs = open(Synthetic::new(), Polarity::Unverified);
+        inputs.device_mut().send(&packets[..split]);
+        assert_eq!(
+            inputs.read().unwrap(),
+            &expected.as_flattened()[..split / 2]
+        );
+        inputs.device_mut().send(&packets[split..]);
+        assert_eq!(
+            inputs.read().unwrap(),
+            &expected.as_flattened()[split / 2..]
+        );
+        assert!(Button::ALL.into_iter().all(|button| !inputs.held(button)));
+        assert_eq!(inputs.mute(), Mute::Unknown);
+    }
+}
+
+#[test]
 fn reports_presses_repeats_and_releases() {
     let mut inputs = open(Synthetic::new(), Polarity::Unverified);
     assert!(inputs.read().unwrap().is_empty());
