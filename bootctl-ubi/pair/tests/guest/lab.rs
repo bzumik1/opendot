@@ -620,7 +620,7 @@ pub fn rollback(rig: &Rig, dev: &mut Device, slot: Slot, seq: u32, package: &Pac
     );
 }
 
-fn confirm_trial(
+pub(super) fn confirm_trial(
     rig: &Rig,
     dev: &mut Device,
     slot: Slot,

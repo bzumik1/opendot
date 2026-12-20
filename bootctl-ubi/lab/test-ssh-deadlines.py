@@ -16,12 +16,17 @@ def _load():
 _module = _load()
 deadlines = _module.deadlines
 Failure = _module.Failure
+reconnects = _module.reconnects
 
 A_TIMEOUT = "LAB SSH timeout slot=a expired=300 late=refused active=b records=unchanged"
 A_COMMIT = "LAB SSH commit-timeout slot=a marked=yes expired=900 reserve=refused replay=refused active=b records=unchanged"
 B_TIMEOUT = "LAB SSH timeout slot=b expired=300 late=refused active=a records=unchanged"
 B_COMMIT = "LAB SSH commit-timeout slot=b marked=yes expired=900 reserve=refused replay=refused active=a records=unchanged"
 VALID = [A_TIMEOUT, A_COMMIT, B_TIMEOUT, B_COMMIT]
+
+A_RECONNECT = "LAB SSH reconnect slot=a offline=285 reach=290 confirmed=295 records=unchanged reboot=committed"
+B_RECONNECT = "LAB SSH reconnect slot=b offline=285 reach=290 confirmed=295 records=unchanged reboot=committed"
+RECONNECTS = [A_RECONNECT, B_RECONNECT]
 
 UNRELATED = [
     "LAB SSH reach trials=2 stale=2 refused=1 wrong_boot=1 lost=1",
@@ -134,6 +139,84 @@ class Rejects(unittest.TestCase):
 
     def test_required_line_present_only_with_prefix(self):
         self._reject(["ERROR " + A_TIMEOUT, A_COMMIT, B_TIMEOUT, B_COMMIT])
+
+
+class AcceptsReconnect(unittest.TestCase):
+    def test_exact_sequence(self):
+        self.assertIsNone(reconnects(list(RECONNECTS)))
+
+    def test_interleaved_unrelated_lines(self):
+        reports = [
+            UNRELATED[0], A_TIMEOUT, A_RECONNECT, UNRELATED[5], A_COMMIT,
+            UNRELATED[1], B_TIMEOUT, B_RECONNECT, UNRELATED[4], B_COMMIT, UNRELATED[2],
+        ]
+        self.assertIsNone(reconnects(reports))
+
+    def test_leading_and_trailing_unrelated_lines(self):
+        self.assertIsNone(reconnects(UNRELATED + RECONNECTS + UNRELATED))
+
+    def test_line_prefixed_before_tag_is_ignored(self):
+        self.assertIsNone(reconnects(["ERROR " + A_RECONNECT] + RECONNECTS))
+
+
+class RejectsReconnect(unittest.TestCase):
+    def _reject(self, reports):
+        with self.assertRaises(Failure):
+            reconnects(reports)
+
+    def test_empty(self):
+        self._reject([])
+
+    def test_dropped_first(self):
+        self._reject([B_RECONNECT])
+
+    def test_dropped_last(self):
+        self._reject([A_RECONNECT])
+
+    def test_duplicate_first(self):
+        self._reject([A_RECONNECT, A_RECONNECT, B_RECONNECT])
+
+    def test_duplicate_whole_sequence(self):
+        self._reject(RECONNECTS + RECONNECTS)
+
+    def test_reordered_slots(self):
+        self._reject([B_RECONNECT, A_RECONNECT])
+
+    def test_wrong_offline(self):
+        self._reject([A_RECONNECT.replace("offline=285", "offline=286"), B_RECONNECT])
+
+    def test_wrong_reach(self):
+        self._reject([A_RECONNECT.replace("reach=290", "reach=291"), B_RECONNECT])
+
+    def test_wrong_confirmed(self):
+        self._reject([A_RECONNECT.replace("confirmed=295", "confirmed=296"), B_RECONNECT])
+
+    def test_wrong_records(self):
+        self._reject([A_RECONNECT.replace("records=unchanged", "records=changed"), B_RECONNECT])
+
+    def test_wrong_reboot(self):
+        self._reject([A_RECONNECT.replace("reboot=committed", "reboot=pending"), B_RECONNECT])
+
+    def test_wrong_slot(self):
+        self._reject([A_RECONNECT.replace("slot=a", "slot=b"), B_RECONNECT])
+
+    def test_extra_bare_prefix_line(self):
+        self._reject([A_RECONNECT, "LAB SSH reconnect", B_RECONNECT])
+
+    def test_extra_token_in_tag(self):
+        self._reject(["LAB SSH reconnect EXTRA slot=a offline=285 reach=290 confirmed=295 records=unchanged reboot=committed", B_RECONNECT])
+
+    def test_extra_tracked_garbage_line(self):
+        self._reject(RECONNECTS + ["LAB SSH reconnect garbage"])
+
+    def test_truncated_line(self):
+        self._reject([A_RECONNECT.rsplit(" ", 1)[0], B_RECONNECT])
+
+    def test_trailing_space(self):
+        self._reject([A_RECONNECT + " ", B_RECONNECT])
+
+    def test_required_line_present_only_with_prefix(self):
+        self._reject(["ERROR " + A_RECONNECT, B_RECONNECT])
 
 
 if __name__ == "__main__":

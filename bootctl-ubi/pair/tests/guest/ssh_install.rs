@@ -399,7 +399,7 @@ fn check(target: Slot) {
     lab::configure(&rig.dir, &[active, old, new]);
     assert_eq!(fs::read(rig.dir.join("approved")).unwrap(), list);
     rig.old = new;
-    crate::groups::switch_using(&mut rig, lab::trial);
+    crate::groups::switch_using(&mut rig, reach::reconnect);
     assert_eq!(rig.active, new);
     crate::groups::switch_using(&mut rig, lab::rollback);
     assert_eq!(rig.active, active);

@@ -97,6 +97,87 @@ impl Reach {
     }
 }
 
+pub fn reconnect(
+    rig: &lab::Rig,
+    dev: &mut Device,
+    slot: bootctl::Slot,
+    seq: u32,
+    package: &otactl::approved::Package,
+) {
+    use bootctl::{Controller, Ledger, Reply};
+    use std::time::{Duration, Instant};
+
+    let before = lab::cache_copies();
+    lab::confirm_trial(
+        rig,
+        dev,
+        slot,
+        seq,
+        package,
+        |dev, order| {
+            conditions::change(
+                &rig.dir,
+                &[("link", "down"), ("address", "no"), ("reachable", "never")],
+            )
+            .unwrap();
+            dev.try_order(order).unwrap();
+            let id = dev.boot_id();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut restored = false;
+            let mut marked = false;
+            loop {
+                assert!(Instant::now() < deadline);
+                let report = dev.trial_report();
+                assert_eq!(report.boot_id(), &id);
+                assert!(report.alive() && report.feed() && !report.expired());
+                assert_eq!(report.committed(), None);
+                let at = report.checked().as_secs();
+                if at <= 285 {
+                    assert!(!report.network());
+                    assert!(report.confirmed().is_none());
+                    assert_eq!(dev.reach(request(&id).as_bytes()), None);
+                    assert!(!dev.marker().try_exists().unwrap());
+                    if at == 285 && !restored {
+                        conditions::change(&rig.dir, &[("link", "up"), ("address", "yes")])
+                            .unwrap();
+                        restored = true;
+                    }
+                } else if at == 290 {
+                    assert!(restored && report.network() && report.confirmed().is_none());
+                    if !marked {
+                        let mut control = Controller::new(
+                            crate::common::controller_key(),
+                            Ledger::open(&rig.dir.join("ledger")).unwrap(),
+                        );
+                        let nonce = control.query(&order.device, Instant::now()).unwrap();
+                        let signed = dev.statement(nonce).unwrap();
+                        let (reply, boot) = control
+                            .receive_with_boot(&order.device, &signed, Instant::now())
+                            .unwrap();
+                        assert!(matches!(reply, Reply::Confirm(_)));
+                        assert_eq!(boot, id);
+                        assert_eq!(dev.reach(request(&order.from_boot).as_bytes()), None);
+                        assert_eq!(dev.reach(request(&boot).as_bytes()), Some(true));
+                        marked = true;
+                    }
+                } else {
+                    assert_eq!(at, 295);
+                    assert!(marked && report.network());
+                    assert_eq!(report.confirmed(), Some(Duration::from_secs(295)));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(52));
+                dev.tick().unwrap();
+            }
+        },
+        || assert!(before == lab::cache_copies()),
+    );
+    conditions::change(&rig.dir, &[("reachable", "20")]).unwrap();
+    println!(
+        "LAB SSH reconnect slot={slot} offline=285 reach=290 confirmed=295 records=unchanged reboot=committed"
+    );
+}
+
 pub fn timeout(rig: &lab::Rig) {
     use bootctl::supervisor::TRIAL_DEADLINE;
     use std::time::{Duration, Instant};

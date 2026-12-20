@@ -743,6 +743,15 @@ def deadlines(reports):
     check(actual == expected, "missing, repeated or unexpected SSH trial deadline report")
 
 
+def reconnects(reports):
+    expected = []
+    for slot in ("a", "b"):
+        expected.append(f"LAB SSH reconnect slot={slot} offline=285 reach=290 confirmed=295 "
+                        f"records=unchanged reboot=committed")
+    actual = [line for line in reports if line.startswith("LAB SSH reconnect")]
+    check(actual == expected, "missing, repeated or unexpected SSH reconnect report")
+
+
 def exercise(controller, name, root, with_core, rounds):
     docker, keygen = program("docker"), program("ssh-keygen")
     private, state = root / "private", root / "state"
@@ -785,6 +794,7 @@ def exercise(controller, name, root, with_core, rounds):
             transfer(guest, controller, root, private, builds, index, mode, slot, packages[0])
         guest.rest()
         deadlines(guest.reports)
+        reconnects(guest.reports)
         for slot, active in (("a", "b"), ("b", "a")):
             marker = (f"LAB SSH slot={slot} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 "
                       f"confirmed=yes rollback=yes active={active}")
