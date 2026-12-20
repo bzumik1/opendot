@@ -66,7 +66,7 @@ The first matching row wins.
 
 ### Inputs
 
-- Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. Short presses in between are lost and not made up.
+- Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. The last loss in the read must have a following report. Only then does the reader query the kernel at the end of the read. The snapshot supersedes the tail of the buffer, so old button and switch records cannot overwrite the fresh state. The key and switch queries are separate. Linux evdev and the simulator each flush queued events of the queried type. A short press between samples can still disappear.
 - The mute button does not change the mute state; only the switch does.
 - The polarity of the switch is not measured ([mic.md](mic.md)), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
 
@@ -99,12 +99,16 @@ On 2026-12-20 both simulated rings recovered from 36 failed transfers each. In a
 
 `cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
 
-On 2026-12-20 all 59 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The five CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
+On 2026-12-20 all 62 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The five CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 cargo test --locked -p opendot-peripherals --target aarch64-unknown-linux-musl
 CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER=qemu-arm cargo test --locked -p opendot-peripherals --target armv7-unknown-linux-musleabihf
 ```
+
+The [ARM64 guest](amp-probe.md#arm64-workqueue-test) also runs [three evdev readers](../tools/input-probe/keys.rs) against a [synthetic Linux input device](../tools/input-probe/keys.c). The guest discovers the device via sysfs and opens three independent nonblocking descriptors. Two track the same switch at different times. The third uses unverified polarity and must keep mute unknown. The kernel queues overflow after 300 volume button cycles. The two readers must recover different switch states across an intervening change, with no replayed button edges. Both must see a fresh press. Unregistering the device while the button is down must wake all three clients, return `ENODEV`, clear held buttons and leave mute unknown. This exercises the evdev interface without testing a physical switch or the microphone gate.
+
+On 2026-12-20 the Linux 6.12.120 guest passed with `INPUT-PASS clients=3 overflow=2 removed=3`. With the reader from `5aa1ba4`, the first recovery also delivered five stale volume presses and an Action press. The panel unit tests separately check that a press in the same read as unmuting cannot start a run and that recovering a held volume key cannot change volume.
 
 The `inputs` command ran against the real `gpio-keys` and evdev of 6.12.120 in User Mode Linux: an incomplete `gpio-keys` at `event0` was skipped, switch changes arrived, and unbinding the driver ended the command with an error. The LED, IIO and thermal drivers were not exercised.
 

@@ -170,18 +170,18 @@ static void transfers(void)
 	dprintf(1, "LED-SYNC errors=4 retries=4 refused=5\n");
 }
 
-static void ring(void)
+static void run_probe(const char *path)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork");
 	if (!child) {
-		execl("/ring", "ring", NULL);
+		execl(path, path, NULL);
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child, "wait");
-	check(WIFEXITED(status) && !WEXITSTATUS(status), "ring");
+	check(WIFEXITED(status) && !WEXITSTATUS(status), path);
 }
 
 int main(void)
@@ -194,7 +194,10 @@ int main(void)
 	transfers();
 	device = "ring";
 	test = 0;
-	ring();
+	run_probe("/ring");
+	device = "evdev";
+	check(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL), "mount");
+	run_probe("/keys");
 	dprintf(1, "LED-PASS max=255,31\n");
 	halt();
 	return 0;

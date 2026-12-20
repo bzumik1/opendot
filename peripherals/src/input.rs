@@ -350,6 +350,7 @@ impl<D: EventDevice> Inputs<D> {
             return Err(Error::invalid("gpio-keys events", "incomplete record"));
         }
         let mut events = Vec::new();
+        let mut resync = false;
         for record in records {
             let half = |i: usize| u16::from_ne_bytes([record[i], record[i + 1]]);
             let (kind, code) = (half(2 * WORD), half(2 * WORD + 2));
@@ -359,24 +360,31 @@ impl<D: EventDevice> Inputs<D> {
                 record[2 * WORD + 6],
                 record[2 * WORD + 7],
             ]);
-            self.record(kind, code, value, &mut events)?;
+            match (kind, code) {
+                (EV_SYN, SYN_DROPPED) => {
+                    self.drop_packet(&mut events);
+                    resync = false;
+                }
+                (EV_SYN, SYN_REPORT) if self.dropping => resync = true,
+                _ if self.dropping => {}
+                _ => self.record(kind, code, value, &mut events),
+            }
+        }
+        if resync {
+            self.sync(&mut events)?;
+            self.dropping = false;
         }
         Ok(events)
     }
 
-    fn record(&mut self, kind: u16, code: u16, value: i32, events: &mut Vec<Event>) -> Result<()> {
+    fn record(&mut self, kind: u16, code: u16, value: i32, events: &mut Vec<Event>) {
         match (kind, code) {
-            (EV_SYN, SYN_DROPPED) => self.drop_packet(events),
-            (EV_SYN, SYN_REPORT) if self.dropping => {
-                self.sync(events)?;
-                self.dropping = false;
-            }
             (EV_SYN, SYN_REPORT) => {
                 for (kind, code, value) in std::mem::take(&mut self.packet) {
                     self.apply(kind, code, value, events);
                 }
             }
-            (EV_KEY | EV_SW, _) if !self.dropping => {
+            (EV_KEY | EV_SW, _) => {
                 if self.packet.len() == MAX_PACKET {
                     self.drop_packet(events);
                 } else {
@@ -385,7 +393,6 @@ impl<D: EventDevice> Inputs<D> {
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn drop_packet(&mut self, events: &mut Vec<Event>) {

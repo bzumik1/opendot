@@ -616,6 +616,10 @@ impl Panel {
         }
         self.voice.set_switch(voice_mute(mute));
         for event in events {
+            if (!known || lost) && matches!(event, Event::Button(..)) {
+                eprintln!("panel: button ignored, events were lost");
+                continue;
+            }
             let mut pressed = false;
             self.output.change("the panel", |level| {
                 let Some(volume) = Volume::new(level.percent).and_then(|v| v.after(*event)) else {
@@ -631,8 +635,8 @@ impl Panel {
                 self.volume_until = Some(now + VOLUME_SHOWN);
             }
             match event {
-                Event::Button(Button::Action, Action::Press) if !known || lost => {
-                    eprintln!("panel: action ignored, events were lost");
+                Event::Button(Button::Action, Action::Press) if switched => {
+                    eprintln!("panel: action ignored, the mute switch changed");
                 }
                 Event::Button(Button::Action, Action::Press) => self.action(),
                 Event::MuteSwitch(set) => {
@@ -1472,6 +1476,42 @@ mod tests {
             assert_eq!(panel.voice.status().phase, "idle");
             assert!(dark(panel));
         });
+    }
+
+    #[test]
+    fn an_action_in_the_same_read_as_unmute_does_not_start_a_run() {
+        on_both(|panel, link| {
+            event(link, RUN_END);
+            panel.step(clock());
+            act(panel, "switch 1");
+            panel.input.button(Button::Action, Action::Press);
+            panel.input.button(Button::Action, Action::Release);
+            panel.input.switch(false);
+            panel.step(clock());
+            assert_eq!(panel.voice.status().mute, voice::Mute::Off);
+            assert_eq!(panel.voice.status().phase, "idle");
+            act(panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "starting");
+        });
+    }
+
+    #[test]
+    fn a_recovered_volume_key_is_not_a_new_press() {
+        for split in [true, false] {
+            on_both(|panel, _| {
+                panel.input.lose_events();
+                if split {
+                    panel.step(clock());
+                }
+                panel.input.button(Button::VolumeUp, Action::Press);
+                panel.step(clock());
+                assert_eq!(panel.output.level().percent, 50);
+                assert!(dark(panel));
+                act(panel, "release volume-up");
+                act(panel, "tap volume-up");
+                assert_eq!(panel.output.level().percent, 55);
+            });
+        }
     }
 
     #[test]

@@ -392,3 +392,71 @@ fn takes_the_parameters_of_the_usb_bench() {
     assert_eq!(inputs.read().unwrap(), [Event::MuteSwitch(true)]);
     assert_eq!(inputs.mute(), Mute::Unknown);
 }
+
+#[test]
+fn the_snapshot_after_loss_supersedes_the_whole_read() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs.device_mut().set = true;
+    inputs.device_mut().send(&[
+        DROPPED,
+        REPORT,
+        (KEY, 138, 1),
+        REPORT,
+        (SW, SW_MUTE_DEVICE, 0),
+        REPORT,
+    ]);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Lost, Event::MuteSwitch(true)]
+    );
+    assert_eq!(inputs.mute(), Mute::On);
+    assert!(!inputs.held(Button::Action));
+    inputs.device_mut().send(&[(KEY, 138, 1), REPORT]);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Button(Button::Action, Action::Press)]
+    );
+}
+
+#[test]
+fn a_second_loss_without_a_report_keeps_the_switch_unknown() {
+    let mut inputs = open(Synthetic::new(), Polarity::SetIsMuted);
+    inputs.device_mut().send(&[DROPPED, REPORT, DROPPED]);
+    assert_eq!(inputs.read().unwrap(), [Event::Lost]);
+    assert_eq!(inputs.mute(), Mute::Unknown);
+    inputs.device_mut().send(&[REPORT]);
+    assert_eq!(inputs.read().unwrap(), [Event::MuteSwitch(false)]);
+}
+
+#[test]
+fn the_simulator_flushes_queued_keys_and_switches_when_resynchronising() {
+    let source = SimulatedInput::default();
+    let mut inputs = Inputs::new(
+        source.clone(),
+        &simulate::input_info(),
+        Polarity::SetIsMuted,
+    )
+    .unwrap();
+    source.lose_events();
+    source.report();
+    for _ in 0..48 {
+        source.button(Button::Action, Action::Press);
+        source.button(Button::Action, Action::Release);
+        source.switch(true);
+        source.switch(false);
+    }
+    source.switch(true);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Lost, Event::MuteSwitch(true)]
+    );
+    while source.pending() {
+        assert!(inputs.read().unwrap().is_empty());
+        assert_eq!(inputs.mute(), Mute::On);
+    }
+    source.button(Button::Action, Action::Press);
+    assert_eq!(
+        inputs.read().unwrap(),
+        [Event::Button(Button::Action, Action::Press)]
+    );
+}

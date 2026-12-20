@@ -48,7 +48,7 @@ With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output sta
 - **The real transitions, not a copy.** `Voice` has one observer, called whenever its lock is released after the mute state or the phase changed. Every transition of the satellite goes through that lock: start, answer, abort, disconnection, gate and switch. The panel then reads `Voice::status` and shows it.
 - **The strictest mute wins.** The satellite keeps the state of the microphone gate and of the switch apart. A run needs both to be `off`; `on` or `unknown` from either ends the run. Neither can overrule the other.
 - **A short mute is not merged away.** A counter (`closings`) rises each time the mute state leaves `off`. If it changed, the ring is released first, even when the state is `off` again by the time the panel looks.
-- **Buttons.** Action starts a run, or stops the one in progress. Volume changes the output volume below by 5 %. The mute button only logs: the switch decides. A press that arrives together with lost events is ignored.
+- **Buttons.** Action starts a run, or stops the one in progress. Volume changes the output volume below by 5 %. The mute button only logs: the switch decides. The panel ignores button events in a read that reports loss or starts with unknown switch state. This includes volume changes inferred from held keys during recovery. If the switch changes in the same read as an Action press, the panel ignores that press even if the final state is unmuted. Release and press again after unmuting to start a run.
 
 ### What wins on the ring
 

@@ -21,6 +21,7 @@ on:
       - "tools/test-ha-output-failure.sh"
       - "tools/amp-probe/**"
       - "tools/led-probe/**"
+      - "tools/input-probe/**"
       - "buildroot/patches/linux/0013-leds-multicolor-*.patch"
       - "buildroot/patches/linux/0014-leds-cannoli-*.patch"
       - "buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/leds/**"
@@ -246,7 +247,7 @@ jobs:
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
       - name: Check amplifier initialization and playback faults
         run: tools/amp-probe/run.sh target/linux.tar.xz
-      - name: Test amplifier shutdown races and multicolor LED writes on ARM64
+      - name: Test amplifier shutdown races, multicolor LED writes and evdev loss on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh

@@ -58,6 +58,23 @@ struct Keys {
 }
 
 impl Keys {
+    fn flush(&mut self, kind: u16) {
+        let mut pending = true;
+        self.events.retain(|record| {
+            let at = EVENT_BYTES - 8;
+            let event = u16::from_ne_bytes([record[at], record[at + 1]]);
+            if event == kind {
+                return false;
+            }
+            let code = u16::from_ne_bytes([record[at + 2], record[at + 3]]);
+            if event == EV_SYN && code == SYN_REPORT {
+                return std::mem::take(&mut pending);
+            }
+            pending = true;
+            true
+        });
+    }
+
     fn push(&mut self, kind: u16, code: u16, value: i32) {
         let mut event = [0; EVENT_BYTES];
         let (_, rest) = event.split_at_mut(EVENT_BYTES - 8);
@@ -139,7 +156,7 @@ impl EventDevice for SimulatedInput {
     }
 
     fn query(&self, request: u32, buf: &mut [u8]) -> io::Result<usize> {
-        let keys = self.lock();
+        let mut keys = self.lock();
         if keys.unplugged {
             return Err(io::Error::from_raw_os_error(ENODEV));
         }
@@ -155,9 +172,16 @@ impl EventDevice for SimulatedInput {
             EVIOCGPHYS => buf[..info.phys.len()].copy_from_slice(info.phys.as_bytes()),
             EVIOCGBIT_KEY => set_bits(buf, &Button::ALL.map(Button::code)),
             EVIOCGBIT_SW => set_bits(buf, &[SW_MUTE_DEVICE]),
-            EVIOCGKEY => set_bits(buf, &keys.pressed),
-            EVIOCGSW if keys.set => set_bits(buf, &[SW_MUTE_DEVICE]),
-            EVIOCGSW => {}
+            EVIOCGKEY => {
+                keys.flush(EV_KEY);
+                set_bits(buf, &keys.pressed);
+            }
+            EVIOCGSW => {
+                keys.flush(EV_SW);
+                if keys.set {
+                    set_bits(buf, &[SW_MUTE_DEVICE]);
+                }
+            }
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
         Ok(buf.len())

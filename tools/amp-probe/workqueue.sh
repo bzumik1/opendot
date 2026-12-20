@@ -19,6 +19,7 @@ sed -n '/^static void max98396_cancel_monitor(/,/^static int max98396_dai_set_fm
 	/^static int max98396_init_monitor(/,/^}/p' "$tree/sound/soc/codecs/max98396.c" >"$tree/lib/monitor.inc"
 cp "$here/workqueue.c" "$tree/lib/amp-monitor.c"
 cp "$here/../led-probe/ring.c" "$tree/lib/led-ring.c"
+cp "$here/../input-probe/keys.c" "$tree/lib/key-lab.c"
 cp "$here/../led-probe/probe.c" "$tree/lib/led-probe.c"
 cp "$here/../led-probe/bus.c" "$tree/lib/led-bus.c"
 sed -n '/^#define LP50XX_DEV_CFG0/,/^static int lp50xx_set_banks(/{ /^static int lp50xx_set_banks(/!p; }' "$tree/drivers/leds/leds-lp50xx.c" >"$tree/lib/lp.inc"
@@ -26,11 +27,13 @@ sed -n '/^#define IS31FL3246_I2C_NAME/,/^static int is31fl3246_frame_brightness_
 mkdir -p "$tree/root/dev" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
 cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib
-rustc --edition 2024 --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
-    --extern opendot_peripherals="$work/rust/$target/release/libopendot_peripherals.rlib" \
-    "$here/../led-probe/ring.rs" -o "$tree/root/ring"
+for probe in led-probe/ring input-probe/keys; do
+	rustc --edition 2024 --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
+		--extern opendot_peripherals="$work/rust/$target/release/libopendot_peripherals.rlib" \
+		"$here/../$probe.rs" -o "$tree/root/${probe##*/}"
+done
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$here/../led-probe/init.c" -o "$tree/root/init"
-printf '\nobj-y += amp-monitor.o led-probe.o led-bus.o led-ring.o\n' >>"$tree/lib/Makefile"
+printf '\nobj-y += amp-monitor.o led-probe.o led-bus.o led-ring.o key-lab.o\n' >>"$tree/lib/Makefile"
 printf '\nconfig AMP_LAB\n\tdef_bool y\n\tselect REGMAP\n' >>"$tree/lib/Kconfig"
 docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	-u 0 -v "$tree:/linux" -v "$here/../../bootctl-ubi/lab/kernel.config:/base.config:ro" \
@@ -38,14 +41,15 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	cd /linux
 	export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=lab KBUILD_BUILD_HOST=lab KBUILD_BUILD_VERSION=1
 	grep -vE "^CONFIG_(MTD|LOCALVERSION)" /base.config >amp.config
-	printf "%s\n" CONFIG_HZ_250=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
+	printf "%s\n" CONFIG_HZ_250=y CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
 	make -s KCONFIG_ALLCONFIG=amp.config allnoconfig
+	grep -qx CONFIG_INPUT_EVDEV=y .config
 	grep -qx CONFIG_HZ=250 .config
 	grep -qx CONFIG_SMP=y .config
 	grep -qx CONFIG_REGMAP=y .config
 	grep -qx CONFIG_LEDS_CLASS_MULTICOLOR=y .config
 	make -s -j4 Image
-	(cd root; printf "%s\n" dev sys init ring | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
+	(cd root; printf "%s\n" dev sys init ring keys | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
 	exec timeout -k 5 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 2 -m 256M \
 		-no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
 		-initrd initrd -kernel arch/arm64/boot/Image -append "console=ttyAMA0 loglevel=6 panic=-1"
@@ -65,3 +69,4 @@ done
 for chip in lp5036 is31fl3246; do
 	test "$(grep -cx "LED-RING chip=$chip modules=12 errors=36 recovered=12 foreign=1" "$work/log")" = 1
 done
+test "$(grep -cx 'INPUT-PASS clients=3 overflow=2 removed=3' "$work/log")" = 1
