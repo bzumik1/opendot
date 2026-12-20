@@ -257,7 +257,7 @@ impl<'a, T: Trial> Radio<'a, T> {
     pub fn step(
         self,
         clock: impl Fn() -> Duration,
-        event: Option<Event>,
+        events: &[(Duration, Event)],
         start: impl FnOnce(Settings<'_>) -> io::Result<T>,
     ) -> io::Result<Option<Self>> {
         let Self {
@@ -265,7 +265,7 @@ impl<'a, T: Trial> Radio<'a, T> {
             mut controller,
             end,
         } = self;
-        let Some(server) = server.step(&clock, event, start)? else {
+        let Some(server) = server.step(&clock, events, start)? else {
             controller.restore()?;
             return Ok(None);
         };

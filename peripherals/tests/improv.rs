@@ -333,3 +333,51 @@ fn route_drives_the_same_session_as_input() {
     );
     assert!(tap(&mut s, 6000, 6500));
 }
+
+#[test]
+fn queued_gestures_use_edge_times_without_rewinding_the_window_clock() {
+    let mut s = Session::default();
+    assert!(!s.route_batch(at(250), &[(at(0), PRESS)]));
+    assert_eq!(s.poll(at(5150)), None);
+    assert!(!s.route_batch(at(5200), &[(at(5000), RELEASE)]));
+    assert_eq!(s.poll(at(5200)), Some(State::AuthorizationRequired));
+    assert!(!s.route_batch(at(5500), &[(at(5250), PRESS), (at(5300), RELEASE)]));
+    assert_eq!(s.poll(at(65299)), Some(State::Authorized));
+    assert_eq!(s.poll(at(65300)), Some(State::AuthorizationRequired));
+    assert!(!s.route_batch(at(65310), &[(at(65290), PRESS), (at(65300), RELEASE)]));
+    assert_eq!(s.poll(at(65310)), Some(State::AuthorizationRequired));
+    assert_eq!(s.poll(at(305000)), None);
+    assert!(!s.route_batch(at(305010), &[(at(304999), PRESS), (at(305001), RELEASE)]));
+}
+
+#[test]
+fn validate_the_whole_batch_before_acting() {
+    for batch in [
+        vec![(at(749), PRESS), (at(990), RELEASE)],
+        vec![(at(800), PRESS), (at(1001), RELEASE)],
+        vec![(at(990), PRESS), (at(980), RELEASE)],
+        vec![(at(800), PRESS), (at(900), RELEASE), (at(901), Event::Lost)],
+        vec![
+            (at(800), PRESS),
+            (at(900), RELEASE),
+            (at(910), Event::MuteSwitch(true)),
+        ],
+        vec![(at(800), PRESS), (at(900), RELEASE), (at(950), PRESS)],
+    ] {
+        let mut s = Session::default();
+        assert!(!s.route_batch(at(1000), &batch));
+        assert_eq!(s.poll(at(1000)), None);
+        assert!(s.route_batch(at(1250), &[(at(1010), PRESS), (at(1100), RELEASE)]));
+    }
+}
+
+#[test]
+fn delayed_release_cannot_open_an_improv_window() {
+    let mut s = Session::default();
+    assert!(!s.route_batch(at(0), &[(at(0), PRESS)]));
+    assert!(!s.route_batch(at(5251), &[(at(5000), RELEASE)]));
+    assert_eq!(s.poll(at(5251)), None);
+    assert!(!s.route_batch(at(6000), &[(at(6000), PRESS)]));
+    assert!(!s.route_batch(at(11000), &[(at(6000), RELEASE)]));
+    assert_eq!(s.poll(at(11000)), None);
+}

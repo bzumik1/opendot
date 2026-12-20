@@ -125,14 +125,11 @@ impl<'a, T: Trial> Server<'a, T> {
     pub fn step(
         mut self,
         clock: impl Fn() -> Duration,
-        event: Option<Event>,
+        events: &[(Duration, Event)],
         start: impl FnOnce(Settings<'_>) -> io::Result<T>,
     ) -> io::Result<Option<Self>> {
         let now = clock();
-        let updates = match event {
-            Some(event) => self.connection.input(now, event),
-            None => self.connection.poll(now),
-        };
+        let updates = self.connection.inputs(now, events);
         if self.connection.state().is_none() {
             return Ok(None);
         }

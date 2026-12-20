@@ -116,16 +116,16 @@ fn main() {
         assert_eq!(server.advertising(), Some(State::AuthorizationRequired));
         assert_eq!(descriptors(), base + 1);
         let server = server
-            .step(|| at(start + 6), Some(press), |_| panic!())
+            .step(|| at(start + 6), &[(at(start + 6), press)], |_| panic!())
             .unwrap()
             .unwrap();
         let server = server
-            .step(|| at(start + 7), Some(release), |_| panic!())
+            .step(|| at(start + 7), &[(at(start + 7), release)], |_| panic!())
             .unwrap()
             .unwrap();
         assert_eq!(server.advertising(), Some(State::Authorized));
         let server = server
-            .step(|| at(start + 67), None, |_| panic!())
+            .step(|| at(start + 67), &[], |_| panic!())
             .unwrap()
             .unwrap();
         assert_eq!(server.advertising(), Some(State::AuthorizationRequired));
@@ -134,12 +134,16 @@ fn main() {
             1 => (70, Some(Event::Lost)),
             _ => {
                 let server = server
-                    .step(|| at(start + 70), Some(press), |_| panic!())
+                    .step(|| at(start + 70), &[(at(start + 70), press)], |_| panic!())
                     .unwrap()
                     .unwrap();
                 assert!(
                     server
-                        .step(|| at(start + 75), Some(release), |_| panic!())
+                        .step(
+                            || at(start + 75),
+                            &[(at(start + 75), release)],
+                            |_| panic!()
+                        )
                         .unwrap()
                         .is_none()
                 );
@@ -149,7 +153,11 @@ fn main() {
         };
         assert!(
             server
-                .step(|| at(start + t), event, |_| panic!())
+                .step(
+                    || at(start + t),
+                    event.map(|e| (at(start + t), e)).as_slice(),
+                    |_| panic!()
+                )
                 .unwrap()
                 .is_none()
         );

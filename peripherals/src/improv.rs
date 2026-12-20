@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod buttons;
 mod discovery;
 pub mod gatt;
 #[cfg(target_os = "linux")]
@@ -22,6 +24,7 @@ use crate::input::{Action, Button, Event};
 pub use packet::Settings;
 use std::{sync::Arc, time::Duration};
 
+const MAX_INPUT_AGE: Duration = Duration::from_millis(250);
 const WINDOW: Duration = Duration::from_secs(300);
 const AUTHORIZATION: Duration = Duration::from_secs(60);
 const CONNECTION: Duration = Duration::from_secs(45);
@@ -66,12 +69,15 @@ struct Window {
 #[derive(Default)]
 pub struct Session {
     last: Duration,
+    last_edge: Duration,
+    authorize_after: Duration,
     pressed: Option<Duration>,
     window: Option<Window>,
 }
 
 impl Session {
     pub fn close(&mut self) {
+        self.last_edge = self.last_edge.max(self.last);
         self.window = None;
         self.pressed = None;
     }
@@ -88,6 +94,7 @@ impl Session {
             return None;
         }
         if window.authorized.is_some_and(|end| now >= end) {
+            self.authorize_after = window.authorized.unwrap();
             window.authorized = None;
         }
         if let Some(pending) = &window.pending {
@@ -113,17 +120,51 @@ impl Session {
 
     #[must_use]
     pub fn route(&mut self, now: Duration, event: Event) -> bool {
-        if now < self.last || event == Event::Lost {
+        self.route_batch(now, &[(now, event)])
+    }
+
+    #[must_use]
+    pub fn route_batch(&mut self, now: Duration, events: &[(Duration, Event)]) -> bool {
+        if now < self.last {
             self.close();
-            self.last = self.last.max(now);
             return false;
         }
         let state = self.poll(now);
+        let mut interrupted = false;
+        let mut presses = usize::from(self.pressed.is_some());
+        let mut releases = 0;
+        for &(at, event) in events {
+            if at < self.last_edge || at > now || now - at > MAX_INPUT_AGE || event == Event::Lost {
+                self.close();
+                return false;
+            }
+            self.last_edge = at;
+            match event {
+                Event::Button(Button::Mute, _) | Event::MuteSwitch(_) => interrupted = true,
+                Event::Button(Button::Action, Action::Press) => presses += 1,
+                Event::Button(Button::Action, Action::Release) => releases += 1,
+                _ => {}
+            }
+        }
+        if presses > 1 || releases > 1 {
+            self.close();
+            return false;
+        }
+        if interrupted {
+            self.cancel_gesture();
+            return false;
+        }
+        let mut assist = false;
+        for &(at, event) in events {
+            assist |= self.edge(at, event, state);
+        }
+        assist
+    }
+
+    fn edge(&mut self, now: Duration, event: Event, state: Option<State>) -> bool {
         match event {
             Event::Button(Button::Action, Action::Press) => {
-                if self.pressed.replace(now).is_some() {
-                    self.close();
-                }
+                self.pressed = Some(now);
             }
             Event::Button(Button::Action, Action::Release) => {
                 let Some(start) = self.pressed.take() else {
@@ -136,6 +177,7 @@ impl Session {
                     } else if held <= Duration::from_secs(15)
                         && let Some(end) = now.checked_add(WINDOW)
                     {
+                        self.authorize_after = now;
                         self.window = Some(Window {
                             end,
                             authorized: None,
@@ -145,13 +187,13 @@ impl Session {
                 } else if held <= Duration::from_secs(1) && state.is_none() {
                     return true;
                 } else if held <= Duration::from_secs(1)
+                    && start >= self.authorize_after
                     && state == Some(State::AuthorizationRequired)
                     && let Some(window) = &mut self.window
                 {
                     window.authorized = Some(now.saturating_add(AUTHORIZATION).min(window.end));
                 }
             }
-            Event::Button(Button::Mute, _) | Event::MuteSwitch(_) => self.cancel_gesture(),
             _ => {}
         }
         false

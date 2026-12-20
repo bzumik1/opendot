@@ -35,13 +35,26 @@ fn events(client: &mut Inputs<Evdev>, expected: &[Event]) {
 }
 
 fn gestures(path: &Path, info: &buttons::InputInfo) {
+    use opendot_peripherals::improv::buttons::{Buttons, Decision};
+    let mut owner = Buttons::open(path, info, PanelPolarity::SetIsMuted).unwrap();
     let mut keys =
         Inputs::new_monotonic(Evdev::open(path).unwrap(), info, PanelPolarity::SetIsMuted).unwrap();
     let mut session = Session::default();
     let mut tap = |hold: Duration, assist: bool, state: Option<ImprovState>| {
         send("down");
+        if hold.as_secs() > 0 {
+            assert_eq!(owner.poll(Duration::ZERO).unwrap(), Decision::Idle);
+        }
         std::thread::sleep(hold);
         send("up");
+        if state != Some(ImprovState::Authorized) {
+            let expected = if assist {
+                Decision::Assist
+            } else {
+                Decision::Window
+            };
+            assert_eq!(owner.poll(Duration::ZERO).unwrap(), expected);
+        }
         let batch = keys.read_timed().unwrap();
         let &[(start, press), (end, release)] = batch.as_slice() else {
             panic!("expected both Action edges in one read");
@@ -78,6 +91,42 @@ fn gestures(path: &Path, info: &buttons::InputInfo) {
     ));
     assert!(!session.route(release[0].0, release[0].1));
     assert_eq!(session.poll(release[0].0), None);
+    let mut fresh = Buttons::open(path, info, PanelPolarity::SetIsMuted).unwrap();
+    send("down");
+    send("up");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("mute-down");
+    send("mute-up");
+    send("down");
+    send("up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("down");
+    send("up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("mute");
+    send("open");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("down");
+    send("up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Assist);
+    send("mute-down");
+    send("flood");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("mute-up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("down");
+    send("up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("mute");
+    send("open");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Idle);
+    send("down");
+    send("up");
+    assert_eq!(fresh.poll(Duration::ZERO).unwrap(), Decision::Assist);
+    println!(
+        "INPUT-OWNER assist=1 window=1 stale=refused missing_switch=refused hidden=refused recovered=2"
+    );
     println!("INPUT-TIME queued=3 assist=1 opened=1 authorized=1 lost=1 replay=0");
 }
 

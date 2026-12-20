@@ -116,9 +116,13 @@ impl<'a> Connection<'a> {
     }
 
     pub fn input(&mut self, now: Duration, event: Event) -> Vec<Vec<u8>> {
+        self.inputs(now, &[(now, event)])
+    }
+
+    pub(super) fn inputs(&mut self, now: Duration, events: &[(Duration, Event)]) -> Vec<Vec<u8>> {
         let mut out = self.poll(now);
         if self.state.is_some() {
-            self.session.input(now, event);
+            let _ = self.session.route_batch(now, events);
             self.refresh(now, &mut out);
         }
         out

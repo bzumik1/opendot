@@ -52,6 +52,10 @@ fn at(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
 fn pair(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
     s.input(at(0), PRESS);
     s.input(at(5), RELEASE);
@@ -92,28 +96,33 @@ fn start(log: &Rc<Log>, settings: Settings<'_>) -> io::Result<Worker> {
 fn step<'a>(
     server: Server<'a, Worker>,
     n: u64,
-    event: Option<Event>,
+    events: &[(Duration, Event)],
     log: &Rc<Log>,
 ) -> Server<'a, Worker> {
     server
-        .step(|| at(n), event, |settings| start(log, settings))
+        .step(|| at(n), events, |settings| start(log, settings))
         .unwrap()
         .unwrap()
 }
 
-fn pending(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
+fn subscribed(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
     let (mut server, fd, log) = pair(s);
     assert_eq!(server.advertising(), None);
     for h in [8, 11, 16] {
         write(&fd, &[18, h, 0, 1, 0]);
-        server = step(server, 5, None, &log);
+        server = step(server, 5, &[], &log);
         expect(&fd, &[19]);
     }
-    server = step(server, 6, Some(PRESS), &log);
-    server = step(server, 7, Some(RELEASE), &log);
+    (server, fd, log)
+}
+
+fn pending(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
+    let (mut server, fd, log) = subscribed(s);
+    server = step(server, 6, &[(at(6), PRESS)], &log);
+    server = step(server, 7, &[(at(7), RELEASE)], &log);
     expect(&fd, &[27, 7, 0, 2]);
     write(&fd, WRITE);
-    server = step(server, 8, None, &log);
+    server = step(server, 8, &[], &log);
     expect(&fd, &[19]);
     expect(&fd, &[27, 7, 0, 3]);
     assert_eq!(log.starts.get(), 1);
@@ -134,7 +143,7 @@ fn success_preserves_message_boundaries_and_closes() {
     let mut s = Session::default();
     let (server, fd, log) = pending(&mut s);
     log.ready.set(true);
-    assert!(server.step(|| at(9), None, |_| panic!()).unwrap().is_none());
+    assert!(server.step(|| at(9), &[], |_| panic!()).unwrap().is_none());
     expect(&fd, &[27, 7, 0, 4]);
     expect(&fd, &[27, 15, 0, 1, 0, 1]);
     assert_eq!(log.persisted.get(), 1);
@@ -153,7 +162,7 @@ fn disconnect_before_or_during_final_check_cancels() {
             drop(fd);
         }
         log.ready.set(true);
-        assert!(server.step(|| at(9), None, |_| panic!()).is_err());
+        assert!(server.step(|| at(9), &[], |_| panic!()).is_err());
         assert_eq!(log.persisted.get(), 0);
         assert_eq!(log.restored.get(), 1);
         assert_eq!(s.poll(at(9)), None);
@@ -168,7 +177,7 @@ fn lost_input_takes_priority_over_ready_and_queued_messages() {
     log.ready.set(true);
     assert!(
         server
-            .step(|| at(9), Some(Event::Lost), |_| panic!())
+            .step(|| at(9), &[(at(9), Event::Lost)], |_| panic!())
             .unwrap()
             .is_none()
     );
@@ -183,7 +192,7 @@ fn timeout_between_ready_and_commit_restores_and_allows_retry() {
     log.ready.set(true);
     let t = Cell::new(52);
     let server = server
-        .step(|| at(t.replace(53)), None, |_| panic!())
+        .step(|| at(t.replace(53)), &[], |_| panic!())
         .unwrap()
         .unwrap();
     expect(&fd, &[27, 10, 0, 3]);
@@ -192,7 +201,7 @@ fn timeout_between_ready_and_commit_restores_and_allows_retry() {
     assert_eq!(log.persisted.get(), 0);
     log.ready.set(false);
     write(&fd, WRITE);
-    let server = step(server, 54, None, &log);
+    let server = step(server, 54, &[], &log);
     expect(&fd, &[19]);
     expect(&fd, &[27, 10, 0, 0]);
     expect(&fd, &[27, 7, 0, 3]);
@@ -207,7 +216,7 @@ fn storage_failure_never_reports_success() {
     let (server, fd, log) = pending(&mut s);
     log.ready.set(true);
     log.fail.set(true);
-    let _server = step(server, 9, None, &log);
+    let _server = step(server, 9, &[], &log);
     expect(&fd, &[27, 10, 0, 3]);
     expect(&fd, &[27, 7, 0, 2]);
     assert_eq!(log.restored.get(), 1);
@@ -219,15 +228,15 @@ fn storage_failure_never_reports_success() {
 fn truncated_packets_abort_without_starting() {
     let mut s = Session::default();
     let (server, fd, log) = pair(&mut s);
-    let server = step(server, 6, Some(PRESS), &log);
-    let server = step(server, 7, Some(RELEASE), &log);
+    let server = step(server, 6, &[(at(6), PRESS)], &log);
+    let server = step(server, 7, &[(at(7), RELEASE)], &log);
     write(&fd, &[2, 247, 0]);
-    let server = step(server, 8, None, &log);
+    let server = step(server, 8, &[], &log);
     expect(&fd, &[3, 247, 0]);
     let mut bytes = WRITE.to_vec();
     bytes.resize(512, 0);
     write(&fd, &bytes);
-    let Err(e) = server.step(|| at(9), None, |_| panic!()) else {
+    let Err(e) = server.step(|| at(9), &[], |_| panic!()) else {
         panic!()
     };
     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
@@ -238,11 +247,11 @@ fn truncated_packets_abort_without_starting() {
 fn queued_request_after_disconnect_cannot_start_a_trial() {
     let mut s = Session::default();
     let (server, fd, log) = pair(&mut s);
-    let server = step(server, 6, Some(PRESS), &log);
-    let server = step(server, 7, Some(RELEASE), &log);
+    let server = step(server, 6, &[(at(6), PRESS)], &log);
+    let server = step(server, 7, &[(at(7), RELEASE)], &log);
     write(&fd, WRITE);
     drop(fd);
-    assert!(server.step(|| at(8), None, |_| panic!()).is_err());
+    assert!(server.step(|| at(8), &[], |_| panic!()).is_err());
     assert_eq!(s.poll(at(9)), None);
 }
 
@@ -260,10 +269,107 @@ fn full_send_queue_releases_pending_trial() {
     };
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     write(&fd, &[10, 7, 0]);
-    let Err(error) = server.step(|| at(9), None, |_| panic!()) else {
+    let Err(error) = server.step(|| at(9), &[], |_| panic!()) else {
         panic!()
     };
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(log.restored.get(), 1);
     assert_eq!(s.poll(at(9)), None);
+}
+
+#[test]
+fn queued_tap_within_age_limit_authorizes_in_one_step() {
+    let mut s = Session::default();
+    let (server, fd, log) = subscribed(&mut s);
+    write(&fd, WRITE);
+    let tap = [(ms(6000), PRESS), (ms(6100), RELEASE)];
+    let server = server
+        .step(|| ms(6250), &tap, |settings| start(&log, settings))
+        .unwrap()
+        .unwrap();
+    expect(&fd, &[27, 7, 0, 2]);
+    expect(&fd, &[19]);
+    expect(&fd, &[27, 7, 0, 3]);
+    assert_eq!(log.starts.get(), 1);
+    drop(server);
+    assert_eq!(log.restored.get(), 1);
+}
+
+#[test]
+fn rejected_tap_batch_closes_before_queued_write() {
+    let batches: [&[(Duration, Event)]; 5] = [
+        &[(ms(5900), PRESS), (ms(5999), RELEASE)],
+        &[(ms(5999), PRESS), (ms(6100), RELEASE)],
+        &[(ms(6100), PRESS), (ms(6300), RELEASE)],
+        &[(ms(6100), PRESS), (ms(6050), RELEASE)],
+        &[
+            (ms(6050), PRESS),
+            (ms(6100), RELEASE),
+            (ms(6150), Event::Lost),
+        ],
+    ];
+    for batch in batches {
+        let mut s = Session::default();
+        let (server, fd, log) = subscribed(&mut s);
+        write(&fd, WRITE);
+        assert!(
+            server
+                .step(|| ms(6250), batch, |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(log.starts.get(), 0);
+        assert_eq!(s.poll(ms(6250)), None);
+        let error = receive(&fd, &mut [0; MTU + 1]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+        ));
+    }
+}
+
+#[test]
+fn stale_input_while_pending_aborts_before_persist() {
+    let mut s = Session::default();
+    let (server, _fd, log) = pending(&mut s);
+    log.ready.set(true);
+    assert!(
+        server
+            .step(|| ms(9000), &[(ms(8700), PRESS)], |_| panic!())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(log.persisted.get(), 0);
+    assert_eq!(log.restored.get(), 1);
+    assert_eq!(s.poll(ms(9000)), None);
+}
+
+#[test]
+fn mute_switch_in_tap_batch_prevents_authorization() {
+    let batches: [&[(Duration, Event)]; 2] = [
+        &[
+            (ms(6000), PRESS),
+            (ms(6050), Event::MuteSwitch(true)),
+            (ms(6100), RELEASE),
+        ],
+        &[
+            (ms(6000), PRESS),
+            (ms(6100), RELEASE),
+            (ms(6150), Event::MuteSwitch(false)),
+        ],
+    ];
+    for batch in batches {
+        let mut s = Session::default();
+        let (server, fd, log) = subscribed(&mut s);
+        write(&fd, WRITE);
+        let server = server
+            .step(|| ms(6250), batch, |_| panic!())
+            .unwrap()
+            .unwrap();
+        expect(&fd, &[19]);
+        expect(&fd, &[27, 10, 0, 4]);
+        assert_eq!(log.starts.get(), 0);
+        assert!(receive(&fd, &mut [0; MTU + 1]).unwrap().is_none());
+        drop(server);
+    }
 }
