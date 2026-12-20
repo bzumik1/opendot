@@ -80,7 +80,12 @@ if [ "${1-}" = health ]; then
     [ "$(grep -c 'LAB controller ecc ' "$log")" -eq 4 ] || exit 1
     [ "$(grep -Ec 'LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ] || exit 1
     [ "$(grep -c 'LAB controller cannoli ' "$log")" -eq 2 ] || exit 1
+    [ "$(grep -c '^LAB controller reach ' "$log")" -eq 2 ] || exit 1
+    transport=pipe
+    if [ "${LAB_ROOT:-}" = root-dropbear ]; then transport=dropbear; fi
     for slot in a b; do
+        result="LAB controller reach slot=$slot transport=$transport stale=refused latched=yes missing=refused writes=0"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"

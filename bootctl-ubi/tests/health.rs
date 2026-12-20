@@ -853,6 +853,105 @@ fn observation_ecc() {
     finish_with_scrubs(store, scrubs);
 }
 
+fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
+    use bootctl::{DeviceLink, SupervisorReport, identity::hex};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let mut link = health::Watched::launch(running, DeviceLink::default(), false);
+    let state = Path::new("/run/opendot");
+    let marker = state.join("reachable");
+    let before = raw_copies();
+    let id = hex(running.boot_id());
+    let ask = |request: &str, accept: bool| {
+        let mut child = Command::new("/reach")
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let reply = child.wait_with_output().unwrap();
+        assert_eq!(reply.status.success(), accept, "{reply:?}");
+        if accept {
+            assert_eq!(reply.stdout, format!("ok {id}\n").as_bytes());
+        } else {
+            assert!(reply.stdout.is_empty());
+        }
+    };
+    let request = format!("reach {id}\n");
+    let original = fs::read_link(state).unwrap();
+    assert_eq!(original, Path::new("/tmp/board/proc/1/root/run/opendot"));
+    ask(&request, false);
+    assert!(!marker.exists());
+    fs::remove_file(state).unwrap();
+    fs::create_dir(state).unwrap();
+    assert!(
+        Command::new("/bin/busybox")
+            .args(["mount", "-o", "bind"])
+            .arg(&original)
+            .arg(state)
+            .status()
+            .unwrap()
+            .success()
+    );
+    ask(&request.repeat(2), false);
+    ask(&format!("reach {}\n", "0".repeat(32)), false);
+    fs::rename("/run/opendot-boot-completed", "/run/held-completion").unwrap();
+    ask(&request, false);
+    fs::rename("/run/held-completion", "/run/opendot-boot-completed").unwrap();
+    assert!(!marker.exists());
+    symlink("supervisor", &marker).unwrap();
+    ask(&request, false);
+    assert!(marker.is_symlink());
+    fs::remove_file(&marker).unwrap();
+    link.round_now().unwrap();
+    let ssh = fs::read_to_string("/proc/cmdline")
+        .unwrap()
+        .split_whitespace()
+        .any(|arg| arg == "lab.dropbear=1");
+    if ssh {
+        dropbear::reach(running, || link.round_now().unwrap());
+    } else {
+        ask(&request, true);
+        ask(&request, true);
+    }
+    link.round_now().unwrap();
+    common::board::eventually("watchdog sees the remote marker", || {
+        SupervisorReport::read()
+            .is_ok_and(|r| r.confirmed().is_some() && r.feed() && r.committed().is_none())
+    });
+    ask(&request, true);
+    fs::remove_file(&marker).unwrap();
+    ask(&request, false);
+    assert!(!marker.exists());
+    assert_eq!(raw_copies(), before);
+    assert_flash_changes(0);
+    assert!(
+        Command::new("/bin/busybox")
+            .arg("umount")
+            .arg(state)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir(state).unwrap();
+    symlink(original, state).unwrap();
+    println!(
+        "\nLAB controller reach slot={} transport={} stale=refused latched=yes missing=refused writes=0",
+        running.boot().slot,
+        if ssh { "dropbear" } else { "pipe" }
+    );
+    link
+}
+
 #[test]
 #[ignore = "requires an isolated ARM64 guest with synthetic NAND and agent"]
 fn interrupted_trial() {
@@ -897,7 +996,11 @@ fn interrupted_trial() {
         .unwrap();
     assert_eq!(&ready, b"ready\n");
     observe_boot(&running, 0, "other-slot", "2", relay);
-    let mut link = health::Watched::start(&running, DeviceLink::default());
+    let mut link = if scenario == "split" && !bridge {
+        reach_trial(&running)
+    } else {
+        health::Watched::start(&running, DeviceLink::default())
+    };
     health::remote::begin(&running);
     interrupt(&mut link);
     nand::wait_for("the first copy's old block", || nand::status("log") >= 4);

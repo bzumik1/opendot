@@ -18,7 +18,12 @@ harness = false
 name = "opendot-ubi-install"
 required-features = ["lab-install"]
 
+[[bin]]
+name = "opendot-boot-reach"
+required-features = ["trial-reach"]
+
 [features]
+trial-reach = []
 lab-install = []
 cannoli-read-only = []
 

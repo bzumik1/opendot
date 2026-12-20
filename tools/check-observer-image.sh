@@ -21,6 +21,7 @@ bin=usr/bin/opendot-boot-observe
 notice=usr/share/licenses/opendot-agent/observer-crates.txt
 "$reader" -ls "$image" > "$work/list"
 grep -Fxq squashfs-root/usr/bin/opendot-agent "$work/list" || fail "missing agent"
+if grep -Eq "/opendot-boot-reach$" "$work/list"; then fail "unexpected trial reachability helper"; fi
 if grep -Eq "/opendot-ubi-install$" "$work/list"; then fail "lab installer in system image"; fi
 if grep -E '^squashfs-root/(etc/opendot/(boot[.]seed|observe[.]key)|run/observe[.]key)$' "$work/list"; then
 	echo "unexpected boot seed in system image" >&2

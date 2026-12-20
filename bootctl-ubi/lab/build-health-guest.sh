@@ -37,6 +37,8 @@ cd "$repo"
 cargo build --frozen --release --target aarch64-unknown-linux-musl -p opendot-ota-controller
 install -m 755 "${CARGO_TARGET_DIR:-$repo/target}/aarch64-unknown-linux-musl/release/opendot-ota-controller" "$root/controller"
 export CARGO_TARGET_DIR="$root/../target-health"
+cargo build --frozen --manifest-path bootctl-ubi/Cargo.toml --release --target aarch64-unknown-linux-musl --features trial-reach --bin opendot-boot-reach
+install -m 755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-boot-reach" "$root/reach"
 cargo build --frozen --manifest-path bootctl-ubi/Cargo.toml --release --target aarch64-unknown-linux-musl --features cannoli-read-only --bin opendot-boot-observe
 install -m 755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-boot-observe" "$root/observe-cannoli"
 cargo build --frozen --manifest-path bootctl-ubi/Cargo.toml --release --target aarch64-unknown-linux-musl --bin opendot-boot-observe
@@ -49,4 +51,4 @@ board=bootloader/u-boot/src/board/opendot/cannoli
 aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
     bootctl/tests/oracle/driver.c "$board/opendot_ab.c" -o "$root/oracle"
 CC=aarch64-linux-gnu-gcc sh tools/build-ota-sim-supervisor.sh "$root/supervisor" -static
-sha256sum "$root/observe" "$root/observe-cannoli" "$root/controller" "$root/init" "$root/test-device" "$root/supervisor" "$root/oracle" "$root/usr/bin/opendot-agent"
+sha256sum "$root/reach" "$root/observe" "$root/observe-cannoli" "$root/controller" "$root/init" "$root/test-device" "$root/supervisor" "$root/oracle" "$root/usr/bin/opendot-agent"

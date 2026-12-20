@@ -76,7 +76,7 @@ impl Watched {
         Self::launch(running, device, true)
     }
 
-    fn launch(running: &RunningSystem, mut device: DeviceLink, reachable: bool) -> Self {
+    pub(crate) fn launch(running: &RunningSystem, mut device: DeviceLink, reachable: bool) -> Self {
         let first = device.now().unwrap().uptime.as_millis() as u64 / 10;
         let board = Board::boot(
             Path::new("/tmp/board"),

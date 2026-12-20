@@ -6,7 +6,7 @@ mount -t devtmpfs none /dev
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t tmpfs none /tmp
-mount -t tmpfs none /run
+mount -t tmpfs -o mode=0755 none /run
 exec >/dev/console 2>&1
 marker=$(tr -s '[:space:]' '\n' </proc/cmdline | grep '^opendot\.health' || :)
 [ "$marker" = opendot.health=1 ] || exit 2
@@ -143,17 +143,18 @@ if [ "$ubi" = 1 ] && tr -s '[:space:]' '\n' </proc/cmdline | grep -Fxq lab.ha=1;
     export OPENDOT_HA=1
     { head -c 31 /dev/zero; printf '\001'; } >/proc/device-tree/chosen/opendot,fit-sha256
 fi
-for slot in a b; do
+select_slot() {
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
+}
+for slot in a b; do
+    select_slot
     if [ "${OPENDOT_HA:-}" = 1 ]; then
         check "bridge-$slot-cannoli" cannoli
         check "bridge-$slot-split" split
         continue
     fi
     if [ "$ubi" = 1 ]; then
-        check "observer-$slot-cannoli" cannoli
-        check "observer-$slot-ecc" ecc
         check "writer-$slot-split" split
         check "writer-$slot-unsettled" unsettled
         chosen=/proc/device-tree/chosen
@@ -181,6 +182,13 @@ for slot in a b; do
         pause_check "mid-commit-$slot-$scenario" "$scenario"
     done
 done
+if [ "$ubi" = 1 ] && [ "${OPENDOT_HA:-}" != 1 ]; then
+    for slot in a b; do
+        select_slot
+        check "observer-$slot-cannoli" cannoli
+        check "observer-$slot-ecc" ecc
+    done
+fi
 kill -STOP "$agent"
 "$s" ready
 check stopped agent
