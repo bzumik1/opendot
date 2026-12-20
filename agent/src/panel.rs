@@ -1613,6 +1613,26 @@ mod tests {
     }
 
     #[test]
+    fn mute_retries_a_failed_clear_even_when_the_cache_shows_darkness() {
+        streaming(BOTH[1], |panel, _| {
+            let name = panel.module(5);
+            let baseline = simulate::ring(panel.profile.chip).modules[5].state;
+            panel.indicator.leds_mut().fail_writes(&name, 2);
+            act(panel, "switch 1");
+            assert!(!dark(panel));
+            panel.indicator.leds_mut().set(&name, baseline);
+            assert!(dark(panel));
+
+            panel.step(panel.check.unwrap());
+            assert!(panel.lit && !panel.health.verified());
+            assert_eq!(panel.voice.start(MAX_FRAMES), Err(voice::Refused::Muted));
+            panel.step(panel.check.unwrap());
+            assert!(!panel.lit && panel.check.is_none() && dark(panel));
+            assert!(!panel.health.verified());
+        });
+    }
+
+    #[test]
     fn a_ring_in_use_is_left_alone() {
         on_both(|panel, link| {
             act(panel, "take 3");

@@ -45,6 +45,7 @@ struct Held {
     baseline: ModuleState,
     last: ModuleState,
     attempted: ModuleState,
+    certain: bool,
 }
 
 impl Held {
@@ -132,15 +133,9 @@ impl<L: Leds> Indicator<L> {
         let Some(Held { last, .. }) = self.held[i] else {
             return Ok(());
         };
+        self.write(i, Change::Intensity(last.intensity), true)?;
+        self.write(i, Change::Brightness(last.brightness), true)?;
         let name = &self.ring.modules[i].name;
-        for change in [
-            Change::Intensity(last.intensity),
-            Change::Brightness(last.brightness),
-        ] {
-            self.leds
-                .write(name, change)
-                .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
-        }
         let now = self.state(name)?;
         if now != last {
             return Err(Error::Busy(format!("{name} ({now})")));
@@ -170,6 +165,7 @@ impl<L: Leds> Indicator<L> {
                         baseline: s,
                         last: s,
                         attempted: s,
+                        certain: true,
                     })
                 })
                 .collect();
@@ -182,9 +178,9 @@ impl<L: Leds> Indicator<L> {
         let intensity = self.ring.modules[i]
             .channels
             .map(|c| (u32::from(color.get(c)) * ceiling).div_ceil(MAX));
-        self.write(i, Change::Intensity(intensity))?;
+        self.write(i, Change::Intensity(intensity), false)?;
         if color != Rgb::OFF {
-            self.write(i, Change::Brightness(MAX))?;
+            self.write(i, Change::Brightness(MAX), false)?;
         }
         Ok(())
     }
@@ -195,13 +191,22 @@ impl<L: Leds> Indicator<L> {
         };
         let now = self.state(&self.ring.modules[i].name)?;
         if held.owns(&now) {
+            let force = !held.certain;
             self.held[i] = Some(Held {
                 last: now,
                 attempted: now,
                 ..held
             });
-            self.write(i, Change::Brightness(held.baseline.brightness))?;
-            self.write(i, Change::Intensity(held.baseline.intensity))?;
+            let level = Change::Brightness(held.baseline.brightness);
+            let color = Change::Intensity(held.baseline.intensity);
+            let changes = if held.baseline.brightness == 0 {
+                [level, color]
+            } else {
+                [color, level]
+            };
+            for change in changes {
+                self.write(i, change, force)?;
+            }
         }
         self.held[i] = None;
         Ok(())
@@ -213,7 +218,7 @@ impl<L: Leds> Indicator<L> {
             .map_err(|e| Error::Io(module.into(), e))
     }
 
-    fn write(&mut self, i: usize, change: Change) -> Result<()> {
+    fn write(&mut self, i: usize, change: Change, force: bool) -> Result<()> {
         let Some(held) = self.held[i].as_mut() else {
             return Ok(());
         };
@@ -222,15 +227,21 @@ impl<L: Leds> Indicator<L> {
             Change::Intensity(v) => next.intensity = v,
             Change::Brightness(v) => next.brightness = v,
         }
-        if next == held.last {
+        if next == held.last && held.certain && !force {
             return Ok(());
         }
         held.attempted = next;
         let name = &self.ring.modules[i].name;
-        self.leds
-            .write(name, change)
-            .map_err(|e| Error::Io(format!("{name}/{}", change.attribute()), e))?;
-        held.last = next;
-        Ok(())
+        match self.leds.write(name, change) {
+            Ok(()) => {
+                held.last = next;
+                held.certain = true;
+                Ok(())
+            }
+            Err(e) => {
+                held.certain = false;
+                Err(Error::Io(format!("{name}/{}", change.attribute()), e))
+            }
+        }
     }
 }

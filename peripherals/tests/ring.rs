@@ -8,7 +8,7 @@ use opendot_peripherals::{
     scene::{self, Capture, Mute, Order, State, Voice, Volume},
     simulate::{self, SimulatedLeds},
 };
-use std::num::NonZeroU8;
+use std::{io, num::NonZeroU8};
 
 const READY: State = State {
     mute: Mute::Off,
@@ -434,4 +434,76 @@ fn only_waiting_is_dimmed() {
         (dimmed[0].red, dimmed[0].green, dimmed[0].blue),
         (0, 128, 128)
     );
+}
+
+struct CacheLeds {
+    leds: SimulatedLeds,
+    failing: String,
+}
+
+impl Leds for CacheLeds {
+    fn state(&self, module: &str) -> io::Result<ModuleState> {
+        self.leds.state(module)
+    }
+
+    fn write(&mut self, module: &str, change: Change) -> io::Result<()> {
+        self.leds.write(module, change)?;
+        if module == self.failing && matches!(change, Change::Intensity(_)) {
+            return Err(io::Error::other("sync failed after cache change"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cached_clear_needs_a_successful_transfer_before_release() {
+    for (_, ring) in both() {
+        let target = ring.modules[4].name.clone();
+        let leds = CacheLeds {
+            leds: SimulatedLeds::new(&ring),
+            failing: String::new(),
+        };
+        let mut indicator = Indicator::new(ring.clone(), leds, ceiling(50), Order::Unknown);
+        indicator.show(&READY).unwrap();
+        indicator.leds_mut().failing = target.clone();
+        for _ in 0..2 {
+            assert!(matches!(indicator.release(), Err(Error::Io(..))));
+            assert_eq!(
+                indicator.leds().state(&target).unwrap(),
+                ring.modules[4].state
+            );
+        }
+        indicator.leds_mut().failing.clear();
+        indicator.leds_mut().leds.take_writes();
+        indicator.release().unwrap();
+        let writes = indicator.leds_mut().leds.take_writes();
+        let off = Change::Intensity([0; 3]);
+        let expected = match ring.chip {
+            Chip::Lp5036 => [Change::Brightness(0), off],
+            Chip::Is31fl3246 => [off, Change::Brightness(255)],
+        };
+        assert_eq!(writes, expected.map(|change| (target.clone(), change)));
+        indicator.release().unwrap();
+        assert!(indicator.leds_mut().leds.take_writes().is_empty());
+    }
+}
+
+#[test]
+fn a_failed_dark_probe_requires_a_real_retry_unless_the_module_changed_owner() {
+    for (_, ring) in both() {
+        let mut indicator = simulated(&ring, 50);
+        let target = &ring.modules[6].name;
+        indicator.leds_mut().fail_writes(target, 3);
+        assert!(matches!(indicator.probe(), Err(Error::Io(..))));
+        assert!(matches!(indicator.release(), Err(Error::Io(..))));
+        indicator.leds_mut().take_writes();
+        let foreign = ModuleState {
+            brightness: 17,
+            intensity: [2, 1, 0],
+        };
+        indicator.leds_mut().set(target, foreign);
+        indicator.release().unwrap();
+        assert_eq!(indicator.leds().state(target).unwrap(), foreign);
+        assert!(indicator.leds_mut().take_writes().is_empty());
+    }
 }

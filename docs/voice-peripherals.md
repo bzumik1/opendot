@@ -64,7 +64,7 @@ With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output sta
 
 If the ring cannot show it, because a write fails or somebody else uses a module, that is a fault, see below: the run is aborted and its audio dropped. The same holds for an error while the ring is being released right before a new run. A run whose audio has all been sent is not aborted by the ring; one that is captured but not yet sent is.
 
-Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. A ring whose modules somebody else uses is refused and left alone.
+Unknown covers an unverified polarity, lost events, a removed input, a panel thread that ended and the time before the first reading. A failed release is repeated every 100 ms. The simulated IS31FL3246 test makes the cache look dark after a failed clear during mute. The panel must keep retrying and refuse voice until the transfer succeeds. Success alone cannot lift mute or clear the fault history. A ring whose modules somebody else uses is refused and left alone.
 
 ### When the ring fails
 

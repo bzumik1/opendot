@@ -59,9 +59,9 @@ The first matching row wins.
 - **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. How the Echo signals mute in hardware, and whether it uses these LEDs, is not known.
 - The ring is taken only when every module is dark. If a module later holds something OpenDot did not write, the state is refused with `Busy`, that module is left as it is, and the others go back to their first state. This check and the write after it are two steps, so a change between them is not seen.
 - `simulate --voice streaming` shows the ready state.
-- A write error also takes all modules back; a failed release can be repeated.
+- A write error starts a release. If a transfer failed, including during a health check, release rewrites both attributes on that module even when the cache already shows its starting values. A failed release remains pending. A module that now shows a foreign state is left alone.
 - Colours are mapped by name through each module's own `multi_index`.
-- `--ceiling` limits brightness × intensity / 255 of each channel. The order of the writes keeps it at every step: intensity first when lighting, brightness first when going back. It is a limit of the duty cycle, not of the current. Any nonzero colour stays at least 1.
+- `--ceiling` limits brightness × intensity / 255 of each channel. Lighting sets intensity first. Release restores the zero part of the original dark state first. This means brightness for a module that started at zero brightness and intensity for a module that started with nonzero brightness and all colours off. It is a limit of the duty cycle, not of the current. Any nonzero colour stays at least 1.
 - `physical_order` is `null`. Until the order is measured, the volume is an even brightness of the whole ring; `Order::measured` turns it into an arc.
 
 ### Inputs
@@ -95,7 +95,7 @@ The guest also runs the LP5036 and IS31FL3246 write callbacks from the patched s
 
 `cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
 
-On 2026-12-20 all 57 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The five CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
+On 2026-12-20 all 59 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The five CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 cargo test --locked -p opendot-peripherals --target aarch64-unknown-linux-musl
@@ -114,5 +114,5 @@ All on a bench unit with a USB way back. The [current bench](recovery-limits.md#
 4. The light sensor in darkness, in room light and near a lamp. A lux value needs a reference meter, several light sources and both channels, through the cover.
 5. The LED currents: the current-setting resistors and the registers of both chips against the data sheets and the stock firmware. From this comes the ceiling, also for all modules together, and the temperature at that level.
 6. Only then, with its own review and the Echo lock, a `Leds` that writes: one module at a time at the lowest level, to note the position and direction of `ledmod_0` to `_11` and to check the colours. The way back is the first state, then a reboot.
-7. Whether the read-back compares equal right after a write, since the driver applies it later.
+7. Confirm transfer errors reach the caller on each board. Compare the immediate readback with both the requested values and the actual light, including after a partial transfer and a retry.
 8. The whole path with the hardware mute on: no OpenDot colour may appear, and the mute light must look the same with and without the agent.
