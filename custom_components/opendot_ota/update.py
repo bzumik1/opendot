@@ -138,6 +138,11 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
                 "Trial approval is unavailable. The controller is withholding confirmation. "
                 "Check the signed build list before the trial expires."
             )
+        elif status["job"] and status["job"]["trial"] and status["note"] == "commit_unreachable":
+            parts.append(
+                "The controller could not verify reachability for this trial boot. "
+                "It is withholding confirmation. Check the device connection before the trial expires."
+            )
         elif status["reverted"]:
             parts.append("The last installed build fell back after its commit.")
         elif (last := status["last"]) and last["error"]:

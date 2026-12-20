@@ -571,6 +571,7 @@ def core(guest, controller, root, private, state, packages, rounds):
             submitted = False
             approval_probe = "2" * 32
             checking_approval = False
+            reach_warning = False
             withheld = False
             restored = False
             requests = []
@@ -644,6 +645,18 @@ def core(guest, controller, root, private, state, packages, rounds):
                 guest.drain()
                 ready, _, _ = select.select([commands, ssh, guest.output], [], [], 0.1)
                 if commands in ready:
+                    if not rounds and len(events) == 1 and not reach_warning:
+                        status = api(control_socket, "status")["devices"][0]
+                        if status["note"] == "commit_unreachable":
+                            check(status["job"]["trial"] and status["job"]["op"] == "install",
+                                  "reachability failure lost the install order")
+                            until = time.monotonic() + ANSWER_SECONDS
+                            warning = b"ok: Core displays the trial reachability warning"
+                            while warning not in home_log.read_bytes().splitlines():
+                                check(home.poll() is None and time.monotonic() < until,
+                                      "Core did not show the reachability warning before the next SSH session")
+                                time.sleep(0.1)
+                            reach_warning = True
                     connection = accept_local(commands)
                     if connection is not None:
                         command_sessions += 1
@@ -694,6 +707,7 @@ def core(guest, controller, root, private, state, packages, rounds):
                       final["running"]["slot"] == "b" and final["running"]["committed"], "wrong final boot")
                 results = [(requests[-1], done)]
             else:
+                check(reach_warning, "missing trial reachability warning")
                 check(restored and len(events) == 4, "missing approval recovery, trial or confirmation")
                 check(len(requests) == 3, "missing SSH transfer")
                 results = zip(requests, (lost, lost, done), strict=True)

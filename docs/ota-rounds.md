@@ -198,6 +198,8 @@ With the stricter stage 1 marker checks, the ARM64 lab passed all 55 Core checks
 
 With signed version names, the local recovery run passed 58 Core checks, including the displayed warning and its removal. Both mismatched journals were refused. There were 40 control sessions, four accepted trial or confirmation events and no physical resets. The synthetic packages test the Ed25519 approval contract. The guest does not boot these FIT files or verify their RSA signatures.
 
+The recovery run with the trial reachability warning passed 61 Core checks. After the first refused reachability request the runner holds the next SSH session for up to 25 seconds while Core displays the warning. The current trial takes precedence over the earlier transfer error. Core must clear the warning after confirmation. The final run used 40 control sessions and finished at sequence 8 with four accepted switch events.
+
 ## Fifty changing uploads from Home Assistant
 
 Run this separately with the same controller, SSH guest and Core image.

@@ -285,6 +285,7 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | The controller cannot verify its approval list before a transfer | `approval_not_available`. Check the signed list, registry and configured sequence. |
 | The list changes during an SSH upload | The target may already contain the new build. The controller checks again before ordering the trial. A failed check ends the job with `approval_not_available`. |
 | The list is missing or changed while an SSH trial is pending | The entity shows that confirmation is withheld. Review the signed list and trial status. Restoring the original file can resume the open job without a new request. The device deadlines still apply. |
+| The controller cannot verify reachability for the current SSH trial | `commit_unreachable`. The controller withholds confirmation and retries after a new signed observation. Check connectivity before the trial expires. The device may answer status requests even when this separate check fails. |
 | Device refuses the list of approved builds | `job_failed`, `device_refused:approval-…` in `last_error`; the device keeps its list, both builds and the rollback |
 | Answer to the list lost, or the device restarts there | The list is sent again; `device_silent` after the preparation limit |
 | Device refuses the build or its readback differs | `job_failed` in Home Assistant, `device_refused:WHY` in `last_error`; no trial |

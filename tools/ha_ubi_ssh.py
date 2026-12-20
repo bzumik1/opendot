@@ -116,8 +116,20 @@ async def exercise(home, check, config):
         settled(home, check, "1.0", "a", None, None)
         check(home.state().attributes["latest_version"] == "1.1", "1.1 is still offered after the interruption")
 
-        await operate(home, check, "install", version="1.1")
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(operate(home, check, "install", version="1.1"))
+            await home.until(lambda: home.state().attributes.get("note") == "commit_unreachable",
+                             "Core sees the failed reachability check", seconds=OPERATION_SECONDS)
+            attributes = home.state().attributes
+            summary = attributes["release_summary"]
+            check(attributes["job"] == "install" and attributes["job_phase"] == "trial"
+                  and "verify reachability for this trial boot" in summary
+                  and "withholding confirmation" in summary and "transfer" not in summary,
+                  "Core displays the trial reachability warning")
         settled(home, check, "1.1", "b", "1.0", "install")
+        check("withholding confirmation" not in home.state().attributes["release_summary"]
+              and home.state().attributes["note"] != "commit_unreachable",
+              "the reachability warning clears after confirmation")
 
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(operate(home, check, "rollback"))
