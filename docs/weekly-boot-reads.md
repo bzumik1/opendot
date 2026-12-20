@@ -8,9 +8,19 @@ The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in t
 
 The guest checks damage to the schedule after the reader process dies and again after the first early poll of a new boot. The first file is the 72-byte attempt record. The second is the 80-byte time reference. For each file on each slot, the guest changes one checksum bit and then truncates the file. At the deadline the scheduler must return invalid data, open neither FIT and leave the inode and damaged bytes intact without staging a replacement. Only the test harness restores the saved bytes. The retry and weekly checks must then finish on schedule.
 
-The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
+The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, 24 approval refusals, two list changes, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
 
 On the HP host both the generated pairs and the [Buildroot pairs used at 92546c7](ota-rounds.md) passed in separate ARM64 QEMU boots. Each run verified 176 block relocations, two uncorrectable reads, two interrupted scans and four time-triggered pair verifications. The checker rejected eight altered reports, the earlier report without damage tests and a failed run. These results cover simulated ECC and temporary schedule storage only.
+
+## Signed approval of both slots
+
+The maintenance plan takes the expected package for each slot, the configured approver public key and the path to the device’s installed list. The [approval parser](../bootctl/src/approved.rs) is shared with the OTA controller and simulator. The list format and signature context are unchanged. While holding the updater reservation, the scheduler verifies the signed list before saving an attempt or a new boot time reference. Both FIT lengths and digests and both system lengths and full digests must match approved packages. The short system IDs in the boot record alone cannot establish that match.
+
+A skipped poll with no checkpoint to save does no approval work. A due scan rereads the list after hashing both FITs and requires identical bytes before recording success. A changed list leaves a failed attempt with the hourly retry interval. A missing or invalid list before the attempt leaves the previous schedule untouched.
+
+The ARM64 guest uses the device’s signed list and the lab approver key. Each slot selection exercises three altered package fields, the wrong key, a missing file, a symbolic link, damaged and empty lists, an oversized file, two signed lists omitting one package each and an unapproved first early poll after a boot change. All twelve must fail before either FIT opens. The guest also replaces the list by rename with a valid higher sequence during a scan, checks that the scan fails and retries at the one-hour deadline. A separate signed but incorrect digest must fail at payload verification.
+
+Production callers must protect the directory and key, enforce list freshness across restarts and serialize changes with the maintenance reservation. Two matching reads cannot detect a temporary replacement between them. The lab tests do not establish persistent anti-rollback protection or enable the service on hardware.
 
 ## Original reader at `fcbce3c`
 
@@ -43,7 +53,7 @@ When a pass is due, both record copies must be valid and byte-identical. Both sl
 
 The caller provides a private, stable directory and time on a common scale across restarts. The original checkpoint is 44 bytes with a version, timestamps and CRC-32. The scheduler writes a temporary file, syncs it, replaces the previous file and syncs the directory. It saves the attempt before opening FITs. An interrupted or failed pass leaves an hour before retry. A successful pass leaves seven days. A failed final directory sync can return an error after the new file is visible. Invalid state or time earlier than the last saved event stops the scan. A missing file starts a new schedule.
 
-The schedule does not authenticate approvals. The caller must enforce trust and supply the intended directory on every poll. The checksum detects accidental damage. Production still needs reliable time, a persistent state location, service coordination, reporting and approval of writable storage. The guest uses tmpfs. The tests demonstrate recovery from process death within one boot, without establishing persistence across power loss.
+The original scheduler relied on the caller for approvals. The current maintenance entry point verifies the signed list as described above. The caller still supplies the intended directory on every poll. The checksum detects accidental damage. Production still needs reliable time, a persistent state location, service coordination, reporting and approval of writable storage. The guest uses tmpfs. The tests demonstrate recovery from process death within one boot, without establishing persistence across power loss.
 
 ### Additional checks
 
@@ -71,7 +81,7 @@ The directory lock introduced at `303c2bf` covers loading the schedule, scanning
 - With a simulated new boot ID and uptime reset to zero, a sample one second behind the saved success failed. A poll one second before the weekly deadline skipped the read. The exact deadline ran it once. A duplicate poll skipped it. Both slots then exercised the digest failure and hourly retry with the new time sample.
 - The guest init SHA-256 was `a6e60883352b780f4cf34837800cbf637f3315138e208e82a642dd2fa11e1dbe`. The two groups `watch,scrub` and the separate `scrub` run each verified 176 relocations. The kernel stayed up during the simulated boot changes.
 
-CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the reviewed transfer sources at `1cd8777`, including trial-specific record repair and the inactive slot lease checks. The [OTA lab workflow](ota-rounds.md#automated-coverage) runs the NAND guest for install and recovery tests. The same job runs the weekly reads and clock scenarios in a separate guest boot.
+CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the transfer sources at `93059a1` and checks the shared approval parser in both trees, including trial-specific record repair and the inactive slot lease checks. The [OTA lab workflow](ota-rounds.md#automated-coverage) runs the NAND guest for install and recovery tests. The same job runs the weekly reads and clock scenarios in a separate guest boot.
 
 ## Time from an encrypted client in the lab
 

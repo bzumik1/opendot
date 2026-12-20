@@ -2,13 +2,16 @@
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY [--head]}
-commit=1cd87778a0423978caea3061805eae480a7eda01
+commit=93059a1ef6e6697e2d2f89f343e76d780b1a56db
 case $# in
 1) ;;
 2) [ "$2" = --head ] || exit 2
    commit=$(git -C "$from" rev-parse --verify HEAD) ;;
 *) exit 2 ;;
 esac
+approval=02dcfd7e4db4b39a4a3525c487d3fd8667427644
+[ "$(git -C "$from" rev-parse "$commit:bootctl/src/approved.rs")" = "$approval" ]
+[ "$(git hash-object --no-filters "$repo/bootctl/src/approved.rs")" = "$approval" ]
 out=$repo/out/ubi-lab/transfer
 rm -rf "$out"
 mkdir -p "$out"
@@ -23,8 +26,8 @@ done <<'FILES'
 49d44a1939f7920bd3bbce8f9f3bd469efd56d2d ota-sim/src/faults.rs
 81533d80e25f96a5188586bdadb4c799e348ff49 ota-sim/src/supervision.rs
 93fc1cfd8b2ac97aa18477351ad9437b876a2af2 ota-sim/src/volumes.rs
-635908673d5dde0b1bd639808668174897ab8935 ota/src/approved.rs
-4fa7c40238a70eed31a3b7404b4ce60bfb8dc0ce ota/src/files.rs
+2eab6042c88048f2e96f51048fe398ba806a01d7 ota/src/approved.rs
+763bcc518977b95f059725e9cfefbe7d9b302f85 ota/src/files.rs
 e219696166514ed1981cbf8082bdb84360ec5973 ota/src/measure.rs
 FILES
 echo "commit $commit" > "$out/ORIGIN"

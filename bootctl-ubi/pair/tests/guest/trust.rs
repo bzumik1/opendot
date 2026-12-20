@@ -28,7 +28,11 @@ pub fn builds(packages: &[Package]) -> Builds {
 }
 
 pub fn signed(packages: &[Package]) -> Vec<u8> {
-    let body = body(1, &builds(packages));
+    signed_at(1, packages)
+}
+
+pub fn signed_at(sequence: u64, packages: &[Package]) -> Vec<u8> {
+    let body = body(sequence, &builds(packages));
     let signature = approver_key().sign(&signed_message(&body)).to_bytes();
     with_signature(&body, &signature)
 }

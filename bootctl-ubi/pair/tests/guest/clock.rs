@@ -68,7 +68,13 @@ pub(super) fn run() -> String {
     let [old, new] = ["old", "new"].map(real);
     let mut rig = Rig::new(old, small(7, LEB + PAGE, 5000, Shape::Sparse), Slot::B);
     rewrite(&mut rig, new);
-    let fits = fit_plan([old, new]);
+    let list = rig.dir.join("approved");
+    let approver = keys().1;
+    let fits = Plan {
+        packages: [old, new],
+        approver: &approver,
+        list: &list,
+    };
     let dir = Path::new("/dev/shm/network-weekly");
     fs::create_dir(dir).unwrap();
     let state = || checkpoint(dir).unwrap();

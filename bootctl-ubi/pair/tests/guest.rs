@@ -150,7 +150,7 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "scrub-interrupt") {
         volumes::refuse_everything_but_the_lab().unwrap();
         net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
-        groups::interrupt_scrub();
+        groups::interrupt_scrub(std::path::Path::new(&args[2]));
     }
     if args.get(1).is_some_and(|a| a == "install") {
         volumes::refuse_everything_but_the_lab().unwrap();

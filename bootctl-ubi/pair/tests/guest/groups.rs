@@ -24,7 +24,7 @@ use crate::spec::{Shape, Spec};
 use crate::trust::{bench, keys, signed};
 use crate::volumes::{Part, announce, measure, open_volume, start_update};
 use crate::wire::{Fault, Stage, Wire};
-use bootctl_ubi::maintenance::{Fit, TimeSample, poll};
+use bootctl_ubi::maintenance::{Plan, TimeSample, poll};
 use bootctl_ubi::scrub::{WEEK, read_pair};
 use bootctl_ubi::{UbiError, UbiStore};
 
@@ -993,13 +993,6 @@ fn checkpoint(dir: &Path) -> Option<(u64, Vec<u8>)> {
     Some((inode, fs::read(path).unwrap()))
 }
 
-fn fit_plan(packages: [Package; 2]) -> [Fit; 2] {
-    packages.map(|p| Fit {
-        build: p.identity,
-        bytes: p.fit_bytes.into(),
-    })
-}
-
 fn sample(current: &bootctl::RunningSystem) -> TimeSample {
     TimeSample {
         boot_id: *current.boot_id(),
@@ -1012,15 +1005,19 @@ fn interruption_time() -> Duration {
     WEEK * 3 + Duration::from_secs(3600)
 }
 
-pub fn interrupt_scrub() -> ! {
+pub fn interrupt_scrub(list: &Path) -> ! {
     let record = records()[0];
     let slot = record.active;
-    let fits = fit_plan(["old", "new"].map(real));
+    let fits = Plan {
+        packages: ["old", "new"].map(real),
+        approver: &keys().1,
+        list,
+    };
     let boot = crate::common::info(slot, bootctl::BootReason::Normal, record.seq);
     let current = crate::common::running_as(
         &boot,
         &crate::common::boot_id(1),
-        &fits[usize::from(slot.index())].build,
+        &fits.packages[usize::from(slot.index())].identity,
     );
     let result = poll(
         &schedule_dir(slot),
@@ -1064,7 +1061,13 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     let bad = bad_blocks();
     let dir = schedule_dir(rig.target.other());
     fs::create_dir(&dir).unwrap();
-    let fits = fit_plan(packages);
+    let list = rig.dir.join("approved");
+    let (other, approver) = keys();
+    let fits = Plan {
+        packages,
+        approver: &approver,
+        list: &list,
+    };
     let device = rig.power_on();
     let current = device.running().unwrap();
     let no_read = || -> std::io::Result<[fs::File; 2]> { panic!("unexpected FIT open") };
@@ -1097,13 +1100,59 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     let mut stale = *current.boot();
     stale.record_seq += 1;
     let mut wrong = fits;
-    wrong[usize::from(rig.target.index())].build.system.sha256[0] ^= 1;
+    wrong.packages[usize::from(rig.target.index())]
+        .identity
+        .system
+        .sha256[0] ^= 1;
     for (boot, offered) in [(trial, fits), (stale, fits), (*current.boot(), wrong)] {
         let invalid = crate::common::running_as(&boot, current.boot_id(), current.build());
         let err = poll(&dir, sampled, Duration::ZERO, &invalid, offered, no_read).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
+    let original = fs::read(&list).unwrap();
+    let refuse = |offered, kind| {
+        let err = poll(&dir, sampled, Duration::ZERO, &current, offered, no_read).unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    };
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    let inactive = usize::from(rig.target.index());
+    let mut changed = [fits; 3];
+    changed[0].packages[inactive].fit_bytes -= 1;
+    changed[1].packages[inactive].identity.fit_sha256[31] ^= 1;
+    changed[2].packages[inactive].identity.system.sha256[31] ^= 1;
+    for offered in changed {
+        refuse(offered, InvalidData);
+    }
+    refuse(
+        Plan {
+            approver: &other,
+            ..fits
+        },
+        InvalidData,
+    );
+    fs::remove_file(&list).unwrap();
+    refuse(fits, NotFound);
+    let backup = rig.dir.join("approved-copy");
+    fs::write(&backup, &original).unwrap();
+    std::os::unix::fs::symlink(&backup, &list).unwrap();
+    refuse(fits, InvalidData);
+    fs::remove_file(&list).unwrap();
+    fs::remove_file(backup).unwrap();
+    let mut damaged = original.clone();
+    damaged[0] ^= 1;
+    for bytes in [
+        damaged,
+        Vec::new(),
+        vec![0; bootctl::approved::MAX_LIST_BYTES + 1],
+        signed(&[rig.active]),
+        signed(&[rig.old]),
+    ] {
+        fs::write(&list, bytes).unwrap();
+        refuse(fits, InvalidData);
+    }
+    fs::write(&list, &original).unwrap();
     let open_checked = || -> std::io::Result<[fs::File; 2]> {
         assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
         let busy =
@@ -1210,6 +1259,7 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert!(scheduled(retry + WEEK, true).unwrap());
     let status = Command::new("/proc/self/exe")
         .arg("scrub-interrupt")
+        .arg(&list)
         .status()
         .unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
@@ -1245,6 +1295,8 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     let next_trial = crate::common::running_as(&trial, next_boot.boot_id(), next_boot.build());
     let early = Some(reboot_sample(due - 1, first));
     let refused = poll(&dir, early, first, &next_trial, fits, no_read);
+    let unapproved = poll(&dir, early, first, &next_boot, changed[0], no_read);
+    assert_eq!(unapproved.unwrap_err().kind(), InvalidData);
     assert_eq!(checkpoint(&dir).unwrap(), saved);
     assert!(!reboot_poll(due - 1, first, false).unwrap());
     let anchored = checkpoint(&dir).unwrap();
@@ -1260,7 +1312,8 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert_ne!(checkpoint(&dir).unwrap(), anchored);
     assert!(!reboot_poll(due, scan, false).unwrap());
     let mut mismatch = fits;
-    mismatch[usize::from(rig.target.index())].build.fit_sha256[31] ^= 1;
+    mismatch.packages[inactive].identity.fit_sha256[31] ^= 1;
+    fs::write(&list, signed(&mismatch.packages)).unwrap();
     let fresh = reboot_sample(due, scan);
     let failed = scan + WEEK;
     let error = poll(
@@ -1274,9 +1327,26 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "boot payload mismatch");
+    fs::write(&list, &original).unwrap();
     let retry = failed + Duration::from_secs(3600);
     assert!(!check(&next_boot, fresh, retry - Duration::from_secs(1), false).unwrap());
     assert!(check(&next_boot, fresh, retry, true).unwrap());
+    let rotate = retry + WEEK;
+    let replacement = crate::trust::signed_at(2, &packages);
+    assert_ne!(replacement, original);
+    let err = poll(&dir, Some(fresh), rotate, &next_boot, fits, || {
+        let files = open_checked()?;
+        let next = rig.dir.join("approved.new");
+        fs::write(&next, replacement)?;
+        fs::rename(&next, &list)?;
+        Ok(files)
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), InvalidData);
+    assert_eq!(err.to_string(), "maintenance approval changed");
+    assert!(!check(&next_boot, fresh, rotate + Duration::from_secs(3599), false).unwrap());
+    assert!(check(&next_boot, fresh, rotate + Duration::from_secs(3600), true).unwrap());
+    fs::write(&list, &original).unwrap();
     untouched(&after, "the scrubbed blocks moved again");
     let dev = rig.power_on();
     assert_eq!(running(&dev), rig.target.other());
@@ -1304,7 +1374,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2 damaged_checkpoints_refused=8"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2 damaged_checkpoints_refused=8 approval_refusals=24 approval_changes=2"
     )
 }
 

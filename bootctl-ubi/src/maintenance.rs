@@ -1,7 +1,11 @@
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
+use bootctl::approved::{Approved, MAX_LIST_BYTES, Package};
+use bootctl::confirm::VerifyingKey;
 use bootctl::identity::BootId;
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
@@ -40,16 +44,60 @@ pub fn project_time(
 }
 
 #[derive(Clone, Copy)]
-pub struct Fit {
-    pub build: BuildIdentity,
-    pub bytes: u64,
+pub struct Plan<'a> {
+    pub packages: [Package; 2],
+    pub approver: &'a VerifyingKey,
+    pub list: &'a Path,
+}
+
+impl Plan<'_> {
+    fn read_list(&self) -> io::Result<Vec<u8>> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid maintenance approval file",
+            )
+        };
+        let named = fs::symlink_metadata(self.list)?;
+        if !named.is_file() || named.len() > MAX_LIST_BYTES as u64 {
+            return Err(invalid());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.list)?;
+        let opened = file.metadata()?;
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_LIST_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != named.len() {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
+    fn authorize(&self) -> io::Result<Vec<u8>> {
+        let bytes = self.read_list()?;
+        let approved = Approved::open(self.approver, &bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !self.packages.iter().all(|p| approved.builds.holds(p)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "maintenance pair is not approved",
+            ));
+        }
+        Ok(bytes)
+    }
 }
 
 fn eligible(
     snapshot: &Snapshot,
     boot: &BootInfo,
     running: &BuildIdentity,
-    fits: &[Fit; 2],
+    fits: &[Package; 2],
 ) -> bool {
     let Some(record) = snapshot.newest() else {
         return false;
@@ -62,12 +110,12 @@ fn eligible(
         && boot.fail_count == 0
         && record.active == boot.slot
         && record.seq == boot.record_seq
-        && fits[usize::from(boot.slot.index())].build == *running
+        && fits[usize::from(boot.slot.index())].identity == *running
         && Slot::ALL.into_iter().zip(fits).all(|(slot, fit)| {
             record.is_bootable(slot)
-                && fit.build.is_complete()
-                && record.build_id[usize::from(slot.index())] == fit.build.system.build_id()
-                && (1..=BOOT_BYTES).contains(&fit.bytes)
+                && fit.identity.is_complete()
+                && record.build_id[usize::from(slot.index())] == fit.identity.system.build_id()
+                && (1..=BOOT_BYTES).contains(&u64::from(fit.fit_bytes))
         })
 }
 
@@ -81,13 +129,13 @@ impl<R: Read> Read for Measured<R> {
     }
 }
 
-fn verify<R: Read>(readers: [R; 2], fits: [Fit; 2]) -> io::Result<()> {
+fn verify<R: Read>(readers: [R; 2], fits: [Package; 2]) -> io::Result<()> {
     let mut measured = readers.map(|r| Measured(r, Sha256::new()));
     let [a, b] = &mut measured;
-    read_pair(a, b, fits.map(|fit| fit.bytes))?;
+    read_pair(a, b, fits.map(|fit| u64::from(fit.fit_bytes)))?;
     for (reader, fit) in measured.into_iter().zip(fits) {
         let got: [u8; 32] = reader.1.finalize().into();
-        if got != fit.build.fit_sha256 {
+        if got != fit.identity.fit_sha256 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "boot payload mismatch",
@@ -102,7 +150,7 @@ pub fn poll<R: Read>(
     sample: Option<TimeSample>,
     uptime: Duration,
     running: &RunningSystem,
-    fits: [Fit; 2],
+    plan: Plan<'_>,
     open: impl FnOnce() -> io::Result<[R; 2]>,
 ) -> io::Result<bool> {
     let now = project_time(sample, running.boot_id(), uptime)?;
@@ -112,6 +160,7 @@ pub fn poll<R: Read>(
     })?;
     let held = &mut store;
     poll_prepared(dir, now, Some((*running.boot_id(), uptime)), move || {
+        let fits = plan.packages;
         let before = Snapshot::load(held);
         if !eligible(&before, running.boot(), running.build(), &fits) {
             return Err(io::Error::new(
@@ -119,8 +168,15 @@ pub fn poll<R: Read>(
                 "boot records do not authorize maintenance",
             ));
         }
+        let approved = plan.authorize()?;
         Ok(move || {
             verify(open()?, fits)?;
+            if plan.read_list()? != approved {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "maintenance approval changed",
+                ));
+            }
             if Snapshot::load(held) != before
                 || current_target().map_err(io::Error::other)? != held.target
             {
@@ -188,16 +244,16 @@ mod tests {
         );
     }
 
-    fn fits() -> [Fit; 2] {
-        [1u8, 2].map(|v| Fit {
-            build: BuildIdentity {
+    fn fits() -> [Package; 2] {
+        [1u8, 2].map(|v| Package {
+            identity: BuildIdentity {
                 fit_sha256: Sha256::digest([v; 3]).into(),
                 system: SystemId {
                     bytes: 42,
                     sha256: [v; 32],
                 },
             },
-            bytes: 3,
+            fit_bytes: 3,
         })
     }
 
@@ -223,10 +279,10 @@ mod tests {
                 flags: 7,
                 max_fail: 3,
                 commit_time: 0,
-                build_id: pair.map(|f| f.build.system.build_id()),
+                build_id: pair.map(|f| f.identity.system.build_id()),
             };
             let view = snapshot(rec);
-            let active = pair[usize::from(slot.index())].build;
+            let active = pair[usize::from(slot.index())].identity;
             assert!(eligible(&view, &boot, &active, &pair));
             for reason in BootReason::ALL {
                 if reason != BootReason::Normal {
@@ -274,10 +330,10 @@ mod tests {
             assert!(!eligible(&view, &boot, &wrong, &pair));
             for i in 0..2 {
                 let mut invalid = pair;
-                invalid[i].build.system.sha256[0] ^= 1;
+                invalid[i].identity.system.sha256[0] ^= 1;
                 assert!(!eligible(&view, &boot, &active, &invalid));
                 invalid = pair;
-                invalid[i].bytes = BOOT_BYTES + 1;
+                invalid[i].fit_bytes = BOOT_BYTES as u32 + 1;
                 assert!(!eligible(&view, &boot, &active, &invalid));
             }
         }
