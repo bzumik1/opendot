@@ -77,6 +77,8 @@ On 20 December 2026 the owner reported seeing no red light during the earlier tw
 
 In a [second attended RAM check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7891327354), the owner pressed Action. The Action interrupt count increased by two and both Mute counters stayed unchanged. The observer rejected the unexpected input sequence and the supervisor reported exit 1. This verifies refusal of Action on the board. It provides no evidence about Mute polarity or the ring response to Mute.
 
+A [third attended RAM check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7891409473) completed with two Mute taps. The LP5036 samples showed raw switch values 0, 1, 0. All twelve modules reported zero effective output at each sample. No brightness or intensity differed from baseline at either follow-up. Both Mute interrupt counters increased by four. Action and volume counts stayed unchanged. The supervisor reaped the observer with exit 0. The kernel log, boot, mounts and service PIDs were unchanged, all twelve PCM substreams were closed before and after, and RAM files and lock were removed. This measures cached values only. Neither switch polarity nor microphone cutoff was established.
+
 ### ARM64 checks of the Mute observer
 
 The [Mute and ring test](../tools/input-probe/mute_ring.rs) runs the supervised CLI against Linux evdev and twelve LED class devices. Two separate QEMU boots expose one synthetic platform driver each. This exercises the same discovery checks as the CLI on the board, including the driver name and each module's channel order.
