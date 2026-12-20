@@ -23,6 +23,45 @@ static void sample(const char *phase, unsigned long code)
 		 readl(regs + 4) >> 5, readl(regs + 8), readl(regs + 0x24));
 }
 
+enum ping_phase { STARTING, TRANSITION, STOPPING };
+
+static DECLARE_COMPLETION(started);
+static DECLARE_COMPLETION(stopped);
+static int phase, early, late, result;
+static bool concurrent;
+
+static void observe_concurrent(void *data, struct watchdog_device *wdd, int err)
+{
+	if (wdd->id || !watchdog_active(wdd) || (current->flags & PF_KTHREAD) ||
+	    raw_smp_processor_id() != 1)
+		panic("unexpected concurrent feeder");
+
+	switch (smp_load_acquire(&phase)) {
+	case STARTING:
+		if (err)
+			panic("initial feed failed");
+		if (++early == 64)
+			complete(&started);
+		break;
+	case STOPPING:
+		if (++late == 1)
+			break;
+		if (late == 2)
+			result = err;
+		if (err != result)
+			panic("inconsistent late feed");
+		if (late == 65)
+			complete(&stopped);
+		break;
+	}
+}
+
+static void require_feeds(struct completion *event)
+{
+	if (raw_smp_processor_id() != 0 || !wait_for_completion_timeout(event, 5 * HZ))
+		panic("missing concurrent feeds");
+}
+
 static int before(struct notifier_block *nb, unsigned long code, void *data)
 {
 	if (strstr(saved_command_line, "lab.reload=1") ||
@@ -30,6 +69,13 @@ static int before(struct notifier_block *nb, unsigned long code, void *data)
 	    strstr(saved_command_line, "lab.worker=1") ||
 	    strstr(saved_command_line, "lab.feed=1"))
 		writel(0, regs + 8);
+	if (concurrent) {
+		if (code != SYS_RESTART || num_online_cpus() != 2 ||
+		    register_trace_watchdog_ping(observe_concurrent, NULL))
+			panic("cannot observe concurrent restart");
+		require_feeds(&started);
+		smp_store_release(&phase, TRANSITION);
+	}
 	sample("before", code);
 	return NOTIFY_DONE;
 }
@@ -37,6 +83,15 @@ static int before(struct notifier_block *nb, unsigned long code, void *data)
 static int after(struct notifier_block *nb, unsigned long code, void *data)
 {
 	sample("after", code);
+	if (concurrent) {
+		writel(0, regs + 8);
+		smp_store_release(&phase, STOPPING);
+		require_feeds(&stopped);
+		unregister_trace_watchdog_ping(observe_concurrent, NULL);
+		tracepoint_synchronize_unregister();
+		pr_emerg("LAB smp restart_cpu=0 feed_cpu=1 early=64 late=64 result=%d\n", result);
+		sample("concurrent", code);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -61,6 +116,7 @@ static int __init monitor_init(void)
 {
 	if (!of_machine_is_compatible("linux,dummy-virt"))
 		return -ENODEV;
+	concurrent = strstr(saved_command_line, "lab.smp=1") != NULL;
 	regs = ioremap(0x50000000, SZ_4K);
 	if (!regs || register_reboot_notifier(&first) || register_reboot_notifier(&last))
 		panic("unable to start lab monitor");

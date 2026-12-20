@@ -5,6 +5,7 @@
 #include <linux/watchdog.h>
 #include <linux/reboot.h>
 #include <sys/syscall.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -141,23 +142,23 @@ static const struct action *select_action(void)
 	return selected;
 }
 
-static int select_feed(void)
+static int selected(const char *key)
 {
-	static const char key[] = "lab.feed=";
+	size_t length = strlen(key);
 	char cmdline[4096];
-	int feed = 0;
+	int found = 0;
 
 	read_file("/proc/cmdline", cmdline, sizeof(cmdline));
 	for (char *token = strtok(cmdline, " \t\n"); token; token = strtok(NULL, " \t\n")) {
-		if (strncmp(token, key, sizeof(key) - 1))
+		if (strncmp(token, key, length))
 			continue;
-		if (feed)
-			fail("lab.feed is given more than once");
-		if (strcmp(token + sizeof(key) - 1, "1"))
+		if (found)
+			fail("%s is given more than once", key);
+		if (strcmp(token + length, "1"))
 			fail("unknown %s", token);
-		feed = 1;
+		found = 1;
 	}
-	return feed;
+	return found;
 }
 
 static const char *resolve_name(const char *path, char *resolved)
@@ -261,11 +262,47 @@ static void start_feeder(int watchdog)
 	close(shutdown);
 }
 
+static void __attribute__((noreturn)) race_watchdog(int watchdog)
+{
+	cpu_set_t set;
+
+	CPU_ZERO(&set);
+	CPU_SET(1, &set);
+	if (sched_setaffinity(0, sizeof(set), &set))
+		fail("sched_setaffinity cpu1: %s", strerror(errno));
+	for (;;) {
+		ssize_t count;
+
+		if (ioctl(watchdog, WDIOC_KEEPALIVE, 0) < 0 && errno != ESHUTDOWN)
+			fail("WDIOC_KEEPALIVE: %s", strerror(errno));
+		count = write(watchdog, "", 1);
+		if (count != 1 && (count >= 0 || errno != ESHUTDOWN))
+			fail("concurrent write: %s", count < 0 ? strerror(errno) : "short write");
+	}
+}
+
+static void start_racer(int watchdog)
+{
+	cpu_set_t set;
+	pid_t child;
+
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+	if (sched_setaffinity(0, sizeof(set), &set))
+		fail("sched_setaffinity cpu0: %s", strerror(errno));
+	child = fork();
+	if (child < 0)
+		fail("fork: %s", strerror(errno));
+	if (!child)
+		race_watchdog(watchdog);
+}
+
 int main(void)
 {
 	const struct action *action;
 	int watchdog = -1;
 	int feed;
+	int smp;
 
 	if (getpid() != 1)
 		fail("not running as PID 1");
@@ -275,7 +312,13 @@ int main(void)
 	mount_filesystem("sysfs", "/sys");
 	require_machine();
 	action = select_action();
-	feed = select_feed();
+	feed = selected("lab.feed=");
+	smp = selected("lab.smp=");
+	if (feed && smp)
+		fail("lab.feed and lab.smp are mutually exclusive");
+	if (smp && (strcmp(action->name, "restart") &&
+		    strcmp(action->name, "try-a") && strcmp(action->name, "try-b")))
+		fail("lab.smp requires action restart, try-a or try-b");
 	require_watchdog();
 	if (action->opened)
 		watchdog = arm_watchdog();
@@ -284,6 +327,8 @@ int main(void)
 	tcdrain(STDOUT_FILENO);
 	if (feed && action->opened)
 		start_feeder(watchdog);
+	if (smp)
+		start_racer(watchdog);
 	if (action->mode == LINUX_REBOOT_CMD_RESTART2)
 		syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, action->mode, action->name);
 	else
