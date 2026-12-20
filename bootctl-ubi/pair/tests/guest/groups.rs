@@ -1025,7 +1025,7 @@ pub fn interrupt_scrub(list: &Path) -> ! {
         interruption_time(),
         &current,
         fits,
-        || -> std::io::Result<[fs::File; 2]> {
+        || -> std::io::Result<()> {
             let mut file = open_volume(slot, Part::Fit, false)?;
             std::io::Read::read_exact(&mut file, &mut [0; 4096])?;
             unsafe { libc::raise(libc::SIGKILL) };
@@ -1070,7 +1070,7 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     };
     let device = rig.power_on();
     let current = device.running().unwrap();
-    let no_read = || -> std::io::Result<[fs::File; 2]> { panic!("unexpected FIT open") };
+    let no_read = || -> std::io::Result<()> { panic!("unexpected FIT open") };
     let clock = sample(&current);
     let sampled = Some(clock);
     let blocked = poll(&dir, sampled, Duration::ZERO, &current, fits, no_read).unwrap_err();
@@ -1153,20 +1153,13 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
         refuse(fits, InvalidData);
     }
     fs::write(&list, &original).unwrap();
-    let open_checked = || -> std::io::Result<[fs::File; 2]> {
+    let open_checked = || -> std::io::Result<()> {
         assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
         let busy =
             bootctl_ubi::scrub::poll_saved(&dir, Duration::ZERO, || panic!("overlapping poll"))
                 .unwrap_err();
         assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
-        let fit = |slot| {
-            let id = Part::Fit.id(slot);
-            for name in ["upd_marker", "corrupted"] {
-                assert_eq!(crate::volumes::attribute(id, name)?, "0");
-            }
-            open_volume(slot, Part::Fit, false)
-        };
-        Ok([fit(Slot::A)?, fit(Slot::B)?])
+        Ok(())
     };
     let check = |system: &bootctl::RunningSystem, time: TimeSample, uptime, due| {
         let mut opened = false;
@@ -1335,11 +1328,11 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     let replacement = crate::trust::signed_at(2, &packages);
     assert_ne!(replacement, original);
     let err = poll(&dir, Some(fresh), rotate, &next_boot, fits, || {
-        let files = open_checked()?;
+        open_checked()?;
         let next = rig.dir.join("approved.new");
         fs::write(&next, replacement)?;
         fs::rename(&next, &list)?;
-        Ok(files)
+        Ok(())
     })
     .unwrap_err();
     assert_eq!(err.kind(), InvalidData);
@@ -1362,7 +1355,73 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     blocks.len()
 }
 
+fn equal_payloads(package: Package) {
+    let mut rig = Rig::new(package, package, Slot::B);
+    let current = rig.power_on().running().unwrap();
+    let dir = Path::new("/dev/shm/equal-fits");
+    fs::create_dir(dir).unwrap();
+    let plan = Plan {
+        packages: [package; 2],
+        approver: &keys().1,
+        list: &rig.dir.join("approved"),
+    };
+    rig.freeze();
+    let before = Flash::scan();
+    let blocks = fit_blocks(&before);
+    let scan = |at, opened| poll(dir, Some(sample(&current)), at, &current, plan, opened);
+    let no_read = || panic!("invalid node reached the open pair");
+    let mut at = Duration::ZERO;
+    let hour = Duration::from_secs(3600);
+    for slot in Slot::ALL {
+        let id = Part::Fit.id(slot);
+        let path = format!("/dev/ubi0_{id}");
+        let other = format!("/dev/ubi0_{}", Part::Fit.id(slot.other()));
+        let aside = "/dev/fit-original";
+        let saved = checkpoint(dir);
+        fs::rename(&path, aside).unwrap();
+        assert_eq!(
+            scan(at, no_read).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        for kind in ["alias", "link", "file"] {
+            match kind {
+                "alias" => fs::hard_link(&other, &path).unwrap(),
+                "link" => std::os::unix::fs::symlink(aside, &path).unwrap(),
+                _ => fs::write(&path, []).unwrap(),
+            }
+            assert_eq!(
+                scan(at, no_read).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(checkpoint(dir), saved);
+        fs::rename(aside, &path).unwrap();
+        let err = poll(dir, Some(sample(&current)), at, &current, plan, || {
+            fs::rename(&path, aside)?;
+            fs::hard_link(&other, &path)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        fs::remove_file(&path).unwrap();
+        fs::rename(aside, &path).unwrap();
+        at += hour;
+        assert!(!scan(at - Duration::from_secs(1), no_read).unwrap());
+        let bad = blocks[&(id, 0)][0].0 + 13;
+        nand::ctl(&format!("mark {bad} 1 127"));
+        let err = poll(dir, Some(sample(&current)), at, &current, plan, || Ok(())).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADMSG));
+        nand::ctl(&format!("mark {bad} 1 0"));
+        at += hour;
+        assert!(!scan(at - Duration::from_secs(1), no_read).unwrap());
+        assert!(poll(dir, Some(sample(&current)), at, &current, plan, || Ok(())).unwrap());
+        at += WEEK;
+    }
+    untouched(&before, "equal-payload checks changed the flash");
+}
+
 fn scrub() -> String {
+    equal_payloads(real("old"));
     let [old, new] = ["old", "new"].map(real);
     assert_ne!(old.identity.system.sha256, new.identity.system.sha256);
     assert_ne!(old.identity.fit_sha256, new.identity.fit_sha256);
@@ -1374,7 +1433,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2 damaged_checkpoints_refused=8 approval_refusals=24 approval_changes=2"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2 damaged_checkpoints_refused=8 approval_refusals=24 approval_changes=2 node_refusals=8 node_changes=2 equal_fit_errors=2"
     )
 }
 

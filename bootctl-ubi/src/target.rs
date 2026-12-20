@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use bootctl::Slot;
 use bootctl::file::{MIN_IO_BYTES, VOLUME_LEB_BYTES, VOLUME_LEBS};
 
 use crate::UbiError;
@@ -38,6 +39,69 @@ fn expect(dir: &Path, name: &str, want: &str) -> Result<(), UbiError> {
         found,
         want: want.to_owned(),
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BootVolume {
+    slot: Slot,
+    major: u32,
+}
+
+impl BootVolume {
+    pub fn new(slot: Slot, major: u32) -> Self {
+        Self { slot, major }
+    }
+
+    fn id(self) -> u32 {
+        7 + u32::from(self.slot.index())
+    }
+
+    fn check_attributes(self, class: &Path) -> Result<(), UbiError> {
+        let volume = class.join(format!("ubi0_{}", self.id()));
+        expect(&volume, "name", &format!("boot_{}", self.slot))?;
+        expect(&volume, "type", "dynamic")?;
+        expect(&volume, "reserved_ebs", "53")?;
+        expect(&volume, "usable_eb_size", &VOLUME_LEB_BYTES.to_string())?;
+        expect(&volume, "data_bytes", &crate::scrub::BOOT_BYTES.to_string())?;
+        expect(&volume, "alignment", "1")?;
+        expect(&volume, "upd_marker", "0")?;
+        expect(&volume, "corrupted", "0")?;
+        expect(&volume, "dev", &format!("{}:{}", self.major, self.id() + 1))
+    }
+
+    fn node(self) -> String {
+        format!("/dev/ubi0_{}", self.id())
+    }
+
+    fn validate(self, meta: fs::Metadata) -> std::io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if !meta.file_type().is_char_device()
+            || meta.rdev() != libc::makedev(self.major, self.id() + 1)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "wrong boot volume node",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check(self) -> std::io::Result<()> {
+        self.check_attributes(Path::new(UBI_CLASS))
+            .map_err(std::io::Error::other)?;
+        self.validate(fs::symlink_metadata(self.node())?)
+    }
+
+    pub fn open(self) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.check()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(self.node())?;
+        self.validate(file.metadata()?)?;
+        Ok(file)
+    }
 }
 
 fn number(text: &str) -> Option<u32> {
@@ -141,6 +205,46 @@ mod tests {
 
     fn look(root: &Path) -> Result<Target, UbiError> {
         identify(&root.join("ubi"), &root.join("mtd"))
+    }
+
+    #[test]
+    fn both_boot_volumes_require_the_exact_slot_geometry_and_health() {
+        let root = tree("boot");
+        let class = root.join("ubi");
+        for (slot, id, label, dev) in [
+            (Slot::A, 7, "boot_a", "245:8"),
+            (Slot::B, 8, "boot_b", "245:9"),
+        ] {
+            let boot = BootVolume::new(slot, 245);
+            let dir = class.join(format!("ubi0_{id}"));
+            fs::create_dir(&dir).unwrap();
+            let fields = [
+                ("name", label, "uboot_a"),
+                ("type", "dynamic", "static"),
+                ("reserved_ebs", "53", "52"),
+                ("usable_eb_size", "258048", "262144"),
+                ("data_bytes", "13676544", "13676543"),
+                ("alignment", "1", "2"),
+                ("upd_marker", "0", "1"),
+                ("corrupted", "0", "1"),
+                ("dev", dev, "245:12"),
+            ];
+            for (field, value, _) in fields {
+                fs::write(dir.join(field), format!("{value}\n")).unwrap();
+            }
+            boot.check_attributes(&class).unwrap();
+            assert!(BootVolume::new(slot, 246).check_attributes(&class).is_err());
+            for (field, value, wrong) in fields {
+                let path = dir.join(field);
+                fs::remove_file(&path).unwrap();
+                assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
+                fs::write(&path, wrong).unwrap();
+                assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
+                fs::write(&path, value).unwrap();
+                boot.check_attributes(&class).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -8,9 +8,17 @@ The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in t
 
 The guest checks damage to the schedule after the reader process dies and again after the first early poll of a new boot. The first file is the 72-byte attempt record. The second is the 80-byte time reference. For each file on each slot, the guest changes one checksum bit and then truncates the file. At the deadline the scheduler must return invalid data, open neither FIT and leave the inode and damaged bytes intact without staging a replacement. Only the test harness restores the saved bytes. The retry and weekly checks must then finish on schedule.
 
-The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, 24 approval refusals, two list changes, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
+The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, 24 approval refusals, two list changes, all equal-payload controls, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
 
 On the HP host both the generated pairs and the [Buildroot pairs used at 92546c7](ota-rounds.md) passed in separate ARM64 QEMU boots. Each run verified 176 block relocations, two uncorrectable reads, two interrupted scans and four time-triggered pair verifications. The checker rejected eight altered reports, the earlier report without damage tests and a failed run. These results cover simulated ECC and temporary schedule storage only.
+
+## Binding the scan to both boot volumes
+
+The maintenance library opens its own read-only descriptors for `boot_a` and `boot_b` on UBI volumes 7 and 8. The callback runs after both opens for observation and fault injection. It cannot supply the data sources. Before this change, an ARM64 control with identical approved payloads passed when the caller supplied two readers of A even though B had an uncorrectable first page. Reading A and B in that same condition returned `EBADMSG`.
+
+The library requires the UBI major number of the reserved cache device and distinct minors 8 and 9. It checks the slot names, dynamic type, geometry, byte capacity, alignment, update marker and corruption flag in sysfs. It checks both paths before checkpointing, opens without following links and verifies each descriptor’s device number. Both descriptors stay open during the read and final checks. The library rechecks the attributes and paths after opening the pair and after reading it. This relies on a trusted device namespace and the existing synthetic-machine guard.
+
+With identical FITs the guest removes each node in turn, substitutes the other slot, substitutes a symbolic link to the right device and substitutes a regular file. All eight cases must leave the schedule unchanged. Replacing either node after opening the pair must prevent a success checkpoint. Marking either first page uncorrectable must fail even with a healthy peer. In each case after opening, the next poll one second before the retry must skip the scan and the hourly retry with healthy nodes must succeed. The guest checks that the flash mappings and volume table stay unchanged throughout these controls.
 
 ## Signed approval of both slots
 

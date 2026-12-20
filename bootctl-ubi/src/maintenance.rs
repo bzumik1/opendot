@@ -13,6 +13,7 @@ use bootctl::{BootInfo, BootReason, BuildIdentity, RunningSystem};
 use sha2::{Digest, Sha256};
 
 use crate::scrub::{BOOT_BYTES, poll_prepared, read_pair};
+use crate::target::BootVolume;
 use crate::{UbiError, UbiStore, current_target};
 
 const EARLIEST: u32 = 1_796_083_200;
@@ -145,13 +146,13 @@ fn verify<R: Read>(readers: [R; 2], fits: [Package; 2]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn poll<R: Read>(
+pub fn poll(
     dir: &Path,
     sample: Option<TimeSample>,
     uptime: Duration,
     running: &RunningSystem,
     plan: Plan<'_>,
-    open: impl FnOnce() -> io::Result<[R; 2]>,
+    opened: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<bool> {
     let now = project_time(sample, running.boot_id(), uptime)?;
     let mut store = UbiStore::open().map_err(|error| match error {
@@ -169,8 +170,16 @@ pub fn poll<R: Read>(
             ));
         }
         let approved = plan.authorize()?;
+        let volumes = Slot::ALL.map(|slot| BootVolume::new(slot, held.target.major));
+        let check = move || volumes.into_iter().try_for_each(BootVolume::check);
+        check()?;
         Ok(move || {
-            verify(open()?, fits)?;
+            let [a, b] = volumes;
+            let files = [a.open()?, b.open()?];
+            check()?;
+            opened()?;
+            verify(files.each_ref(), fits)?;
+            check()?;
             if plan.read_list()? != approved {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

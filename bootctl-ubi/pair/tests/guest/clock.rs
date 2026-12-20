@@ -100,10 +100,7 @@ pub(super) fn run() -> String {
                 fits,
                 || {
                     opened = true;
-                    Ok([
-                        open_volume(Slot::A, Part::Fit, false)?,
-                        open_volume(Slot::B, Part::Fit, false)?,
-                    ])
+                    Ok(())
                 },
             );
             assert_eq!(opened, due, "FIT open at {seconds} s: {result:?}");
