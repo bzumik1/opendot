@@ -1,0 +1,10 @@
+MIXER ok accepted lines=7 unchanged
+MIXER cap refused lines=0 unchanged
+MIXER type refused lines=1 unchanged
+MIXER unsafe refused lines=3 unchanged
+MIXER inactive refused lines=3 unchanged
+MIXER stereo refused lines=4 unchanged
+MIXER missing refused lines=6 unchanged
+MIXER reverse accepted lines=7 unchanged
+MIXER-PASS
+reboot: Power down

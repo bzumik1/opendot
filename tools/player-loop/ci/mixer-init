@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+trap 'echo MIXER-FAIL; busybox poweroff -f' EXIT
+for fs in devtmpfs:/dev proc:/proc sysfs:/sys devpts:/dev/pts; do
+	busybox mkdir -p "${fs#*:}"
+	busybox mount -t "${fs%:*}" none "${fs#*:}"
+done
+exec >/dev/console 2>&1
+busybox grep -qw 'opendot.player_loop=1' /proc/cmdline
+busybox tr '\0' '\n' </proc/device-tree/compatible | busybox grep -Fx linux,dummy-virt
+[ "$(busybox cat /sys/class/sound/card0/id)" = Loopback ]
+busybox mkdir -p /lab/dev/snd /lab/proc/asound /lab/proc/device-tree/sound /lab/sys/class/mtd
+for dev in null watchdog ttyGS0 snd/controlC0; do
+	: >"/lab/dev/$dev"
+done
+for dev in null watchdog; do
+	busybox mount --bind /dev/null "/lab/dev/$dev"
+done
+busybox mount --bind /dev/snd/controlC0 /lab/dev/snd/controlC0
+echo mt-snd-card >/lab/proc/asound/cards
+echo 'virtual mixer' >/lab/proc/version
+for prop in control-max amp-registers; do
+	echo fixture >"/lab/proc/device-tree/sound/opendot,$prop"
+done
+i=0
+for name in brhgptlk_0 reserve_0 brhgptlk_1 reserve_1 brhgptlk_2 reserve_2 brhgptlk_3 ubi0; do
+	m=/lab/sys/class/mtd/mtd$i
+	busybox mkdir "$m"
+	echo "$name" >"$m/name"
+	echo 0x0 >"$m/flags"
+	i=$((i + 1))
+done
+echo 3407872 >/lab/sys/class/mtd/mtd7/offset
+echo '<7>OpenDot limits verified on 2-0038, speaker playback disabled' >/dev/kmsg
+/mixer-test
+for sub in /proc/asound/card0/pcm*/sub*/status; do
+	[ "$(busybox cat "$sub")" = closed ]
+done
+echo MIXER-PASS
+trap - EXIT
+busybox poweroff -f

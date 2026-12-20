@@ -76,7 +76,7 @@ This build omits the proposed `S45audio` startup script. No startup script shoul
 
 The general static helper for later mixer tests, where neither `libasound` nor `amixer` exists: `od-alsactl list`, `get NAME` (prints `min`, `max`, `values`), `put NAME VALUE` (one `SNDRV_CTL_IOCTL_ELEM_WRITE`, no clamping; prints `accepted` or `rejected … <errno>`). It never opens a PCM. `OD_ALSA_CTL` changes the device (default `/dev/snd/controlC0`).
 
-The Session A build uses `-DOD_READ_ONLY`. Its only command is `get NAME` for the five limited controls and the two DL2 routes. It opens only `/dev/snd/controlC0` with `O_RDONLY`. It omits the write and list operations and ignores environment overrides.
+The Session A build uses `-DOD_READ_ONLY`. Its only command is `get NAME` for the five limited controls and the two DL2 routes. It opens only `/dev/snd/controlC0` with `O_RDONLY`. It omits the write and list operations and ignores environment overrides. Before reading a value, the helper requires a readable, active control with one value and the expected range. Both volumes must be integers, including Speaker Volume with a cap of 1. The five switches must be booleans. Linux 6.12.120 `snd_soc_info_volsw` preserves the integer type for names ending in ` Volume`.
 
 ### Tests
 
@@ -139,7 +139,15 @@ Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no she
 
 The watchdog feeder must open the character device and successfully write before the protocol starts. PID 1 checks that the feeder is alive before each mixer read. The separate 900 s timer stops feeding and requests a reset. Successful writes and a live process cannot establish timer expiry on the board. The NAND gate requires exactly eight MTD flag files, the expected partition names in order, every flag equal to `0x0`, the expected offset of `ubi0` on mtd7 and no attached ubi0. It also checks the disabled playback property is absent, the card is listed and the kernel reported successful verification. These conditions are checked before offering reads, after the operator request and after the last read.
 
-`sh tools/test-watchdog-handover.sh audio` extracts the init from a generated overlay using a stand-in for mkimage. It runs in bubblewrap with fake mounts, simulated control reads, shortened timers and pipes in place of serial I/O. It exercises NAND, watchdog, card, command framing and mixer failures. A separate local build using real mkimage produced two byte-identical FITs with SHA-256 `9a164956bc80fc3775eea0ef4f2b0da650e487d9d414ff38498564bf53c50b9b`. The extracted init and ARM64 helper matched the inputs. This is offline evidence only.
+`sh tools/test-watchdog-handover.sh audio` extracts the init from a generated overlay using a stand-in for mkimage. It runs in bubblewrap with fake mounts, simulated control reads, shortened timers and pipes in place of serial I/O. It exercises NAND, watchdog, card, command framing and mixer failures. A separate local build using real mkimage produced two byte-identical FITs with SHA-256 `e6dbaadd07fd5128d80f1ab32f619cbdc23e9f6a4da397d8b42761a30de70d3a`. The extracted init and ARM64 helper matched the inputs. This is offline evidence only.
+
+### ARM64 mixer and serial test
+
+Run `sh tools/player-loop/ci/mixer.sh` after the `aloop` job's sysroot and kernel steps in `.github/workflows/voice-input.yml`, with the same `ALOOP_IMAGE`. The host needs a static AArch64 C toolchain, by default `aarch64-linux-gnu-gcc`. Set `MIXER_STAGE1` to the assembled stage-1 root and `MIXER_OVERLAY` to the extracted overlay directory to run the packaged BusyBox, init and helper instead of the CI builds.
+
+The [guest](../tools/player-loop/ci/mixer-init) boots Linux with snd-aloop and no network. A [fixture](../tools/player-loop/ci/mixer.c) adds ALSA user controls on the virtual card. It starts the unmodified diagnostic init as a child in a separate root, sends `REPORT` and `READ` through a pseudoterminal and checks the answers. ALSA handles the control lookup and read ioctls. The fixture supplies the mount results, board files, kernel verification message and a dummy watchdog. Only the fixture sets up and removes controls.
+
+Both the CI configuration and the extracted FIT above passed all eight scenarios locally. Two valid route combinations returned seven values. A raised digital cap, a boolean speaker volume, Safe Mode off, an inactive ramp, a stereo ramp and a missing route each stopped the session. The fixture subscribed to ALSA control changes and received no events during the sessions. It read back the initial values after each scenario and found every PCM substream closed at the end. The test does not boot the Cannoli kernel, exercise the USB gadget driver or measure the amplifier.
 
 ### Why RAM
 

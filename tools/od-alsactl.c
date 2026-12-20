@@ -127,6 +127,17 @@ static int get(int fd, const char *name)
 
 	if (find(fd, name, &info))
 		return 1;
+#ifdef OD_READ_ONLY
+	int volume = !strcmp(name, "Digital Volume") || !strcmp(name, "Speaker Volume");
+	if (info.type != (volume ? SNDRV_CTL_ELEM_TYPE_INTEGER : SNDRV_CTL_ELEM_TYPE_BOOLEAN) ||
+	    info.count != 1 || !(info.access & SNDRV_CTL_ELEM_ACCESS_READ) ||
+	    (info.access & SNDRV_CTL_ELEM_ACCESS_INACTIVE) ||
+	    info.value.integer.min != 0 ||
+	    info.value.integer.max != (!strcmp(name, "Digital Volume") ? 67 : 1)) {
+		fprintf(stderr, "od-alsactl-ro: unexpected control profile for %s\n", name);
+		return 1;
+	}
+#endif
 	memset(&value, 0, sizeof(value));
 	value.id = info.id;
 	if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) < 0) {
