@@ -279,6 +279,7 @@ Release flow (taken from WallView, below): CI builds the unsigned FIT and the sy
 - Record the fingerprint here when the first release key is made. Release key fingerprints: none yet.
 - No release key on GitHub, in CI or in any Echo backup. Every agent writes to GitHub as `bzumik1`, so a repository secret would protect nothing against an agent session.
 - The key is used only for `sign-fit.sh`. Its decrypted copy lives only in memory while `mkimage` signs (section 3.2).
+- Handling of this key over its lifetime (custody, backups, loss, suspected compromise, replacement) appears only as a [proposal](fit-key-lifecycle.md). It adopts no policy, and release evidence item [6](release-readiness.md#6-fit-required-conf-and-private-key-handling) stays open.
 
 ## 5. Deployment is out of scope
 

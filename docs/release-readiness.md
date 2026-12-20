@@ -69,7 +69,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 ### 6. FIT required `conf` and private key handling
 
 - **Evidence.** Offline only: the build, signing tool and tests with throwaway keys ([verified, and not](fit-signatures.md#6-verified-and-not)). No Echo has run a signed U-Boot or FIT. The register lists no release key fingerprint ([keys](fit-signatures.md#4-keys)).
-- **Missing.** A signed chain on hardware, including the case where neither slot verifies. A real release key with custody evidence. A reviewed design for loss, compromise and rotation ([deployment is out of scope](fit-signatures.md#5-deployment-is-out-of-scope)).
+- **Missing.** A signed chain on hardware, including the case where neither slot verifies. A real release key with custody evidence. A reviewed design for loss, compromise and rotation ([deployment is out of scope](fit-signatures.md#5-deployment-is-out-of-scope)). The [proposed key lifecycle](fit-key-lifecycle.md) is a proposal only: it records no evidence and closes nothing here.
 
 ### 7. Home Assistant OTA: inactive-slot confirmation and rollback
 
