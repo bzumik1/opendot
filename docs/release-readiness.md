@@ -19,8 +19,9 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 ## Open results that affect several items
 
 - **ALSA suite, 4 of 10.** The 27-case agent suite passed four of ten runs on the shared diagnostic kernel. Six failed with `Xrun` (five times) or `Clock(StaleStatus)` (once). No cause is identified ([record](voice-input.md#repeated-runs-on-the-shared-diagnostic-kernel), [mixer note](player-loop.md#shared-diagnostic-kernel)). The runs were simulated. A single pass is not evidence of stability.
+- **ALSA 28-case suite, one pass, separate from the 4 of 10.** The 27-case count stays historical. After the timed ring cases of `a3a1a2e` made it 28 cases, one run stopped at `ul9_timed_ring_failure` with `Xrun` after 21 passing cases. After the ring-setup delay was moved, a single 28-case run passed ([record](voice-input.md#optional-ul9-ring-worker)). It is not added to the 4 of 10 and makes no claim of stability: one-case boots passed with the delay in either place, so the pass does not show that the `Xrun` is cured. Simulated only.
 - **GATT result unresolved.** One of 42 enabled mock-readiness runs failed after `IMPROV-BTVIRT`, and its log is unavailable. One of three earlier prototype runs received `PROVISIONED` without `RESULT`. The cause of both remains open ([Improv BLE](improv-ble.md#linux-advertising)). The shipping image does not include the service, and the combined build has not booted on the bench.
-- **Receiver diagnostic, separate from the counts above.** On 20 December 2026 a patched receiver in the two-controller probe ran a loop that stopped at its first miss. The first 11 trials received both final notifications. Trial 12 received `PROVISIONED` and then no `RESULT`: the receiver read `EAGAIN` 132 times up to about 300 ms and got no late data. The 12 trials ran on mixed source snapshots, and stopping at the first miss means no rate can be estimated. The cause is not determined ([details](improv-ble.md#linux-advertising)). Simulated only, and these trials are not added to the 1 of 42 or 1 of 3 counts.
+- **Receiver diagnostic, separate from the counts above.** On 20 December 2026 a patched receiver in the two-controller probe ran a loop that stopped at its first miss. The first 11 trials received both final notifications. Trial 12 received `PROVISIONED` and then no `RESULT`: the receiver read `EAGAIN` 132 times up to about 300 ms and got no late data. The 12 trials ran on mixed source snapshots, and stopping at the first miss means no rate can be estimated. The cause is not determined ([details](improv-ble.md#linux-advertising)). Simulated only, and these trials are not added to the 1 of 42 or 1 of 3 counts. Thirty paired runs with and without an experimental 200 ms hold saw no miss in either arm and show no reduction in loss ([details](improv-ble.md#linux-advertising)).
 - **No bench USB.** See above. [Audio Session A](audio.md#ram-only-checks-on-the-usb-bench-unit-no-pcm-no-nand-write) and the [peripheral measurements](peripherals.md#measurements-still-needed) assume a USB way back.
 
 ## Checklist
@@ -70,7 +71,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 7. Home Assistant OTA: inactive-slot confirmation and rollback
 
-- **Evidence.** Simulated: the controller [requires `--simulation`](ota-home-assistant.md) and cannot install on an Echo. Home Assistant Core drove synthetic NAND in QEMU ([ota-rounds.md](ota-rounds.md#home-assistant-controlling-the-ubi-guest)). At `f2e31cb`, Core also observed two interrupted confirmation trials with placeholder boot identities ([item 1](#1-remote-trial-confirmation-no-loops-on-router-loss)). That run observes a commit. It does not install or roll back a real image.
+- **Evidence.** Simulated: the controller [requires `--simulation`](ota-home-assistant.md) and cannot install on an Echo. Home Assistant Core drove synthetic NAND in QEMU ([ota-rounds.md](ota-rounds.md#home-assistant-controlling-the-ubi-guest)). At `f2e31cb`, Core also observed two interrupted confirmation trials with placeholder boot identities ([item 1](#1-remote-trial-confirmation-no-loops-on-router-loss)). That run observes a commit. It does not install or roll back a real image. In the [UL9 ring profile](ota-rounds.md#alternative-profile-with-the-ul9-ring) at `f2e31cb`, Core 2026.12.2 with only loopback was also linked to the ARM64 QEMU guest over its serial line and passed 843 checks, with 50 installs and 25 rollbacks ending at record sequence 177. It used synthetic NAND and temporary lab keys, executed no FIT and made no physical power cut.
 - **Missing.** An update into the inactive slot of a real unit, confirmed and rolled back from Home Assistant. U-Boot's FIT hash property is merged but not deployed on any device, so no real trial can be confirmed ([limitations](ota-home-assistant.md#remaining-limitations)).
 
 ### 8. Safe U-Boot updates
@@ -105,7 +106,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 14. On-device wake word, Assist, TTS and media
 
-- **Evidence.** Simulated: generated frames, a software output and virtual loopback ([voice satellite](voice-satellite.md#limits), [voice input](voice-input.md), [player loop](player-loop.md), [announcements](announcements.md)). No test opens an Echo microphone or speaker. The ALSA 4 of 10 result above applies.
+- **Evidence.** Simulated: generated frames, a software output and virtual loopback ([voice satellite](voice-satellite.md#limits), [voice input](voice-input.md), [player loop](player-loop.md), [announcements](announcements.md)). No test opens an Echo microphone or speaker. The ALSA 4 of 10 result and the separate 28-case pass above apply. On stock Core 2026.12.2 a lost stop during mute let intent processing start on partial synthetic speech ([stock and patched Core runs](voice-satellite.md#mute-when-the-cancellation-cannot-reach-core)). That shows a risk with synthetic PCM and a fixed-sentence recognizer. Whether a real action would follow is unproven.
 - **Missing.** Live microphone, wake, Assist round trip, spoken answer and media on a device with acoustic evidence, and a cause or fix for the intermittent `Xrun`. The microphone input refuses startup pending mute evidence.
 
 ### 15. LEDs, mute, volume and reconnect
@@ -120,17 +121,18 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 17. 200 interrupted commits with no unbootable result
 
-- **Evidence.** Physical: none. Simulated cuts [count toward none of the 200](bootctl.md#simulation-is-not-a-power-cut-test), including the [resets during signed commits](ota-rounds.md#resets-during-signed-commits) and the writer that the `f2e31cb` health guest kills between the two record copies.
+- **Evidence.** Physical: none. Simulated cuts [count toward none of the 200](bootctl.md#simulation-is-not-a-power-cut-test), including the [resets during signed commits](ota-rounds.md#resets-during-signed-commits) and the writer that the `f2e31cb` health guest kills between the two record copies. The [UL9 ring profile](ota-rounds.md#alternative-profile-with-the-ul9-ring) at `f2e31cb` added 12 guest resets during installs and 16 during commits. They are emulated, executed no FIT, and made no physical cut.
 - **Missing.** 200 physical power cuts during commit with zero unbootable outcomes. On hold without recovery.
 
 ### 18. 50 alternating updates with Home Assistant rollback
 
-- **Evidence.** Simulated: 50 installs and 25 rollbacks on each simulated path ([fifty uploads](ota-rounds.md#fifty-changing-uploads-from-home-assistant)). These [do not count toward the hardware tests](ota-home-assistant.md#results).
+- **Evidence.** Simulated: 50 installs and 25 rollbacks on each simulated path ([fifty uploads](ota-rounds.md#fifty-changing-uploads-from-home-assistant)). These [do not count toward the hardware tests](ota-home-assistant.md#results). The [UL9 ring profile](ota-rounds.md#alternative-profile-with-the-ul9-ring) repeated 50 installs and 25 rollbacks at `f2e31cb` on three separate paths: Core 2026.12.2 with a file-backed simulated device (177 checks), the ARM64 guest alone on synthetic NAND (record sequence 177), and Core linked to that guest over its serial line, also on synthetic NAND (843 checks, sequence 177). Only the linked path had Core drive the guest. All three use temporary lab keys, execute no FIT, and make no physical cut.
 - **Missing.** 50 alternating updates with rollback from Home Assistant on hardware.
 
 ### 19. Weekly read-disturb scrub
 
 - **Evidence.** Simulated: the [ARM64 lab](weekly-boot-reads.md) on synthetic NAND. The shipped read-only image cannot relocate weak blocks, and no service is enabled on an Echo. Physical, passive: [sysfs storage counters](recovery-limits.md#current-bench-access) only.
+  - **Simulated at `f2e31cb`: UL9 ring profile.** The larger FITs moved 90 blocks per slot selection, 90 + 90 in the run. `check-weekly.sh --ul9-ring` accepted this saved serial log. The original checker, which expects 88 blocks, rejected it, so the option is required for these images. The separate write and reset runs ended after 24 and 4 guest resets ([checker usage](weekly-boot-reads.md)). `check-weekly-write.sh` and `check-weekly-reset.sh` each accepted its own log, and `check-weekly.sh` was not run on those two logs. The checkers validate saved logs and are not a CI pass. Synthetic NAND, no FIT executed, no physical cut.
 - **Missing.** The service on a unit, a trustworthy time source across boots, and evidence that the scan relocates weak blocks on real NAND.
 
 ### 20. Migration of two TECHO5 units
