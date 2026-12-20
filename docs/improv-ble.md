@@ -41,8 +41,8 @@ Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [sessi
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
 2. Acquire the [recovery lock](wifi-recovery.md) before changing any network. Keep it through persistence or restoration.
-3. Through `wpa_cli` on `/run/wpa_supplicant`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
-4. On failure: `remove_network` the new entry, `enable_network all` and `reassociate`, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
+3. Through private datagrams to `/run/wpa_supplicant/wlan0`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
+4. On failure: `remove_network` the new entry, restore the previous selection and enabled profiles and request reassociation if any were enabled, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
 5. On success: write the new network block into OpenDot's persistent Wi-Fi settings (write `.new`, `fsync`, rename, keep the old file as `.prev`), release the hold, state `PROVISIONED` (0x04), and answer the RPC with an empty URL list (or a URL to a status page once there is one). The agent needs no restart: it listens on the wildcard address and its mDNS follows the new address (when it has a key).
 
 ## What Home Assistant does
@@ -55,7 +55,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 |---|---|
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
 | `opendot-improv` (new service) | started by the input service with the window length; runs the BLE peripheral and the Improv GATT service (state `…8001`, error `…8002`, RPC command `…8003`, RPC result `…8004`, capabilities `…8005` under the service UUID above), and the service-data advertisement; exits when the window closes |
-| `opendot-wifi-try` (credentials on a private pipe, never in argv) | the attempt of steps 2–5; exit 0 connected and persisted, 3 unable to connect with the old network restored, 1 any other error; never prints the passphrase |
+| [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. Durable storage remains planned. |
 | Persistent Wi-Fi settings | a file OpenDot owns, read by stage 1 before TECHO5's (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
 | Agent | unchanged: the Wi-Fi handover is invisible to it apart from the address change, which it already follows |
 
@@ -74,13 +74,13 @@ The [GATT connection](../peripherals/src/improv/gatt.rs) owns the only mutable b
 
 The legacy advertisement uses all 31 bytes for flags, the complete 128-bit service UUID and six bytes of Improv service data under UUID 0x4677. The scan response carries the complete local name. Capabilities are zero. The initial ATT MTU is 23 bytes and the local maximum is 247 bytes. The Wi-Fi characteristic accepts a write request or consecutive prepare writes from offset zero followed by execute. A complete command is at most 100 bytes. The prepare response echoes its data to the same peer as required by ATT. Treat both inbound and outbound buffers as sensitive and keep them out of logs. Cancellation, authorization expiry and disconnect discard queued bytes. The session owns no credentials after the synchronous start callback returns.
 
-Run `cargo test --locked -p opendot-peripherals --lib --test improv --test gatt` to exercise these paths with synthetic PDUs. The Linux socket adapter and radio guard below need a worker for Wi-Fi trials.
+Run `cargo test --locked -p opendot-peripherals --lib --test improv --test gatt` to exercise these paths with synthetic PDUs. Linux Wi-Fi trials run on a worker thread.
 
 ## Linux ATT listener
 
 [Server](../peripherals/src/improv/linux.rs) binds a nonblocking Linux L2CAP sequenced-packet listener on fixed ATT CID 4 only for an open session. Supply the selected controller’s public address in Linux byte order. The service owner must apply the advertising state returned by the server, remove the advertisement when that state disappears and restore the previous controller settings on every exit. The listener is dropped on accepting a peer. A fresh window is required after disconnection.
 
-Call `step` with a monotonic clock, process input loss before network work and keep stepping while idle. Each step reads at most one packet. The receive buffer has an extra byte so an oversized packet cannot become a valid truncated request. A socket error, short send or stalled writer ends the session. A pending trial must restore the previous network on drop unless persistence succeeded. Its start and readiness operations must be nonblocking. The adapter checks for a hangup again after readiness and checks the attempt deadline immediately before beginning persistence. Once the worker starts the durable commit, expiry or a lost notification cannot undo that commit. The controller must verify the resulting network independently if it misses the reply.
+Call `step` with a monotonic clock, process input loss before network work and keep stepping while idle. Each step reads at most one packet. The receive buffer has an extra byte so an oversized packet cannot become a valid truncated request. A socket error, short send or stalled writer ends the session. A pending trial must restore the previous network on drop unless persistence succeeded. The worker handles association and DHCP. The final readiness check repeats STATUS with 200 ms timeouts for send and receive. Cancellation joins the worker and waits for cleanup. The adapter checks for a hangup again after readiness and checks the attempt deadline immediately before beginning persistence. Once the worker starts the durable commit, expiry or a lost notification cannot undo that commit. The controller must verify the resulting network independently if it misses the reply.
 
 The socket tests use Linux `AF_UNIX` sequenced-packet pairs and a simulated trial. They cover packet boundaries, disconnection during readiness, input loss, expiry and storage failure. They do not measure controller behavior or write Wi-Fi settings. No installed program starts the listener.
 
@@ -103,3 +103,9 @@ The [lease guard](../peripherals/src/improv/lease.rs) holds the same nonblocking
 Call `renew` once with the temporary network ID and a fresh supplicant status. Keep polling `ready` with new statuses. On the first later centisecond it sends SIGUSR1 through the pidfd. The delay keeps a fast reply distinguishable from an earlier script started in the same tick. This uses the Linux ARM64 proc clock of 100 ticks per second. A positive result requires a script started after the association check, the same running client, the selected network in COMPLETED state, the matching address and an up default gateway route on wlan0. This does not establish that the gateway answers or that Home Assistant is reachable.
 
 The isolated ARM64 guest signals a stand-in DHCP client and executes the real hook via a stand-in default script. It checks PID ownership, address, deconfiguration and refusal without a route. Unit tests cover matching and stale receipts with synthetic routes. No network is configured in these tests.
+
+## Isolated profile restoration
+
+Run `ALOOP_IMAGE=<lab-image> sh tools/improv-probe/wpa.sh <wpa_supplicant-2.11.tar.gz>` on Linux with the image built from `bootctl-ubi/lab/ci.Dockerfile`. The script verifies the archive and builds the none driver. In a separate network namespace with loopback only, three trials select a temporary profile and drop it. The fixture checks the enabled and disabled profiles, unchanged configuration and socket cleanup. It cannot exercise wireless association or DHCP.
+
+The worker expects exclusive control and at most 16 original profiles. It requests RECONFIGURE if normal restoration fails. A failed reload or abrupt process death can leave a temporary selection active. Recovery across process restarts and a durable settings writer are still required before installation.

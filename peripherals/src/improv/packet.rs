@@ -21,6 +21,10 @@ pub(super) fn parse(data: &[u8]) -> Result<Settings<'_>, Error> {
     if !rest.is_empty() {
         return Err(Error::InvalidPacket);
     }
+    checked(ssid, passphrase)
+}
+
+pub(super) fn checked<'a>(ssid: &'a [u8], passphrase: &'a [u8]) -> Result<Settings<'a>, Error> {
     validate_text(ssid, SSID_LENGTH)?;
     validate_text(passphrase, PASSPHRASE_LENGTH)?;
     Ok(Settings { ssid, passphrase })

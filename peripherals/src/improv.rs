@@ -11,6 +11,10 @@ mod mgmt;
 mod packet;
 #[cfg(target_os = "linux")]
 pub mod radio;
+#[cfg(target_os = "linux")]
+pub mod wifi;
+#[cfg(target_os = "linux")]
+mod wpa;
 
 use crate::input::{Action, Button, Event};
 pub use packet::Settings;

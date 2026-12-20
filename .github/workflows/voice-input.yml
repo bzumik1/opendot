@@ -269,6 +269,10 @@ jobs:
         run: tools/amp-probe/run.sh target/linux.tar.xz
       - name: Test amplifier shutdown, LED writes, Mute observations, evdev loss and IIO errors on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
+      - name: Restore Wi-Fi profiles with an isolated supplicant
+        run: |
+          curl --fail --location --retry 3 --proto '=https' -o target/wpa.tar.gz https://sources.buildroot.net/wpa_supplicant/wpa_supplicant-2.11.tar.gz
+          sh tools/improv-probe/wpa.sh target/wpa.tar.gz
       - name: Bind and close the Improv ATT listener without a radio
         run: sh tools/improv-probe/run.sh
       - name: Read the Session A mixer over a virtual serial port
