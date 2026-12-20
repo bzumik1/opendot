@@ -89,6 +89,12 @@ jobs:
           grep -E '^LAB .* ok ' "$work/base.log" "$work/points.log" "$work/rounds.log"
           python3 -I tools/compare-ota-rounds.py target/ci-fixture/approvals/second "$work/root-pair/inputs" target/home-assistant.log "$work/rounds.log"
 
+      - name: Reset during signed trial commits on both slots
+        if: matrix.mode == 'real-rounds'
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=commit-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh commitreset
+          grep '^LAB commitreset' out/ubi-lab-net/commit-reset.log
+
       - name: Check weekly FIT reads, ECC relocation and time across restarts
         if: matrix.mode == 'real-rounds'
         env:

@@ -95,8 +95,10 @@ fn wanted() -> Option<Vec<String>> {
     let mut selected = Vec::new();
     for name in list.split(',') {
         assert!(
-            matches!(name, "reset" | "weeklyreset" | "weeklywrite")
-                || groups::GROUPS.iter().any(|(group, _)| *group == name),
+            matches!(
+                name,
+                "reset" | "weeklyreset" | "weeklywrite" | "commitreset"
+            ) || groups::GROUPS.iter().any(|(group, _)| *group == name),
             "unknown group {name:?}"
         );
         assert!(
@@ -115,10 +117,12 @@ fn run() {
     if let Some(selected) = &only
         && selected
             .iter()
-            .any(|name| matches!(name.as_str(), "weeklyreset" | "weeklywrite"))
+            .any(|name| matches!(name.as_str(), "weeklyreset" | "weeklywrite" | "commitreset"))
     {
         assert_eq!(selected.len(), 1);
-        if selected[0] == "weeklywrite" {
+        if selected[0] == "commitreset" {
+            lab::commit_reset();
+        } else if selected[0] == "weeklywrite" {
             groups::weekly_write();
         } else {
             groups::weekly_reset();

@@ -1,3 +1,7 @@
+#[path = "commit_reset.rs"]
+mod commit_reset;
+pub use commit_reset::commit_reset;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -262,7 +266,10 @@ impl Rig {
         let mut rig = Rig::opened(active, old, target, dir);
         let dir = &rig.dir;
         fs::create_dir(dir).unwrap();
-        fs::write(dir.join("device.key"), "5a".repeat(32)).unwrap();
+        let seed = [0x5a; 32];
+        let device = bootctl::confirm::SigningKey::from_bytes(&seed).verifying_key();
+        fs::write(dir.join("device.key"), hex(&seed)).unwrap();
+        fs::write(dir.join("device.pub"), hex(&device.to_bytes())).unwrap();
         let key = controller_key().verifying_key();
         fs::write(dir.join("controller.pub"), hex(&key.to_bytes())).unwrap();
         fs::write(dir.join("approver.pub"), hex(&keys().1.to_bytes())).unwrap();
@@ -572,6 +579,17 @@ pub fn running(dev: &Device) -> Slot {
 }
 
 pub fn trial(rig: &Rig, dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
+    trial_with(rig, dev, slot, seq, package, || {});
+}
+
+fn trial_with(
+    rig: &Rig,
+    dev: &mut Device,
+    slot: Slot,
+    seq: u32,
+    package: &Package,
+    before_commit: impl FnOnce(),
+) {
     let device = unhex(&fs::read_to_string(rig.dir.join("device.pub")).unwrap()).unwrap();
     let ledger = rig.dir.join("ledger");
     let open = || Controller::new(controller_key(), Ledger::open(&ledger).unwrap());
@@ -607,6 +625,7 @@ pub fn trial(rig: &Rig, dev: &mut Device, slot: Slot, seq: u32, package: &Packag
     let Reply::Confirm(answer) = ask(&mut control, dev) else {
         panic!("trial not confirmed")
     };
+    before_commit();
     dev.confirm(&answer).unwrap();
     assert_eq!(
         control.ledger().attempts()[before].outcome,

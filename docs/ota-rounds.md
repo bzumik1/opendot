@@ -10,7 +10,7 @@ Code at `bee1e71` exercises the same two releases through two paths. The Home As
 | --- | --- |
 | `all` | Home Assistant Core with two simulated devices, late fallback, shared blocking, trial failures, outages, service restarts and repeated updates |
 | `real` | Full-size transfers through Home Assistant, damaged running files, signed approval changes, process kills, damaged transfers and lost confirmations |
-| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, interrupted commits, manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
+| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, [16 resets during signed commits](#resets-during-signed-commits), manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
 
 The mode names predate CI. **Both full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
 
@@ -39,6 +39,14 @@ The current guest uses the [version 2 statement](bootctl.md#remote-confirmation)
 After an orderly simulated reboot the boot ID must change, the boot reason must be normal and the record must have advanced once. The guest reopens the ledger again, checks for one new committed order and asks the running device for another statement. The controller and simulator exchange messages in process. The ledger survives these simulated restarts within the same kernel boot. The test makes no claim about persistence across loss of guest power.
 
 The comparison requires the controller result for every trial in order, including the install immediately before each rollback. Each line identifies the slot, the sequence ordered before the trial and the previous number of ledger entries. Earlier guest logs containing only round endpoints cannot pass this comparison.
+
+## Resets during signed commits
+
+After building the pair guest with both releases, run `LAB_LOG=commit-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh commitreset` with a fresh log name. The guest orders a trial before booting the candidate. Once the controller signs the confirmation, the synthetic NAND driver resets the ARM64 guest during the first or second record write. Each target slot exercises four page states per write (`none`, `part`, `parity`, `full`). State outside NAND preserves the open order and reference data across guest resets to model a separate controller.
+
+After each reset the guest checks the kernel boot ID, both raw copies, both pairs of payloads and the C boot selector before repair. An incomplete first write leaves the old slot selected. A complete first write or any interruption of the second write selects the new slot. After repair both copies must agree. The controller checks a signed statement twice, once after recovery and again after UBI reattachment and another simulated boot. The host checks all 16 cases in order, including ten committed orders and six failed orders with the old slot running.
+
+This exercises Linux UBI and the selection code. The guest never executes the selected FIT. The saved order does not test the durability of a controller filesystem. Guest resets do not count towards physical power cuts.
 
 ## Record rechecks on 20 December 2026
 
