@@ -172,7 +172,7 @@ fn interrupt(link: &mut health::Watched) {
     );
 }
 
-fn start_observer(samples: u8) -> (std::process::Child, String, String) {
+fn start_observer(samples: u8, cannoli: bool) -> (std::process::Child, String, String) {
     use bootctl::identity::hex;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -187,7 +187,13 @@ fn start_observer(samples: u8) -> (std::process::Child, String, String) {
         .unwrap();
     file.write_all(&device.to_bytes()).unwrap();
     drop(file);
-    let mut command = Command::new("/observe");
+    let mut command = if cannoli {
+        let mut cmd = Command::new("/observe-cannoli");
+        cmd.arg("--cannoli-read-only");
+        cmd
+    } else {
+        Command::new("/observe")
+    };
     command.arg(path);
     if samples > 1 {
         command.arg("--samples").arg(samples.to_string());
@@ -205,8 +211,13 @@ fn start_observer(samples: u8) -> (std::process::Child, String, String) {
     )
 }
 
-fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
-    let (mut server, device, port) = start_observer(1);
+fn query_boot(cannoli: bool) -> (std::process::ExitStatus, std::process::Output) {
+    ask_observer(start_observer(1, cannoli))
+}
+
+fn ask_observer(
+    (mut server, device, port): (std::process::Child, String, String),
+) -> (std::process::ExitStatus, std::process::Output) {
     let output = std::process::Command::new("/controller")
         .args(["observe-boot", &device, &port])
         .output()
@@ -215,7 +226,7 @@ fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
 }
 
 fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str) {
-    let (status, output) = query_boot();
+    let (status, output) = query_boot(false);
     assert!(
         output.status.success(),
         "{}",
@@ -312,6 +323,94 @@ fn observe_boot(
 
 #[test]
 #[ignore = "requires the isolated ARM64 health guest"]
+fn read_only_observer() {
+    use std::process::Command;
+    require_synthetic_guest();
+    let running = bootctl::RunningSystem::read().unwrap();
+    let initial = selection::initial(&running);
+    let mut store = prepare(&initial);
+    store.close();
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
+    assert_eq!(
+        unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    let fixture = "/run/cannoli-compatible";
+    fs::write(fixture, b"amazon,cannoli\0mediatek,mt8519\0").unwrap();
+    assert!(
+        Command::new("/bin/mount")
+            .args([
+                "-o",
+                "bind",
+                fixture,
+                "/sys/firmware/devicetree/base/compatible"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let refused = Command::new("/observe-cannoli")
+        .args(["--cannoli-read-only", "/run/absent-seed"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(reason.contains("/sys/class/mtd/mtd7/flags"), "{reason}");
+    nand::detach();
+    nand::ctl("reg ubi0 2027 1");
+    nand::attach();
+    nand::settle();
+    nand::ctl("logreset");
+    assert_eq!(
+        fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap(),
+        "1\n"
+    );
+    assert!(matches!(
+        bootctl_ubi::UbiStore::open(),
+        Err(bootctl_ubi::UbiError::NotTheLab)
+    ));
+    let (status, output) = query_boot(true);
+    assert!(
+        status.success() && output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    check_sample(&json, &running, "other-slot", "2");
+    assert!(json.contains(&format!(r#""slot":"{}""#, running.boot().slot)));
+    assert!(raw_copies() == [initial.clone(), initial]);
+    assert_flash_changes(0);
+    let pending = start_observer(1, true);
+    nand::detach();
+    nand::ctl("reg ubi0 2027 0");
+    nand::attach();
+    nand::settle();
+    nand::ctl("logreset");
+    let (status, output) = ask_observer(pending);
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UnexpectedEof"));
+    assert_flash_changes(0);
+    nand::detach();
+    fs::remove_file(fixture).unwrap();
+    println!(
+        "\nLAB controller cannoli slot={} writable=refused signed=yes changed=refused writes=0",
+        running.boot().slot
+    );
+}
+
+#[test]
+#[ignore = "requires the isolated ARM64 health guest"]
 fn observation_ecc() {
     require_synthetic_guest();
     let running = bootctl::RunningSystem::read().unwrap();
@@ -324,7 +423,7 @@ fn observation_ecc() {
         let peb = nand::peb_of(copy);
         let other = nand::peb_of(1 - copy);
         nand::ctl(&format!("mark {} 1 127", peb + 13));
-        let (status, output) = query_boot();
+        let (status, output) = query_boot(false);
         assert_eq!(status.code(), Some(1));
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
@@ -391,7 +490,7 @@ fn interrupted_trial() {
     } else {
         2
     };
-    let (mut observer, device, port) = start_observer(samples);
+    let (mut observer, device, port) = start_observer(samples, false);
     let relay = bridge.then(|| port.parse::<u16>().unwrap());
     let mut adapter = std::process::Command::new("/controller")
         .args(["serve-boot", READ_SOCKET, &device, &port])

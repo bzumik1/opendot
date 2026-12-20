@@ -133,17 +133,21 @@ fn number(text: &str) -> Option<u32> {
 
 pub fn identify(ubi_class: &Path, mtd_class: &Path) -> Result<Target, UbiError> {
     let device = ubi_class.join("ubi0");
-    let volume = ubi_class.join("ubi0_11");
     let mtd_num = attribute(&device, "mtd_num")?;
     let Some(mtd_num) = number(&mtd_num) else {
         return Err(UbiError::Unclear(device.join("mtd_num")));
     };
-    let mtd = mtd_class.join(format!("mtd{mtd_num}"));
-    expect(&mtd, "name", "ubi0")?;
-    expect(&mtd, "type", "nand")?;
-    expect(&mtd, "size", &(PEBS * PEB_BYTES).to_string())?;
-    expect(&mtd, "erasesize", &PEB_BYTES.to_string())?;
-    expect(&mtd, "writesize", &MIN_IO_BYTES.to_string())?;
+    identify_partition(ubi_class, &mtd_class.join(format!("mtd{mtd_num}")))
+}
+
+fn identify_partition(ubi_class: &Path, mtd: &Path) -> Result<Target, UbiError> {
+    let device = ubi_class.join("ubi0");
+    let volume = ubi_class.join("ubi0_11");
+    expect(mtd, "name", "ubi0")?;
+    expect(mtd, "type", "nand")?;
+    expect(mtd, "size", &(PEBS * PEB_BYTES).to_string())?;
+    expect(mtd, "erasesize", &PEB_BYTES.to_string())?;
+    expect(mtd, "writesize", &MIN_IO_BYTES.to_string())?;
 
     let leb = VOLUME_LEB_BYTES.to_string();
     expect(&device, "eraseblock_size", &leb)?;
@@ -186,6 +190,33 @@ pub fn identify(ubi_class: &Path, mtd_class: &Path) -> Result<Target, UbiError> 
     })
 }
 
+#[cfg(feature = "cannoli-read-only")]
+pub(super) fn cannoli(compatible: &Path, ubi: &Path, mtd: &Path) -> Result<Target, UbiError> {
+    let board = fs::read(compatible).map_err(|error| UbiError::Unreadable {
+        path: compatible.to_owned(),
+        error,
+    })?;
+    if board != b"amazon,cannoli\0mediatek,mt8519\0" {
+        return Err(UbiError::Unclear(compatible.to_owned()));
+    }
+    let device = ubi.join("ubi0");
+    expect(&device, "mtd_num", "7")?;
+    let partition = mtd.join("mtd7");
+    expect(&partition, "offset", &0x0034_0000_u32.to_string())?;
+    expect(&partition, "flags", "0x0")?;
+    expect(&device, "ro_mode", "1")?;
+    let target = identify_partition(ubi, &partition)?;
+    if !target.read_only || target.major == 0 {
+        return Err(UbiError::Unclear(device));
+    }
+    expect(&device, "dev", &format!("{}:0", target.major))?;
+    expect(&ubi.join("ubi0_11"), "dev", &format!("{}:12", target.major))?;
+    Ok(target)
+}
+
+#[cfg(all(test, feature = "cannoli-read-only"))]
+mod cannoli_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,7 +245,7 @@ mod tests {
         ("ubi/ubi0_10/name", "system_b"),
     ];
 
-    fn tree(name: &str) -> PathBuf {
+    pub(super) fn tree(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("bootctl-ubi-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for (path, value) in GOOD {

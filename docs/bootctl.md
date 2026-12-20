@@ -235,6 +235,28 @@ The guest checks both slots before interruption, with a split record and after r
 
 The health guest injects both kinds of ECC fault on each record copy while running each slot. An uncorrectable read must yield no JSON, a failed observer and a failed controller. A second read independently checks for `EBADMSG`. With correctable bitflips the observer must return the expected signed sequence, only the affected physical block may move, and both records must remain byte-identical across UBI detach and reattach. The two relocations per slot are logged as `scrubs=2` alongside `record_changes=0`. These synthetic tests do not count as hardware trials.
 
+### Optional read-only Cannoli observer
+
+The default observer still requires the synthetic NAND guest. A separate opt-in build can read the A/B records on the read-only OpenDot Cannoli layout. Nothing installs or starts it in the image. From the repository root, build into a separate directory to keep the default artifact.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target/cannoli-observer" cargo build --locked --release --manifest-path bootctl-ubi/Cargo.toml --target aarch64-unknown-linux-musl --features cannoli-read-only --bin opendot-boot-observe
+```
+
+Only `opendot-boot-observe --cannoli-read-only SEED_FILE` selects this path. It accepts a single request on IPv4 loopback. The ordinary invocation still uses the guest path even with the feature enabled. The Cannoli option cannot be combined with `--samples`. The client, signed challenge and seed requirements are the same as for [read-only boot observation](#read-only-boot-observation).
+
+Before opening the seed or listening, the observer requires a valid OpenDot U-Boot handoff with stage 1 identity and the exact two compatible strings from the Cannoli device tree in order, UBI device 0 attached to MTD 7, and the partition name, offset and geometry from the board layout. MTD flags must be exactly `0x0` and UBI must report `ro_mode=1`. This is stricter than the stage 1 test of the writable bit alone. A differently flagged kernel needs a fresh review. The cache must be healthy dynamic volume 11 with 20 eraseblocks of 258048 usable bytes. Its device number must use the same nonzero major as UBI 0 and minor 12.
+
+The observer checks the target again after the query, immediately after opening the character device and after reading both record copies twice. A changed target, short read, read error or inconsistent repeat prevents a signed response. Two stable but divergent records still report an undecided standing. The observer never attaches UBI, requests a writable descriptor, confirms a trial or changes a record. The writer continues to require the synthetic guest.
+
+This assumes trusted kernel interfaces, device nodes and running identity. The layout identifies a board family. A separately enrolled key and independently pinned public key are necessary to identify one device. The checks cannot detect a change that is undone between samples. A stock-loader boot lacks the required U-Boot handoff. This observer is outside the no-USB migration procedure.
+
+Host tests exercise the board match, the 22 required sysfs attributes and partial, failed or changing reads. In the ARM64 health guest the default build rejects the option and the enabled build rejects QEMU before listening. A separate test checks the synthetic guest identity, then isolates its mount namespace and supplies only the board compatibility property from a fixture. The rest of the storage checks use the guest kernel's actual sysfs attributes, UBI implementation and character device. The guest prepares the two records on synthetic NAND before the read-only test.
+
+For each slot, the enabled observer must refuse the writable partition, then sign one observation after the simulated partition is registered read-only and UBI reattached. The controller checks the signature, boot ID, slot, both sequences and standing. Next the guest starts another observer while the partition is read-only and reattaches it writable before the client connects. The observer must fail and the client must produce no JSON. The checker requires no NAND changes during either query. Setup and reattachment are outside those measurement windows. No device tree or mount on an Echo is changed. This does not demonstrate a successful observation on physical hardware.
+
+The local ARM64 run on 20 December 2026 passed both slots, including refusal after the change to writable storage. It also passed the ten trial and five recovery scenarios. The SHA-256 of the enabled observer was `e0f052b31f642fd33f1d94570320d29ab11ea5ed583c5cb3b4d3f7d2beef6d6e`. The separate Core replay passed 46 checks using the default lab observer.
+
 ### Home Assistant boot sensor
 
 Use the independent `opendot_boot` integration for read-only lab observations. It creates one diagnostic sensor per device and has no update entity, install action, controller signing key or ledger. The [OTA integration](ota-home-assistant.md) is separate. This interface is for supervised testing with synthetic NAND. It is absent from the Echo image.

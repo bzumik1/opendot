@@ -14,6 +14,9 @@ name = "bootctl_ubi"
 name = "guest"
 harness = false
 
+[features]
+cannoli-read-only = []
+
 [dependencies]
 sha2 = { version = "0.11.3", default-features = false }
 libc = "0.2.191"

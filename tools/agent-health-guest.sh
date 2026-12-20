@@ -20,6 +20,15 @@ if tr -s '[:space:]' '\n' </proc/cmdline | grep -Fxq lab.groups=health; then
     ubi=1
 fi
 trap 'echo LAB-FAIL; poweroff -f' EXIT
+if [ "$ubi" = 1 ]; then
+    if /observe --cannoli-read-only /run/absent-seed >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
+    [ ! -s /tmp/board-port ]
+    grep -Fq 'usage: opendot-boot-observe' /tmp/board-refusal
+    if /observe-cannoli --cannoli-read-only /run/absent-seed >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
+    [ ! -s /tmp/board-port ]
+    grep -Fq 'Unclear("/proc/device-tree/compatible")' /tmp/board-refusal
+    echo "LAB Cannoli observer refused QEMU before listening"
+fi
 /bin/busybox ifconfig lo up
 mount -t tmpfs none /sys/class/net
 mkdir /sys/class/net/wlan0 /run/wifi
@@ -46,6 +55,7 @@ check() {
     case "$2" in
         fallback|both-failing|no-record) test_name=recovery::manual ;;
         ecc) test_name=observation_ecc ;;
+        cannoli) test_name=read_only_observer ;;
         split|unsettled) test_name=interrupted_trial ;;
         *) test_name=health::local_agent_health ;;
     esac
@@ -130,6 +140,7 @@ for slot in a b; do
         continue
     fi
     if [ "$ubi" = 1 ]; then
+        check "observer-$slot-cannoli" cannoli
         check "observer-$slot-ecc" ecc
         check "writer-$slot-split" split
         check "writer-$slot-unsettled" unsettled

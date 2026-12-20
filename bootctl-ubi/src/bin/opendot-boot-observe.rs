@@ -35,8 +35,14 @@ fn key(path: &Path) -> io::Result<SigningKey> {
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let (path, samples) = match args.as_slice() {
-        [path] => (path, 1),
-        [path, flag, count] if flag == "--samples" => {
+        #[cfg(feature = "cannoli-read-only")]
+        [mode, path] if mode == "--cannoli-read-only" => {
+            let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
+            RunningSystem::read().map_err(io::Error::other)?;
+            return serve(Path::new(path), 1, || observer.observe());
+        }
+        [path] if path != "--cannoli-read-only" => (path, 1),
+        [path, flag, count] if path != "--cannoli-read-only" && flag == "--samples" => {
             let count = count
                 .to_str()
                 .and_then(|s| s.parse::<u8>().ok())
@@ -45,12 +51,21 @@ fn main() -> io::Result<()> {
             (path, count)
         }
         _ => {
-            return Err(io::Error::other(
-                "usage: opendot-boot-observe SEED_FILE [--samples COUNT]",
-            ));
+            let usage = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]";
+            #[cfg(feature = "cannoli-read-only")]
+            let usage = format!("{usage} or opendot-boot-observe --cannoli-read-only SEED_FILE");
+            return Err(io::Error::other(usage));
         }
     };
-    let device = key(Path::new(path))?;
+    serve(Path::new(path), samples, bootctl_ubi::observe_cache)
+}
+
+fn serve(
+    path: &Path,
+    samples: u8,
+    observe: impl Fn() -> Result<bootctl::Snapshot, bootctl_ubi::UbiError>,
+) -> io::Result<()> {
+    let device = key(path)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(if samples == 1 { 30 } else { 300 });
@@ -71,7 +86,7 @@ fn main() -> io::Result<()> {
         };
         remote::report_with(socket, &device, || {
             let running = RunningSystem::read().map_err(io::Error::other)?;
-            let snapshot = bootctl_ubi::observe_cache().map_err(io::Error::other)?;
+            let snapshot = observe().map_err(io::Error::other)?;
             if RunningSystem::read().map_err(io::Error::other)? != running {
                 return Err(io::Error::other("running identity changed"));
             }

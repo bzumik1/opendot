@@ -59,6 +59,7 @@ if [ "${1-}" = weeklyreset ]; then
     sh "$(dirname "$0")/check-weekly-reset.sh" "$log"
 fi
 if [ "${1-}" = health ]; then
+    grep -qx 'LAB Cannoli observer refused QEMU before listening' "$log"
     [ "$(grep -c 'LAB controller observation=' "$log")" -eq 10 ] || exit 1
     [ "$(grep -c 'LAB controller observation=other-slot current_seq=2 extra_writes=0$' "$log")" -eq 4 ] || exit 1
     [ "$(grep -c 'LAB controller observation=undecided current_seq=null extra_writes=0$' "$log")" -eq 4 ] || exit 1
@@ -68,7 +69,10 @@ if [ "${1-}" = health ]; then
     [ "$(grep -c '^LAB recovery reason=' "$log")" -eq 5 ] || exit 1
     [ "$(grep -c 'LAB controller ecc ' "$log")" -eq 4 ] || exit 1
     [ "$(grep -Ec 'LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ] || exit 1
+    [ "$(grep -c 'LAB controller cannoli ' "$log")" -eq 2 ] || exit 1
     for slot in a b; do
+        result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         for copy in 0 1; do
             result="LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated ECC check for $slot copy $copy" >&2; exit 1; }

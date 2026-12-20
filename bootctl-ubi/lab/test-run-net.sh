@@ -42,7 +42,9 @@ observations=
 ecc=
 recoveries=
 reads=
+board=
 for slot in a b; do
+    board="${board}LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0\n"
     for copy in 0 1; do
         ecc="${ecc}LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged\n"
     done
@@ -66,7 +68,13 @@ for slot in a b; do
         reads="${reads}LAB recovery read_errors=4 extra_writes=0 copies=2,3\n"
     done
 done
+guard="LAB Cannoli observer refused QEMU before listening\n"
 end="LAB health ok trials=10 recoveries=5\n$pass"
+run fail healthnoguard 0 "$writers$reads$observations$ecc$recoveries$board$end" health
+run fail healthnoboard 0 "$writers$reads$observations$ecc$recoveries$guard$end" health
+wrong=$(printf '%s' "$board" | sed 's/slot=b/slot=a/g')
+run fail healthduplicateboard 0 "$writers$reads$observations$ecc$recoveries$guard$wrong$end" health
+end="$guard$board$end"
 run fail healthnoecc 0 "$writers$reads$observations$recoveries$end" health
 wrong=$(printf '%s' "$ecc" | sed 's/copy=1/copy=0/g')
 run fail healthduplicateecc 0 "$writers$reads$observations$wrong$recoveries$end" health

@@ -19,7 +19,7 @@ use bootctl::store::{COPIES, IoError, RecordStore};
 
 use target::{MTD_CLASS, Target, UBI_CLASS, VOLUME_NODE, identify};
 
-const LAB_MACHINE: &str = "/proc/device-tree/compatible";
+const MACHINE: &str = "/proc/device-tree/compatible";
 const LAB_MACHINE_NAME: &[u8] = b"linux,dummy-virt\0";
 const LAB_FLASH: &str = "/proc/synthnand";
 
@@ -73,7 +73,7 @@ pub struct UbiStore {
 }
 
 fn require_lab() -> Result<(), UbiError> {
-    let machine = fs::read(LAB_MACHINE).map_err(|_| UbiError::NotTheLab)?;
+    let machine = fs::read(MACHINE).map_err(|_| UbiError::NotTheLab)?;
     if machine != LAB_MACHINE_NAME || !Path::new(LAB_FLASH).exists() {
         return Err(UbiError::NotTheLab);
     }
@@ -98,7 +98,11 @@ fn open_cache(target: &Target, writable: bool) -> Result<File, UbiError> {
     let volume = OpenOptions::new()
         .read(true)
         .write(writable)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(if writable {
+            libc::O_NOFOLLOW
+        } else {
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
+        })
         .open(VOLUME_NODE)
         .map_err(|e| match e.raw_os_error() {
             Some(libc::EBUSY) => UbiError::Busy,
@@ -112,13 +116,55 @@ fn open_cache(target: &Target, writable: bool) -> Result<File, UbiError> {
 
 pub fn observe_cache() -> Result<bootctl::Snapshot, UbiError> {
     require_lab()?;
-    let target = current_target()?;
+    observe(current_target()?, current_target)
+}
+
+#[cfg(feature = "cannoli-read-only")]
+pub struct CannoliObserver(Target);
+
+#[cfg(feature = "cannoli-read-only")]
+impl CannoliObserver {
+    fn target() -> Result<Target, UbiError> {
+        target::cannoli(
+            Path::new(MACHINE),
+            Path::new(UBI_CLASS),
+            Path::new(MTD_CLASS),
+        )
+    }
+
+    pub fn new() -> Result<Self, UbiError> {
+        Self::target().map(Self)
+    }
+
+    pub fn observe(&self) -> Result<bootctl::Snapshot, UbiError> {
+        if Self::target()? != self.0 {
+            return Err(UbiError::Changed);
+        }
+        observe(self.0, Self::target)
+    }
+}
+
+fn observe(
+    target: Target,
+    current: fn() -> Result<Target, UbiError>,
+) -> Result<bootctl::Snapshot, UbiError> {
     let volume = open_cache(&target, false)?;
-    let read = |lnum: usize| {
+    if current()? != target {
+        return Err(UbiError::Changed);
+    }
+    sample(
+        |buf, offset| volume.read_at(buf, offset),
+        || current().map(|t| t == target),
+    )
+}
+
+fn sample(
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+    unchanged: impl FnOnce() -> Result<bool, UbiError>,
+) -> Result<bootctl::Snapshot, UbiError> {
+    let mut read = |lnum: usize| {
         let mut data = vec![0; LEB_SIZE];
-        let count = volume
-            .read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64)
-            .map_err(UbiError::Io)?;
+        let count = read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64).map_err(UbiError::Io)?;
         if count != LEB_SIZE {
             return Err(UbiError::Io(io::ErrorKind::UnexpectedEof.into()));
         }
@@ -126,7 +172,7 @@ pub fn observe_cache() -> Result<bootctl::Snapshot, UbiError> {
     };
     let a = read(0)?;
     let b = read(1)?;
-    if a != read(0)? || b != read(1)? || current_target()? != target {
+    if a != read(0)? || b != read(1)? || !unchanged()? {
         return Err(UbiError::Changed);
     }
     Ok(bootctl::Snapshot::load(
@@ -220,5 +266,56 @@ mod tests {
         assert!(!Path::new(LAB_FLASH).exists());
         assert!(matches!(observe_cache(), Err(UbiError::NotTheLab)));
         assert!(matches!(UbiStore::open(), Err(UbiError::NotTheLab)));
+    }
+
+    #[test]
+    fn observation_rejects_changes_short_reads_and_io_errors() {
+        let offsets = [0, VOLUME_LEB_BYTES as u64, 0, VOLUME_LEB_BYTES as u64];
+        for bad in 0..4 {
+            for short in [false, true] {
+                let mut n = 0;
+                let result = sample(
+                    |buf, offset| {
+                        assert_eq!(offset, offsets[n]);
+                        n += 1;
+                        if n - 1 == bad {
+                            if short {
+                                return Ok(buf.len() - 1);
+                            }
+                            return Err(io::Error::from_raw_os_error(libc::EBADMSG));
+                        }
+                        Ok(buf.len())
+                    },
+                    || panic!("accepted a partial sample"),
+                );
+                assert!(matches!(result, Err(UbiError::Io(_))));
+                assert_eq!(n, bad + 1);
+            }
+        }
+        for changed in [Some(2), Some(3), None] {
+            for stable in [false, true] {
+                let mut n = 0;
+                let result = sample(
+                    |buf, offset| {
+                        assert_eq!(offset, offsets[n]);
+                        assert_eq!(buf.len(), LEB_SIZE);
+                        buf.fill(0xff);
+                        if changed == Some(n) {
+                            buf[LEB_SIZE - 1] = 0;
+                        }
+                        n += 1;
+                        Ok(buf.len())
+                    },
+                    || Ok(stable),
+                );
+                if changed.is_some() || !stable {
+                    assert!(matches!(result, Err(UbiError::Changed)));
+                } else {
+                    let snapshot = result.unwrap();
+                    assert!(snapshot.fully_readable() && snapshot.newest().is_none());
+                    assert_eq!(n, 4);
+                }
+            }
+        }
     }
 }
