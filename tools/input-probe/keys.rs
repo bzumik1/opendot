@@ -64,16 +64,24 @@ fn main() {
         assert_eq!(reader.mute(), Mute::Off);
     }
     send("flood");
+    send("mute-down");
+    send("mute-up");
     send("down");
     send("up");
     send("mute");
     events(&mut panel, &[Event::Lost, Event::MuteSwitch(true)]);
     assert_eq!(panel.mute(), Mute::On);
     assert!(!panel.held(Button::Action));
+    assert!(!panel.held(Button::Mute));
+    assert!(panel.mute_press_seen());
     send("open");
     events(&mut gate, &[Event::Lost, Event::MuteSwitch(false)]);
     assert_eq!(gate.mute(), Mute::Off);
+    assert!(!gate.held(Button::Mute));
+    assert!(gate.mute_press_seen());
     events(&mut panel, &[Event::MuteSwitch(false)]);
+    assert!(!panel.mute_press_seen());
+    println!("INPUT-LOSS mute_press=2 released=2 next_read_clear=1");
     send("down");
     for reader in [&mut panel, &mut gate] {
         events(reader, &[pressed]);

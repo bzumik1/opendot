@@ -592,7 +592,9 @@ impl Panel {
                 break;
             };
             let known = inputs.switch().is_some();
-            match inputs.read() {
+            let result = inputs.read();
+            self.awaiting_switch |= inputs.mute_press_seen();
+            match result {
                 Ok(events) => {
                     let mute = inputs.mute();
                     let active = inputs.mute_key_active();
@@ -1533,6 +1535,61 @@ mod tests {
             act(panel, "tap action");
             assert_eq!(panel.voice.status().phase, "starting");
         });
+    }
+
+    #[test]
+    fn an_interrupted_mute_press_still_requires_a_switch_edge() {
+        for disconnect in [true, false] {
+            on_both(|panel, link| {
+                panel.input.pending_button(Button::Mute, Action::Press);
+                panel.step(clock());
+                assert_eq!(panel.voice.status().mute, voice::Mute::Unknown);
+                assert!(dark(panel));
+                panel.voice.step(link.id, &mut Open).unwrap();
+                event(link, RUN_END);
+                if disconnect {
+                    act(panel, "unplug");
+                    panel.input.button(Button::Mute, Action::Release);
+                    act(panel, "plug");
+                } else {
+                    panel.input.lose_events();
+                    panel.input.button(Button::Mute, Action::Release);
+                    panel.step(clock());
+                }
+                check_awaiting_edge(panel);
+            });
+        }
+    }
+
+    #[test]
+    fn a_mute_tap_read_during_loss_cannot_be_cleared_by_the_snapshot() {
+        on_both(|panel, link| {
+            panel.input.lose_events();
+            panel.input.button(Button::Mute, Action::Press);
+            panel.input.button(Button::Mute, Action::Release);
+            panel.step(clock());
+            panel.voice.step(link.id, &mut Open).unwrap();
+            event(link, RUN_END);
+            check_awaiting_edge(panel);
+        });
+    }
+
+    fn check_awaiting_edge(panel: &mut Panel) {
+        for command in ["switch 0", "report", "tap action", "wake"] {
+            act(panel, command);
+            let status = panel.voice.status();
+            assert_eq!(status.mute, voice::Mute::Unknown, "{command}");
+            assert_eq!(status.phase, "idle");
+            assert!(!status.wake());
+            assert!(dark(panel));
+            assert!(panel.voice.start(MAX_FRAMES).is_err());
+        }
+        act(panel, "switch 1");
+        assert_eq!(panel.voice.status().mute, voice::Mute::On);
+        act(panel, "switch 0");
+        assert_eq!(panel.voice.status().mute, voice::Mute::Off);
+        act(panel, "tap action");
+        assert_eq!(panel.voice.status().phase, "starting");
     }
 
     #[test]

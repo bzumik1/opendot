@@ -236,8 +236,20 @@ fn io_error(what: &str) -> impl Fn(io::Error) -> Error {
 fn bits<const N: usize>(device: &impl EventDevice, request: u32, what: &str) -> Result<[u8; N]> {
     let mut buf = [0; N];
     let n = device.query(request, &mut buf).map_err(io_error(what))?;
-    if n == 0 {
-        return Err(Error::invalid(format!("gpio-keys {what}"), "empty answer"));
+    let minimum = match request {
+        EVIOCGBIT_KEY | EVIOCGKEY => Button::ALL
+            .into_iter()
+            .map(|b| usize::from(b.code()) / 8 + 1)
+            .max()
+            .unwrap(),
+        EVIOCGBIT_SW | EVIOCGSW => usize::from(SW_MUTE_DEVICE) / 8 + 1,
+        _ => 1,
+    };
+    if !(minimum..=N).contains(&n) {
+        return Err(Error::invalid(
+            format!("gpio-keys {what}"),
+            "invalid answer length",
+        ));
     }
     Ok(buf)
 }
@@ -255,6 +267,7 @@ pub struct Inputs<D> {
     switch: Option<bool>,
     packet: Vec<(u16, u16, i32)>,
     dropping: bool,
+    mute_press_seen: bool,
     closed: bool,
 }
 
@@ -285,6 +298,7 @@ impl<D: EventDevice> Inputs<D> {
             switch: None,
             packet: Vec::new(),
             dropping: false,
+            mute_press_seen: false,
             closed: false,
         };
         inputs.sync(&mut Vec::new())?;
@@ -309,6 +323,10 @@ impl<D: EventDevice> Inputs<D> {
                 .packet
                 .iter()
                 .any(|&(kind, code, _)| kind == EV_KEY && code == Button::Mute.code())
+    }
+
+    pub fn mute_press_seen(&self) -> bool {
+        self.mute_press_seen
     }
 
     pub fn switch(&self) -> Option<bool> {
@@ -339,6 +357,7 @@ impl<D: EventDevice> Inputs<D> {
         if self.closed {
             return Err(Error::Closed);
         }
+        self.mute_press_seen = self.packet.contains(&(EV_KEY, Button::Mute.code(), 1));
         let events = self.read_open();
         if events.is_err() {
             self.closed = true;
@@ -379,6 +398,7 @@ impl<D: EventDevice> Inputs<D> {
                 record[2 * WORD + 6],
                 record[2 * WORD + 7],
             ]);
+            self.mute_press_seen |= (kind, code, value) == (EV_KEY, Button::Mute.code(), 1);
             match (kind, code) {
                 (EV_SW, SW_MUTE_DEVICE) if !matches!(value, 0 | 1) => {
                     return Err(Error::invalid(WHAT, "invalid mute switch value"));

@@ -11,7 +11,10 @@ use opendot_peripherals::{
     scene::{Mute, Volume},
     simulate::{self, SimulatedInput},
 };
-use std::{collections::VecDeque, io};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+};
 
 const KEY: u16 = 1;
 const SW: u16 = 5;
@@ -34,6 +37,7 @@ struct Synthetic {
     set: bool,
     state_error: Option<i32>,
     steps: VecDeque<Step>,
+    reply_bytes: HashMap<u32, usize>,
 }
 
 impl Synthetic {
@@ -49,6 +53,7 @@ impl Synthetic {
             set: false,
             state_error: None,
             steps: VecDeque::new(),
+            reply_bytes: HashMap::new(),
         }
     }
 
@@ -61,6 +66,10 @@ impl Synthetic {
             data.extend(value.to_ne_bytes());
         }
         self.steps.push_back(Step::Data(data));
+    }
+
+    fn force_reply_bytes(&mut self, request: u32, bytes: usize) {
+        self.reply_bytes.insert(request, bytes);
     }
 }
 
@@ -108,7 +117,11 @@ impl EventDevice for Synthetic {
             }
             _ => return Err(io::Error::from_raw_os_error(25)),
         }
-        Ok(buf.len())
+        let n = self.reply_bytes.get(&request).copied().unwrap_or(buf.len());
+        if n < buf.len() {
+            buf[n..].fill(0);
+        }
+        Ok(n)
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -607,4 +620,89 @@ fn the_simulator_flushes_queued_keys_and_switches_when_resynchronising() {
         inputs.read().unwrap(),
         [Event::Button(Button::Action, Action::Press)]
     );
+}
+
+#[test]
+fn new_enforces_the_byte_contract_on_every_bitmap_ioctl() {
+    let cases = [
+        (EVIOCGBIT_KEY, 18usize),
+        (EVIOCGKEY, 18usize),
+        (EVIOCGBIT_SW, 2usize),
+        (EVIOCGSW, 2usize),
+    ];
+    for (request, minimum) in cases {
+        let capacity = request_bytes(request);
+        for bytes in [minimum - 1, capacity + 1] {
+            let mut device = Synthetic::new();
+            device.force_reply_bytes(request, bytes);
+            assert!(matches!(
+                Inputs::new(device, &info(), Polarity::Unverified),
+                Err(Error::Invalid(..))
+            ));
+        }
+        let mut device = Synthetic::new();
+        device.force_reply_bytes(request, minimum);
+        assert!(Inputs::new(device, &info(), Polarity::Unverified).is_ok());
+    }
+}
+
+#[test]
+fn a_short_key_snapshot_cannot_hide_the_action_button() {
+    let mut device = Synthetic::new();
+    device.pressed = vec![138];
+    device.force_reply_bytes(EVIOCGKEY, 17);
+    assert!(matches!(
+        Inputs::new(device, &info(), Polarity::Unverified),
+        Err(Error::Invalid(..))
+    ));
+
+    let mut device = Synthetic::new();
+    device.pressed = vec![138];
+    device.force_reply_bytes(EVIOCGKEY, 18);
+    let inputs = Inputs::new(device, &info(), Polarity::Unverified).unwrap();
+    assert!(inputs.held(Button::Action));
+}
+
+#[test]
+fn a_short_switch_snapshot_cannot_falsely_report_unmuted() {
+    let mut device = Synthetic::new();
+    device.set = true;
+    device.force_reply_bytes(EVIOCGSW, 1);
+    assert!(matches!(
+        Inputs::new(device, &info(), Polarity::SetIsMuted),
+        Err(Error::Invalid(..))
+    ));
+
+    let mut device = Synthetic::new();
+    device.set = true;
+    device.force_reply_bytes(EVIOCGSW, 2);
+    let inputs = Inputs::new(device, &info(), Polarity::SetIsMuted).unwrap();
+    assert_eq!(inputs.mute(), Mute::On);
+}
+
+#[test]
+fn a_contract_breaking_snapshot_during_resync_closes_the_input() {
+    let cases = [
+        (EVIOCGKEY, 17usize),
+        (EVIOCGKEY, request_bytes(EVIOCGKEY) + 1),
+        (EVIOCGSW, 1usize),
+        (EVIOCGSW, request_bytes(EVIOCGSW) + 1),
+    ];
+    for polarity in [Polarity::SetIsMuted, Polarity::SetIsUnmuted] {
+        for (request, bytes) in cases {
+            let mut device = Synthetic::new();
+            device.pressed = vec![138];
+            device.set = true;
+            let mut inputs = open(device, polarity);
+            assert!(inputs.held(Button::Action));
+            assert_ne!(inputs.mute(), Mute::Unknown);
+            inputs.device_mut().force_reply_bytes(request, bytes);
+            inputs.device_mut().send(&[DROPPED, REPORT]);
+            assert!(matches!(inputs.read(), Err(Error::Invalid(..))));
+            assert_eq!(inputs.mute(), Mute::Unknown);
+            assert!(Button::ALL.into_iter().all(|button| !inputs.held(button)));
+            assert_eq!(inputs.switch(), None);
+            assert!(matches!(inputs.read(), Err(Error::Closed)));
+        }
+    }
 }

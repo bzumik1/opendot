@@ -75,6 +75,22 @@ impl Keys {
         });
     }
 
+    fn button(&mut self, button: Button, action: Action) {
+        let code = button.code();
+        let value = match action {
+            Action::Press => 1,
+            Action::Repeat => 2,
+            Action::Release => 0,
+        };
+        if value != 2 {
+            self.pressed.retain(|c| *c != code);
+        }
+        if value == 1 {
+            self.pressed.push(code);
+        }
+        self.push(EV_KEY, code, value);
+    }
+
     fn switch(&mut self, set: bool) {
         self.set = set;
         self.push(EV_SW, SW_MUTE_DEVICE, set.into());
@@ -100,20 +116,12 @@ impl SimulatedInput {
 
     pub fn button(&self, button: Button, action: Action) {
         let mut keys = self.lock();
-        let code = button.code();
-        let value = match action {
-            Action::Press => 1,
-            Action::Repeat => 2,
-            Action::Release => 0,
-        };
-        if value != 2 {
-            keys.pressed.retain(|c| *c != code);
-        }
-        if value == 1 {
-            keys.pressed.push(code);
-        }
-        keys.push(EV_KEY, code, value);
+        keys.button(button, action);
         keys.push(EV_SYN, SYN_REPORT, 0);
+    }
+
+    pub fn pending_button(&self, button: Button, action: Action) {
+        self.lock().button(button, action);
     }
 
     pub fn switch(&self, set: bool) {
