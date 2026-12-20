@@ -42,6 +42,34 @@ check
 busybox head -c {FIT_SIZE} /dev/ubi0_7
 busybox head -c {FIT_SIZE} /dev/ubi0_8
 check"""
+SYSTEM_A = "f6374f5967cae6e84b1009fcdd00231a603bd91a9f85dc4f08e3c6ad0c0b6a3d"
+SYSTEM_B = "a1982ab67e4f6015ad0e6727aeb0ca2f57986ac323fa991f84df153f27ddcffa"
+SYSTEM_REQUEST = f"""set -eu
+set -o pipefail
+ubi=/sys/class/ubi/ubi0
+volume() {{
+    v=${{ubi}}_$1
+    [ "$(cat "$v/name")" = "$2" ]
+    [ "$(cat "$v/type")" = dynamic ]
+    [ "$(cat "$v/reserved_ebs")" = 508 ]
+    [ "$(cat "$v/usable_eb_size")" = 258048 ]
+    [ "$(cat "$v/upd_marker")" = 0 ]
+    [ "$(cat "$v/corrupted")" = 0 ]
+    [ ! -L "/dev/ubi0_$1" ]
+    [ -c "/dev/ubi0_$1" ]
+}}
+check() {{
+    [ "$(cat "$ubi/mtd_num")" = 7 ]
+    [ "$(cat "$ubi/ro_mode")" = 1 ]
+    [ "$(cat /sys/class/mtd/mtd7/ecc_failures)" = 0 ]
+    volume 9 system_a
+    volume 10 system_b
+}}
+check
+({REQUEST}) || exit 1
+busybox head -c 6512640 /dev/ubi0_9 | busybox sha256sum
+busybox head -c 6512640 /dev/ubi0_10 | busybox sha256sum
+check"""
 RECORD_REQUEST = f"""set -eu
 ubi=/sys/class/ubi/ubi0
 volume=${{ubi}}_11
@@ -74,7 +102,7 @@ BUTTON_REQUEST = (
     "/proc/interrupts && " + REQUEST
 )
 REQUESTS = {"": REQUEST, "--audio-preflight": AUDIO_REQUEST, "--records": RECORD_REQUEST,
-            "--button-irqs": BUTTON_REQUEST}
+            "--button-irqs": BUTTON_REQUEST, "--systems": SYSTEM_REQUEST}
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
     "fallback-load-failed", "manual", "both-failing", "no-record",
@@ -147,7 +175,7 @@ def exchange(args, directory, timeout=12, limit=256):
                 child.kill()
 
 
-def report(data, *, audio=False, committed=None):
+def report(data, *, baseline=False, committed=None):
     kernel, times, chosen = data.split(b"\n", 2)
     if not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+-echo64", kernel):
         raise ValueError
@@ -162,7 +190,7 @@ def report(data, *, audio=False, committed=None):
         raise ValueError
     if committed is not None and (slot, seq, reason) != (*committed, "normal"):
         raise ValueError
-    if audio and (kernel, slot, reason, trial, fails, seq) != (
+    if baseline and (kernel, slot, reason, trial, fails, seq) != (
         b"6.12.120-echo64", b"a", "normal", 0, 0, 7
     ):
         raise ValueError
@@ -172,13 +200,20 @@ def report(data, *, audio=False, committed=None):
 
 def audio_report(data):
     handoff = data[:-2 * FIT_SIZE]
-    status = report(handoff, audio=True)
+    status = report(handoff, baseline=True)
     for start in (len(handoff), len(handoff) + FIT_SIZE):
         fit = memoryview(data)[start:start + FIT_SIZE]
         if (fit[:4] != bytes.fromhex("d00dfeed") or int.from_bytes(fit[4:8], "big") != FIT_SIZE
                 or hashlib.sha256(fit).hexdigest() != FIT_SHA256):
             raise ValueError
     return status + " boot_a=match boot_b=match"
+
+
+def system_report(data):
+    expected = f"{SYSTEM_A}  -\n{SYSTEM_B}  -\n".encode()
+    if not data.endswith(expected):
+        raise ValueError
+    return report(data[:-len(expected)], baseline=True) + " system_a=match system_b=match"
 
 
 def record_report(data):
@@ -224,7 +259,7 @@ def main(argv):
     if mode:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs|--systems] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
@@ -238,6 +273,8 @@ def main(argv):
             Path(directory, "pin").write_bytes(pin)
             if mode == "--audio-preflight":
                 result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
+            elif mode == "--systems":
+                result = system_report(exchange(args, directory, timeout=120, limit=392))
             elif mode == "--records":
                 result = record_report(exchange(args, directory, limit=384))
             elif mode == "--button-irqs":

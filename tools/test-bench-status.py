@@ -407,6 +407,68 @@ class Status(unittest.TestCase):
         self.assertNotIn(str(self.directory), output.getvalue())
         self.assertNotIn(self.address, output.getvalue())
 
+    def test_systems_one_request_and_full_report(self):
+        saved = []
+
+        def exchange(args, directory, timeout=12, limit=256):
+            saved.append((args[-1], Path(directory)))
+            self.assertEqual((saved[-1][1] / "pin").read_bytes(), PIN)
+            self.assertEqual(args[-2], "root@" + self.address)
+            return reply() + bench.SYSTEM_A.encode() + b"  -\n" + bench.SYSTEM_B.encode() + b"  -\n"
+
+        output = io.StringIO()
+        with patch.object(bench, "exchange", exchange), contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--systems", *self.args]), 0)
+        self.assertEqual([command for command, _ in saved], [bench.SYSTEM_REQUEST])
+        self.assertEqual(
+            output.getvalue(),
+            "kernel=6.12.120-echo64 uptime_s=127.11 slot=a reason=normal trial=0 "
+            "failures=0 boot_seq=7 system_a=match system_b=match\n",
+        )
+        self.assertFalse(saved[0][1].exists())
+
+    def test_systems_digests_are_distinct_lowercase_sha256(self):
+        for digest in (bench.SYSTEM_A, bench.SYSTEM_B):
+            self.assertRegex(digest, r"\A[0-9a-f]{64}\Z")
+        self.assertNotEqual(bench.SYSTEM_A, bench.SYSTEM_B)
+
+    def test_systems_refuses_bad_digests_shape_and_handoff(self):
+        a = bench.SYSTEM_A.encode()
+        b = bench.SYSTEM_B.encode()
+
+        def line(digest):
+            return digest + b"  -\n"
+
+        def wrong(digest):
+            return digest[:-1] + (b"0" if digest[-1:] != b"0" else b"1")
+
+        good = reply() + line(a) + line(b)
+        for data in [
+            reply() + line(b) + line(a),
+            reply() + line(a) + line(a),
+            reply() + line(b) + line(b),
+            reply() + line(wrong(a)) + line(b),
+            reply() + line(a) + line(wrong(b)),
+            reply() + line(a[:-1]) + line(b),
+            reply() + line(a + b"0") + line(b),
+            reply() + a + b" -\n" + line(b),
+            reply() + a + b"  \n" + line(b),
+            good + b"\0",
+            good + line(a),
+            good[:-1],
+            reply(b"b") + line(a) + line(b),
+            reply(seq=1) + line(a) + line(b),
+            reply().replace(b"6.12.120", b"6.12.119") + line(a) + line(b),
+        ]:
+            with self.subTest(data=data), patch.object(bench, "exchange", return_value=data), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--systems", *self.args]), 1)
+
+    def test_systems_rejects_extra_arguments(self):
+        with patch.object(bench, "exchange") as call, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bench.main(["--systems", *self.args, "true"]), 2)
+            call.assert_not_called()
+
     def test_no_private_output_on_failure(self):
         output = io.StringIO()
         with patch.object(bench, "exchange", side_effect=OSError(str(self.key))), \

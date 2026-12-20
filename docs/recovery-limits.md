@@ -28,6 +28,19 @@ This checks read-only UBI on MTD 7 and the name, type, geometry and update and c
 
 On 20 December 2026 the [bench record check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888974989) found two matching records at sequence 7. Both slots were marked bootable, with A committed, automatic fallback enabled and `max_fail=3`. The current boot handoff agreed. No trial or restart was requested.
 
+On 20 December 2026 a [read-only system image comparison](https://github.com/bzumik1/opendot/issues/1#issuecomment-7890356966) matched both installed SquashFS images to the archived CI builds below. The running kernel reported `6.12.120-echo64`, normal slot A, trial 0, failures 0 and sequence 7. Both archives matched the SHA-256 digests published by GitHub Actions. Each extracted image matched its own SHA256SUMS entry.
+
+| Slot | Build | Actions artifact | SHA-256 of the first 6,512,640 bytes |
+|---|---|---|---|
+| A | #14, `1d9ab18` | `17233477141` | `f6374f5967cae6e84b1009fcdd00231a603bd91a9f85dc4f08e3c6ad0c0b6a3d` |
+| B | #20, `92667e0` | `17266511983` | `a1982ab67e4f6015ad0e6727aeb0ca2f57986ac323fa991f84df153f27ddcffa` |
+
+```sh
+python3 -I -B tools/bench-status.py --systems "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+Use this only for the recorded bench layout. It reads each image once and hashes it on the device. Before and after reading, the shell requires read-only UBI on MTD 7, zero ECC failures, and two dynamic volumes with the expected names, device nodes, geometry and clear update and corruption flags. The client requires the recorded boot handoff and exactly two matching digests in slot order within 120 seconds. No system files are copied over SSH. This checks the image bytes reported by the running kernel, excluding volume padding. It cannot prove a successful start, network access on B, release signature enforcement or automatic fallback. Avoid repeated checks on NAND.
+
 For the [Session A](audio.md#preconditions-for-session-a) preflight only, use the same pinned bench connection with the following option.
 
 ```sh
