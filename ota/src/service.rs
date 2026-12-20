@@ -126,6 +126,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct SshInstall {
+    control: Option<Arc<Endpoint>>,
     endpoint: Endpoint,
     approver: bootctl::confirm::VerifyingKey,
     sequence: u64,
@@ -241,10 +242,26 @@ impl Service {
             return Err(StartError("lab SSH requires one simulated device, a loopback endpoint and a positive approval sequence".into()));
         }
         self.ssh = Some(SshInstall {
+            control: None,
             endpoint,
             approver,
             sequence,
         });
+        Ok(self)
+    }
+
+    pub fn with_lab_control_ssh(mut self, endpoint: Endpoint) -> Result<Self, StartError> {
+        let ssh = self
+            .ssh
+            .as_mut()
+            .ok_or_else(|| StartError("lab control requires lab install SSH".into()))?;
+        if !ssh.endpoint.separate_control(&endpoint).unwrap_or(false) {
+            return Err(StartError(
+                "lab control requires a separate identity and loopback port with the same host pin"
+                    .into(),
+            ));
+        }
+        ssh.control = Some(Arc::new(endpoint));
         Ok(self)
     }
 
@@ -524,7 +541,11 @@ impl Service {
     }
 
     fn work(&self, device: &Device) {
-        let link = Link::new(device.transport.clone(), self.settings.link_timeout);
+        let timeout = self.settings.link_timeout;
+        let link = match self.ssh.as_ref().and_then(|s| s.control.as_ref()) {
+            Some(control) => Link::lab_ssh(Arc::clone(control), timeout),
+            None => Link::new(device.transport.clone(), timeout),
+        };
         let mut current: Option<(String, Instant)> = None;
         loop {
             let job = {

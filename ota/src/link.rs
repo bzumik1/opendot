@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bootctl::confirm::{Nonce, SIGNATURE_BYTES, SIGNED_STATEMENT_BYTES};
@@ -9,6 +11,7 @@ use bootctl::identity::{BootId, BuildIdentity, hex, unhex};
 use bootctl::slot::Slot;
 
 use crate::approved::Package;
+use crate::boot_ssh::Endpoint;
 use crate::measure::Sources;
 use crate::registry::Transport;
 
@@ -23,8 +26,14 @@ pub enum LinkError {
 }
 
 #[derive(Clone, Debug)]
+enum Route {
+    Local(PathBuf),
+    LabSsh(Arc<Endpoint>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Link {
-    transport: Transport,
+    route: Route,
     timeout: Duration,
 }
 
@@ -66,11 +75,24 @@ fn plain(text: &str) -> String {
 
 impl Link {
     pub fn new(transport: Transport, timeout: Duration) -> Link {
-        Link { transport, timeout }
+        let Transport::Simulation(socket) = transport;
+        Link {
+            route: Route::Local(socket),
+            timeout,
+        }
+    }
+
+    pub(crate) fn lab_ssh(endpoint: Arc<Endpoint>, timeout: Duration) -> Link {
+        Link {
+            route: Route::LabSsh(endpoint),
+            timeout,
+        }
     }
 
     fn connect(&self) -> io::Result<UnixStream> {
-        let Transport::Simulation(socket) = &self.transport;
+        let Route::Local(socket) = &self.route else {
+            return Err(io::Error::other("no local fallback for SSH control"));
+        };
         let stream = UnixStream::connect(socket)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
@@ -78,6 +100,9 @@ impl Link {
     }
 
     fn exchange(&self, request: &[u8]) -> io::Result<String> {
+        if let Route::LabSsh(remote) = &self.route {
+            return remote.control(request, self.timeout);
+        }
         let mut stream = self.connect()?;
         match stream.write_all(request) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}

@@ -28,6 +28,7 @@ const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
               [--link-timeout-ms N] [--prepare-limit-ms N]
               [--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE]
+              [--lab-control-ssh PRIVATE_DIR PORT]
        opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
@@ -86,10 +87,26 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     let mut settings = Settings::default();
     let mut simulation = false;
     let mut ssh = None;
+    let mut control = None;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         if option == "--simulation" {
             simulation = true;
+            continue;
+        }
+        if option == "--lab-control-ssh" {
+            let dir = rest.next().ok_or(USAGE)?;
+            let port = rest.next().ok_or(USAGE)?;
+            let number = port.parse::<u16>().map_err(|_| USAGE)?;
+            if control.is_some() || number == 0 || number.to_string() != *port {
+                return Err(USAGE.into());
+            }
+            control = Some(boot_ssh::Endpoint::address(
+                dir.into(),
+                "root",
+                "127.0.0.1",
+                number,
+            )?);
             continue;
         }
         if option == "--lab-install-ssh" {
@@ -133,6 +150,9 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     let mut service = Service::open(state, registry, key, settings)?;
     if let Some((remote, key, sequence)) = ssh {
         service = service.with_lab_install_ssh(remote, key, sequence)?;
+    }
+    if let Some(remote) = control {
+        service = service.with_lab_control_ssh(remote)?;
     }
     let service = Arc::new(service);
     api::serve(&service, api::bind(socket)?);
