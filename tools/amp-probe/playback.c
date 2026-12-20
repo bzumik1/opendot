@@ -136,6 +136,17 @@ static int regmap_write(struct regmap *m, unsigned int reg, unsigned int value)
 	return regmap_update_bits(m, reg, ~0U, value);
 }
 
+struct i2c_client { struct max98396_priv *priv; int irq; };
+#define i2c_get_clientdata(c) ((c)->priv)
+static int disabled;
+
+static void disable_irq(int irq)
+{
+	assert(chip.playback_failed && !chip.playback_lock.held);
+	assert(irq == 7 && !disabled);
+	disabled++;
+}
+
 #include "playback.inc"
 
 enum action { START, STOP, FORMAT, PARAMS, SLOTS, GET, PUT };
@@ -199,9 +210,52 @@ static void locked_out(void)
 		assert(chip.reset_gpio->requests == 1);
 }
 
+static void teardown(int id, bool gpio, int irq, int fault, bool on)
+{
+	struct i2c_client client = { &chip, irq };
+
+	setup(id, on);
+	if (!gpio)
+		chip.reset_gpio = NULL;
+	disabled = 0;
+	if (fault == 3)
+		mismatch = 2;
+	else
+		fail = fault;
+	if (irq < 0)
+		max98396_stop(&client);
+	else
+		max98396_shutdown(&client);
+	assert(disabled == (irq > 0));
+	int expected = fail == 1 || fail == -1 ? 1 : 2;
+	if (!gpio && fault)
+		expected++;
+	assert(calls == expected && !enables);
+	assert(delays == (fail != 1 && fail != -1));
+	assert(chip.regmap->values[MAX98396_R210F_GLOBAL_EN] ==
+	       (on && (fail == -1 || (gpio && fail == 1))));
+	fail = 0;
+	max98396_stop(&client);
+	assert(calls == expected + !gpio);
+	if (!gpio)
+		assert(!chip.regmap->values[MAX98396_R210F_GLOBAL_EN]);
+	locked_out();
+}
+
 int main(void)
 {
-	int errors = 0;
+	int errors = 0, stops = 0;
+	for (int id = 0; id <= 1; id++)
+		for (int gpio = 0; gpio <= 1; gpio++)
+			for (int i = 0; i < 3; i++)
+				for (int fault = -1; fault <= 3; fault++) {
+					int irq = (int[]){-1, 0, 7}[i];
+					teardown(id, gpio, irq, fault, false);
+					teardown(id, gpio, irq, fault, true);
+					stops += 2;
+				}
+	assert(stops == 120);
+	printf("PASS teardown cases=%d\n", stops);
 	for (int id = 0; id <= 1; id++) {
 		for (int action = START; action <= PUT; action++) {
 			for (int on = 0; on <= 1; on++) {

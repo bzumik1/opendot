@@ -45,7 +45,7 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 
 What this does not cover, and why playback stays off:
 - the check runs at boot and at each `prepare`, not continuously during a stream;
-- [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, but the electrical cutoff and actual silence remain unverified.
+- [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. The electrical cutoff and actual silence remain unverified.
 - the driver checks `AMP_EN` before global enable and reads `GLOBAL_EN` after switching, with no continuous monitoring during playback;
 - root can still reach the chip outside ALSA through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
 

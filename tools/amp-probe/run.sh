@@ -20,11 +20,16 @@ sed -n '/^static int max98396_resume(/,/^}/p' "$codec/max98396.c" >>candidate.in
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -O2 -I. -I"$codec" "$here/test.c" -o test
 ./test
 patch -s --batch -F0 -p1 <"$patches/0007-asoc-max98396-guard-playback-transitions.patch"
-sed -n '/^static int max98396_trip(/,/^#define MAX98396_RATES/{ /^#define MAX98396_RATES/!p; }
+patch -s --batch -F0 -p1 <"$patches/0009-asoc-max98396-stop-on-shutdown-and-remove.patch"
+grep -q '^[[:space:]]*\.remove = max98396_stop,$' "$codec/max98396.c"
+grep -q '^[[:space:]]*\.shutdown = max98396_shutdown,$' "$codec/max98396.c"
+sed -n '/^static void max98396_latch_off(/,/^#define MAX98396_RATES/{ /^#define MAX98396_RATES/!p; }
     /^static int max98396_dac_event(/,/^}/p
     /^static int max98396_mux_get(/,/^}/p
     /^static int max98396_suspend(/,/^}/p
     /^static int max98396_resume(/,/^}/p
+    /^static void max98396_stop(/,/^}/p
+    /^static void max98396_shutdown(/,/^}/p
     /^static int max98396_mux_put(/,/^}/p' "$codec/max98396.c" >playback.inc
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -I. -I"$codec" "$here/playback.c" -o playback
 ./playback

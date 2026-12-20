@@ -1,0 +1,77 @@
+Subject: [PATCH] ASoC: max98396: stop playback on I2C removal and shutdown
+
+Serialize teardown with playback transitions before devres releases
+the reset line and regulators. Check global disable and block later
+enables even on a clean stop. Request reset where available. Preserve
+the I2C core's default shutdown handling for a positive client IRQ.
+
+---
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <sound/pcm_params.h>
+@@ -339,16 +340,21 @@
+ 	{MAX98397_R22FF_REVISION_ID, 0x00},
+ };
+ 
+-static int max98396_trip(struct max98396_priv *max98396, int error)
++static void max98396_latch_off(struct max98396_priv *max98396)
+ {
+ 	max98396->playback_failed = true;
+ 	if (max98396->reset_gpio) {
+ 		gpiod_set_value_cansleep(max98396->reset_gpio, 1);
+ 		regcache_cache_only(max98396->regmap, true);
+ 		regcache_mark_dirty(max98396->regmap);
+-	} else {
+-		regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, 0);
+ 	}
++}
++
++static int max98396_trip(struct max98396_priv *max98396, int error)
++{
++	max98396_latch_off(max98396);
++	if (!max98396->reset_gpio)
++		regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, 0);
+ 
+ 	return error;
+ }
+@@ -2055,6 +2061,24 @@
+ 	return ret;
+ }
+ 
++static void max98396_stop(struct i2c_client *i2c)
++{
++	struct max98396_priv *max98396 = i2c_get_clientdata(i2c);
++
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396_global_enable_onoff(max98396, false))
++		return;
++
++	max98396_latch_off(max98396);
++}
++
++static void max98396_shutdown(struct i2c_client *i2c)
++{
++	max98396_stop(i2c);
++	if (i2c->irq > 0)
++		disable_irq(i2c->irq);
++}
++
+ static const struct i2c_device_id max98396_i2c_id[] = {
+ 	{ "max98396", CODEC_TYPE_MAX98396},
+ 	{ "max98397", CODEC_TYPE_MAX98397},
+@@ -2089,6 +2113,8 @@
+ 		.pm = &max98396_pm,
+ 	},
+ 	.probe = max98396_i2c_probe,
++	.remove = max98396_stop,
++	.shutdown = max98396_shutdown,
+ 	.id_table = max98396_i2c_id,
+ };
+ 
