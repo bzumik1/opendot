@@ -1,0 +1,301 @@
+mod fake;
+
+use super::{OpenError, PERIOD, Stream, identity};
+use crate::{FRAME_BYTES, capture::Fault};
+use fake::{Fail, Hardware, How, Record};
+
+const EIO: i32 = -libc::EIO;
+const ENODEV: i32 = -libc::ENODEV;
+const ENXIO: i32 = -libc::ENXIO;
+
+const TARGETS: [(identity::Target, Hardware); 2] = [
+    (
+        identity::UL9,
+        Hardware {
+            card: c"mtsndcard",
+            card_name: c"mt-snd-card",
+            driver: c"mt-snd-card",
+            device: 9,
+            pcm: c"UL9 Capture (*)",
+            pcm_name: c"",
+            address: c"hw:0,9,0",
+        },
+    ),
+    (
+        identity::LOOPBACK,
+        Hardware {
+            card: c"Loopback",
+            card_name: c"Loopback",
+            driver: c"Loopback",
+            device: 1,
+            pcm: c"Loopback PCM",
+            pcm_name: c"Loopback PCM",
+            address: c"hw:0,1,0",
+        },
+    ),
+];
+
+fn fail(name: &'static str, nth: usize, how: How) -> Fail {
+    Fail { name, nth, how }
+}
+
+fn code(name: &'static str, code: i32) -> Fail {
+    fail(name, 1, How::Code(code))
+}
+
+fn count(record: &Record, name: &str) -> usize {
+    record.calls.iter().filter(|n| **n == name).count()
+}
+
+fn finished(fails: &[Fail]) -> Record {
+    let record = fake::record();
+    assert_eq!(record.hits, fails.len(), "{fails:?}");
+    assert!(record.live.is_empty(), "{fails:?}: {:?}", record.live);
+    assert!(record.misuse.is_empty(), "{fails:?}: {:?}", record.misuse);
+    record
+}
+
+fn refused(target: &(identity::Target, Hardware), fails: &[Fail], error: OpenError) -> Record {
+    fake::install(target.1, fails);
+    assert_eq!(Stream::start(&target.0).err(), Some(error), "{fails:?}");
+    let record = finished(fails);
+    let started = count(&record, "snd_pcm_start");
+    assert_eq!(count(&record, "snd_pcm_drop"), started, "{fails:?}");
+    record
+}
+
+fn opened(target: &(identity::Target, Hardware), fails: &[Fail]) -> Stream {
+    fake::install(target.1, fails);
+    Stream::start(&target.0).unwrap()
+}
+
+fn tail(record: &Record) -> &[&'static str] {
+    let start = record.calls.iter().position(|n| *n == "snd_pcm_start");
+    &record.calls[start.unwrap()..]
+}
+
+const STOPPED: [&str; 4] = [
+    "snd_pcm_start",
+    "snd_pcm_drop",
+    "snd_pcm_status_free",
+    "snd_pcm_close",
+];
+
+#[test]
+fn every_call_of_a_start_can_fail_without_a_leak_or_a_later_step() {
+    for target in &TARGETS {
+        let stream = opened(target, &[]);
+        let good = fake::record();
+        assert_eq!(stream.close(), Ok(()));
+        finished(&[]);
+        let opening = good.fallible.iter().position(|s| s.0 == "snd_pcm_open");
+        for step in [
+            ("snd_ctl_open", 2),
+            ("snd_ctl_close", 2),
+            ("snd_pcm_info", 2),
+            ("snd_pcm_hw_params_current", 1),
+            ("snd_pcm_sw_params_current", 2),
+            ("snd_pcm_prepare", 1),
+        ] {
+            assert!(good.fallible.contains(&step), "{step:?}");
+        }
+        assert_eq!(good.fallible.last(), Some(&("snd_pcm_start", 1)));
+
+        for (at, &(name, nth)) in good.fallible.iter().enumerate() {
+            let record = refused(
+                target,
+                &[fail(name, nth, How::Code(EIO))],
+                OpenError::Backend(Fault::Errno(EIO)),
+            );
+            assert_eq!(record.fallible[..=at], good.fallible[..=at]);
+            for (later, _) in &record.fallible[at + 1..] {
+                assert!(
+                    ["snd_ctl_close", "snd_pcm_drop", "snd_pcm_close"].contains(later),
+                    "{later} after {name} {nth}"
+                );
+            }
+            let closes = usize::from(Some(at) > opening);
+            assert_eq!(count(&record, "snd_pcm_close"), closes, "{name} {nth}");
+            if closes == 1 {
+                assert_eq!(record.calls.last(), Some(&"snd_pcm_close"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_null_handle_is_refused_and_never_released() {
+    for target in &TARGETS {
+        for (name, times, error) in [
+            ("snd_ctl_open", 2, OpenError::Card),
+            ("snd_pcm_open", 1, OpenError::Device),
+            (
+                "snd_ctl_card_info_malloc",
+                2,
+                OpenError::Backend(Fault::Buffer),
+            ),
+            ("snd_pcm_info_malloc", 4, OpenError::Backend(Fault::Buffer)),
+            (
+                "snd_pcm_hw_params_malloc",
+                1,
+                OpenError::Backend(Fault::Buffer),
+            ),
+            (
+                "snd_pcm_sw_params_malloc",
+                1,
+                OpenError::Backend(Fault::Buffer),
+            ),
+            (
+                "snd_pcm_status_malloc",
+                1,
+                OpenError::Backend(Fault::Buffer),
+            ),
+        ] {
+            for nth in 1..=times {
+                refused(target, &[fail(name, nth, How::Null)], error);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_identity_is_refused_at_every_check() {
+    for target in &TARGETS {
+        for (name, times, error) in [
+            ("snd_ctl_type", 2, OpenError::NotHardware),
+            ("snd_pcm_type", 1, OpenError::NotHardware),
+            ("snd_ctl_card_info_get_card", 2, OpenError::Card),
+            ("snd_ctl_card_info_get_id", 2, OpenError::Card),
+            ("snd_ctl_card_info_get_name", 2, OpenError::Card),
+            ("snd_ctl_card_info_get_driver", 2, OpenError::Card),
+            ("snd_pcm_info_get_card", 4, OpenError::Device),
+            ("snd_pcm_info_get_device", 4, OpenError::Device),
+            ("snd_pcm_info_get_subdevice", 4, OpenError::Device),
+            ("snd_pcm_info_get_stream", 4, OpenError::Device),
+            ("snd_pcm_info_get_id", 4, OpenError::Device),
+            ("snd_pcm_info_get_name", 4, OpenError::Device),
+        ] {
+            for nth in 1..=times {
+                for how in [How::Wrong, How::Null] {
+                    let record = refused(target, &[fail(name, nth, how)], error);
+                    assert_eq!(count(&record, "snd_pcm_start"), 0);
+                    assert_eq!(
+                        count(&record, "snd_pcm_close"),
+                        count(&record, "snd_pcm_open")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parameters_that_read_back_differently_close_the_pcm() {
+    for target in &TARGETS {
+        for (name, times) in [
+            ("snd_pcm_hw_params_get_access", 2),
+            ("snd_pcm_hw_params_get_format", 2),
+            ("snd_pcm_hw_params_get_channels", 2),
+            ("snd_pcm_hw_params_get_rate", 2),
+            ("snd_pcm_hw_params_get_period_size", 2),
+            ("snd_pcm_hw_params_get_periods", 2),
+            ("snd_pcm_hw_params_get_buffer_size", 2),
+            ("snd_pcm_sw_params_get_tstamp_mode", 1),
+            ("snd_pcm_sw_params_get_tstamp_type", 1),
+            ("snd_pcm_sw_params_get_avail_min", 1),
+        ] {
+            for nth in 1..=times {
+                let record = refused(
+                    target,
+                    &[fail(name, nth, How::Wrong)],
+                    OpenError::Backend(Fault::Geometry),
+                );
+                assert_eq!(count(&record, "snd_pcm_prepare"), 0);
+                assert_eq!(count(&record, "snd_pcm_close"), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_cleanup_does_not_hide_the_first_error() {
+    for target in &TARGETS {
+        refused(
+            target,
+            &[
+                fail("snd_ctl_card_info", 1, How::Code(EIO)),
+                code("snd_ctl_close", ENXIO),
+            ],
+            OpenError::Backend(Fault::Errno(EIO)),
+        );
+        let record = refused(
+            target,
+            &[
+                fail("snd_pcm_info", 2, How::Code(ENODEV)),
+                code("snd_pcm_close", ENXIO),
+            ],
+            OpenError::Backend(Fault::Errno(ENODEV)),
+        );
+        assert_eq!(count(&record, "snd_pcm_close"), 1);
+        let record = refused(
+            target,
+            &[
+                code("snd_pcm_start", -libc::EPIPE),
+                code("snd_pcm_drop", ENODEV),
+                code("snd_pcm_close", ENXIO),
+            ],
+            OpenError::Backend(Fault::Xrun),
+        );
+        assert_eq!(tail(&record), STOPPED);
+    }
+}
+
+#[test]
+fn close_halts_frees_and_closes_once_and_reports_the_first_failure() {
+    let halt = code("snd_pcm_drop", ENODEV);
+    let close = code("snd_pcm_close", ENXIO);
+    for target in &TARGETS {
+        for (fails, result) in [
+            (vec![], Ok(())),
+            (vec![halt], Err(Fault::Errno(ENODEV))),
+            (vec![code("snd_pcm_drop", -libc::EPIPE)], Err(Fault::Xrun)),
+            (vec![close], Err(Fault::Errno(ENXIO))),
+            (vec![halt, close], Err(Fault::Errno(ENODEV))),
+        ] {
+            assert_eq!(opened(target, &fails).close(), result, "{fails:?}");
+            assert_eq!(tail(&finished(&fails)), STOPPED, "{fails:?}");
+            drop(opened(target, &fails));
+            assert_eq!(tail(&finished(&fails)), STOPPED, "{fails:?}");
+        }
+    }
+}
+
+#[test]
+fn a_capture_fault_halts_once_and_close_keeps_the_halt_result() {
+    let halt = code("snd_pcm_drop", ENODEV);
+    for target in &TARGETS {
+        for (first, fault) in [
+            (code("snd_pcm_wait", 0), Fault::Timeout),
+            (code("snd_pcm_wait", 2), Fault::State),
+            (code("snd_pcm_wait", -libc::EPIPE), Fault::Xrun),
+            (code("snd_pcm_status", ENODEV), Fault::Errno(ENODEV)),
+            (fail("snd_pcm_status_get_state", 1, How::Wrong), Fault::Xrun),
+        ] {
+            for (fails, result) in [
+                (vec![first], Ok(())),
+                (vec![first, halt], Err(Fault::Errno(ENODEV))),
+            ] {
+                let mut stream = opened(target, &fails);
+                let mut bytes = vec![0xa5; PERIOD * FRAME_BYTES];
+                assert_eq!(stream.period(&mut bytes).err(), Some(fault), "{fails:?}");
+                assert!(bytes.iter().all(|b| *b == 0));
+                assert_eq!(count(&fake::record(), "snd_pcm_drop"), 1);
+                assert_eq!(stream.period(&mut bytes).err(), Some(fault), "{fails:?}");
+                assert_eq!(stream.close(), result, "{fails:?}");
+                let record = finished(&fails);
+                assert_eq!(count(&record, "snd_pcm_wait"), 1);
+                assert_eq!(record.calls[record.calls.len() - 3..], STOPPED[1..]);
+            }
+        }
+    }
+}

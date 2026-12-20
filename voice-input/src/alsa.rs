@@ -1,6 +1,8 @@
 mod identity;
 mod params;
 mod status;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     FRAME_BYTES,

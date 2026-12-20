@@ -298,6 +298,8 @@ The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link l
 
 The backend verifies the card and PCM identity before opening and again before starting. It refuses software conversion and checks the installed hardware parameters, monotonic timestamps and readiness threshold. The UL9 identifiers come from driver source. Hardware identity, timing and physical mute evidence still need measurement before enabling any caller.
 
+The unit tests of the backend (`voice-input/src/alsa/tests.rs`) define every `snd_*` function the crate calls, so the test binary needs libasound only to satisfy the linker and never loads it. One test records each call of a successful start and then repeats the start once per call with that call failing. Others cover null handles, a changed identity at each check, refused parameters and failures of start, halt and close. Every case requires the original error, one halt at most after a start attempt, one close of an opened PCM after everything else is freed, and no use of a released handle. They show the order and completeness of the cleanup in the crate. They say nothing about what the real library or a driver does.
+
 ## Six-channel capture and encrypted voice in ARM64 QEMU
 
 The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The switch is simulated throughout. `timed_gate`, `encrypted_ul9_timed_gate`, `encrypted_ul9_timed_mute` and `encrypted_ul9_timed_wake` use the guest monotonic clock and raw ALSA period timestamps. Other encrypted tests use stepped capture time. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
