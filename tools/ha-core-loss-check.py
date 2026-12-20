@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import importlib.util
 import logging
 import pathlib
@@ -42,7 +43,14 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             return result
 
         await lab.full_run("first run")
+        mark = agent.mark()
         await interrupted("immediate reconnect", lab.lose("lost, reconnect at once", 0))
+        async with asyncio.timeout(3):
+            while "waiting for the previous pipeline" in await agent.command("status"):
+                await asyncio.sleep(0.05)
+        check(not agent.since(mark, "previous pipeline ended after reconnect"),
+              "Core did not forward an obsolete run-end to the replacement connection")
+        check(len(agent.since(mark, "requested")) == 1, "nothing was started while waiting for the old pipeline")
         await lab.full_run("run after the reconnect")
         await interrupted("offline", lab.lose("lost, offline for 5 s", 5))
         await lab.full_run("run after 5 s offline")

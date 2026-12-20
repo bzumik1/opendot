@@ -152,6 +152,7 @@ pub enum Refused {
     Muted,
     MuteUnknown,
     NoClient,
+    Reconnecting,
     Busy,
     Length,
     InputClosed,
@@ -169,6 +170,7 @@ impl fmt::Display for Refused {
             Self::Muted => f.write_str("muted"),
             Self::MuteUnknown => f.write_str("the mute state is unknown"),
             Self::NoClient => f.write_str("no Assist client is subscribed"),
+            Self::Reconnecting => f.write_str("waiting for the previous pipeline"),
             Self::Busy => f.write_str("a run is active"),
             Self::Length => write!(f, "use 1-{MAX_FRAMES} frames"),
             Self::InputClosed => f.write_str("the input is not open"),
@@ -231,6 +233,7 @@ pub struct Status {
     #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
     pub closings: u64,
     pub subscribed: bool,
+    pub reconnecting: bool,
     pub phase: &'static str,
     #[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
     pub capture: Capture,
@@ -263,7 +266,11 @@ impl fmt::Display for Status {
             f,
             "mute {mute}, client {client}, run {} {}, {} frames sent",
             self.run, self.phase, self.sent
-        )
+        )?;
+        if self.reconnecting {
+            f.write_str(", waiting for the previous pipeline")?;
+        }
+        Ok(())
     }
 }
 
@@ -376,6 +383,7 @@ struct Inner {
     unanswered: bool,
     ended: bool,
     started: bool,
+    previous_until: Option<Instant>,
     probe: Option<Probe>,
     run: u32,
     sent: u32,
@@ -385,6 +393,11 @@ impl Inner {
     fn mute(&self) -> Mute {
         self.switch
             .map_or(self.mute, |switch| self.mute.strictest(switch))
+    }
+
+    fn reconnecting(&self) -> bool {
+        self.previous_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     fn owned_by(&self, id: u64) -> bool {
@@ -701,6 +714,7 @@ impl Voice {
                 unanswered: false,
                 ended: false,
                 started: false,
+                previous_until: None,
                 probe: None,
                 run: 0,
                 sent: 0,
@@ -935,6 +949,7 @@ impl Voice {
             mute: inner.mute(),
             closings: inner.closings,
             subscribed: inner.owner.is_some(),
+            reconnecting: inner.reconnecting(),
             phase: inner.phase.name(),
             capture: inner.capture,
             run: inner.run,
@@ -961,6 +976,7 @@ impl Voice {
             && inner.owner.is_some()
             && inner.waiting.is_none()
             && inner.phase == Phase::Idle
+            && !inner.reconnecting()
             && !inner.responding
             && self.closing().is_none()
             && !self.playing()
@@ -1005,6 +1021,9 @@ impl Voice {
         }
         if inner.owner.is_none() {
             return Err(Refused::NoClient);
+        }
+        if inner.reconnecting() {
+            return Err(Refused::Reconnecting);
         }
         Ok(())
     }
@@ -1261,6 +1280,19 @@ impl Voice {
         if !inner.owned_by(id) {
             return true;
         }
+        if inner.started
+            && !inner.ended
+            && inner.sent > 0
+            && matches!(
+                inner.phase,
+                Phase::Streaming { .. }
+                    | Phase::AwaitingEnd { .. }
+                    | Phase::Aborting
+                    | Phase::Draining { heard: false, .. }
+            )
+        {
+            inner.previous_until = Some(Instant::now() + self.timing.drain);
+        }
         inner.drop_run(why);
         inner.responding = false;
         #[cfg(feature = "announce")]
@@ -1372,12 +1404,17 @@ impl Voice {
 
     fn event(&self, id: u64, kind: u64) -> bool {
         let mut inner = self.lock();
-        if !inner.owned_by(id)
-            || matches!(
-                inner.phase,
-                Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. }
-            )
-        {
+        if !inner.owned_by(id) {
+            return false;
+        }
+        if inner.phase == Phase::Idle && kind == EVENT_RUN_END && inner.reconnecting() {
+            inner.previous_until = None;
+            eprintln!("voice: previous pipeline ended after reconnect");
+        }
+        if matches!(
+            inner.phase,
+            Phase::Idle | Phase::Quieting { .. } | Phase::Starting { .. }
+        ) {
             return false;
         }
         match kind {
@@ -2853,6 +2890,70 @@ pub(crate) mod tests {
         assert!(client.receive().is_none());
         wait_phase(&voice, "idle");
         assert!(!voice.status().subscribed);
+    }
+
+    fn reconnect_during_speech() -> (Arc<Voice>, SocketAddr, NoiseClient, u64) {
+        let (voice, addr, mut first) = ready(timing());
+        let heard = voice.listening().unwrap();
+        voice.start(MAX_FRAMES).unwrap();
+        accept(&mut first);
+        event(&mut first, EVENT_RUN_START);
+        first.expect(AUDIO);
+        while !voice.lock().started {
+            first.expect(AUDIO);
+        }
+        drop(first);
+        wait_phase(&voice, "idle");
+        let mut next = connect(addr);
+        subscribe(&mut next, 4);
+        (voice, addr, next, heard)
+    }
+
+    #[test]
+    fn reconnect_waits_for_the_previous_pipeline_without_sending_audio() {
+        let (voice, addr, mut next, heard) = reconnect_during_speech();
+        assert_eq!(voice.listening(), None);
+        assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+        assert_eq!(voice.start(2), Err(Refused::Reconnecting));
+        let mut other = connect(addr);
+        event(&mut other, EVENT_RUN_END);
+        sync(&mut other);
+        for kind in [
+            EVENT_STT_END,
+            EVENT_INTENT_START,
+            EVENT_TTS_START,
+            EVENT_TTS_END,
+        ] {
+            event(&mut next, kind);
+        }
+        sync(&mut next);
+        assert_eq!(voice.start(2), Err(Refused::Reconnecting));
+        assert_eq!(voice.status().run, 1);
+        assert!(voice.lock().source.is_none());
+        event(&mut next, EVENT_RUN_END);
+        sync(&mut next);
+        assert!(voice.listening().is_some());
+        assert_eq!(voice.wake(heard, "Okay Nabu"), Err(Refused::Outdated));
+        full_run(&voice, &mut next, 3);
+    }
+
+    #[test]
+    fn reconnect_without_an_end_does_not_extend_the_wait_on_another_disconnect() {
+        let (voice, addr, next, _) = reconnect_during_speech();
+        let until = voice.lock().previous_until.unwrap();
+        drop(next);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while voice.status().subscribed {
+            assert!(Instant::now() < limit);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut third = connect(addr);
+        subscribe(&mut third, 4);
+        assert_eq!(voice.lock().previous_until, Some(until));
+        assert_eq!(voice.start(2), Err(Refused::Reconnecting));
+        voice.lock().previous_until = Some(Instant::now());
+        assert!(voice.listening().is_some());
+        full_run(&voice, &mut third, 3);
     }
 
     #[test]

@@ -15,6 +15,7 @@ on:
       - "tools/ha-core-check.py"
       - "tools/ha-core-stall-check.py"
       - "tools/ha-core-loss-check.py"
+      - "tools/ha-core-reconnect-check.py"
       - "tools/ha-core-loss.patch"
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
@@ -124,13 +125,15 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
         run: |
-          cargo test --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --bin opendot-agent --features simulated-voice-input -- encrypted_audio_ voice::tests::probe_deadline | tee target/switch.log
+          cargo test --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --bin opendot-agent --features simulated-voice-input -- encrypted_audio_ voice::tests::probe_deadline voice::tests::reconnect_ | tee target/switch.log
           grep -Fx 'test voice_input::tests::encrypted_audio_stops_during_switch_poll ... ok' target/switch.log
           grep -Fx 'test voice_input::tests::encrypted_audio_rechecks_switch_age_after_dequeue ... ok' target/switch.log
           grep -Fx 'test voice::tests::probe_deadline::late_pong_before_next_step_stops_streaming ... ok' target/switch.log
           grep -Fx 'test voice::tests::probe_deadline::late_pong_cannot_cancel_a_due_handover ... ok' target/switch.log
           grep -Fx 'test voice::tests::probe_deadline::deadline_during_read_discards_the_frame ... ok' target/switch.log
           grep -Fx 'test voice::tests::probe_deadline::unanswered_stream_hands_over_at_default_deadlines ... ok' target/switch.log
+          grep -Fx 'test voice::tests::reconnect_waits_for_the_previous_pipeline_without_sending_audio ... ok' target/switch.log
+          grep -Fx 'test voice::tests::reconnect_without_an_end_does_not_extend_the_wait_on_another_disconnect ... ok' target/switch.log
           grep -F 'test result: ok.' target/switch.log
         shell: bash
       - name: Whole chain under QEMU, simulated time
@@ -158,6 +161,8 @@ jobs:
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Check immediate voice reconnection with stock Core
+        run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent reconnect
       - name: Cancel interrupted speech in a disposable patched Home Assistant Core
         run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent loss
       - name: Check output failure and recovery with a modified copy of the agent
