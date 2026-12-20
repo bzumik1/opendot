@@ -1,5 +1,9 @@
 #include <linux/arm-smccc.h>
+#include <linux/completion.h>
 #include <linux/init.h>
+#include <linux/platform_device.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/of.h>
@@ -61,3 +65,66 @@ static int __init monitor_init(void)
 	return 0;
 }
 arch_initcall(monitor_init);
+
+static DECLARE_COMPLETION(ready);
+static DECLARE_COMPLETION(done);
+
+static ssize_t wait_for_shutdown(struct file *file, char __user *buf, size_t count, loff_t *offset)
+{
+	if (!wait_for_completion_timeout(&ready, 5 * HZ))
+		return -ETIMEDOUT;
+	return simple_read_from_buffer(buf, count, offset, "ready\n", 6);
+}
+
+static ssize_t finish_shutdown(struct file *file, const char __user *buf, size_t count, loff_t *offset)
+{
+	char data[5];
+
+	if (count != sizeof(data) || copy_from_user(data, buf, count) || memcmp(data, "done\n", 5))
+		return -EINVAL;
+	complete(&done);
+	return count;
+}
+
+static const struct proc_ops feed_ops = {
+	.proc_read = wait_for_shutdown,
+	.proc_write = finish_shutdown,
+};
+
+static int stall_probe(struct platform_device *pdev)
+{
+	return proc_create("lab_shutdown", 0600, NULL, &feed_ops) ? 0 : -ENOMEM;
+}
+
+static void stall_shutdown(struct platform_device *pdev)
+{
+	if (system_state != SYSTEM_RESTART)
+		panic("stall test requires restart");
+	writel(0, regs + 8);
+	sample("stall", SYS_RESTART);
+	complete(&ready);
+	if (!wait_for_completion_timeout(&done, 5 * HZ))
+		panic("late feeder did not answer");
+	sample("resume", SYS_RESTART);
+}
+
+static struct platform_driver stall_driver = {
+	.driver = { .name = "lab-stall" },
+	.probe = stall_probe,
+	.shutdown = stall_shutdown,
+};
+
+static int __init stall_init(void)
+{
+	struct platform_device *pdev;
+
+	if (!regs || !strstr(saved_command_line, "lab.feed=1"))
+		return 0;
+	if (platform_driver_register(&stall_driver))
+		panic("cannot register lab driver");
+	pdev = platform_device_register_simple("lab-stall", -1, NULL, 0);
+	if (IS_ERR(pdev))
+		panic("cannot create lab device");
+	return 0;
+}
+late_initcall(stall_init);

@@ -1,6 +1,6 @@
 # Watchdog state during Linux restart
 
-This is an isolated ARM64 test for the recovery work in #15 and #21. The shipped kernel still requests that the watchdog stop during a restart. The [candidate](../tools/watchdog-restart/mt8519.patch) is outside the Buildroot patch directory. Neither lab kernel is an Echo image.
+This is an isolated ARM64 test for the recovery work in #15 and #21. The shipped kernel still requests that the watchdog stop during a restart. The [restart policy](../tools/watchdog-restart/mt8519.patch) and [timer protection](../tools/watchdog-restart/stop-feeding.patch) are outside the Buildroot patch directory. None of the lab kernels is an Echo image.
 
 ## Why this matters
 
@@ -18,7 +18,7 @@ docker build --iidfile target/restart-tools.id - <bootctl-ubi/lab/ci.Dockerfile
 LAB_QEMU_IMAGE=$(cat target/restart-tools.id) sh tools/watchdog-restart/run.sh /path/to/linux-6.12.120.tar.xz target/restart
 ```
 
-The [workflow](../.github/workflows/watchdog.yml) builds two kernels from that archive with the same minimal configuration and observation hooks. Only the second gets the candidate patch. The container runs with no network or device passthrough. Each trial starts a fresh QEMU virt machine with no NIC or disk. No flash, real reboot command on the host or physical watchdog is involved.
+The [workflow](../.github/workflows/watchdog.yml) builds three kernels from that archive with the same minimal configuration and observation hooks. The baseline uses the original policy, `keep` gets the restart policy alone and `candidate` gets both patches. The container runs with no network or device passthrough. Each trial starts a fresh QEMU virt machine with no NIC or disk. No flash, real reboot command on the host or physical watchdog is involved.
 
 ## What the tests measure
 
@@ -41,16 +41,24 @@ The monitor samples at the start and end of the reboot notifier chain and again 
 | Force stop on restart | 0 | 0 | `5a53c0d7` |
 | Force keep on restart | 1 | 1 | `5a53c0d7` |
 
+## Requests during device shutdown
+
+Four additional boots pause a synthetic platform device's shutdown callback for up to five seconds. The callback clears the simulated reload register as a write detector and signals a child of PID 1 through `/proc/lab_shutdown`. The child uses the inherited open descriptor to request a keepalive, write one byte, set a 28-second timeout and disable the pretimeout. It reports each errno before releasing the callback.
+
+With the restart policy alone all four operations succeed. The reload register changes from zero to 6513, the timer length changes from 960 to 1792 ticks and dual mode turns off. The second patch serializes the restart transition and timer operations with a per-device spinlock. Once the default MT8519 restart notifier sets the flag, the driver rejects ping, start, stop and changes to either timeout. The final restart handler is unchanged. For restart and both trial requests the test requires four `ESHUTDOWN` results (108 on ARM64), zero reload, unchanged timer settings and the expected slot word through syscore shutdown.
+
 ## Boot decisions
 
-After all 22 guest runs, the lab compiles the repository's `opendot_ab.c` for the host. For each kernel it reads the four actual shutdown words for trial A, trial B, normal restart and bootloader entry. The test passes these to `od_decide` with a synthetic valid record, first with A committed and then B. Each trial targets the inactive slot. The next decision with the trial state still present must return to the committed slot. The test also requires rollback on a load failure, refusal when the target is unbootable, normal selection on an orderly restart, and manual mode on a bootloader request. It checks that U-Boot clears the failure count on a new trial and preserves unrelated bits.
+After all 26 guest runs, the lab compiles the repository's `opendot_ab.c` for the host. For the baseline and the full candidate it reads the four actual shutdown words for trial A, trial B, normal restart and bootloader entry. A third pass uses the three paused candidate runs and the same bootloader word. The test passes these to `od_decide` with a synthetic valid record, first with A committed and then B. Each trial targets the inactive slot. The next decision with the trial state still present must return to the committed slot. The test also requires rollback on a load failure, refusal when the target is unbootable, normal selection on an orderly restart, and manual mode on a bootloader request. It checks that U-Boot clears the failure count on a new trial and preserves unrelated bits.
 
 The guest uses the Linux restart-with-command syscall for the three named requests. BusyBox `reboot` cannot pass that string. On the bench the earlier Design A trials used a separate helper as described in [section 3.13](mainline-uboot.md). No helper is installed in the image by this test.
 
-On 20 December 2026 a fresh local build passed all 22 boots and both sets of selection checks. The SHA-256 values of these lab kernels were `460d6c8d74bf9bda45983b5f1511903b5fb6ab8ac6b95d206f1519b6e7e62833` for the baseline and `a55d9cdabe7d9044ab425e8b31811834146981251c2f2fc8c3cd64cf8a976756` for the candidate. Substituting another request's register value for each of the four selection inputs in turn caused each check to fail.
+Before the feeder test was added, a fresh local build passed all 22 boots and both sets of selection checks. The SHA-256 values of these lab kernels were `460d6c8d74bf9bda45983b5f1511903b5fb6ab8ac6b95d206f1519b6e7e62833` for the baseline and `a55d9cdabe7d9044ab425e8b31811834146981251c2f2fc8c3cd64cf8a976756` for the candidate. Substituting another request's register value for each of the four selection inputs in turn caused each check to fail.
+
+A clean local run on 20 December 2026 passed all 26 boots and three sets of selection checks. Substituting the keep-only kernel for the full candidate failed the paused restart test on all four operation results.
 
 ## Remaining hardware gates
 
 The page stores writes. It has no countdown, write-key enforcement, interrupt delivery or reset output. The lab checks the values the kernel writes, including the slot request and preserved fail-count bits. The host runs the selection code only. The test does not boot the U-Boot binary, prove retention across a reset or measure how long the board takes to shut down.
 
-A live feeder could extend a stalled restart indefinitely, including a supervisor still running when another process requests a restart. In the inspected BusyBox build, the regular init path runs the shutdown actions, sends TERM and KILL and syncs before a child requests the restart. A direct syscall from another process bypasses this sequence. The supervisor's own recovery syscall blocks its feeding loop. The guest has no separate feeder. Conversely, shutdown could exhaust the time remaining since the last feed. A reset after the normal-mode notifier has written C0 could hide an abnormal end from boot accounting. Both the normal shutdown order and the actual reset path need review before a hardware trial. A dedicated recoverable USB bench would need to demonstrate a normal restart, both trial orders and a deliberately stalled shutdown with independent evidence of the timer expiry and next boot. Keep this experiment off units without tested recovery.
+A live feeder could extend a stalled restart indefinitely, including a supervisor still running when another process requests a restart. In the inspected BusyBox build, the regular init path runs the shutdown actions, sends TERM and KILL and syncs before a child requests the restart. A direct syscall from another process bypasses this sequence. The supervisor's own recovery syscall blocks its feeding loop. The paused test covers a separate userspace feeder on one CPU. It does not exercise a scheduled kernel worker during the pause or simultaneous writes on multiple CPUs. Conversely, shutdown could exhaust the time remaining since the last feed. A reset after the normal-mode notifier has written C0 could hide an abnormal end from boot accounting. Both the normal shutdown order and the actual reset path need review before a hardware trial. A dedicated recoverable USB bench would need to demonstrate a normal restart, both trial orders and a deliberately stalled shutdown with independent evidence of the timer expiry and next boot. Keep this experiment off units without tested recovery.

@@ -17,6 +17,8 @@ build() {
 }
 build baseline
 (cd linux && patch --batch -F0 -p1 < /lab/mt8519.patch)
+build keep
+(cd linux && patch --batch -F0 -p1 < /lab/stop-feeding.patch)
 build candidate
 (cd root; printf '%s\n' dev init | cpio --quiet -o -H newc -R 0:0 > /work/initrd)
 machine() {

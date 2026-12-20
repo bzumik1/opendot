@@ -42,3 +42,7 @@ jobs:
           grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53c0d7' target/restart/candidate-lab-restart.actual
           grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53a1d7' target/restart/candidate-lab-try-a.actual
           grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53b1d7' target/restart/candidate-lab-try-b.actual
+          grep -Fx 'LAB feed keep=0 write=0 timeout=0 pretimeout=0' target/restart/keep-lab-restart-lab.feed=1.actual
+          for action in restart try-a try-b; do
+            grep -Fx 'LAB feed keep=108 write=108 timeout=108 pretimeout=108' "target/restart/candidate-lab-$action-lab.feed=1.actual"
+          done

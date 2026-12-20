@@ -50,6 +50,21 @@ trial() {
 LAB init action=$action opened=$opened
 LAB before code=$code en=$armed $detail state=5a5382d7
 LAB after code=$code en=$expected $detail state=$state
+RESULT
+    if [ "$option" = lab.feed=1 ]; then
+        err=108
+        detail='irq=1 dual=1 ticks=960 reload=0'
+        if [ "$kernel" = keep ]; then
+            err=0
+            detail='irq=0 dual=0 ticks=1792 reload=6513'
+        fi
+        cat >>"$name.expected" <<RESULT
+LAB stall code=$code en=$expected irq=1 dual=1 ticks=960 reload=0 state=$state
+LAB feed keep=$err write=$err timeout=$err pretimeout=$err
+LAB resume code=$code en=$expected $detail state=$state
+RESULT
+    fi
+    cat >>"$name.expected" <<RESULT
 LAB shutdown code=$code en=$expected $detail state=$state
 RESULT
     diff -u "$name.expected" "$name.actual"
@@ -71,11 +86,21 @@ for action in inherited try-a try-b bootloader; do
     trial candidate lab "$action" 1
 done
 
+trial keep lab restart 1 lab.feed=1
+for action in restart try-a try-b; do
+    trial candidate lab "$action" 1 lab.feed=1
+done
+
 cc -std=c11 -O2 -Wall -Wextra -Werror -I. /lab/selection.c opendot_ab.c -o selection
-for kernel in baseline candidate; do
+for kernel in baseline candidate stalled; do
     set --
     for action in try-a try-b restart bootloader; do
-        set -- "$@" "$(sed -n 's/^LAB shutdown .* state=//p' "$kernel-lab-$action.actual")"
+        file="$kernel-lab-$action.actual"
+        if [ "$kernel" = stalled ]; then
+            file="candidate-lab-$action-lab.feed=1.actual"
+            if [ "$action" = bootloader ]; then file=candidate-lab-bootloader.actual; fi
+        fi
+        set -- "$@" "$(sed -n 's/^LAB shutdown .* state=//p' "$file")"
     done
     ./selection "$@"
 done

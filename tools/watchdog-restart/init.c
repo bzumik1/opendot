@@ -20,6 +20,8 @@
 #define IDENTITY "mtk-wdt"
 #define DEVICE_PREFIX "50000000."
 #define TIMEOUT_SECONDS 30
+#define FEED_TIMEOUT_SECONDS 28
+#define SHUTDOWN_FILE "/proc/lab_shutdown"
 #define SYSFS_WATCHDOG "/sys/class/watchdog/watchdog0"
 
 struct action {
@@ -139,6 +141,25 @@ static const struct action *select_action(void)
 	return selected;
 }
 
+static int select_feed(void)
+{
+	static const char key[] = "lab.feed=";
+	char cmdline[4096];
+	int feed = 0;
+
+	read_file("/proc/cmdline", cmdline, sizeof(cmdline));
+	for (char *token = strtok(cmdline, " \t\n"); token; token = strtok(NULL, " \t\n")) {
+		if (strncmp(token, key, sizeof(key) - 1))
+			continue;
+		if (feed)
+			fail("lab.feed is given more than once");
+		if (strcmp(token + sizeof(key) - 1, "1"))
+			fail("unknown %s", token);
+		feed = 1;
+	}
+	return feed;
+}
+
 static const char *resolve_name(const char *path, char *resolved)
 {
 	if (!realpath(path, resolved))
@@ -163,7 +184,7 @@ static void require_watchdog(void)
 		fail("nowayout is not 1");
 }
 
-static void arm_watchdog(void)
+static int arm_watchdog(void)
 {
 	struct watchdog_info info = { 0 };
 	int timeout = TIMEOUT_SECONDS;
@@ -190,11 +211,61 @@ static void arm_watchdog(void)
 		fail("timeout is %d, expected %d", timeout, TIMEOUT_SECONDS);
 	if (pretimeout != TIMEOUT_SECONDS / 2)
 		fail("pretimeout is %d, expected 15", pretimeout);
+	return fd;
+}
+
+static void __attribute__((noreturn)) feed_watchdog(int watchdog, int shutdown)
+{
+	static const char ready[] = "ready\n";
+	static const char done[] = "done\n";
+	char message[16];
+	int timeout = FEED_TIMEOUT_SECONDS;
+	int pretimeout = 0;
+	int keep_error;
+	int write_error;
+	int timeout_error;
+	int pretimeout_error;
+	ssize_t count = read(shutdown, message, sizeof(message));
+
+	if (count < 0)
+		fail("read %s: %s", SHUTDOWN_FILE, strerror(errno));
+	if (count != sizeof(ready) - 1 || memcmp(message, ready, sizeof(ready) - 1))
+		fail("%s is not ready", SHUTDOWN_FILE);
+	keep_error = ioctl(watchdog, WDIOC_KEEPALIVE, 0) < 0 ? errno : 0;
+	count = write(watchdog, "", 1);
+	write_error = count < 0 ? errno : count == 1 ? 0 : EIO;
+	timeout_error = ioctl(watchdog, WDIOC_SETTIMEOUT, &timeout) < 0 ? errno : 0;
+	pretimeout_error = ioctl(watchdog, WDIOC_SETPRETIMEOUT, &pretimeout) < 0 ? errno : 0;
+	if (printf("LAB feed keep=%d write=%d timeout=%d pretimeout=%d\n", keep_error, write_error,
+		   timeout_error, pretimeout_error) < 0 || fflush(stdout))
+		fail("console write: %s", strerror(errno));
+	tcdrain(STDOUT_FILENO);
+	count = write(shutdown, done, sizeof(done) - 1);
+	if (count != sizeof(done) - 1)
+		fail("write %s: %s", SHUTDOWN_FILE, count < 0 ? strerror(errno) : "short write");
+	_exit(0);
+}
+
+static void start_feeder(int watchdog)
+{
+	int shutdown = open(SHUTDOWN_FILE, O_RDWR | O_CLOEXEC);
+	pid_t child;
+
+	if (shutdown < 0)
+		fail("open %s: %s", SHUTDOWN_FILE, strerror(errno));
+	child = fork();
+	if (child < 0)
+		fail("fork: %s", strerror(errno));
+	if (!child)
+		feed_watchdog(watchdog, shutdown);
+	close(shutdown);
 }
 
 int main(void)
 {
 	const struct action *action;
+	int watchdog = -1;
+	int feed;
 
 	if (getpid() != 1)
 		fail("not running as PID 1");
@@ -204,12 +275,15 @@ int main(void)
 	mount_filesystem("sysfs", "/sys");
 	require_machine();
 	action = select_action();
+	feed = select_feed();
 	require_watchdog();
 	if (action->opened)
-		arm_watchdog();
+		watchdog = arm_watchdog();
 	if (printf("LAB init action=%s opened=%d\n", action->name, action->opened) < 0 || fflush(stdout))
 		fail("console write: %s", strerror(errno));
 	tcdrain(STDOUT_FILENO);
+	if (feed && action->opened)
+		start_feeder(watchdog);
 	if (action->mode == LINUX_REBOOT_CMD_RESTART2)
 		syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, action->mode, action->name);
 	else
