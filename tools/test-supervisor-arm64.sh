@@ -23,9 +23,12 @@ printf '%s\n' '#!/bin/sh' 'exec qemu-aarch64 "$0.arm64" "$@"' >"$out"
 chmod 755 "$out"
 WRAPPER
 chmod +x "$work/cc"
-CC="$work/cc" "$binary" --test-threads=1 refused_reboot a_router_outage a_restored_network a_committed_boot_that_stays_offline >"$work/tests.log" 2>&1 || {
+CC="$work/cc" "$binary" --test-threads=1 \
+    refused_reboot a_router_outage a_restored_network a_committed_boot_that_stays_offline \
+    the_last_moment_before_the_deadline a_confirmation_seen_at_the_deadline \
+    a_confirmed_trial_is_committed a_committed_boot_reports_health >"$work/tests.log" 2>&1 || {
     cat "$work/tests.log" >&2
     exit 1
 }
 cat "$work/tests.log"
-grep -q '^test result: ok. 4 passed; 0 failed;' "$work/tests.log"
+grep -q '^test result: ok. 8 passed; 0 failed;' "$work/tests.log"
