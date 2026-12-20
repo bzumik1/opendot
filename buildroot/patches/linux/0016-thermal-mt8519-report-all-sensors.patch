@@ -1,0 +1,81 @@
+Subject: [PATCH] thermal: mediatek: expose all six MT8519 readings together
+
+A zone maximum can hide an invalid sensor. Give the OpenDot agent a
+read-only scan in sensor order including THERMAL_TEMP_INVALID for any
+bad reading. Keep the existing maximum and thermal policy for the
+kernel. Remove the diagnostic file before unregistering the zone.
+
+---
+--- a/drivers/thermal/mediatek/auxadc_thermal.c
++++ b/drivers/thermal/mediatek/auxadc_thermal.c
+@@ -343,6 +343,8 @@
+ };
+ 
+ struct mtk_thermal {
++	struct device *zone;
++	struct device_attribute temperatures;
+ 	struct device *dev;
+ 	void __iomem *thermal_base;
+ 
+@@ -1367,6 +1369,48 @@
+ 	writel((tmp & (~0x10e)), mt->thermal_base + TEMP_MSRCTL1);
+ }
+ 
++static ssize_t opendot_temperatures_show(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	struct mtk_thermal *mt = container_of(attr, struct mtk_thermal, temperatures);
++	int values[MT8519_NUM_SENSORS];
++	int i;
++
++	for (i = 0; i < MT8519_NUM_SENSORS; i++) {
++		u32 raw = readl(mt->thermal_base + mt8519_msr[i]);
++		int temp = mt->raw_to_mcelsius(mt, mt8519_bank_data[i], raw);
++
++		values[i] = mtk_thermal_temp_is_valid(temp) ? temp : THERMAL_TEMP_INVALID;
++	}
++
++	return sysfs_emit(buf, "%d %d %d %d %d %d\n", values[0], values[1],
++			  values[2], values[3], values[4], values[5]);
++}
++
++static void mt8519_remove_temperatures(void *data)
++{
++	struct mtk_thermal *mt = data;
++
++	device_remove_file(mt->zone, &mt->temperatures);
++}
++
++static int mt8519_add_temperatures(struct mtk_thermal *mt,
++				   struct thermal_zone_device *tz)
++{
++	int ret;
++
++	mt->zone = thermal_zone_device(tz);
++	sysfs_attr_init(&mt->temperatures.attr);
++	mt->temperatures.attr.name = "opendot_temperatures";
++	mt->temperatures.attr.mode = 0444;
++	mt->temperatures.show = opendot_temperatures_show;
++	ret = device_create_file(mt->zone, &mt->temperatures);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(mt->dev, mt8519_remove_temperatures, mt);
++}
++
+ static int mtk_thermal_probe(struct platform_device *pdev)
+ {
+ 	int ret, i, ctrl_id;
+@@ -1466,6 +1510,12 @@
+ 	if (IS_ERR(tzdev))
+ 		return PTR_ERR(tzdev);
+ 
++	if (mt->conf == &mt8519_thermal_data) {
++		ret = mt8519_add_temperatures(mt, tzdev);
++		if (ret)
++			dev_warn(mt->dev, "thermal diagnostics unavailable: %d\n", ret);
++	}
++
+ 	ret = devm_thermal_add_hwmon_sysfs(&pdev->dev, tzdev);
+ 	if (ret)
+ 		dev_warn(&pdev->dev, "error in thermal_add_hwmon_sysfs");

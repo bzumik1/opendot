@@ -200,6 +200,8 @@ int main(void)
 	run_probe("/keys");
 	device = "tsl2540";
 	run_probe("/registers");
+	device = "mt8519";
+	run_probe("/thermal");
 	dprintf(1, "LED-PASS max=255,31\n");
 	halt();
 	return 0;

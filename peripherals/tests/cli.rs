@@ -73,7 +73,7 @@ fn inventory_and_simulation_change_no_file() {
         r#""multi_index":["green","red","blue"]"#,
         r#""visible_raw":321"#,
         r#""lux":null"#,
-        r#""millidegrees":33391"#,
+        r#""millidegrees":33391,"six_readings":false"#,
         r#""event":"event0","dev":"13:64""#,
     ] {
         assert!(text.contains(part), "{part} not in {text}");
@@ -92,6 +92,28 @@ fn inventory_and_simulation_change_no_file() {
     let mut after = BTreeMap::new();
     snapshot(&sysfs.0, &mut after);
     assert_eq!(before, after);
+}
+
+#[test]
+fn inventory_reports_complete_and_invalid_scans() {
+    let sysfs = bench();
+    let path = "class/thermal/thermal_zone0/opendot_temperatures";
+    let args = ["inventory", "--sysfs", sysfs.0.to_str().unwrap()];
+    sysfs.put(path, "30123 32100 33789 32456 31500 31222");
+    let out = run(&args);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains(r#""millidegrees":33789,"six_readings":true"#)
+    );
+    sysfs.put(path, "30123 32100 33789 32456 -274000 31222");
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(r#""cpu":{"error":"#));
+    assert!(!text.contains("millidegrees"));
+    assert!(text.contains(r#""visible_raw":321"#));
 }
 
 #[test]

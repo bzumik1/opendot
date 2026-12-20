@@ -157,16 +157,18 @@ fn input_json(info: &InputInfo) -> String {
 
 fn inventory(sysfs: &str) -> Result<ExitCode> {
     let files = Tree::new(sysfs);
+    let mut temperatures = thermal::Reader::default();
     let sections = [
         ("ring", ring_json(&files)),
         ("light", light::read(&files).map(|l| light_json(&l))),
         (
             "cpu",
-            thermal::read(&files).map(|t| {
+            temperatures.read(&files).map(|t| {
                 format!(
-                    r#"{{"device":{},"millidegrees":{}}}"#,
+                    r#"{{"device":{},"millidegrees":{},"six_readings":{}}}"#,
                     json(&t.device),
-                    t.millidegrees
+                    t.millidegrees,
+                    temperatures.requires_all()
                 )
             }),
         ),

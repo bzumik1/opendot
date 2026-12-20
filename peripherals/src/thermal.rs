@@ -14,21 +14,65 @@ pub struct Temperature {
     pub millidegrees: i32,
 }
 
+#[derive(Default)]
+pub struct Reader {
+    require_all: bool,
+}
+
+impl Reader {
+    pub fn requires_all(&self) -> bool {
+        self.require_all
+    }
+
+    pub fn read(&mut self, files: &dyn Files) -> Result<Temperature> {
+        let device = files::find_by(files, "class/thermal", "thermal_zone", "type", KIND, WHAT)?;
+        let path = format!("{device}/opendot_temperatures");
+        let millidegrees = match files.read(&path) {
+            Ok(text) => {
+                self.require_all = true;
+                maximum(&text)
+                    .ok_or_else(|| Error::invalid(path, "expected six valid temperatures"))?
+            }
+            Err(e) if !self.require_all && e.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = format!("{device}/temp");
+                let value = files::number(files, &legacy)?;
+                if !DRIVER_RANGE.contains(&value) {
+                    return Err(Error::invalid(
+                        legacy,
+                        format!("{value} is outside what the driver measures"),
+                    ));
+                }
+                value
+            }
+            Err(e) => {
+                self.require_all = true;
+                return Err(Error::Io(path, e));
+            }
+        };
+        if files::text(files, &format!("{device}/type"))? != KIND {
+            return Err(Error::Changed(WHAT));
+        }
+        Ok(Temperature {
+            device,
+            millidegrees,
+        })
+    }
+}
+
+fn maximum(text: &str) -> Option<i32> {
+    let mut fields = text.strip_suffix('\n')?.split(' ');
+    let mut hottest = i32::MIN;
+    for _ in 0..6 {
+        let field = fields.next()?;
+        let value: i32 = field.parse().ok()?;
+        if !DRIVER_RANGE.contains(&value) || field != value.to_string() {
+            return None;
+        }
+        hottest = hottest.max(value);
+    }
+    fields.next().is_none().then_some(hottest)
+}
+
 pub fn read(files: &dyn Files) -> Result<Temperature> {
-    let device = files::find_by(files, "class/thermal", "thermal_zone", "type", KIND, WHAT)?;
-    let path = format!("{device}/temp");
-    let millidegrees = files::number(files, &path)?;
-    if files::text(files, &format!("{device}/type"))? != KIND {
-        return Err(Error::Changed(WHAT));
-    }
-    if !DRIVER_RANGE.contains(&millidegrees) {
-        return Err(Error::invalid(
-            path,
-            format!("{millidegrees} is outside what the driver measures"),
-        ));
-    }
-    Ok(Temperature {
-        device,
-        millidegrees,
-    })
+    Reader::default().read(files)
 }

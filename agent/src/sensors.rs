@@ -89,7 +89,11 @@ impl Sensors {
 
     pub fn start(root: PathBuf, timing: Timing) -> Result<Arc<Self>, String> {
         let sensors = Arc::new(Self::new(timing));
-        sensors.sample("CPU temperature", CPU, root.clone(), cpu)?;
+        let mut temperatures = thermal::Reader::default();
+        sensors.sample("CPU temperature", CPU, root.clone(), move |files| {
+            let temperature = temperatures.read(files)?;
+            Ok([Some(temperature.millidegrees as f32 / 1000.0)])
+        })?;
         let mut settings = None;
         sensors.sample("light sensor", LIGHT, root, move |files| {
             light(files, &mut settings)
@@ -149,11 +153,6 @@ impl Sensors {
             sent: [None; COUNT],
         }
     }
-}
-
-fn cpu(files: &dyn Files) -> Reading<[Option<f32>; 1]> {
-    let temperature = thermal::read(files)?;
-    Ok([Some(temperature.millidegrees as f32 / 1000.0)])
 }
 
 fn light(files: &dyn Files, known: &mut Option<light::Settings>) -> Reading<[Option<f32>; 2]> {
@@ -395,6 +394,26 @@ mod tests {
             sysfs.put(&path, good);
             until(&sensors, all);
         }
+    }
+
+    #[test]
+    fn a_partial_scan_cannot_disappear_behind_a_legacy_maximum() {
+        let sysfs = Sysfs::bench();
+        let sensors = sysfs.sensors();
+        let path = format!("{ZONE}/opendot_temperatures");
+        let all = [Some(49.5), Some(0.0), Some(0.0)];
+        let missing = [None, Some(0.0), Some(0.0)];
+        until(&sensors, [Some(33.12), Some(0.0), Some(0.0)]);
+        sysfs.put(&path, "31000 32000 49500 33000 34000 35000");
+        until(&sensors, all);
+        sysfs.rename(&path, "gone");
+        until(&sensors, missing);
+        sysfs.rename("gone", &path);
+        until(&sensors, all);
+        sysfs.put(&path, "31000 32000 49500 -274000 34000 35000");
+        until(&sensors, missing);
+        sysfs.put(&path, "31000 32000 49500 33000 34000 35000");
+        until(&sensors, all);
     }
 
     #[test]

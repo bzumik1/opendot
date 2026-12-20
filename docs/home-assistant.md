@@ -176,11 +176,11 @@ Home Assistant keys a config entry on the MAC address, so the identity comes fro
 
 ### Sensors
 
-`--sensors /sys` adds three diagnostic sensors with state class `measurement`. The reading is `thermal::read` and `light::read` of [`opendot-peripherals`](peripherals.md), which find the devices by `type` and `name`, never by number, and write nothing.
+`--sensors /sys` adds three diagnostic sensors with state class `measurement`. The agent uses `thermal::Reader` and `light::read` of [`opendot-peripherals`](peripherals.md), which find the devices by `type` and `name`, never by number, and write nothing.
 
 | Object id | Value |
 |---|---|
-| `cpu_temperature` | the `cpu-thermal` zone in °C, device class `temperature`. It is the hottest sensor of the SoC, **not the room** |
+| `cpu_temperature` | the hottest SoC sensor in °C, device class `temperature`. The [six readings](peripherals.md#cpu-temperature) must all be valid once detected. Older kernels provide only the zone maximum. |
 | `light_channel_0_raw`, `light_channel_1_raw` | the raw counts of the TSL2540, without a unit or device class. **They are not lux**, and counts taken with another gain or integration time must not be compared |
 
 - Each device has its own thread that reads it every 10 s; connections only look at the last sample, once a second. A read that is slow or hangs (the first light read after power-up takes about 0.8 s) holds up neither the other device nor voice.
@@ -234,6 +234,7 @@ The script runs `tools/ha-core-sensors-check.py` in the official Home Assistant 
 | `--sensors` not given, or dropped later | no entity in the registry or the state machine | the same |
 | snapshots 1 and 2 | 33.12 and 32.984 °C, shown with one decimal | 0 and 0, not "unknown" |
 | -274000 in the zone, then 65535 in channel 0 | unknown | 0 and 0, then unknown and 0 |
+| one invalid sensor or loss of the six readings after detection | unknown until the full scan returns | unaffected |
 | both devices removed, then back under other numbers | unknown, then the value | the same |
 | one device's read hangs | unknown once the sample is older than 30 s; light goes on | the same the other way round |
 | agent killed | unavailable | unavailable |
@@ -245,6 +246,8 @@ Every change of state is recorded, and distinct values in the three sensors show
 
 - **A stopped agent is noticed late.** Home Assistant finds a silent connection by its own pings, which took about 2 minutes; until then it shows the last value, older than the 30 s the agent allows. The agent cannot change that while it does not run.
 - The state machine has `33.1199989318848` for 33.12, because ESPHome sends a float32. The interface rounds it to the suggested decimals.
+
+On 2026-12-20 the synthetic replay passed 75 checks before the Core restart and 39 afterwards. With a legacy maximum of 46.5 °C still present, Core showed 50.2 °C for the complete scan, unknown after a single sensor fault, 48.1 °C on recovery, unknown after removal of the attribute and 48.1 °C when it returned. Both light counts stayed at 5 and 3.
 
 Result on 2026-12-19, x86-64 debug build: PASS with the snapshots (76 checks, then 34 after the restart of Home Assistant) and without them (75 and 34). As a control, three agents broken on purpose each failed the check: the channels swapped, 0 sent as missing, and no age limit.
 

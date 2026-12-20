@@ -370,6 +370,17 @@ async def second_part(hass, directory, agents, known):
     watch.only(0, allowed(values(46.5, 5, 3), NOTHING, GONE), "Home Assistant restarted")
     check(identity(check_registry(hass, entry)) == known, "Home Assistant restarted and connected: the same four registry entries")
 
+    path = f"{ZONE}/opendot_temperatures"
+    sysfs.put(path, "31400 40200 38900 50200 37800 48100")
+    await watch.until(values(50.2, 5, 3), SAMPLE + SLACK, "the hottest of six overrides the legacy value")
+    sysfs.put(path, "31400 40200 -274000 50200 37800 48100")
+    await watch.until(values(UNKNOWN, 5, 3), SAMPLE + SLACK, "one invalid CPU sensor hides the partial maximum")
+    sysfs.put(path, "31400 40200 39000 40100 37800 48100")
+    await watch.until(values(48.1, 5, 3), SAMPLE + SLACK, "all six CPU sensors recover")
+    sysfs.move(path, "gone-temperatures")
+    await watch.until(values(UNKNOWN, 5, 3), SAMPLE + SLACK, "loss of the six readings cannot restore legacy mode")
+    sysfs.move("gone-temperatures", path)
+    await watch.until(values(48.1, 5, 3), SAMPLE + SLACK, "the complete reading returns")
     await agent.kill()
     agents.start()
     await without_sensors(hass, entry, "option off again")
