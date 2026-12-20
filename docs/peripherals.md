@@ -24,6 +24,8 @@ Linux 6.12.120 with the echo64 patches of this repository, and a passive listing
 | `multi_index` | `green red blue` (bench) | `red green blue`; the driver applies `rgb-map` |
 | Idle state | brightness 0, intensity `0 0 0` (bench) | brightness 255, intensity `0 0 0`: the probe sets the full PWM with the colours off |
 
+On 20 December 2026 a [read-only Linux check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888974989) found `gpio-keys` on `event0` with physical path `gpio-keys/input0`, key bits 113, 114, 115 and 138 and switch bit 14. The nonexclusive readers received no events during the observation windows. No physical press was confirmed. This establishes the advertised capabilities only. The bootloader samples the CPLD separately.
+
 ## Finding the devices
 
 Nothing is found by its number, which depends on the probe order.

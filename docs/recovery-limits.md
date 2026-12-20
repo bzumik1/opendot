@@ -10,13 +10,23 @@ On 20 December the [read-only preflight](https://github.com/bzumik1/opendot/issu
 
 A [passive storage check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) on the same day found both boot and both system volumes with `corrupted=0` and `upd_marker=0`. MTD 7 reported two corrected bits, zero ECC failures and zero bad blocks. UBI reported zero bad physical eraseblocks, 40 reserved for bad blocks and a maximum erase counter of four. These are sysfs observations. They neither verify the contents of the volumes nor read the bootable flags in the A/B records.
 
-For an approved read-only check, use a single address from a trusted DHCP record or the literal hostname `opendot` in place of `$BENCH_IPV4` below. The helper resolves that one name to a single distinct RFC 1918 IPv4 address. It passes the numeric result to SSH with the same mandatory host pin. Multiple distinct answers, resolution failure and public addresses stop the name lookup before SSH. Both modes use the existing per-unit files kept outside the repository.
+For an approved read-only check, use a single address from a trusted DHCP record or the literal hostname `opendot` in place of `$BENCH_IPV4` below. The helper resolves that one name to a single distinct RFC 1918 IPv4 address. It passes the numeric result to SSH with the same mandatory host pin. Multiple distinct answers, resolution failure and public addresses stop the name lookup before SSH. All modes use the existing per-unit files kept outside the repository.
 
 ```sh
 python3 -I -B tools/bench-status.py "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
 ```
 
 The pin file must contain one entry of the form `opendot-bench ssh-ed25519 PUBLIC_KEY`. The client uses the supplied identity file without an agent, ignores SSH configuration and other host databases, and never saves a new host key. A timeout or mismatch is a reason to stop and check the address and provisioning records independently. Never replace the pin with an unverified key from the network. The check reads kernel release, uptime and the boot handoff. The sequence and failure count describe the handoff, which can differ from the current record. No reachability marker is set. The command does not acquire a lock, confirm a trial, or authorize a write.
+
+On a normal boot, inspect the committed slot and the bootable flags in a separate read-only session.
+
+```sh
+python3 -I -B tools/bench-status.py --records "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+This checks read-only UBI on MTD 7 and the name, type, geometry and update and corruption flags of `cache` before and after the reads. The remote command requests only the first 64 bytes of LEB 0 and LEB 1 at offsets 0 and 258048. It requires identical records, a valid CRC and header, known flags, a bootable active slot and a failure threshold in the range 1 to 7. The slot and sequence must agree with the normal boot handoff. A split pair or a change since boot stops the check without trying to choose a winner. No raw record is printed. The flags describe boot policy and do not establish that either system image will load.
+
+On 20 December 2026 the [bench record check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888974989) found two matching records at sequence 7. Both slots were marked bootable, with A committed, automatic fallback enabled and `max_fail=3`. The current boot handoff agreed. No trial or restart was requested.
 
 For the [Session A](audio.md#preconditions-for-session-a) preflight only, use the same pinned bench connection with the following option.
 

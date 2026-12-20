@@ -6,10 +6,12 @@ from pathlib import Path
 import re
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 
 ALIAS = "opendot-bench"
@@ -40,6 +42,26 @@ check
 busybox head -c {FIT_SIZE} /dev/ubi0_7
 busybox head -c {FIT_SIZE} /dev/ubi0_8
 check"""
+RECORD_REQUEST = f"""set -eu
+ubi=/sys/class/ubi/ubi0
+volume=${{ubi}}_11
+check() {{
+    [ "$(cat "$ubi/mtd_num")" = 7 ]
+    [ "$(cat "$ubi/ro_mode")" = 1 ]
+    [ "$(cat "$volume/name")" = cache ]
+    [ "$(cat "$volume/type")" = dynamic ]
+    [ "$(cat "$volume/reserved_ebs")" = 20 ]
+    [ "$(cat "$volume/usable_eb_size")" = 258048 ]
+    [ "$(cat "$volume/upd_marker")" = 0 ]
+    [ "$(cat "$volume/corrupted")" = 0 ]
+    [ ! -L /dev/ubi0_11 ]
+    [ -c /dev/ubi0_11 ]
+}}
+check
+({REQUEST}) || exit 1
+busybox dd if=/dev/ubi0_11 bs=64 count=1
+busybox dd if=/dev/ubi0_11 bs=64 skip=4032 count=1
+check"""
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
     "fallback-load-failed", "manual", "both-failing", "no-record",
@@ -67,7 +89,7 @@ def bench_address(address):
     return ip
 
 
-def command(address, identity, *, audio=False):
+def command(address, identity, *, audio=False, records=False):
     ip = bench_address(address)
     if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved:
         raise ValueError
@@ -82,7 +104,7 @@ def command(address, identity, *, audio=False):
         "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=pin",
         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"HostKeyAlias={ALIAS}",
-        f"root@{ip}", AUDIO_REQUEST if audio else REQUEST,
+        f"root@{ip}", AUDIO_REQUEST if audio else RECORD_REQUEST if records else REQUEST,
     ]
 
 
@@ -112,7 +134,7 @@ def exchange(args, directory, timeout=12, limit=256):
                 child.kill()
 
 
-def report(data, *, audio=False):
+def report(data, *, audio=False, committed=None):
     kernel, times, chosen = data.split(b"\n", 2)
     if not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+-echo64", kernel):
         raise ValueError
@@ -124,6 +146,8 @@ def report(data, *, audio=False):
         raise ValueError
     trial, fails, seq = (int.from_bytes(cells[i:i + 4], "big") for i in (0, 4, 8))
     if trial != int(reason in ("trial", "key")) or fails > 15 or (reason == "no-record" and seq):
+        raise ValueError
+    if committed is not None and (slot, seq, reason) != (*committed, "normal"):
         raise ValueError
     if audio and (kernel, slot, reason, trial, fails, seq) != (
         b"6.12.120-echo64", b"a", "normal", 0, 0, 7
@@ -144,17 +168,33 @@ def audio_report(data):
     return status + " boot_a=match boot_b=match"
 
 
+def record_report(data):
+    first, second = data[-128:-64], data[-64:]
+    if len(first) != 64 or first != second:
+        raise ValueError
+    magic, version, length, seq, active, flags, maximum = struct.unpack_from("<4sHHIBBB", first)
+    if ((magic, version, length) != (b"ODBR", 1, 64)
+            or zlib.crc32(first[:60]) != int.from_bytes(first[60:], "little")
+            or seq in (0, 0xffffffff) or active > 1 or flags & ~7
+            or not flags & (1 << active) or not 1 <= maximum <= 7):
+        raise ValueError
+    status = report(data[:-128], committed=((b"a", b"b")[active], seq))
+    return (f"{status} records=match bootable_a={flags & 1} bootable_b={(flags >> 1) & 1}"
+            f" fallback={(flags >> 2) & 1} max_fail={maximum}")
+
+
 def main(argv):
     audio = argv[:1] == ["--audio-preflight"]
-    if audio:
+    records = argv[:1] == ["--records"]
+    if audio or records:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight|--records] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
         pin = pinned_key(Path(hosts))
-        args = command(address, Path(key), audio=audio)
+        args = command(address, Path(key), audio=audio, records=records)
     except (OSError, ValueError, RuntimeError):
         print("Invalid address, bench pin or identity path.", file=sys.stderr)
         return 2
@@ -163,6 +203,8 @@ def main(argv):
             Path(directory, "pin").write_bytes(pin)
             if audio:
                 result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
+            elif records:
+                result = record_report(exchange(args, directory, limit=384))
             else:
                 result = report(exchange(args, directory))
     except (OSError, ValueError, subprocess.TimeoutExpired):
