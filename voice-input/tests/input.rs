@@ -263,6 +263,89 @@ fn a_restarted_session_has_nothing_captured_before_the_restart() {
     }
 }
 
+fn step_of(rig: &mut Rig, frames: u64) -> State {
+    let (block, captured) = rig.microphones.block_of(frames);
+    rig.now.fetch_add(1, Ordering::SeqCst);
+    rig.now.fetch_max(
+        rig.microphones.timebase().ns(rig.microphones.frame()),
+        Ordering::SeqCst,
+    );
+    rig.input.block(&block, captured)
+}
+
+#[test]
+fn a_restart_while_captured_frames_are_undelivered_keeps_only_what_follows_it() {
+    const BLOCKS: [u64; 5] = [301, 509, 1013, 1499, 211];
+    const FIR_SPAN: u64 = VOICE_TAPS as u64 - 1;
+    for ppm in [-450, 0, 450] {
+        for backlog_ms in [9, 35, 55] {
+            for seed in 1..=5 {
+                let case = format!("seed {seed} ppm {ppm} backlog {backlog_ms} ms");
+                let mut rig = Rig::new(seed, POLARITY, 0);
+                rig.microphones.drift(ppm);
+                rig.until(State::Open);
+                let mut session = rig.tap.start(ALL).expect(&case);
+                rig.run(50_000);
+                let last_read = rig.microphones.frame();
+                let restarted = (last_read + backlog_ms * FRAMES_PER_MS).next_multiple_of(6) + seed;
+                assert_ne!(restarted % 6, 0, "{case}");
+                let restarted_ns = rig.microphones.timebase().ns(restarted);
+                assert!(restarted_ns > rig.now.load(Ordering::SeqCst), "{case}");
+                let dropped = rig.tap.dropped();
+                rig.now.store(restarted_ns, Ordering::SeqCst);
+                session.restart();
+                assert!(rig.tap.dropped() > dropped, "{case}");
+                assert_eq!(session.capture(), Capture::Running, "{case}");
+
+                let mut sent = Vec::new();
+                assert_eq!(drain(&mut session, &mut sent), Read::Pending, "{case}");
+                assert!(sent.is_empty(), "{case}");
+                let mut late = 0;
+                let (before, after) = loop {
+                    let before = rig.microphones.frame();
+                    let state = step_of(&mut rig, BLOCKS[late % BLOCKS.len()]);
+                    assert_eq!(state, State::Open, "{case}");
+                    let after = rig.microphones.frame();
+                    assert_eq!(drain(&mut session, &mut sent), Read::Pending, "{case}");
+                    assert!(sent.is_empty(), "{case}");
+                    if after > restarted {
+                        break (before, after);
+                    }
+                    late += 1;
+                    let now = rig.now.load(Ordering::SeqCst);
+                    assert_eq!(now, restarted_ns + late as u64, "{case}");
+                };
+                assert!(late >= 1, "{case}");
+                assert!(before < restarted && restarted < after, "{case}");
+
+                let read = rig.stream(&mut session, 60_000, &mut sent);
+                assert_eq!(read, Read::Pending, "{case}");
+                assert!(!sent.is_empty(), "{case}");
+                let from = last_read.saturating_sub(2 * LONGEST_BLOCK);
+                let to = restarted + 4 * LONGEST_BLOCK;
+                let found = Reference::new(0).locate(&rig, &sent, from, to);
+                assert_eq!(found.len(), 1, "{found:?} {case}");
+                let earliest = found[0] - FIR_SPAN;
+                assert!(
+                    earliest >= restarted,
+                    "earliest {earliest} before restart {restarted} {case}"
+                );
+                assert!(
+                    earliest - restarted <= CLOCK_ERROR + 12,
+                    "earliest {earliest} late after restart {restarted} {case}"
+                );
+                let last = found[0] + 6 * (sent.len() as u64 - 1);
+                let delay = rig.microphones.frame() - 1 - last;
+                let retention = rig.input.retention_frames() as u64;
+                assert!(
+                    (retention..retention + 32 * 6).contains(&delay),
+                    "{delay} {case}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_restarted_session_still_ends_with_all_its_samples() {
     const SAMPLES: usize = 8000;
