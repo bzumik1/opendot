@@ -21,8 +21,13 @@ if [ "$mode" = real ] || [ "$mode" = real-rounds ]; then
 	refused=$(realpath "${6:?the directory made by make-ota-test-package.sh}")/refused
 	set -- --mount "type=bind,src=$approvals,dst=/approvals,readonly" \
 		--mount "type=bind,src=$refused,dst=/refused,readonly"
+elif [ "$mode" = nand ]; then
+    [ "$#" -eq 5 ] || exit 2
+    case "$5" in ''|*[!0-9a-f]*) exit 2 ;; esac
+    [ "${#5}" -eq 64 ] || exit 2
+    set -- --mount "type=volume,src=$5,dst=/relay,readonly"
 else
-	set --
+    set --
 fi
 repo=$(dirname "$(dirname "$(realpath "$0")")")
 

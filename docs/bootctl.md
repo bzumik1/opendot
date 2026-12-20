@@ -248,6 +248,26 @@ Use the independent `opendot_boot` integration for read-only lab observations. I
 
 The `boot` mode of `tools/ha-ota-check.sh` exercises Core and the real Rust adapter against a loopback test peer with a disposable key. The OTA lab includes this mode in `all`. Separately, the ARM64 health guest uses the same adapter and the real observer across a split commit and repair. Neither test runs Core against physical NAND or establishes device reachability through a router.
 
+### Observing an interrupted ARM64 commit from Core
+
+After the OTA lab builds the health guest and static host binaries, run the following from the repository root with the pinned Core image available locally.
+
+```sh
+LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh target/x86_64-unknown-linux-gnu/release
+```
+
+The two containers have no external network. A temporary Docker volume holds the QEMU serial socket. Core connects to the local observation adapter over a Unix socket. A test relay carries its 40-byte challenge and the guest's 320-byte signed response as hex over the serial console. The relay has only the fixture public key. The observer inside the guest reads the running identity and the two UBI copies for each challenge. Neither the serial link nor the sensor can order or confirm a trial.
+
+The lab runs a trial fixture for A and then B in one kernel boot. The initial configuration check takes one sample on A. Six further samples must reach the same Core entity, each with a fresh challenge. For each slot the guest pauses at the following points.
+
+| Point | Sensor | Boot sequence | Current sequence |
+|---|---|---|---|
+| Before the writer starts | `other-slot` | 2 | 2 |
+| Writer killed after changing one copy | `undecided` | 2 | null |
+| Copies agree after repair | `committed` | 2 | 3 |
+
+The last observation precedes supervisor settlement. It describes the record only. The guest separately verifies rejection of early settlement, successful settlement after repair, two logical record changes, unchanged unrelated data and UBI detach. The runner requires both slot results, seven distinct challenges and a clean guest shutdown. This lab observes a guest-controlled transaction. It does not exercise a Home Assistant install on NAND, a network outage or a hardware power cut.
+
 ## The controller and failed builds
 
 `Controller` runs on the remote side. An `Order` says what is expected before the device reboots: device key, the `boot_id` it starts from, slot, `seq` and `BuildIdentity`. The build must come from the release manifest, not from the device.

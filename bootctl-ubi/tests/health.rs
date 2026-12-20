@@ -242,7 +242,44 @@ fn check_sample(json: &str, running: &bootctl::RunningSystem, standing: &str, se
 
 const READ_SOCKET: &str = "/run/boot-read.sock";
 
-fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, seq: &str) {
+fn relay_sample(port: u16, slot: bootctl::Slot, step: u64) {
+    use bootctl::confirm::SIGNED_STATEMENT_BYTES;
+    use bootctl::identity::{hex, unhex};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    use std::time::Duration;
+
+    let mut console = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/console")
+        .unwrap();
+    writeln!(console, "ODHA ready {slot} {step}").unwrap();
+    let mut line = [0; 81];
+    console.read_exact(&mut line).unwrap();
+    assert_eq!(line[80], b'\n');
+    let query = unhex::<40>(std::str::from_utf8(&line[..80]).unwrap()).unwrap();
+    assert_eq!(&query[..8], b"ODREAD2\n");
+    let limit = Duration::from_secs(8);
+    let mut socket =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit).unwrap();
+    socket.set_read_timeout(Some(limit)).unwrap();
+    socket.set_write_timeout(Some(limit)).unwrap();
+    socket.write_all(&query).unwrap();
+    socket.shutdown(Shutdown::Write).unwrap();
+    let mut answer = [0; SIGNED_STATEMENT_BYTES];
+    socket.read_exact(&mut answer).unwrap();
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    writeln!(console, "ODHA answer {}", hex(&answer)).unwrap();
+}
+
+fn observe_boot(
+    running: &bootctl::RunningSystem,
+    changes: u64,
+    standing: &str,
+    seq: &str,
+    relay: Option<u16>,
+) {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     let before = raw_copies();
@@ -261,6 +298,13 @@ fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, 
         "{json}"
     );
     check_sample(&json, running, standing, seq);
+    if let Some(port) = relay {
+        let slot = running.boot().slot;
+        relay_sample(port, slot, changes);
+        if slot == bootctl::Slot::A && changes == 0 {
+            relay_sample(port, slot, changes);
+        }
+    }
     assert_eq!(before, raw_copies());
     assert_flash_changes(changes);
     println!("LAB controller observation={standing} current_seq={seq} extra_writes=0");
@@ -331,7 +375,24 @@ fn interrupted_trial() {
     let new = expected.encode().unwrap();
     let mut store = prepare(&initial);
     store.close();
-    let (mut observer, device, port) = start_observer(if scenario == "split" { 3 } else { 2 });
+    let bridge = std::env::var("OPENDOT_HA").as_deref() == Ok("1");
+    assert_eq!(
+        bridge,
+        fs::read_to_string("/proc/cmdline")
+            .unwrap()
+            .split_whitespace()
+            .any(|arg| arg == "lab.ha=1")
+    );
+    let samples = if bridge {
+        assert_eq!(scenario, "split");
+        6 + u8::from(slot == bootctl::Slot::A)
+    } else if scenario == "split" {
+        3
+    } else {
+        2
+    };
+    let (mut observer, device, port) = start_observer(samples);
+    let relay = bridge.then(|| port.parse::<u16>().unwrap());
     let mut adapter = std::process::Command::new("/controller")
         .args(["serve-boot", READ_SOCKET, &device, &port])
         .stdout(std::process::Stdio::piped())
@@ -346,13 +407,13 @@ fn interrupted_trial() {
         .read_exact(&mut ready)
         .unwrap();
     assert_eq!(&ready, b"ready\n");
-    observe_boot(&running, 0, "other-slot", "2");
+    observe_boot(&running, 0, "other-slot", "2", relay);
     let mut link = health::Watched::start(&running, DeviceLink::default());
     health::remote::begin(&running);
     interrupt(&mut link);
     nand::wait_for("the first copy's old block", || nand::status("log") >= 4);
     assert_flash_changes(1);
-    observe_boot(&running, 1, "undecided", "null");
+    observe_boot(&running, 1, "undecided", "null", relay);
     store.reopen();
     store.changes += 1;
     let divergent = checkpoint(&mut store, 1);
@@ -390,7 +451,7 @@ fn interrupted_trial() {
         );
         let repaired = checkpoint(&mut store, 2);
         assert_eq!(repaired, [new.clone(), new]);
-        observe_boot(&running, 2, "committed", "3");
+        observe_boot(&running, 2, "committed", "3", relay);
         let report = settle_trial(&mut store, &running, &mut link).unwrap();
         report.settled.unwrap();
         assert_eq!(report.record, expected);

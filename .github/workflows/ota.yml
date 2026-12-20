@@ -17,6 +17,7 @@ on:
       - "custom_components/opendot_ota/**"
       - "custom_components/opendot_boot/**"
       - "tools/ha_boot_check.py"
+      - "tools/ha_nand_check.py"
       - "tools/ha-ota-check.*"
       - "tools/compare-ota-rounds.py"
       - "tools/*ota-sim-supervisor*"
@@ -130,3 +131,8 @@ jobs:
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent
           (cd bootctl-ubi && CARGO_TARGET_DIR=target sh lab/build-health-guest.sh --static-busybox ../target/busybox ../target/aarch64-unknown-linux-musl/release/opendot-agent)
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_ROOT=root-health LAB_LOG=health.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health
+
+      - name: Observe both interrupted ARM64 commits from Home Assistant Core
+        if: matrix.mode == 'real-rounds'
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh "$BIN"

@@ -118,9 +118,17 @@ pause_check() {
     check "$1" "$2"
     wait "$pauser"
 }
+if [ "$ubi" = 1 ] && tr -s '[:space:]' '\n' </proc/cmdline | grep -Fxq lab.ha=1; then
+    export OPENDOT_HA=1
+    { head -c 31 /dev/zero; printf '\001'; } >/proc/device-tree/chosen/opendot,fit-sha256
+fi
 for slot in a b; do
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
+    if [ "${OPENDOT_HA:-}" = 1 ]; then
+        check "bridge-$slot-split" split
+        continue
+    fi
     if [ "$ubi" = 1 ]; then
         check "observer-$slot-ecc" ecc
         check "writer-$slot-split" split
@@ -163,9 +171,14 @@ check shutdown boot
 "$s" stop
 wait "$pid"
 if [ "$ubi" = 1 ]; then
-    [ "$trials" -eq 10 ]
-    [ "$recoveries" -eq 5 ]
-    echo "LAB health ok trials=$trials recoveries=$recoveries"
+    if [ "${OPENDOT_HA:-}" = 1 ]; then
+        [ "$trials" -eq 2 ]
+        echo "LAB bridge ok trials=$trials"
+    else
+        [ "$trials" -eq 10 ]
+        [ "$recoveries" -eq 5 ]
+        echo "LAB health ok trials=$trials recoveries=$recoveries"
+    fi
     echo 'LAB PASSED'
 else
     echo LAB-PASS
