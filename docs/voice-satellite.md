@@ -106,7 +106,7 @@ Only a `RUN_END` from the subscribed client releases the wait early. Other late 
 
 ### Stopping the agent
 
-SIGTERM and SIGINT end the agent in order. Without that the connection would close with no stop, and Home Assistant would take the cut sentence for a whole one (Limits).
+SIGTERM and SIGINT end the agent in order. Without that the connection would close with no stop, and Home Assistant could end the speech call as for a whole sentence (Limits).
 
 Both signals are blocked in every thread, and one thread takes them with `sigwait`, so nothing runs in a signal handler. From the first signal on:
 
@@ -343,11 +343,11 @@ The cancellation in `wake-light-gap` reached Core and the speech call ended. Thi
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent stall
 ```
 
-`tools/ha-core-stall-check.py` runs in the same isolation. A proxy on loopback between Home Assistant and the agent stops all data for 6 s in the middle of a sentence, twenty times, and the test STT takes 1.5 s to answer after the end of the audio. Each time the STT call has to be cancelled, no command carried out, the connection kept, a `start` in the stall refused, no frame sent after the stop, and the next full run has to pass. Then: `stop` and `mute on` in a stall and without one, a stall after a whole sentence, whose command is carried out once, and a lost connection with an immediate reconnect while the old STT call runs and with 5 s offline. What Home Assistant does with the cut sentence after a real loss is printed as a note and is not a failure of the agent.
+`tools/ha-core-stall-check.py` runs in the same isolation. A proxy on loopback between Home Assistant and the agent stops all data for 6 s in the middle of a sentence, twenty times, and the test STT takes 1.5 s to answer after the end of the audio. Each time the STT call has to be cancelled with no `stt-end` and no `intent-start` event, the connection kept, a `start` in the stall refused, no frame sent after the stop, and the next full run has to pass. Then: `stop` and `mute on` in a stall and without one, a stall after a whole sentence, which must show exactly one `intent-start`, and a lost connection with an immediate reconnect while the old STT call runs and with 5 s offline. Whether Core starts intent processing for the cut sentence after a real loss is printed as a note and is not a failure of the agent. The check reads pipeline events: `intent-start` shows that intent processing began, not that an action was carried out.
 
-Result on 2026-12-19, x86-64 debug build, everything on one CPU: PASS, 798 checks, 22 stalls of 6 s (20 plain, one with `stop`, one with `mute on`). The agent of commit 4ea672d fails at the first stall. A separate test harness with the same stall gave the same picture in 20 stalls each: with the old agent Home Assistant saw a lost connection every time, and in all 10 stalls where the STT took 1.5 s it carried out the command in the cut sentence; with the fixed agent the STT call was cancelled 20 times, with no reconnect and no command.
+Result on 2026-12-19, x86-64 debug build, everything on one CPU: PASS, 798 checks, 22 stalls of 6 s (20 plain, one with `stop`, one with `mute on`). The agent of commit 4ea672d fails at the first stall. A separate test harness with the same stall gave the same picture in 20 stalls each: with the old agent Home Assistant saw a lost connection every time, and in all 10 stalls where the STT took 1.5 s that harness reported the command in the cut sentence as carried out; with the fixed agent the STT call was cancelled 20 times, with no reconnect and no command reported.
 
-After the real loss with an immediate reconnect Home Assistant carried out the cut sentence; after 5 s offline it did not (Limits).
+After the real loss with an immediate reconnect Core started intent processing for the cut sentence; after 5 s offline it did not (Limits). The stall check does not measure whether any action was carried out.
 
 On 2026-12-20 the deadline changes passed 798 checks with Core 2026.12.2 and generated audio. All 22 mid-sentence stalls cancelled transcription and kept the connection open. Both disconnect cases reproduced the results above. In a separate encrypted loopback test with the default timers, the first client stopped answering pings but kept reading. It received 32 frames and a stop. A waiting client took over after ten seconds and completed a new three-frame run without receiving any of the earlier run. The ARM64 tests also check late pongs during streaming and handover and a source read that crosses the deadline.
 
@@ -406,30 +406,56 @@ Neither of the two changes does anything about the stalled connection, which nee
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent stop
 ```
 
-`tools/ha-core-stop-check.py` runs in the same isolation and behind the same proxy. The test STT answers 1.5 s after the end of the audio. The check sends real signals, starts a new agent at once, and looks at the STT call, the pipeline, the exit status, the time and the log.
+`tools/ha-core-stop-check.py` runs in the same isolation and behind the same proxy. The test STT answers 1.5 s after the end of the audio. The check sends real signals, starts a new agent at once, and looks at the STT call, the pipeline, the exit status, the time and the log. It reads pipeline events: `intent-start` shows that intent processing began, not that an action was carried out.
 
 | Signal comes | Home Assistant | Agent exits with 0 after |
 |---|---|---|
 | while idle | no pipeline | under 0.1 s |
-| in the middle: SIGTERM five times, SIGINT, SIGTERM three times at once with SIGTERM and SIGINT again | STT cancelled, no command | under 0.2 s |
-| before the first frame, with the request still on its way | no audio, no command | 2.0 s |
-| right after a whole sentence | the command is carried out once | 1.6 to 1.9 s, with the answer |
-| the same with a 4 s STT | all audio taken, the command was lost (Limits) | 2.5 s |
-| after and together with `stop` and `mute on` | STT cancelled, no command, one abort | under 0.1 s |
-| in a stall that ends after 1 s | STT cancelled, no command; `start` refused meanwhile | 1.0 s |
-| in a stall that outlasts the agent, also after the agent had aborted by itself | gets the stop from the kernel's buffers after the agent has gone: STT cancelled, no command | 2.5 s |
-| in a stall after which the connection dies | no stop arrives; the cut command was carried out | 2.5 s |
+| in the middle: SIGTERM five times, SIGINT, SIGTERM three times at once with SIGTERM and SIGINT again | STT cancelled, no `intent-start` | under 0.2 s |
+| before the first frame, with the request still on its way | no audio, no `intent-start` | 2.0 s |
+| right after a whole sentence | exactly one `intent-start` | 1.6 to 1.9 s, with the answer |
+| the same with a 4 s STT | all audio taken; the check allows at most one `intent-start`, and the command can be lost (Limits) | 2.5 s |
+| after and together with `stop` and `mute on` | STT cancelled, no `intent-start`, one abort | under 0.1 s |
+| in a stall that ends after 1 s | STT cancelled, no `intent-start`; `start` refused meanwhile | 1.0 s |
+| in a stall that outlasts the agent, also after the agent had aborted by itself | gets the stop from the kernel's buffers after the agent has gone: STT cancelled, no `intent-start` | 2.5 s |
+| in a stall after which the connection dies | no stop arrives; the check prints whether intent processing started and does not assert it (Limits) | 2.5 s |
 | after the connection is lost | no stop is possible; what happens with the sentence depends on the moment of the reconnect | under 0.1 s |
 
-Result on 2026-12-19, x86-64 debug build, everything on one CPU: PASS, 329 checks, twice; no exit took longer than 2.6 s. The agent of commit c5a7b0c fails in each of the 13 scenarios (`--only` runs one) and in each of the 6 of `tools/ha-stop-check.py`, always ended by the signal itself. In the middle of a sentence Home Assistant then ended the STT call as `finished` instead of cancelling it, and with a stuck client it carried out the cut command.
+Result on 2026-12-19, x86-64 debug build, everything on one CPU: PASS, 329 checks, twice; no exit took longer than 2.6 s. The agent of commit c5a7b0c fails in each of the 13 scenarios (`--only` runs one) and in each of the 6 of `tools/ha-stop-check.py`, always ended by the signal itself. In the middle of a sentence Home Assistant then ended the STT call as `finished` instead of cancelling it, and with a stuck client intent processing started for the cut command.
 
 The 4 s limit was tried once with an agent changed on purpose so that its ordered stop hangs: killed by SIGALRM after 4.0 s, in spite of repeated signals. Status 1 has not been seen. Not tested: the supervisor and the init service that send the signals, and an Echo.
+
+### Premature end of the stream in two virtual lamp experiments
+
+Two separate controlled experiments on 2026-12-20 asked what Core 2026.12.2 does when the audio of a request ends early. Both ran offline in a disposable Core container with the simulated `wake-light` fixture (wake phrase, a 0.75 s pause, "lights on"), template lamps and the test recognizer that matches the phrase. Each case is one trial without retries. No physical lamp, microphone or network took part. Every run except the complete-stream positive control was interrupted when the recognizer had received 1.4 s of a 2.0 s request. In each interrupted run the received audio by then already held the complete 671 ms command, and its last sample lay about half a second after the command ended. The cut was therefore not inside the phrase.
+
+The first experiment ended the stream with a stop:
+
+| Case | Core | Action at 1.4 s | Speech call | Pipeline events | Test lamp |
+|---|---|---|---|---|---|
+| Complete stream (positive control) | stock | none | finished, all 2.0 s | transcript, intent, `action_done` | off to on once |
+| Local mute (control) | stock | mute: stop sent, agent stays alive | cancelled | no transcript, no intent | unchanged |
+| SIGTERM | stock | agent stops, exit 0 | cancelled | no transcript, no intent | unchanged |
+| SIGTERM | overlay | agent stops, exit 0 | cancelled | no transcript, no intent | unchanged |
+
+In the three interrupted cases the agent sent a stop and the recognizer was never called. After SIGTERM the agent then exited with status 0, after mute it stayed alive. The other lamps stayed untouched. Neither mute nor SIGTERM had an effect on a lamp, although the received audio held the whole command; only the complete stream turned the test lamp on. The overlay is the disposable patch from the section Cancelling incomplete speech in a disposable Core. Its result did not differ from stock, so this experiment does not separate the two.
+
+In the second experiment the agent was killed with SIGKILL at the same point, so no stop was sent:
+
+| Core | Speech call | Recognizer | Pipeline events | Lamps |
+|---|---|---|---|---|
+| stock | finished | called once, returned "lights on" | `run-start`, `stt-start`, `stt-vad-start` | no lamp transition in the 8 s after the STT outcome |
+| overlay | cancelled | not called | the same, then `run-end` | no lamp transition in the 8 s after the STT outcome |
+
+On stock Core the stream ended normally and the recognizer matched the complete phrase after the agent was gone. The recorded events stop after `stt-vad-start`, with no `stt-end`, no `intent-start` and no `run-end`; these metrics do not show why. With the overlay Core ended the run and cancelled the speech call before recognition. The stock outcome depends on timing: this experiment recorded no `intent-start`, while in the `reconnect` check above, stock Core started intent processing when the satellite came back before recognition had ended.
+
+These experiments establish only what the tables show. They say nothing about a stream cut inside the phrase, another speech engine, or the safety of any appliance. The lamps are template lamps, and `intent-start` is a Core pipeline event, not an executed action.
 
 ## Limits
 
 - Not tested with Jakub's Home Assistant, a real speech engine, playback or an Echo. The synthetic audio is quiet noise, not speech, so a real engine would recognise nothing.
-- **A sentence cut by a lost connection may still be acted on. This is a defect of Home Assistant.** Home Assistant 2026.12.2 ends the audio stream normally when the device disconnects, so the speech engine takes the cut sentence as a whole one. Its command was carried out when the device was back while the speech engine was still working; with the entry disabled in the middle of a run, the conversation agent processed the transcript once as well. The agent cannot prevent it: the connection that would carry the stop is gone. This holds for a connection that is really lost, a disabled entry and an agent that is killed. It does not hold for a connection that only stands still: there the stop arrives first, as it does for `stop`, `mute` and an agent that is stopped with SIGTERM or SIGINT. If the connection is dead at that moment, the stop cannot be delivered and the sentence may be acted on.
-- **A complete command can be lost when the agent stops.** If the speech engine needs longer than the agent waits (2.5 s), Home Assistant 2026.12.2 cannot pass its next event to the device, and the exception ends the pipeline before the command is carried out. With a 4 s engine this happened in the check. The agent cannot wait for every engine within the 5 s of the service, and it does not report such a command as cut.
+- **A sentence cut by a lost connection may still reach intent processing. This is a defect of Home Assistant.** Home Assistant 2026.12.2 ends the audio stream normally when the device disconnects, so the speech engine takes the cut sentence as a whole one. Intent processing started when the device was back while the speech engine was still working; with the entry disabled in the middle of a run, the conversation agent processed the transcript once as well. The agent cannot prevent it: the connection that would carry the stop is gone. This holds for a connection that is really lost, a disabled entry and an agent that is killed, but intent processing does not always start: the SIGKILL experiment above recorded none. It does not hold for a connection that only stands still: there the stop arrives first, as it does for `stop`, `mute` and an agent that is stopped with SIGTERM or SIGINT. If the connection is dead at that moment, the stop cannot be delivered and intent processing may start for the sentence.
+- **A complete command can be lost when the agent stops.** If the speech engine needs longer than the agent waits (2.5 s), Home Assistant 2026.12.2 cannot pass its next event to the device, and the exception ends the pipeline before intent processing starts. With a 4 s engine this happened in the check. The agent cannot wait for every engine within the 5 s of the service, and it does not report such a command as cut.
 - **After a real loss, the old pipeline can end the next run.** If the old STT call is still running after the reconnect and a new run starts, the events of the old pipeline go to the new connection. They carry no run number, so the agent ends the new run without a stop, while Home Assistant keeps waiting for its audio; the satellite can stay in *listening* after the next start too. The two-second wait covers the tested immediate reconnect. Events arriving after that window or after an agent restart can still affect another run.
 - A network that stands still longer than the idle timeout of the agent (90 s) or than Home Assistant's own keepalive allows ends as a lost connection, with the same consequence.
 - QEMU user mode runs the ARM code on the host's kernel; timing on the Echo's CPU is not measured.

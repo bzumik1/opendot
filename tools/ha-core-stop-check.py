@@ -52,7 +52,7 @@ class StopLab(stall.Lab):
         await asyncio.sleep(stall.RECOGNITION_SECONDS + 0.5)
         stages = self.stages()
         executed = sum(run.count("intent-start") for run in stages)
-        say(f"note: {label}: the STT call ended as '{call.outcome}'; commands carried out: {executed}")
+        say(f"note: {label}: the STT call ended as '{call.outcome}'; intent processing starts: {executed}")
         check(len(stages) == 1, f"{label}: Home Assistant ran one pipeline")
         check(not self.agent.since(0, "requested"), f"{label}: the new agent starts nothing")
         check(base.synthetic(LONG).startswith(bytes(call.audio)), f"{label}: the STT has only the agent's frames")
@@ -60,7 +60,7 @@ class StopLab(stall.Lab):
 
     async def check_cut(self, call, label, limit=PROMPT):
         executed = await self.settle(call, label)
-        check(call.outcome == "CancelledError" and not executed, f"{label}: the cut sentence is not carried out")
+        check(call.outcome == "CancelledError" and not executed, f"{label}: intent processing does not start for the cut sentence")
         check(len(call.audio) < FRAMES * base.FRAME_BYTES - base.CHUNK_BYTES, f"{label}: the sentence is cut")
         aborts = [line for line in self.old.since(self.mark, "aborting, ") if line.startswith("voice: run ")]
         check(len(aborts) == 1, f"{label}: the agent aborts once")
@@ -122,7 +122,7 @@ async def before_first_frame(lab):
     await lab.connect()
     await asyncio.sleep(stall.RECOGNITION_SECONDS + 0.5)
     check(not any(call.audio for call in lab.calls[count:]), f"{label}: the STT gets no audio")
-    check(not any("intent-start" in run for run in lab.stages()), f"{label}: no command is carried out")
+    check(not any("intent-start" in run for run in lab.stages()), f"{label}: intent processing does not start")
     check(lab.old.since(mark, "aborting, the agent stops, 0 frames sent"), f"{label}: the request is aborted")
     lab.check_ended(label, STUCK)
 
@@ -133,7 +133,7 @@ async def whole_command(lab):
     await lab.agent.wait_for(lab.mark, "the source is empty")
     await lab.end()
     executed = await lab.settle(call, label)
-    check(call.outcome == "finished" and executed == 1, f"{label}: it is carried out once")
+    check(call.outcome == "finished" and executed == 1, f"{label}: intent processing starts once")
     lab.check_complete(label, "idle, ended by the client")
 
 
@@ -144,7 +144,7 @@ async def slow_recognition(lab):
     await lab.agent.wait_for(lab.mark, "the source is empty")
     await lab.end()
     executed = await lab.settle(call, label)
-    check(call.outcome == "finished" and executed <= 1, f"{label}: the STT gets all of it, no command runs twice")
+    check(call.outcome == "finished" and executed <= 1, f"{label}: the STT gets all of it, intent processing starts at most once")
     lab.check_complete(label, OPEN_END)
 
 

@@ -39,7 +39,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             check(len(stages) == 1 and "stt-start" in stages[0], f"{label}: one speech pipeline")
             check(len(lab.calls) == count + 1 and lab.calls[-1].audio, f"{label}: one nonempty STT call")
             check(lab.calls[-1].outcome == "CancelledError", f"{label}: speech recognition was cancelled")
-            check("stt-end" not in stages[0] and "intent-start" not in stages[0], f"{label}: no transcript or command")
+            check("stt-end" not in stages[0] and "intent-start" not in stages[0], f"{label}: no stt-end or intent-start events")
             return result
 
         await lab.full_run("first run")
@@ -62,7 +62,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         lab.agent = await interrupted("agent killed", base.restart_agent(hass, lab.agent, satellite, uptime, make_agent))
         await lab.full_run("run after the restart")
 
-        say(f"note: cut sentences carried out after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
+        say(f"note: cut sentences with intent processing started after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
     finally:
         proxy.flowing.set()
         for agent in agents:

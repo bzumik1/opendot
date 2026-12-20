@@ -135,7 +135,7 @@ class Lab:
         check(len(stages) == 1, f"{label}: Home Assistant ran one pipeline")
         check(
             "stt-end" not in stages[0] and "intent-start" not in stages[0],
-            f"{label}: no command is carried out ({stages[0][-1]})",
+            f"{label}: no intent processing starts ({stages[0][-1]})",
         )
         check(self.proxy.accepted == self.accepted, f"{label}: the connection stays open")
         await base.notice(self.hass, base.CANCELLED, label)
@@ -180,7 +180,7 @@ class Lab:
         self.proxy.flowing.set()
         await self.agent.wait_for(self.mark, "idle, ended by the client")
         check(call.outcome == "finished", f"{label}: the STT gets the whole sentence")
-        check(self.stages()[0].count("intent-start") == 1, f"{label}: the command is carried out once")
+        check(self.stages()[0].count("intent-start") == 1, f"{label}: intent processing starts once")
         check(self.proxy.accepted == self.accepted, f"{label}: the connection stays open")
 
     async def lose_stop(self, *, patched):
@@ -221,7 +221,7 @@ class Lab:
         else:
             check(call.outcome in ("CancelledError", "finished"), f"{label}: known recognition outcome")
         self.lost.append(executed)
-        say(f"note: {label}: recognition={call.outcome} intent={executed}")
+        say(f"note: {label}: recognition={call.outcome} intent processing started={executed}")
         check(len(self.calls) == self.count + 1 and not self.agent.since(mark, "requested"),
               f"{label}: no automatic retry")
         await self.agent.command("mute off")
@@ -288,7 +288,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await lab.full_run("run after the reconnect")
         await lab.lose("lost, offline for 5 s", 5)
         await lab.full_run("run after 5 s offline")
-        say(f"note: cut sentences carried out after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
+        say(f"note: cut sentences with intent processing started after a lost connection: {sum(lab.lost)} of {len(lab.lost)}")
     finally:
         proxy.flowing.set()
         await agent.kill()
