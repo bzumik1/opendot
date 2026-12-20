@@ -119,7 +119,7 @@ jobs:
           (cd out/build/images && sha256sum -c "$RUNNER_TEMP/default-sums")
       - name: Verify the packaged Dropbear with the observer and lab installer on ARM64
         if: github.event_name == 'pull_request' || env.BOOT_OBSERVER == '1'
-        timeout-minutes: 45
+        timeout-minutes: 105
         run: |
           sudo apt-get install -y --no-install-recommends jq
           rustup target add aarch64-unknown-linux-musl
@@ -149,6 +149,7 @@ jobs:
           sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller
           docker pull "$(sh tools/ha-ota-check.sh --print-image)"
           sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core
+          sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core-rounds
       - name: Summarize the build
         if: always()
         run: |

@@ -35,6 +35,9 @@ BOOT_ID = re.compile(r"[0-9a-f]{32}")
 APPROVER = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,9}")
 BASE64 = re.compile(r"[A-Za-z0-9+/]{1,128}={0,2}")
+ROUNDS_SECONDS = 3600
+ROUNDS_SUMMARY = r"LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=[0-9]+"
+ROUNDS_EVENTS = ("install", "try", "confirm", "install", "try", "confirm", "try-retained", "confirm") * 25
 CORE_SECONDS = 1200
 HOME_SECONDS = 900
 ANSWER_SECONDS = 25
@@ -343,7 +346,7 @@ def core_request(guest):
     return device, approver, bytes.fromhex(approved)
 
 
-def prepare_state(controller, state, device, approved, package, device_socket):
+def prepare_state(controller, state, device, approved, packages, device_socket):
     run(controller, "init", state)
     key = state / "controller.key"
     key.unlink()
@@ -351,10 +354,15 @@ def prepare_state(controller, state, device, approved, package, device_socket):
     text = approved.decode("ascii")
     approval_package(text, "v1")
     running = approval_package(text, "v0")
-    check(approval_package(text, "v2") == package, "the approved v2 is not the test package")
+    entries = [f"build 1.0 {running}"]
+    versions = ["1.0"]
+    for index, package in enumerate(packages, 1):
+        check(approval_package(text, f"v{index + 1}") == package, "unexpected approved package")
+        versions.append(f"1.{index}")
+        entries.append(f"build {versions[-1]} {package}")
     private_file(state / "approved", approved)
-    registry = (f"{REGISTRY_HEADER}\nbuild 1.0 {running}\nbuild 1.1 {package}\n"
-                f"device one {device} simulation:{device_socket} 1.1 1.0,1.1\n")
+    entries.append(f"device one {device} simulation:{device_socket} {versions[-1]} {','.join(versions)}")
+    registry = "\n".join([REGISTRY_HEADER, *entries, ""])
     private_file(state / "registry", registry.encode("ascii"))
 
 
@@ -409,16 +417,17 @@ def check_pin_change(control_socket, control_dir, duplicate, commands, ssh):
         pin.write_bytes(original_pin)
 
 
-def control(guest, connection, process, switches):
+def control(guest, connection, process, events, rounds):
     killed = False
 
     def before_reply(command):
         nonlocal killed
-        expected = ("try", "confirm", "try-retained", "confirm")
-        check(len(switches) < len(expected) and command == expected[len(switches)],
+        expected = ROUNDS_EVENTS if rounds else ("try", "confirm", "try-retained", "confirm")
+        check(command in ("try", "try-retained", "confirm") and
+              len(events) < len(expected) and command == expected[len(events)],
               "repeated or out-of-order trial or confirmation")
-        switches.append(command)
-        if len(switches) in (1, 4):
+        events.append(command)
+        if not rounds and len(events) in (1, 4):
             kill_controller(process)
             killed = True
             print(f"ok: killed controller before delivering the {command} reply", flush=True)
@@ -443,13 +452,13 @@ def accept_local(listener):
     return connection
 
 
-def core(guest, controller, root, private, state, package):
-    guest.deadline = time.monotonic() + CORE_SECONDS
+def core(guest, controller, root, private, state, packages, rounds):
+    guest.deadline = time.monotonic() + (ROUNDS_SECONDS if rounds else CORE_SECONDS)
     device, approver, approved = core_request(guest)
     shared = root / "shared"
     shared.mkdir(mode=0o700)
     device_socket, control_socket = root / "device.sock", shared / "control.sock"
-    prepare_state(controller, state, device, approved, package, device_socket)
+    prepare_state(controller, state, device, approved, packages, device_socket)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("SSH_")}
     repo = Path(__file__).resolve().parents[2]
     with socket.socket() as commands, socket.socket() as ssh:
@@ -507,10 +516,11 @@ def core(guest, controller, root, private, state, package):
         upload = f"install {request} one 1.1"
         result = f"result {request}"
         lost = {"ok": True, "state": "failed", "error": "transfer_unknown"}
+        done = {"ok": True, "state": "done", "error": None}
         process = start()
         home = None
         try:
-            switches = []
+            events = []
             command_sessions = 0
             startup_deadline = time.monotonic() + REQUEST_SECONDS
             submitted = False
@@ -526,30 +536,32 @@ def core(guest, controller, root, private, state, package):
                 if home is None and now - checked >= STATUS_PERIOD:
                     checked = now
                     if initial_ready(control_socket):
-                        if not submitted:
-                            print("ok: signed observation recovered after restoring the control host pin", flush=True)
-                            check(api(control_socket, upload) == {"ok": True}, "initial upload was refused")
-                            submitted = True
-                            continue
-                        if not requests:
-                            continue
-                        check(api(control_socket, result) == lost, "the lost receipt did not survive restart")
-                        check(api(control_socket, upload) == {"ok": True} and api(control_socket, result) == lost,
-                              "repeating the request ID changed the outcome")
-                        check(api(control_socket, f"rollback {request} one") ==
-                              {"ok": False, "error": "request_reused"}, "the request ID was reused for rollback")
-                        recovered = api(control_socket, "status")["devices"][0]
-                        check(recovered["last"] == {"request": request, "op": "install", "version": "1.1",
-                                                    "error": "transfer_unknown"} and
-                              recovered["job"] is None and recovered["previous"] is None and
-                              recovered["running"]["committed"] and recovered["running"]["slot"] == "a",
-                              "the completed upload without a receipt changed the running or retained version")
-                        print("ok: controller recovered transfer_unknown, starting Core", flush=True)
+                        if not rounds:
+                            if not submitted:
+                                print("ok: signed observation recovered after restoring the control host pin", flush=True)
+                                check(api(control_socket, upload) == {"ok": True}, "initial upload was refused")
+                                submitted = True
+                                continue
+                            if not requests:
+                                continue
+                            check(api(control_socket, result) == lost, "the lost receipt did not survive restart")
+                            check(api(control_socket, upload) == {"ok": True} and api(control_socket, result) == lost,
+                                  "repeating the request ID changed the outcome")
+                            check(api(control_socket, f"rollback {request} one") ==
+                                  {"ok": False, "error": "request_reused"}, "the request ID was reused for rollback")
+                            recovered = api(control_socket, "status")["devices"][0]
+                            check(recovered["last"] == {"request": request, "op": "install", "version": "1.1",
+                                                        "error": "transfer_unknown"} and
+                                  recovered["job"] is None and recovered["previous"] is None and
+                                  recovered["running"]["committed"] and recovered["running"]["slot"] == "a",
+                                  "the completed upload without a receipt changed the running or retained version")
+                            print("ok: controller recovered transfer_unknown, starting Core", flush=True)
+                        submitted = True
                         home = subprocess.Popen(
-                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh", shared],
+                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh-rounds" if rounds else "ubi-ssh", shared],
                             stdin=subprocess.DEVNULL, env=environment, cwd=root,
                         )
-                        home_deadline = now + HOME_SECONDS
+                        home_deadline = guest.deadline if rounds else now + HOME_SECONDS
                 if home is not None:
                     status = home.poll()
                     if status is not None:
@@ -562,22 +574,34 @@ def core(guest, controller, root, private, state, package):
                     connection = accept_local(commands)
                     if connection is not None:
                         command_sessions += 1
-                        if control(guest, connection, process, switches):
+                        if control(guest, connection, process, events, rounds):
                             process = start()
-                        if command_sessions == 1:
+                        if not rounds and command_sessions == 1:
                             check_pin_change(control_socket, control_dir, duplicate, commands, ssh)
                 if ssh in ready:
                     connection = accept_local(ssh)
                     if connection is not None:
                         with connection:
-                            check(submitted and len(requests) < 3 and (not requests or home is not None),
-                                  "unexpected SSH transfer after restart")
                             job = api(control_socket, "status")["devices"][0]["job"]
-                            check(job and job["op"] == "install" and job["version"] == "1.1" and not job["trial"],
-                                  "SSH upload has no matching pending install")
-                            check(job["request"] not in requests and (requests or job["request"] == request),
-                                  "unexpected or repeated install request ID")
-                            mode = ("lost", "cut", "install")[len(requests)]
+                            check(job and job["op"] == "install" and not job["trial"] and
+                                  job["request"] not in requests, "unexpected or repeated install request")
+                            if rounds:
+                                check(home is not None and len(events) < len(ROUNDS_EVENTS) and
+                                      ROUNDS_EVENTS[len(events)] == "install",
+                                      "out-of-order SSH transfer")
+                                check(job["version"] == ("1.1", "1.2", "1.3", "1.2")[len(requests) % 4],
+                                      "wrong install version")
+                                if requests:
+                                    check(api(control_socket, f"result {requests[-1]}") == done,
+                                          "preceding install did not complete")
+                                events.append("install")
+                                mode = "install"
+                            else:
+                                check(submitted and len(requests) < 3 and (not requests or home is not None),
+                                      "unexpected SSH transfer after restart")
+                                check(job["version"] == "1.1" and (requests or job["request"] == request),
+                                      "SSH upload has no matching pending install")
+                                mode = ("lost", "cut", "install")[len(requests)]
                             requests.append(job["request"])
                             guest.send(f"transfer {mode}\n")
                             connection.settimeout(WRITE_SECONDS)
@@ -586,11 +610,18 @@ def core(guest, controller, root, private, state, package):
                         if mode == "lost":
                             process = start()
                         print(f"ok: SSH transfer {mode}", flush=True)
-            check(len(switches) == 4, "missing trial or confirmation")
-            print(f"ok: {command_sessions} SSH control sessions, switches={switches}", flush=True)
-            check(len(requests) == 3, "missing SSH transfer")
-            done = {"ok": True, "state": "done", "error": None}
-            for identifier, expected in zip(requests, (lost, lost, done), strict=True):
+            if rounds:
+                check(tuple(events) == ROUNDS_EVENTS and len(requests) == 50, "incomplete SSH rounds")
+                final = api(control_socket, "status")["devices"][0]
+                check(final["job"] is None and final["running"]["version"] == "1.1" and
+                      final["running"]["slot"] == "b" and final["running"]["committed"], "wrong final boot")
+                results = [(requests[-1], done)]
+            else:
+                check(len(events) == 4, "missing trial or confirmation")
+                check(len(requests) == 3, "missing SSH transfer")
+                results = zip(requests, (lost, lost, done), strict=True)
+            print(f"ok: {command_sessions} SSH control sessions, {len(events)} ordered events", flush=True)
+            for identifier, expected in results:
                 check(api(control_socket, f"result {identifier}") == expected,
                       "a later operation changed an earlier install result")
         finally:
@@ -599,13 +630,13 @@ def core(guest, controller, root, private, state, package):
             stop_gently(process)
     guest.send("finish\n")
     guest.rest()
-    check(sum(bool(re.fullmatch(CORE_SUMMARY, line)) for line in guest.reports) == 1, "wrong Core SSH totals")
+    check(sum(bool(re.fullmatch(ROUNDS_SUMMARY if rounds else CORE_SUMMARY, line)) for line in guest.reports) == 1, "wrong Core SSH totals")
     check(guest.reports.count("LAB PASSED") == 1, "the guest did not report LAB PASSED")
     status = guest.finish()
     check(status == 0, f"docker exited with status {status}")
 
 
-def exercise(controller, name, root, with_core):
+def exercise(controller, name, root, with_core, rounds):
     docker, keygen = program("docker"), program("ssh-keygen")
     private, state = root / "private", root / "state"
     builds = state / "builds" if with_core else root / "builds"
@@ -619,9 +650,16 @@ def exercise(controller, name, root, with_core):
         return public
 
     client = identity("client", private)
-    private_file(builds / f"{sha256(SYSTEM)}.sqfs", SYSTEM)
-    private_file(builds / f"{sha256(FIT)}.itb", FIT)
-    package = f"{len(FIT)} {sha256(FIT)} {len(SYSTEM)} {sha256(SYSTEM)}"
+
+    def package(system, fit):
+        private_file(builds / f"{sha256(system)}.sqfs", system)
+        private_file(builds / f"{sha256(fit)}.itb", fit)
+        return f"{len(fit)} {sha256(fit)} {len(system)} {sha256(system)}"
+
+    if rounds:
+        packages = [package(bytes([0x50 + i]) * 8192, bytes([0x30 + i]) * 4097) for i in range(1, 4)]
+    else:
+        packages = [package(SYSTEM, FIT)]
 
     guest = Guest(docker, name)
     try:
@@ -634,10 +672,10 @@ def exercise(controller, name, root, with_core):
             private_file(control_dir / "known_hosts", (private / "known_hosts").read_bytes())
             check(client != control_key, "duplicate control key")
             guest.send(f"control-key {control_key}\n")
-            core(guest, controller, root, private, state, package)
+            core(guest, controller, root, private, state, packages, rounds)
             return
         for index, (mode, slot) in enumerate(PLAN):
-            transfer(guest, controller, root, private, builds, index, mode, slot, package)
+            transfer(guest, controller, root, private, builds, index, mode, slot, packages[0])
         guest.rest()
         for slot, active in (("a", "b"), ("b", "a")):
             marker = (f"LAB SSH slot={slot} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 "
@@ -655,15 +693,17 @@ def exercise(controller, name, root, with_core):
 
 
 def main():
-    if len(sys.argv) not in (3, 4) or CONTAINER_ID.fullmatch(sys.argv[2]) is None or sys.argv[3:] not in ([], ["--core"]):
-        print("usage: python3 -IB bootctl-ubi/lab/ssh-install.py CONTROLLER DOCKER_CONTAINER_ID [--core]",
+    mode = sys.argv[3:]
+    if (len(sys.argv) < 3 or CONTAINER_ID.fullmatch(sys.argv[2]) is None or
+            mode not in ([], ["--core"], ["--core-rounds"])):
+        print("usage: python3 -IB bootctl-ubi/lab/ssh-install.py CONTROLLER DOCKER_CONTAINER_ID [--core|--core-rounds]",
               file=sys.stderr)
         return 2
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         with tempfile.TemporaryDirectory(prefix="ssh-install-") as name:
-            exercise(os.path.abspath(sys.argv[1]), sys.argv[2], Path(name), sys.argv[3:] == ["--core"])
+            exercise(os.path.abspath(sys.argv[1]), sys.argv[2], Path(name), bool(mode), mode == ["--core-rounds"])
     except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         text = str(error) if isinstance(error, Failure) else type(error).__name__
         print(f"FAILED: {text}", file=sys.stderr)

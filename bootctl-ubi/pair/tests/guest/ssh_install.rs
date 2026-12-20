@@ -584,3 +584,149 @@ pub fn core() -> String {
     assert_eq!(current.build(), &active.identity);
     "lost_receipt=1 interrupted=1 installs=2 rollbacks=1 seq=8".into()
 }
+
+pub fn rounds() -> String {
+    setup(true);
+    let chosen = c"/sys/firmware/devicetree/base/chosen";
+    crate::mount(c"tmpfs", chosen);
+    fs::create_dir_all("/etc/opendot").unwrap();
+    fs::create_dir_all("/run/opendot").unwrap();
+    let [active, old, _] = smalls();
+    let mut rig = Rig::new(active, old, Slot::B);
+    let [one, two, three] = [1u8, 2, 3].map(|i| Package {
+        fit_bytes: 4097,
+        identity: BuildIdentity {
+            fit_sha256: Sha256::digest([0x30 + i; 4097]).into(),
+            system: SystemId {
+                bytes: 8192,
+                sha256: Sha256::digest([0x50 + i; 8192]).into(),
+            },
+        },
+    });
+    let packages = [active, old, one, two, three];
+    let pin = hex(&trust::keys().1.to_bytes());
+    let list = trust::signed(&packages);
+    fs::write("/etc/opendot/approver.pub", format!("{pin}\n")).unwrap();
+    fs::write("/run/opendot/approved", &list).unwrap();
+    lab::configure(&rig.dir, &packages);
+    let mut dev = rig.power_on();
+    let listener = std::os::unix::net::UnixListener::bind(crate::server::socket(&rig.dir)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let public = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
+    println!("ODSSH core {public} {pin} {}", hex(&list));
+    let mut installs = 0;
+    let mut rollbacks = 0;
+    let mut confirmations = 0;
+    let mut seq = 2;
+    let mut writes = [0; 2];
+    let mut expected = "install";
+    loop {
+        let input = line();
+        if input == "finish" {
+            break;
+        }
+        if input == "transfer install" {
+            assert_eq!(expected, "install");
+            assert!(installs < 50);
+            let new = [one, two, three, two][installs % 4];
+            for previous in [rig.active, rig.old] {
+                assert_ne!(previous.identity.system.sha256, new.identity.system.sha256);
+                assert_ne!(previous.identity.fit_sha256, new.identity.fit_sha256);
+            }
+            let running = dev.running().unwrap();
+            assert_eq!(running.boot().slot, rig.target.other());
+            assert_eq!(running.build(), &rig.active.identity);
+            publish(&running);
+            dev = dev.while_closed(|| {
+                rig.freeze();
+                relay(false, None, None);
+                install::ordered(rig.target, true);
+                let record = lab::records()[0];
+                assert_eq!(lab::records(), [record; 2]);
+                assert_eq!(record.seq, seq + 2);
+                assert_eq!(rig.check(&new).name(), "New/New/bootable");
+                rig.finish();
+            });
+            assert_eq!(
+                unsafe { libc::umount(c"/proc/sys/kernel/random/boot_id".as_ptr()) },
+                0
+            );
+            seq += 2;
+            rig.old = new;
+            writes[usize::from(rig.target.index())] += 1;
+            installs += 1;
+            expected = "try";
+            continue;
+        }
+        assert_eq!(input, "control");
+        let mut handle = |request: &[u8]| {
+            let cmd = std::str::from_utf8(request)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            assert!(!cmd.contains('\n'));
+            let kind = cmd.split(' ').next().unwrap();
+            let reply = crate::server::control(&mut dev, &listener, &rig.dir, request);
+            if matches!(kind, "try" | "try-retained" | "confirm") {
+                if kind == "confirm"
+                    && expected == "confirm"
+                    && reply == b"refused Refused-Supervisor-NotConfirmed--\n"
+                {
+                    return Some(reply);
+                }
+                assert!(reply.starts_with(b"ok "));
+                assert_eq!(kind, expected);
+                if kind == "confirm" {
+                    let current = dev.running().unwrap();
+                    assert_eq!(current.boot().slot, rig.target);
+                    assert_eq!(current.build(), &rig.old.identity);
+                    seq += 1;
+                    confirmations += 1;
+                    let record = lab::records()[0];
+                    assert_eq!(lab::records(), [record; 2]);
+                    assert_eq!(record.seq, seq);
+                    assert_eq!(record.active, rig.target);
+                    rig.target = rig.target.other();
+                    std::mem::swap(&mut rig.old, &mut rig.active);
+                    expected = if installs / 2 > rollbacks {
+                        "try-retained"
+                    } else {
+                        "install"
+                    };
+                } else {
+                    if kind == "try-retained" {
+                        rollbacks += 1;
+                    }
+                    expected = "confirm";
+                }
+                println!("ODSSH switch {kind}");
+                assert_eq!(line(), "release");
+            } else {
+                assert!(matches!(kind, "statement" | "retained" | "reboot"));
+            }
+            Some(reply)
+        };
+        relay(false, None, Some(&mut handle));
+    }
+    drop(dev);
+    assert_eq!(expected, "install");
+    assert_eq!((installs, rollbacks, confirmations, seq), (50, 25, 75, 177));
+    assert_eq!(writes, [25, 25]);
+    let trials = fs::read_to_string(rig.dir.join("trials")).unwrap();
+    assert_eq!(trials.lines().count(), 75);
+    assert!(trials.lines().all(|l| l.ends_with(" committed yes")));
+    fs::remove_file("/run/control").unwrap();
+    fs::remove_file("/run/control-auth").unwrap();
+    assert_eq!(unsafe { libc::umount(chosen.as_ptr()) }, 0);
+    cleanup();
+    lab::outage();
+    rig.freeze();
+    assert_eq!(rig.target, Slot::A);
+    assert_eq!((rig.active, rig.old), (one, two));
+    assert_eq!(rig.check(&two).name(), "Old/Old/bootable");
+    rig.finish();
+    let current = rig.power_on().running().unwrap();
+    assert_eq!(current.boot().slot, Slot::B);
+    assert_eq!(current.build(), &one.identity);
+    format!("installs={installs} rollbacks={rollbacks} confirmations={confirmations} seq={seq}")
+}

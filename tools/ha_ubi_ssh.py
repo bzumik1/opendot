@@ -78,17 +78,22 @@ def lost_receipt(home, check):
           f"the operator reads that the interrupted transfer is unconfirmed: {summary}")
 
 
+async def configure(home, check):
+    await home.start()
+    hass = home.hass
+    async with asyncio.timeout(CONFIGURE_SECONDS):
+        result = await home.add_entry()
+        check(result["type"] == "create_entry" and not result["data"],
+              f"Core configured the integration through the controller socket ({result['type']} {result.get('errors')})")
+        await hass.async_block_till_done()
+    entry = result["result"]
+    return hass, entry
+
+
 async def exercise(home, check, config):
     await asyncio.to_thread(prepare, config)
     try:
-        await home.start()
-        hass = home.hass
-        async with asyncio.timeout(CONFIGURE_SECONDS):
-            result = await home.add_entry()
-            check(result["type"] == "create_entry" and not result["data"],
-                  f"Core configured the integration through the controller socket ({result['type']} {result.get('errors')})")
-            await hass.async_block_till_done()
-        entry = result["result"]
+        hass, entry = await configure(home, check)
         state = home.state()
         check(state.state == "on" and state.attributes["latest_version"] == "1.1", "Core offers 1.1")
         lost_receipt(home, check)
@@ -119,6 +124,53 @@ async def exercise(home, check, config):
 
         check(await hass.config_entries.async_unload(entry.entry_id), "the integration unloads cleanly")
         check(True, "Core recovered the interrupted SSH install and rolled back")
+    finally:
+        if getattr(home, "hass", None) is not None:
+            await home.stop()
+
+
+async def exercise_rounds(home, check, config):
+    await asyncio.to_thread(prepare, config)
+    try:
+        hass, entry = await configure(home, check)
+
+        def confirm(version, slot, previous, last):
+            settled(home, check, version, slot, previous, last)
+            attributes = home.state().attributes
+            check(attributes["last_version"] == version,
+                  f"the last version is {version} (got {attributes['last_version']})")
+            check(attributes["job"] is None, f"no job is pending (got {attributes['job']})")
+
+        check(home.state().attributes["latest_version"] == "1.3", "Core offers 1.3")
+        settled(home, check, "1.0", "a", None, None)
+        check(home.state().attributes["job"] is None and home.state().attributes["last_error"] is None,
+              "the device starts without a pending job or error")
+
+        slot = "a"
+        current = "1.0"
+        installs = 0
+        rollbacks = 0
+        for number in range(1, 51):
+            target = ("1.1", "1.2", "1.3", "1.2")[(number - 1) % 4]
+            previous = current
+            await operate(home, check, "install", version=target)
+            installs += 1
+            slot = "b" if slot == "a" else "a"
+            confirm(target, slot, previous, "install")
+            current = target
+            line = f"round {number}: installed {target} in slot {slot}"
+            if number % 2 == 0:
+                await operate(home, check, "rollback")
+                rollbacks += 1
+                slot = "b" if slot == "a" else "a"
+                confirm(previous, slot, target, "rollback")
+                current = previous
+                line += f", rolled back to {previous} in slot {slot}"
+            print(line, flush=True)
+
+        check(installs == 50 and rollbacks == 25,
+              f"SSH rounds installs={installs} rollbacks={rollbacks}")
+        check(await hass.config_entries.async_unload(entry.entry_id), "the integration unloads cleanly")
     finally:
         if getattr(home, "hass", None) is not None:
             await home.stop()

@@ -6,8 +6,11 @@ limit=300
 if [ "$#" = 2 ] && [ "$2" = --core ]; then
     group=hassh
     limit=1200
+elif [ "$#" = 2 ] && [ "$2" = --core-rounds ]; then
+    group=hasshrounds
+    limit=3600
 elif [ "$#" != 1 ]; then
-    echo "usage: $0 CONTROLLER [--core]" >&2
+    echo "usage: $0 CONTROLLER [--core|--core-rounds]" >&2
     exit 2
 fi
 controller=$(realpath "$1")

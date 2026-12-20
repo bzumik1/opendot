@@ -145,7 +145,7 @@ fn wanted() -> Option<Vec<String>> {
         selected.len() == 1
             || !selected.iter().any(|name| matches!(
                 name.as_str(),
-                "haupdate" | "refusal" | "sshinstall" | "hassh"
+                "haupdate" | "refusal" | "sshinstall" | "hassh" | "hasshrounds"
             ))
     );
     Some(selected)

@@ -178,6 +178,30 @@ During the successful retry the runner kills the controller after the simulator 
 
 Both uploads and control requests use SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
 
+## Fifty changing uploads from Home Assistant
+
+Run this separately with the same controller, SSH guest and Core image.
+
+```sh
+sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core-rounds
+```
+
+Starting on A at 1.0, Core explicitly installs 1.1, 1.2, 1.3 and 1.2 in that order, repeating until install 50. It requests rollback after each even install. Repeating 1.2 in the fourth position matters. After the first rollback and the third install the inactive slot still holds 1.1. A simple rotation back to 1.1 would rewrite identical bytes.
+
+Each of the three approved fixtures has a distinct 8192-byte system image and 4097-byte FIT. The runner requires 50 distinct install requests and checks each result before the next upload or at the end, while the result is still in the journal. Across both SSH connections it expects two uploads with their trials and confirmations followed by a retained trial and confirmation, repeated 25 times. The expected final state is committed 1.1 on B with record sequence 177, starting at 2 and advancing by three per installation and one per rollback.
+
+The guest checks that the two incoming digests differ from both slots before each upload. It checks write order, reads the installed bytes back, measures the active pair and compares both metadata copies. An early confirmation refused with `Supervisor::NotConfirmed` stays pending. Only accepted confirmations count. The guest checks 25 installs per slot and 75 committed trials, reattaches UBI and checks both slots again.
+
+The local ARM64 run passed 764 Core checks and 200 ordered events across uploads and control sessions. Its final report was:
+
+```text
+LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=393
+LAB physical power cuts: 0
+LAB PASSED
+```
+
+This run exercises the controller, Core integration, SSH receiver and UBI writes on synthetic NAND. The fixtures are small test patterns. Trial boots and device health are simulated. The separate full-size rounds and physical boot checks cover different risks.
+
 ## Final check before setting trial state
 
 In the independent comparison the guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.
