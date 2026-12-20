@@ -11,6 +11,10 @@ mod device {
             self.supervision.as_ref().unwrap().read().unwrap()
         }
 
+        pub(super) fn marker(&self) -> std::path::PathBuf {
+            self.supervision.as_ref().unwrap().marker()
+        }
+
         pub(super) fn reach(&self, request: &[u8]) -> Option<bool> {
             let id = self.boot_id();
             if !self.boot.trial
@@ -19,7 +23,7 @@ mod device {
             {
                 return None;
             }
-            self.supervision.as_ref()?.mark_trial(&id)
+            self.supervision.as_ref()?.mark_trial(&self.running().ok()?)
         }
 
         pub(super) fn while_closed(mut self, action: impl FnOnce()) -> Self {
@@ -76,26 +80,27 @@ mod supervision {
     include!("../../../out/ubi-lab/transfer/supervision.rs");
 
     impl Supervision {
-        pub(super) fn mark_trial(&self, id: &[u8; 16]) -> Option<bool> {
+        pub(super) fn marker(&self) -> PathBuf {
+            self.dir.join(STATE).join("reachable")
+        }
+
+        pub(super) fn mark_trial(&self, running: &bootctl::RunningSystem) -> Option<bool> {
             use std::os::unix::fs::MetadataExt;
             let report = self.read().ok()?;
-            if self.arranged.reachable.is_some()
-                || report.boot_id() != id
-                || report.expired()
-                || !report.alive()
-                || !report.network()
-                || self.moment().uptime >= bootctl::supervisor::TRIAL_DEADLINE
-                    && report.confirmed().is_none()
-            {
+            if self.arranged.reachable.is_some() || !report.allows_reach(running, self.moment()) {
                 return None;
             }
-            let marker = self.dir.join(STATE).join("reachable");
+            let marker = self.marker();
+            let existing = || {
+                let meta = marker.symlink_metadata().ok()?;
+                (meta.is_file() && meta.len() == 0 && meta.nlink() == 1).then_some(false)
+            };
+            if report.confirmed().is_some() {
+                return existing();
+            }
             match fs::File::create_new(&marker) {
                 Ok(_) => Some(true),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let meta = marker.symlink_metadata().ok()?;
-                    (meta.is_file() && meta.len() == 0 && meta.nlink() == 1).then_some(false)
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => existing(),
                 Err(_) => None,
             }
         }

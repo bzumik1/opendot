@@ -189,6 +189,21 @@ pub fn commit_timeout(rig: &lab::Rig) {
     let Reply::Confirm(early) = ask(&mut control, &mut dev) else {
         panic!("trial not recognized")
     };
+    let marker = dev.marker();
+    let path = marker.with_file_name("supervisor");
+    let original = fs::read_to_string(&path).unwrap();
+    for changed in [
+        original.replace(&format!("slot {slot}\n"), &format!("slot {active}\n")),
+        original.replace("keepalive-failures 0\n", "keepalive-failures 1\n"),
+    ] {
+        assert_ne!(original, changed);
+        fs::write(&path, changed).unwrap();
+        assert_eq!(dev.trial_report().boot_id(), &trial);
+        assert_eq!(dev.reach(request(&trial).as_bytes()), None);
+        assert!(!marker.try_exists().unwrap());
+        assert!(before == lab::cache_copies());
+    }
+    fs::write(&path, original).unwrap();
     assert_eq!(dev.reach(request(&trial).as_bytes()), Some(true));
     drop(control);
     let mut control = open();
@@ -253,6 +268,9 @@ pub fn commit_timeout(rig: &lab::Rig) {
                     panic!("no pending confirmation")
                 };
                 late = Some(answer);
+                fs::remove_file(&marker).unwrap();
+                assert_eq!(dev.reach(request(&trial).as_bytes()), None);
+                assert!(!marker.try_exists().unwrap());
             }
         }
         std::thread::sleep(Duration::from_millis(6));

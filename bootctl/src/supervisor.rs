@@ -240,12 +240,42 @@ impl SupervisorReport {
         }
     }
 
-    pub(crate) fn check_trial(&self, now: Instant) -> Result<(), SupervisorCheck> {
+    pub fn allows_reach(&self, running: &RunningSystem, now: Moment) -> bool {
+        let read = Moment {
+            monotonic: self.read_at,
+            uptime: self.checked + self.age,
+        };
+        let Ok(elapsed) = now.elapsed_since(&read) else {
+            return false;
+        };
+        let Some(age) = self
+            .age
+            .checked_add(elapsed)
+            .filter(|age| *age <= MAX_REPORT_AGE)
+        else {
+            return false;
+        };
+        let uptime = self.checked + age;
+        running.boot().reason == crate::BootReason::Trial
+            && self.boot_id() == running.boot_id()
+            && self.check_health(running, now.monotonic).is_ok()
+            && self.check_trial_state().is_ok()
+            && self.committed.is_none()
+            && uptime < COMMIT_DEADLINE
+            && self.confirmed.unwrap_or(uptime) < TRIAL_DEADLINE
+    }
+
+    fn check_trial_state(&self) -> Result<(), SupervisorCheck> {
         use SupervisorCheck as C;
         refuse_unless(self.keepalive_failures == 0, C::KeepaliveFailedEarlier)?;
         refuse_unless(self.deadline == TRIAL_DEADLINE, C::Deadline)?;
         refuse_unless(self.commit_deadline == Some(COMMIT_DEADLINE), C::Deadline)?;
-        refuse_unless(!self.expired, C::Expired)?;
+        refuse_unless(!self.expired, C::Expired)
+    }
+
+    pub(crate) fn check_trial(&self, now: Instant) -> Result<(), SupervisorCheck> {
+        use SupervisorCheck as C;
+        self.check_trial_state()?;
         let confirmed = self.confirmed.ok_or(C::NotConfirmed)?;
         refuse_unless(confirmed < TRIAL_DEADLINE, C::ConfirmedTooLate)?;
         let uptime = self.checked + self.age_at(now)?;
