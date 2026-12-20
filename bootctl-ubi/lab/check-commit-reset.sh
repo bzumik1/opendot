@@ -40,6 +40,6 @@ BEGIN {
 }
 /^LAB physical power cuts/ { check(phase=="summary" && $0=="LAB physical power cuts: 0"); phase="passed" }
 /^LAB PASSED/ { check(phase=="passed" && $0=="LAB PASSED"); phase="shutdown" }
-/^reboot: Power down/ { check(phase=="shutdown"); phase="done" }
+/^reboot: Power down/ { check(phase=="shutdown" && $0=="reboot: Power down"); phase="done" }
 END { if (bad || phase!="done") exit 1 }
 ' "$log"

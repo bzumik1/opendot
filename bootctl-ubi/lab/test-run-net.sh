@@ -204,6 +204,63 @@ run fail writemixed 0 "LAB weeklywrite ok resets=24\n$ok$pass" weeklywrite,round
 run fail writeempty 0 "LAB weeklywrite ok resets=24\n$pass" weeklywrite
 run fail resetmixed 0 "LAB weeklyreset ok resets=4\n$ok$pass" weeklyreset,rounds
 run fail resetempty 0 "LAB weeklyreset ok resets=4\n$pass" weeklyreset
+mode_name() {
+    case $1 in
+    0) echo none ;;
+    1) echo part ;;
+    2) echo parity ;;
+    *) echo full ;;
+    esac
+}
+commitreport=
+n=0
+while [ "$n" -lt 16 ]; do
+    target=a
+    [ "$n" -lt 8 ] || target=b
+    change=$((n / 4 % 2 + 1))
+    mode=$(mode_name $((n % 4)))
+    n=$((n + 1))
+    running=b
+    [ "$target" = a ] || running=a
+    outcome=Failed
+    if [ "$change" = 2 ] || [ "$mode" = full ]; then
+        running=$target
+        outcome=Committed
+    fi
+    commitreport="${commitreport}LAB commitreset cut=$n target=$target change=$change mode=$mode\nLAB commitreset recovered=$n running=$running outcome=$outcome\n"
+done
+commitreport="${commitreport}LAB commitreset ok resets=16 signed_replies=32\n"
+writereport=
+n=0
+while [ "$n" -lt 24 ]; do
+    page=$((n / 4 + 1))
+    mode=$(mode_name $((n % 4)))
+    slot=a
+    [ $(((page - 1 + n % 4) % 2)) -eq 0 ] || slot=b
+    n=$((n + 1))
+    complete=no
+    case $mode in parity | full) complete=yes ;; esac
+    state="attempt delay=3600"
+    if [ "$page" -lt 3 ] || { [ "$page" -eq 3 ] && [ "$complete" = no ]; }; then
+        state="previous delay=0"
+    elif [ "$page" -eq 6 ] && [ "$complete" = yes ]; then
+        state="success delay=604800"
+    fi
+    writereport="${writereport}LAB weeklywrite cut=$n slot=$slot write=$page mode=$mode\nUBIFS (ubi0:17): recovery needed\n"
+    case $mode in part | parity) writereport="${writereport}ubi0 error: ubi_io_read: error -74 (ECC error) while reading 0\n" ;; esac
+    writereport="${writereport}UBIFS (ubi0:17): recovery completed\nLAB weeklywrite recovered=$n state=$state\n"
+done
+writereport="${writereport}LAB weeklywrite ok resets=24 writes=6 modes=4\n"
+for group in commitreset weeklywrite; do
+    report=$commitreport
+    [ "$group" = commitreset ] || report=$writereport
+    finish="LAB physical power cuts: 0\n${pass}"
+    run pass "${group}shutdown" 0 "$report${finish}reboot: Power down\n" "$group"
+    run fail "${group}shutdownfailed" 0 "$report${finish}reboot: Power down failed\n" "$group"
+    run fail "${group}shutdownmissing" 0 "$report$finish" "$group"
+    run fail "${group}shutdownduplicate" 0 "$report${finish}reboot: Power down\nreboot: Power down\n" "$group"
+    run fail "${group}shutdownmalformedfirst" 0 "$report${finish}reboot: Power down failed\nreboot: Power down\n" "$group"
+done
 run pass single 0 "$ok$pass" rounds
 grep -qx 'LAB rounds ok installs=50' "$dir/single.log"
 run pass multi 0 "LAB watch ok installs=4\n$ok$pass" rounds,watch
