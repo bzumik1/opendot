@@ -81,7 +81,7 @@ if [ "$source" = loss ]; then
 	    echo "241dc1d4a47cc1c457088dfcaedf39453ed7b61923b0ca8448d6ccc81e209f65  patched.py" | sha256sum -c -
 	)
 	overlay="type=bind,src=$scratch/patched.py,dst=$module,readonly"
-elif [ "$check" = ha-core-output-check.py ] || [ "$source" = reconnect ] || [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ] || [ "$check" = ha-core-wake-check.py ]; then
+elif [ "$check" = ha-core-output-check.py ] || [ "$source" = reconnect ] || [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ] || [ "$check" = ha-core-wake-check.py ] || [ "$check" = ha-core-check.py ] || [ "$check" = ha-core-announce-check.py ] || [ "$check" = ha-core-answer-check.py ]; then
 	network=none
 else
 	network=opendot-ha-check-$$
