@@ -195,7 +195,7 @@ fn refused(rig: &Rig, running: &RunningSystem, request: &Install, what: &str) {
     assert!(cache_copies() == before, "{what}: a record copy changed");
 }
 
-fn unmarked(rig: &Rig, new: &Package, what: &str) -> Outcome {
+pub(super) fn unmarked(rig: &Rig, new: &Package, what: &str) -> Outcome {
     let outcome = rig.check(new);
     assert!(!outcome.marked, "{what}: {}", outcome.name());
     assert_eq!(outcome.copies_lost, 0, "{what}");
@@ -213,7 +213,7 @@ fn failed(rig: &Rig, package: Package, feed: Feed, what: &str) -> Outcome {
     unmarked(rig, &package, what)
 }
 
-fn ordered(target: Slot, w1_writes: bool) {
+pub(super) fn ordered(target: Slot, w1_writes: bool) {
     let ids = Part::ALL.map(|p| i64::from(p.id(target)));
     let cache = i64::from(nand::CACHE);
     let layout = i64::from(LAYOUT);
@@ -436,14 +436,7 @@ pub fn run() -> String {
         }
     }
     assert_eq!(sums, [12, 6, 8, 2, 8]);
-    let chosen = c"/sys/firmware/devicetree/base/chosen";
-    crate::mount(c"tmpfs", chosen);
-    fs::create_dir_all("/etc/opendot").unwrap();
-    fs::create_dir_all("/run/opendot").unwrap();
-    for slot in Slot::ALL {
-        receiver(slot, packages);
-    }
-    assert_eq!(unsafe { libc::umount(chosen.as_ptr()) }, 0);
+    with_identity(|slot| receiver(slot, packages));
     let [refusals, interrupted, damaged, approval_changes, installs] = sums;
     format!(
         "refusals={refusals} interrupted={interrupted} damaged={damaged} approval_changes={approval_changes} installs={installs} streamed=6 disconnects=6 lost_receipts=2 replays=6 receiver=2 receiver_refusals=4 idle_timeout=1"
@@ -586,11 +579,20 @@ fn stream(target: Slot, [active, old, new]: [Package; 3]) {
     rig.finish();
 }
 
-fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
-    use bootctl::identity::{BOOT_ID_FILE, CHOSEN_DIR, RUNNING_SYSTEM_FILE, hex};
-    use std::process::{Command, Stdio};
+pub(super) fn with_identity(test: impl Fn(Slot)) {
+    let chosen = c"/sys/firmware/devicetree/base/chosen";
+    crate::mount(c"tmpfs", chosen);
+    fs::create_dir_all("/etc/opendot").unwrap();
+    fs::create_dir_all("/run/opendot").unwrap();
+    for slot in Slot::ALL {
+        test(slot);
+    }
+    assert_eq!(unsafe { libc::umount(chosen.as_ptr()) }, 0);
+}
 
-    let rig = Rig::new(active, old, target);
+pub(super) fn identity(rig: &Rig) -> RunningSystem {
+    use bootctl::identity::{BOOT_ID_FILE, CHOSEN_DIR, RUNNING_SYSTEM_FILE, hex};
+    let active = rig.active;
     let simulated = rig.power_on().running().unwrap();
     let boot = simulated.boot();
     let chosen = Path::new(CHOSEN_DIR);
@@ -622,6 +624,16 @@ fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
     let running = RunningSystem::read().unwrap();
     assert_eq!(running.boot(), boot);
     assert_eq!(running.build(), simulated.build());
+    running
+}
+
+fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
+    use bootctl::identity::{RUNNING_SYSTEM_FILE, hex};
+    use std::process::{Command, Stdio};
+
+    let rig = Rig::new(active, old, target);
+    let running = identity(&rig);
+    let boot = running.boot();
     let order = request(&running, target, new, 1);
     let before = cache_copies();
     let pin = "/etc/opendot/approver.pub";

@@ -29,6 +29,8 @@ mod resets;
 mod server;
 #[path = "guest/spec.rs"]
 mod spec;
+#[path = "guest/ssh_install.rs"]
+mod ssh_install;
 #[path = "../../../out/ubi-lab/transfer/supervision.rs"]
 #[allow(dead_code)]
 mod supervision;
@@ -118,7 +120,7 @@ fn wanted() -> Option<Vec<String>> {
         selected.len() == 1
             || !selected
                 .iter()
-                .any(|name| matches!(name.as_str(), "haupdate" | "refusal"))
+                .any(|name| matches!(name.as_str(), "haupdate" | "refusal" | "sshinstall"))
     );
     Some(selected)
 }

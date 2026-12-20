@@ -590,6 +590,41 @@ fn trial_with(
     package: &Package,
     before_commit: impl FnOnce(),
 ) {
+    confirm_trial(
+        rig,
+        dev,
+        slot,
+        seq,
+        package,
+        |dev, order| dev.try_order(order).unwrap(),
+        before_commit,
+    );
+}
+
+pub fn rollback(rig: &Rig, dev: &mut Device, slot: Slot, seq: u32, package: &Package) {
+    confirm_trial(
+        rig,
+        dev,
+        slot,
+        seq,
+        package,
+        |dev, order| {
+            dev.try_retained(&order.from_boot, order.slot, order.seq, &order.build)
+                .unwrap();
+        },
+        || {},
+    );
+}
+
+fn confirm_trial(
+    rig: &Rig,
+    dev: &mut Device,
+    slot: Slot,
+    seq: u32,
+    package: &Package,
+    start: impl FnOnce(&mut Device, &Order),
+    before_commit: impl FnOnce(),
+) {
     let device = unhex(&fs::read_to_string(rig.dir.join("device.pub")).unwrap()).unwrap();
     let ledger = rig.dir.join("ledger");
     let open = || Controller::new(controller_key(), Ledger::open(&ledger).unwrap());
@@ -611,7 +646,7 @@ fn trial_with(
     control.begin(&order).unwrap();
     assert_eq!(ask(&mut control, dev), Reply::NotYet);
     drop(control);
-    dev.try_order(&order).unwrap();
+    start(dev, &order);
     let now = dev.running().unwrap();
     assert_ne!(now.boot_id(), &from);
     assert!(now.boot().trial && now.boot().slot == slot);

@@ -31,7 +31,7 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 16] = [
+pub const GROUPS: [Group; 17] = [
     ("refusal", crate::ha_update::refusal),
     ("haupdate", crate::ha_update::run),
     ("watch", watch),
@@ -40,6 +40,7 @@ pub const GROUPS: [Group; 16] = [
     ("errors", errors),
     ("active", active_pair),
     ("install", crate::install::run),
+    ("sshinstall", crate::ssh_install::run),
     ("lease", lease),
     ("kill", kill),
     ("cuts", cuts),
@@ -50,7 +51,15 @@ pub const GROUPS: [Group; 16] = [
     ("clock", clock::run),
 ];
 
-pub const ONLY_BY_NAME: [&str; 6] = ["install", "refusal", "haupdate", "rounds", "scrub", "clock"];
+pub const ONLY_BY_NAME: [&str; 7] = [
+    "sshinstall",
+    "install",
+    "refusal",
+    "haupdate",
+    "rounds",
+    "scrub",
+    "clock",
+];
 const INSTALLS: u32 = 50;
 const FLIPS: u32 = 20;
 
@@ -950,6 +959,13 @@ fn rewrite(rig: &mut Rig, new: Package) -> bool {
 }
 
 fn switch(rig: &mut Rig) {
+    switch_using(rig, trial);
+}
+
+pub(super) fn switch_using(
+    rig: &mut Rig,
+    start: fn(&Rig, &mut crate::device::Device, Slot, u32, &Package),
+) {
     let (from, target) = (rig.target.other(), rig.target);
     let (previous, next) = (rig.active, rig.old);
     let trials = || fs::read_to_string(rig.dir.join("trials")).unwrap_or_default();
@@ -961,7 +977,7 @@ fn switch(rig: &mut Rig) {
     let boot = dev.boot_id();
     let seq = dev.retained(&boot, target, &next.identity).unwrap();
     assert_eq!(records()[0].seq, seq);
-    trial(rig, &mut dev, target, seq, &next);
+    start(rig, &mut dev, target, seq, &next);
     drop(dev);
     outage();
     let now = trials();

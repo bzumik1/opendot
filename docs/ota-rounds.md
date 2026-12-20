@@ -99,7 +99,30 @@ Supply the current boot ID as 32 lowercase hex digits and the current record seq
 
 The `lab-install` feature builds the receiver only when explicitly selected. It requires the synthetic NAND guest, reads the running identity from the kernel and stage 1, and uses the local approval key at `/etc/opendot/approver.pub` (64 lowercase hex characters and LF) and signed list at `/run/opendot/approved`. Provision both independently in the guest. The stream cannot change either. The receiver accepts only a pipe or socket and limits input waits to 30 seconds per read and ten minutes overall. These deadlines do not bound kernel flash operations. The receiver is absent from both Echo image profiles.
 
-Two tests cover different boundaries. `tools/test-boot-ssh.py CONTROLLER --install` uses real loopback OpenSSH and a synthetic peer, including missing and malformed replies, wrong host keys and nonzero exit after a valid receipt. The ARM64 `install` group runs the actual receiver as a child process with pipes, synthetic chosen properties and stage-1 identity, the guest kernel boot ID and Linux UBI. It checks refusal with a different local approver and a stale boot ID before installing each slot. With slot A as the target it also holds the input pipe open after readiness, checks a timeout with zero flash changes and starts another receiver. This does not exercise a physical device or an SSH connection into QEMU.
+Two tests cover different boundaries. `tools/test-boot-ssh.py CONTROLLER --install` uses real loopback OpenSSH and a synthetic peer, including missing and malformed replies, wrong host keys and nonzero exit after a valid receipt. The ARM64 `install` group runs the actual receiver as a child process with pipes, synthetic chosen properties and stage-1 identity, the guest kernel boot ID and Linux UBI. It checks refusal with a different local approver and a stale boot ID before installing each slot. With slot A as the target it also holds the input pipe open after readiness, checks a timeout with zero flash changes and starts another receiver. The following test joins the SSH and UBI paths.
+
+### OpenSSH to the ARM64 receiver
+
+The Image workflow runs `sshinstall` after the packaged Dropbear observer test. With the same `LAB_NET_OUT`, `LAB_QEMU_IMAGE`, kernel and prepared `root-dropbear` directory, run the following from the repository root. This needs the OpenSSH client, ssh-keygen, Python 3, Docker and the paired guest toolchain.
+
+```sh
+cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
+cargo build --locked --release -p opendot-ota-controller
+sh bootctl-ubi/lab/extract-transfer.sh . --head
+sh bootctl-ubi/lab/build-pair-guest.sh --ssh-install
+sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller
+```
+
+The test root includes the packaged Dropbear, its libraries and account files, a static BusyBox shell and the separately built lab receiver. No installer is added to the SquashFS. The guest has only loopback and QEMU has no NIC. The host gives OpenSSH a fresh local port for each session. The test passes SSH bytes over the QEMU serial console to a loopback socket connected to Dropbear in inetd mode. OpenSSH and Dropbear terminate the encrypted session. The lab trusts the console for exchanging fresh public keys and test fixtures. It cannot establish trust in a physical host key.
+
+For each target the guest starts from a known good pair and signs a list including a 131072-byte synthetic system and a 70001-byte synthetic FIT. It supplies the current boot ID and record sequence over the console. The controller checks the signed list and both local files before connecting.
+
+1. Interrupt the connection after at least 96 KiB of client traffic while the system volume has its update marker set. Reattach UBI. Both records must exclude the target, and the C boot selector must still select the active slot.
+2. Retry with the updated sequence. Require SSH success and the exact installation receipt. Check both record copies, the write order, payload hashes, unused tails and unrelated volumes.
+3. Resend the successful request with its stale sequence. Require controller failure, empty stdout, unchanged records and zero NAND changes. Reattach and verify the installed pair again.
+4. Use the existing simulator in the guest to authorize the trial, confirm it with the controller and roll back through the retained-slot path. Require signed confirmations and normal simulated boots in both directions. Neither switch may change the block mapping outside the records.
+
+The installation uses real SSH and Linux UBI. Trial and rollback use the in-guest simulator after the SSH sessions end. No transferred kernel boots, physical power is never cut, and Home Assistant does not drive this test.
 
 ## Final check before setting trial state
 

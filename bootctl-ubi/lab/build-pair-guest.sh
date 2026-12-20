@@ -1,10 +1,14 @@
 #!/bin/sh
 set -eu
 . "$(dirname "$0")/net-out.sh"
-root=$work/root-pair
+case "$#:${1-}" in
+0:) root=$work/root-pair; test -s "$base/pairs/approved" ;;
+1:--ssh-install) root=$work/root-ssh-install ;;
+*) echo "usage: $0 [--ssh-install]" >&2; exit 2 ;;
+esac
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$work/target-pair"
-[ -s "$base/pairs/approved" ] && [ -s "$base/transfer/ORIGIN" ]
+[ -s "$base/transfer/ORIGIN" ]
 mkdir -p "$work"
 rm -rf "$root"
 mkdir -p "$root/dev" "$root/proc" "$root/sys" "$root/tmp" "$root/inputs"
@@ -20,6 +24,18 @@ aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
 aarch64-linux-gnu-strip "$root/oracle"
 CC=aarch64-linux-gnu-gcc "$repo/tools/build-ota-sim-supervisor.sh" "$root/supervisor" -static
 aarch64-linux-gnu-strip "$root/supervisor"
-cp -r "$base/pairs/approved" "$base/pairs/builds" "$root/inputs/"
+if [ "$#" = 0 ]; then
+    cp -r "$base/pairs/approved" "$base/pairs/builds" "$root/inputs/"
+else
+    source_root=${LAB_DROPBEAR_ROOT:-$work/root-dropbear}
+    mkdir -p "$root/inputs/builds" "$root/bin" "$root/etc" "$root/usr/sbin" "$root/lib" "$root/run"
+    install -d -m 0700 "$root/root" "$root/root/.ssh" "$root/etc/dropbear"
+    for file in bin/busybox bin/sh usr/sbin/dropbear usr/bin/dropbearkey etc/passwd etc/shells lib/libc.so lib/ld-musl-aarch64.so.1; do
+        cp -a "$source_root/$file" "$root/$file"
+    done
+    printf "%s\n" "127.0.0.1 localhost" > "$root/etc/hosts"
+    test -x "$root/bin/sh"
+    test -x "$root/usr/bin/dropbearkey"
+fi
 find "$root" -exec touch -h -d @0 {} +
 sha256sum "$root/init" "$root/usr/bin/opendot-ubi-install" "$root/oracle" "$root/supervisor"

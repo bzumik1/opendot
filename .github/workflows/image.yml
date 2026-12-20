@@ -21,9 +21,11 @@ on:
       - bootctl-ubi/src/**
       - bootctl-ubi/tests/**
       - bootctl-ubi/lab/**
+      - bootctl-ubi/pair/**
       - tools/agent-health-guest.sh
       - tools/build-ota-sim-supervisor.sh
       - ota/**
+      - ota-sim/**
       - bootloader/u-boot/src/board/opendot/cannoli/**
       - bootctl-ubi/Cargo.*
       - tools/check-observer-image.sh
@@ -99,7 +101,7 @@ jobs:
             fi
           done
           (cd out/build/images && sha256sum -c "$RUNNER_TEMP/default-sums")
-      - name: Verify the packaged Dropbear and observer on both synthetic ARM64 slots
+      - name: Verify the packaged Dropbear with the observer and lab installer on ARM64
         if: github.event_name == 'pull_request' || env.BOOT_OBSERVER == '1'
         timeout-minutes: 45
         run: |
@@ -107,6 +109,7 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           cargo fetch --locked
           cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
+          cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
           mkdir -p target
           docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
           export LAB_NET_OUT="$PWD/target/image-lab"
@@ -124,6 +127,10 @@ jobs:
           sh bootctl-ubi/lab/prepare-dropbear.sh out/build "$RUNNER_TEMP/observer.sqfs"
           LAB_ROOT=root-dropbear LAB_LOG=dropbear.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health
           grep '^LAB controller dropbear ' "$LAB_NET_OUT/dropbear.log"
+          cargo build --locked --release -p opendot-ota-controller
+          sh bootctl-ubi/lab/extract-transfer.sh . --head
+          sh bootctl-ubi/lab/build-pair-guest.sh --ssh-install
+          sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller
       - name: Summarize the build
         if: always()
         run: |
