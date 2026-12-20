@@ -131,7 +131,7 @@ fn wanted() -> Option<Vec<String>> {
         assert!(
             matches!(
                 name,
-                "reset" | "weeklyreset" | "weeklywrite" | "commitreset"
+                "reset" | "installreset" | "weeklyreset" | "weeklywrite" | "commitreset"
             ) || groups::GROUPS.iter().any(|(group, _)| *group == name),
             "unknown group {name:?}"
         );
@@ -156,12 +156,17 @@ fn run() {
     net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
     let only = wanted();
     if let Some(selected) = &only
-        && selected
-            .iter()
-            .any(|name| matches!(name.as_str(), "weeklyreset" | "weeklywrite" | "commitreset"))
+        && selected.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "installreset" | "weeklyreset" | "weeklywrite" | "commitreset"
+            )
+        })
     {
         assert_eq!(selected.len(), 1);
-        if selected[0] == "commitreset" {
+        if selected[0] == "installreset" {
+            install::reset::run();
+        } else if selected[0] == "commitreset" {
             lab::commit_reset();
         } else if selected[0] == "weeklywrite" {
             groups::weekly_write();

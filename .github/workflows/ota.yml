@@ -114,6 +114,12 @@ jobs:
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh "$BIN" ubi-update
 
+      - name: Reset the ARM64 receiver during installation on both slots
+        if: matrix.mode == 'real-rounds'
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=install-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh installreset
+          grep '^LAB installreset' out/ubi-lab-net/install-reset.log
+
       - name: Reset during signed trial commits on both slots
         if: matrix.mode == 'real-rounds'
         run: |

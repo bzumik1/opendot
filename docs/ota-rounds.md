@@ -85,6 +85,31 @@ After marking the slot bootable the receiver sends `installed NEW_SEQUENCE ` fol
 
 For each slot, the ARM64 test closes the socket after zero bytes, 4095 bytes and 65537 bytes of payload. It checks zero flash changes for the first two, reattaches UBI after the third and retries using the updated record. It also fails the receipt write after an installation, reattaches, verifies both records and both target files, and checks that replaying a completed request causes no writes.
 
+### ARM64 resets during installation
+
+With the pair guest and the two release fixtures built, run the group on its own with a fresh log name.
+
+```sh
+LAB_LOG=install-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh installreset
+```
+
+The guest runs `opendot-ubi-install --receive` as a child with pipes. The controller stream sends the new release while the old release is active. The inactive slot initially holds a third, synthetic pair. The NAND driver calls `emergency_restart()` during a selected page program. QEMU boots the lab kernel again with the synthetic flash and a small test progress record preserved in reserved memory. Each case starts with a fresh layout. Both slots take each role.
+
+| Interrupted write | Expected target after UBI reattach | Action after recovery |
+| --- | --- | --- |
+| First copy disabling the target, partial page | Original pair remains bootable | Disable and install |
+| Second copy disabling the target, unreadable page | Original pair disabled | Repair records and install |
+| Second system data page, partial page | System update incomplete, FIT empty | Retry installation |
+| Second FIT data page, partial page | New system, FIT update incomplete | Retry installation |
+| First copy marking the target bootable, unreadable page | Complete new pair disabled | Repair records and install |
+| Second copy marking the target bootable, partial page | Complete new pair bootable | Repair records without another install |
+
+After every reset the guest checks the C boot selector, the original active pair and the protected block map. The simulator reconciles the boot records before the receiver starts again. A request using the previous kernel boot ID and the current sequence must be refused without any NAND change. Ten cases require an explicit retry. All twelve must finish with matching records and the original slot active.
+
+On 20 December 2026 the local run completed 12 resets on Linux 6.12.120. All 12 requests with a prior boot ID were refused. Ten explicit retries succeeded. In both remaining cases the first complete copy already marked the new pair bootable and recovery repaired the other copy. The C selector kept the original slot active in all 12 cases.
+
+These are kernel resets inside one VM. The lab supplies the chosen properties and stage-1 identity, runs the selector separately and uses the real kernel boot ID. It does not execute the downloaded kernel, interrupt an SSH session or cut physical power.
+
 ### SSH installation in the lab
 
 The controller has a single-transfer command for an isolated test endpoint.

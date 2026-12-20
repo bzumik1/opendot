@@ -630,9 +630,38 @@ pub(super) fn publish(simulated: &RunningSystem) -> RunningSystem {
     running
 }
 
+#[path = "install_reset.rs"]
+pub(crate) mod reset;
+
+fn launch() -> std::process::Child {
+    use std::process::{Command, Stdio};
+    nand::settle();
+    nand::ctl("logreset");
+    Command::new("/usr/bin/opendot-ubi-install")
+        .arg("--receive")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn invoke(order: &Install) -> (io::Result<u32>, std::process::Output) {
+    let mut child = launch();
+    let reply = otactl::install_stream::send(
+        order,
+        Path::new(BUILDS),
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        || Ok(()),
+    );
+    let result = child.wait_with_output().unwrap();
+    nand::settle();
+    (reply, result)
+}
+
 fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
     use bootctl::identity::{RUNNING_SYSTEM_FILE, hex};
-    use std::process::{Command, Stdio};
 
     let rig = Rig::new(active, old, target);
     let running = identity(&rig);
@@ -642,30 +671,6 @@ fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
     let pin = "/etc/opendot/approver.pub";
     let (other, approver) = keys();
     fs::write("/run/opendot/approved", signed_at(1, &[active, old, new])).unwrap();
-    let launch = || {
-        nand::settle();
-        nand::ctl("logreset");
-        Command::new("/usr/bin/opendot-ubi-install")
-            .arg("--receive")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let invoke = |order: &Install| {
-        let mut child = launch();
-        let reply = otactl::install_stream::send(
-            order,
-            Path::new(BUILDS),
-            child.stdout.take().unwrap(),
-            child.stdin.take().unwrap(),
-            || Ok(()),
-        );
-        let result = child.wait_with_output().unwrap();
-        nand::settle();
-        (reply, result)
-    };
     fs::write(pin, format!("{}\n", hex(&other.to_bytes()))).unwrap();
     let (reply, result) = invoke(&order);
     assert!(reply.is_err());
