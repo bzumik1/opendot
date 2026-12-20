@@ -1,6 +1,6 @@
 # Wi-Fi from Home Assistant over Bluetooth (Improv via BLE)
 
-Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a tested Rust protocol and button state machine. The image has no provisioning service.
+Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a tested Rust ATT/GATT implementation and button state machine. The image has no provisioning service.
 
 On 20 December 2026 a [read-only check of the bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) found `hci0` bound to `btmtksdio`, with both Bluetooth rfkill flags clear. Neither `bluetoothd` nor `opendot-improv` was installed on the command path or running. The check did not change radio power or test advertising, GATT or a connection. The [combined build](audio.md#combined-build-through-patch-0016) enables `CONFIG_BT_LE` and `CONFIG_BT_MTKSDIO` and omits BlueZ. It has not booted on this bench.
 
@@ -33,7 +33,7 @@ Improv carries the Wi-Fi passphrase in plaintext over the air (it has no encrypt
 
 The [packet reader](../peripherals/src/improv/packet.rs) accepts one complete Wi-Fi settings write. It checks the payload size, wrapping byte sum and both length-prefixed strings. The initial policy accepts UTF-8 without control characters, SSIDs of 1–32 bytes and passphrases of 8–63 bytes. Open networks, binary SSIDs and raw 64-digit PSKs are outside this policy. The settings borrow the request bytes and have no debug formatter. Neither the session nor the attempt token stores credentials.
 
-The transport must poll even when idle, close on input failure, assemble a complete write per peer, and stop advertising on closure. Polling alone cannot undo a network change. The network worker must check the attempt token before persistence, cancel and restore on expiry or closure, report a connection error on timeout, and signal success only after durable storage. A stale completion cannot finish a later attempt. The caller must deliver the final state and empty URL result before tearing down the connection.
+The Linux adapter must poll even when idle, close on input failure, pass complete ATT packets from a single peer to the GATT connection, and stop advertising on closure. Polling alone cannot undo a network change. The network worker must check the attempt token before persistence, cancel and restore on expiry or closure, report a connection error on timeout, and signal success only after durable storage. A stale completion cannot finish a later attempt. The caller must deliver the final state and empty URL result before tearing down the connection.
 
 Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [session tests](../peripherals/tests/improv.rs) use a synthetic request generated with the Home Assistant dependency `py-improv-ble-client` 2.0.1. Its protocol module decoded the six-byte service data and the three-byte empty result. The host and ARM64 user-mode QEMU tests exercise no radio, live credentials or persistent storage.
 
@@ -67,3 +67,11 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 - **Bluetooth.** The `btmtksdio` driver and its firmware load in stage 1, but there is no Bluetooth stack in the image: BlueZ (`bluetoothd`, D-Bus) as WallView uses it through `bluer`, or a small HCI/GATT peripheral in Rust. Size, the Echo's Bluetooth address and coexistence with Wi-Fi on the MT7663 are unmeasured.
 - **Coordination with Wi-Fi recovery.** The recovery service already honours `/run/wifi/recover-hold`. The provisioning service still needs to coordinate with any operation already in progress and release the hold on failure.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
+
+## ATT transport core
+
+The [GATT connection](../peripherals/src/improv/gatt.rs) owns the only mutable borrow of a session for one connected ATT bearer. Bind it to one peer for the lifetime of that socket. Drop it on disconnect, input failure or transport error. A new peer then needs a new physical gesture. Drive timers with monotonic time even when there is no traffic. Drain the returned PDUs in order before closing on an empty state. A worker must return its original attempt token and recheck it before any persistent change.
+
+The legacy advertisement uses all 31 bytes for flags, the complete 128-bit service UUID and six bytes of Improv service data under UUID 0x4677. The scan response carries the complete local name. Capabilities are zero. The initial ATT MTU is 23 bytes and the local maximum is 247 bytes. The Wi-Fi characteristic accepts a write request or consecutive prepare writes from offset zero followed by execute. A complete command is at most 100 bytes. The prepare response echoes its data to the same peer as required by ATT. Treat both inbound and outbound buffers as sensitive and keep them out of logs. Cancellation, authorization expiry and disconnect discard queued bytes. The session owns no credentials after the synchronous start callback returns.
+
+Run `cargo test --locked -p opendot-peripherals --lib --test improv --test gatt` to exercise these paths with synthetic PDUs. The transport still needs a Linux BLE listener, controller setup and shutdown, and a worker for Wi-Fi trials. No socket or radio is opened by the library.

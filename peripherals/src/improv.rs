@@ -1,3 +1,5 @@
+mod discovery;
+pub mod gatt;
 mod packet;
 
 use crate::input::{Action, Button, Event};
