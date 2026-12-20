@@ -33,6 +33,18 @@ trial() {
         opened=0
         detail='irq=0 dual=0 ticks=1024 reload=6513'
     fi
+    if [ "$option" = lab.handover=1 ]; then
+        detail='irq=0 dual=0 ticks=960 reload=6513'
+    fi
+    before=$detail
+    case "$option" in
+        lab.reload=1|lab.handover=1|lab.worker=1|lab.feed=1)
+            before="${detail% reload=*} reload=0"
+            if [ "$kernel" != candidate ] || [ "$code" != 1 ] || [ "$board" != lab ]; then
+                detail=$before
+            fi
+            ;;
+    esac
     log="$name.log"
     limit=20
     if [ "$option" = lab.worker=1 ]; then limit=40; fi
@@ -50,7 +62,7 @@ trial() {
     tr -d '\r' <"$log" | grep '^LAB ' >"$name.actual"
     cat >"$name.expected" <<RESULT
 LAB init action=$action opened=$opened
-LAB before code=$code en=$armed $detail state=5a5382d7
+LAB before code=$code en=$armed $before state=5a5382d7
 LAB after code=$code en=$expected $detail state=$state
 RESULT
     if [ "$option" = lab.worker=1 ]; then
@@ -101,6 +113,13 @@ for action in inherited try-a try-b bootloader; do
     trial candidate lab "$action" 1
 done
 
+trial baseline lab restart 0 lab.handover=1
+trial keep lab restart 1 lab.handover=1
+trial candidate lab restart 1 lab.handover=1
+trial candidate lab inactive 0 lab.reload=1
+trial candidate lab halt 0 lab.reload=1
+trial candidate lab poweroff 0 lab.reload=1
+trial candidate other restart 0 lab.reload=1
 trial keep lab inherited 1 lab.worker=1
 trial candidate lab inherited 1 lab.worker=1
 trial keep lab restart 1 lab.feed=1

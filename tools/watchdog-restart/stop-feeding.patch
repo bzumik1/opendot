@@ -21,30 +21,33 @@
 +	spinlock_t timer_lock;
 +	bool restarting;
 +	bool disable_wdt_extrst;
-@@ -250,1 +252,9 @@
+@@ -250,1 +252,12 @@
 -static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
 +static void mtk_wdt_prepare_restart(struct watchdog_device *wdt_dev)
 +{
 +	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 +
 +	guard(spinlock_irqsave)(&mtk_wdt->timer_lock);
++	if (!mtk_wdt->restarting &&
++	    (ioread32(mtk_wdt->wdt_base + WDT_MODE) & WDT_MODE_EN))
++		iowrite32(WDT_RST_RELOAD, mtk_wdt->wdt_base + WDT_RST);
 +	mtk_wdt->restarting = true;
 +}
 +
 +static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
-@@ -255,1 +265,4 @@
+@@ -255,1 +268,4 @@
 -	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
 +	guard(spinlock_irqsave)(&mtk_wdt->timer_lock);
 +	if (mtk_wdt->restarting)
 +		return -ESHUTDOWN;
 +	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
-@@ -260,1 +273,1 @@
+@@ -260,1 +276,1 @@
 -static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 +static int mtk_wdt_set_timeout_locked(struct watchdog_device *wdt_dev,
-@@ -283,1 +296,1 @@
+@@ -283,1 +299,1 @@
 -	mtk_wdt_ping(wdt_dev);
 +	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
-@@ -286,1 +299,12 @@
+@@ -286,1 +302,12 @@
 -}
 +}
 +
@@ -58,19 +61,19 @@
 +		return -ESHUTDOWN;
 +	return mtk_wdt_set_timeout_locked(wdt_dev, timeout);
 +}
-@@ -307,1 +331,4 @@
+@@ -307,1 +334,4 @@
 -	reg = readl(wdt_base + WDT_MODE);
 +	guard(spinlock_irqsave)(&mtk_wdt->timer_lock);
 +	if (mtk_wdt->restarting)
 +		return -ESHUTDOWN;
 +	reg = readl(wdt_base + WDT_MODE);
-@@ -322,1 +349,4 @@
+@@ -322,1 +352,4 @@
 -	ret = mtk_wdt_set_timeout(wdt_dev, wdt_dev->timeout);
 +	guard(spinlock_irqsave)(&mtk_wdt->timer_lock);
 +	if (mtk_wdt->restarting)
 +		return -ESHUTDOWN;
 +	ret = mtk_wdt_set_timeout_locked(wdt_dev, wdt_dev->timeout);
-@@ -346,1 +376,6 @@
+@@ -346,1 +379,6 @@
 -	u32 reg = ioread32(wdt_base + WDT_MODE);
 +	u32 reg;
 +
@@ -78,14 +81,14 @@
 +	if (mtk_wdt->restarting)
 +		return -ESHUTDOWN;
 +	reg = ioread32(wdt_base + WDT_MODE);
-@@ -361,1 +396,1 @@
+@@ -361,1 +399,1 @@
 -	return mtk_wdt_set_timeout(wdd, wdd->timeout);
 +	return mtk_wdt_set_timeout_locked(wdd, wdd->timeout);
-@@ -395,1 +430,2 @@
+@@ -395,1 +433,2 @@
 -	.restart	= mtk_wdt_restart,
 +	.prepare_restart = mtk_wdt_prepare_restart,
 +	.restart	= mtk_wdt_restart,
-@@ -443,1 +479,2 @@
+@@ -443,1 +482,2 @@
 -	mtk_wdt_init(&mtk_wdt->wdt_dev);
 +	spin_lock_init(&mtk_wdt->timer_lock);
 +	mtk_wdt_init(&mtk_wdt->wdt_dev);

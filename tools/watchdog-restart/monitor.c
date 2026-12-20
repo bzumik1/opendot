@@ -25,6 +25,11 @@ static void sample(const char *phase, unsigned long code)
 
 static int before(struct notifier_block *nb, unsigned long code, void *data)
 {
+	if (strstr(saved_command_line, "lab.reload=1") ||
+	    strstr(saved_command_line, "lab.handover=1") ||
+	    strstr(saved_command_line, "lab.worker=1") ||
+	    strstr(saved_command_line, "lab.feed=1"))
+		writel(0, regs + 8);
 	sample("before", code);
 	return NOTIFY_DONE;
 }
@@ -60,7 +65,8 @@ static int __init monitor_init(void)
 	if (!regs || register_reboot_notifier(&first) || register_reboot_notifier(&last))
 		panic("unable to start lab monitor");
 	writel(0x5a5382d7, regs + 0x24);
-	if (strstr(saved_command_line, "lab.action=inherited"))
+	if (strstr(saved_command_line, "lab.action=inherited") ||
+	    strstr(saved_command_line, "lab.handover=1"))
 		writel(1, regs);
 	register_syscore(&monitor);
 	return 0;
