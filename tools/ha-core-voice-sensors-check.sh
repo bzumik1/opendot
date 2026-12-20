@@ -25,14 +25,12 @@ if [ -z "${CHECK_CPU:-}" ]; then
 fi
 echo "on CPU $CHECK_CPU"
 
-network=opendot-ha-voice-sensors-$$
+name=opendot-ha-voice-sensors-$$
 
-docker network create --internal "$network" >/dev/null
-trap 'docker network rm "$network" >/dev/null' EXIT
 trap 'exit 130' INT TERM
 
-docker run --rm --init --pull never --name "$network" \
-	--network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --init --pull never --name "$name" \
+	--network none --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m --tmpfs /sys:ro,size=4k \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \

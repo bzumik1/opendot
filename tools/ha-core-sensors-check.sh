@@ -17,14 +17,12 @@ else
 fi
 docker image inspect "$image" >/dev/null
 
-network=opendot-ha-sensors-$$
+name=opendot-ha-sensors-$$
 
-docker network create --internal "$network" >/dev/null
-trap 'docker network rm "$network" >/dev/null' EXIT
 trap 'exit 130' INT TERM
 
-docker run --rm --init --pull never --name "$network" \
-	--network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --init --pull never --name "$name" \
+	--network none --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m --tmpfs /sys:ro,size=4k \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \
