@@ -36,6 +36,22 @@ pub struct Observation {
     pub checked: CheckedLevel,
 }
 
+fn initial_level(
+    first: Option<bool>,
+    second: CheckedLevel,
+    evidence: Evidence,
+) -> io::Result<MuteReading> {
+    let raw = second.raw();
+    let level = second.reading().reading;
+    if first != raw
+        || level == MuteReading::Unknown
+        || raw.map(|bit| evidence.polarity.reading(bit)) != Some(level)
+    {
+        return Err(io::Error::other("mute switch is not stable"));
+    }
+    Ok(level)
+}
+
 impl HardwareSwitch {
     pub fn failed(&self) -> bool {
         self.guard.failed()
@@ -68,7 +84,7 @@ impl HardwareSwitch {
         })
     }
 
-    pub fn prepare(input: &Path, cpld: &Path) -> io::Result<(Self, Policy)> {
+    pub fn prepare(input: &Path, cpld: &Path) -> io::Result<(Self, Policy, MuteReading)> {
         let policy = Policy::live(UL9_RATE, VERIFIED);
         if policy.switch_latency().is_none() {
             return Err(io::Error::new(
@@ -92,10 +108,8 @@ impl HardwareSwitch {
             return Err(io::Error::other("mute switch verification failed"));
         }
         let next = switch.sample(|| {})?;
-        if next.checked.raw() != initial || next.checked.reading().reading != MuteReading::Unmuted {
-            return Err(io::Error::other("mute switch is not stably unmuted"));
-        }
-        Ok((switch, policy))
+        let level = initial_level(initial, next.checked, VERIFIED)?;
+        Ok((switch, policy, level))
     }
 
     pub fn identity(&self) -> Option<&CpldIdentity> {
@@ -238,6 +252,45 @@ mod tests {
         Evidence {
             polarity,
             latency_bound_ms: NonZeroU32::new(120),
+        }
+    }
+
+    #[test]
+    fn startup_requires_a_stable_known_level_in_both_positions() {
+        for polarity in [Polarity::SetMeansMuted, Polarity::SetMeansUnmuted] {
+            for raw in [true, false] {
+                let level = polarity.reading(raw);
+                let check = |first, reading| {
+                    let poll = Poll {
+                        readings: vec![TimedReading {
+                            taken_ns: 3,
+                            reading,
+                        }],
+                        raw: Some(raw),
+                        edges: vec![],
+                        status: Status::Ok,
+                    };
+                    let direct = DirectRead {
+                        raw,
+                        begin_ns: 1,
+                        end_ns: 2,
+                        seq: 1,
+                    };
+                    let checked = SwitchGuard::default().check(
+                        Ok(direct),
+                        false,
+                        &poll,
+                        DriverHealth::Clear,
+                        4,
+                    );
+                    initial_level(first, checked, proof(polarity))
+                };
+                assert_eq!(check(Some(raw), level).unwrap(), level);
+                assert!(check(None, level).is_err());
+                assert!(check(Some(!raw), level).is_err());
+                assert!(check(Some(raw), MuteReading::Unknown).is_err());
+                assert!(check(Some(raw), polarity.reading(!raw)).is_err());
+            }
         }
     }
 

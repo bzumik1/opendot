@@ -363,13 +363,14 @@ fn missing_mute_evidence_never_opens_alsa() {
 }
 
 #[cfg(opendot_ul9)]
-pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce(Stream)) {
+pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce()) {
     let faults = if xrun {
         vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]
     } else {
         vec![]
     };
-    run(opened(&TARGETS[0], &faults));
+    fake::install(TARGETS[0].1, &faults);
+    run();
     let record = finished(&faults);
     let streams = if resumed { 2 } else { 1 };
     for call in ["snd_pcm_start", "snd_pcm_drop", "snd_pcm_close"] {
@@ -379,4 +380,15 @@ pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce(Stream)) {
         count(&record, "snd_pcm_wait"),
         if resumed { 121 } else { 61 }
     );
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn with_idle_ul9(run: impl FnOnce(fn())) {
+    fake::install(TARGETS[0].1, &[]);
+    run(|| assert!(fake::record().calls.is_empty()));
+    let record = finished(&[]);
+    for call in ["snd_pcm_start", "snd_pcm_drop", "snd_pcm_close"] {
+        assert_eq!(count(&record, call), 1);
+    }
+    assert_eq!(count(&record, "snd_pcm_readi"), 0);
 }

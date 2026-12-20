@@ -87,6 +87,9 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let (mut capture, tap) = Ul9::open(Path::new(input), Path::new(cpld), sku, microphone)
         .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
     let voice = Arc::new(tap_voice::voice(tap.clone()));
+    if capture.suspended() {
+        voice.set_mute(Mute::On);
+    }
     let mut listener = Listener::new(Arc::clone(&voice), detector, tap);
     config.voice = Some(Arc::clone(&voice));
     let server = Server::bind(listen, config)?;
