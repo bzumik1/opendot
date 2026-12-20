@@ -21,7 +21,8 @@ LINUX_VERSION=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="\(.*\)"$/\1/p'
 LINUX_DIR=$BUILD_DIR/linux-$LINUX_VERSION
 KCONFIG=$LINUX_DIR/.config
 [ -f "$KCONFIG" ] || fail "no kernel .config at $KCONFIG"
-for cfg in CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
+for cfg in CONFIG_SND_SOC_MT8519_MENDOCINO=y CONFIG_SND_SOC_MAX98396=y \
+	CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
 	CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_MT7663S=y CONFIG_CMDLINE_FORCE=y \
 	CONFIG_MEDIATEK_WATCHDOG=y CONFIG_WATCHDOG_NOWAYOUT=y CONFIG_BLK_DEV_INITRD=y \
@@ -44,6 +45,14 @@ done
 	fail "the kernel was built before the current stage-1 list; run make all"
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
 	fail "the built-in initramfs is not zstd"
+
+for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip; do
+	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
+		fail "missing $symbol in System.map, rebuild Linux from clean sources"
+done
+LC_ALL=C grep -aqF 'OpenDot limits verified on' "$BINARIES_DIR/Image" ||
+	fail "kernel lacks the OpenDot amplifier limits"
+[ ! -e "$TARGET_DIR/etc/init.d/S45audio" ] || fail "stale audio startup script in target"
 
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"
 
@@ -75,6 +84,7 @@ for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offse
 	'bootstate compatible = "opendot,bootstate";' 'bootstate status = "disabled";'; do
 	printf '%s\n' "$wdt" | grep -qxF "$entry" || fail "$DTB_OUT watchdog@10007000 lacks $entry"
 done
+"$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$DTB_OUT" || fail "$DTB_OUT /sound does not carry the OpenDot amplifier limits"
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")

@@ -14,7 +14,7 @@ Run `tools/amp-probe/run.sh /path/to/linux-6.12.120.tar.xz` with GNU tar, xz, pa
 
 The test compares the requested register operations for both chip types, all 16 voltage and current slot indices and both interleave settings. It fails each write or masked update in turn, checks the error and the absence of later operations, then repeats probe with a simulated stale cache. It also checks failed cache invalidation, delayed and missing revision responses and resume cleanup. On the HP host both the native and QEMU ARM64 runs passed 32 profiles, 720 failed operations, 720 subsequent binds and six resume cases.
 
-The test counts calls, not physical I²C transfers. The mock does not implement the kernel register cache, power sequencing or actual silicon. A separate local ARM64 build compiled the codec and the MT8519 machine driver together with the playback limits from PR #26 at `9090a9f`. That patch is separate. Neither the combined kernel nor the new codec driver has run on an Echo.
+The test counts calls, not physical I²C transfers. The mock does not implement the kernel register cache, power sequencing or actual silicon. A separate local ARM64 build compiled the codec and the MT8519 machine driver together with the playback limits from PR #26 at `9090a9f`. The [combined offline build](audio.md#combined-image) now includes the limits. Neither the combined kernel nor the new codec driver has run on an Echo.
 
 ## Playback transitions
 
