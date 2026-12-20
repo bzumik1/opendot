@@ -136,6 +136,7 @@ for slot in a b; do
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
     if [ "${OPENDOT_HA:-}" = 1 ]; then
+        check "bridge-$slot-cannoli" cannoli
         check "bridge-$slot-split" split
         continue
     fi

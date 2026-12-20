@@ -32,38 +32,54 @@ fn key(path: &Path) -> io::Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (path, samples) = match args.as_slice() {
-        #[cfg(feature = "cannoli-read-only")]
-        [mode, path] if mode == "--cannoli-read-only" => {
-            let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
-            RunningSystem::read().map_err(io::Error::other)?;
-            return serve(Path::new(path), 1, || observer.observe());
-        }
-        [path] if path != "--cannoli-read-only" => (path, 1),
+fn arguments(args: &[std::ffi::OsString]) -> io::Result<(&Path, u8)> {
+    match args {
+        [path] if path != "--cannoli-read-only" => Ok((Path::new(path), 1)),
         [path, flag, count] if path != "--cannoli-read-only" && flag == "--samples" => {
             let count = count
                 .to_str()
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|n| (2..=16).contains(n))
                 .ok_or_else(|| io::Error::other("expected 2 to 16 samples"))?;
-            (path, count)
+            Ok((Path::new(path), count))
         }
         _ => {
+            #[cfg(not(feature = "cannoli-read-only"))]
             let usage = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]";
             #[cfg(feature = "cannoli-read-only")]
-            let usage = format!("{usage} or opendot-boot-observe --cannoli-read-only SEED_FILE");
-            return Err(io::Error::other(usage));
+            let usage =
+                "usage: opendot-boot-observe [--cannoli-read-only] SEED_FILE [--samples COUNT]";
+            Err(io::Error::other(usage))
         }
-    };
-    serve(Path::new(path), samples, bootctl_ubi::observe_cache)
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "cannoli-read-only")]
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "--cannoli-read-only"
+    {
+        let (path, samples) = arguments(rest)?;
+        let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
+        let pinned = RunningSystem::read().map_err(io::Error::other)?;
+        return serve(path, samples, |running| {
+            if running != &pinned {
+                return Err(io::Error::other("running identity changed"));
+            }
+            observer.observe().map_err(io::Error::other)
+        });
+    }
+    let (path, samples) = arguments(&args)?;
+    serve(path, samples, |_| {
+        bootctl_ubi::observe_cache().map_err(io::Error::other)
+    })
 }
 
 fn serve(
     path: &Path,
     samples: u8,
-    observe: impl Fn() -> Result<bootctl::Snapshot, bootctl_ubi::UbiError>,
+    observe: impl Fn(&RunningSystem) -> io::Result<bootctl::Snapshot>,
 ) -> io::Result<()> {
     let device = key(path)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -86,7 +102,7 @@ fn serve(
         };
         remote::report_with(socket, &device, || {
             let running = RunningSystem::read().map_err(io::Error::other)?;
-            let snapshot = observe().map_err(io::Error::other)?;
+            let snapshot = observe(&running)?;
             if RunningSystem::read().map_err(io::Error::other)? != running {
                 return Err(io::Error::other("running identity changed"));
             }
@@ -102,6 +118,28 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn bounded_sessions_require_a_seed_and_an_explicit_count() {
+        let parse = |args: &[&str]| {
+            let args = args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            arguments(&args).map(|(_, n)| n)
+        };
+        assert_eq!(parse(&["seed"]).unwrap(), 1);
+        for n in 2..=16 {
+            assert_eq!(parse(&["seed", "--samples", &n.to_string()]).unwrap(), n);
+        }
+        for n in ["0", "1", "17", "256", "-1", "1.5"] {
+            assert!(parse(&["seed", "--samples", n]).is_err());
+        }
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--cannoli-read-only", "seed"]).is_err());
+        assert!(parse(&["--cannoli-read-only", "--samples", "2"]).is_err());
+        assert!(parse(&["seed", "--samples", "2", "extra"]).is_err());
+    }
 
     #[test]
     fn refuses_exposed_linked_and_wrong_length_seeds() {

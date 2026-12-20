@@ -278,6 +278,11 @@ fn relay_sample(port: u16, slot: bootctl::Slot, step: u64) {
     socket.set_write_timeout(Some(limit)).unwrap();
     socket.write_all(&query).unwrap();
     socket.shutdown(Shutdown::Write).unwrap();
+    if step == 4 {
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        writeln!(console, "ODHA refused").unwrap();
+        return;
+    }
     let mut answer = [0; SIGNED_STATEMENT_BYTES];
     socket.read_exact(&mut answer).unwrap();
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
@@ -312,13 +317,86 @@ fn observe_boot(
     if let Some(port) = relay {
         let slot = running.boot().slot;
         relay_sample(port, slot, changes);
-        if slot == bootctl::Slot::A && changes == 0 {
-            relay_sample(port, slot, changes);
-        }
     }
     assert_eq!(before, raw_copies());
     assert_flash_changes(changes);
     println!("LAB controller observation={standing} current_seq={seq} extra_writes=0");
+}
+
+fn ha_bridge() -> bool {
+    let bridge = std::env::var("OPENDOT_HA").as_deref() == Ok("1");
+    assert_eq!(
+        bridge,
+        fs::read_to_string("/proc/cmdline")
+            .unwrap()
+            .split_whitespace()
+            .any(|arg| arg == "lab.ha=1")
+    );
+    bridge
+}
+
+fn relay_cannoli(slot: bootctl::Slot, step: u64, observer: (std::process::Child, String, String)) {
+    let (mut child, _, port) = observer;
+    relay_sample(port.parse().unwrap(), slot, step);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(if step == 4 { 1 } else { 0 }));
+}
+
+fn attach_read_only() {
+    nand::ctl("reg ubi0 2027 1");
+    nand::attach();
+    nand::settle();
+    nand::ctl("logreset");
+    assert_eq!(
+        fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap(),
+        "1\n"
+    );
+}
+
+fn check_session_identity(running: &bootctl::RunningSystem) {
+    use std::process::Command;
+    let fixture = "/run/session-fit";
+    let original = running.build().fit_sha256;
+    fs::write(fixture, original).unwrap();
+    assert!(
+        Command::new("/bin/mount")
+            .args([
+                "-o",
+                "bind",
+                fixture,
+                "/sys/firmware/devicetree/base/chosen/opendot,fit-sha256"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let session = start_observer(2, true);
+    let response = Command::new("/controller")
+        .args(["observe-boot", &session.1, &session.2])
+        .output()
+        .unwrap();
+    assert!(response.status.success());
+    check_sample(
+        &String::from_utf8(response.stdout).unwrap(),
+        running,
+        "other-slot",
+        "2",
+    );
+    let mut changed = original;
+    changed[0] ^= 1;
+    fs::write(fixture, changed).unwrap();
+    let now = bootctl::RunningSystem::read().unwrap();
+    assert_eq!(now.build().fit_sha256, changed);
+    assert_eq!(now.boot_id(), running.boot_id());
+    let (status, response) = ask_observer(session);
+    assert_eq!(status.code(), Some(1));
+    assert_eq!(response.status.code(), Some(1));
+    assert!(response.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("UnexpectedEof"));
+    fs::write(fixture, original).unwrap();
+    assert_eq!(&bootctl::RunningSystem::read().unwrap(), running);
+    fs::remove_file(fixture).unwrap();
+    assert_flash_changes(0);
 }
 
 #[test]
@@ -366,18 +444,12 @@ fn read_only_observer() {
     let reason = String::from_utf8_lossy(&refused.stderr);
     assert!(reason.contains("/sys/class/mtd/mtd7/flags"), "{reason}");
     nand::detach();
-    nand::ctl("reg ubi0 2027 1");
-    nand::attach();
-    nand::settle();
-    nand::ctl("logreset");
-    assert_eq!(
-        fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap(),
-        "1\n"
-    );
+    attach_read_only();
     assert!(matches!(
         bootctl_ubi::UbiStore::open(),
         Err(bootctl_ubi::UbiError::NotTheLab)
     ));
+    check_session_identity(&running);
     let (status, output) = query_boot(true);
     assert!(
         status.success() && output.status.success(),
@@ -387,21 +459,43 @@ fn read_only_observer() {
     let json = String::from_utf8(output.stdout).unwrap();
     check_sample(&json, &running, "other-slot", "2");
     assert!(json.contains(&format!(r#""slot":"{}""#, running.boot().slot)));
-    assert!(raw_copies() == [initial.clone(), initial]);
+    assert!(raw_copies() == [initial.clone(), initial.clone()]);
     assert_flash_changes(0);
-    let pending = start_observer(1, true);
+    let bridge = ha_bridge();
+    let slot = running.boot().slot;
+    let pending = start_observer(if bridge { 4 } else { 1 }, true);
+    if bridge {
+        let port = pending.2.parse().unwrap();
+        relay_sample(port, slot, 3);
+        if slot == bootctl::Slot::A {
+            relay_sample(port, slot, 3);
+        }
+        assert_flash_changes(0);
+    }
     nand::detach();
     nand::ctl("reg ubi0 2027 0");
     nand::attach();
     nand::settle();
     nand::ctl("logreset");
-    let (status, output) = ask_observer(pending);
-    assert_eq!(status.code(), Some(1));
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("UnexpectedEof"));
+    if bridge {
+        relay_cannoli(slot, 4, pending);
+    } else {
+        let (status, output) = ask_observer(pending);
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("UnexpectedEof"));
+    }
     assert_flash_changes(0);
     nand::detach();
+    if bridge {
+        attach_read_only();
+        relay_cannoli(slot, 5, start_observer(1, true));
+        assert!(raw_copies() == [initial.clone(), initial]);
+        assert_flash_changes(0);
+        nand::detach();
+        nand::ctl("reg ubi0 2027 0");
+    }
     fs::remove_file(fixture).unwrap();
     println!(
         "\nLAB controller cannoli slot={} writable=refused signed=yes changed=refused writes=0",
@@ -474,17 +568,10 @@ fn interrupted_trial() {
     let new = expected.encode().unwrap();
     let mut store = prepare(&initial);
     store.close();
-    let bridge = std::env::var("OPENDOT_HA").as_deref() == Ok("1");
-    assert_eq!(
-        bridge,
-        fs::read_to_string("/proc/cmdline")
-            .unwrap()
-            .split_whitespace()
-            .any(|arg| arg == "lab.ha=1")
-    );
+    let bridge = ha_bridge();
     let samples = if bridge {
         assert_eq!(scenario, "split");
-        6 + u8::from(slot == bootctl::Slot::A)
+        6
     } else if scenario == "split" {
         3
     } else {

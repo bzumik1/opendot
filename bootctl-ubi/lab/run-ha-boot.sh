@@ -63,7 +63,9 @@ fi
 grep -qx 'LAB bridge ok trials=2' "$log"
 [ "$(grep -Ec '^LAB nand changes=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ]
 for slot in a b; do
+    result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"
+    [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
     result="LAB trial scenario=split writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
     [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
 done
-grep -qx 'ok: seven fresh challenges were answered' "$log"
+grep -qx 'ok: 13 fresh challenges produced 11 signed answers and two refusals' "$log"

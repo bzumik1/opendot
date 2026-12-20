@@ -243,7 +243,9 @@ The default observer still requires the synthetic NAND guest. A separate opt-in 
 CARGO_TARGET_DIR="$PWD/target/cannoli-observer" cargo build --locked --release --manifest-path bootctl-ubi/Cargo.toml --target aarch64-unknown-linux-musl --features cannoli-read-only --bin opendot-boot-observe
 ```
 
-Only `opendot-boot-observe --cannoli-read-only SEED_FILE` selects this path. It accepts a single request on IPv4 loopback. The ordinary invocation still uses the guest path even with the feature enabled. The Cannoli option cannot be combined with `--samples`. The client, signed challenge and seed requirements are the same as for [read-only boot observation](#read-only-boot-observation).
+Only `opendot-boot-observe --cannoli-read-only SEED_FILE [--samples COUNT]` selects this path. The ordinary invocation still uses the guest path even with the feature enabled. By default the observer accepts one IPv4 loopback request within 30 seconds. With an explicit count of 2 to 16, the process shares one 300-second acceptance deadline across all connections. Each exchange has a separate ten-second socket budget. The client, signed challenge and seed requirements are the same as for [read-only boot observation](#read-only-boot-observation).
+
+The observer pins the running identity and storage target when starting a session. Each request must match that identity, pass fresh storage checks and obtain a fresh sample. The first failed exchange ends the process even if requests remain. Home Assistant needs at least two requests for configuration and setup. This bounded process requires a new session and a new connection to the chosen port after expiry or failure. It provides no unattended enrollment or persistent endpoint.
 
 Before opening the seed or listening, the observer requires a valid OpenDot U-Boot handoff with stage 1 identity and the exact two compatible strings from the Cannoli device tree in order, UBI device 0 attached to MTD 7, and the partition name, offset and geometry from the board layout. MTD flags must be exactly `0x0` and UBI must report `ro_mode=1`. This is stricter than the stage 1 test of the writable bit alone. A differently flagged kernel needs a fresh review. The cache must be healthy dynamic volume 11 with 20 eraseblocks of 258048 usable bytes. Its device number must use the same nonzero major as UBI 0 and minor 12.
 
@@ -251,9 +253,9 @@ The observer checks the target again after the query, immediately after opening 
 
 This assumes trusted kernel interfaces, device nodes and running identity. The layout identifies a board family. A separately enrolled key and independently pinned public key are necessary to identify one device. The checks cannot detect a change that is undone between samples. A stock-loader boot lacks the required U-Boot handoff. This observer is outside the no-USB migration procedure.
 
-Host tests exercise the board match, the 22 required sysfs attributes and partial, failed or changing reads. In the ARM64 health guest the default build rejects the option and the enabled build rejects QEMU before listening. A separate test checks the synthetic guest identity, then isolates its mount namespace and supplies only the board compatibility property from a fixture. The rest of the storage checks use the guest kernel's actual sysfs attributes, UBI implementation and character device. The guest prepares the two records on synthetic NAND before the read-only test.
+Host tests exercise the board match, the 22 required sysfs attributes and partial, failed or changing reads. In the ARM64 health guest the default build rejects the option and the enabled build rejects QEMU before listening. A separate test checks the synthetic guest identity, then isolates its mount namespace and supplies only the board compatibility property from a fixture. The storage checks use the guest kernel's actual sysfs attributes, UBI implementation and character device. The guest prepares the two records on synthetic NAND before the read-only test.
 
-For each slot, the enabled observer must refuse the writable partition, then sign one observation after the simulated partition is registered read-only and UBI reattached. The controller checks the signature, boot ID, slot, both sequences and standing. Next the guest starts another observer while the partition is read-only and reattaches it writable before the client connects. The observer must fail and the client must produce no JSON. The checker requires no NAND changes during either query. Setup and reattachment are outside those measurement windows. No device tree or mount on an Echo is changed. This does not demonstrate a successful observation on physical hardware.
+For each slot, the enabled observer must refuse the writable partition, then sign an observation after the simulated partition is registered read-only and UBI reattached. A two-request session must accept the first challenge and refuse the second when the fixture changes just the FIT hash in the simulated boot handoff. The changed identity is valid in isolation and still uses the original boot ID. The guest restores the fixture before the following checks. The controller checks the signature, boot ID, slot, both sequences and standing. Next the guest starts another observer while the partition is read-only and reattaches it writable before the client connects. The observer must fail and the client must produce no JSON. The checker requires no NAND changes during either query. Setup and reattachment are outside those measurement windows. No device tree or mount on an Echo is changed. This does not demonstrate a successful observation on physical hardware.
 
 The local ARM64 run on 20 December 2026 passed both slots, including refusal after the change to writable storage. It also passed the ten trial and five recovery scenarios. The SHA-256 of the enabled observer was `e0f052b31f642fd33f1d94570320d29ab11ea5ed583c5cb3b4d3f7d2beef6d6e`. The separate Core replay passed 46 checks using the default lab observer.
 
@@ -282,15 +284,22 @@ LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh t
 
 The two containers have no external network. A temporary Docker volume holds the QEMU serial socket. Core connects to the local observation adapter over a Unix socket. A test relay carries its 40-byte challenge and the guest's 320-byte signed response as hex over the serial console. The relay has only the fixture public key. The observer inside the guest reads the running identity and the two UBI copies for each challenge. Neither the serial link nor the sensor can order or confirm a trial.
 
-The lab runs a trial fixture for A and then B in one kernel boot. The initial configuration check takes one sample on A. Six further samples must reach the same Core entity, each with a fresh challenge. For each slot the guest pauses at the following points.
+The lab runs two independent fixtures per slot in one kernel boot, first A and then B. Configuration and setup issue two distinct challenges to the same Cannoli observer on A. The same Core entity receives all subsequent refreshes. The relay requires a fresh challenge every time.
 
-| Point | Sensor | Boot sequence | Current sequence |
+| Fixture and point | Sensor | Boot sequence | Current sequence |
 |---|---|---|---|
-| Before the writer starts | `other-slot` | 2 | 2 |
+| Cannoli with the partition read-only | `other-slot` | 2 | 2 |
+| Partition reattached writable while the observer waits | `unavailable` | absent | absent |
+| Partition read-only again, fresh observer | `other-slot` | 2 | 2 |
+| Separate interrupted trial before the writer starts | `other-slot` | 2 | 2 |
 | Writer killed after changing one copy | `undecided` | 2 | null |
 | Copies agree after repair | `committed` | 2 | 3 |
 
-The last observation precedes supervisor settlement. It describes the record only. The guest separately verifies rejection of early settlement, successful settlement after repair, two logical record changes, unchanged unrelated data and UBI detach. The runner requires both slot results, seven distinct challenges and a clean guest shutdown. This lab observes a guest-controlled transaction. It does not exercise a Home Assistant install on NAND, a network outage or a hardware power cut.
+The [Cannoli fixture](#optional-read-only-cannoli-observer) uses real Linux UBI over synthetic NAND with a test board property. The guest starts the observer with a four-request budget. When storage changes it must close the connection without a statement and exit with an error before exhausting the budget. The relay passes EOF to the controller. Core must mark the entity unavailable and discard every previous boot attribute. The lab starts a new observer and routes the next request to its new port. The new response must verify against the original pin and identify the same guest boot. The NAND log must show zero writes during each query.
+
+The separate interrupted trial uses the default observer. Its last sample precedes supervisor settlement and describes only the record. The guest checks rejection of early settlement, successful settlement after repair, two logical record changes, unchanged unrelated data and UBI detach.
+
+On 20 December 2026 the linked Core run on the local runner passed 80 checks with 13 distinct challenges, 11 verified answers and two expected refusals. The enabled ARM64 observer SHA-256 was `ff6952846cf98cb51cb15dc0edfb04ed66435ea46217d9cfdbc281f611d3b8c7`. This lab covers signed observations and recovery of the sensor in isolation. It does not measure a hardware power cut or household network outage.
 
 ## The controller and failed builds
 

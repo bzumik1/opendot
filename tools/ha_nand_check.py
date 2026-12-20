@@ -12,11 +12,12 @@ CONSOLE = "/relay/tty"
 PIN = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
 QUERY_HEADER = b"ODREAD2\n"
 QUERY_BYTES = 40
-READY = re.compile(rb"ODHA ready ([ab]) ([012])")
+READY = re.compile(rb"ODHA ready ([ab]) ([0-5])")
 ANSWER = re.compile(rb"ODHA answer ([0-9a-f]{640})")
 FAILURES = (b"LAB-FAIL", b"LAB FAILED", b"Kernel panic", b"panicked")
-TURNS = [("a", 0), ("a", 0), ("a", 1), ("a", 2), ("b", 0), ("b", 1), ("b", 2)]
-STEPS = [("other-slot", 2), ("undecided", None), ("committed", 3)]
+STEPS = [("other-slot", 2), ("undecided", None), ("committed", 3),
+         ("other-slot", 2), ("unavailable", None), ("other-slot", 2)]
+TURNS = [("a", 3)] + [(slot, step) for slot in "ab" for step in (3, 4, 5, 0, 1, 2)]
 CONNECT_SECONDS = 30
 BOOT_SECONDS = 300
 REQUEST_SECONDS = 15
@@ -37,6 +38,7 @@ class Relay:
         self.seen = 0
         self.queries = []
         self.answers = 0
+        self.refusals = 0
         self.answer = None
         self.passed = False
         self.powered_off = False
@@ -82,11 +84,16 @@ class Relay:
                 raise GuestFault(f"unexpected ready {found} after {turn} readies and {self.answers} answers")
             self.seen += 1
             self.ready[turn].set()
-        elif match := ANSWER.fullmatch(line):
+        elif (match := ANSWER.fullmatch(line)) or line == b"ODHA refused":
             if self.answer is None or self.answer.done():
                 raise GuestFault(f"an answer without a query after {self.answers} answers")
+            slot, step = TURNS[self.answers]
+            refused = match is None
+            if refused != (STEPS[step][0] == "unavailable"):
+                raise GuestFault(f"unexpected response type for {slot} at step {step}")
+            self.refusals += int(refused)
             self.answers += 1
-            self.answer.set_result(bytes.fromhex(match[1].decode()))
+            self.answer.set_result(b"" if refused else bytes.fromhex(match[1].decode()))
         elif b"ODHA" in line:
             raise GuestFault("a damaged marker line")
         elif line == b"LAB PASSED":
@@ -189,6 +196,10 @@ async def observe(home, check, relay):
             "system_bytes": 4096,
             "system_sha256": "1" + "0" * 62 + "1",
         }
+        if standing == "unavailable":
+            stale = (set(expected) | {"boot_id", "standing"}).intersection(state.attributes)
+            check(not stale, f"slot {slot} clears all previous boot attributes on refusal (remaining {sorted(stale)})")
+            continue
         found = {name: state.attributes.get(name, "missing") for name in expected}
         check(found == expected, f"slot {slot} {standing} carries its boot, records and build {found}")
         boot_id = boot_id or state.attributes["boot_id"]
@@ -219,7 +230,8 @@ async def exercise(home, check, config):
             check(console.done(), f"the guest finished within {FINISH_SECONDS} s")
             watch.cancel()
         check(relay.passed and relay.powered_off, "the guest passed and powered off")
-        check(len(set(relay.queries)) == relay.answers == len(TURNS), "seven fresh challenges were answered")
+        check(len(set(relay.queries)) == relay.answers == len(TURNS) == 13 and relay.refusals == 2,
+              "13 fresh challenges produced 11 signed answers and two refusals")
     except ExceptionGroup as group:
         if group.split(GuestFault)[1] is not None:
             raise
