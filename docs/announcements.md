@@ -2,7 +2,7 @@
 
 Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` (with `announce: true` for an announcement, without it for plain media) sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). The output keeps the stream's clock and discards the samples. The release agent uses no ALSA device for playback, and no result below says anything about the Echo's sound.
 
-It is off by default, and nothing in the image, init or CI turns it on:
+Announcements are off by default. The voice workflow enables software output in isolated tests.
 - it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
 - an `https` source on another machine needs one more Cargo feature, `announce-https`, and its own options ([below](#home-assistant-on-another-machine)); CI compiles it but never runs it with a source;
 - a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format)), `--encryption-key-file` and `--announce-source`.
@@ -185,7 +185,7 @@ For an IP address use `subjectAltName=IP:192.0.2.10`. `ha.pem` and `ha.key` go t
 - `announce-https` adds rustls 0.23.49 (`default-features = false`, `std` and `ring`) with rustls-webpki, rustls-pki-types and `ring`; `Cargo.lock` gains only the first three, the others were there already. Licences are in [upstream.md](upstream.md). Both image profiles include [the agent notices](agent-notices.md).
 - rustls marks its `ring` provider as deprecated because it has no post-quantum key exchange. The key exchange here is X25519 or a NIST curve: a recording made today could be read by a future quantum computer. Moving to another provider is open.
 - `ring` contains C and assembly. The ARM musl builds (32 and 64 bits) need a C compiler for the target, such as `clang` with `llvm-ar`; that was shown separately on a Mac with clang 15, not by the checks below. The manual image workflow can select the ARM64 HTTPS profile.
-- CI compiles the feature on x86_64 through `--all-features` (voice input and peripherals jobs), with clippy; the voice workflow selects the voice, wake, panel and HTTP source tests.
+- CI compiles the feature on x86_64 through `--all-features` (voice input and peripherals jobs), with clippy; the voice workflow selects the voice, wake, panel, HTTP source and announcement tests.
 
 ## Formats and Home Assistant's own conversions
 
@@ -368,4 +368,4 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
 - Pause and resume, a queue, a second stream, ducking, and music that comes back after a spoken response. Plain media is the same WAV over the software output: no MP3 or other decoder, and no real output.
-- CI does not run these scripts.
+- The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

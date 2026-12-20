@@ -30,4 +30,6 @@ PY
 export CARGO_TARGET_DIR="$scratch/target"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
 cargo build --frozen --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features
+chmod -R a+rX tools
+chmod a+rx "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/opendot-agent"
 sh tools/ha-core-check.sh "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/opendot-agent" output-failure

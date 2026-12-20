@@ -68,6 +68,8 @@ $HOST/bin/aarch64-linux-gcc --sysroot=$SYSROOT -std=c11 -Wall -Wextra -Werror -O
 
 ## Tests
 
+The `lab` job in `voice-input.yml` runs both the fake ALSA program and the Python analyzer tests on Linux. It opens no microphone.
+
 `tools/ul9-timing-test.c` includes the program with `tools/ul9-timing-fake.h` in place of the ALSA headers. The fake replaces the used ALSA calls and `clock_gettime`, so every run is deterministic and needs no libasound, no device and no root:
 
 ```

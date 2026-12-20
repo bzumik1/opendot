@@ -456,4 +456,4 @@ The test helper is excluded from normal binaries. It provides no evidence about 
 - A client that takes more than about 1.35 s to accept a run loses it: the queue of 1 s fills, 350 ms after the capture because of the retention, and the input closes.
 - `Input::period` is tested on generated periods only. How the real device delivers them is open ([Interleaved periods](#interleaved-periods)).
 - Which microphone to use, gain and echo cancellation are open.
-- The check with Home Assistant Core is not part of CI; its image has 3.7 GB.
+- The `core` job in `voice-input.yml` runs Home Assistant Core with `simulated-ul9:stepped` and `simulated-ul9:age50:stepped`. Both exercise lost events, unplugging, a capture overrun, a clock gap, a short mute pulse and reconnection. The 600 ms control deliberately exceeds the assumed mute latency. Real-time Core runs remain manual.

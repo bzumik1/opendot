@@ -2,10 +2,19 @@ name: voice-input
 on:
   workflow_dispatch:
   push:
-    paths:
+    paths: &paths
       - "voice-input/**"
       - "wake-word/**"
       - "agent/**"
+      - "peripherals/**"
+      - "bootctl/**"
+      - "bootctl-ubi/src/**"
+      - "bootctl-ubi/Cargo.toml"
+      - "tools/ha-core-check.sh"
+      - "tools/ha-core-check/**"
+      - "tools/test-ha-output-failure.sh"
+      - "tools/ul9-timing*"
+      - "tools/ul9_timing*"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
       - "tools/announce*.py"
@@ -24,27 +33,7 @@ on:
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
   pull_request:
-    paths:
-      - "voice-input/**"
-      - "wake-word/**"
-      - "agent/**"
-      - "tools/micprobe/**"
-      - "tools/ha-*.py"
-      - "tools/announce*.py"
-      - "buildroot/board/cannoli/post-build.sh"
-      - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
-      - "tools/frame_pace.py"
-      - "tools/check_run*.py"
-      - "tools/abort_line*.py"
-      - "tools/ring_release*.py"
-      - "tools/wake-word-*"
-      - "tools/player-loop/**"
-      - "bootctl-ubi/lab/**"
-      - "buildroot/patches/linux/linux.hash"
-      - "tools/loopback-pcm.rs"
-      - "Cargo.*"
-      - ".cargo/config.toml"
-      - ".github/workflows/voice-input.yml"
+    paths: *paths
 permissions:
   contents: read
 
@@ -70,7 +59,7 @@ jobs:
           flite -voice slt -t "okay nabu" -o word.wav
           sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
           export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
-          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source::
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce::
           cargo build --locked -p opendot-agent --all-features
           pip install aioesphomeapi==46.35.1
       - name: Output and end of the checks
@@ -134,6 +123,27 @@ jobs:
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part real-time
       - name: Wake word under QEMU, whole chain
         run: python -I tools/ha-wake-word-check.py target/aarch64-unknown-linux-musl/release/opendot-agent local/wake-word/okay_nabu.tflite --runner qemu-aarch64
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build a static agent for isolated Home Assistant Core
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features
+      - name: Check simulated capture, mute, Assist and announcements
+        run: |
+          agent=target/x86_64-unknown-linux-gnu/release/opendot-agent
+          for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
+            sh tools/ha-core-check.sh "$agent" "$mode"
+          done
+      - name: Check output failure and recovery with a modified copy of the agent
+        run: HA_PULL=never sh tools/test-ha-output-failure.sh
   lab:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -149,6 +159,11 @@ jobs:
           sh tools/player-loop/test-live-load.sh
           cargo test --locked --manifest-path tools/player-loop/Cargo.toml
           cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bins --test lab -- -D warnings
+      - name: Check UL9 timing with fake ALSA and analyze simulated reports
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o "$RUNNER_TEMP/ul9-timing-test" tools/ul9-timing-test.c
+          "$RUNNER_TEMP/ul9-timing-test"
+          python3 -IB tools/ul9_timing_analyze_test.py
       - name: Check both ALSA capture backends without opening a device
         run: |
           for backend in opendot_aloop opendot_ul9; do
