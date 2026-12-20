@@ -119,6 +119,8 @@ pub enum RepairReport {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InactiveSlotLease {
+    boot: BootInfo,
+    raw: Vec<u8>,
     slot: Slot,
     seq: u32,
 }
@@ -130,6 +132,30 @@ impl InactiveSlotLease {
 
     pub fn seq(&self) -> u32 {
         self.seq
+    }
+
+    fn checked(
+        &self,
+        store: &mut dyn RecordStore,
+        boot: &BootInfo,
+    ) -> Result<(Snapshot, Record), TxnError> {
+        require_committed_boot(boot)?;
+        if self.slot == boot.slot {
+            return Err(Refusal::TargetIsRunning.into());
+        }
+        let (snap, rec) = writable(store)?;
+        require_running_committed(boot, &rec)?;
+        if self.boot != *boot
+            || rec.is_bootable(self.slot)
+            || snap.newest_raw() != Some(self.raw.as_slice())
+        {
+            return Err(Refusal::RecordChangedSinceLease.into());
+        }
+        Ok((snap, rec))
+    }
+
+    pub fn recheck(&self, store: &mut dyn RecordStore, boot: &BootInfo) -> Result<Slot, TxnError> {
+        self.checked(store, boot).map(|_| self.slot)
     }
 }
 
@@ -601,7 +627,10 @@ pub fn begin_update(
     let (snap, rec) = writable(store)?;
     require_running_committed(boot, &rec)?;
     if !rec.is_bootable(target) {
+        rec.validate().map_err(Refusal::Record)?;
         return Ok(InactiveSlotLease {
+            boot: *boot,
+            raw: snap.newest_raw().ok_or(Refusal::NoValidRecord)?.to_vec(),
             slot: target,
             seq: rec.seq,
         });
@@ -609,8 +638,11 @@ pub fn begin_update(
     let mut next = successor(&rec);
     next.flags &= !target.bootable_flag();
     next.build_id[usize::from(target.index())] = NO_BUILD_ID;
-    write_record(store, &snap, &next)?;
+    let raw = next.encode().map_err(Refusal::Record)?;
+    put(store, snap.write_order(), &raw)?;
     Ok(InactiveSlotLease {
+        boot: *boot,
+        raw,
         slot: target,
         seq: next.seq,
     })
@@ -623,15 +655,7 @@ pub fn mark_installed(
     evidence: &ImageEvidence,
 ) -> Result<Record, TxnError> {
     let id = evidence.build_id().map_err(Refusal::Image)?;
-    require_committed_boot(boot)?;
-    if lease.slot == boot.slot {
-        return Err(Refusal::TargetIsRunning.into());
-    }
-    let (snap, rec) = writable(store)?;
-    require_running_committed(boot, &rec)?;
-    if rec.seq != lease.seq || rec.is_bootable(lease.slot) {
-        return Err(Refusal::RecordChangedSinceLease.into());
-    }
+    let (snap, rec) = lease.checked(store, boot)?;
     let mut next = successor(&rec);
     next.flags |= lease.slot.bootable_flag();
     next.build_id[usize::from(lease.slot.index())] = id;

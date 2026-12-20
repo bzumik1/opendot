@@ -690,6 +690,18 @@ impl Device {
         Ok(offered.sequence)
     }
 
+    fn leased_update(
+        &mut self,
+        lease: &txn::InactiveSlotLease,
+        stage: Stage,
+        part: Part,
+    ) -> Result<Update, Failure> {
+        let target = self
+            .on_record(stage, |store, boot| lease.recheck(store, boot))?
+            .map_err(|e| told(&e))?;
+        Ok(self.volumes.update(target, part)?)
+    }
+
     pub fn install(
         &mut self,
         from: &BootId,
@@ -708,8 +720,9 @@ impl Device {
             })?
             .map_err(|e| told(&e))?;
         transfer.ready()?;
-        self.volumes.update(slot, Part::Fit)?.finish()?;
-        let system = self.volumes.update(slot, Part::System)?;
+        self.leased_update(&lease, Stage::ClearFit, Part::Fit)?
+            .finish()?;
+        let system = self.leased_update(&lease, Stage::WriteSystem, Part::System)?;
         let identity = &package.identity;
         receive(
             transfer,
@@ -718,7 +731,7 @@ impl Device {
             identity.system.bytes,
             &identity.system.sha256,
         )?;
-        let fit = self.volumes.update(slot, Part::Fit)?;
+        let fit = self.leased_update(&lease, Stage::WriteFit, Part::Fit)?;
         receive(
             transfer,
             fit,

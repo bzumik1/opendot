@@ -812,3 +812,94 @@ fn recovery_without_a_boot_sequence_requires_two_reads_before_repair() {
         assert!(changes(&s).is_empty());
     }
 }
+
+#[test]
+fn the_lease_covers_both_complete_copies_even_at_the_same_sequence() {
+    for active in Slot::ALL {
+        let target = active.other();
+        for reused in [false, true] {
+            for what in ["fallback", "limit", "build", "time", "padding"] {
+                let boot = info(active, BootReason::Normal, record::SEQ_LAST);
+                let mut s = store(boot.record_seq, active);
+                if reused {
+                    txn::begin_update(&mut s, &boot, target).unwrap();
+                }
+                let lease = txn::begin_update(&mut s, &boot, target).unwrap();
+                assert_eq!(lease.seq(), record::SEQ_FIRST);
+                let mut changed = newest(&mut s);
+                match what {
+                    "fallback" => changed.flags ^= FLAG_FALLBACK_ALLOWED,
+                    "limit" => changed.max_fail = 6,
+                    "build" => changed.build_id[active.index() as usize] = build(7),
+                    "time" => changed.commit_time ^= 1,
+                    "padding" => (),
+                    _ => unreachable!(),
+                }
+                let mut raw = changed.encode().unwrap();
+                if what == "padding" {
+                    raw[record::LEB_SIZE - 1] ^= 1;
+                }
+                let mut s = MemStore::with_copies(raw.clone(), raw);
+                assert_eq!(
+                    refused(txn::mark_installed(
+                        &mut s,
+                        &boot,
+                        lease,
+                        &evidence(build(9))
+                    )),
+                    Refusal::RecordChangedSinceLease,
+                    "{what}"
+                );
+                assert!(changes(&s).is_empty());
+                assert!(!newest(&mut s).is_bootable(target));
+            }
+        }
+    }
+}
+
+#[test]
+fn rechecking_a_lease_never_writes_or_switches_the_target() {
+    for active in Slot::ALL {
+        let target = active.other();
+        let boot = info(active, BootReason::Normal, 5);
+        let mut s = store(5, active);
+        let lease = txn::begin_update(&mut s, &boot, target).unwrap();
+        s.log.clear();
+        assert_eq!(lease.recheck(&mut s, &boot), Ok(target));
+        for other in [
+            BootInfo {
+                fail_count: 1,
+                ..boot
+            },
+            BootInfo {
+                record_seq: 6,
+                ..boot
+            },
+            BootInfo {
+                reason: BootReason::TrialFailed,
+                ..boot
+            },
+        ] {
+            assert_eq!(
+                refused(lease.recheck(&mut s, &other)),
+                Refusal::RecordChangedSinceLease
+            );
+        }
+        let wrong = info(target, BootReason::Normal, 6);
+        assert_eq!(
+            refused(lease.recheck(&mut s, &wrong)),
+            Refusal::TargetIsRunning
+        );
+        s.lebs[0][record::LEB_SIZE - 1] ^= 1;
+        assert_eq!(
+            refused(lease.recheck(&mut s, &boot)),
+            Refusal::RecordsDiverge
+        );
+        s.lebs[1][record::LEB_SIZE - 1] ^= 1;
+        assert_eq!(
+            refused(lease.recheck(&mut s, &boot)),
+            Refusal::RecordChangedSinceLease
+        );
+        assert!(changes(&s).is_empty());
+    }
+}

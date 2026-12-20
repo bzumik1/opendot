@@ -13,6 +13,9 @@ pub enum Stage {
     Settle,
     Statement,
     Begin,
+    ClearFit,
+    WriteSystem,
+    WriteFit,
     Mark,
 }
 
@@ -25,6 +28,9 @@ impl Stage {
             Stage::Settle => "settle",
             Stage::Statement => "statement",
             Stage::Begin => "begin",
+            Stage::ClearFit => "clear-fit",
+            Stage::WriteSystem => "write-system",
+            Stage::WriteFit => "write-fit",
             Stage::Mark => "mark",
         }
     }

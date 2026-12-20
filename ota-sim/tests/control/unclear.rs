@@ -307,3 +307,54 @@ fn a_request_on_copies_that_could_not_be_repaired_sends_nothing() {
         assert_eq!(b.pair("one", Slot::B), kept, "{stage}");
     }
 }
+
+#[test]
+fn a_bad_lease_read_stops_before_touching_the_next_volume() {
+    for stage in ["clear-fit", "write-system", "write-fit"] {
+        for (copy, fault) in [(0, "read-fails"), (1, "read-corrupt")] {
+            let b = Bench::new(&["one"]);
+            assert_eq!(b.install("one", "1.1"), None);
+            let kept = b.pair("one", Slot::B);
+            let [old_system, old_fit] = b.pair("one", Slot::A);
+            let new_system = fs::read(&b.files("1.2")[0]).unwrap();
+            assert_ne!(old_system, new_system);
+            assert!(!old_fit.is_empty());
+            b.record_faults("one", &format!("{stage} 1 {copy} {fault}\n"));
+            let error = b.install("one", "1.2").unwrap();
+            assert!(
+                error.starts_with("device_refused:") || error == "transfer_unknown",
+                "{error}"
+            );
+            assert_eq!(
+                b.record_faults_left("one"),
+                format!("{stage} 0 {copy} {fault}\n")
+            );
+            let [system, fit] = b.pair("one", Slot::A);
+            assert_eq!(
+                system,
+                if stage == "write-fit" {
+                    new_system
+                } else {
+                    old_system
+                }
+            );
+            assert_eq!(
+                fit,
+                if stage == "clear-fit" {
+                    old_fit
+                } else {
+                    Vec::new()
+                }
+            );
+            assert_eq!(b.pair("one", Slot::B), kept);
+            assert!(b.snapshot("one").consistent());
+            assert!(!b.record("one").is_bootable(Slot::A));
+            assert_eq!(b.named("one"), [Some(Slot::B); 2]);
+            assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 2);
+            assert_eq!(b.outcomes(), [Outcome::Committed]);
+            assert_eq!(b.install("one", "1.2"), None);
+            b.runs("one", "1.2");
+            assert_eq!(b.pair("one", Slot::B), kept);
+        }
+    }
+}
