@@ -1,0 +1,527 @@
+Subject: [PATCH] ASoC: max98396: verify global enable and hold reset on faults
+
+Serialize DAC events with DAI reconfiguration. Refuse to enable a DAC
+whose amplifier bit is clear. Verify the global state after the existing
+settling delay. A failed transfer or mismatch latches a per-device fault
+and requests reset independently of the bus when the GPIO is present.
+
+---
+--- a/sound/soc/codecs/max98396.h
++++ b/sound/soc/codecs/max98396.h
+@@ -306,6 +306,8 @@
+ #define  MAX98396_NUM_CORE_SUPPLIES 3
+ 
+ struct max98396_priv {
++	struct mutex playback_lock;
++	bool playback_failed;
+ 	struct regmap *regmap;
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data core_supplies[MAX98396_NUM_CORE_SUPPLIES];
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -4,6 +4,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <sound/pcm_params.h>
+ #include <linux/regulator/consumer.h>
+ #include <sound/soc.h>
+@@ -338,10 +339,49 @@
+ 	{MAX98397_R22FF_REVISION_ID, 0x00},
+ };
+ 
+-static void max98396_global_enable_onoff(struct regmap *regmap, bool onoff)
+-{
+-	regmap_write(regmap, MAX98396_R210F_GLOBAL_EN, onoff ? 1 : 0);
++static int max98396_trip(struct max98396_priv *max98396, int error)
++{
++	max98396->playback_failed = true;
++	if (max98396->reset_gpio) {
++		gpiod_set_value_cansleep(max98396->reset_gpio, 1);
++		regcache_cache_only(max98396->regmap, true);
++		regcache_mark_dirty(max98396->regmap);
++	} else {
++		regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, 0);
++	}
++
++	return error;
++}
++
++static int max98396_global_enable_onoff(struct max98396_priv *max98396, bool on)
++{
++	unsigned int value;
++	int ret;
++
++	if (max98396->playback_failed) {
++		if (!on && !max98396->reset_gpio)
++			regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, 0);
++		return -EIO;
++	}
++
++	if (on) {
++		ret = regmap_read_bypassed(max98396->regmap,
++					   MAX98396_R20AF_AMP_EN, &value);
++		if (ret || !(value & 1))
++			return max98396_trip(max98396, ret ?: -EIO);
++	}
++
++	ret = regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, on);
++	if (ret)
++		return max98396_trip(max98396, ret);
++
+ 	usleep_range(11000, 12000);
++	ret = regmap_read_bypassed(max98396->regmap, MAX98396_R210F_GLOBAL_EN,
++				   &value);
++	if (ret || (value & 1) != on)
++		return max98396_trip(max98396, ret ?: -EIO);
++
++	return 0;
+ }
+ 
+ static int max98396_dai_set_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
+@@ -354,6 +394,10 @@
+ 	int reg;
+ 	bool update = false;
+ 
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return -EIO;
++
+ 	format_mask = MAX98396_PCM_MODE_CFG_FORMAT_MASK |
+ 		      MAX98396_PCM_MODE_CFG_LRCLKEDGE;
+ 
+@@ -401,38 +445,45 @@
+ 
+ 	ret = regmap_read(max98396->regmap, MAX98396_R210F_GLOBAL_EN, &status);
+ 	if (ret < 0)
+-		return -EINVAL;
++		return max98396_trip(max98396, ret);
+ 
+ 	if (status) {
+ 		ret = regmap_read(max98396->regmap, MAX98396_R2041_PCM_MODE_CFG, &reg);
+ 		if (ret < 0)
+-			return -EINVAL;
++			return max98396_trip(max98396, ret);
+ 		if (format != (reg & format_mask)) {
+ 			update = true;
+ 		} else {
+ 			ret = regmap_read(max98396->regmap,
+ 					  MAX98396_R2042_PCM_CLK_SETUP, &reg);
+ 			if (ret < 0)
+-				return -EINVAL;
++				return max98396_trip(max98396, ret);
+ 			if (bclk_pol != (reg & MAX98396_PCM_MODE_CFG_BCLKEDGE))
+ 				update = true;
+ 		}
+ 		/* GLOBAL_EN OFF prior to pcm mode, clock configuration change */
+-		if (update)
+-			max98396_global_enable_onoff(max98396->regmap, false);
+-	}
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2041_PCM_MODE_CFG,
+-			   format_mask, format);
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2042_PCM_CLK_SETUP,
+-			   MAX98396_PCM_MODE_CFG_BCLKEDGE,
+-			   bclk_pol);
++		if (update) {
++			ret = max98396_global_enable_onoff(max98396, false);
++			if (ret)
++				return ret;
++		}
++	}
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2041_PCM_MODE_CFG,
++				 format_mask, format);
++	if (ret)
++		return max98396_trip(max98396, ret);
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2042_PCM_CLK_SETUP,
++				 MAX98396_PCM_MODE_CFG_BCLKEDGE,
++				 bclk_pol);
++	if (ret)
++		return max98396_trip(max98396, ret);
+ 
+ 	if (status && update)
+-		max98396_global_enable_onoff(max98396->regmap, true);
++		return max98396_global_enable_onoff(max98396, true);
+ 
+ 	return 0;
+ }
+@@ -512,6 +563,10 @@
+ 	int ret, reg, status, bsel = 0;
+ 	bool update = false;
+ 
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return -EIO;
++
+ 	/* pcm mode configuration */
+ 	switch (snd_pcm_format_width(params_format(params))) {
+ 	case 16:
+@@ -605,57 +660,72 @@
+ 
+ 	ret = regmap_read(max98396->regmap, MAX98396_R210F_GLOBAL_EN, &status);
+ 	if (ret < 0)
+-		goto err;
++		return max98396_trip(max98396, ret);
+ 
+ 	if (status) {
+ 		ret = regmap_read(max98396->regmap, MAX98396_R2041_PCM_MODE_CFG, &reg);
+ 		if (ret < 0)
+-			goto err;
++			return max98396_trip(max98396, ret);
+ 		if (chan_sz != (reg & MAX98396_PCM_MODE_CFG_CHANSZ_MASK)) {
+ 			update = true;
+ 		} else {
+ 			ret = regmap_read(max98396->regmap, MAX98396_R2043_PCM_SR_SETUP, &reg);
+ 			if (ret < 0)
+-				goto err;
++				return max98396_trip(max98396, ret);
+ 			if (sampling_rate != (reg & MAX98396_PCM_SR_MASK))
+ 				update = true;
+ 		}
+ 
+ 		/* GLOBAL_EN OFF prior to channel size and sampling rate change */
+-		if (update)
+-			max98396_global_enable_onoff(max98396->regmap, false);
++		if (update) {
++			ret = max98396_global_enable_onoff(max98396, false);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	/* set channel size */
+-	regmap_update_bits(max98396->regmap, MAX98396_R2041_PCM_MODE_CFG,
+-			   MAX98396_PCM_MODE_CFG_CHANSZ_MASK, chan_sz);
++	ret = regmap_update_bits(max98396->regmap, MAX98396_R2041_PCM_MODE_CFG,
++				 MAX98396_PCM_MODE_CFG_CHANSZ_MASK, chan_sz);
++	if (ret)
++		return max98396_trip(max98396, ret);
+ 
+ 	/* set DAI_SR to correct LRCLK frequency */
+-	regmap_update_bits(max98396->regmap, MAX98396_R2043_PCM_SR_SETUP,
+-			   MAX98396_PCM_SR_MASK, sampling_rate);
++	ret = regmap_update_bits(max98396->regmap, MAX98396_R2043_PCM_SR_SETUP,
++				 MAX98396_PCM_SR_MASK, sampling_rate);
++	if (ret)
++		return max98396_trip(max98396, ret);
+ 
+ 	/* set sampling rate of IV */
+ 	if (max98396->interleave_mode &&
+-	    sampling_rate > MAX98396_PCM_SR_16000)
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2043_PCM_SR_SETUP,
+-				   MAX98396_IVADC_SR_MASK,
+-				   (sampling_rate - 3)
+-				   << MAX98396_IVADC_SR_SHIFT);
+-	else
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2043_PCM_SR_SETUP,
+-				   MAX98396_IVADC_SR_MASK,
+-				   sampling_rate << MAX98396_IVADC_SR_SHIFT);
+-
+-	if (bsel)
+-		regmap_update_bits(max98396->regmap,
+-				MAX98396_R2042_PCM_CLK_SETUP,
+-				MAX98396_PCM_CLK_SETUP_BSEL_MASK,
+-				bsel);
++	    sampling_rate > MAX98396_PCM_SR_16000) {
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2043_PCM_SR_SETUP,
++					 MAX98396_IVADC_SR_MASK,
++					 (sampling_rate - 3)
++					 << MAX98396_IVADC_SR_SHIFT);
++		if (ret)
++			return max98396_trip(max98396, ret);
++	} else {
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2043_PCM_SR_SETUP,
++					 MAX98396_IVADC_SR_MASK,
++					 sampling_rate << MAX98396_IVADC_SR_SHIFT);
++		if (ret)
++			return max98396_trip(max98396, ret);
++	}
++
++	if (bsel) {
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2042_PCM_CLK_SETUP,
++					 MAX98396_PCM_CLK_SETUP_BSEL_MASK,
++					 bsel);
++		if (ret)
++			return max98396_trip(max98396, ret);
++	}
+ 
+ 	if (status && update)
+-		max98396_global_enable_onoff(max98396->regmap, true);
++		return max98396_global_enable_onoff(max98396, true);
+ 
+ 	return 0;
+ 
+@@ -676,6 +746,10 @@
+ 	int reg;
+ 	bool update = false;
+ 
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return -EIO;
++
+ 	if (!tx_mask && !rx_mask && !slots && !slot_width)
+ 		max98396->tdm_mode = false;
+ 	else
+@@ -711,76 +785,99 @@
+ 
+ 	ret = regmap_read(max98396->regmap, MAX98396_R210F_GLOBAL_EN, &status);
+ 	if (ret < 0)
+-		return -EINVAL;
++		return max98396_trip(max98396, ret);
+ 
+ 	if (status) {
+ 		ret = regmap_read(max98396->regmap, MAX98396_R2042_PCM_CLK_SETUP, &reg);
+ 		if (ret < 0)
+-			return -EINVAL;
++			return max98396_trip(max98396, ret);
+ 		if (bsel != (reg & MAX98396_PCM_CLK_SETUP_BSEL_MASK)) {
+ 			update = true;
+ 		} else {
+ 			ret = regmap_read(max98396->regmap, MAX98396_R2041_PCM_MODE_CFG, &reg);
+ 			if (ret < 0)
+-				return -EINVAL;
++				return max98396_trip(max98396, ret);
+ 			if (chan_sz != (reg & MAX98396_PCM_MODE_CFG_CHANSZ_MASK))
+ 				update = true;
+ 		}
+ 
+ 		/* GLOBAL_EN OFF prior to channel size and BCLK per LRCLK change */
+-		if (update)
+-			max98396_global_enable_onoff(max98396->regmap, false);
+-	}
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2042_PCM_CLK_SETUP,
+-			   MAX98396_PCM_CLK_SETUP_BSEL_MASK,
+-			   bsel);
+-
+-	regmap_update_bits(max98396->regmap,
+-			   MAX98396_R2041_PCM_MODE_CFG,
+-			   MAX98396_PCM_MODE_CFG_CHANSZ_MASK, chan_sz);
++		if (update) {
++			ret = max98396_global_enable_onoff(max98396, false);
++			if (ret)
++				return ret;
++		}
++	}
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2042_PCM_CLK_SETUP,
++				 MAX98396_PCM_CLK_SETUP_BSEL_MASK,
++				 bsel);
++	if (ret)
++		return max98396_trip(max98396, ret);
++
++	ret = regmap_update_bits(max98396->regmap,
++				 MAX98396_R2041_PCM_MODE_CFG,
++				 MAX98396_PCM_MODE_CFG_CHANSZ_MASK, chan_sz);
++	if (ret)
++		return max98396_trip(max98396, ret);
+ 
+ 	/* Rx slot configuration */
+ 	if (max98396->device_id == CODEC_TYPE_MAX98396) {
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2056_PCM_RX_SRC2,
+-				   MAX98396_PCM_DMIX_CH0_SRC_MASK,
+-				   rx_mask);
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98396_R2056_PCM_RX_SRC2,
+-				   MAX98396_PCM_DMIX_CH1_SRC_MASK,
+-				   rx_mask << MAX98396_PCM_DMIX_CH1_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2056_PCM_RX_SRC2,
++					 MAX98396_PCM_DMIX_CH0_SRC_MASK,
++					 rx_mask);
++		if (ret)
++			return max98396_trip(max98396, ret);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98396_R2056_PCM_RX_SRC2,
++					 MAX98396_PCM_DMIX_CH1_SRC_MASK,
++					 rx_mask << MAX98396_PCM_DMIX_CH1_SHIFT);
++		if (ret)
++			return max98396_trip(max98396, ret);
+ 	} else {
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98397_R2057_PCM_RX_SRC2,
+-				   MAX98396_PCM_DMIX_CH0_SRC_MASK,
+-				   rx_mask);
+-		regmap_update_bits(max98396->regmap,
+-				   MAX98397_R2057_PCM_RX_SRC2,
+-				   MAX98396_PCM_DMIX_CH1_SRC_MASK,
+-				   rx_mask << MAX98396_PCM_DMIX_CH1_SHIFT);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98397_R2057_PCM_RX_SRC2,
++					 MAX98396_PCM_DMIX_CH0_SRC_MASK,
++					 rx_mask);
++		if (ret)
++			return max98396_trip(max98396, ret);
++		ret = regmap_update_bits(max98396->regmap,
++					 MAX98397_R2057_PCM_RX_SRC2,
++					 MAX98396_PCM_DMIX_CH1_SRC_MASK,
++					 rx_mask << MAX98396_PCM_DMIX_CH1_SHIFT);
++		if (ret)
++			return max98396_trip(max98396, ret);
+ 	}
+ 
+ 	/* Tx slot Hi-Z configuration */
+ 	if (max98396->device_id == CODEC_TYPE_MAX98396) {
+-		regmap_write(max98396->regmap,
+-			     MAX98396_R2053_PCM_TX_HIZ_CTRL_8,
+-			     ~tx_mask & 0xFF);
+-		regmap_write(max98396->regmap,
+-			     MAX98396_R2052_PCM_TX_HIZ_CTRL_7,
+-			     (~tx_mask & 0xFF00) >> 8);
++		ret = regmap_write(max98396->regmap,
++				   MAX98396_R2053_PCM_TX_HIZ_CTRL_8,
++				   ~tx_mask & 0xFF);
++		if (ret)
++			return max98396_trip(max98396, ret);
++		ret = regmap_write(max98396->regmap,
++				   MAX98396_R2052_PCM_TX_HIZ_CTRL_7,
++				   (~tx_mask & 0xFF00) >> 8);
++		if (ret)
++			return max98396_trip(max98396, ret);
+ 	} else {
+-		regmap_write(max98396->regmap,
+-			     MAX98397_R2054_PCM_TX_HIZ_CTRL_8,
+-			     ~tx_mask & 0xFF);
+-		regmap_write(max98396->regmap,
+-			     MAX98397_R2053_PCM_TX_HIZ_CTRL_7,
+-			     (~tx_mask & 0xFF00) >> 8);
++		ret = regmap_write(max98396->regmap,
++				   MAX98397_R2054_PCM_TX_HIZ_CTRL_8,
++				   ~tx_mask & 0xFF);
++		if (ret)
++			return max98396_trip(max98396, ret);
++		ret = regmap_write(max98396->regmap,
++				   MAX98397_R2053_PCM_TX_HIZ_CTRL_7,
++				   (~tx_mask & 0xFF00) >> 8);
++		if (ret)
++			return max98396_trip(max98396, ret);
+ 	}
+ 
+ 	if (status && update)
+-		max98396_global_enable_onoff(max98396->regmap, true);
++		return max98396_global_enable_onoff(max98396, true);
+ 
+ 	return 0;
+ }
+@@ -804,19 +901,16 @@
+ 	struct max98396_priv *max98396 =
+ 		snd_soc_component_get_drvdata(component);
+ 
++	guard(mutex)(&max98396->playback_lock);
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		max98396_global_enable_onoff(max98396->regmap, true);
+-		break;
++		return max98396_global_enable_onoff(max98396, true);
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		max98396_global_enable_onoff(max98396->regmap, false);
+-
+ 		max98396->tdm_mode = false;
+-		break;
++		return max98396_global_enable_onoff(max98396, false);
+ 	default:
+ 		return 0;
+ 	}
+-	return 0;
+ }
+ 
+ static bool max98396_readable_register(struct device *dev, unsigned int reg)
+@@ -956,14 +1050,19 @@
+ 	struct snd_soc_component *component =
+ 		snd_soc_dapm_kcontrol_component(kcontrol);
+ 	struct max98396_priv *max98396 = snd_soc_component_get_drvdata(component);
+-	int reg, val;
++	int reg, val, ret;
+ 
+ 	if (max98396->device_id == CODEC_TYPE_MAX98396)
+ 		reg = MAX98396_R2055_PCM_RX_SRC1;
+ 	else
+ 		reg = MAX98397_R2056_PCM_RX_SRC1;
+ 
+-	regmap_read(max98396->regmap, reg, &val);
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return -EIO;
++	ret = regmap_read(max98396->regmap, reg, &val);
++	if (ret)
++		return max98396_trip(max98396, ret);
+ 
+ 	ucontrol->value.enumerated.item[0] = val;
+ 
+@@ -980,7 +1079,8 @@
+ 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+ 	unsigned int *item = ucontrol->value.enumerated.item;
+ 	int reg, val;
+-	int change;
++	bool change;
++	int ret;
+ 
+ 	if (item[0] >= e->items)
+ 		return -EINVAL;
+@@ -992,12 +1092,14 @@
+ 	else
+ 		reg = MAX98397_R2056_PCM_RX_SRC1;
+ 
+-	change = snd_soc_component_test_bits(component, reg,
+-					     MAX98396_PCM_RX_MASK, val);
+-
+-	if (change)
+-		regmap_update_bits(max98396->regmap, reg,
+-				   MAX98396_PCM_RX_MASK, val);
++	scoped_guard(mutex, &max98396->playback_lock) {
++		if (max98396->playback_failed)
++			return -EIO;
++		ret = regmap_update_bits_check(max98396->regmap, reg,
++					       MAX98396_PCM_RX_MASK, val, &change);
++		if (ret)
++			return max98396_trip(max98396, ret);
++	}
+ 
+ 	snd_soc_dapm_mux_update_power(dapm, kcontrol, item[0], e, NULL);
+ 
+@@ -1628,6 +1730,10 @@
+ {
+ 	struct max98396_priv *max98396 = dev_get_drvdata(dev);
+ 
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return 0;
++
+ 	regcache_cache_only(max98396->regmap, true);
+ 	regcache_mark_dirty(max98396->regmap);
+ 	regulator_bulk_disable(MAX98396_NUM_CORE_SUPPLIES,
+@@ -1645,6 +1751,10 @@
+ {
+ 	struct max98396_priv *max98396 = dev_get_drvdata(dev);
+ 	int ret;
++
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return 0;
+ 
+ 	ret = regulator_bulk_enable(MAX98396_NUM_CORE_SUPPLIES,
+ 				    max98396->core_supplies);
+@@ -1813,6 +1923,7 @@
+ 		ret = -ENOMEM;
+ 		return ret;
+ 	}
++	mutex_init(&max98396->playback_lock);
+ 	i2c_set_clientdata(i2c, max98396);
+ 
+ 	max98396->device_id =  id->driver_data;
