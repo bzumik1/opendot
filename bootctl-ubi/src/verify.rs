@@ -130,25 +130,32 @@ impl crate::CannoliObserver {
         sequence: u64,
         version: &str,
     ) -> io::Result<Package> {
-        let fit = SlotVolume::boot(slot, self.0.major);
-        let system = SlotVolume::system(slot, self.0.major);
-        let check = || {
-            if !self.0.read_only || Self::target().map_err(io::Error::other)? != self.0 {
-                return Err(invalid("read-only target changed"));
-            }
-            fit.check()?;
-            system.check()
-        };
         let package = approved_slot(approvals, sequence, version, |package| {
-            check()?;
-            let fit_file = fit.open()?;
-            let system_file = system.open()?;
-            check()?;
-            verify(&fit_file, &system_file, package)?;
-            check()
+            self.measure_slot(slot, package)
         })?;
-        check()?;
+        self.check_slot_target(slot)?;
         Ok(package)
+    }
+
+    pub fn verify_request(&self, request: &bootctl::slot_check::SlotCheck) -> io::Result<()> {
+        self.measure_slot(request.slot(), request.package())
+    }
+
+    fn check_slot_target(&self, slot: Slot) -> io::Result<()> {
+        if !self.0.read_only || Self::target().map_err(io::Error::other)? != self.0 {
+            return Err(invalid("read-only target changed"));
+        }
+        SlotVolume::boot(slot, self.0.major).check()?;
+        SlotVolume::system(slot, self.0.major).check()
+    }
+
+    fn measure_slot(&self, slot: Slot, package: &Package) -> io::Result<()> {
+        self.check_slot_target(slot)?;
+        let fit = SlotVolume::boot(slot, self.0.major).open()?;
+        let system = SlotVolume::system(slot, self.0.major).open()?;
+        self.check_slot_target(slot)?;
+        verify(&fit, &system, package)?;
+        self.check_slot_target(slot)
     }
 }
 

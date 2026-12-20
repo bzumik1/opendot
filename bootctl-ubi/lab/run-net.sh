@@ -86,7 +86,7 @@ if [ "${1-}" = health ]; then
         result="LAB controller stdio slot=$slot signed=2 invalid=refused writable=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         if [ "${LAB_ROOT:-}" = root-dropbear ]; then
-            result="LAB controller dropbear slot=$slot signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0"
+            result="LAB controller dropbear slot=$slot signed=3 wrong_host=refused recovered=yes slot_checks=2 streamed=2 wrong_pair=refused writes=0"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         fi
         for copy in 0 1; do

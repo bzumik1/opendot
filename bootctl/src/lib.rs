@@ -16,6 +16,7 @@ pub mod record;
 pub mod remote;
 pub mod seq;
 pub mod slot;
+pub mod slot_check;
 pub mod snapshot;
 pub mod store;
 pub mod supervisor;

@@ -30,7 +30,8 @@ const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
-       opendot-ota-controller serve-boot-ssh SOCKET PUBLIC_KEY_HEX PRIVATE_DIR USER IPV4 PORT";
+       opendot-ota-controller serve-boot-ssh SOCKET PUBLIC_KEY_HEX PRIVATE_DIR USER IPV4 PORT
+       opendot-ota-controller verify-slot-ssh PRIVATE_DIR USER IPV4 PORT SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -155,6 +156,32 @@ fn endpoint(key: &str, port: &str) -> Result<(DeviceKey, u16), Box<dyn Error>> {
     Ok((device, port))
 }
 
+fn verify_slot(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let [dir, user, host, port, slot, pin, seq, version, path] = *args else {
+        return Err(USAGE.into());
+    };
+    let slot = bootctl::Slot::from_letter(slot).ok_or(USAGE)?;
+    let (key, port) = endpoint(pin, port)?;
+    let approver = VerifyingKey::from_bytes(&key).map_err(|_| USAGE)?;
+    if !otactl::approved::is_name(version) || seq.parse::<u64>().is_err() {
+        return Err(USAGE.into());
+    }
+    let list = otactl::approved::carried(Path::new(path))?.ok_or("missing approval list")?;
+    let mut request = format!("{seq} {version}\n").into_bytes();
+    request.extend(list);
+    let result = boot_ssh::Endpoint::verify_slot(
+        PathBuf::from(dir),
+        user,
+        host,
+        port,
+        slot,
+        &approver,
+        &request,
+    )?;
+    io::stdout().write_all(result.as_bytes())?;
+    Ok(())
+}
+
 fn probe(device: &DeviceKey, port: u16) -> Result<String, Box<dyn Error>> {
     let socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
     let observation =
@@ -250,6 +277,7 @@ fn main() -> ExitCode {
         ["serve-boot-ssh", socket, key, dir, user, host, port] => {
             serve_boot(Path::new(socket), key, port, Some((dir, user, host)))
         }
+        ["verify-slot-ssh", ref rest @ ..] => verify_slot(rest),
         ["observe-boot", key, port] => observe_boot(key, port),
         _ => Err(USAGE.into()),
     };

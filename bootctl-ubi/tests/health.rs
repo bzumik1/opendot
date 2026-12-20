@@ -283,7 +283,7 @@ fn check_enrollment(running: &bootctl::RunningSystem) {
         assert!(started.elapsed().as_secs() < 20);
         assert_eq!(refusal.status.code(), Some(1));
         assert!(refusal.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&refusal.stderr).contains("seed input timed out"));
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("pipe input timed out"));
     }
     let mut server = piped_observer(pin, &seed, &[]);
     let port = observer_port(&mut server);
@@ -309,7 +309,7 @@ fn check_enrollment(running: &bootctl::RunningSystem) {
     {
         dropbear::check(running, pin, &seed);
         println!(
-            "\nLAB controller dropbear slot={} signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0",
+            "\nLAB controller dropbear slot={} signed=3 wrong_host=refused recovered=yes slot_checks=2 streamed=2 wrong_pair=refused writes=0",
             running.boot().slot
         );
     }

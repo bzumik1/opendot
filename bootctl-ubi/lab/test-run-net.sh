@@ -109,8 +109,8 @@ run fail healthmissingslot 0 "$wrong" health
 run pass health 0 "$writers$reads$summary" health
 (
     export LAB_ROOT=root-dropbear
-    a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0\n'
-    b='LAB controller dropbear slot=b signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0\n'
+    a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes slot_checks=2 streamed=2 wrong_pair=refused writes=0\n'
+    b='LAB controller dropbear slot=b signed=3 wrong_host=refused recovered=yes slot_checks=2 streamed=2 wrong_pair=refused writes=0\n'
     run pass healthdrop 0 "$a$b$writers$reads$summary" health
     run fail healthdropmissing 0 "$a$writers$reads$summary" health
     run fail healthdroprepeated 0 "$a$a$b$writers$reads$summary" health

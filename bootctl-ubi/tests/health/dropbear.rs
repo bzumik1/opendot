@@ -287,6 +287,12 @@ pub(super) fn check(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
     fs::OpenOptions::new().append(true).open(AUTHORIZED).unwrap().write_all(
         format!("restrict,command=\"/usr/bin/opendot-boot-observe --cannoli-read-only --verify-slot {slot} {approver} 7 1.0 {list}\" ssh-ed25519 {slot_client}\n").as_bytes(),
     ).unwrap();
+    let stream_key = format!("{DIR}/stream-client");
+    let stream_client = generate(&stream_key);
+    assert!(![&client, &host, &slot_client].contains(&&stream_client));
+    fs::OpenOptions::new().append(true).open(AUTHORIZED).unwrap().write_all(
+        format!("restrict,command=\"/usr/bin/opendot-boot-observe --cannoli-read-only --verify-slot-stdin {slot} {approver}\" ssh-ed25519 {stream_client}\n").as_bytes(),
+    ).unwrap();
     let server = start();
 
     let first = observe(running, &device, seed, current);
@@ -337,8 +343,42 @@ pub(super) fn check(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
             assert!(redacted(&reply.stderr).contains("FIT digest mismatch"));
         }
     }
-    assert_eq!(logged(ACCEPTED), 6);
-    assert!(logged("Restrict option set") >= 6);
+    fs::remove_file(&list).unwrap();
+    let request = [b"7 1.0\n".as_slice(), &approved].concat();
+    let expected = bootctl::slot_check::SlotCheck::parse(
+        slot,
+        &super::common::device_key(41).verifying_key(),
+        &request,
+    )
+    .unwrap()
+    .reply();
+    for input in [
+        request.clone(),
+        [
+            b"7 1.0\n".as_slice(),
+            &super::slot_check::fixture(slot.other()).1,
+        ]
+        .concat(),
+        [b"8 1.0\n".as_slice(), &approved].concat(),
+        [request.as_slice(), b"!"].concat(),
+        request.clone(),
+    ] {
+        let reply = exchange(&stream_key, &input);
+        if input == request {
+            assert!(
+                reply.status.success() && reply.stderr.is_empty(),
+                "{}",
+                redacted(&reply.stderr)
+            );
+            assert_eq!(reply.stdout, expected.as_bytes());
+        } else {
+            assert_eq!(reply.status.code(), Some(1));
+            assert!(reply.stdout.is_empty());
+        }
+        assert!(!Path::new(&list).exists());
+    }
+    assert_eq!(logged(ACCEPTED), 11);
+    assert!(logged("Restrict option set") >= 11);
     stop(server);
     assert!(!log().contains(&hex(seed)), "dropbear logged the seed");
     drop(files);

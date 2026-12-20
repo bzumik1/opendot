@@ -60,6 +60,7 @@ jobs:
         run: |
           test -x /usr/sbin/sshd
           python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller"
+          python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller" --slot
           python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller" --core
       - name: Generate signed lists and synthetic payloads at the two image sizes
         if: matrix.mode != 'all'

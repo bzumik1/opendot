@@ -43,7 +43,8 @@ fn usage() -> io::Error {
     let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]
        opendot-boot-observe --cannoli-read-only (SEED_FILE | --seed-stdin PUBLIC_KEY_HEX) [--samples COUNT | --listen-loopback PORT]
        opendot-boot-observe --cannoli-read-only --query-stdin PUBLIC_KEY_HEX
-       opendot-boot-observe --cannoli-read-only --verify-slot SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE";
+       opendot-boot-observe --cannoli-read-only --verify-slot SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE
+       opendot-boot-observe --cannoli-read-only --verify-slot-stdin SLOT APPROVER_HEX";
     io::Error::other(text)
 }
 
@@ -69,7 +70,9 @@ fn arguments(args: &[std::ffi::OsString]) -> io::Result<(&Path, u8)> {
 }
 
 #[cfg(feature = "cannoli-read-only")]
-fn pipe_input<const N: usize>(expected: [u8; 32]) -> io::Result<(SigningKey, [u8; N])> {
+fn timed_input<T: Send + 'static>(
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     use std::os::unix::fs::FileTypeExt;
     let kind = std::fs::metadata("/proc/self/fd/0")?.file_type();
     if !kind.is_fifo() && !kind.is_socket() {
@@ -78,35 +81,66 @@ fn pipe_input<const N: usize>(expected: [u8; 32]) -> io::Result<(SigningKey, [u8
     use std::sync::mpsc::{self, RecvTimeoutError};
     let (writer, reader) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let read = || -> io::Result<_> {
-            let mut input = io::stdin().lock();
-            let mut seed = [0; 32];
-            let mut query = [0; N];
-            input.read_exact(&mut seed)?;
-            input.read_exact(&mut query)?;
-            if input.read(&mut [0])? != 0 {
-                return Err(io::Error::other(
-                    "expected exactly 32 seed bytes and the requested payload",
-                ));
-            }
-            let device = SigningKey::from_bytes(&seed);
-            if device.verifying_key().to_bytes() != expected {
-                return Err(io::Error::other(
-                    "seed does not match the pinned public key",
-                ));
-            }
-            Ok((device, query))
-        };
         let _ = writer.send(read());
     })?;
     match reader.recv_timeout(Duration::from_secs(10)) {
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "seed input timed out",
+            "pipe input timed out",
         )),
-        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("seed input failed")),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("pipe input failed")),
     }
+}
+
+#[cfg(feature = "cannoli-read-only")]
+fn pipe_input<const N: usize>(expected: [u8; 32]) -> io::Result<(SigningKey, [u8; N])> {
+    timed_input(move || {
+        let mut input = io::stdin().lock();
+        let mut seed = [0; 32];
+        let mut query = [0; N];
+        input.read_exact(&mut seed)?;
+        input.read_exact(&mut query)?;
+        if input.read(&mut [0])? != 0 {
+            return Err(io::Error::other(
+                "expected exactly 32 seed bytes and the requested payload",
+            ));
+        }
+        let device = SigningKey::from_bytes(&seed);
+        if device.verifying_key().to_bytes() != expected {
+            return Err(io::Error::other(
+                "seed does not match the pinned public key",
+            ));
+        }
+        Ok((device, query))
+    })
+}
+
+#[cfg(feature = "cannoli-read-only")]
+fn streamed_slot(slot: &std::ffi::OsStr, pin: &std::ffi::OsStr) -> io::Result<()> {
+    use bootctl::{
+        Slot,
+        confirm::VerifyingKey,
+        identity::unhex,
+        slot_check::{MAX_REQUEST, SlotCheck},
+    };
+    let slot = slot
+        .to_str()
+        .and_then(Slot::from_letter)
+        .ok_or_else(usage)?;
+    let pin = pin.to_str().and_then(unhex).ok_or_else(usage)?;
+    let approver = VerifyingKey::from_bytes(&pin).map_err(|_| usage())?;
+    let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
+    let request = timed_input(move || {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_REQUEST as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        SlotCheck::parse(slot, &approver, &bytes)
+    })?;
+    observer.verify_request(&request)?;
+    io::stdout().write_all(request.reply().as_bytes())
 }
 
 #[cfg(feature = "cannoli-read-only")]
@@ -272,6 +306,11 @@ fn main() -> io::Result<()> {
             && flag == "--verify-slot"
         {
             return check_slot(args);
+        }
+        if let [flag, slot, pin] = rest
+            && flag == "--verify-slot-stdin"
+        {
+            return streamed_slot(slot, pin);
         }
         enum Mode {
             Continuous(u16),

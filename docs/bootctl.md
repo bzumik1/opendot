@@ -348,6 +348,30 @@ The adapter requires a successful exit, exact framing, a matching challenge and 
 
 The OTA workflow runs `python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER` with temporary keys, a loopback OpenSSH server and a synthetic signing peer. The ARM64 health and Core guests separately require two valid stdio responses per slot, rejection of malformed input and writable storage, and zero recorded writes. On 20 December 2026 the observer extracted from the optional SquashFS (binary SHA-256 `44f609d35e0ec99f6ebbe8b59612e3b87e938db4429d893bae88ebe99b12aaae`) passed these guest checks and the Core relay passed 80 checks. Rebuilding without the option reproduced the four default checksums. The Core relay used the existing loopback protocol. A separate workflow step runs the same SSH test with `--core` using the three static executables in the same directory as the controller and the pinned Core image. Core runs without network access and receives only the adapter socket and public pin for this device. The adapter and disposable OpenSSH server run on the host. Six challenges cover setup, replay, a foreign signature and two recoveries. All 15 Core checks passed locally, including removal of stale attributes on both refusals. The SSH peer here is synthetic. These tests do not exercise Dropbear or an SSH connection to an Echo.
 
+### Read-only slot verification over SSH
+
+The Linux controller can check the contents of a retained slot without putting an approval file on the device. Use this diagnostic after a refused rollback or before deciding whether a stored build is intact. The optional observer image and an independently trusted host pin are required. No image installs a client key for this operation. The default observer refuses the command.
+
+Use a separate non-interactive SSH identity for each slot on each device. In a trusted private parent, provide a dedicated directory with mode 0700 containing only `identity` and `known_hosts` as described above. Neither `boot.seed` nor `boot.pub` is needed. Use a server-side forced command with a literal slot and a trusted release approver public key, and deny terminal access and forwarding. For example, the command for slot A after substituting the 64 lowercase hex characters is
+
+```sh
+/usr/bin/opendot-boot-observe --cannoli-read-only --verify-slot-stdin a APPROVER_HEX
+```
+
+Obtain the slot, key, expected approval sequence and version from independent records. Give the controller the path to the signed approval list on the controller host. Keep the directory, host pin and inputs stable for the whole run.
+
+```sh
+opendot-ota-controller verify-slot-ssh "$PRIVATE_DIR" "$USER" "$IPV4" "$PORT" \
+    "$SLOT" "$APPROVER_HEX" "$SEQUENCE" "$VERSION" "$APPROVED_FILE"
+```
+
+The controller checks the signed list and the requested release before starting SSH. It sends a single line containing the positive decimal sequence, one space and the version, then LF, the exact signed list (at most 16 KiB) and EOF. The remote command includes only the selected slot and public pin. The observer accepts a pipe or socket, allows ten seconds for input and verification, checks the signature and release again and measures the signed lengths on read-only UBI. The streamed list stays in memory. The controller gives SSH five seconds to connect and allows 180 seconds overall for the command. A timeout does not ensure the remote reader has stopped.
+
+Success requires exit status zero and exactly one matching line with the slot, approval sequence, version, both lengths, both SHA-256 digests and the approver key. Compare the exit status as well as stdout. A mismatch or incomplete exchange fails with no success line. The result relies on the authenticated SSH host and trusted observer. It is not a signed boot observation, a guarantee of freshness on a compromised host or authorization for a trial. There is no stored minimum sequence. An old approved list can be checked if the operator supplies the old sequence. A successful read does not lift a rollback block or alter any job.
+
+Run `python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER --slot` for the controller side with a real loopback OpenSSH server and a synthetic command. It checks both slots, the maximum request size, local refusals before connecting, disagreement in each reply field, framing, command exit, host pin changes and recovery. The separate ARM64 test exercises the actual observer through Dropbear.
+
+
 ### Packaged SSH server in the ARM64 lab
 
 The Image workflow keeps a temporary observer-enabled SquashFS during pull request builds and manual observer builds. It extracts the actual server, key generator, musl runtime, account information and observer into a copy of the isolated health guest. It builds a separate `dbclient` from the same configured Buildroot sources. The client and disposable keys stay out of the product image. The guest kernel has only loopback, the emulator has no network interface and Docker has networking disabled.
@@ -362,6 +386,10 @@ LAB_ROOT=root-dropbear LAB_LOG=dropbear.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/r
 On each slot the guest starts Dropbear on loopback with password login and forwarding disabled. A temporary authorized key restricts the session to the one-shot observer with its pinned public key. The client asks to run `/bin/false`. A successful signed response therefore requires the forced command. After two fresh responses the client changes its host pin and must refuse before authentication. Restoring the pin must yield a third valid response. The test stops the server, removes the credentials, and checks both raw record copies and the synthetic NAND write log.
 
 A second disposable key forces the local slot verification command. The device fixes the slot, approver, approval sequence, version and list path in the command. No signing seed is sent. The SSH client again requests `/bin/false`. It must receive the exact success line, then a failure with empty standard output when the guest substitutes a valid list for the opposite slot, then success after restoring the list. The SSH session authenticates the endpoint. The printed verification result carries no independent device signature.
+
+A third key forces the streaming verifier for that slot and approver. After removing the local approval file the guest sends a valid request, a different slot's signed pair, a wrong sequence, an extra byte and the valid request again. Both successful replies must match the controller's complete expected line. The three failures must return status 1 and no stdout. The guest checks that the approval file remains absent, the boot record copies stay unchanged and the NAND log shows zero writes during observation.
+
+The local offline observer image with streamed approvals had SquashFS SHA-256 `ab584f4b30e112d6757aca17fc33bb1c000f2b02e940245948b16f4992ca0996`. The extracted observer (`4aa6892e55c9cbe749add5ab4a6e01e45ea2f0de5b66e3112bf32883a4e0e11e`) passed the forced commands on both synthetic slots. Disabling the optional observer reproduced all four checksums of the default build. The host test independently sent a 16 KiB list with a 64-byte version and the maximum u64 sequence. A list one byte larger failed before connection.
 
 The server is launched explicitly under the test init. This verifies the packaged programs with a disposable client and synthetic storage. It does not exercise the stage 1 key import, the production init script, a real wireless connection, or the host OpenSSH client talking directly to Dropbear. The observer remains opt-in and has no automatic startup.
 
