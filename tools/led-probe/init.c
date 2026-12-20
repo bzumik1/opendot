@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *device = "sysfs";
@@ -169,6 +170,20 @@ static void transfers(void)
 	dprintf(1, "LED-SYNC errors=4 retries=4 refused=5\n");
 }
 
+static void ring(void)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork");
+	if (!child) {
+		execl("/ring", "ring", NULL);
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child, "wait");
+	check(WIFEXITED(status) && !WEXITSTATUS(status), "ring");
+}
+
 int main(void)
 {
 	if (getpid() != 1)
@@ -177,6 +192,9 @@ int main(void)
 	run("/sys/class/leds/probe255", 255);
 	run("/sys/class/leds/probe31", 31);
 	transfers();
+	device = "ring";
+	test = 0;
+	ring();
 	dprintf(1, "LED-PASS max=255,31\n");
 	halt();
 	return 0;
