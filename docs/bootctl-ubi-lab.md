@@ -70,6 +70,12 @@ Run `LAB_LOG=active.log sh bootctl-ubi/lab/run-net.sh active`. The test first st
 
 On 20 December 2026 the guest using updater `1cd8777` refused all four attempts with zero NAND writes. Both later installs succeeded. All 16 lease cases below also passed. The file-backed Home Assistant test with the signed Buildroot pairs passed 349 checks including two changed last bytes, the rollback offer and the subsequent rollback. The test restored the original bytes before rolling back. The separate Home Assistant series passed 177 checks. No physical device participated.
 
+### Refusal after transfer and after the rollback precheck
+
+Run `LAB_LOG=refusal.log sh bootctl-ubi/lab/run-net.sh refusal` as a separate boot. This group uses a fresh controller ledger in the guest and small generated payloads. Each trial request is held until the controller stops. The restarted controller must close the original job on signed original-boot evidence, first with a read error on the running FIT and then with a second error on the retained system. The check requires a rise in MTD uncorrectable errors during each refusal, an empty synthetic NAND mutation log and identical record copies. It checks `EBADMSG` directly after sampling the error count.
+
+On 20 December 2026 both orders ended without a trial. Removing only the retained system fault allowed one explicit rollback to commit slot B at sequence 5. The old FIT still returned `EBADMSG` after that commit. Clearing the injected error and reattaching UBI allowed the guest to verify both pairs and check the C boot decision. The guest uses a simulated restart and a synthetic partition. This procedure does not repair NAND on a physical device.
+
 ### Unreadable records during a transfer
 
 Run `LAB_LOG=lease.log sh bootctl-ubi/lab/run-net.sh lease` with the pair guest. The group uses small generated payloads. For each target slot and each of the two record copies, it injects an uncorrectable read error in the first data page of that copy. Both copies must already agree that the target is disabled. The transfer must report `Unreadable` and leave the following contents on the target after UBI reattachment.

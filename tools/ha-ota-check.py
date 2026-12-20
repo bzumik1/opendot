@@ -258,7 +258,7 @@ class Lab:
         while not self.socket.exists():
             time.sleep(0.05)
 
-    def flip_running_byte(self, slot, part):
+    def flip_volume_byte(self, slot, part):
         path = self.root / "one" / "volumes" / VOLUMES[slot][part]
         with path.open("r+b") as file:
             file.seek(-1, 2)
@@ -429,6 +429,9 @@ class Home:
         except HomeAssistantError as err:
             check(err.translation_key == key, f"{service} {data} fails with {key} (got {err.translation_key})")
             check("{" not in str(err) and len(str(err)) > 12, f"the operator reads: {err}")
+            if key == "rollback_not_started":
+                check("reinstall the approved version" in str(err) and "local recovery" in str(err),
+                      "the refusal explains both recovery options")
             if key == "device_undecided":
                 check("recovery options before restarting" in str(err),
                       "the error does not promise automatic repair on reboot")
@@ -1276,7 +1279,7 @@ async def real_files(home):
     boots = await lab.boots("one")
     attempts = await lab.attempts()
     for part, label in enumerate(("system", "FIT")):
-        await lab.flip_running_byte(active, part)
+        await lab.flip_volume_byte(active, part)
         try:
             before = await lab.storage("one")
             await home.fails("job_failed", "install", version="1.0")
@@ -1286,12 +1289,12 @@ async def real_files(home):
             check(await lab.storage("one") == before and await lab.boots("one") == boots
                   and await lab.attempts() == attempts, "neither slot nor the records changed and no trial started")
         finally:
-            await lab.flip_running_byte(active, part)
+            await lab.flip_volume_byte(active, part)
         check(await lab.pair(active) == pairs["1.1"], f"the lab restored the original {label}")
     await lab.fault("one", "lose-request try 100000")
     waiting = await background(home.fails("trial_not_started", "install", version="1.0"))
     await home.until(lambda: home.state().attributes["job_phase"] == "trial", "the install is waiting to start the trial")
-    await lab.flip_running_byte(active, 1)
+    await lab.flip_volume_byte(active, 1)
     try:
         await lab.heal("one")
         await waiting
@@ -1299,16 +1302,57 @@ async def real_files(home):
         check(len(refused) == len(attempts) + 1 and refused[-1].startswith("not-started ")
               and await lab.boots("one") == boots, "the install refusal closed one order without a restart")
         check(home.state().attributes["rollback_version"] == "1.0", "the retained slot is offered after refusal")
+        check(home.state().attributes["last_trial_refusal"] == "trial-pair-unverified",
+              "the entity keeps the reported install refusal after refreshing")
         check(await lab.pair(active) != pairs["1.1"], "the running FIT is still damaged at rollback")
+        target = "b" if active == "a" else "a"
+        trials = await lab.trials("one")
+        await lab.fault("one", "lose-request try-retained 100000")
+        rollback = await background(home.fails("rollback_not_started", "rollback"))
+        await home.until(lambda: home.state().attributes["job_phase"] == "trial",
+                         "rollback passed the initial retained pair check")
+        await lab.kill("controller")
+        await lab.flip_volume_byte(target, 0)
+        try:
+            damaged = await lab.storage("one")
+            await lab.heal("one")
+            await lab.start("controller")
+            await rollback
+            home.runs("1.1")
+            state = home.state().attributes
+            check(state["rollback_version"] == "1.0" and not state["blocked_versions"]
+                  and state["last_error"] == "trial_not_started"
+                  and state["last_trial_refusal"] == "the-slot-holds-another-build",
+                  "a late rollback refusal keeps the offer without blocking the build")
+            after = await lab.attempts()
+            check(after[:-1] == refused and after[-1].startswith("not-started ")
+                  and await lab.boots("one") == boots and await lab.trials("one") == trials
+                  and await lab.storage("one") == damaged,
+                  "the resumed rollback found damaged files and changed neither slot nor the records")
+        finally:
+            await lab.flip_volume_byte(target, 0)
+        check(await lab.pair(target) == pairs["1.0"], "the lab restored only the rollback target")
         await lab.fault("one", "lose-request try-retained 1")
         await step("rollback", "1.0")
-        check(len(await lab.attempts()) == len(refused) + 1,
+        check(home.state().attributes["last_trial_refusal"] is None,
+              "the successful rollback replaced the refusal")
+        check(len(await lab.attempts()) == len(after) + 1,
               "one rollback leaves a damaged running FIT after a lost trial request")
     finally:
         await lab.heal("one")
-        await lab.flip_running_byte(active, 1)
+        await lab.flip_volume_byte(active, 1)
     check(await lab.pair(active) == pairs["1.1"], "the lab restored the retained FIT")
     await step("rollback", "1.1")
+    await lab.fault("one", "lose-request try-retained 100000")
+    rollback = await background(home.fails("rollback_not_started", "rollback"))
+    await home.until(lambda: home.state().attributes["job_phase"] == "trial",
+                     "the retained system was checked before the second refusal")
+    await lab.flip_volume_byte(target, 1)
+    await lab.heal("one")
+    await rollback
+    home.runs("1.1")
+    check(await lab.pair(target) != pairs["1.0"] and await lab.pair(active) == pairs["1.1"],
+          "only the retained FIT needs repair")
     await step("install", "1.0", version="1.0")
     for running, target in (("1.0", "1.1"), ("1.1", "1.0")):
         active = home.state().attributes["slot"]

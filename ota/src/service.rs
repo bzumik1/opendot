@@ -89,6 +89,7 @@ pub struct DeviceStatus {
     pub previous: Option<String>,
     pub job: Option<Job>,
     pub trial_open: bool,
+    pub last_trial_refusal: Option<&'static str>,
     pub note: Option<String>,
     pub last: Option<Done>,
     pub reverted: bool,
@@ -459,7 +460,8 @@ impl Service {
                     .iter()
                     .rfind(|x| x.device == d.id && x.op.is_update())
                     .cloned();
-                let outcome = attempts(&inner.control, d).last().map(|a| a.outcome);
+                let latest = attempts(&inner.control, d).last();
+                let outcome = latest.map(|a| a.outcome);
                 let running = live
                     .seen
                     .and_then(|s| self.registry.version_of(d, s.running.build()));
@@ -483,6 +485,7 @@ impl Service {
                     previous: entries.previous.get(&d.id).cloned(),
                     job: entries.job(&d.id).cloned(),
                     trial_open: outcome == Some(Outcome::Started),
+                    last_trial_refusal: latest.and_then(|a| a.reported_refusal),
                     note: live.note.clone(),
                     reverted: last.as_ref().is_some_and(|l| l.error.is_none())
                         && outcome == Some(Outcome::Failed),
@@ -829,12 +832,18 @@ impl Service {
             return Ok(());
         };
         self.note(device, Some(format!("trial_{}", describe(&error))));
-        if matches!(&error, LinkError::Refused(reason) if reason != "busy" && reason != "another-boot")
+        if let LinkError::Refused(reason) = &error
+            && reason != "busy"
+            && reason != "another-boot"
             && let Ok(signed) = self.statement(device, link)?
         {
             let mut inner = self.lock();
-            if let Err(e) = inner.control.record_refusal(order, &signed, Instant::now())
-                && storage(&e)
+            if let Err(e) = inner.control.record_refusal_with_reason(
+                order,
+                &signed,
+                Instant::now(),
+                Some(reason),
+            ) && storage(&e)
             {
                 self.fail(&mut inner, e.to_string());
                 return Err(e.into());

@@ -57,6 +57,22 @@ impl Outcome {
 pub struct Attempt {
     pub order: Order,
     pub outcome: Outcome,
+    pub reported_refusal: Option<&'static str>,
+}
+
+fn known_refusal(reason: &str) -> Option<&'static str> {
+    [
+        "trial-pair-unverified",
+        "the-slot-holds-another-build",
+        "missing-approval",
+        "trial-record-mismatch",
+        "trial-record-refused",
+        "trial-state-changed",
+        "another-seq",
+        "other",
+    ]
+    .into_iter()
+    .find(|&code| code == reason)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +160,7 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 fn format_attempt(a: &Attempt) -> String {
     format!(
-        "{} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {}{}\n",
         a.outcome.name(),
         hex(&a.order.device),
         hex(&a.order.from_boot),
@@ -153,16 +169,34 @@ fn format_attempt(a: &Attempt) -> String {
         hex(&a.order.build.fit_sha256),
         a.order.build.system.bytes,
         hex(&a.order.build.system.sha256),
+        a.reported_refusal
+            .map_or_else(String::new, |code| format!(" {code}")),
     )
 }
 
 fn parse_attempt(line: &str) -> Option<Attempt> {
     let fields: Vec<&str> = line.split(' ').collect();
-    let [outcome, device, from_boot, slot, seq, fit, bytes, sha256] = fields[..] else {
+    let [
+        outcome,
+        device,
+        from_boot,
+        slot,
+        seq,
+        fit,
+        bytes,
+        sha256,
+        ref extra @ ..,
+    ] = fields[..]
+    else {
         return None;
     };
     let attempt = Attempt {
         outcome: Outcome::ALL.into_iter().find(|o| o.name() == outcome)?,
+        reported_refusal: match extra {
+            [] => None,
+            [code] if outcome == Outcome::NotStarted.name() => Some(known_refusal(code)?),
+            _ => return None,
+        },
         order: Order {
             device: unhex(device)?,
             from_boot: unhex(from_boot)?,
@@ -330,6 +364,7 @@ impl Controller {
         attempts.push(Attempt {
             order: *order,
             outcome: Outcome::Started,
+            reported_refusal: None,
         });
         self.ledger.replace(attempts)
     }
@@ -339,6 +374,16 @@ impl Controller {
         order: &Order,
         signed: &[u8],
         now: Instant,
+    ) -> Result<(), ControlError> {
+        self.record_refusal_with_reason(order, signed, now, None)
+    }
+
+    pub fn record_refusal_with_reason(
+        &mut self,
+        order: &Order,
+        signed: &[u8],
+        now: Instant,
+        reason: Option<&str>,
     ) -> Result<(), ControlError> {
         let index = self
             .ledger
@@ -366,7 +411,10 @@ impl Controller {
         }
         Self::check_record(&statement, running.boot().slot, running.build(), order.seq)?;
         Self::check_record(&statement, order.slot, &order.build, order.seq)?;
-        self.ledger.set(index, Outcome::NotStarted)
+        let mut attempts = self.ledger.attempts.clone();
+        attempts[index].outcome = Outcome::NotStarted;
+        attempts[index].reported_refusal = reason.map(|r| known_refusal(r).unwrap_or("other"));
+        self.ledger.replace(attempts)
     }
 
     pub fn abandon(&mut self, device: &DeviceKey) -> Result<(), ControlError> {
@@ -453,7 +501,7 @@ impl Controller {
     ) -> Result<Reply, ControlError> {
         let index = self.ledger.last(device).ok_or(ControlError::NoAttempt)?;
         let statement = self.answer(device, signed, now)?;
-        let Attempt { order, outcome } = self.ledger.attempts[index];
+        let Attempt { order, outcome, .. } = self.ledger.attempts[index];
         match outcome {
             Outcome::Started => self.judge(index, &order, &statement),
             Outcome::Committed => self.review_commit(index, &statement),

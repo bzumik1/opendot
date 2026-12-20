@@ -95,6 +95,8 @@ jobs:
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id)
           export LAB_QEMU_IMAGE LAB_TIMEOUT=1500
           LAB_LOG=base.log sh bootctl-ubi/lab/run-net.sh watch,compare,bounds,errors,kill,real
+          LAB_LOG=refusal.log sh bootctl-ubi/lab/run-net.sh refusal
+          grep -Ex 'LAB refusal ok refused=2 writes_on_refusal=0 committed=1 seq=5 detached=yes seconds=[0-9]+' out/ubi-lab-net/refusal.log
           LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh active,lease,points
           LAB_LOG=rounds.log sh bootctl-ubi/lab/run-net.sh rounds
           work=out/ubi-lab-net

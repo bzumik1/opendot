@@ -82,7 +82,7 @@ fn device_json(d: &DeviceStatus) -> String {
         },
     );
     format!(
-        "{{\"id\":{},\"evidence\":\"simulated\",\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"note\":{}}}",
+        "{{\"id\":{},\"evidence\":\"simulated\",\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"last_trial_refusal\":{},\"note\":{}}}",
         quoted(&d.id),
         d.reachable,
         quoted(&d.offer),
@@ -90,6 +90,7 @@ fn device_json(d: &DeviceStatus) -> String {
         list(&d.blocked),
         optional(d.previous.as_deref()),
         d.reverted,
+        optional(d.last_trial_refusal),
         optional(d.note.as_deref()),
     )
 }

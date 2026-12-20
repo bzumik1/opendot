@@ -1535,6 +1535,7 @@ fn a_refused_install_trial_keeps_an_explicit_way_out() {
     assert_eq!(b.outcomes(), [Outcome::NotStarted]);
     let status = b.status("one");
     assert!(!status.trial_open && status.blocked.is_empty());
+    assert_eq!(status.last_trial_refusal, Some("trial-pair-unverified"));
     assert_eq!(status.previous.as_deref(), Some("1.1"));
     assert_eq!(b.install("two", "1.1"), None);
     let retained = b.dir.join("one/volumes").join(Part::System.volume(Slot::B));
@@ -1557,4 +1558,55 @@ fn a_refused_install_trial_keeps_an_explicit_way_out() {
         b.outcomes(),
         [Outcome::NotStarted, Outcome::Committed, Outcome::Committed]
     );
+}
+
+#[test]
+fn a_late_rollback_refusal_survives_restart_and_allows_explicit_retry() {
+    let mut b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    let trials = b.trials("one");
+    let mut outcomes = vec![Outcome::Committed];
+    for part in Part::ALL {
+        let request = id();
+        b.fault("one", "lose-request try-retained 100000");
+        b.service().rollback(&request, "one").unwrap();
+        b.lost("one", "try-retained");
+        b.stop();
+        let pending = fs::read(b.dir.join("journal")).unwrap();
+        let boots = b.boots("one");
+        let snapshot = b.snapshot("one");
+        let path = b.dir.join("one/volumes").join(part.volume(Slot::A));
+        let original = fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        fs::write(&path, &damaged).unwrap();
+        b.release("one");
+        b.start();
+        assert_eq!(b.finish(&request), some("trial_not_started"));
+        outcomes.push(Outcome::NotStarted);
+        assert_eq!(b.outcomes(), outcomes);
+        b.stop();
+        fs::write(b.dir.join("journal"), pending).unwrap();
+        fs::write(&path, original).unwrap();
+        b.start();
+        assert_eq!(b.finish(&request), some("trial_not_started"));
+        assert_eq!(b.outcomes(), outcomes);
+        assert_eq!(b.boots("one"), boots);
+        assert_eq!(b.snapshot("one"), snapshot);
+        assert_eq!(b.trials("one"), trials);
+        let status = b.status("one");
+        assert!(!status.trial_open && status.blocked.is_empty());
+        assert_eq!(
+            status.last_trial_refusal,
+            Some("the-slot-holds-another-build")
+        );
+        assert_eq!(status.previous.as_deref(), Some("1.0"));
+        b.runs("one", "1.1");
+    }
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
+    assert_eq!(b.status("one").last_trial_refusal, None);
+    outcomes.push(Outcome::Committed);
+    assert_eq!(b.outcomes(), outcomes);
+    assert_eq!(b.trials("one").len(), trials.len() + 1);
 }

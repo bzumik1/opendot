@@ -42,6 +42,7 @@ FAILURES = {
     "transfer_unknown",
     "trial_failed",
     "trial_not_started",
+    "rollback_not_started",
 }
 
 
@@ -167,6 +168,7 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             "last_operation": last.get("op"),
             "last_version": last.get("version"),
             "last_error": last.get("error"),
+            "last_trial_refusal": status.get("last_trial_refusal"),
             "reverted": status["reverted"],
             "recovery_required": self._recovery_required,
             "note": status["note"],
@@ -234,6 +236,8 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         finally:
             await self.coordinator.async_refresh()
         if error is not None:
+            if operation == "rollback" and error == "trial_not_started":
+                raise _failure("rollback_not_started", version)
             raise _failure(error, version)
 
     @override

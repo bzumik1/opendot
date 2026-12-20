@@ -31,7 +31,8 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 14] = [
+pub const GROUPS: [Group; 15] = [
+    ("refusal", crate::ha_update::refusal),
     ("haupdate", crate::ha_update::run),
     ("watch", watch),
     ("compare", compare),
@@ -48,7 +49,7 @@ pub const GROUPS: [Group; 14] = [
     ("clock", clock::run),
 ];
 
-pub const ONLY_BY_NAME: [&str; 4] = ["haupdate", "rounds", "scrub", "clock"];
+pub const ONLY_BY_NAME: [&str; 5] = ["refusal", "haupdate", "rounds", "scrub", "clock"];
 const INSTALLS: u32 = 50;
 const FLIPS: u32 = 20;
 
@@ -386,7 +387,7 @@ fn bounds() -> String {
     format!("pairs={} other_pages={pages}", runs + 2)
 }
 
-fn flash_peb(volume: u32, lnum: u32) -> usize {
+pub(crate) fn flash_peb(volume: u32, lnum: u32) -> usize {
     let raw = nand::raw_mtd();
     (0..nand::PEBS)
         .filter_map(|p| nand::vid(&raw, p).map(|v| (p, v)))

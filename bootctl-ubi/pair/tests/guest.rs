@@ -112,7 +112,12 @@ fn wanted() -> Option<Vec<String>> {
         );
         selected.push(name.to_owned());
     }
-    assert!(selected.len() == 1 || !selected.iter().any(|name| name == "haupdate"));
+    assert!(
+        selected.len() == 1
+            || !selected
+                .iter()
+                .any(|name| matches!(name.as_str(), "haupdate" | "refusal"))
+    );
     Some(selected)
 }
 

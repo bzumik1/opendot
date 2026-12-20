@@ -27,7 +27,7 @@ use otactl::{
     approved::Package,
     journal::{Journal, Op},
     registry::Registry,
-    service::{Service, Settings},
+    service::{Progress, Service, Settings},
 };
 
 fn request() -> String {
@@ -147,6 +147,31 @@ fn check_install(before: &lab::Flash, after: &lab::Flash, target: Slot, package:
     );
 }
 
+fn controller(state: &Path, rig: &Rig, old: Package, new: Package) -> Arc<Service> {
+    let key = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
+    let socket = server::socket(&rig.dir);
+    let registry = Registry::parse(&format!(
+        "opendot-ota-registry 2\nbuild 1.0 {old}\nbuild 1.1 {new}\n\
+         device one {key} simulation:{} 1.1 1.0,1.1\n",
+        socket.display()
+    ))
+    .unwrap();
+    Arc::new(
+        Service::open(
+            state,
+            registry,
+            controller_key(),
+            Settings {
+                idle: Duration::from_millis(500),
+                step: Duration::from_millis(50),
+                link_timeout: Duration::from_secs(90),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
 pub fn run() -> String {
     let old = lab::real("old");
     let new = lab::real("new");
@@ -161,28 +186,7 @@ pub fn run() -> String {
     fs::write(state.join("approved"), &list).unwrap();
     Ledger::create(&state.join("ledger")).unwrap();
     Journal::create(&state.join("journal")).unwrap();
-    let key = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
-    let socket = server::socket(&rig.dir);
-    let registry = Registry::parse(&format!(
-        "opendot-ota-registry 2\nbuild 1.0 {old}\nbuild 1.1 {new}\n\
-         device one {key} simulation:{} 1.1 1.0,1.1\n",
-        socket.display()
-    ))
-    .unwrap();
-    let service = Arc::new(
-        Service::open(
-            state,
-            registry,
-            controller_key(),
-            Settings {
-                idle: Duration::from_millis(500),
-                step: Duration::from_millis(50),
-                link_timeout: Duration::from_secs(90),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
+    let service = controller(state, &rig, old, new);
     let dir = rig.dir.clone();
     let running = Arc::new(AtomicBool::new(true));
     let flag = running.clone();
@@ -271,4 +275,142 @@ pub fn run() -> String {
     nand::detach();
     reply(r#"{"ok":true}"#);
     format!("installs=50 rollbacks=25 identical_rewrites={identical} seq={seq} detached=yes")
+}
+
+pub fn refusal() -> String {
+    let [old, filler, new] = groups::smalls();
+    let rig = Rig::new(old, filler, Slot::B);
+    lab::configure(&rig.dir, &[old, filler, new]);
+    let state = Path::new("/inputs");
+    fs::write(
+        state.join("approved"),
+        trust::signed_at(2, &[old, filler, new]),
+    )
+    .unwrap();
+    Ledger::create(&state.join("ledger")).unwrap();
+    Journal::create(&state.join("journal")).unwrap();
+    let device = rig.power_on();
+    let original = device.boot_id();
+    let dir = rig.dir.clone();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = running.clone();
+    let server = thread::spawn(move || {
+        server::run_while(device, &dir, || flag.load(Ordering::Acquire)).unwrap()
+    });
+    let fault = rig.dir.join("fault");
+    let start = || {
+        let service = controller(state, &rig, old, new);
+        let workers = service.start();
+        nand::wait_for("controller", || service.status()[0].reachable);
+        (service, workers)
+    };
+    let stop = |service: Arc<Service>, workers: Vec<thread::JoinHandle<()>>| {
+        service.stop();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(service.wait_for_stop().is_none());
+    };
+    let errors = || {
+        let path = format!("/sys/class/mtd/mtd{}/ecc_failures", nand::mtd("ubi0"));
+        fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let mut damaged = Vec::new();
+    for (number, op, slot, part) in [
+        (1, "try", Slot::A, Part::Fit),
+        (2, "try-retained", Slot::B, Part::System),
+    ] {
+        let id = format!("{number:032x}");
+        let hold = format!("lose-request {op} 100000");
+        fs::write(&fault, &hold).unwrap();
+        let (service, workers) = start();
+        if number == 1 {
+            volumes::announce(&new, true);
+            service.install(&id, "one", "1.1").unwrap();
+        } else {
+            service.rollback(&id, "one").unwrap();
+        }
+        nand::wait_for("lost trial request", || {
+            fs::read_to_string(&fault)
+                .unwrap()
+                .trim_end()
+                .strip_prefix(&format!("lose-request {op} "))
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n < 100000)
+        });
+        stop(service, workers);
+        let before = lab::cache_copies();
+        let peb = groups::flash_peb(part.id(slot), 0) + 13;
+        nand::settle();
+        nand::ctl("logreset");
+        nand::ctl(&format!("mark {peb} 1 127"));
+        let failures = errors();
+        damaged.push(peb);
+        fs::remove_file(&fault).unwrap();
+        let (service, workers) = start();
+        nand::wait_for("signed refusal", || {
+            matches!(service.progress(&id), Some(Progress::Finished(_)))
+        });
+        assert_eq!(
+            service.progress(&id),
+            Some(Progress::Finished(Some("trial_not_started".into())))
+        );
+        let status = service.status().remove(0);
+        assert_eq!(status.seen.unwrap().running.boot_id(), &original);
+        assert!(status.blocked.is_empty() && !status.trial_open && status.job.is_none());
+        assert_eq!(status.previous.as_deref(), Some("1.1"));
+        assert_eq!(status.last_trial_refusal, Some("other"));
+        stop(service, workers);
+        nand::settle();
+        assert_eq!(lab::cache_copies(), before);
+        let reads = nand::log();
+        assert!(reads.is_empty());
+        assert!(errors() > failures, "trial did not encounter an ECC error");
+        let package = if slot == Slot::A { old } else { new };
+        assert_eq!(
+            volumes::measure(slot, part, &[part.bytes(&package)])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADMSG)
+        );
+    }
+    let before = snapshot();
+    let target = damaged.pop().unwrap();
+    nand::ctl(&format!("mark {target} 1 0"));
+    let (service, workers) = start();
+    let retry = format!("{:032x}", 3);
+    service.rollback(&retry, "one").unwrap();
+    nand::wait_for("rollback", || {
+        matches!(service.progress(&retry), Some(Progress::Finished(_)))
+    });
+    assert_eq!(service.progress(&retry), Some(Progress::Finished(None)));
+    stop(service, workers);
+    running.store(false, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(
+        volumes::measure(Slot::A, Part::Fit, &[Part::Fit.bytes(&old)])
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EBADMSG)
+    );
+    nand::ctl(&format!("mark {} 1 0", damaged.pop().unwrap()));
+    let after = snapshot();
+    assert!(before.map == after.map && before.rows == after.rows);
+    let ledger = Ledger::open(&state.join("ledger")).unwrap();
+    assert_eq!(
+        ledger
+            .attempts()
+            .iter()
+            .map(|a| a.outcome)
+            .collect::<Vec<_>>(),
+        [Outcome::NotStarted, Outcome::NotStarted, Outcome::Committed]
+    );
+    lab::outage();
+    verify(Slot::B, 5, [old, new]);
+    nand::detach();
+    "refused=2 writes_on_refusal=0 committed=1 seq=5 detached=yes".into()
 }

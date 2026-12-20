@@ -2073,3 +2073,45 @@ fn refusal_requires_the_open_order_and_fresh_evidence_of_the_original_boot() {
     ));
     assert_eq!(last(&control), Outcome::Started);
 }
+
+#[test]
+fn refusal_diagnostics_are_bounded_and_only_valid_on_not_started_entries() {
+    let dir = scratch("refusal-details");
+    let mut unit = Unit::new(&dir, 1, Slot::A);
+    let mut control = controller(&dir);
+    let order = unit.install(&identity(build(9)));
+    let now = Instant::now();
+    for (reported, saved) in [
+        ("trial-pair-unverified", "trial-pair-unverified"),
+        (
+            "the-slot-holds-another-build",
+            "the-slot-holds-another-build",
+        ),
+        ("unrecognized detail\ncommitted", "other"),
+    ] {
+        control.begin(&order).unwrap();
+        let signed = unit.statement(control.query(&order.device, now).unwrap(), now);
+        control
+            .record_refusal_with_reason(&order, &signed, now, Some(reported))
+            .unwrap();
+        control = reopened(&dir, control);
+        let last = control.ledger().attempts().last().unwrap();
+        assert_eq!(last.outcome, Outcome::NotStarted);
+        assert_eq!(last.reported_refusal, Some(saved));
+        assert!(!control.build_failed(&order.build));
+    }
+    drop(control);
+    let path = dir.join("ledger");
+    let good = fs::read_to_string(&path).unwrap();
+    assert!(!good.contains("unrecognized"));
+    for bad in [
+        good.replace(" other\n", " bad-code\n"),
+        good.replace(" other\n", " other other\n"),
+        good.replace("not-started ", "committed "),
+        good.replace("not-started ", "failed "),
+    ] {
+        assert_ne!(bad, good);
+        fs::write(&path, bad).unwrap();
+        assert!(matches!(Ledger::open(&path), Err(ControlError::Corrupt)));
+    }
+}
