@@ -30,11 +30,12 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 12] = [
+pub const GROUPS: [Group; 13] = [
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
     ("errors", errors),
+    ("active", active_pair),
     ("lease", lease),
     ("kill", kill),
     ("cuts", cuts),
@@ -395,6 +396,49 @@ fn flash_peb(volume: u32, lnum: u32) -> usize {
 
 fn ubi_ro() -> bool {
     fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap() == "1\n"
+}
+
+fn active_pair() -> String {
+    let [active, old, new] = smalls();
+    let mut refused = 0;
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, old, target);
+        for part in Part::ALL {
+            let mut dev = rig.power_on();
+            let slot = running(&dev);
+            assert_eq!(slot, target.other());
+            let before = cache_copies();
+            let bytes = part.bytes(&active);
+            let last = bytes - 1;
+            let peb = flash_peb(part.id(slot), last / LEB) + 13;
+            let page = 1 + (last % LEB) / PAGE;
+            nand::settle();
+            nand::ctl("logreset");
+            nand::ctl(&format!("mark {peb} {page} 127"));
+            let error = rig
+                .install_with(&mut dev, &new, Fault::None, &mut |stage| {
+                    panic!("transfer reached {stage:?} with unreadable {slot} {part:?}")
+                })
+                .unwrap_err();
+            assert_eq!(error, "running-pair-unverified");
+            assert_eq!(
+                measure(slot, part, &[bytes]).unwrap_err().raw_os_error(),
+                Some(libc::EBADMSG)
+            );
+            nand::ctl(&format!("mark {peb} {page} 0"));
+            drop(dev);
+            nand::settle();
+            assert!(nand::log().iter().all(|op| op.class == "read"));
+            outage();
+            assert!(cache_copies() == before);
+            assert_eq!(rig.check(&new).name(), "Old/Old/bootable");
+            refused += 1;
+        }
+        watched(&mut rig, new);
+        rig.finish();
+    }
+    assert_eq!(refused, 4);
+    format!("refused={refused} writes=0 retries=2")
 }
 
 fn lease() -> String {

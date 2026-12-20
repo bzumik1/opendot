@@ -4,7 +4,7 @@ The [subsequent QEMU run](ubi-current-results.md) covers the supervised pair pro
 
 `bootctl-ubi/` holds the lab that runs the A/B record code on real UBI in a QEMU guest with a synthetic NAND (`lab/synthnand.c`), plus the pair guest that drives the updater of `ota-sim` over that UBI. It was imported unchanged from `t3-hp/require-bootable-trials` (632db5c) in its own commit. The second commit adapts only the transfer extraction and the pair guest to the integrated updater of `t3-hp/cannoli-integration-evidence` (09126f0). Nothing under `bootctl/`, `ota/` or `ota-sim/` is changed.
 
-Current builds extract the eight transfer sources at `92546c7`. Its device code uses `repair_trial` during a trial and rechecks the disabled record before each volume update. The earlier revisions below identify historical runs.
+Current builds extract the eight transfer sources at `1cd8777`. Its device code uses `repair_trial` during a trial, reads back the running pair before disabling the fallback and rechecks the disabled record before each volume update. The earlier revisions below identify historical runs.
 
 ## What was adapted
 
@@ -63,6 +63,12 @@ sh bootctl-ubi/lab/run-net.sh [groups]
 - `build-kernel-net.sh` mounts the source tree read-only (default `out/ubi-lab/kernel/tree`, which `build-kernel.sh` prepares), builds into `out/ubi-lab-net/kernel/out`, runs `check-net-config.sh` on the resolved config before it compiles, requires the tree to carry the current `synthnand.c` and its Makefile line instead of patching it, and refuses to run when that directory already holds an `Image`. `LAB_NET_CONFIG_ONLY=1` stops after the check. The container has `--network=none`.
 - `build-pair-guest.sh` now writes `init`, `oracle` and `supervisor` to `out/ubi-lab-net/root-pair` with its own cargo target directory. `out/ubi-lab/root-pair`, `target-pair` and `build-pair.json` from earlier runs are not touched and are stale.
 - `run-net.sh` takes the `Image` from `out/ubi-lab-net` (or `LAB_NET_IMAGE`), runs `check-net-config.sh` on the `.config` beside it (or `LAB_NET_CONFIG`) and stops if it fails, refuses to overwrite an existing log, and starts QEMU with `--network=none` and `-nic none`, otherwise like `run.sh`. The check proves the config, not that the `Image` was built from it; the guest check below is the run-time backstop.
+
+### Unreadable running image before an install
+
+Run `LAB_LOG=active.log sh bootctl-ubi/lab/run-net.sh active`. The test first starts normally with a usable fallback. It then injects an uncorrectable read on the page holding the last byte of the running system or FIT, in each slot direction. The device must refuse with `running-pair-unverified` before announcing readiness. The test checks the kernel reports `EBADMSG`, permits only reads in the NAND operation log and compares the raw boot records after reattachment. The original pair must still be bootable. After removing the fault, an explicit installation must succeed in each direction.
+
+On 20 December 2026 the guest using updater `1cd8777` refused all four attempts with zero NAND writes. Both later installs succeeded. All 16 lease cases below also passed. The file-backed Home Assistant test with the signed Buildroot pairs passed 349 checks including two changed last bytes, the rollback offer and the subsequent rollback. The test restored the original bytes before rolling back. The separate Home Assistant series passed 177 checks. No physical device participated.
 
 ### Unreadable records during a transfer
 

@@ -61,7 +61,7 @@ The directory lock introduced at `303c2bf` covers loading the schedule, scanning
 - With a simulated new boot ID and uptime reset to zero, a sample one second behind the saved success failed. A poll one second before the weekly deadline skipped the read. The exact deadline ran it once. A duplicate poll skipped it. Both slots then exercised the digest failure and hourly retry with the new time sample.
 - The guest init SHA-256 was `a6e60883352b780f4cf34837800cbf637f3315138e208e82a642dd2fa11e1dbe`. The two groups `watch,scrub` and the separate `scrub` run each verified 176 relocations. The kernel stayed up during the simulated boot changes.
 
-CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the reviewed transfer sources at `92546c7`, including trial-specific record repair and the inactive slot lease checks. CI does not run the NAND guest.
+CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the reviewed transfer sources at `1cd8777`, including trial-specific record repair and the inactive slot lease checks. CI does not run the NAND guest.
 
 ## Time from an encrypted client in the lab
 
