@@ -14,6 +14,16 @@ python3 -I -B tools/bench-status.py "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_I
 
 The pin file must contain one entry of the form `opendot-bench ssh-ed25519 PUBLIC_KEY`. The client uses the supplied identity file without an agent, ignores SSH configuration and other host databases, and never saves a new host key. A timeout or mismatch is a reason to stop and check the address and provisioning records independently. Never replace the pin with an unverified key from the network. The check reads kernel release, uptime and the boot handoff. The sequence and failure count describe the handoff, which can differ from the current record. No reachability marker is set. The command does not acquire a lock, confirm a trial, or authorize a write.
 
+For the [Session A](audio.md#preconditions-for-session-a) preflight only, use the same pinned bench connection with the following option.
+
+```sh
+python3 -I -B tools/bench-status.py --audio-preflight "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+This checks the expected kernel and boot handoff and reads 5,697,536 bytes each from `ubi0_7` and `ubi0_8` in one SSH session with a 120-second deadline. Before and after the reads it requires read-only UBI on MTD 7, names `boot_a` and `boot_b`, and clear corruption and update flags. The client checks each FIT's magic, declared size and SHA-256 against the archived PR #22 image (`0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f`). It prints `boot_a=match boot_b=match` only if both match and SSH exits successfully. Stop on any failure.
+
+The check trusts the running Linux system. It excludes volume padding, the two distinct system images and the live boot records. A match cannot establish successful boot, rollback or USB recovery.
+
 A failure before Wi-Fi, a broken SSH key or two unusable slots can leave the unit unreachable. Do not rely on the historical flasher procedure, USB console or UART. Do not change boot metadata, loaders, untrialled images, Wi-Fi or SSH settings on the strength of the old bench results. A procedure that depends on USB requires renewed and tested physical recovery or a separately reviewed way back without USB.
 
 ## Which system was tested?

@@ -104,6 +104,39 @@ class Status(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.report(bad)
 
+    def test_audio_ubi_checks(self):
+        attrs = {"ubi0/mtd_num": "7", "ubi0/ro_mode": "1",
+                 "ubi0_7/name": "boot_a", "ubi0_8/name": "boot_b"}
+        for volume in ("ubi0_7", "ubi0_8"):
+            for flag in ("corrupted", "upd_marker"):
+                attrs[f"{volume}/{flag}"] = "0"
+        for path, value in attrs.items():
+            dest = self.directory / path
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_text(value + "\n")
+
+        def run(change=""):
+            script = bench.AUDIO_REQUEST.replace("/sys/class/ubi/ubi0", "./ubi0")
+            script = script.replace(bench.REQUEST, "printf handoff")
+            stub = ('busybox() { printf "%s " "$*"; ' + change + ' }\n')
+            return subprocess.run(["sh", "-c", stub + script], cwd=self.directory,
+                                  capture_output=True, timeout=5)
+
+        good = run()
+        self.assertEqual(good.returncode, 0)
+        self.assertEqual(good.stdout, b"handoffhead -c 5697536 /dev/ubi0_7 head -c 5697536 /dev/ubi0_8 ")
+        for path, value in attrs.items():
+            dest = self.directory / path
+            dest.write_text("0\n" if value != "0" else "1\n")
+            refused = run()
+            self.assertNotEqual(refused.returncode, 0, path)
+            self.assertEqual(refused.stdout, b"")
+            dest.write_text(value + "\n")
+        self.assertNotEqual(run("return 1;").returncode, 0)
+        late = run("echo 1 > ubi0_8/upd_marker;")
+        self.assertNotEqual(late.returncode, 0)
+        self.assertEqual(late.stdout, good.stdout)
+
     def test_transport_limits(self):
         def run(script, timeout=3):
             return bench.exchange([sys.executable, "-I", "-B", "-c", script], self.directory, timeout)

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import ipaddress
 import os
 from pathlib import Path
@@ -15,6 +16,29 @@ REQUEST = (
     "cd /sys/firmware/devicetree/base/chosen && uname -r && cat /proc/uptime "
     "opendot,slot opendot,boot-reason opendot,trial opendot,fail-count opendot,record-seq"
 )
+FIT_SIZE = 5697536
+FIT_SHA256 = "0279cfc3b1eeff623a1448629381beaddf92ee042163285d3184cc3ec9799e0f"
+AUDIO_REQUEST = f"""set -eu
+ubi=/sys/class/ubi/ubi0
+expect() {{
+    value=$(cat "$1") || exit 1
+    [ "$value" = "$2" ] || exit 1
+}}
+check() {{
+    expect "$ubi/mtd_num" 7
+    expect "$ubi/ro_mode" 1
+    expect "${{ubi}}_7/name" boot_a
+    expect "${{ubi}}_8/name" boot_b
+    for volume in "${{ubi}}_7" "${{ubi}}_8"; do
+        expect "$volume/corrupted" 0
+        expect "$volume/upd_marker" 0
+    done
+}}
+check
+{REQUEST} || exit 1
+busybox head -c {FIT_SIZE} /dev/ubi0_7
+busybox head -c {FIT_SIZE} /dev/ubi0_8
+check"""
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
     "fallback-load-failed", "manual", "both-failing", "no-record",
@@ -32,7 +56,7 @@ def pinned_key(path):
     return data.rstrip() + b"\n"
 
 
-def command(address, identity):
+def command(address, identity, *, audio=False):
     ip = ipaddress.IPv4Address(address)
     if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved:
         raise ValueError
@@ -47,11 +71,11 @@ def command(address, identity):
         "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
         "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=pin",
         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"HostKeyAlias={ALIAS}",
-        f"root@{ip}", REQUEST,
+        f"root@{ip}", AUDIO_REQUEST if audio else REQUEST,
     ]
 
 
-def exchange(args, directory, timeout=12):
+def exchange(args, directory, timeout=12, limit=256):
     deadline = time.monotonic() + timeout
     with subprocess.Popen(args, cwd=directory, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
@@ -63,11 +87,11 @@ def exchange(args, directory, timeout=12):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not poll.select(remaining):
                         raise TimeoutError
-                    block = os.read(child.stdout.fileno(), 257)
+                    block = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
                     if not block:
                         break
                     data.extend(block)
-                    if len(data) > 256:
+                    if len(data) > limit:
                         raise ValueError
             if child.wait(timeout=max(0, deadline - time.monotonic())):
                 raise OSError
@@ -77,7 +101,7 @@ def exchange(args, directory, timeout=12):
                 child.kill()
 
 
-def report(data):
+def report(data, *, audio=False):
     kernel, times, chosen = data.split(b"\n", 2)
     if not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+-echo64", kernel):
         raise ValueError
@@ -90,27 +114,51 @@ def report(data):
     trial, fails, seq = (int.from_bytes(cells[i:i + 4], "big") for i in (0, 4, 8))
     if trial != int(reason in ("trial", "key")) or fails > 15 or (reason == "no-record" and seq):
         raise ValueError
+    if audio and (kernel, slot, reason, trial, fails, seq) != (
+        b"6.12.120-echo64", b"a", "normal", 0, 0, 7
+    ):
+        raise ValueError
     return (f"kernel={kernel.decode()} uptime_s={times.split()[0].decode()} "
             f"slot={slot.decode()} reason={reason} trial={trial} failures={fails} boot_seq={seq}")
 
 
+def audio_report(data):
+    handoff = data[:-2 * FIT_SIZE]
+    status = report(handoff, audio=True)
+    for start in (len(handoff), len(handoff) + FIT_SIZE):
+        fit = memoryview(data)[start:start + FIT_SIZE]
+        if (fit[:4] != bytes.fromhex("d00dfeed") or int.from_bytes(fit[4:8], "big") != FIT_SIZE
+                or hashlib.sha256(fit).hexdigest() != FIT_SHA256):
+            raise ValueError
+    return status + " boot_a=match boot_b=match"
+
+
 def main(argv):
+    audio = argv[:1] == ["--audio-preflight"]
+    if audio:
+        argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py IPV4 KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight] IPV4 KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
         pin = pinned_key(Path(hosts))
-        args = command(address, Path(key))
+        args = command(address, Path(key), audio=audio)
     except (OSError, ValueError, RuntimeError):
         print("Invalid address, bench pin or identity path.", file=sys.stderr)
         return 2
     try:
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "pin").write_bytes(pin)
-            result = report(exchange(args, directory))
+            if audio:
+                result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
+            else:
+                result = report(exchange(args, directory))
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        print("Could not verify the bench SSH session and boot report.", file=sys.stderr)
+        if audio:
+            print("Audio preflight failed. Stop before Session A.", file=sys.stderr)
+        else:
+            print("Could not verify the bench SSH session and boot report.", file=sys.stderr)
         return 1
     print(result)
     return 0
