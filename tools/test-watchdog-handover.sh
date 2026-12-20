@@ -355,15 +355,20 @@ supervisor_tests() {
 }
 
 audio_tests() {
+	audio_cc=${AUDIO_CC:-aarch64-linux-gnu-gcc}
+	if [ -z "${AUDIO_CC:-}" ] && [ "$(uname -m)" = aarch64 ]; then audio_cc=cc; fi
 	[ -d "$WORK/base" ] || base_tree
-	cc -static -O2 -Wall -Wextra -Werror -DOD_READ_ONLY "$ROOT/tools/od-alsactl.c" -o "$WORK/helper" || exit 1
+	"$audio_cc" -static -O2 -Wall -Wextra -Werror -DOD_READ_ONLY "$ROOT/tools/od-alsactl.c" -o "$WORK/helper" || exit 1
 	ram_init "$WORK/audio" --audio-read-only "$WORK/helper"
 	cmp "$WORK/audio" "$ROOT/tools/ram-audio-init.sh" && ! grep -Eq 'keepalive|setsid|sh <' "$WORK/audio"
 	result $? "audio overlay has only the dedicated init protocol"
-	cc -static -O2 -Wall -Wextra -Werror "$ROOT/tools/od-alsactl.c" -o "$WORK/writable" || exit 1
-	for invalid in writable extras deadline; do
+	"$audio_cc" -static -O2 -Wall -Wextra -Werror "$ROOT/tools/od-alsactl.c" -o "$WORK/writable" || exit 1
+	cp "$WORK/helper" "$WORK/wrong-arch"
+	printf '\076\000' | dd of="$WORK/wrong-arch" bs=1 seek=18 conv=notrunc 2>/dev/null || exit 1
+	"$audio_cc" -O2 -Wall -Wextra -Werror -DOD_READ_ONLY "$ROOT/tools/od-alsactl.c" -o "$WORK/dynamic" || exit 1
+	for invalid in wrong-arch dynamic writable extras deadline; do
 		case "$invalid" in
-		writable) set -- --audio-read-only "$WORK/writable" ;;
+		wrong-arch|dynamic|writable) set -- --audio-read-only "$WORK/$invalid" ;;
 		extras) set -- --audio-read-only "$WORK/helper" --extra-bin "$WORK/helper:/bin/extra" ;;
 		deadline) set -- --deadman 900 --audio-read-only "$WORK/helper" ;;
 		esac

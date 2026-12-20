@@ -59,6 +59,16 @@ stage1_elf_ok() {
 	tool=$(readelf_tool) || fail "--extra-bin $1 is an ELF file, and no readelf, aarch64-linux-gnu-readelf or llvm-readelf is installed to check it"
 	phdrs=$("$tool" -lW "$1") || fail "$tool cannot read the program headers of $1"
 	dynamic=$("$tool" -dW "$1") || fail "$tool cannot read the dynamic section of $1"
+	if [ "${2:-}" = audio ]; then
+		[ "$(od -An -tx1 -j4 -N3 "$1" | tr -d ' ')" = 020101 ] &&
+			[ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' ')" = b700 ] ||
+			fail "audio helper must be a little-endian AArch64 ELF64"
+		case "$phdrs$dynamic" in
+		*INTERP* | *NEEDED*) fail "audio helper must be static" ;;
+		*LOAD*) return 0 ;;
+		*) fail "audio helper has no loadable segment" ;;
+		esac
+	fi
 	interp=$(echo "$phdrs" | sed -n 's/.*Requesting program interpreter: \(.*\)]$/\1/p')
 	needed=$(echo "$dynamic" | sed -n 's/.*NEEDED.*Shared library: \[\(.*\)\]$/\1/p')
 	if [ -z "$interp" ]; then
@@ -85,7 +95,7 @@ while [ $# -gt 0 ]; do
 	--audio-read-only)
 		[ -z "$audio" ] && [ -f "$2" ] && is_elf "$2" || fail "expected one read-only audio ELF"
 		audio=$2
-		stage1_elf_ok "$audio"
+		stage1_elf_ok "$audio" audio
 		LC_ALL=C grep -aFq 'usage: od-alsactl-ro get NAME' "$audio" &&
 			! LC_ALL=C grep -aFq 'OD_ALSA_CTL' "$audio" || fail "expected od-alsactl-ro built with OD_READ_ONLY"
 		;;

@@ -122,7 +122,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap busybox shellcheck
+          sudo apt-get install -y --no-install-recommends bubblewrap busybox shellcheck gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - run: |
           set -e
           for f in tools/test-watchdog-handover.sh tools/make-ram-linux-fit.sh tools/ram-audio-init.sh; do
