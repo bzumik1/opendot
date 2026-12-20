@@ -1,0 +1,75 @@
+Subject: [PATCH] leds: multicolor: validate every intensity before updating
+
+Enforce the documented max_brightness limit before passing components
+to drivers such as lp50xx. Parse complete unsigned fields with overflow
+checking and retain base autodetection. Reject embedded NULs, partial
+arrays and extra data before touching LED state or scheduling work.
+
+---
+--- a/drivers/leds/led-class-multicolor.c
++++ b/drivers/leds/led-class-multicolor.c
+@@ -35,38 +35,44 @@
+ {
+ 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+ 	struct led_classdev_mc *mcled_cdev = lcdev_to_mccdev(led_cdev);
+-	int nrchars, offset = 0;
+-	int intensity_value[LED_COLOR_ID_MAX];
+-	int i;
++	char *input __free(kfree) = NULL;
++	unsigned int intensity_value[LED_COLOR_ID_MAX];
++	char *cursor, *field;
++	unsigned int i = 0;
+ 	ssize_t ret;
+ 
+-	mutex_lock(&led_cdev->led_access);
++	if (memchr(buf, '\0', size))
++		return -EINVAL;
+ 
+-	for (i = 0; i < mcled_cdev->num_colors; i++) {
+-		ret = sscanf(buf + offset, "%i%n",
+-			     &intensity_value[i], &nrchars);
+-		if (ret != 1) {
+-			ret = -EINVAL;
+-			goto err_out;
+-		}
+-		offset += nrchars;
++	input = kmemdup_nul(buf, size, GFP_KERNEL);
++	if (!input)
++		return -ENOMEM;
++
++	cursor = input;
++	while ((field = strsep(&cursor, " \t\n\r\f\v"))) {
++		if (!*field)
++			continue;
++		if (i >= mcled_cdev->num_colors)
++			return -EINVAL;
++		ret = kstrtouint(field, 0, &intensity_value[i]);
++		if (ret)
++			return ret;
++		if (intensity_value[i] > led_cdev->max_brightness)
++			return -ERANGE;
++		i++;
+ 	}
++	if (i != mcled_cdev->num_colors)
++		return -EINVAL;
+ 
+-	offset++;
+-	if (offset < size) {
+-		ret = -EINVAL;
+-		goto err_out;
+-	}
++	mutex_lock(&led_cdev->led_access);
+ 
+ 	for (i = 0; i < mcled_cdev->num_colors; i++)
+ 		mcled_cdev->subled_info[i].intensity = intensity_value[i];
+ 
+ 	if (!test_bit(LED_BLINK_SW, &led_cdev->work_flags))
+ 		led_set_brightness(led_cdev, led_cdev->brightness);
+-	ret = size;
+-err_out:
+ 	mutex_unlock(&led_cdev->led_access);
+-	return ret;
++	return size;
+ }
+ 
+ static ssize_t multi_intensity_show(struct device *dev,

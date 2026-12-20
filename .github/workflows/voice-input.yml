@@ -20,6 +20,8 @@ on:
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
       - "tools/amp-probe/**"
+      - "tools/led-probe/**"
+      - "buildroot/patches/linux/0013-leds-multicolor-*.patch"
       - "tools/od-alsactl.c"
       - "tools/ram-audio-init.sh"
       - "buildroot/patches/linux/0002-asoc-mt8519-*.patch"
@@ -242,7 +244,7 @@ jobs:
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
       - name: Check amplifier initialization and playback faults
         run: tools/amp-probe/run.sh target/linux.tar.xz
-      - name: Race amplifier monitoring with shutdown in Linux on ARM64
+      - name: Test amplifier shutdown races and multicolor LED writes on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh

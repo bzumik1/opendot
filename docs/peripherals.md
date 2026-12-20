@@ -79,13 +79,17 @@ The first matching row wins.
 - `auxadc_thermal` accepts −20 to 150 °C from a sensor and replaces anything else with −274 °C, but the read of `temp` still succeeds. `thermal::read` refuses values outside that range. The zone is the hottest of the six sensors, so a single bad sensor is not visible.
 - The LP50xx and IS31FL3246 writes run later in a work queue. A write to sysfs succeeds even when the I²C transfer fails; only the kernel log has the error.
 - `brightness` of the LP5036 is the value kept by the LED core, not a reading of the chip. For the IS31FL3246 it is read from the chip, and a failed read silently gives the old value.
-- `multi_intensity` is not checked against 255 by the kernel ([upstream.md](upstream.md)), so the library never offers a larger value.
+- Stock Linux 6.12.120 accepts negative and oversized `multi_intensity` values ([upstream.md](upstream.md)). OpenDot patch 0013 checks the complete whitespace-separated array against each LED's `max_brightness` before updating any component. This applies to every multicolor LED, including both ring variants. The library keeps its own 0–255 check. The register range gives no safe current ceiling.
 
 ## Tests
 
+The [ARM64 amplifier test](amp-probe.md) also runs `tools/led-probe/` in the same Linux guest. PID 1 writes to the actual multicolor sysfs files of two synthetic RGB devices with maxima 255 and 31. Each accepted array must read back correctly and call the driver once. Each refused write must leave both the old array and the callback count unchanged. The callback is synchronous and has no bus. This test cannot detect I²C failures or verify physical colours.
+
+On 2026-12-20 the guest passed 32 writes (five accepted and eleven refused per device). Stock 6.12.120 accepted `1 2 256` on the first device. The test also caught three deliberate changes to the patch in separate boots. A fixed limit of 255 let `1 2 32` through on the second device, removing the NUL check accepted a valid prefix followed by hidden data, and updating components during parsing changed the readback on refusal.
+
 `cargo test -p opendot-peripherals` uses synthetic sysfs trees and a synthetic evdev device: both chips, swapped devices, changes during a reading, I/O errors, lost events and a removed input. One test checks that `inventory` and `simulate` leave every file of the tree as it was.
 
-On 2026-12-19 all 43 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The four CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
+On 2026-12-20 all 56 tests passed on native x86-64 Linux and under QEMU user mode for both musl targets. The four CLI tests launch the target binary themselves. Set the Cargo runner in the environment so those child processes use it too, even on hosts without binfmt registration. Runner arguments are separated by whitespace.
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64 cargo test --locked -p opendot-peripherals --target aarch64-unknown-linux-musl

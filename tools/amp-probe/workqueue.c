@@ -3,7 +3,6 @@
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/init.h>
-#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
@@ -184,7 +183,6 @@ static int __init test_monitor(void)
 		exercise();
 	root_device_unregister(device);
 	pr_notice("AMP-PASS regcache=1 drift=1 io=1 stop=1 stale=1 detach=1\n");
-	kernel_power_off();
 	return 0;
 }
 
