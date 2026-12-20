@@ -8,6 +8,38 @@
 #include <unistd.h>
 #include <sound/asound.h>
 
+#ifdef OD_READ_ONLY
+static const char *const readable[] = {
+	"Digital Volume",
+	"Speaker Volume",
+	"Safe Mode Switch",
+	"Ramp Up Switch",
+	"Ramp Down Switch",
+	"O04 I40 Switch",
+	"O05 I41 Switch",
+};
+
+static const char *device(void)
+{
+	return "/dev/snd/controlC0";
+}
+
+static int usage(void)
+{
+	fprintf(stderr, "usage: od-alsactl-ro get NAME\n");
+	return 2;
+}
+
+static int is_readable(const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(readable) / sizeof(readable[0]); i++)
+		if (!strcmp(name, readable[i]))
+			return 1;
+	return 0;
+}
+#else
 static const char *device(void)
 {
 	const char *path = getenv("OD_ALSA_CTL");
@@ -20,10 +52,11 @@ static int usage(void)
 	fprintf(stderr, "usage: od-alsactl list | get NAME | put NAME VALUE\n");
 	return 2;
 }
+#endif
 
-static int open_ctl(void)
+static int open_ctl(int flags)
 {
-	int fd = open(device(), O_RDWR | O_CLOEXEC);
+	int fd = open(device(), flags | O_CLOEXEC);
 
 	if (fd < 0)
 		fprintf(stderr, "od-alsactl: %s: %s\n", device(), strerror(errno));
@@ -55,6 +88,7 @@ static int find(int fd, const char *name, struct snd_ctl_elem_info *info)
 	return 0;
 }
 
+#ifndef OD_READ_ONLY
 static int list(int fd)
 {
 	struct snd_ctl_elem_list elems;
@@ -83,6 +117,7 @@ static int list(int fd)
 	free(ids);
 	return 0;
 }
+#endif
 
 static int get(int fd, const char *name)
 {
@@ -106,6 +141,7 @@ static int get(int fd, const char *name)
 	return 0;
 }
 
+#ifndef OD_READ_ONLY
 static int put(int fd, const char *name, long n)
 {
 	struct snd_ctl_elem_info info;
@@ -138,7 +174,28 @@ static int parse(const char *arg, long *n)
 	}
 	return 0;
 }
+#endif
 
+#ifdef OD_READ_ONLY
+int main(int argc, char **argv)
+{
+	int fd, ret;
+
+	if (argc != 3 || strcmp(argv[1], "get"))
+		return usage();
+	if (!is_readable(argv[2])) {
+		fprintf(stderr, "od-alsactl-ro: not a Session A control: %s\n", argv[2]);
+		return 2;
+	}
+
+	fd = open_ctl(O_RDONLY);
+	if (fd < 0)
+		return 1;
+	ret = get(fd, argv[2]);
+	close(fd);
+	return ret;
+}
+#else
 int main(int argc, char **argv)
 {
 	long n = 0;
@@ -151,7 +208,7 @@ int main(int argc, char **argv)
 	if (argc == 4 && parse(argv[3], &n))
 		return 2;
 
-	fd = open_ctl();
+	fd = open_ctl(argc == 4 ? O_RDWR : O_RDONLY);
 	if (fd < 0)
 		return 1;
 	if (argc == 2)
@@ -163,3 +220,4 @@ int main(int argc, char **argv)
 	close(fd);
 	return ret;
 }
+#endif

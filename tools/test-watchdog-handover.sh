@@ -6,7 +6,7 @@ BOARD=$ROOT/buildroot/board/cannoli
 CHECK=$BOARD/stage1/check-watchdog.sh
 MAKE_FIT=${MAKE_FIT:-$ROOT/tools/make-ram-linux-fit.sh}
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
-PARTS=${*:-config ram supervisor}
+PARTS=${*:-config ram audio supervisor}
 FAILS=0
 TESTS=0
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/watchdog-handover-test.XXXXXX")
@@ -354,13 +354,111 @@ supervisor_tests() {
 	handover_tests
 }
 
+audio_tests() {
+	[ -d "$WORK/base" ] || base_tree
+	cc -static -O2 -Wall -Wextra -Werror -DOD_READ_ONLY "$ROOT/tools/od-alsactl.c" -o "$WORK/helper" || exit 1
+	ram_init "$WORK/audio" --audio-read-only "$WORK/helper"
+	cmp "$WORK/audio" "$ROOT/tools/ram-audio-init.sh" && ! grep -Eq 'keepalive|setsid|sh <' "$WORK/audio"
+	result $? "audio overlay has only the dedicated init protocol"
+	cc -static -O2 -Wall -Wextra -Werror "$ROOT/tools/od-alsactl.c" -o "$WORK/writable" || exit 1
+	for invalid in writable extras deadline; do
+		case "$invalid" in
+		writable) set -- --audio-read-only "$WORK/writable" ;;
+		extras) set -- --audio-read-only "$WORK/helper" --extra-bin "$WORK/helper:/bin/extra" ;;
+		deadline) set -- --deadman 900 --audio-read-only "$WORK/helper" ;;
+		esac
+		! PATH=$WORK/tools:$PATH sh "$MAKE_FIT" --image "$WORK/ram-Image" --dtb "$WORK/ram.dtb" \
+			--out "$WORK/bad-$invalid" "$@" > "$WORK/out" 2>&1
+		result $? "audio builder refuses $invalid"
+	done
+	mkdir -p "$BASE/proc/asound" "$BASE/proc/device-tree/sound" "$BASE/sys/class/mtd"
+	i=0
+	for name in brhgptlk_0 reserve_0 brhgptlk_1 reserve_1 brhgptlk_2 reserve_2 brhgptlk_3 ubi0; do
+		m="$BASE/sys/class/mtd/mtd$i"
+		mkdir "$m"
+		echo "$name" > "$m/name"
+		echo 0x0 > "$m/flags"
+		i=$((i + 1))
+	done
+	echo 3407872 > "$BASE/sys/class/mtd/mtd7/offset"
+	echo mt-snd-card > "$BASE/proc/asound/cards"
+	echo Linux > "$BASE/proc/version"
+	echo 'OpenDot limits verified on 2-0038, speaker playback disabled' > "$BASE/messages"
+	for prop in control-max amp-registers; do
+		echo fixture > "$BASE/proc/device-tree/sound/opendot,$prop"
+	done
+	cat > "$BASE/usr/sbin/od-alsactl-ro" <<'S'
+#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = get ] || exit 1
+echo "$2" >> /calls
+case $2 in
+'Digital Volume') max=67; value=0 ;;
+'Speaker Volume') max=1; value=0 ;;
+'Safe Mode Switch'|'Ramp Up Switch'|'Ramp Down Switch') max=1; value=1 ;;
+'O04 I40 Switch') max=1; value=0 ;;
+'O05 I41 Switch') max=1; value=1 ;;
+*) exit 1 ;;
+esac
+[ ! -e /bad ] || value=2
+echo "$2 min=0 max=$max values=$value"
+S
+	chmod +x "$BASE/usr/sbin/od-alsactl-ro"
+	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul; do
+		ram_tree "$WORK/audio"
+		: > "$T/log"
+		sed -i -e 's|busybox dmesg|cat /messages|' -e 's| < /dev/ttyGS0 > /dev/ttyGS0 2>\&1||' \
+			-e 's|^while :; do sleep 60; done|exit 0|' "$T/init"
+		m=$T/sys/class/mtd
+		expected=0
+		response=refused
+		request='REPORT\nREAD\n'
+		case $scenario in
+		ok) expected=7; response=complete ;;
+		writable) echo 0x400 > "$m/mtd7/flags" ;;
+		first) echo 0x400 > "$m/mtd0/flags" ;;
+		extra) mkdir "$m/mtd8"; echo 0x0 > "$m/mtd8/flags" ;;
+		missing) rm "$m/mtd2/flags" ;;
+		wrong) echo other > "$m/mtd7/name" ;;
+		offset) echo 0 > "$m/mtd7/offset" ;;
+		ubi) mkdir -p "$T/sys/class/ubi/ubi0" ;;
+		enabled) touch "$T/proc/device-tree/sound/opendot,playback-enabled" ;;
+		log) : > "$T/messages" ;;
+		card) echo Loopback > "$T/proc/asound/cards" ;;
+		feed) sed -i 's/^report() {$/report() { feeder=9999999/' "$T/init" ;;
+		bad) touch "$T/bad"; expected=1 ;;
+		truncated) request='REPORT\nREAD' ;;
+		nul) request='REPORT\nREAD\000' ;;
+		report) request='REPORT\n' ;;
+		command) request='REPORT\necho touched > /wrong\n' ;;
+		esac
+		: > "$T/calls"
+		printf '%b' "$request" | timeout 4 bwrap --unshare-all --die-with-parent --bind "$T" / \
+			--dev-bind /dev/null /dev/watchdog --dev-bind /dev/null /dev/null --dev-bind /dev/null /dev/ttyGS0 --clearenv /init > "$T/out" 2>&1 &&
+			grep -qx "RAM audio $response" "$T/out" && [ "$(wc -l < "$T/calls")" -eq "$expected" ] && [ ! -e "$T/wrong" ]
+		verdict $? "audio $scenario returns $response with $expected mixer reads"
+	done
+	for fault in missing full; do
+		ram_tree "$WORK/audio"
+		set --
+		if [ "$fault" = full ]; then
+			set -- --dev-bind /dev/full /dev/watchdog
+		fi
+		timeout 2 bwrap --unshare-all --die-with-parent --bind "$T" / "$@" \
+			--dev-bind /dev/null /dev/null --dev-bind /dev/null /dev/ttyGS0 --clearenv /init > "$T/out" 2>&1
+		[ "$?" = 124 ] && [ ! -e "$T/calls" ] && [ ! -f "$T/dev/ram-audio-fed" ] &&
+			{ [ "$fault" = missing ] || [ "$(cat "$T/proc/sysrq-trigger")" = b ]; }
+		result $? "audio watchdog $fault keeps PID 1 alive without mixer access"
+	done
+}
+
 for part in $PARTS; do
 	case "$part" in
 	config) config_tests ;;
 	ram) ram_tests ;;
+	audio) audio_tests ;;
 	supervisor) supervisor_tests ;;
 	*)
-		echo "usage: $0 [config] [ram] [supervisor]" >&2
+		echo "usage: $0 [config] [ram] [audio] [supervisor]" >&2
 		exit 2
 		;;
 	esac

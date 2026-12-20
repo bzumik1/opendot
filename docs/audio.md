@@ -74,7 +74,9 @@ This build omits the proposed `S45audio` startup script. No startup script shoul
 
 ### `tools/od-alsactl.c`
 
-A small static helper for the RAM check below, where neither `libasound` nor `amixer` exists: `od-alsactl list`, `get NAME` (prints `min`, `max`, `values`), `put NAME VALUE` (one `SNDRV_CTL_IOCTL_ELEM_WRITE`, no clamping; prints `accepted` or `rejected … <errno>`). It never opens a PCM. `OD_ALSA_CTL` changes the device (default `/dev/snd/controlC0`).
+The general static helper for later mixer tests, where neither `libasound` nor `amixer` exists: `od-alsactl list`, `get NAME` (prints `min`, `max`, `values`), `put NAME VALUE` (one `SNDRV_CTL_IOCTL_ELEM_WRITE`, no clamping; prints `accepted` or `rejected … <errno>`). It never opens a PCM. `OD_ALSA_CTL` changes the device (default `/dev/snd/controlC0`).
+
+The Session A build uses `-DOD_READ_ONLY`. Its only command is `get NAME` for the five limited controls and the two DL2 routes. It opens only `/dev/snd/controlC0` with `O_RDONLY`. It omits the write and list operations and ignores environment overrides.
 
 ### Tests
 
@@ -133,37 +135,41 @@ Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` unt
 
 **Not cleared for hardware.** These are proposed checks only. The previous RAM test image did not establish NAND write protection before shell access, watchdog handoff or silence during power transitions. A new review of the exact RAM image is still required.
 
-Two separate sessions, each after its own `reviewer` pass and Jakub's go in the executing thread. USB bench unit only, never `echo1`. Neither opens a PCM or writes NAND, and nothing either does outlives a power cut. **Session A** is a cold, silent start that only reads. **Session B** (writes to the mixer) is considered only after Session A's results are on the PR.
+Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no shell, accepts one report request and one read request and has no deadline override. The kernel still initializes the chip and programs the mixer during probe. Only the diagnostic helper is read-only. There is no PCM open. Session B requires a separate image and review before any operator mixer writes. Both sessions require Jakub's go and an independent review of the exact artifacts. USB bench unit only, never `echo1`.
+
+The watchdog feeder must open the character device and successfully write before the protocol starts. PID 1 checks that the feeder is alive before each mixer read. The separate 900 s timer stops feeding and requests a reset. Successful writes and a live process cannot establish timer expiry on the board. The NAND gate requires exactly eight MTD flag files, the expected partition names in order, every flag equal to `0x0`, the expected offset of `ubi0` on mtd7 and no attached ubi0. It also checks the disabled playback property is absent, the card is listed and the kernel reported successful verification. These conditions are checked before offering reads, after the operator request and after the last read.
+
+`sh tools/test-watchdog-handover.sh audio` extracts the init from a generated overlay using a stand-in for mkimage. It runs in bubblewrap with fake mounts, simulated control reads, shortened timers and pipes in place of serial I/O. It exercises NAND, watchdog, card, command framing and mixer failures. A separate local build using real mkimage produced two byte-identical FITs with SHA-256 `9a164956bc80fc3775eea0ef4f2b0da650e487d9d414ff38498564bf53c50b9b`. The extracted init and ARM64 helper matched the inputs. This is offline evidence only.
 
 ### Why RAM
 
 A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*`, `cache` or `uboot_*`. Shown on this unit: Phase 3 Bench Run 1 (`docs/mainline-uboot.md` section 3.9: four RAM U-Boot loads and four `fastboot boot` Linux boots, no NAND write, ended by a power cut at the plug) and the Phase 4b pre-write verification (section 3.11: a RAM Linux with tools added by `--extra-bin`); the later flasher sessions (Phase 5b, PR #20, PR #22) used the same RAM U-Boot path. Not shown: what a warm reset out of the RAM Linux (the deadman's sysrq `b`) does to Design A's next decision. Each session therefore ends with a power cut at the plug before the deadman can fire; the deadman is only the last resort.
 
-### Preconditions (both sessions)
+### Preconditions for Session A
 
 Any precondition not met means no session.
 1. **Artifacts with origin and SHA-256**, listed in a manifest kept outside the repository with the session's notes:
    - `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb` from the `opendot-cannoli` artifact of the `Image` workflow run for this PR's reviewed head commit (run id and commit in the manifest), checked against its `SHA256SUMS`; `check-sound-dtb.sh` passes on the DTB;
-   - `od-alsactl` built by `tools/test-audio.sh` from the same commit on arm64 Linux (static; compiler and its version in the manifest);
-   - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb --out audio-ram.itb --deadman 900 --extra-bin od-alsactl:/usr/sbin/od-alsactl` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
+   - `od-alsactl-ro` built by `tools/test-audio.sh` from the same commit on arm64 Linux (static; compiler and its version in the manifest);
+   - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb --out audio-ram.itb --audio-read-only od-alsactl-ro` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
    - the RAM U-Boot the later bench sessions used: the BL2 download image `uboot-phase4b-ram-bl2.img` (`c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a`) of `u-boot-phase3-ram-linux.bin` `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21` (PR #17), loaded by the Phase 1 USB loader as in those sessions.
-2. **Applets in the exact initramfs.** The stage-1 initramfs built into this `Image` links only `sh awk cat chmod dirname grep mkdir mount mv rm sleep sort umount usleep reboot switch_root`, so the checks call `busybox od` and `busybox dmesg`. Before the session, the initramfs is unpacked from this very `Image` (the zstd stream `28 b5 2f fd`) and its `bin/busybox`, run on arm64 Linux, must list `od` and `dmesg` (`busybox --list`) and must print `/proc/device-tree`-style bytes with `busybox od -An -tx1` and the kernel log with `busybox dmesg`. Without both, the DT and the whole log cannot be checked: **stop**.
+2. **Exact contents.** Extract the ramdisk and compare `init` and `usr/sbin/od-alsactl-ro` byte for byte with the reviewed inputs. Check the ELF architecture and static linkage. The builder checks identifying strings to catch accidental substitution of the writable helper. This cannot authenticate an executable. Check the built-in stage-1 BusyBox supports `dd`, `od -An -tx1`, `dmesg` and the applets called by the init. Verify that only the reviewed helper and init are in the overlay apart from directories.
 3. **The unit's state**, re-verified read-only beforehand over SSH to the NAND-booted OpenDot (reads need no lock): slot `a`, record seq 7, no trial, fail count 0 (the `/chosen` line of Phase 5a, section 3.13), and SHA-256 `0279cfc3…` for the FIT in both `boot_a` and `boot_b` (the FIT's length from its header, then that many bytes of `/dev/ubi0_7` and `/dev/ubi0_8`). These values come from the coordinator on 2026-12-19; any difference stops the session.
 4. **A person at the plug** for the whole session, with the smart plug or the plug itself in hand, and a clock: the session must end with the power cut no later than 10 minutes after `fastboot boot` (the deadman fires at 15).
 5. In the RAM U-Boot only `getvar` and `fastboot boot audio-ram.itb`: no `ab-dryrun`, `nand-probe`, `ubi-attach`, `nonrst-set`, `ab-chosen` or any other command that touches the NAND or `NONRST_REG2`.
 
 ### Session A: cold silent start, reads only
 
-The unit starts from a cold power-on (at least 10 s without power) into the USB loader. No command in this session writes to the mixer, to `/sys`, to `/dev/i2c-*` or to debugfs. On any unexpected result, stop and cut the power.
-1. **Whole log first.** `busybox dmesg > /tmp/dmesg.txt`, then send the whole file to the Mac and keep it with the notes. It must contain no line with `error`, `fail`, `timeout`, `nack` or `-EIO`/`-ETIMEDOUT`/`-ENXIO` from `i2c`, `mt65xx`, `max98396`, `mt8519-mendocino`, `mt8519-afe` or `cannoli-board-probe`, and no `Reset failed`. Any I2C error in the log: **stop**.
+The unit starts from a cold power-on (at least 10 s without power) into the USB loader. Use a serial terminal with LF line endings. Send each request once. Do not queue requests. On any unexpected result, stop and cut the power.
+1. **Whole log first.** Send `REPORT` followed by LF and save the entire response on the Mac. Require the final line `RAM audio awaiting READ`. It must contain no line with `error`, `fail`, `timeout`, `nack` or `-EIO`/`-ETIMEDOUT`/`-ENXIO` from `i2c`, `mt65xx`, `max98396`, `mt8519-mendocino`, `mt8519-afe` or `cannoli-board-probe`, and no `Reset failed`. Any I2C error in the log: **stop**.
 2. **Pair.** `cat /proc/version` equals the `Linux version` line of the manifest's `Image`. `busybox od -An -tx1` of `/proc/device-tree/sound/opendot,control-max` and `…/opendot,amp-registers` matches the DTS; `/proc/device-tree/sound/opendot,playback-enabled` does not exist.
 3. **Amplifier.** The saved log shows `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, the five lines `Digital Volume: 0, limit 67`, `Speaker Volume: 0, limit 1`, `Safe Mode Switch: 1, limit 1`, `Ramp Up Switch: 1, limit 1`, `Ramp Down Switch: 1, limit 1`, the three lines `amplifier register 0x21ff: 0x41`, `0x20af: …` (bit 0 clear), `0x210f: 0x0`, and `OpenDot limits verified on 2-0038, speaker playback disabled`. `cat /proc/asound/cards` lists `mt-snd-card`.
-4. **Reads.** Only after 1–3 pass: `od-alsactl get` for the five controls (`Digital Volume min=0 max=67 values=0`, `Speaker Volume min=0 max=1 values=0`, `values=1` for the three switches) and for `O04 I40 Switch` and `O05 I41 Switch` (record the values; item 8 above).
+4. **Reads.** Only after 1–3 pass, send `READ` followed by LF. Require all five controls (`Digital Volume min=0 max=67 values=0`, `Speaker Volume min=0 max=1 values=0`, `values=1` for the three switches) and for `O04 I40 Switch` and `O05 I41 Switch` (record both values) followed by `RAM audio complete`. A refusal, lost connection or missing line ends the session.
 5. **End.** Power cut at the plug, at least 10 s without power, then power on **without the USB loader running**, so the unit starts from NAND. The `/chosen` line must again read slot `a`, seq 7, no trial, fail count 0, and SSH must answer with the bench host key. Anything else stops further work and goes to Jakub.
 
 ### Session B: writes to the mixer (later)
 
-Only after Session A passed, its results are on the PR, and a new `reviewer` pass and go. Same preconditions and the same end as Session A.
+Only after Session A passed, its results are on the PR, and a new `reviewer` pass and go. The Session A image cannot run this procedure. A separate plan must cover the writable helper, the same safety checks and the same end as Session A.
 1. Session A's steps 1–4 again.
 2. `od-alsactl put 'Digital Volume' 68`, then `od-alsactl put 'Speaker Volume' 2`: each must print `rejected … Invalid argument` and exit 1. **If either is accepted, cut the power at once**: no further command, no corrective write. Then `get` both: `values=0`.
 3. `od-alsactl put 'O04 I40 Switch' 1` and `put 'O05 I41 Switch' 1`, then `get` both: `values=1`. No PCM is opened, so `Amp Enable` stays off.

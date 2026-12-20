@@ -10,7 +10,7 @@ FASTBOOT_BUF_SIZE=0x1000000
 BOOT_IMG_SLACK=0x2000
 
 usage() {
-	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb [--deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
+	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb [--audio-read-only OD_ALSACTL_RO | --deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
 	exit 2
 }
 
@@ -73,6 +73,7 @@ image=
 dtb=
 out=
 deadman=0
+audio=
 extras=
 guests=
 while [ $# -gt 0 ]; do
@@ -81,6 +82,13 @@ while [ $# -gt 0 ]; do
 	--image) image=$2 ;;
 	--dtb) dtb=$2 ;;
 	--out) out=$2 ;;
+	--audio-read-only)
+		[ -z "$audio" ] && [ -f "$2" ] && is_elf "$2" || fail "expected one read-only audio ELF"
+		audio=$2
+		stage1_elf_ok "$audio"
+		LC_ALL=C grep -aFq 'usage: od-alsactl-ro get NAME' "$audio" &&
+			! LC_ALL=C grep -aFq 'OD_ALSA_CTL' "$audio" || fail "expected od-alsactl-ro built with OD_READ_ONLY"
+		;;
 	--deadman)
 		case $2 in
 		'' | *[!0-9]* | 0?*) fail "--deadman needs a whole number of seconds: $2" ;;
@@ -150,6 +158,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM
 
+if [ -n "$audio" ]; then
+	[ -z "$extras" ] && [ "$deadman" = 0 ] || fail "audio diagnostics have a fixed 900 s deadline and helper"
+	extras="/usr/sbin/od-alsactl-ro:$audio
+"
+	cp "$(dirname "$0")/ram-audio-init.sh" "$tmp/init"
+else
 cat >"$tmp/init" <<'EOF'
 #!/bin/sh
 export PATH=/usr/sbin:/sbin:/bin
@@ -222,6 +236,8 @@ while :; do
 	sleep 1
 done
 EOF
+
+fi
 
 pad() {
 	n=$(((4 - $1 % 4) % 4))

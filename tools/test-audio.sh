@@ -105,6 +105,61 @@ if [ -x "$out/od-alsactl" ]; then
 	tool_case no-device 1 env OD_ALSA_CTL="$out/missing" "$out/od-alsactl" get 'Digital Volume'
 	tool_case not-a-control-device 1 env OD_ALSA_CTL=/dev/null "$out/od-alsactl" get 'Digital Volume'
 	tool_case long-name 1 env OD_ALSA_CTL=/dev/null "$out/od-alsactl" get "$(printf '%0100d' 0)"
+	tool_case get-opens-read-only 1 env OD_ALSA_CTL="$out" "$out/od-alsactl" get 'Digital Volume'
+	tool_case list-opens-read-only 1 env OD_ALSA_CTL="$out" "$out/od-alsactl" list
+	tool_case put-opens-read-write 1 env OD_ALSA_CTL="$out" "$out/od-alsactl" put 'Digital Volume' 0
+	if ! grep -q 'Is a directory' "$out/get-opens-read-only.out" &&
+	   ! grep -q 'Is a directory' "$out/list-opens-read-only.out" &&
+	   grep -q "$out: Is a directory" "$out/put-opens-read-write.out"; then
+		ok "od-alsactl opens get and list O_RDONLY, put O_RDWR"
+	else
+		bad "od-alsactl open modes: $(cat "$out/get-opens-read-only.out" "$out/list-opens-read-only.out" "$out/put-opens-read-write.out")"
+	fi
+fi
+
+if "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY -o "$out/od-alsactl-ro" "$repo/tools/od-alsactl.c"; then
+	ok "od-alsactl-ro builds static with -Werror"
+else
+	bad "od-alsactl-ro does not build"
+fi
+
+grep -v '^#include' "$repo/tools/od-alsactl.c" | "$cc" -E -P -DOD_READ_ONLY -x c - > "$out/od-alsactl-ro.i"
+ro_forbidden=$(grep -o -E 'SNDRV_CTL_IOCTL_ELEM_(WRITE|LIST)|O_RDWR|O_WRONLY|getenv|OD_ALSA_CTL' "$out/od-alsactl-ro.i" | sort -u | tr '\n' ' ')
+if [ -z "$ro_forbidden" ] &&
+   [ "$(grep -c 'O_RDONLY' "$out/od-alsactl-ro.i")" -eq 1 ] &&
+   grep -q '"/dev/snd/controlC0"' "$out/od-alsactl-ro.i"; then
+	ok "od-alsactl-ro source has no write, list or device override"
+else
+	bad "od-alsactl-ro source: ${ro_forbidden:-wrong open flags or device}"
+fi
+
+ro_names=$(sed -n '/^static const char \*const readable\[\] = {$/,/^};$/p' "$out/od-alsactl-ro.i" | grep -o '"[^"]*"' | tr '\n' '|')
+if [ "$ro_names" = '"Digital Volume"|"Speaker Volume"|"Safe Mode Switch"|"Ramp Up Switch"|"Ramp Down Switch"|"O04 I40 Switch"|"O05 I41 Switch"|' ]; then
+	ok "od-alsactl-ro reads only the seven Session A controls"
+else
+	bad "od-alsactl-ro controls: $ro_names"
+fi
+
+if [ -x "$out/od-alsactl-ro" ]; then
+	if grep -q -a -F -e OD_ALSA_CTL -e '%s accepted %ld' -e '%s rejected %ld' "$out/od-alsactl" &&
+	   ! grep -q -a -F -e OD_ALSA_CTL -e '%s accepted %ld' -e '%s rejected %ld' "$out/od-alsactl-ro" &&
+	   grep -q -a /dev/snd/controlC0 "$out/od-alsactl-ro"; then
+		ok "od-alsactl-ro binary has the fixed device and no put or override strings"
+	else
+		bad "od-alsactl-ro binary strings"
+	fi
+	tool_case ro-usage 2 "$out/od-alsactl-ro"
+	tool_case ro-put 2 env OD_ALSA_CTL="$out" "$out/od-alsactl-ro" put 'Digital Volume' 0
+	tool_case ro-list 2 env OD_ALSA_CTL="$out" "$out/od-alsactl-ro" list
+	tool_case ro-get-extra-arg 2 env OD_ALSA_CTL="$out" "$out/od-alsactl-ro" get 'Digital Volume' 0
+	tool_case ro-other-control 2 env OD_ALSA_CTL="$out" "$out/od-alsactl-ro" get 'Amp Enable'
+	tool_case ro-long-name 2 env OD_ALSA_CTL="$out" "$out/od-alsactl-ro" get "$(printf '%0100d' 0)"
+	if grep -q 'not a Session A control: Amp Enable' "$out/ro-other-control.out" &&
+	   ! grep -q -e "$out" -e controlC0 "$out"/ro-*.out; then
+		ok "od-alsactl-ro refuses before opening any device"
+	else
+		bad "od-alsactl-ro refusals: $(cat "$out"/ro-*.out)"
+	fi
 fi
 
 echo "$pass passed, $failed failed"
