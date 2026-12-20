@@ -67,7 +67,6 @@ shift
 
 overlay=
 if [ "$source" = loss ]; then
-	network=none
 	scratch=$(mktemp -d "$PWD/target/ha-loss.XXXXXXXX")
 	trap 'rm -rf "$scratch"' EXIT
 	trap 'exit 130' INT TERM
@@ -81,17 +80,11 @@ if [ "$source" = loss ]; then
 	    echo "241dc1d4a47cc1c457088dfcaedf39453ed7b61923b0ca8448d6ccc81e209f65  patched.py" | sha256sum -c -
 	)
 	overlay="type=bind,src=$scratch/patched.py,dst=$module,readonly"
-elif [ "$check" = ha-core-output-check.py ] || [ "$source" = reconnect ] || [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ] || [ "$check" = ha-core-wake-check.py ] || [ "$check" = ha-core-check.py ] || [ "$check" = ha-core-announce-check.py ] || [ "$check" = ha-core-answer-check.py ]; then
-	network=none
-else
-	network=opendot-ha-check-$$
-	docker network create --internal "$network" >/dev/null
-	trap 'docker network rm "$network" >/dev/null' EXIT
 fi
 trap 'exit 130' INT TERM
 
 nice -n 10 docker run --rm --init --pull "${HA_PULL:-missing}" ${HA_CPUS:+--cpus "$HA_CPUS"} \
-	${overlay:+--mount "$overlay"} --network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	${overlay:+--mount "$overlay"} --network none --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \

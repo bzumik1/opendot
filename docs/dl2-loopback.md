@@ -14,7 +14,7 @@ A separate one-second six-channel `micprobe synth --scenario double-talk` fixtur
 
 ## Assist and DL2
 
-The integrated sources at `019c2b4` combine `6b25839` and `9f46af1`. Build the static x86_64 agent with `announce,simulated-voice-input`. Run [the announcement checks](announcements.md) with the pinned Home Assistant Core 2026.12.2 container on an internal network. Only synthetic requests, credentials and TTS were used. The four modes of `tools/ha-core-check.sh AGENT MODE` produced these results.
+The integrated sources at `019c2b4` combine `6b25839` and `9f46af1`. Build the static x86_64 agent with `announce,simulated-voice-input`. Run [the announcement checks](announcements.md) with the pinned Home Assistant Core 2026.12.2 container, which the script starts with `--network none`. The results below were recorded earlier on an internal network. Only synthetic requests, credentials and TTS were used. The four modes of `tools/ha-core-check.sh AGENT MODE` produced these results.
 
 | Mode | Checks | Scope |
 | --- | ---: | --- |
