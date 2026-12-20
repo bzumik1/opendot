@@ -1,21 +1,32 @@
 #!/bin/sh
 set -eu
 . "$(dirname "$0")/net-out.sh"
-[ "$#" -eq 2 ] || { echo "usage: $0 BUILDROOT_TARGET AGENT" >&2; exit 2; }
-target=$(realpath "$1")
+if [ "$#" -eq 3 ] && [ "$1" = --static-busybox ]; then
+    shift
+    busybox=$(realpath "$1")
+    target=
+elif [ "$#" -eq 2 ]; then
+    target=$(realpath "$1")
+    busybox=$target/bin/busybox
+else
+    echo "usage: $0 BUILDROOT_TARGET AGENT | --static-busybox BUSYBOX AGENT" >&2
+    exit 2
+fi
 agent=$(realpath "$2")
 root=$work/root-health
 mkdir -p "$work"
 mkdir "$root"
 mkdir -p "$root/bin" "$root/dev" "$root/etc/opendot" "$root/etc/init.d" "$root/lib" \
     "$root/proc" "$root/run" "$root/sbin" "$root/sys" "$root/tmp" "$root/usr/bin" "$root/usr/sbin"
-install -m 755 "$target/bin/busybox" "$root/bin/"
+install -m 755 "$busybox" "$root/bin/busybox"
 for cmd in awk base64 cat chmod cp cut dd grep head ln ls mkdir mount mv rm seq sh sleep tail touch tr; do
     ln -s busybox "$root/bin/$cmd"
 done
 ln -s ../bin/busybox "$root/sbin/poweroff"
-install -m 755 "$target/lib/libc.so" "$target/lib/libgcc_s.so.1" "$root/lib/"
-ln -s libc.so "$root/lib/ld-musl-aarch64.so.1"
+if [ -n "$target" ]; then
+    install -m 755 "$target/lib/libc.so" "$target/lib/libgcc_s.so.1" "$root/lib/"
+    ln -s libc.so "$root/lib/ld-musl-aarch64.so.1"
+fi
 overlay=$repo/buildroot/board/cannoli/rootfs-overlay
 install -m 755 "$overlay/etc/init.d/S99opendot-boot" "$root/etc/init.d/"
 install -m 755 "$overlay/usr/sbin/opendot-agent-supervise" "$root/usr/sbin/"

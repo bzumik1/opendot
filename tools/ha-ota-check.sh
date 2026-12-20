@@ -1,8 +1,12 @@
 #!/bin/sh
 set -eu
 
-image=sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
+image=ghcr.io/home-assistant/home-assistant@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
 
+if [ "$#" -eq 1 ] && [ "$1" = --print-image ]; then
+    echo "$image"
+    exit 0
+fi
 mode=${4:-all}
 if [ $# -lt 3 ] || [ $# -gt 6 ] || [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; then
 	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR [checks|fallback|unclear|outages|rounds|all]" >&2
@@ -22,9 +26,9 @@ else
 fi
 repo=$(dirname "$(dirname "$(realpath "$0")")")
 
-if [ "$(docker image inspect --format '{{.Id}}' "$image")" != "$image" ]; then
-	echo "the Home Assistant 2026.12.2 image is not here under its verified ID" >&2
-	exit 1
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    image=${image#*@}
+    [ "$(docker image inspect --format '{{.Id}}' "$image")" = "$image" ] || exit 1
 fi
 
 exec nice -n 19 docker run --rm --init --pull=never \

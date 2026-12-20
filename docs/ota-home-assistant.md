@@ -301,9 +301,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Test with Home Assistant Core 2026.12.2. The three binaries must be static, because they run inside the Home Assistant image. The image is taken only from the local store, by the ID written in the script, and the container has no network, no capabilities and a read-only root:
+Test with Home Assistant Core 2026.12.2. The three binaries must be static, because they run inside the Home Assistant image. Fetch the pinned image once. The test runner then uses only the local store, with networking disabled, no capabilities and a read-only root.
 
 ```
+docker pull "$(tools/ha-ota-check.sh --print-image)"
 RUSTFLAGS=-Ctarget-feature=+crt-static cargo build --locked --release \
   --target x86_64-unknown-linux-gnu -p opendot-ota-controller -p opendot-ota-sim
 bin=$PWD/target/x86_64-unknown-linux-gnu/release
@@ -413,4 +414,4 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 - **Home Assistant killed while it sends.** A request cut off in those seconds leaves no report. The controller still has it if it arrived, and the entity shows the job.
 - **Targets.** Home Assistant leaves update entities out of a device or area target, available or not, so such an install does nothing and is not reported. An entity, a label or `all` works.
 - **Language.** The texts are only in English.
-- **CI** runs the Rust tests but not the Home Assistant test, which needs the image.
+- **CI** runs the Rust tests. The separate [OTA lab workflow](ota-rounds.md#automated-coverage) uses isolated Home Assistant Core with simulated data. Production enrollment, physical slot writes and rollback on a board remain untested by these jobs.

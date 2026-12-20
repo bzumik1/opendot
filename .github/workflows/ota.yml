@@ -1,0 +1,101 @@
+name: OTA lab
+on:
+  workflow_dispatch:
+  push:
+    paths: &paths
+      - "agent/**"
+      - "bootctl/**"
+      - "tools/agent-health-guest.sh"
+      - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
+      - "buildroot/board/cannoli/rootfs-overlay/etc/init.d/S99opendot-boot"
+      - "bootctl-ubi/**"
+      - "bootloader/u-boot/src/board/opendot/cannoli/**"
+      - "buildroot/patches/linux/linux.hash"
+      - "buildroot/board/cannoli/stage1/opendot-watchdogd.c"
+      - "ota/**"
+      - "ota-sim/**"
+      - "custom_components/opendot_ota/**"
+      - "tools/ha-ota-check.*"
+      - "tools/compare-ota-rounds.py"
+      - "tools/*ota-sim-supervisor*"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/ota.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [all, real, real-rounds]
+    name: ${{ matrix.mode == 'all' && 'Home Assistant and two simulators' || matrix.mode == 'real' && 'Full-size simulated transfer failures' || 'Home Assistant and ARM64 synthetic NAND' }}
+    env:
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned Home Assistant image
+        run: docker pull "$(sh tools/ha-ota-check.sh --print-image)"
+      - name: Build static simulator, controller and supervisor
+        run: |
+          RUSTFLAGS=-Ctarget-feature=+crt-static cargo build --locked --release --target x86_64-unknown-linux-gnu -p opendot-ota-controller -p opendot-ota-sim
+          bin=$PWD/target/x86_64-unknown-linux-gnu/release
+          tools/build-ota-sim-supervisor.sh "$bin/ota-sim-supervisor" -static
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Generate signed lists and synthetic payloads at the two image sizes
+        if: matrix.mode != 'all'
+        run: cargo run --locked -p opendot-ota-sim --example ci_pairs -- target/ci-fixture
+      - name: Run isolated Home Assistant Core
+        shell: bash
+        run: |
+          set -o pipefail
+          args=()
+          if [[ $MODE != all ]]; then
+            args=(target/ci-fixture/approvals target/ci-fixture/package)
+          fi
+          tools/ha-ota-check.sh "$BIN/opendot-ota-controller" "$BIN/opendot-ota-sim" "$BIN/ota-sim-supervisor" "$MODE" "${args[@]}" 2>&1 | tee target/home-assistant.log
+      - name: Prepare the loopback-only kernel and ARM64 toolchain
+        if: matrix.mode == 'real-rounds'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
+          rustup target add aarch64-unknown-linux-musl
+          cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
+          cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
+          docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+          sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
+          LAB_KERNEL_TREE=$PWD/out/ubi-lab-net/linux LAB_KERNEL_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/build-kernel-net.sh
+      - name: Run the updater on Linux UBI and compare all 75 trials
+        if: matrix.mode == 'real-rounds'
+        run: |
+          sh bootctl-ubi/lab/extract-transfer.sh . --head
+          cp -R target/ci-fixture/pairs out/ubi-lab/pairs
+          sh bootctl-ubi/lab/build-pair-guest.sh
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id)
+          export LAB_QEMU_IMAGE LAB_TIMEOUT=1500
+          LAB_LOG=base.log sh bootctl-ubi/lab/run-net.sh watch,compare,bounds,errors,kill,real
+          LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh active,lease,points
+          LAB_LOG=rounds.log sh bootctl-ubi/lab/run-net.sh rounds
+          work=out/ubi-lab-net
+          grep -E '^LAB .* ok ' "$work/base.log" "$work/points.log" "$work/rounds.log"
+          python3 -I tools/compare-ota-rounds.py target/ci-fixture/approvals/second "$work/root-pair/inputs" target/home-assistant.log "$work/rounds.log"
+
+      - name: Check agent health, interrupted commits and manual recovery under ARM64
+        if: matrix.mode == 'real-rounds'
+        run: |
+          busybox=busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+          docker pull --platform=linux/arm64 "$busybox"
+          id=$(docker create --pull=never --platform=linux/arm64 --network=none "$busybox")
+          trap 'docker rm "$id" >/dev/null' EXIT
+          docker cp "$id:/bin/busybox" target/busybox
+          cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent
+          sh bootctl-ubi/lab/build-health-guest.sh --static-busybox target/busybox target/aarch64-unknown-linux-musl/release/opendot-agent
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_ROOT=root-health LAB_LOG=health.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health

@@ -2,6 +2,20 @@
 
 Code at `bee1e71` exercises the same two releases through two paths. The Home Assistant integration drives a controller and a separate simulated device backed by regular files. An ARM64 QEMU guest drives the transfer and boot control code against Linux UBI on a synthetic NAND. Home Assistant does not control that guest. Neither path boots the transferred kernel or runs on an Echo. Physical updates, power cuts and cold boots in these experiments are all zero.
 
+## Automated coverage
+
+[OTA lab](../.github/workflows/ota.yml) defines three jobs on GitHub-hosted Linux runners for relevant pushes and pull requests. It also supports manual dispatch. The jobs fetch public dependencies before starting the isolated tests. No runner needs an Echo, access to a household network or a production signing key.
+
+| Mode | Checks |
+| --- | --- |
+| `all` | Home Assistant Core with two simulated devices, late fallback, shared blocking, trial failures, outages, service restarts and repeated updates |
+| `real` | Full-size transfers through Home Assistant, damaged running files, signed approval changes, process kills, damaged transfers and lost confirmations |
+| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, interrupted commits and manual recovery. |
+
+The mode names predate CI. **Both full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
+
+The ARM64 job verifies the Linux archive against the Buildroot hash and adds the lab NAND driver to a fresh source tree. It builds the loopback kernel with the network disabled and runs QEMU with no external interfaces. The health guest uses a static ARM64 BusyBox from a digest-pinned container instead of the Buildroot userspace. The test scripts, supervisor, default agent and U-Boot selection code come from the checkout. The workflow never publishes an image or deploys to a device.
+
 ## Inputs
 
 The two incremental Buildroot outputs came from `0f82422`. Version numbers are lab labels. Version 1.0 uses the default agent, 1.1 uses HTTPS. The first run signed both FITs with one temporary RSA key. Each FIT was 11295818 bytes. All 15 configurations of each verified during approval. A separate disposable Ed25519 key signed the lists for the file-backed device. The guest uses its own test trust fixtures with the same four payloads. Its input list contains lengths and hashes only.
