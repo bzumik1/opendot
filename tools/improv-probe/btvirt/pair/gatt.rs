@@ -729,6 +729,35 @@ fn route() {
     assert!(default_route(), "default route missing");
 }
 
+fn final_mismatch(got: &[Vec<u8>]) -> Option<String> {
+    let expected = [
+        notification(STATE, &[PROVISIONED]),
+        notification(RESULT, &[1, 0, 1]),
+    ];
+    if got == expected {
+        return None;
+    }
+    let state = got.iter().filter(|pdu| **pdu == expected[0]).count();
+    let result = got.iter().filter(|pdu| **pdu == expected[1]).count();
+    let ordered = matches!(
+        (
+            got.iter().position(|pdu| *pdu == expected[0]),
+            got.iter().position(|pdu| *pdu == expected[1]),
+        ),
+        (Some(first), Some(second)) if first < second
+    );
+    let first = got
+        .iter()
+        .zip(&expected)
+        .take_while(|(pdu, wanted)| pdu == wanted)
+        .count();
+    Some(format!(
+        "final notifications: total={} state={state} result={result} other={} ordered={ordered} first_mismatch={first}",
+        got.len(),
+        got.len() - state - result,
+    ))
+}
+
 fn provision<T: Trial>(rig: &mut Rig<'_, T>, supplicant: &Supplicant) {
     rig.exchange(
         "command",
@@ -764,14 +793,9 @@ fn provision<T: Trial>(rig: &mut Rig<'_, T>, supplicant: &Supplicant) {
         assert!(Instant::now() < deadline, "peer connection stayed open");
         sleep(TICK);
     }
-    assert_eq!(
-        got,
-        [
-            notification(STATE, &[PROVISIONED]),
-            notification(RESULT, &[1, 0, 1]),
-        ],
-        "final notifications"
-    );
+    if let Some(report) = final_mismatch(&got) {
+        panic!("{report}");
+    }
     assert_eq!(rig.counts.started.get(), 1);
     assert_eq!(rig.counts.persisted.get(), 1, "persistence count");
     assert_eq!(rig.counts.saved.get(), 1, "store saves");
@@ -832,4 +856,124 @@ pub(super) fn run(
     silence(monitor, peer);
     assert_eq!(descriptors(), base);
     "IMPROV-GATT services=3 characteristics=5 read=1 subscribed=3 refused=1 authorized=1 provisioning=1 persisted=1 result=1 closed=1 restored=1 leaked=0"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Vec<u8> {
+        notification(STATE, &[PROVISIONED])
+    }
+
+    fn result() -> Vec<u8> {
+        notification(RESULT, &[1, 0, 1])
+    }
+
+    #[test]
+    fn exact_pair_passes() {
+        assert_eq!(final_mismatch(&[state(), result()]), None);
+    }
+
+    #[test]
+    fn mismatches_report_only_counts() {
+        let wrong_state = notification(STATE, &[PROVISIONED + 1]);
+        let wrong_result = notification(RESULT, &[1, 0, 2]);
+        let wrong_handle = notification(NAME, &[PROVISIONED]);
+        let longer = notification(RESULT, &[1, 0, 1, 0]);
+        let cases = [
+            (
+                "absent",
+                vec![],
+                "final notifications: total=0 state=0 result=0 other=0 ordered=false first_mismatch=0",
+            ),
+            (
+                "single state",
+                vec![state()],
+                "final notifications: total=1 state=1 result=0 other=0 ordered=false first_mismatch=1",
+            ),
+            (
+                "single result",
+                vec![result()],
+                "final notifications: total=1 state=0 result=1 other=0 ordered=false first_mismatch=0",
+            ),
+            (
+                "duplicate state",
+                vec![state(), state()],
+                "final notifications: total=2 state=2 result=0 other=0 ordered=false first_mismatch=1",
+            ),
+            (
+                "duplicate result",
+                vec![result(), result()],
+                "final notifications: total=2 state=0 result=2 other=0 ordered=false first_mismatch=0",
+            ),
+            (
+                "duplicate pair",
+                vec![state(), state(), result(), result()],
+                "final notifications: total=4 state=2 result=2 other=0 ordered=true first_mismatch=1",
+            ),
+            (
+                "reversed",
+                vec![result(), state()],
+                "final notifications: total=2 state=1 result=1 other=0 ordered=false first_mismatch=0",
+            ),
+            (
+                "same length wrong state",
+                vec![wrong_state.clone(), result()],
+                "final notifications: total=2 state=0 result=1 other=1 ordered=false first_mismatch=0",
+            ),
+            (
+                "same length wrong result",
+                vec![state(), wrong_result.clone()],
+                "final notifications: total=2 state=1 result=0 other=1 ordered=false first_mismatch=1",
+            ),
+            (
+                "same length wrong handle",
+                vec![wrong_handle, result()],
+                "final notifications: total=2 state=0 result=1 other=1 ordered=false first_mismatch=0",
+            ),
+            (
+                "both wrong",
+                vec![wrong_state, wrong_result],
+                "final notifications: total=2 state=0 result=0 other=2 ordered=false first_mismatch=0",
+            ),
+            (
+                "extra after pair",
+                vec![state(), result(), longer],
+                "final notifications: total=3 state=1 result=1 other=1 ordered=true first_mismatch=2",
+            ),
+            (
+                "extra before pair",
+                vec![notification(ERROR, &[0]), state(), result()],
+                "final notifications: total=3 state=1 result=1 other=1 ordered=true first_mismatch=0",
+            ),
+            (
+                "repeated pair",
+                vec![state(), result(), state()],
+                "final notifications: total=3 state=2 result=1 other=0 ordered=true first_mismatch=2",
+            ),
+        ];
+        for (name, got, report) in cases {
+            assert_eq!(final_mismatch(&got).as_deref(), Some(report), "{name}");
+        }
+    }
+
+    #[test]
+    fn report_does_not_depend_on_payload() {
+        let first = final_mismatch(&[
+            notification(STATE, &[0x11]),
+            notification(RESULT, &[0x22, 0x33, 0x44]),
+        ]);
+        let second = final_mismatch(&[
+            notification(STATE, &[0xee]),
+            notification(RESULT, &[0xdd, 0xcc, 0xbb]),
+        ]);
+        assert_eq!(first, second);
+        assert_eq!(
+            first.as_deref(),
+            Some(
+                "final notifications: total=2 state=0 result=0 other=2 ordered=false first_mismatch=0"
+            )
+        );
+    }
 }

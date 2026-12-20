@@ -84,6 +84,17 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Test the Improv GATT probe helpers
+        shell: bash
+        run: |
+          cargo build --locked -p opendot-peripherals --features improv-store --lib
+          mapfile -t deps < <(find target/debug -name '*.rlib' -printf '-Ldependency=%h\n' | sort -u)
+          rustc --edition 2024 --test -D warnings "${deps[@]}" --extern opendot_peripherals=target/debug/libopendot_peripherals.rlib tools/improv-probe/listen.rs -o "$RUNNER_TEMP/improv-probe-test"
+          "$RUNNER_TEMP/improv-probe-test" btvirt::pair::gatt::tests:: | tee "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::exact_pair_passes ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::mismatches_report_only_counts ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::report_does_not_depend_on_payload ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$RUNNER_TEMP/improv-probe-test.log"
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends espeak-ng flite sox
