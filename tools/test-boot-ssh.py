@@ -86,6 +86,9 @@ def answer_query(state):
         launches.write(b"x")
     settings = json.loads((state / "settings").read_text())
     mode = (state / "mode").read_text()
+    if mode == "core":
+        turn = (state / "launches").stat().st_size
+        mode = {3: "replay", 5: "foreign"}.get(turn, "good")
     check(os.environ.get("SSH_ORIGINAL_COMMAND") == COMMAND + settings["pin"], "the remote command differs")
     check("SSH_TTY" not in os.environ and not os.isatty(0), "the remote command has a terminal")
     query = sys.stdin.buffer.read()
@@ -296,7 +299,7 @@ def wait_ready(controller):
     check(received == b"ready\n", "the controller did not report ready")
 
 
-def exercise(controller_path, root, cleanup, failures):
+def exercise(controller_path, root, cleanup, scenario):
     keygen, openssl = program("ssh-keygen"), program("openssl")
     check(os.access("/usr/bin/ssh", os.X_OK), "/usr/bin/ssh is not installed")
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -335,10 +338,20 @@ def exercise(controller_path, root, cleanup, failures):
     check(path.stat().st_mode & 0o777 == 0o600, "the local socket is open to others")
     bench.refused("an unknown request is refused without a launch", b"install\n", MALFORMED)
     check("Connection from" not in server.text(), "the controller connected before a request")
-    bench.sample("good", "a signed observation is delivered")
-    bench.sample("good", "a second observation uses a new challenge")
+    if scenario == "core":
+        (state / "mode").write_text("core")
+        binary = Path(controller_path).parent
+        subprocess.run([Path(__file__).with_name("ha-ota-check.sh"), controller_path,
+                        binary / "opendot-ota-sim", binary / "ota-sim-supervisor", "boot-ssh", path, pin],
+                       check=True, timeout=100)
+        check(lines(state / "served") == ["good", "good", "replay", "good", "foreign", "good"],
+              "Core did not request exactly six observations")
+        bench.healthy("Core")
+    else:
+        bench.sample("good", "a signed observation is delivered")
+        bench.sample("good", "a second observation uses a new challenge")
 
-    if failures:
+    if scenario == "replies":
         for mode in BAD_REPLIES:
             bench.sample(mode, f"a bad reply is refused ({mode})")
         bench.sample("good", "observations recover after bad replies")
@@ -346,7 +359,7 @@ def exercise(controller_path, root, cleanup, failures):
         for _ in range(2):
             bench.sample("good", "observations within the limit succeed")
         bench.refused("a seventeenth attempt is refused")
-    else:
+    elif scenario == "outages":
         server.stop()
         bench.refused("a stopped server makes the observation unavailable")
 
@@ -391,16 +404,16 @@ def exercise(controller_path, root, cleanup, failures):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--peer":
         return peer(Path(sys.argv[2]))
-    if len(sys.argv) != 2:
-        print("usage: python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER", file=sys.stderr)
+    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--core"):
+        print("usage: python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER [--core]", file=sys.stderr)
         return 2
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        for failures in (True, False):
+        for scenario in (("core",) if len(sys.argv) == 3 else ("replies", "outages")):
             with tempfile.TemporaryDirectory(prefix="boot-ssh-") as name, contextlib.ExitStack() as cleanup:
-                exercise(os.path.abspath(sys.argv[1]), Path(name), cleanup, failures)
-    except (Failure, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                exercise(os.path.abspath(sys.argv[1]), Path(name), cleanup, scenario)
+    except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         text = str(error) if isinstance(error, Failure) else type(error).__name__
         print(f"FAILED: {text}", file=sys.stderr)
         return 1

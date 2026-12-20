@@ -11,6 +11,7 @@ mode=${4:-all}
 if [ $# -lt 3 ] || [ $# -gt 6 ] || [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; then
 	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR [boot|checks|fallback|unclear|outages|rounds|all]" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR real|real-rounds APPROVALS_DIR TEST_PACKAGE_DIR" >&2
+	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR boot-ssh SOCKET PUBLIC_KEY_HEX" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR nand|ubi-update RELAY_VOLUME" >&2
 	exit 2
 fi
@@ -22,6 +23,12 @@ if [ "$mode" = real ] || [ "$mode" = real-rounds ]; then
 	refused=$(realpath "${6:?the directory made by make-ota-test-package.sh}")/refused
 	set -- --mount "type=bind,src=$approvals,dst=/approvals,readonly" \
 		--mount "type=bind,src=$refused,dst=/refused,readonly"
+elif [ "$mode" = boot-ssh ]; then
+    [ "$#" -eq 6 ] && [ -S "$5" ] && [ "${#6}" -eq 64 ] || exit 2
+    case "$6" in *[!0-9a-f]*) exit 2 ;; esac
+    uid=$(id -u)
+    if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then uid=0; fi
+    set -- --user "$uid" --mount "type=bind,src=$5,dst=/bench.sock,readonly" --env "BOOT_PIN=$6"
 elif [ "$mode" = nand ] || [ "$mode" = ubi-update ]; then
     [ "$#" -eq 5 ] || exit 2
     case "$5" in ''|*[!0-9a-f]*) exit 2 ;; esac

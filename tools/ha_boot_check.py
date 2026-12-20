@@ -205,3 +205,32 @@ async def exercise(home, check, config):
         listener.close()
         await listener.wait_closed()
         await home.stop()
+
+
+async def exercise_ssh(home, check, config):
+    await asyncio.to_thread(prepare, config)
+    await asyncio.to_thread((config / "opendot_boot" / "bench.sock").symlink_to, "/bench.sock")
+    try:
+        await home.start()
+        hass = home.hass
+        flow = hass.config_entries.flow
+        form = await flow.async_init("opendot_boot", context={"source": "user"})
+        result = await flow.async_configure(form["flow_id"], {"name": "bench", "public_key": os.environ["BOOT_PIN"]})
+        check(result["type"] == "create_entry", "Core accepted a signed observation over SSH")
+        await hass.async_block_till_done()
+        entry, = er.async_entries_for_config_entry(er.async_get(hass), result["result"].entry_id)
+        for turn, expected in enumerate(("committed", "unavailable", "committed", "unavailable", "committed")):
+            if turn:
+                await hass.services.async_call("homeassistant", "update_entity", {"entity_id": entry.entity_id}, blocking=True)
+                await hass.async_block_till_done()
+            state = hass.states.get(entry.entity_id)
+            check(state.state == expected, f"SSH refresh {turn} reports {expected}")
+            if expected == "unavailable":
+                check("boot_id" not in state.attributes and "current_seq" not in state.attributes,
+                      "Core clears the previous observation")
+            else:
+                check(state.attributes["slot"] == "b" and state.attributes["current_seq"] == 8
+                      and state.attributes["boot_id"] == bytes(range(1, 17)).hex(), "Core sees the signed boot identity")
+        check(await hass.config_entries.async_unload(result["result"].entry_id), "SSH sensor unloads cleanly")
+    finally:
+        await home.stop()
