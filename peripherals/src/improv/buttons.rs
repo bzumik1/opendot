@@ -75,6 +75,22 @@ impl Buttons {
         Err(io::ErrorKind::InvalidData.into())
     }
 
+    pub fn action_pending(&self) -> bool {
+        self.session.pressed.is_some()
+    }
+
+    pub fn mute(&self) -> Mute {
+        if self.awaiting_switch || self.keys.mute_key_active() {
+            Mute::Unknown
+        } else {
+            self.keys.mute()
+        }
+    }
+
+    pub fn cancel_window(&mut self) {
+        self.session.close();
+    }
+
     pub fn poll(&mut self, timeout: Duration) -> io::Result<Decision> {
         let result = self.read(timeout);
         if result.is_err() {

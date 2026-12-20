@@ -13,7 +13,7 @@ Getting an Echo into Home Assistant is two steps with different secrets, owners 
 | Secret | the Wi-Fi SSID and passphrase | the device's 32-byte API key |
 | Transport | Improv over BLE GATT, no encryption of its own | ESPHome native API over TCP, Noise `NNpsk0` |
 | Home Assistant side | the `improv_ble` integration | the `esphome` integration |
-| Device side | a future Improv service | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
+| Device side | optional UL9 button worker | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
 | Today | offline protocol only | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
 
 A successful Wi-Fi handover does not pair the device. Without a key the agent listens on loopback only and sends no mDNS, so Home Assistant does not discover it; the key is provisioned on its own path. The reverse also holds: losing or changing Wi-Fi never touches the key, and a key problem never opens Improv.
@@ -63,12 +63,14 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 
 - **First boot.** Stage 1 currently resets before starting userspace if there is no Wi-Fi configuration or no authorized SSH key. A first-time BLE flow needs a separate reviewed startup path that preserves recovery.
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
-- **Buttons.** The [bench](peripherals.md) reports Action as code 138. The simulated panel uses the same Session to reserve long presses and all taps inside the window for Improv. It cannot start a radio or write settings. The [Linux input reader](../peripherals/src/input.rs) now supports per-event monotonic times. The ARM64 guest checks the routing decision with queued events on both simulated panels. The physical agent still needs to consume the Assist decision and start the window loop on a separate thread from audio capture.
-- **Bluetooth.** The Rust library now drives Linux management and ATT sockets. An installed service still has to select and own the controller. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
-- **Network worker.** The worker selects a temporary profile, checks association and DHCP, and restores the original selection on cancellation. Publication and recovery are tested in isolation. An installed service still needs to drive the worker.
+- **Buttons.** The [bench](peripherals.md) reports Action as code 138. The simulated panel uses the same Session to reserve long presses and all taps inside the window for Improv. It cannot start a radio or write settings. The [Linux input reader](../peripherals/src/input.rs) now supports per-event monotonic times. The ARM64 guest checks the routing decision with queued events on both simulated panels. The optional [UL9 agent](voice-input.md#dedicated-ul9-agent) now consumes both decisions on a separate thread. Physical admission still requires verified microphone timing and polarity.
+- **Bluetooth.** The Rust library now drives Linux management and ATT sockets. The optional UL9 worker requires exactly one controller and requests it only after the opening gesture. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
+- **Network worker.** The worker selects a temporary profile, checks association and DHCP, and restores the original selection on cancellation. Publication and recovery are tested in isolation. The optional UL9 worker supplies the saved trial callback. The shipping image does not start it.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
 
 ## Linux button owner
+
+The `ul9-improv` feature includes the writer and the [button thread](../agent/src/live_voice/buttons.rs). It depends on admission to the encrypted UL9 agent, including a provisioned key and verified hardware. First boot without those prerequisites still needs its own path.
 
 [Buttons](../peripherals/src/improv/buttons.rs) reads one nonblocking evdev descriptor with monotonic timestamps. Poll it until it reports a decision. A short tap can request Assist only with a known open mute switch. The caller must still check the live microphone gate and voice session. A missing switch transition after a Mute press blocks Action, including when a held Mute key is recovered from an overflow snapshot.
 

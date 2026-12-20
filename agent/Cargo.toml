@@ -7,6 +7,7 @@ publish = false
 [features]
 weekly-lab = ["announce-https", "dep:opendot-bootctl", "dep:opendot-bootctl-ubi"]
 simulated-voice-input = ["dep:micprobe", "dep:voice-input", "voice-input/simulation", "dep:wake-word"]
+ul9-improv = ["ul9-input", "opendot-peripherals/improv-store"]
 ul9-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
 simulated-output = []
 announce = ["simulated-output"]

@@ -360,6 +360,14 @@ The capture loop presents released mono samples and the earliest possible period
 
 The ARM64 guest starts the dedicated binary with a disposable key and the Okay Nabu model. Both board selections must refuse for missing mute evidence. Invalid paths, unsupported channel indices and a missing key must fail. The simulation binary must reject the command. Successful encrypted streaming, wake and loss of input are tested with the simulated source. A successful physical start and the complete device-to-Assist path remain untested.
 
+#### Optional Action and Improv worker
+
+With the `ul9-improv` Cargo feature and `opendot_ul9` cfg, the same command also starts a [button worker](../agent/src/live_voice/buttons.rs). It requires the event node discovered for the panel to match the explicit UL9 input path. Its independent evdev reader takes polarity from the same compiled evidence as the capture gate. Neither polarity nor timing can be supplied on the command line. The hardware evidence is still unset. The ordinary `ul9-input` build does not enable this worker.
+
+A short Action tap toggles Assist only if the voice session and its admission conditions stayed current. A long release starts the [Improv window](improv-ble.md#linux-button-owner) when one controller is available. The worker blocks Assist and wake admission for the window. UL9 continues to service its own mute sensor and capture gate. A Bluetooth disconnect ends the window, and a fresh panel read is required before voice can resume. A failed button reader closes the voice service. Shutdown waits for the worker within the existing process shutdown limit.
+
+The worker tests use a scripted panel and synthetic voice. They exercise a switch change across a press, interrupted Assist, physical mute during the window, disconnect, input failure and shutdown while the window blocks. The ARM64 agent still rejects both microphone variants without the required evidence. These tests do not establish physical privacy, radio availability or successful Wi-Fi handover.
+
 ### ALSA identity and cleanup
 
 

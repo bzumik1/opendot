@@ -147,8 +147,12 @@ impl Mute {
     }
 }
 
-#[cfg(feature = "simulated-peripherals")]
+#[cfg(any(
+    feature = "simulated-peripherals",
+    all(feature = "ul9-improv", opendot_ul9)
+))]
 pub(crate) struct ActionPress {
+    epoch: u64,
     run: u32,
     pub(crate) idle: bool,
 }
@@ -1109,19 +1113,29 @@ impl Voice {
         }
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-improv", opendot_ul9)
+    ))]
     pub(crate) fn action_press(&self) -> ActionPress {
         let inner = self.lock();
         ActionPress {
+            epoch: inner.epoch,
             run: inner.run,
             idle: inner.phase == Phase::Idle,
         }
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-improv", opendot_ul9)
+    ))]
     pub(crate) fn action_release(&self, press: &ActionPress) -> Result<(), Refused> {
         let inner = self.lock();
-        if press.run != inner.run || press.idle != (inner.phase == Phase::Idle) {
+        if press.epoch != inner.epoch
+            || press.run != inner.run
+            || press.idle != (inner.phase == Phase::Idle)
+        {
             return Err(Refused::Outdated);
         }
         if press.idle {
@@ -1155,7 +1169,10 @@ impl Voice {
         self.change_mute(|inner| inner.mute = mute);
     }
 
-    #[cfg(feature = "simulated-peripherals")]
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "ul9-improv", opendot_ul9)
+    ))]
     pub fn set_switch(&self, mute: Mute) {
         self.change_mute(|inner| inner.switch = Some(mute));
     }

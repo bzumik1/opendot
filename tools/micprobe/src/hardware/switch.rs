@@ -53,6 +53,10 @@ fn initial_level(
 }
 
 impl HardwareSwitch {
+    pub fn verified_polarity() -> crate::mute_sensor::Polarity {
+        VERIFIED.polarity
+    }
+
     pub fn failed(&self) -> bool {
         self.guard.failed()
     }

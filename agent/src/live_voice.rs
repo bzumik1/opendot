@@ -1,3 +1,6 @@
+#[cfg(feature = "ul9-improv")]
+mod buttons;
+
 use crate::{
     api::{Config, Identity, Mac, Server},
     noise::NoiseKey,
@@ -86,7 +89,11 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let (mut capture, tap) = Ul9::open(Path::new(input), Path::new(cpld), sku, microphone)
         .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
+    #[cfg(feature = "ul9-improv")]
+    let keys = buttons::open(Path::new(input))?;
     let voice = Arc::new(tap_voice::voice(tap.clone()));
+    #[cfg(feature = "ul9-improv")]
+    voice.set_switch(Mute::Unknown);
     if capture.suspended() {
         voice.set_mute(Mute::On);
     }
@@ -109,6 +116,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         "serving encrypted Assist on {bound}, wake word {:?}",
         listener.phrase()
     );
+    #[cfg(feature = "ul9-improv")]
+    let worker = buttons::spawn(keys, Arc::clone(&voice));
+    #[cfg(feature = "ul9-improv")]
+    let result = match &worker {
+        Ok(_) => run(&voice, &mut listener, &mut capture),
+        Err(_) => Err("cannot start button reader".into()),
+    };
+    #[cfg(not(feature = "ul9-improv"))]
     let result = run(&voice, &mut listener, &mut capture);
     listener.clear();
     voice.set_mute(Mute::Unknown);
@@ -116,6 +131,12 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let closed = capture
         .close()
         .map_err(|e| format!("UL9 shutdown failed: {e:?}"));
+    #[cfg(feature = "ul9-improv")]
+    let result = result.and(worker.and_then(|worker| {
+        worker
+            .join()
+            .unwrap_or_else(|_| Err("button reader failed".into()))
+    }));
     let _ = done.send(result.is_ok() && closed.is_ok());
     if !voice.wait_closed() {
         return Err("Assist did not stop in time".into());

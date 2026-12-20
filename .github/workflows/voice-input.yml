@@ -232,6 +232,8 @@ jobs:
           export RUSTFLAGS="--cfg opendot_ul9"
           cargo clippy --locked -p opendot-agent --features ul9-input --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features ul9-input --bin opendot-agent live_voice::
+          cargo clippy --locked -p opendot-agent --features ul9-improv --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features ul9-improv --bin opendot-agent live_voice::
           if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p opendot-agent --features ul9-input,simulated-voice-input 2>agent-guard.log; then
             exit 1
           fi
