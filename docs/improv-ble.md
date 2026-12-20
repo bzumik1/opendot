@@ -14,7 +14,7 @@ Getting an Echo into Home Assistant is two steps with different secrets, owners 
 | Transport | Improv over BLE GATT, no encryption of its own | ESPHome native API over TCP, Noise `NNpsk0` |
 | Home Assistant side | the `improv_ble` integration | the `esphome` integration |
 | Device side | optional standalone service or UL9 button worker | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
-| Today | offline protocol only | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
+| Today | ARM64 guest with virtual BLE and RAM-backed profile storage | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
 
 A successful Wi-Fi handover does not pair the device. Without a key the agent listens on loopback only and sends no mDNS, so Home Assistant does not discover it; the key is provisioned on its own path. The reverse also holds: losing or changing Wi-Fi never touches the key, and a key problem never opens Improv.
 
@@ -116,7 +116,25 @@ Use a dedicated controller with no competing Bluetooth manager. Linux MGMT offer
 
 Each advertisement requests at most 60 seconds to avoid the [Linux 6.12.120 extended advertising duration overflow](upstream.md). With more time left the guard renews after 45 seconds. Changes of authorization state update the payload against the original deadline. The timeout is rounded down to whole seconds and a remaining fraction under one second cannot generate an unlimited request. The session stops accepting work at its absolute deadline. Actual over-the-air shutdown timing depends on the controller and the event loop.
 
-The ARM64 guest reads the controller list through the real Linux management socket, checks it is empty and verifies that opening a window with a missing controller fails and leaves no open descriptors. Tests with a simulated controller cover settings restoration, conflicts, lost replies and timed renewal. They do not prove that the MT7663 accepts an advertisement.
+The isolated ARM64 guest first reads the controller list over Linux management, confirms it is empty and verifies that opening a radio window fails without leaking descriptors. With the optional BlueZ `btvirt` fixture, the same guest then starts one virtual LE controller through VHCI. The [probe](../tools/improv-probe/btvirt.rs) observes exactly one controller and advertising instance 1 through Linux management. It checks that instance 1 is still registered after authorization and timed renewal. Across three windows, expiry, lost input and explicit close each remove the instance, restore the original controller settings and release the probe's descriptors.
+
+Reproduce from the repository root on Linux after the [voice-input workflow's](../.github/workflows/voice-input.yml) ARM64 sysroot and kernel setup, with the same `ALOOP_IMAGE` exported. The [guest kernel](../tools/player-loop/ci/kernel.sh) uses Linux 6.12.120 with `CONFIG_BT=y`, `CONFIG_BT_LE=y` and `CONFIG_BT_HCIVHCI=y`. BlueZ 5.79 also needs AF_ALG hash and skcipher support (`CONFIG_CRYPTO_USER_API_HASH=y` and `CONFIG_CRYPTO_USER_API_SKCIPHER=y`) with AES, ECB and CMAC enabled.
+
+```sh
+env -u IMPROV_BTVIRT sh tools/improv-probe/run.sh
+curl --fail --location --retry 3 --proto '=https' -o target/bluez-5.79.tar.xz \
+  https://www.kernel.org/pub/linux/bluetooth/bluez-5.79.tar.xz
+bash tools/improv-probe/btvirt.sh target/bluez-5.79.tar.xz
+IMPROV_BTVIRT="$PWD/target/aloop-ci/btvirt-tools/btvirt" sh tools/improv-probe/run.sh
+```
+
+The build script verifies the archive against its pinned SHA-256 before extraction. CI runs the standalone guest with `IMPROV_BTVIRT` unset first and checks the baseline report through `IMPROV-PASS`. It then runs a separate guest with BlueZ `btvirt` enabled and requires the same baseline followed by `IMPROV-BTVIRT`, `IMPROV-INTEROP`, `IMPROV-GATT` and `IMPROV-PERSIST` before guest power-down.
+
+One of 42 enabled mock-readiness runs failed after `IMPROV-BTVIRT` and before `IMPROV-INTEROP`. The original failure log is unavailable. The next 40 runs passed. Phase diagnostics were added, and a failed controller listing now fails the probe. The cause remains unknown.
+
+The [two-controller probe](../tools/improv-probe/btvirt/pair.rs) uses one VHCI LE controller for OpenDot and the other to scan and connect. It observes the advertised Improv UUID, OpenDot name and authorization states 1, 2 and 1, then checks that the advertisement disappears. The [ATT client](../tools/improv-probe/btvirt/pair/gatt.rs) discovers three services and five Improv characteristics, checks reads and subscribes to state, error and result notifications. It observes refusal before authorization, authorization after a tap, and provisioning after an authorized write. It receives provisioned state and the empty URL result before disconnect. The probe checks controller settings and descriptor cleanup. Physical MT7663 behavior, wireless association, DHCP and Home Assistant interoperability remain unverified by this run.
+
+The [Linux regression test](../peripherals/src/improv/linux/tests.rs) sends a duplicate Wi-Fi command while a trial is pending. The server acknowledges the ATT write and reports the Improv error while preserving the original trial. When ready, that trial persists once and sends the final state and result.
 
 ## DHCP evidence
 
@@ -156,6 +174,8 @@ With `improv-store` enabled, [saved_trial](../peripherals/src/improv/wifi.rs) ch
 
 With the recovery lock held, the [publisher](../peripherals/src/improv/store/publication.rs) renames `improv-restore` to `improv-publish` before updating the profile. It checks the active file against the intended bytes, updates the copies in `/etc/wpa_supplicant` and `/run/wifi` and checks the active file again. It then changes the marker back to `improv-restore` until the selection cleanup finishes. While publication is pending, the supervisor must reconcile the RAM copies before asking the supplicant to reload. A failed or missing BLE reply after a rename can coincide with a committed profile. Check the resulting connection before starting another trial.
 
-The isolated supplicant test exits before the durable update, after the update, between the RAM copies and after both copies. Each case runs the recovery command with synthetic data on tmpfs, checks the selected network and compares both copies to the stored bytes. The test deliberately uses the internal publication routine after checking that the public trial preflight refuses tmpfs.
+The [isolated supplicant test](../tools/improv-probe/wpa.sh) uses the none driver and tmpfs. With and without an initial profile, it exits before the stored update, after that update, between the RAM copies and after both copies. It also checks uninterrupted publication. Recovery preserves the initial profile or empty configuration before the update and loads the new profile after it, reconciling both RAM copies when a profile exists. The test checks only the empty pending DHCP renewal marker. It exercises internal publication after checking that public trial preflight refuses tmpfs.
 
 The ARM64 guest sets up a 16 MiB RAM MTD device with no physical flash attached. It creates a dynamic UBI volume, saves two profiles, checks the previous generation, unmounts and mounts read-only. It verifies the new profile and refusal of a writable trial there, then remounts for the stage 1 test. This is a clean remount test. It does not simulate loss of power during a NAND operation.
+
+In the two-controller run, the synthetic ATT credentials reach a mock `Trial`. Its readiness is gated by the probe, and its persistence callback calls the real `Store::save` once on writable guest RAM-backed UBIFS, with no writes before readiness. The [guest script](../tools/improv-probe/init) remounts UBIFS read-only, verifies that writes fail and the former active bytes are preserved in `.prev`, then runs the production stage 1 import and S41wifi configuration functions. It verifies the new SSID, retained country, private file modes and rejection of a mismatched runtime SSID. This exercises the boot import in the running guest. Full production `saved_trial` and import after a real reboot remain outside this run.

@@ -8,6 +8,8 @@ use opendot_peripherals::{
 };
 use std::{fs, io, time::Duration};
 
+mod btvirt;
+
 struct Unused;
 
 impl Trial for Unused {
@@ -86,6 +88,17 @@ fn main() {
             .split_whitespace()
             .any(|s| s == "opendot.improv=1")
     );
+    match std::env::args().nth(1).as_deref() {
+        Some("--btvirt") => {
+            btvirt::run();
+            return;
+        }
+        Some("--btvirt-pair") => {
+            btvirt::pair::run();
+            return;
+        }
+        _ => {}
+    }
     assert!(
         fs::read_dir("/sys/class/bluetooth")
             .unwrap()

@@ -66,5 +66,61 @@ name=other
 if runtime_matches_file; then exit 1; fi
 echo 'IMPROV-BOOT saved=1 country=1 matched=1 changed=refused'
 /listen
+if [ -e /btvirt ]; then
+    /btvirt -l1 -L >/run/btvirt.log 2>&1 &
+    btvirt_pid=$!
+    stop_btvirt() {
+        kill -KILL "$btvirt_pid" 2>/dev/null || :
+        wait "$btvirt_pid" 2>/dev/null || :
+    }
+    trap 'stop_btvirt; cat /run/btvirt.log; echo IMPROV-FAIL; busybox poweroff -f' EXIT
+    /listen --btvirt
+    phase=single-shutdown
+    trap 'stop_btvirt; echo "probe-phase=$phase"; echo IMPROV-FAIL; busybox poweroff -f' EXIT
+    stop_btvirt
+    echo 'IMPROV-BTVIRT controllers=1 instance=1 expired=1 lost=1 closed=1 restored=1 leaked=0'
+    phase=controller-removal
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        controllers=$(busybox ls /sys/class/bluetooth)
+        [ -z "$controllers" ] && break
+        phase=controller-removal-delay
+        busybox usleep 100000
+        phase=controller-removal
+    done
+    controllers=$(busybox ls /sys/class/bluetooth)
+    test -z "$controllers"
+    phase=pair-startup
+    /btvirt -l2 -L >/run/btvirt-pair.log 2>&1 &
+    btvirt_pid=$!
+    phase=writable-store
+    saved=$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf")
+    busybox mount -t ubifs -o remount,rw,nodev,nosuid,noexec ubi0:userdata "$DATA"
+    phase=pair-probe
+    /listen --btvirt-pair
+    phase=pair-shutdown
+    stop_btvirt
+    phase=readonly-store
+    busybox mount -t ubifs -o remount,ro,nodev,nosuid,noexec ubi0:userdata "$DATA"
+    grep -q " $DATA ro,.* - ubifs ubi0:userdata ro" /proc/self/mountinfo
+    if ( : >"$DATA/opendot/.write-probe" ) 2>/dev/null; then exit 1; fi
+    test ! -e "$DATA/opendot/.write-probe"
+    test "$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf.prev")" = "$saved"
+    if [ "$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf")" = "$saved" ]; then exit 1; fi
+    rm "$CONF" "$RUN_CONF"
+    take_wifi
+    build_conf
+    grep -qx 'country=CZ' "$RUN_CONF"
+    grep -qx 'ssid=73796e7468657469632d6c6162' "$RUN_CONF"
+    if grep -qx 'ssid=6c6162225cc3a9' "$RUN_CONF"; then exit 1; fi
+    grep -qx 'key_mgmt=WPA-PSK' "$RUN_CONF"
+    test "$(grep -c '^network={' "$RUN_CONF")" = 1
+    test "$(busybox stat -c %a "$CONF")" = 600
+    test "$(busybox stat -c %a "$RUN_CONF")" = 600
+    name=synthetic-lab
+    runtime_matches_file
+    name=other
+    if runtime_matches_file; then exit 1; fi
+    echo 'IMPROV-PERSIST once=1 early=0 previous=1 readonly=1 write_refused=1 ssid=1 mode=1 matched=1 changed=refused'
+fi
 trap - EXIT
 busybox poweroff -f

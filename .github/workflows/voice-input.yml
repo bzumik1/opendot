@@ -239,6 +239,8 @@ jobs:
           cargo test --locked -p opendot-agent --features ul9-input --bin opendot-agent live_voice::
           cargo clippy --locked -p opendot-agent --features ul9-improv --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features ul9-improv --bin opendot-agent live_voice::
+          cargo clippy --locked -p opendot-agent --features ul9-ring --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features ul9-ring --bin opendot-agent -- live_voice:: voice::tests::ring::
           if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p opendot-agent --features ul9-input,simulated-voice-input 2>agent-guard.log; then
             exit 1
           fi
@@ -286,7 +288,12 @@ jobs:
           curl --fail --location --retry 3 --proto '=https' -o target/wpa.tar.gz https://sources.buildroot.net/wpa_supplicant/wpa_supplicant-2.11.tar.gz
           sh tools/improv-probe/wpa.sh target/wpa.tar.gz
       - name: Check UBIFS profile remounts and the Improv ATT listener on ARM64
-        run: sh tools/improv-probe/run.sh
+        run: env -u IMPROV_BTVIRT sh tools/improv-probe/run.sh
+      - name: Check Improv BLE interoperability with BlueZ virtual controllers on ARM64
+        run: |
+          curl --fail --location --retry 3 --proto '=https' -o target/bluez-5.79.tar.xz https://www.kernel.org/pub/linux/bluetooth/bluez-5.79.tar.xz
+          bash tools/improv-probe/btvirt.sh target/bluez-5.79.tar.xz
+          IMPROV_BTVIRT="$PWD/target/aloop-ci/btvirt-tools/btvirt" sh tools/improv-probe/run.sh
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh
       - name: Check UL9 capture, mute, wake and encrypted streaming

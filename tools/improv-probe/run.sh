@@ -1,15 +1,41 @@
 #!/bin/sh
 set -eu
+if [ "${IMPROV_BTVIRT+x}" = x ]; then
+    if ! { [ -f "$IMPROV_BTVIRT" ] && [ -s "$IMPROV_BTVIRT" ] && [ -x "$IMPROV_BTVIRT" ]; }; then
+        echo 'IMPROV_BTVIRT must name a nonempty executable file' >&2
+        exit 1
+    fi
+fi
 work=$PWD/target/aloop-ci
 root=$(mktemp -d "$work/improv.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 target=aarch64-unknown-linux-musl
-cargo build --locked --target "$target" --release -p opendot-peripherals --lib --message-format=json >"$root/peripheral-build.json"
+CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
+    cargo build --locked --target "$target" --release -p opendot-peripherals --lib --features improv-store \
+    --message-format=json >"$root/peripheral-build.json"
 deps=$(python3 "tools/improv-probe/libc-dir.py" <"$root/peripheral-build.json")
+search=$(python3 -c 'import json,sys
+from pathlib import Path
+target = sys.argv[1]
+paths = set()
+for r in map(json.loads, sys.stdin):
+    paths.update(r.get("linked_paths", []))
+    if r.get("target", {}).get("name") != "opendot_peripherals":
+        paths.update(
+            "dependency=" + str(Path(f).parent)
+            for f in r.get("filenames", [])
+            if f.endswith(".rlib") and "/" + target + "/" in f
+        )
+assert paths and not any(c.isspace() for p in paths for c in p)
+for p in sorted(paths):
+    print("-L" + p)' "$target" <"$root/peripheral-build.json")
 rm "$root/peripheral-build.json"
 rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
-    -L dependency="$deps" --extern opendot_peripherals="target/$target/release/libopendot_peripherals.rlib" \
+    -L dependency="$deps" $search --extern opendot_peripherals="target/$target/release/libopendot_peripherals.rlib" \
     tools/improv-probe/listen.rs -o "$root/listen"
+if [ "${IMPROV_BTVIRT+x}" = x ]; then
+    install -m 755 -- "$IMPROV_BTVIRT" "$root/btvirt"
+fi
 mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys"
 cp "$work/sysroot/bin/busybox" "$root/bin"
 cp -a "$work/sysroot/lib/"*.so.1 "$root/lib"
@@ -53,7 +79,7 @@ docker run --rm --network=none --read-only --tmpfs /run:size=32m --cap-drop ALL 
     -v "$root:/guest:ro" -v "$image:/Image:ro" "${ALOOP_IMAGE:?}" sh -euc '
     cd /guest
     find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 > /run/root.cpio
-    exec timeout -k 5 45 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
+    exec timeout -k 5 90 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
         -no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
         -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 mtdram.total_size=16384 ubi.mtd=0"
 ' </dev/null >"$log.raw" || status=$?
@@ -61,10 +87,18 @@ tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
 [ "$status" = 0 ]
 if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
-[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-MANAGED slots=2 skipped=7 duplicate=1 restart=1 stop=1
+expected='IMPROV-MANAGED slots=2 skipped=7 duplicate=1 restart=1 stop=1
 IMPROV-SERVICE exclusive=1 long=1 stop=1 removed=1
 IMPROV-EMPTY prepared=1 duplicate=refused saved=refused readonly=refused
 IMPROV-UBIFS saves=2 readonly=1 write_refused=1
 IMPROV-BOOT saved=1 country=1 matched=1 changed=refused
 IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
-reboot: Power down' ]
+'
+if [ "${IMPROV_BTVIRT+x}" = x ]; then
+    expected="${expected}IMPROV-BTVIRT controllers=1 instance=1 expired=1 lost=1 closed=1 restored=1 leaked=0
+IMPROV-INTEROP controllers=2 uuid=1 name=1 states=1,2,1 gone=1 restored=1 leaked=0
+IMPROV-GATT services=3 characteristics=5 read=1 subscribed=3 refused=1 authorized=1 provisioning=1 persisted=1 result=1 closed=1 restored=1 leaked=0
+IMPROV-PERSIST once=1 early=0 previous=1 readonly=1 write_refused=1 ssid=1 mode=1 matched=1 changed=refused
+"
+fi
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = "${expected}reboot: Power down" ]
