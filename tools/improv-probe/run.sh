@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+work=$PWD/target/aloop-ci
+root=$(mktemp -d "$work/improv.XXXXXX")
+trap 'rm -rf "$root"' EXIT
+target=aarch64-unknown-linux-musl
+cargo build --locked --target "$target" --release -p opendot-peripherals --lib
+rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
+    --extern opendot_peripherals="target/$target/release/libopendot_peripherals.rlib" \
+    tools/improv-probe/listen.rs -o "$root/listen"
+mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys"
+cp "$work/sysroot/bin/busybox" "$root/bin"
+cp -a "$work/sysroot/lib/"*.so.1 "$root/lib"
+ln -s busybox "$root/bin/sh"
+install -m 755 tools/improv-probe/init "$root/init"
+image=${IMPROV_KERNEL:-$work/kernel/arch/arm64/boot/Image}
+test -s "$image"
+log=$root.log
+status=0
+docker run --rm --network=none --read-only --tmpfs /run:size=32m --cap-drop ALL --security-opt=no-new-privileges \
+    -v "$root:/guest:ro" -v "$image:/Image:ro" "${ALOOP_IMAGE:?}" sh -euc '
+    cd /guest
+    find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 > /run/root.cpio
+    exec timeout -k 5 45 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
+        -no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
+        -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1"
+' </dev/null >"$log.raw" || status=$?
+tr -d '\r' <"$log.raw" >"$log"
+cat "$log"
+[ "$status" = 0 ]
+if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS listeners=3 expired=1 lost=1 closed=1 leaked=0
+reboot: Power down' ]

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+trap 'echo IMPROV-FAIL; busybox poweroff -f' EXIT
+busybox mount -t devtmpfs none /dev
+busybox mount -t proc none /proc
+busybox mount -t sysfs none /sys
+exec >/dev/console 2>&1
+/listen
+trap - EXIT
+busybox poweroff -f

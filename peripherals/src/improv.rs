@@ -1,5 +1,9 @@
 mod discovery;
 pub mod gatt;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+mod listener;
 mod packet;
 
 use crate::input::{Action, Button, Event};

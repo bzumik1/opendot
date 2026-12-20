@@ -23,6 +23,7 @@ on:
       - "tools/amp-probe/**"
       - "tools/led-probe/**"
       - "tools/input-probe/**"
+      - "tools/improv-probe/**"
       - "tools/bench-supervise.rs"
       - "tools/light-probe/**"
       - "tools/thermal-probe/**"
@@ -138,6 +139,10 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --features simulated-voice-input
           pip install aioesphomeapi==46.35.1
+      - name: Exercise Improv GATT and local sequenced packets under QEMU
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
+        run: cargo test --locked --target aarch64-unknown-linux-musl -p opendot-peripherals --lib --test improv --test gatt
       - name: Stop encrypted audio on switch faults and missed deadlines under QEMU
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
@@ -263,6 +268,8 @@ jobs:
         run: tools/amp-probe/run.sh target/linux.tar.xz
       - name: Test amplifier shutdown, LED writes, Mute observations, evdev loss and IIO errors on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
+      - name: Bind and close the Improv ATT listener without a radio
+        run: sh tools/improv-probe/run.sh
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh
       - name: Check UL9 capture, mute, wake and encrypted streaming

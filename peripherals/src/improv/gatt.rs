@@ -2,7 +2,7 @@ use super::{Attempt, Error, Session, Settings, State, discovery};
 use crate::input::Event;
 use std::time::Duration;
 
-const MTU: usize = 247;
+pub(super) const MTU: usize = 247;
 const MAX_PACKET: usize = 100;
 const STATE: u16 = 7;
 const ERROR: u16 = 10;
