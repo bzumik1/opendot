@@ -209,7 +209,15 @@ pub fn socket(dir: &Path) -> PathBuf {
     dir.join("socket")
 }
 
-pub fn run(mut device: Device, dir: &Path) -> Result<(), Failure> {
+pub fn run(device: Device, dir: &Path) -> Result<(), Failure> {
+    run_while(device, dir, || true)
+}
+
+pub fn run_while(
+    mut device: Device,
+    dir: &Path,
+    mut running: impl FnMut() -> bool,
+) -> Result<(), Failure> {
     let path = socket(dir);
     if path.exists() {
         fs::remove_file(&path)?;
@@ -217,7 +225,7 @@ pub fn run(mut device: Device, dir: &Path) -> Result<(), Failure> {
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
     let fault = dir.join("fault");
-    loop {
+    while running() {
         device.tick()?;
         match listener.accept() {
             Ok((stream, _)) => match answer(&mut device, &listener, &fault, stream) {
@@ -231,4 +239,5 @@ pub fn run(mut device: Device, dir: &Path) -> Result<(), Failure> {
             Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
 }
