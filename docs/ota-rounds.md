@@ -185,6 +185,8 @@ During the successful retry the runner kills the controller after the simulator 
 
 Both uploads and control requests use SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
 
+With the stricter stage 1 marker checks, the ARM64 lab passed all 55 Core checks. The guest recorded 36 SSH control sessions, two trials, two stale requests, one refusal, one wrong boot ID and one lost reachability reply. It finished at sequence 8 after losing an installation receipt, interrupting a transfer, completing two installations and rolling back once. The guest compiled the watchdog source with the simulated clock and watchdog interface. There were zero physical power cuts.
+
 ## Fifty changing uploads from Home Assistant
 
 Run this separately with the same controller, SSH guest and Core image.

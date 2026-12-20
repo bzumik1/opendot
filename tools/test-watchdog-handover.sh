@@ -285,9 +285,32 @@ report() {
 	done
 	cat /run/opendot/supervisor
 }
+checked_centis() {
+	sed -n 's/^checked \([0-9][0-9]*\)\.\([0-9][0-9]\)$/\1\2/p' /run/opendot/supervisor
+}
+report_after() {
+	base=$1
+	seen=0
+	tries=0
+	while [ "$seen" -lt 2 ]; do
+		[ "$tries" -lt 30 ] || return 1
+		tries=$((tries + 1))
+		sleep 1
+		now=$(checked_centis)
+		[ -n "$now" ] && [ "$now" -gt "$base" ] || continue
+		base=$now
+		seen=$((seen + 1))
+	done
+	cat /run/opendot/supervisor
+}
 sleep 6
 mount -t tmpfs tmpfs /run
 report '^confirmed never$' > /out/first
+: > /run/opendot/reachable-file
+ln -s reachable-file /run/opendot/reachable &&
+	[ -L /run/opendot/reachable ] && [ -f /run/opendot/reachable ] &&
+	report_after "$(checked_centis)" > /out/symlink
+rm /run/opendot/reachable
 : > /run/opendot/reachable
 report '^confirmed [0-9]' > /out/second
 cat /proc/uptime > /out/uptime
@@ -337,6 +360,12 @@ handover_tests() {
 	grep -qx 'feed 1' "$first" && grep -qx 'alive 0' "$first" && grep -qx 'keepalive failed' "$first" &&
 		grep -qx 'fed never' "$first" && grep -q 'refused a keepalive' "$H/kmsg"
 	handed_over $? "a device that refuses the keepalive ioctl is reported as a failed feed"
+	sym=$H/out/symlink
+	first_checked=$(sed -n 's/^checked \([0-9][0-9]*\)\.\([0-9][0-9]\)$/\1\2/p' "$first")
+	sym_checked=$(sed -n 's/^checked \([0-9][0-9]*\)\.\([0-9][0-9]\)$/\1\2/p' "$sym")
+	grep -qx 'confirmed never' "$sym" && [ -n "$first_checked" ] && [ -n "$sym_checked" ] &&
+		[ "$sym_checked" -gt "$first_checked" ]
+	handed_over $? "the supervisor ignores a symlink to an empty reachability marker"
 	confirmed=$(sed -n 's/^confirmed \([0-9]*\)\..*/\1/p' "$H/out/second")
 	[ "${confirmed:-0}" -ge 20 ] && [ "$confirmed" -le "$(cut -d. -f1 "$H/out/uptime")" ]
 	handed_over $? "the confirmation carries the uptime at which it was seen"

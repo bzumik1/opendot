@@ -117,6 +117,56 @@ fn a_confirmed_trial_is_committed_on_the_report_of_the_real_supervisor() {
 }
 
 #[test]
+fn only_an_empty_single_link_reachability_marker_confirms() {
+    for name in ["symlink", "hardlink", "data", "directory"] {
+        let mut board = trial(name, Round::at(29000));
+        assert_eq!(check_confirmed(&board, 29000), None);
+        let marker = board.path("proc/1/root/run/opendot/reachable");
+        let empty = board.path("empty");
+        fs::write(&empty, "").unwrap();
+        match name {
+            "symlink" => symlink(&empty, &marker).unwrap(),
+            "hardlink" => fs::hard_link(&empty, &marker).unwrap(),
+            "data" => fs::write(&marker, "yes").unwrap(),
+            _ => fs::create_dir(&marker).unwrap(),
+        }
+        board.round(Round::at(29500));
+        assert_eq!(
+            check(&board, 29500),
+            SupervisorCheck::NotConfirmed,
+            "{name}"
+        );
+        let fed = board.keepalives();
+        board.round(Round::at(30000));
+        let report = report_of(&board, 30000);
+        assert!(report.expired() && !report.feed() && report.confirmed().is_none());
+        assert_eq!(board.keepalives(), fed, "{name}");
+    }
+}
+
+#[test]
+fn the_marker_cannot_arrive_through_a_directory_symlink() {
+    for name in ["run", "run/opendot"] {
+        let mut board = trial(&name.replace('/', "-"), Round::at(1000));
+        assert_eq!(check_confirmed(&board, 1000), None);
+        let path = board.path("proc/1/root").join(name);
+        let moved = board.path("moved");
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        board.mark_reachable();
+        board.round(Round::at(1500));
+        fs::remove_file(&path).unwrap();
+        fs::rename(&moved, &path).unwrap();
+        fs::remove_file(board.path("proc/1/root/run/opendot/reachable")).unwrap();
+        board.round(Round::at(2000));
+        assert_eq!(check_confirmed(&board, 2000), None);
+        board.mark_reachable();
+        board.round(Round::at(2500));
+        commit(&board, 2500).unwrap();
+    }
+}
+
+#[test]
 fn the_last_moment_before_the_deadline_still_confirms() {
     let mut board = trial("boundary", Round::at(29500));
     board.mark_reachable();
@@ -364,9 +414,12 @@ fn reports_go_only_to_a_tmpfs_and_start_once_it_is_there() {
     fs::create_dir_all(new_root.join("run")).unwrap();
     symlink(&new_root, &root).unwrap();
     board.round(Round::at(2500));
-    assert_eq!(check_confirmed(&board, 2500), Some(Duration::from_secs(15)));
-    commit(&board, 2500).unwrap();
-    assert_eq!(board.keepalives(), fed + 2);
+    assert_eq!(check_confirmed(&board, 2500), None);
+    board.mark_reachable();
+    board.round(Round::at(3000));
+    assert_eq!(check_confirmed(&board, 3000), Some(Duration::from_secs(30)));
+    commit(&board, 3000).unwrap();
+    assert_eq!(board.keepalives(), fed + 3);
     drop(board);
     fs::remove_dir_all(&tmpfs).unwrap();
 }

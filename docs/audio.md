@@ -162,6 +162,8 @@ The RAM FIT uses the updated diagnostic init in this checkout. Repeat packaging 
 
 A subsequent local kernel build including patch 0012 produced Image SHA-256 `330f97592527ca82d49d180c63cb7d869d48ba73dbc2eebf91495f6858533753`. The DTB, SquashFS and manifest retained the hashes above. With the same helper and init, the RAM FIT hash became `be134ce8747a3eef2f702bd088462cec25fa7b8c93a1da4e36219127c001f4dc`. The updated post-image check rejected the previous kernel built through patch 0011 because it lacked the monitor symbol. Repeating the 0012 build and RAM packaging reproduced the hashes. The diagnostic keeps playback off, so it cannot exercise the monitor.
 
+Rebuilding stage 1 with the [stricter reachability marker check](bootctl.md) changed the Image hash to `f0e645fdfdbf69b6b2b8edfe7c7bb70459a7dc9a3bfcb2b8c8cb2c60766e9427` and the unsigned RAM FIT hash to `58152bdf18c2a3bfd26b914c135649434c558dda841e116f24827187c2a44ae5`. The two FIT packages matched byte for byte and passed offline verification. The RAM diagnostic replaces the normal init and does not start the stage 1 watchdog.
+
 ### Offline verification of the Session A FIT
 
 Run the [checker](../tools/check-ram-audio-fit.py) from a trusted checkout of the reviewed commit on Linux. Use Python 3.11 or newer, libzstd, GNU readelf, dtc and fdtget with raw output support. Supply the original reviewed files separately from the FIT. Check their origins and hashes against the manifest first.

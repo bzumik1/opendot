@@ -69,7 +69,6 @@ static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/open
 static const char *const TRIAL_PATH = "firmware/devicetree/base/chosen/opendot,trial";
 static const char *const SLOT_PATH = "firmware/devicetree/base/chosen/opendot,slot";
 static const char *const REASON_PATH = "firmware/devicetree/base/chosen/opendot,boot-reason";
-static const char *const CONFIRM_PATH = "1/root/run/opendot/reachable";
 static const char *const BOOT_ID_PATH = "sys/kernel/random/boot_id";
 static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
 static const char REQUEST_SOCKET[] = "opendot/supervisor";
@@ -237,13 +236,6 @@ static bool network_up(int proc)
 	return link_up() && has_ipv4() && has_default_route(proc);
 }
 
-static bool confirmed(int proc)
-{
-	struct stat st;
-
-	return fstatat(proc, CONFIRM_PATH, &st, 0) == 0 && S_ISREG(st.st_mode);
-}
-
 static bool read_chosen_u32(int sys, const char *path, uint32_t *value)
 {
 	unsigned char cell[5];
@@ -357,7 +349,7 @@ static int open_tmpfs_dir(int parent, const char *name)
 	return fd;
 }
 
-static int open_report_dir(int proc)
+static int open_state_dir(int proc, bool create)
 {
 	int root, run, dir;
 
@@ -368,10 +360,25 @@ static int open_report_dir(int proc)
 	close(root);
 	if (run < 0)
 		return -1;
-	mkdirat(run, "opendot", 0755);
+	if (create)
+		mkdirat(run, "opendot", 0755);
 	dir = open_tmpfs_dir(run, "opendot");
 	close(run);
 	return dir;
+}
+
+static bool confirmed(int proc)
+{
+	struct stat st;
+	int dir = open_state_dir(proc, false);
+	bool valid;
+
+	if (dir < 0)
+		return false;
+	valid = fstatat(dir, "reachable", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		S_ISREG(st.st_mode) && st.st_size == 0 && st.st_nlink == 1;
+	close(dir);
+	return valid;
 }
 
 static const char *moment(char *text, size_t size, long long centis)
@@ -410,7 +417,7 @@ static void write_report(int proc, const struct boot *boot, const struct report 
 	n = format_report(text, sizeof(text), boot, r);
 	if (n < 0)
 		return;
-	dir = open_report_dir(proc);
+	dir = open_state_dir(proc, true);
 	if (dir < 0)
 		return;
 	unlinkat(dir, "supervisor.new", 0);
@@ -426,7 +433,7 @@ static void write_report(int proc, const struct boot *boot, const struct report 
 
 static void remove_report(int proc)
 {
-	int dir = open_report_dir(proc);
+	int dir = open_state_dir(proc, true);
 
 	if (dir < 0)
 		return;
