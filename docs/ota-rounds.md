@@ -61,6 +61,14 @@ After an orderly simulated reboot the boot ID must change, the boot reason must 
 
 The comparison requires the controller result for every trial in order, including the install immediately before each rollback. Each line identifies the slot, the sequence ordered before the trial and the previous number of ledger entries. Earlier guest logs containing only round endpoints cannot pass this comparison.
 
+## Streaming a signed pair to the inactive slot
+
+The separate `install` group exercises `UbiStore::install` on synthetic NAND. The API requires a trusted local caller with exclusive control of writes. It checks the current boot ID, both identical boot records, the requested sequence, the signed approval list and the running pair before disabling the inactive slot. The writer remains restricted to the QEMU lab. Home Assistant and the read-only SSH observer have no access to this API.
+
+The input contains the system followed by the FIT, each at its signed length. The writer clears the old FIT first. It checks the digest before submitting each final chunk to UBI and requires EOF before finishing the FIT. It rechecks the records and approval bytes during the transfer and verifies both volumes by reading them back before marking the slot bootable. The signed list supplies the FIT-to-system binding. The writer does not parse the FIT or start a trial.
+
+After an interrupted volume update, a fresh request must use the current record sequence. Only an inactive slot already marked unbootable in both records can accept an outstanding UBI update marker. A retry rewrites the pair from the beginning. An inconsistent record pair requires separate recovery.
+
 ## Final check before setting trial state
 
 In the independent comparison the guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.

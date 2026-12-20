@@ -70,6 +70,10 @@ impl SlotVolume {
     }
 
     fn check_attributes(self, class: &Path) -> Result<(), UbiError> {
+        self.attributes_for_update(class, false)
+    }
+
+    fn attributes_for_update(self, class: &Path, retry: bool) -> Result<(), UbiError> {
         let volume = class.join(format!("ubi0_{}", self.id()));
         let (prefix, lebs) = if self.system {
             ("system", 508)
@@ -86,7 +90,10 @@ impl SlotVolume {
             &(lebs * VOLUME_LEB_BYTES).to_string(),
         )?;
         expect(&volume, "alignment", "1")?;
-        expect(&volume, "upd_marker", "0")?;
+        let marker = attribute(&volume, "upd_marker")?;
+        if marker != "0" && !(retry && marker == "1") {
+            return Err(UbiError::Unclear(volume.join("upd_marker")));
+        }
         expect(&volume, "corrupted", "0")?;
         expect(&volume, "dev", &format!("{}:{}", self.major, self.id() + 1))
     }
@@ -112,6 +119,25 @@ impl SlotVolume {
         self.check_attributes(Path::new(UBI_CLASS))
             .map_err(std::io::Error::other)?;
         self.validate(fs::symlink_metadata(self.node())?)
+    }
+
+    pub fn open_for_update(self, retry: bool) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        crate::require_lab().map_err(std::io::Error::other)?;
+        let check = || {
+            self.attributes_for_update(Path::new(UBI_CLASS), retry)
+                .map_err(std::io::Error::other)?;
+            self.validate(fs::symlink_metadata(self.node())?)
+        };
+        check()?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(self.node())?;
+        self.validate(file.metadata()?)?;
+        check()?;
+        Ok(file)
     }
 
     pub fn open(self) -> std::io::Result<fs::File> {
@@ -300,6 +326,17 @@ mod tests {
                 assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
                 fs::write(&path, wrong).unwrap();
                 assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
+                assert_eq!(
+                    boot.attributes_for_update(&class, true).is_ok(),
+                    field == "upd_marker",
+                    "{label}/{field}"
+                );
+                if field == "upd_marker" {
+                    for malformed in ["", "01", "2", "1\n\n"] {
+                        fs::write(&path, malformed).unwrap();
+                        assert!(boot.attributes_for_update(&class, true).is_err());
+                    }
+                }
                 fs::write(&path, value).unwrap();
                 boot.check_attributes(&class).unwrap();
             }

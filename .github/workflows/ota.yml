@@ -99,6 +99,8 @@ jobs:
           LAB_LOG=refusal.log sh bootctl-ubi/lab/run-net.sh refusal
           grep -Ex 'LAB refusal ok refused=2 writes_on_refusal=0 committed=1 seq=5 detached=yes seconds=[0-9]+' out/ubi-lab-net/refusal.log
           LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh active,lease,points
+          LAB_LOG=install.log sh bootctl-ubi/lab/run-net.sh install
+          grep -Ex 'LAB install ok refusals=12 interrupted=6 damaged=8 approval_changes=2 installs=8 seconds=[0-9]+' out/ubi-lab-net/install.log
           LAB_LOG=rounds.log sh bootctl-ubi/lab/run-net.sh rounds
           work=out/ubi-lab-net
           grep -Ex 'LAB active ok refused=4 trial_refusals=8 rollback_refusals=4 rollback_allowed=4 retained_trials=4 writes=0 retries=2 seconds=[0-9]+' "$work/points.log"

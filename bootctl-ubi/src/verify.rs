@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 
-use bootctl::Slot;
 use bootctl::approved::Package;
+use bootctl::{BuildIdentity, Slot};
 use sha2::{Digest, Sha256};
 
 use crate::maintenance::Approvals;
@@ -26,15 +26,23 @@ fn digest(reader: impl Read, len: u32) -> io::Result<[u8; 32]> {
     Ok(sha.finalize().into())
 }
 
-fn verify(fit: impl Read, system: impl Read, package: &Package) -> io::Result<()> {
+fn verify(fit: impl Read, system: impl Read, package: &Package) -> io::Result<BuildIdentity> {
     let build = &package.identity;
-    if digest(fit, package.fit_bytes)? != build.fit_sha256 {
+    let fit_sha256 = digest(fit, package.fit_bytes)?;
+    if fit_sha256 != build.fit_sha256 {
         return Err(invalid("FIT digest mismatch"));
     }
-    if digest(system, build.system.bytes)? != build.system.sha256 {
+    let sha256 = digest(system, build.system.bytes)?;
+    if sha256 != build.system.sha256 {
         return Err(invalid("system digest mismatch"));
     }
-    Ok(())
+    Ok(BuildIdentity {
+        fit_sha256,
+        system: bootctl::SystemId {
+            bytes: build.system.bytes,
+            sha256,
+        },
+    })
 }
 
 pub(crate) struct SlotFiles {
@@ -59,7 +67,7 @@ impl SlotFiles {
         check(store, self.fit, self.system)
     }
 
-    pub(crate) fn verify(&self, package: &Package) -> io::Result<()> {
+    pub(crate) fn verify(&self, package: &Package) -> io::Result<BuildIdentity> {
         verify(&self.files[0], &self.files[1], package)
     }
 }

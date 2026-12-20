@@ -13,6 +13,8 @@ mod faults;
 mod groups;
 #[path = "guest/ha_update.rs"]
 mod ha_update;
+#[path = "guest/install.rs"]
+mod install;
 #[path = "guest/lab.rs"]
 mod lab;
 #[path = "../../tests/guest/nand.rs"]

@@ -31,7 +31,7 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 15] = [
+pub const GROUPS: [Group; 16] = [
     ("refusal", crate::ha_update::refusal),
     ("haupdate", crate::ha_update::run),
     ("watch", watch),
@@ -39,6 +39,7 @@ pub const GROUPS: [Group; 15] = [
     ("bounds", bounds),
     ("errors", errors),
     ("active", active_pair),
+    ("install", crate::install::run),
     ("lease", lease),
     ("kill", kill),
     ("cuts", cuts),
@@ -49,7 +50,7 @@ pub const GROUPS: [Group; 15] = [
     ("clock", clock::run),
 ];
 
-pub const ONLY_BY_NAME: [&str; 5] = ["refusal", "haupdate", "rounds", "scrub", "clock"];
+pub const ONLY_BY_NAME: [&str; 6] = ["install", "refusal", "haupdate", "rounds", "scrub", "clock"];
 const INSTALLS: u32 = 50;
 const FLIPS: u32 = 20;
 

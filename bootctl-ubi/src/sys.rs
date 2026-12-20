@@ -28,3 +28,13 @@ pub fn start_leb_change(volume: &File, lnum: i32, bytes: i32) -> io::Result<()> 
     }
     Ok(())
 }
+
+pub fn start_volume_update(volume: &File, bytes: u32) -> io::Result<()> {
+    const UBI_IOCVOLUP: u32 = 0x4008_4f00;
+    let length = i64::from(bytes);
+    let result = unsafe { libc::ioctl(volume.as_raw_fd(), UBI_IOCVOLUP as _, &raw const length) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

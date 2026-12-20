@@ -1,0 +1,238 @@
+use std::io::{self, Read, Write};
+
+use bootctl::approved::Package;
+use bootctl::{ImageEvidence, Record, RunningSystem, Slot, Snapshot, TxnError, txn};
+use sha2::{Digest, Sha256};
+
+use crate::maintenance::Approvals;
+use crate::target::SlotVolume;
+use crate::verify::invalid;
+use crate::{UbiStore, current_target, require_lab, sys};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Install {
+    pub boot_id: [u8; 16],
+    pub slot: Slot,
+    pub seq: u32,
+    pub approval_sequence: u64,
+    pub package: Package,
+}
+
+fn refused(error: TxnError) -> io::Error {
+    io::Error::other(format!("install refused: {error:?}"))
+}
+
+fn transfer(
+    source: &mut impl Read,
+    mut output: impl Write,
+    bytes: u32,
+    expected: &[u8; 32],
+    last: bool,
+    before_finish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 65536];
+    let mut hash = Sha256::new();
+    let mut left = bytes as usize;
+    if left == 0 {
+        return Err(invalid("empty install payload"));
+    }
+    loop {
+        let n = left.min(buffer.len());
+        source.read_exact(&mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        left -= n;
+        if left == 0 {
+            if <[u8; 32]>::from(hash.finalize()) != *expected {
+                return Err(invalid("install stream digest mismatch"));
+            }
+            if last && source.read(&mut [0])? != 0 {
+                return Err(invalid("trailing install data"));
+            }
+            before_finish()?;
+            output.write_all(&buffer[..n])?;
+            return Ok(());
+        }
+        output.write_all(&buffer[..n])?;
+    }
+}
+
+impl UbiStore {
+    pub fn install(
+        &mut self,
+        running: &RunningSystem,
+        request: &Install,
+        approvals: Approvals<'_>,
+        mut input: impl Read,
+    ) -> io::Result<Record> {
+        require_lab().map_err(io::Error::other)?;
+        let boot = running.boot();
+        let slot = request.slot;
+        if running.boot_id() != &request.boot_id || slot == boot.slot {
+            return Err(invalid("wrong install boot or slot"));
+        }
+        let before = Snapshot::load(self);
+        let record = before
+            .newest()
+            .ok_or_else(|| invalid("no install record"))?;
+        if !before.consistent() || record.seq != request.seq || record.active != boot.slot {
+            return Err(invalid("install record mismatch"));
+        }
+        let (list, approved) = approvals.authorize()?;
+        let package = &request.package;
+        if approved.sequence != request.approval_sequence || !approved.builds.holds(package) {
+            return Err(invalid("unapproved install"));
+        }
+        let active = approved
+            .builds
+            .by_fit(&running.build().fit_sha256)
+            .filter(|p| p.identity == *running.build())
+            .ok_or_else(|| invalid("unapproved running pair"))?;
+        let held = self.open_slot(boot.slot)?;
+        let measured_active = held.verify(active)?;
+        let fit = SlotVolume::boot(slot, self.target.major);
+        let system = SlotVolume::system(slot, self.target.major);
+        let retry = !record.is_bootable(slot);
+        let fit_file = fit.open_for_update(retry)?;
+        let system_file = system.open_for_update(retry)?;
+        let stable = |store: &Self| {
+            if store.failed
+                || store.target.read_only
+                || current_target().map_err(io::Error::other)? != store.target
+            {
+                return Err(invalid("install target changed"));
+            }
+            held.check(store)?;
+            if approvals.read_list()? != list {
+                return Err(invalid("install approval changed"));
+            }
+            Ok(())
+        };
+        stable(self)?;
+        if Snapshot::load(self) != before {
+            return Err(invalid("install record changed during preflight"));
+        }
+        let lease =
+            txn::begin_verified_update(self, running, slot, &measured_active).map_err(refused)?;
+        let check = |store: &mut Self| {
+            stable(store)?;
+            lease.recheck(store, boot).map_err(refused)?;
+            Ok(())
+        };
+        check(self)?;
+        sys::start_volume_update(&fit_file, 0)?;
+        fit_file.sync_all()?;
+        fit.check()?;
+
+        let build = package.identity;
+        check(self)?;
+        sys::start_volume_update(&system_file, build.system.bytes)?;
+        transfer(
+            &mut input,
+            &system_file,
+            build.system.bytes,
+            &build.system.sha256,
+            false,
+            || check(self),
+        )?;
+        system_file.sync_all()?;
+        system.check()?;
+
+        check(self)?;
+        sys::start_volume_update(&fit_file, package.fit_bytes)?;
+        transfer(
+            &mut input,
+            &fit_file,
+            package.fit_bytes,
+            &build.fit_sha256,
+            true,
+            || check(self),
+        )?;
+        fit_file.sync_all()?;
+        check(self)?;
+        let installed = self.open_slot(slot)?;
+        let readback = installed.verify(package)?;
+        let bound = approved
+            .builds
+            .by_fit(&readback.fit_sha256)
+            .ok_or_else(|| invalid("unapproved installed FIT"))?;
+        installed.check(self)?;
+        check(self)?;
+        let evidence = ImageEvidence {
+            manifest: build,
+            readback,
+            fit_system: bound.identity.system,
+        };
+        txn::mark_installed(self, boot, lease, &evidence).map_err(refused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_boundaries_and_short_reads() {
+        for size in [1, 65536, 65537, 131072] {
+            let payload = vec![42; size];
+            let hash = Sha256::digest(&payload).into();
+            let (prefix, rest) = payload.split_at(size.min(17));
+            let mut input = prefix.chain(rest).chain(&b"fit"[..]);
+            let mut output = Vec::new();
+            transfer(
+                &mut input,
+                &mut output,
+                size as u32,
+                &hash,
+                false,
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(output, payload);
+            output.clear();
+            transfer(
+                &mut input,
+                &mut output,
+                3,
+                &Sha256::digest(b"fit").into(),
+                true,
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(output, b"fit");
+        }
+    }
+
+    #[test]
+    fn failed_transfer_withholds_last_chunk() {
+        let bytes = 65539;
+        let payload = vec![17; bytes];
+        let hash = Sha256::digest(&payload).into();
+        for last in [true, false] {
+            for fault in 0..if last { 4 } else { 3 } {
+                let mut data = payload.clone();
+                match fault {
+                    0 => data.truncate(bytes - 1),
+                    1 => data[bytes - 1] ^= 1,
+                    2 => (),
+                    _ => data.push(0),
+                }
+                let mut output = Vec::new();
+                let mut reached = false;
+                let result = transfer(
+                    &mut data.as_slice(),
+                    &mut output,
+                    bytes as u32,
+                    &hash,
+                    last,
+                    || {
+                        reached = true;
+                        Err(io::Error::other("approval changed"))
+                    },
+                );
+                assert!(result.is_err());
+                assert_eq!(reached, fault == 2);
+                assert_eq!(output, &payload[..65536]);
+            }
+        }
+    }
+}
