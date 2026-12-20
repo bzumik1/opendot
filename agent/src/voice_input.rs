@@ -1326,6 +1326,83 @@ mod tests {
         }
     }
 
+    struct DelayedTap {
+        source: TapSource,
+        clock: Arc<AtomicU64>,
+        delay_ns: u64,
+        delay_on: Supply,
+    }
+
+    impl AudioSource for DelayedTap {
+        fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+            let result = self.source.read(frame);
+            if result == self.delay_on {
+                self.clock.fetch_add(self.delay_ns, Ordering::SeqCst);
+            }
+            result
+        }
+
+        fn capture(&self) -> Captures {
+            self.source.capture()
+        }
+
+        #[cfg(feature = "simulated-peripherals")]
+        fn discard(&mut self) {
+            self.source.discard();
+        }
+    }
+
+    #[test]
+    fn encrypted_audio_rechecks_switch_age_after_dequeue() {
+        for age50 in [false, true] {
+            let limit = if age50 { 50_000_000 } else { 100_000_000 };
+            for delay_on in [Supply::Frame, Supply::End] {
+                for delay_ns in [limit - 1, limit] {
+                    let profile = Profile { age50, ..stepped() };
+                    let Built { mut capture, .. } = build(profile, &options(None)).unwrap();
+                    let tap = capture.tap.clone();
+                    let clock = Arc::clone(capture.stepped.as_ref().unwrap());
+                    let voice = Arc::new(Voice::with_source(
+                        Timing::default(),
+                        Box::new(move |frames| {
+                            Some(Box::new(DelayedTap {
+                                source: TapSource(tap.start(frames as usize * FRAME_SAMPLES)?),
+                                clock: Arc::clone(&clock),
+                                delay_ns,
+                                delay_on,
+                            }))
+                        }),
+                    ));
+                    capture.voice = Arc::clone(&voice);
+                    let mut config = noise_config();
+                    config.voice = Some(Arc::clone(&voice));
+                    let mut client = connect(start(config));
+                    subscribe_client(&mut client, 4);
+                    open(&mut capture);
+                    voice.start(1).unwrap();
+                    steps(&mut capture, 700 * FRAMES_PER_MS);
+                    accept(&mut client);
+                    let expired = delay_ns == limit;
+                    let sent = u32::from(!expired || delay_on == Supply::End);
+                    if sent == 1 {
+                        assert_eq!(audio(&client.expect(AUDIO)).unwrap().len(), FRAME_BYTES);
+                    }
+                    if expired {
+                        assert!(client.expect(RUN_REQUEST).is_empty());
+                        assert!(capture.tap.start(1).is_none());
+                        assert!(capture.tap.dropped() > 0);
+                    } else {
+                        assert_eq!(client.expect(AUDIO), [0x10, 1]);
+                    }
+                    assert_eq!(voice.status().sent, sent);
+                    end_run(&mut client);
+                    wait_phase(&voice, "idle");
+                    expect_silence(&mut client);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for_the_next() {
         let speech: Arc<[i16]> = (0..4000)

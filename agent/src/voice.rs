@@ -1587,6 +1587,14 @@ impl Voice {
                         }
                         Supply::End => Message::default().bool(2, true).into_bytes(),
                     };
+                    if inner
+                        .source
+                        .as_ref()
+                        .is_none_or(|source| source.capture() == Capture::Lost)
+                    {
+                        inner.abort("the input closed during delivery");
+                        continue;
+                    }
                     #[cfg(feature = "simulated-peripherals")]
                     if self.unconfirmed(inner, Instant::now()).is_some() {
                         inner.lose_ring("ring confirmation expired during input");

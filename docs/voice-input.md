@@ -82,6 +82,14 @@ The input checks the reading again under the queue lock when the listener return
 
 Tests advance the clock inside the callback to one nanosecond before the 100 ms limit, exactly to the limit and past it. They also cover an active queue and a refused start followed by clock reversal. The simulation tests delay a switch query by 100 or 150 ms with and without a session. They check the listener, queue, lost session and hold. A separate 50 ms delay tests admission one nanosecond before expiry and at expiry. These checks cover software delays after polling begins. They cannot detect an unreported physical press or bound the time before an event reaches the kernel.
 
+### Final check before handing a frame to the connection
+
+A successful queue read can become invalid before the agent hands the message to the connection. After encoding each 512-sample frame or end marker, the sender checks the source again. A lost session aborts the run, drops the remaining queue and sends the stop request without handing over the stale message. A completed capture can still have valid queued audio. The check leaves ordinary capture transitions to the existing observer and precedes the final ring check.
+
+The Noise loopback test `encrypted_audio_rechecks_switch_age_after_dequeue` uses generated periods and advances the switch clock inside the source after a successful read. With both the 50 ms and 100 ms policies it checks a frame and an end marker one nanosecond before expiry and at expiry. Before the fix a frame was delivered at expiry. The test passes on the HP host and under ARM64 user-mode emulation. No physical input or output is involved.
+
+The check ends at the handoff to the connection. It cannot revoke a message already accepted by the transport or bound the time spent sealing it, flushing a partial write or delivering it over the network.
+
 ### Drift
 
 The gate measures the sample clock against the host clock and stays closed until the rate is qualified. Up to 500 ppm is covered by the retention. Beyond it the input closes as `unsynced` and does not open again until the rate is back.
