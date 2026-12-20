@@ -1,5 +1,6 @@
 use std::io;
 
+use bootctl::approved::Approved;
 use bootctl::confirm::DeviceKey;
 use bootctl::{
     BootInfo, BuildIdentity, Order, RecordStore, RunningSystem, Snapshot, TrialRequest, txn,
@@ -41,6 +42,18 @@ fn checked<S: RecordStore, T>(
     Ok(request)
 }
 
+fn with_approvals<T>(
+    approvals: Approvals<'_>,
+    measure: impl FnOnce(&Approved) -> io::Result<T>,
+) -> io::Result<T> {
+    let (bytes, approved) = approvals.authorize()?;
+    let held = measure(&approved)?;
+    if approvals.read_list()? != bytes {
+        return Err(invalid("trial approval changed"));
+    }
+    Ok(held)
+}
+
 impl UbiStore {
     pub fn authorize_trial(
         &mut self,
@@ -74,36 +87,34 @@ impl UbiStore {
             return Err(invalid("trial device or boot mismatch"));
         }
         checked(self, running.boot(), running.build(), order, |store| {
-            let (bytes, approved) = approvals.authorize()?;
-            let resolve = |build: &BuildIdentity| {
-                approved
-                    .builds
-                    .by_fit(&build.fit_sha256)
-                    .filter(|p| p.identity == *build)
-                    .ok_or_else(|| invalid("unapproved trial pair"))
-            };
-            let candidate = resolve(&order.build)?;
-            let active = if require_running_files {
-                Some((
-                    resolve(running.build())?,
-                    store.open_slot(running.boot().slot)?,
-                ))
-            } else {
-                None
-            };
-            let target = store.open_slot(order.slot)?;
-            if let Some((package, files)) = &active {
-                files.verify(package)?;
-            }
-            target.verify(candidate)?;
-            if let Some((_, files)) = &active {
-                files.check(store)?;
-            }
-            target.check(store)?;
-            if approvals.read_list()? != bytes {
-                return Err(invalid("trial approval changed"));
-            }
-            Ok((active.map(|(_, files)| files), target))
+            with_approvals(approvals, |approved| {
+                let resolve = |build: &BuildIdentity| {
+                    approved
+                        .builds
+                        .by_fit(&build.fit_sha256)
+                        .filter(|p| p.identity == *build)
+                        .ok_or_else(|| invalid("unapproved trial pair"))
+                };
+                let candidate = resolve(&order.build)?;
+                let active = if require_running_files {
+                    Some((
+                        resolve(running.build())?,
+                        store.open_slot(running.boot().slot)?,
+                    ))
+                } else {
+                    None
+                };
+                let target = store.open_slot(order.slot)?;
+                if let Some((package, files)) = &active {
+                    files.verify(package)?;
+                }
+                target.verify(candidate)?;
+                if let Some((_, files)) = &active {
+                    files.check(store)?;
+                }
+                target.check(store)?;
+                Ok((active.map(|(_, files)| files), target))
+            })
         })
     }
 }
@@ -113,6 +124,63 @@ mod tests {
     use super::*;
     use bootctl::mem::{MemStore, OpKind};
     use bootctl::{BootReason, Record, Slot, SystemId};
+
+    #[test]
+    fn replacing_an_approved_list_during_measurement_requires_a_new_check() {
+        use bootctl::approved::{Builds, body, signed_message, with_signature};
+        use bootctl::identity::hex;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("trial-approvals-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let list = dir.join("approved");
+        let replacement = dir.join("next");
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let approvals = Approvals {
+            approver: &key.verifying_key(),
+            list: &list,
+        };
+        let mut builds = Builds::default();
+        builds
+            .add(&["v2", "4096", &hex(&[2; 32]), "4096", &hex(&[2; 32])])
+            .unwrap();
+        for (sequence, path) in [(1, &list), (2, &replacement)] {
+            let text = body(sequence, &builds);
+            fs::write(
+                path,
+                with_signature(&text, &key.sign(&signed_message(&text)).to_bytes()),
+            )
+            .unwrap();
+        }
+        let (boot, order, record) = fixture();
+        let mut store = copies(record);
+        let attempt = |store: &mut MemStore, replace: bool| {
+            checked(store, &boot, &build(1), &order, |_| {
+                with_approvals(approvals, |approved| {
+                    assert_eq!(approved.sequence, if replace { 1 } else { 2 });
+                    assert_eq!(
+                        approved
+                            .builds
+                            .by_fit(&order.build.fit_sha256)
+                            .unwrap()
+                            .identity,
+                        order.build
+                    );
+                    if replace {
+                        fs::rename(&replacement, &list)?;
+                    }
+                    Ok(())
+                })
+            })
+        };
+        let error = attempt(&mut store, true).unwrap_err();
+        assert_eq!(error.to_string(), "trial approval changed");
+        assert_eq!(attempt(&mut store, false).unwrap().seq(), order.seq);
+        assert!(store.log.iter().all(|op| op.kind == OpKind::Read));
+        fs::remove_file(list).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     fn build(n: u8) -> BuildIdentity {
         BuildIdentity {
