@@ -12,7 +12,7 @@ cp -R "$work/sysroot/usr/share/alsa" "$root/usr/share"
 cp "$work/sysroot/usr/bin/aplay" "$root/usr/bin"
 ln -s aplay "$root/usr/bin/arecord"
 ln -s /bin/busybox "$root/usr/bin/sha256sum"
-cp "$work/opendot-agent" "$root/"
+cp "$work/agent-ul9" "$work/opendot-agent" "$root/"
 cp "$work/test-ul9" "$work/test-agent" "$work/word.pcm" "$work/command.pcm" "$work/okay_nabu.tflite" "$dir/init" "$dir/cases" "$root"
 chmod +x "$root/init"
 image=$work/kernel/arch/arm64/boot/Image

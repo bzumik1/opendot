@@ -55,7 +55,11 @@ impl Ul9 {
     }
 
     pub fn period(&mut self) -> Result<State, Fault> {
-        self.pump.period(|pipeline, clock, shared| {
+        self.period_with(|_, _| {})
+    }
+
+    pub fn period_with(&mut self, released: impl FnOnce(&[f32], u64)) -> Result<State, Fault> {
+        self.pump.period_with(released, |pipeline, clock, shared| {
             let start = clock();
             if start == 0 {
                 return Err(Reason::Clock);
@@ -107,8 +111,9 @@ impl Pump {
         self.stream.take().map_or(Ok(()), Stream::close)
     }
 
-    fn period(
+    fn period_with(
         &mut self,
+        released: impl FnOnce(&[f32], u64),
         observe: impl FnOnce(&mut Pipeline, &Clock, &Shared) -> Result<(Status, Option<u64>), Reason>,
     ) -> Result<State, Fault> {
         let stream = self.stream.as_mut().ok_or(Fault::State)?;
@@ -126,7 +131,9 @@ impl Pump {
             }
         };
         let state = decoded(&self.scratch.0, |block| {
-            self.core.process(block, timing.end, |_| {}, observe)
+            let end = timing.end.mono_ns.saturating_sub(timing.end.uncertainty_ns);
+            self.core
+                .process(block, timing.end, |samples| released(samples, end), observe)
         });
         self.scratch.wipe();
         if !matches!(
@@ -174,35 +181,51 @@ mod tests {
                     };
                     for _ in 0..30 {
                         advance();
-                        pump.period(clean).unwrap();
+                        pump.period_with(|_, _| {}, clean).unwrap();
                     }
                     let mut session = tap.start(16000).unwrap();
+                    let mut heard = false;
                     for _ in 0..30 {
                         advance();
-                        assert_eq!(pump.period(clean), Ok(State::Open));
+                        let mut delivered = false;
+                        let result = pump.period_with(
+                            |samples, end_ns| {
+                                assert_eq!(end_ns, ns.load(Ordering::SeqCst));
+                                assert_eq!(samples.len(), PERIOD / 6);
+                                delivered = true;
+                                heard |= samples.iter().any(|v| *v != 0.0);
+                            },
+                            clean,
+                        );
+                        assert_eq!(result, Ok(State::Open));
+                        assert!(delivered);
                         assert!(pump.scratch.0.iter().all(|v| *v == 0));
                     }
+                    assert!(heard);
                     let mut audio = [0; 160];
                     assert_eq!(session.read(&mut audio), Read::Samples);
                     assert!(audio.iter().any(|v| *v != 0));
                     advance();
-                    let result = pump.period(|pipeline, clock, shared| {
-                        if reason == Closed::Fault {
-                            return Err(Reason::Gate(reason));
-                        }
-                        shared.close();
-                        assert_eq!(session.read(&mut audio), Read::Lost);
-                        let reading = match reason {
-                            Closed::Muted => MuteReading::Muted,
-                            Closed::Unknown => MuteReading::Unknown,
-                            _ => panic!("unexpected switch read"),
-                        };
-                        pipeline.observe(TimedReading {
-                            reading,
-                            taken_ns: clock(),
-                        });
-                        Ok((Status::Ok, None))
-                    });
+                    let result = pump.period_with(
+                        |_, _| panic!("released after fault"),
+                        |pipeline, clock, shared| {
+                            if reason == Closed::Fault {
+                                return Err(Reason::Gate(reason));
+                            }
+                            shared.close();
+                            assert_eq!(session.read(&mut audio), Read::Lost);
+                            let reading = match reason {
+                                Closed::Muted => MuteReading::Muted,
+                                Closed::Unknown => MuteReading::Unknown,
+                                _ => panic!("unexpected switch read"),
+                            };
+                            pipeline.observe(TimedReading {
+                                reading,
+                                taken_ns: clock(),
+                            });
+                            Ok((Status::Ok, None))
+                        },
+                    );
                     if reason == Closed::Xrun {
                         assert_eq!(result, Err(Fault::Xrun));
                     } else {
@@ -213,7 +236,7 @@ mod tests {
                     assert!(tap.dropped() > 0);
                     assert!(tap.start(160).is_none());
                     assert!(pump.stream.is_none());
-                    assert_eq!(pump.period(clean), Err(Fault::State));
+                    assert_eq!(pump.period_with(|_, _| {}, clean), Err(Fault::State));
                 });
             }
         }

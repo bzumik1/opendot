@@ -1078,7 +1078,11 @@ impl Voice {
         }
     }
 
-    #[cfg(any(test, feature = "simulated-voice-input"))]
+    #[cfg(any(
+        test,
+        feature = "simulated-voice-input",
+        all(feature = "ul9-input", opendot_ul9)
+    ))]
     pub fn captured(&self) {
         let mut inner = self.lock();
         let before = inner.phase.name();

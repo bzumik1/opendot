@@ -2,9 +2,9 @@
 
 The crate `wake-word/` recognises one fixed phrase in 16 kHz mono PCM on the device, without a network. The agent can feed it with the microphone stream that the mute gate has released ([voice-input.md](voice-input.md)) and start one Assist run when it hears the phrase ([voice-satellite.md](voice-satellite.md)).
 
-**It only listens to the simulated UL9 input. Nothing opens a microphone, all speech below was made by speech synthesisers, and no number below was measured on an Echo.**
+**All results below use simulated UL9 input and synthesized speech. No number below was measured on an Echo.**
 
-It is off by default, twice: the code is only in a build with the feature `simulated-voice-input`, and that build listens only when it is given a model.
+Wake detection is off by default. The simulation needs the feature `simulated-voice-input` and an explicit model. The [dedicated UL9 agent](voice-input.md#dedicated-ul9-agent) uses the same listener and refuses startup pending physical mute evidence.
 
 ```sh
 tools/wake-word-models.sh local/wake-word

@@ -28,6 +28,8 @@ mod history;
 mod http_source;
 #[cfg(feature = "announce-https")]
 mod https_source;
+#[cfg(all(feature = "ul9-input", opendot_ul9))]
+mod live_voice;
 #[cfg(all(feature = "announce", opendot_aloop))]
 #[path = "../../tools/loopback-pcm.rs"]
 #[allow(dead_code)]
@@ -47,10 +49,18 @@ mod session_time;
 #[cfg(feature = "announce")]
 mod speech;
 mod stop;
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "ul9-input", opendot_ul9)
+))]
+mod tap_voice;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
-#[cfg(feature = "simulated-voice-input")]
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "ul9-input", opendot_ul9)
+))]
 mod wake;
 #[cfg(feature = "announce")]
 mod wav;
@@ -196,6 +206,8 @@ fn usage() -> String {
     for (option, meaning) in OPTIONS {
         text.push_str(&format!("\n  {option}\n      {meaning}"));
     }
+    #[cfg(all(feature = "ul9-input", opendot_ul9))]
+    text.push_str(&format!("\n\n{}", live_voice::USAGE));
     text
 }
 
@@ -705,6 +717,11 @@ fn main() -> ExitCode {
                 println!("{}", usage());
                 return ExitCode::SUCCESS;
             }
+            #[cfg(all(feature = "ul9-input", opendot_ul9))]
+            if args[0] == "serve-ul9" {
+                println!("{}", live_voice::USAGE);
+                return ExitCode::SUCCESS;
+            }
             if args[0] == "status" {
                 println!(
                     "Usage: opendot-agent status\nPrint a JSON snapshot of the system and exit."
@@ -730,6 +747,14 @@ fn main() -> ExitCode {
                 println!("the encrypted API answers");
                 ExitCode::SUCCESS
             }
+            Err(e) => {
+                eprintln!("opendot-agent: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        #[cfg(all(feature = "ul9-input", opendot_ul9))]
+        Some("serve-ul9") => match live_voice::serve(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("opendot-agent: {e}");
                 ExitCode::FAILURE

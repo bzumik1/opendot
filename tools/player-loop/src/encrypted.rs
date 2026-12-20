@@ -344,3 +344,63 @@ fn agent_cli_playback() {
         "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
     );
 }
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn agent_ul9_admission() {
+    use std::os::unix::fs::OpenOptionsExt;
+    require_guest();
+    let mac = "02:00:00:00:00:01";
+    let key = "/tmp/ul9-key";
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(key)
+        .unwrap();
+    writeln!(file, "{mac} {}", crate::api::tests::KEY).unwrap();
+    drop(file);
+    let args = [
+        "serve-ul9",
+        "127.0.0.1:0",
+        mac,
+        key,
+        "/okay_nabu.tflite",
+        "tlv320adc5140",
+        "0",
+        "/dev/input/event0",
+        "/sys/bus/i2c/devices/0-0008",
+    ];
+    let refuse = |binary: &str, args: &[&str], code, why: &str| {
+        let output = Command::new(binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!message.contains(crate::api::tests::KEY));
+        assert!(!message.contains("serving encrypted Assist"));
+        assert!(message.contains(why), "expected {why}");
+    };
+    refuse("/opendot-agent", &args, 2, "Usage:");
+    for (field, bad) in [
+        (5, "tlv"),
+        (6, "3"),
+        (6, "01"),
+        (7, "/dev/input/event00"),
+        (8, "/sys/bus/i2c/devices/0-0009"),
+    ] {
+        let mut changed = args;
+        changed[field] = bad;
+        refuse("/agent-ul9", &changed, 1, "Usage: opendot-agent serve-ul9");
+    }
+    for sku in ["tlv320adc5140", "ak5704"] {
+        let mut valid = args;
+        valid[5] = sku;
+        refuse("/agent-ul9", &valid, 1, "unverified microphone mute switch");
+    }
+    std::fs::remove_file(key).unwrap();
+    refuse("/agent-ul9", &args, 1, "cannot read key file");
+}

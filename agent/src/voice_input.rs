@@ -1,19 +1,13 @@
 use crate::{
     Console, Options,
-    voice::{
-        AudioSource, Capture as Captures, FRAME_BYTES, FRAME_SAMPLES, Mute, SAMPLE_RATE, Supply,
-        Timing, Voice,
-    },
+    tap_voice::{read, voice},
+    voice::{Mute, SAMPLE_RATE, Voice},
     wake::Listener,
 };
-use micprobe::{
-    frame::{Capture as Planar, UL9_RATE},
-    mute::Closed,
-};
+use micprobe::frame::{Capture as Planar, UL9_RATE};
 use std::{
-    fs,
     hint::black_box,
-    io::{self, BufRead, Read},
+    io::{BufRead, Read},
     path::Path,
     sync::{
         Arc,
@@ -24,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use voice_input::{
-    Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Reason, Session, State, Tap,
+    Captured, Clock, Input, MAX_LATENCY_MS, Polarity, State, Tap,
     capture::Fault as CaptureFault,
     simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, Timebase, policy},
 };
@@ -66,39 +60,6 @@ enum Command {
     Simulate(Action),
 }
 
-pub struct TapSource(pub Session);
-
-impl AudioSource for TapSource {
-    fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
-        let mut samples = [0i16; FRAME_SAMPLES];
-        match self.0.read(&mut samples) {
-            voice_input::Read::Samples => {
-                for (bytes, sample) in frame.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
-                    *bytes = sample.to_le_bytes();
-                }
-                Supply::Frame
-            }
-            voice_input::Read::Pending => Supply::Pending,
-            voice_input::Read::End => Supply::End,
-            voice_input::Read::Lost => Supply::Lost,
-        }
-    }
-
-    #[cfg(feature = "simulated-peripherals")]
-    fn discard(&mut self) {
-        self.0.restart();
-    }
-
-    fn capture(&self) -> Captures {
-        match self.0.capture() {
-            voice_input::Capture::Waiting => Captures::Waiting,
-            voice_input::Capture::Running => Captures::Running,
-            voice_input::Capture::Over => Captures::Over,
-            voice_input::Capture::Lost => Captures::Lost,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile {
     polarity: Polarity,
@@ -131,21 +92,6 @@ pub fn profile(name: &str) -> Option<Profile> {
     Some(profile)
 }
 
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let failed = |e: io::Error| format!("cannot read {}: {e}", path.display());
-    if !fs::metadata(path).map_err(failed)?.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let mut data = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut data))
-        .map_err(failed)?;
-    if data.len() > limit {
-        return Err(format!("{} is larger than {limit} bytes", path.display()));
-    }
-    Ok(data)
-}
-
 fn recording(path: &Path) -> Result<Arc<[i16]>, String> {
     let data = read(path, MAX_SPEECH)?;
     let (samples, rest) = data.as_chunks::<2>();
@@ -153,16 +99,6 @@ fn recording(path: &Path) -> Result<Arc<[i16]>, String> {
         return Err(format!("{} is not 16-bit audio", path.display()));
     }
     Ok(samples.iter().map(|s| i16::from_le_bytes(*s)).collect())
-}
-
-fn voice(tap: Tap) -> Voice {
-    Voice::with_source(
-        Timing::default(),
-        Box::new(move |frames| {
-            let session = tap.start(frames as usize * FRAME_SAMPLES)?;
-            Some(Box::new(TapSource(session)))
-        }),
-    )
 }
 
 struct Built {
@@ -350,15 +286,6 @@ impl Drop for Guard {
     }
 }
 
-fn mute(state: State) -> Option<Mute> {
-    match state {
-        State::Open => Some(Mute::Off),
-        State::Rearming => None,
-        State::Closed(Reason::Gate(Closed::Muted)) => Some(Mute::On),
-        State::Closed(_) => Some(Mute::Unknown),
-    }
-}
-
 impl Capture {
     fn run(mut self, queue: &Receiver<Action>) {
         let _guard = Guard(Arc::clone(&self.voice));
@@ -399,10 +326,7 @@ impl Capture {
             CaptureFault::Xrun => self.input.xrun(),
             _ => self.input.fault(),
         };
-        if let Some(listener) = &mut self.listener {
-            listener.clear();
-        }
-        self.seen = self.follow(self.seen, state);
+        self.follow(state);
     }
 
     fn generate(&mut self) -> (Period, Captured, u64) {
@@ -421,24 +345,16 @@ impl Capture {
                 started = listener.hear(samples, end_ns, || clock());
             }
         });
-        if state != State::Open
-            && let Some(listener) = &mut self.listener
-        {
-            listener.clear();
-        }
         if started {
             eprintln!("input: started at frame {}", self.microphones.frame());
         }
-        self.seen = self.follow(self.seen, state);
-        self.voice.captured();
+        self.follow(state);
         state
     }
 
-    fn follow(&self, last: State, state: State) -> State {
-        if state != last {
-            if let Some(mute) = mute(state) {
-                self.voice.set_mute(mute);
-            }
+    fn follow(&mut self, state: State) {
+        crate::tap_voice::update(&self.voice, self.listener.as_mut(), self.seen, state);
+        if state != self.seen {
             let frame = self.microphones.frame();
             match state {
                 State::Open => eprintln!("input: open at frame {frame}"),
@@ -449,7 +365,7 @@ impl Capture {
                 ),
             }
         }
-        state
+        self.seen = state;
     }
 
     fn act(&mut self, action: Action) {
@@ -586,7 +502,13 @@ mod tests {
             },
         },
     };
+    use crate::{
+        tap_voice::{TapSource, mute},
+        voice::{AudioSource, Capture as Captures, FRAME_BYTES, FRAME_SAMPLES, Supply, Timing},
+    };
+    use micprobe::mute::Closed;
     use std::{env, path::PathBuf};
+    use voice_input::Reason;
     use voice_input::{MAX_PERIOD_BYTES, MAX_PERIOD_FRAMES, Read as Pulled, Session};
 
     const HOLD: u64 = 250 * FRAMES_PER_MS;

@@ -59,7 +59,7 @@ impl Listener {
         self.detector.known().phrase
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "simulated-voice-input"))]
     pub fn is_listening(&self) -> bool {
         self.heard.is_some()
     }
@@ -115,7 +115,7 @@ impl Listener {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "simulated-voice-input"))]
 mod tests {
     use super::*;
     use crate::{

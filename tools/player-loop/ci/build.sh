@@ -17,3 +17,6 @@ cargo test --locked --target aarch64-unknown-linux-musl --release --no-run \
     -p voice-input --lib --message-format=json-render-diagnostics >"$work/ul9.json"
 bin=$(jq -ser 'map(select(.target.name=="voice_input" and .profile.test and .executable)) | if length==1 then .[0].executable else error("missing or duplicate UL9 test binary") end' "$work/ul9.json")
 cp "$bin" "$work/test-ul9"
+cargo build --locked --target aarch64-unknown-linux-musl --release \
+    -p opendot-agent --bin opendot-agent --features ul9-input
+cp "$work/cargo/aarch64-unknown-linux-musl/release/opendot-agent" "$work/agent-ul9"

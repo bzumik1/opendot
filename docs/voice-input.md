@@ -1,6 +1,6 @@
 # From the microphone pipeline to the voice satellite
 
-The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 channels, 96 kHz, [mic.md](mic.md)) to the agent's Assist satellite (16 kHz mono PCM over Noise, [voice-satellite.md](voice-satellite.md)). **Everything here runs on generated frames and a simulated mute switch. Only the opt-in ARM64 guest tests open a virtual capture device. No test opens an Echo microphone.**
+The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 channels, 96 kHz, [mic.md](mic.md)) to the agent's Assist satellite (16 kHz mono PCM over Noise, [voice-satellite.md](voice-satellite.md)). **All successful voice runs use generated frames. The physical input refuses startup pending mute evidence. No test opens an Echo microphone.**
 
 ## What is built
 
@@ -11,6 +11,8 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Bounded adapter for one interleaved `S32_LE` period, `Input::period` | `voice-input/src/period.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input`; its capture feeds every generated period through `Input::period_with` | `agent/src/voice_input.rs` | no |
+| `serve-ul9`, feature `ul9-input` and cfg `opendot_ul9` | `agent/src/live_voice.rs` | no |
+| Shared gated session, mute reporting and 16 kHz frames | `agent/src/tap_voice.rs` | no |
 | A wake word that starts a run, `--wake-word`, off without it ([wake-word.md](wake-word.md)) | `wake-word/`, `agent/src/wake.rs` | no |
 | `AudioSource::read` can answer *pending* and *lost*; a source can refuse a start | `agent/src/voice.rs` | yes, unused by `synthetic` |
 
@@ -314,11 +316,25 @@ The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link l
 
 `Ul9::open` takes the input and CPLD paths, the microphone layout and a microphone index. It accepts both supported layouts and indices zero through two. There is no caller-supplied polarity, timing policy, PCM name, clock or replacement switch. [HardwareSwitch::prepare](../tools/micprobe/src/hardware/switch.rs) currently returns `Unsupported` before looking up either path because the reader has no verified polarity or latency bound. No ALSA control or PCM is opened. Connecting a real agent still requires board-specific evidence, verified routing and a way to detect every relevant mute transition, including pulses between reads.
 
-With evidence available, preparation requires an initial verification with matching direct and cached levels, then a checked unmuted reading of the same level. The audio path limits the latency bound to 1–1000 ms. The caller owns the capture loop and calls `period` once per block. The agent has no CLI option for this path. Raw bytes stay inside the reader. Each block passes the end timestamp and uncertainty to the same processing code as the simulation. The queue checks freshness from before the CPLD poll so a slow query consumes the available time.
+With evidence available, preparation requires an initial verification with matching direct and cached levels, then a checked unmuted reading of the same level. The audio path limits the latency bound to 1–1000 ms. The dedicated agent owns the capture loop and calls `period_with` once per block. Raw bytes stay inside the reader. Each block passes the end timestamp and uncertainty to the same processing code as the simulation. The queue checks freshness from before the CPLD poll so a slow query consumes the available time.
 
 Settling, clock qualification and session rearming can continue with the queue closed. Mute, lost confirmation, capture errors and other terminal closures invalidate the session and stop the PCM. Restart requires a new open. On a capture error the reader revokes access before waiting for ALSA to halt. A second halt error cannot replace the capture fault. The raw scratch buffer and the decoded channel buffers are cleared after processing.
 
 The ARM64 lab builds a separate `opendot_ul9` test executable with fake ALSA functions. It verifies refusal without a single ALSA call, revocation before a failing halt and the session lifecycle for both microphone layouts. The lifecycle test injects artificial switch readings into the private processing loop, checks for nonzero audio, then injects mute, unknown state, an observation failure or an overrun. It requires a lost session, discarded queued samples, cleared scratch space, a closed PCM and refusal of further reads. This test cannot establish physical microphone privacy.
+
+### Dedicated UL9 agent
+
+The agent command requires both Cargo feature `ul9-input` and Rust cfg `opendot_ul9`. The latter cannot be combined with the simulation backend. Neither default nor all-feature builds without this cfg expose the command. The image build remains unchanged.
+
+```text
+opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
+```
+
+The command requires an encrypted ESPHome API key matching the MAC and a recognized wake model. It accepts `tlv320adc5140` or `ak5704`, microphone index 0–2, an explicit `/dev/input/eventN` and an explicit `/sys/bus/i2c/devices/N-0008`. It validates the key and model before requesting capture. The current reader refuses the request before opening ALSA or binding the API. There is no automatic board selection, simulated fallback, stdin control, mDNS or playback in this command.
+
+The capture loop presents released mono samples and the earliest possible period end to the local listener. The simulated and physical inputs share the wake detector, tap session adapter and mute updates. The adapter supplies 512-sample frames to the encrypted voice service. On terminal input closure the loop clears the detector, invalidates the voice session, stops capture and exits with an error. On SIGTERM or SIGINT the signal handler waits for capture shutdown and the voice service under the existing deadline. A fresh process is needed after a terminal closure, including mute. Automatic recovery after a physical unmute remains open.
+
+The ARM64 guest starts the dedicated binary with a disposable key and the Okay Nabu model. Both board selections must refuse for missing mute evidence. Invalid paths, unsupported channel indices and a missing key must fail. The simulation binary must reject the command. Successful encrypted streaming, wake and loss of input are tested with the simulated source. A successful physical start and the complete device-to-Assist path remain untested.
 
 ### ALSA identity and cleanup
 
@@ -402,7 +418,7 @@ In a negative control the switch reported after 450 ms while the policy still as
 
 ### ARM64 capture in CI
 
-The [voice-input workflow](../.github/workflows/voice-input.yml) runs [three UL9 safety checks, twelve capture cases and one agent playback case](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds both the test binary and the agent with the Rust musl target and links them against ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
+The [voice-input workflow](../.github/workflows/voice-input.yml) runs [three UL9 safety checks, twelve capture cases, agent playback and physical input admission](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds the simulation and UL9 executables separately with the Rust musl target and ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
 
 Linux 6.12.120 runs at 250 Hz. The job checks the stock driver hash and mounts a separate copy with the [diagnostic drain fix](player-loop.md#a-separate-linux-loopback-defect) over the source file for this build only. An initial run with the stock driver failed the trailing silence assertion in `six_channel_order`. The shipped kernel and source tree are unchanged.
 

@@ -1113,7 +1113,7 @@ mod tests {
     #[cfg(feature = "simulated-voice-input")]
     #[test]
     fn nothing_said_before_the_decision_or_the_blue_is_ever_sent() {
-        use crate::voice_input::TapSource;
+        use crate::tap_voice::TapSource;
         use std::sync::atomic::AtomicU64;
         use voice_input::{
             Clock, Input,
