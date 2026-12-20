@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import tempfile
 import time
 from importlib.metadata import version
@@ -123,8 +124,38 @@ def shows(scene, color):
 
 
 def no_hardware(agent):
-    files = [os.readlink(entry) for entry in pathlib.Path(f"/proc/{agent.process.process.pid}/fd").iterdir()]
-    check(files and not any(name.startswith(HARDWARE) for name in files), f"none of the {len(files)} open files is an input, audio, I2C or sysfs file")
+    parent = pathlib.Path(f"/proc/{agent.process.process.pid}")
+    children = [pathlib.Path("/proc") / pid for path in (parent / "task").glob("*/children")
+                for pid in path.read_text().split()]
+    check(len(children) == 1 and b"simulated-ring-owner" in (children[0] / "cmdline").read_bytes().split(b"\0"),
+          "the panel has an independent ring owner")
+    for process in [parent, *children]:
+        files = [os.readlink(entry) for entry in (process / "fd").iterdir()]
+        check(files and not any(name.startswith(HARDWARE) for name in files),
+              f"none of the {len(files)} open files is an input, audio, I2C or sysfs file")
+    return int(children[0].name)
+
+
+async def owner_loss(agent, assist):
+    await begin(agent, assist)
+    pid = no_hardware(agent)
+    handle = os.pidfd_open(pid)
+    try:
+        if b"simulated-ring-owner" not in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+            raise SystemExit("FAIL: the ring owner disappeared")
+        signal.pidfd_send_signal(handle, signal.SIGKILL)
+    finally:
+        os.close(handle)
+    await asyncio.wait_for(assist.ended.wait(), 10)
+    check(assist.stops == [True], "losing the ring owner aborts speech once")
+    await silent(agent, assist, "lost ring owner")
+    await finish_faulty(agent, assist)
+    since = len(LOG)
+    assist.reset()
+    status = await agent.panel("tap action")
+    check(status.control == "blocked" and not status.wake and not assist.started.is_set()
+          and "panel: action refused, the signalling is not verified\n" in LOG[since:],
+          "no wake or button start after losing the owner")
 
 
 async def begin(agent, assist, frames=5):
@@ -665,6 +696,13 @@ async def disconnection(agent, assist, port, key):
         await assist.client.device_info()
         await asyncio.sleep(0.3)
         check(not assist.started.is_set() and not assist.frames and not rings(since), "a new client gets no run and no light")
+        await agent.start_by_button()
+        await agent.logged("panel: action refused, waiting for the previous pipeline", since)
+        check(not assist.started.is_set() and not assist.frames and not rings(since),
+              "a button cannot overlap the lost pipeline or light the ring")
+        assist.event("VOICE_ASSISTANT_RUN_END")
+        await agent.logged("voice: previous pipeline ended after reconnect", since)
+        check(not assist.started.is_set() and not rings(since), "ending the old pipeline starts nothing")
     say("-- the client disconnects before it answers")
     assist.delay = 5
     assist.reset()
@@ -723,7 +761,11 @@ async def chain(binary, port, key, key_file, chip, source):
 
         say("-- the agent is killed during a run and starts again")
         await begin(agent, assist)
+        since = len(LOG)
         agent.stop()
+        writes = 24 if chip == "lp5036" else 12
+        check(LOG[since:].count(f"ring owner: disconnected, attempts=1, dark=12/12, writes={writes}\n") == 1,
+              "after SIGKILL the ring owner restores every module")
         await assist.client.disconnect(force=True)
         agent = Agent(binary, port, key_file, chip, source, history=agent.history)
         await agent.wait_for("panel: input open")
@@ -762,6 +804,7 @@ async def extra(binary, port, key, key_file, chip, source):
         await agent.wait_for("panel: input open")
         assist = voice.Assist(await voice.connect(port, key))
         await signalling(agent, assist, chip)
+        await owner_loss(agent, assist)
         mute_wins(agent.since)
         await assist.client.disconnect()
         agent.stop()
@@ -862,6 +905,16 @@ def refusals(binary, key_file):
     voice.refused_start(binary, ["--output", "simulated"], "refusing --output without --encryption-key-file", "no output without encryption")
 
 
+def agent_runner(runner):
+    if not runner:
+        return []
+    executable = shutil.which(runner)
+    if not executable:
+        raise SystemExit("missing agent runner")
+    os.environ["OPENDOT_SIMULATED_RING_RUNNER"] = os.path.abspath(executable)
+    return [runner]
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -871,7 +924,7 @@ async def main():
     parser.add_argument("--source", choices=SOURCES)
     parser.add_argument("--default-build")
     args = parser.parse_args()
-    binary = [args.runner, args.binary] if args.runner else [args.binary]
+    binary = [*agent_runner(args.runner), args.binary]
     say(f"aioesphomeapi {version('aioesphomeapi')}")
     directory = tempfile.mkdtemp(prefix="opendot-peripherals-")
     key = base64.b64encode(os.urandom(32)).decode()

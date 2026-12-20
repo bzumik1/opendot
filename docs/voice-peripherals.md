@@ -110,6 +110,16 @@ Limits:
 - A module whose writes keep failing cannot be darkened; it stays as it is.
 - The read-back is the state of the simulated LED. On the hardware this check does not work as it is; see the ring under [What real wiring still needs](#what-real-wiring-still-needs).
 
+### Releasing the simulated ring when the agent dies
+
+With `--peripherals`, the agent starts another copy of its own executable in a separate process group. This process owns the simulated LEDs and the indicator's original state for each module. The agent sends one request at a time through a private Unix socket. There is no listener or socket path. The child gets the socket on standard input and a duplicate of the history directory lock on standard output. It inherits the diagnostic stream but receives no API key or agent environment. The two Python checks with `--runner` pass the emulator path to the parent in `OPENDOT_SIMULATED_RING_RUNNER` so it can also launch the child under QEMU user mode.
+
+The owner checks the connection before each simulated write. EOF, an invalid request or a broken reply ends the session. Cleanup runs in the owner even when the agent exits without running destructors. It removes the artificial delay, restores only modules that still match the indicator's records and retries failed transfers at 100 ms intervals for up to ten attempts. The final log reports how many modules are dark. A foreign module may still be lit. Exhaustion produces an error and a failing exit. A new agent using the same directory cannot acquire the lock during cleanup.
+
+Run `python3 -I tools/test-ring-owner.py target/debug/opendot-agent` on Linux after the all-features build. The [process test](../tools/test-ring-owner.py) lights the volume display on each simulated chip and sends SIGKILL or SIGTERM to the agent. SIGTERM allows a clean agent exit. Neither exit status proves that cleanup finished. With three injected write failures the owner still holds the directory lock after the agent exits, restores all twelve modules on the fourth attempt and allows a fresh agent to start. The [encrypted voice test](../tools/ha-peripherals-check.py) also kills each process separately during speech and checks for cleanup or a single voice abort, respectively.
+
+If the owner exits first, the panel records a fault and blocks voice. A failed socket exchange closes the connection. The agent does not replace the owner mid-session. The simulated state disappears when the owner dies. Killing both processes, losing power and permanent bus faults still require a hardware recovery policy. In particular, a new simulation starts dark even after an unsuccessful cleanup.
+
 ### The history of faults over a restart
 
 A killed and restarted agent must not open a ring that was held a second ago. `DIRECTORY/ring-faults` keeps, for the same boot, whether the ring is held and when the last three faults were. **It keeps neither a verified ring nor a mute state nor audio**: after every start both are unverified as before.
@@ -123,7 +133,7 @@ A killed and restarted agent must not open a ring that was held a second ago. `D
 | the directory cannot be read or written, is not on a tmpfs, or another agent uses it | the agent does not start |
 
 - The times are from `CLOCK_BOOTTIME`, the boot is the kernel's `boot_id`. The time of day and its corrections play no part.
-- The agent creates the last part of the path with mode 0700; the parent has to exist. A lock on the directory keeps a second agent out and ends with the process. There is no default path, so two simulations cannot meet by accident.
+- The agent creates the last part of the path with mode 0700; the parent has to exist. The agent and the ring owner share one lock on the directory. It ends when both processes close it. There is no default path, so two simulations cannot meet by accident.
 - The file has a fixed 256 bytes with a checksum and is overwritten in place, so a full tmpfs does not stop it.
 - A fault closes the microphone first and is written then. The ring counts as verified only after the state was written.
 - When a write fails, the ring is held, and the 10 quiet minutes count only from a write that worked. The file is emptied, so a restart finds it damaged and holds the ring too.
@@ -272,7 +282,7 @@ The [current bench](recovery-limits.md#current-bench-access) lacks USB recovery.
 
 1. **The switch:** its polarity, proved by silent microphones; which button sends which code; how the hardware shows mute and whether it uses these LEDs.
 2. **The ring:** LED currents and from them a ceiling, the order of the modules, and a `Leds` that writes to sysfs. The crate has none. The [kernel transfer checks](peripherals.md#what-sysfs-does-not-tell) cover both drivers in the lab. A live implementation must require synchronous support on every module and handle partial writes. Cached values cannot confirm darkness. The check also adds I2C traffic every 200 ms, not measured.
-3. **A killed agent.** The release runs in `Drop`. After SIGKILL, SIGTERM or a panic (the release profile aborts) real LEDs would stay lit, and the next agent would find the ring `Busy`. The simulation's LEDs end with the process, so no test here covers this. Something independent of the agent has to switch the ring off at service stop, after a crash and before a start.
+3. **A killed agent.** The independent owner above runs with simulated LEDs only. Before enabling hardware, verify actual darkness after a stop and crash, including a failed transfer. Recovery must also handle an owner killed during a transfer and refuse startup with unconfirmed state without overwriting a hardware mute indication.
 4. **One switch.** In the simulation the gate and the panel have separate switches. On the hardware both must follow the same device, each with its own evdev client and queue.
 5. **The input loop.** The panel reads when a simulated event is pending. A real one has to wait on the descriptor.
 6. **The microphone:** a source of `HardwareReading`s that is latched or fast enough for the press that must not be missed, and everything in [mic.md](mic.md).

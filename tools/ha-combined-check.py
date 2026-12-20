@@ -378,8 +378,14 @@ async def defaults(bench, default_binary):
     supervisor = (BOARD / "rootfs-overlay/usr/sbin/opendot-agent-supervise").read_text()
     starts = re.findall(r"set -- serve (.*)", supervisor)
     check(len(starts) == 2 and {word for line in starts for word in re.findall(r"--[a-z-]+", line)} <= SERVICE_OPTIONS, "the service passes no option of voice, sensors, output or announcements")
-    builds = re.findall(r"cargo build .*", (BOARD / "post-build.sh").read_text())
-    check(len(builds) == 1 and "feature" not in builds[0], "the image builds the default features")
+    script = (BOARD / "post-build.sh").read_text().replace("\\\n", " ")
+    builds = [line for line in script.splitlines() if "cargo build " in line and "-p opendot-agent" in line]
+    check(len(builds) == 1 and "feature" not in builds[0] and "AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}" in script,
+          "the image builds the default agent unless HTTPS is requested")
+    options = script.split(builds[0], 1)[1].split('env -i "$@"', 1)[0].strip().splitlines()
+    check(options[:3] == ['if [ "$AGENT_HTTPS" = 1 ]; then', '\tset -- "$@" --features announce-https', 'fi']
+          and not any("set --" in line for line in options[3:]),
+          "only the explicit HTTPS profile adds agent features")
     manifest = (REPOSITORY / "agent/Cargo.toml").read_text()
     check(not re.search(r"^default\s*=", manifest, re.M), "no feature is on by default")
 
@@ -393,7 +399,7 @@ async def main():
     parser.add_argument("--source", choices=panels.SOURCES, action="append")
     arguments = parser.parse_args()
     say(f"aioesphomeapi {version('aioesphomeapi')}")
-    runner = [arguments.runner] if arguments.runner else []
+    runner = panels.agent_runner(arguments.runner)
     directory = pathlib.Path(tempfile.mkdtemp())
     media = announce.Source()
     await media.start()

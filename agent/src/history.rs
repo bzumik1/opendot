@@ -68,6 +68,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn share_lock(&self) -> io::Result<File> {
+        self._lock.try_clone()
+    }
+
     pub fn open(directory: &Path) -> Result<(Self, History), String> {
         let shown = directory.display();
         let failed = |e: io::Error| format!("cannot use --ring-history {shown}: {e}");

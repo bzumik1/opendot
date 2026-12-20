@@ -736,6 +736,13 @@ fn main() -> ExitCode {
         _ => {}
     }
     match args.first().and_then(|a| a.to_str()) {
+        #[cfg(feature = "simulated-peripherals")]
+        Some("simulated-ring-owner") if args.len() == 2 => {
+            match args[1].to_str().and_then(panel::profile) {
+                Some(profile) => panel::worker(profile),
+                None => ExitCode::FAILURE,
+            }
+        }
         Some("status") if args.len() == 1 => {
             let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
             let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();

@@ -1,3 +1,4 @@
+mod owner;
 use crate::{
     Console,
     console::Split,
@@ -8,12 +9,13 @@ use crate::{
 };
 use opendot_peripherals::{
     health::Health,
-    indicator::{Indicator, Outcome},
+    indicator::Outcome,
     input::{Action, Button, Event, Inputs, Polarity},
-    ring::{Chip, ModuleState},
-    scene::{self, Mute, Order, State, Volume},
-    simulate::{self, SimulatedInput, SimulatedLeds},
+    ring::Chip,
+    scene::{self, Mute, State, Volume},
+    simulate::{self, SimulatedInput},
 };
+pub(crate) use owner::worker;
 use std::{
     io::BufReader,
     mem,
@@ -83,6 +85,7 @@ enum Command {
 }
 
 enum Message {
+    RingLost,
     Changed,
     Command(Command),
 }
@@ -184,7 +187,7 @@ pub struct Panel {
     profile: Profile,
     input: SimulatedInput,
     inputs: Option<Inputs<SimulatedInput>>,
-    indicator: Indicator<SimulatedLeds>,
+    indicator: owner::Owner,
     revision: u64,
     volume_until: Option<Instant>,
     closings: u64,
@@ -226,8 +229,6 @@ impl Panel {
         }) {
             return Err("the output already has an observer".into());
         }
-        let ring = simulate::ring(profile.chip);
-        let leds = SimulatedLeds::new(&ring);
         if health.held() {
             eprintln!(
                 "panel: too many faults before the start, no run until ten quiet minutes have passed"
@@ -241,7 +242,7 @@ impl Panel {
             profile,
             input: SimulatedInput::default(),
             inputs: None,
-            indicator: Indicator::new(ring, leds, profile.ceiling, Order::Unknown),
+            indicator: owner::Owner::new(profile),
             volume_until: None,
             shown: None,
             lit: false,
@@ -259,6 +260,10 @@ impl Panel {
     }
 
     pub fn run(mut self, console: Console) -> Result<Console, String> {
+        self.store
+            .share_lock()
+            .and_then(|lock| self.indicator.start(lock, self.sender.clone()))
+            .map_err(|e| format!("cannot start ring owner: {e}"))?;
         let commands = self.sender.clone();
         let profile = self.profile;
         thread::Builder::new()
@@ -266,8 +271,10 @@ impl Panel {
             .spawn(move || {
                 let mut wait = self.step(Instant::now());
                 while let Some(message) = self.next(wait) {
-                    if let Some(Message::Command(command)) = message {
-                        self.act(command);
+                    match message {
+                        Some(Message::Command(command)) => self.act(command),
+                        Some(Message::RingLost) => self.failed("ring owner exited", Instant::now()),
+                        _ => {}
                     }
                     wait = self.step(Instant::now());
                 }
@@ -304,6 +311,7 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
     fn module(&self, module: usize) -> String {
         format!("{}:ledmod_{module}", self.profile.chip.name())
     }
@@ -320,20 +328,11 @@ impl Panel {
             Command::Report => self.input.report(),
             Command::Unplug => self.input.unplug(),
             Command::Plug => self.input.plug(),
-            Command::Fail(module, times) => {
-                let module = self.module(module);
-                self.indicator.leds_mut().fail_writes(&module, times);
+            Command::Fail(..) | Command::Take(_) | Command::Give(_) | Command::Slow(_) => {
+                if let Err(e) = self.indicator.control(command) {
+                    self.failed(&e, Instant::now());
+                }
             }
-            Command::Take(module) | Command::Give(module) => {
-                let taken = matches!(command, Command::Take(_));
-                let name = self.module(module);
-                let state = ModuleState {
-                    brightness: 255,
-                    intensity: [if taken { 7 } else { 0 }; 3],
-                };
-                self.indicator.leds_mut().set(&name, state);
-            }
-            Command::Slow(delay) => self.indicator.leds_mut().delay_writes(delay),
             Command::Wake => self.wake_word(),
             Command::OutputMute(muted) => {
                 self.output.change("the panel", |level| Level {
@@ -358,7 +357,7 @@ impl Panel {
                     report.control.name(),
                     report.problem_name(),
                     if status.wake() { "on" } else { "off" },
-                    self.indicator.leds().peak()
+                    self.indicator.peak
                 );
             }
         }
@@ -454,12 +453,12 @@ impl Panel {
             Ok(Outcome::Shown) => {
                 self.lit = true;
                 self.check = None;
-                let writes = self.indicator.leds_mut().take_writes().len();
+                let writes = self.indicator.take_writes();
                 if writes > 0 && changed {
                     eprintln!(
                         "panel: ring {} {}, {writes} writes",
                         scene_name(&state),
-                        self.modules()
+                        self.indicator.modules
                     );
                 }
                 if capturing {
@@ -520,14 +519,14 @@ impl Panel {
             return false;
         }
         let started = Instant::now();
-        let probed = self.indicator.probe().map_err(|e| e.to_string());
+        let probed = self.indicator.probe();
         let slow = started.elapsed() >= SLOWEST;
         match probed.and_then(|()| if slow { Err("too slow".into()) } else { Ok(()) }) {
             Ok(()) => {
                 if self.lit {
                     self.released();
                 }
-                self.indicator.leds_mut().take_writes();
+                self.indicator.take_writes();
                 self.check = Some(now + CHECK);
                 let passed = self.health.passed(now);
                 if (passed || !self.saved) && !self.save(now) {
@@ -544,7 +543,7 @@ impl Panel {
                 true
             }
             Err(e) => {
-                self.indicator.leds_mut().take_writes();
+                self.indicator.take_writes();
                 self.failed(&format!("ring not verified, {e}"), now);
                 false
             }
@@ -561,30 +560,13 @@ impl Panel {
     fn released(&mut self) {
         self.check = None;
         self.lit = false;
-        let writes = self.indicator.leds_mut().take_writes().len();
+        let writes = self.indicator.take_writes();
         if writes > 0 {
-            eprintln!("panel: ring released {}, {writes} writes", self.modules());
+            eprintln!(
+                "panel: ring released {}, {writes} writes",
+                self.indicator.modules
+            );
         }
-    }
-
-    fn modules(&self) -> String {
-        let mut groups: Vec<(String, usize)> = Vec::new();
-        for module in 0..opendot_peripherals::ring::MODULES {
-            let state = opendot_peripherals::indicator::Leds::state(
-                self.indicator.leds(),
-                &self.module(module),
-            )
-            .map_or_else(|e| e.to_string(), |state| state.to_string());
-            match groups.last_mut() {
-                Some((last, count)) if *last == state => *count += 1,
-                _ => groups.push((state, 1)),
-            }
-        }
-        groups
-            .iter()
-            .map(|(state, count)| format!("{count} modules {state}"))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     fn read_inputs(&mut self, now: Instant) -> Option<Instant> {
@@ -702,7 +684,9 @@ mod tests {
     };
     use opendot_peripherals::{
         health::{QUIET, STABLE},
-        indicator::{Change, Leds},
+        indicator::{Change, Indicator, Leds},
+        scene::Order,
+        simulate::SimulatedLeds,
     };
     use std::{
         cell::Cell,
