@@ -12,7 +12,7 @@ At `00353e9a` the Cannoli image installs the agent's third-party notices under `
 
 ## How the list is built
 
-The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. The agent profiles expect only the local agent and peripherals packages.
+The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. The default and HTTPS profiles expect only the local agent and peripherals packages.
 
 The [optional boot observer](bootctl.md#optional-read-only-cannoli-observer) has a separate Cargo workspace. Its `observer` profile uses `bootctl-ubi/Cargo.lock`, the `opendot-bootctl` and `opendot-bootctl-ubi` packages in the build tree and exactly the `cannoli-read-only` feature on the binary. The generator checks 17 registry packages including build dependencies and 33 notice files. The Rust distribution and musl notices are shared with the agent. Keep the whole directory when distributing either executable. The observer log and generated text in the build directory are `observer-cargo.json` and `observer-crates.txt` respectively.
 
@@ -21,6 +21,20 @@ The generator matches each registry package to the lockfile and reads its unpack
 The curve25519-dalek acknowledgements include the Go Authors BSD terms and the Bas Westerbaan notice. The build requires the acknowledgements in both profiles. For ring the six files include both nested once_cell licences and the fiat licence. The generator also collects source copyright lines for ring, rustls-webpki and untrusted, including ring's assembly generators. A version change requires checking the reviewed files, source grants and holder lines again. The scanner handles single-line attributions. It cannot determine licence obligations automatically. The fiat licence refers to an AUTHORS file absent from the ring archive. No list from another release was substituted.
 
 The Rust toolchain contributes code outside Cargo's package list. Link maps for both profiles showed self-contained libc, libunwind and compiler builtins. The libc archive in the pinned ARM64 target reported 1.2.5. Review the toolchain notices and linked objects again on a Rust upgrade. A change to the set of Rust distribution texts requires reviewing the post-build checks and their fixtures.
+
+## Standalone UL9 ring build
+
+The tested `ul9-ring` profile uses the workspace `Cargo.lock` and the Cargo JSON log for the standalone `opendot-agent` build. The checked log records 31 crates.io packages including build dependencies and five local packages (`opendot-agent`, `opendot-peripherals`, `voice-input`, `micprobe`, and `wake-word`). The binary targets `aarch64-unknown-linux-musl` with exactly `ul9-improv`, `ul9-input`, and `ul9-ring`.
+
+From the repository root, use the build log and its unpacked Cargo sources to generate the notice file.
+
+```sh
+python3 -I -B tools/agent-notices.py ul9-ring /path/to/build.json /path/to/crates.txt
+```
+
+The generator includes [the wake-word NOTICE](../wake-word/NOTICE) and the Apache-2.0 and BSD-3-Clause texts for the TensorFlow microfrontend and KISS FFT code adapted into the Rust frontend. Check the provenance and licence terms of wake models separately.
+
+Review the Rust toolchain notices and the runtime components separately from the Cargo report. The checked binary dynamically requires musl (`libc.so`), ALSA (`libasound.so.2`), and GCC's runtime (`libgcc_s.so.1`). Verify notices against the toolchain and libraries used for the build, and check corresponding source availability and redistribution terms separately.
 
 ## Reproduction and limits
 

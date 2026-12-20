@@ -246,7 +246,37 @@ class ImprovFixture(ObserverFixture):
         ]
 
 
-FIXTURES = {"observer": ObserverFixture, "improv": ImprovFixture}
+class Ul9RingFixture(ObserverFixture):
+    lock_name = "Cargo.lock"
+    local_names = ("opendot-agent", "opendot-peripherals", "micprobe", "voice-input", "wake-word")
+
+    def __init__(self, base, profile):
+        super().__init__(base, profile)
+        (self.root / "wake-word/LICENSES").mkdir(parents=True)
+        for relative in ("NOTICE", "LICENSES/Apache-2.0.txt", "LICENSES/BSD-3-Clause.txt"):
+            source = SCRIPT.parent.parent / "wake-word" / relative
+            shutil.copyfile(source, self.root / "wake-word" / relative)
+
+    def default_entries(self):
+        binary = self.local_artifact(
+            "agent",
+            "opendot-agent",
+            kind=["bin"],
+            executable="/out/aarch64-unknown-linux-musl/release/opendot-agent",
+            features=["ul9-improv", "ul9-input", "ul9-ring"],
+        )
+        binary["target"]["name"] = "opendot-agent"
+        return self.registry_entries() + [
+            self.local_artifact("peripherals", "opendot-peripherals"),
+            self.local_artifact("tools/micprobe", "micprobe"),
+            self.local_artifact("voice-input", "voice-input"),
+            self.local_artifact("wake-word", "wake-word"),
+            binary,
+            {"reason": "build-finished", "success": True},
+        ]
+
+
+FIXTURES = {"observer": ObserverFixture, "improv": ImprovFixture, "ul9-ring": Ul9RingFixture}
 
 
 class Base(unittest.TestCase):
@@ -316,7 +346,7 @@ class Output(Base):
     def test_the_other_profile_is_refused(self):
         self.refuse(self.fixture("1"), "features", "0")
         self.refuse(self.fixture("0"), "features", "1")
-        self.refuse(self.fixture("0"), "profile must be 0 or 1", "2")
+        self.refuse(self.fixture("0"), "profile must be one of", "2")
         mixed = self.fixture("0")
         mixed.bin_entry()["features"] = HTTPS_FEATURES
         self.refuse(mixed, "differs from profile 1", "1")
@@ -1103,6 +1133,72 @@ class Improv(Base):
             fixture = self.fixture("improv")
             (fixture.crate(name, version) / "NOTICE").write_text("x\n")
             self.refuse(fixture, f"{name} {version} notice files")
+
+
+class Ul9Ring(Base):
+    def test_includes_reviewed_notices_without_model_files(self):
+        fixture = self.fixture("ul9-ring")
+        (fixture.root / "wake-word/model.bin").write_bytes(b"model payload")
+        text = fixture.generate()
+        self.assertIn("31 crates.io packages", text)
+        self.assertIn("\nPackage: ring\nVersion: 0.17.14\n", text)
+        for relative in ("NOTICE", "LICENSES/Apache-2.0.txt", "LICENSES/BSD-3-Clause.txt"):
+            path = fixture.root / "wake-word" / relative
+            self.assertIn(f"File: wake-word/{relative}", text)
+            self.assertIn(path.read_text().strip(), text)
+        self.assertNotIn("model payload", text)
+        self.assertNotIn("model.bin", text)
+
+    def test_rejects_a_different_package_graph(self):
+        fixture = self.fixture("ul9-ring")
+        fixture.drop("ring 0.17.14")
+        self.refuse(fixture, "differs from profile ul9-ring: missing")
+        self.refuse(self.fixture("ul9-ring"), "local packages", "0")
+        other = self.fixture("1")
+        other.bin_entry()["target"]["name"] = "opendot-agent"
+        self.refuse(other, "features", "ul9-ring")
+
+    def test_rejects_wrong_features_and_target(self):
+        fixture = self.fixture("ul9-ring")
+        fixture.bin_entry()["features"] = ["ul9-ring"]
+        self.refuse(fixture, "features")
+        fixture = self.fixture("ul9-ring")
+        fixture.bin_entry()["executable"] = "/out/aarch64-unknown-linux-gnu/release/opendot-agent"
+        self.refuse(fixture, "not a aarch64-unknown-linux-musl release build")
+
+    def test_rejects_wrong_local_paths_and_versions(self):
+        fixture = self.fixture("ul9-ring")
+        micprobe = next(entry for entry in fixture.entries if "#micprobe@" in entry.get("package_id", ""))
+        micprobe["manifest_path"] = str(fixture.root / "micprobe/Cargo.toml")
+        self.refuse(fixture, "local package micprobe is not built from")
+        fixture = self.fixture("ul9-ring")
+        binary = fixture.bin_entry()
+        binary["package_id"] = binary["package_id"].replace("@0.1.0", "@0.2.0")
+        fixture.lock_extra = '\n[[package]]\nname = "opendot-agent"\nversion = "0.2.0"\n'
+        self.refuse(fixture, "reviewed local version")
+
+    def test_rejects_missing_changed_or_symlinked_notice_sources(self):
+        for relative in ("NOTICE", "LICENSES/Apache-2.0.txt", "LICENSES/BSD-3-Clause.txt"):
+            with self.subTest(relative=relative):
+                fixture = self.fixture("ul9-ring")
+                path = fixture.root / "wake-word" / relative
+                backup = fixture.base / "original.txt"
+                path.rename(backup)
+                self.refuse(fixture, "cannot stat")
+                path.write_bytes(backup.read_bytes() + b"\n")
+                self.refuse(fixture, "differs from the reviewed text")
+                path.unlink()
+                path.symlink_to(backup)
+                self.refuse(fixture, "symlink")
+
+    def test_rejects_symlinked_notice_directories(self):
+        for relative in ("wake-word", "wake-word/LICENSES"):
+            fixture = self.fixture("ul9-ring")
+            path = fixture.root / relative
+            backup = fixture.base / "original"
+            path.rename(backup)
+            path.symlink_to(backup)
+            self.refuse(fixture, "symlink")
 
 
 class Command(Base):

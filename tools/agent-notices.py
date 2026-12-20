@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import pathlib
@@ -115,7 +116,18 @@ IMPROV_PACKAGES = (
     "untrusted 0.9.0",
 )
 IMPROV = {key: {**BASE, **HTTPS}[key] for key in IMPROV_PACKAGES}
-PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER, "improv": IMPROV}
+UL9_RING = {
+    **BASE,
+    **{key: HTTPS[key] for key in (
+        "cc 1.15.0",
+        "find-msvc-tools 0.1.18",
+        "getrandom 0.2.17",
+        "ring 0.17.14",
+        "shlex 2.0.1",
+        "untrusted 0.9.0",
+    )},
+}
+PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER, "improv": IMPROV, "ul9-ring": UL9_RING}
 AGENT_BUILD = {
     "title": "OpenDot agent",
     "lock": "Cargo.lock",
@@ -141,7 +153,25 @@ IMPROV_BUILD = {
     "features": ["improv-read", "improv-store"],
     "target": RUST_TARGET,
 }
-BUILDS = {"0": AGENT_BUILD, "1": AGENT_BUILD, "observer": OBSERVER_BUILD, "improv": IMPROV_BUILD}
+UL9_RING_BUILD = {
+    **AGENT_BUILD,
+    "local": {**LOCAL, "voice-input": "voice-input", "micprobe": "tools/micprobe", "wake-word": "wake-word"},
+    "local_version": "0.1.0",
+    "features": ["ul9-improv", "ul9-input", "ul9-ring"],
+    "target": RUST_TARGET,
+}
+BUILDS = {
+    "0": AGENT_BUILD,
+    "1": AGENT_BUILD,
+    "observer": OBSERVER_BUILD,
+    "improv": IMPROV_BUILD,
+    "ul9-ring": UL9_RING_BUILD,
+}
+WAKE_WORD_NOTICES = {
+    "wake-word/NOTICE": "c52ec0193bfbca5fd746c87b9bd8e5e772952248c34c986e6ef62d1aa3061de1",
+    "wake-word/LICENSES/Apache-2.0.txt": "71c6915d04265772a0339bed47276942c678b45cc01534210ebe6984fd1aec65",
+    "wake-word/LICENSES/BSD-3-Clause.txt": "2e77f12d5161b9543a3e407fef9e9fbc5b1cafc3d57a69ad9030bcecfc55bfd9",
+}
 SOURCES = {
     "ring 0.17.14": {
         "lines": (
@@ -273,7 +303,8 @@ def collect(messages, profile):
 
 
 def classify(seen, lock, profile, root):
-    expected = BUILDS[profile]["local"]
+    build = BUILDS[profile]
+    expected = build["local"]
     registry = {}
     local = {}
     for package_id, manifest in seen.items():
@@ -281,7 +312,7 @@ def classify(seen, lock, profile, root):
         if source == CRATES_IO:
             registry[(name, version)] = manifest
         elif source.startswith("path+file://"):
-            if "features" in BUILDS[profile]:
+            if "features" in build:
                 if name in local:
                     fail(f"local package {name} is built twice")
                 directory = root / expected.get(name, name)
@@ -294,10 +325,13 @@ def classify(seen, lock, profile, root):
     if set(local) != set(expected):
         fail(f"local packages {sorted(local)} are not {sorted(expected)}")
     for name, (version, manifest) in local.items():
+        if "local_version" in build and version != build["local_version"]:
+            fail(f"{name} {version} does not match the reviewed local version {build['local_version']}")
         if (name, version, None) not in lock:
             fail(f"{name} {version} is not a local package of Cargo.lock")
         parts = pathlib.PurePosixPath(manifest).parts
-        if parts[-2:] != (expected[name], "Cargo.toml"):
+        suffix = pathlib.PurePosixPath(expected[name], "Cargo.toml").parts
+        if parts[-len(suffix):] != suffix:
             fail(f"{name} is not built from {expected[name]}/Cargo.toml")
     wanted = {tuple(key.split(" ")) for key in PROFILES[profile]}
     missing = sorted(wanted - set(registry))
@@ -307,7 +341,7 @@ def classify(seen, lock, profile, root):
     return registry
 
 
-def read_regular(crate, relative, limit=MAX_NOTICE, allow_empty=False):
+def read_regular(crate, relative, limit=MAX_NOTICE, allow_empty=False, digest=None):
     current = crate
     parts = relative.split("/")
     for index, part in enumerate(parts):
@@ -331,6 +365,8 @@ def read_regular(crate, relative, limit=MAX_NOTICE, allow_empty=False):
         fail(f"cannot read {relative} in {crate.name}: {error}")
     if len(raw) > limit:
         fail(f"{relative} in {crate.name} is larger than {limit} bytes")
+    if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+        fail(f"{relative} differs from the reviewed text")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -481,7 +517,7 @@ def package_section(name, version, manifest, checksum, notices):
 
 def generate(profile, log_path, root):
     if profile not in PROFILES:
-        fail(f"profile must be 0 or 1 or observer or improv, not {profile}")
+        fail(f"profile must be one of {', '.join(PROFILES)}, not {profile}")
     root = pathlib.Path(root)
     build = BUILDS[profile]
     lock = load_lock(root, build["lock"])
@@ -497,6 +533,11 @@ def generate(profile, log_path, root):
         "",
         "",
     ]
+    if profile == "ul9-ring":
+        lines = [RULE, "wake-word 0.1.0"]
+        for relative, digest in WAKE_WORD_NOTICES.items():
+            lines += [THIN, f"File: {relative}", THIN, read_regular(root, relative, digest=digest)]
+        sections.append("\n".join(lines))
     return "\n".join(header) + "\n".join(sections) + "\n" + RULE + "\n"
 
 
