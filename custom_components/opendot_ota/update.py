@@ -136,7 +136,13 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         if status["reverted"]:
             parts.append("The last installed build fell back after its commit.")
         elif (last := status["last"]) and last["error"]:
-            parts.append(f"Last {last['op']} of {last['version']} failed: {last['error']}.")
+            if last["op"] == "install" and last["error"] == "transfer_unknown":
+                parts.append(
+                    f"The controller could not confirm the transfer of {last['version']}. "
+                    "It did not request a trial boot or retry the transfer."
+                )
+            else:
+                parts.append(f"Last {last['op']} of {last['version']} failed: {last['error']}.")
         if status["offer"] in status["blocked"]:
             parts.append(f"{status['offer']} is blocked on all devices.")
         if not status["reachable"]:

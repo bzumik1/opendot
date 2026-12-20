@@ -630,6 +630,11 @@ async def lost_answers(home):
     for kind in ("lose-request", "lose-reply"):
         await home.lab.fault("one", f"{kind} install 1")
         await home.fails("transfer_unknown", "install", version="1.1")
+        attrs = home.state().attributes
+        check(attrs["last_error"] == "transfer_unknown" and
+              "could not confirm the transfer of 1.1" in attrs["release_summary"] and
+              "did not request a trial boot or retry" in attrs["release_summary"],
+              "the entity explains the uncertain transfer and keeps the error code")
         home.runs("1.2")
         home.reports("ok")
     check(await home.lab.attempts() == before, "an install without its answer is not tried")
