@@ -5,6 +5,7 @@ file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 sh "$dir/check.sh" "$1"
 for change in \
+    '/^ALOOP-CLOSED .*missing_mute_evidence_never_opens_alsa$/d' \
     '/^test result:/d' \
     's/1 passed/0 passed/' \
     '/^ALOOP-CLOSED .*timed_gate$/d' \
@@ -21,4 +22,4 @@ do
         exit 1
     fi
 done
-echo "Rejected nine altered ALSA reports"
+echo "Rejected ten altered ALSA reports"

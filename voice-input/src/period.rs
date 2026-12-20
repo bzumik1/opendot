@@ -37,11 +37,15 @@ where
         {
             return self.block_with(&[], captured, released);
         }
-        let parsed = Capture::from_s32le(bytes, UL9_CHANNELS, UL9_RATE);
-        let mut channels = parsed.capture.channels;
-        let block = Wiped(&mut channels);
-        self.block_with(&block.0[..], captured, released)
+        decoded(bytes, |block| self.block_with(block, captured, released))
     }
+}
+
+pub(crate) fn decoded<T>(bytes: &[u8], run: impl FnOnce(&[Vec<i32>]) -> T) -> T {
+    let parsed = Capture::from_s32le(bytes, UL9_CHANNELS, UL9_RATE);
+    let mut channels = parsed.capture.channels;
+    let block = Wiped(&mut channels);
+    run(&block.0[..])
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use crate::{
     frame::UL9_RATE,
     mute::{Evidence, MuteReading, Policy},
     mute_events::{MuteEvents, Poll},
+    mute_sensor::Status,
     split::Pipeline,
     timeline::TimedReading,
 };
@@ -61,6 +62,36 @@ impl HardwareSwitch {
             ),
             guard: SwitchGuard::default(),
         })
+    }
+
+    pub fn prepare(input: &Path, cpld: &Path) -> io::Result<(Self, Policy)> {
+        let policy = Policy::live(UL9_RATE, VERIFIED);
+        if policy.switch_latency().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unverified microphone mute switch",
+            ));
+        }
+        let mut switch = Self::new(input, cpld)?;
+        let first = switch.sample(|| {})?;
+        let initial = first.poll.raw;
+        if first.poll.status != Status::Verifying
+            || !first.poll.edges.is_empty()
+            || first.health != DriverHealth::Clear
+            || !first.direct.is_ok_and(|read| {
+                switch
+                    .identity()
+                    .is_some_and(|id| initial == Some(read.raw ^ id.active_low))
+                    && read.age_ns(first.now_ns) < crate::cpld::MAX_AGE_NS
+            })
+        {
+            return Err(io::Error::other("mute switch verification failed"));
+        }
+        let next = switch.sample(|| {})?;
+        if next.checked.raw() != initial || next.checked.reading().reading != MuteReading::Unmuted {
+            return Err(io::Error::other("mute switch is not stably unmuted"));
+        }
+        Ok((switch, policy))
     }
 
     pub fn identity(&self) -> Option<&CpldIdentity> {
@@ -186,6 +217,18 @@ mod tests {
     use std::num::NonZeroU32;
 
     const N: usize = 960;
+
+    #[test]
+    fn missing_evidence_is_refused_before_any_path_lookup() {
+        let absent = Path::new("");
+        assert_eq!(
+            HardwareSwitch::prepare(absent, absent)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 
     fn proof(polarity: Polarity) -> Evidence {
         Evidence {

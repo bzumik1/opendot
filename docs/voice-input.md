@@ -308,7 +308,20 @@ Any error clears the whole destination before requesting a halt. A timeout, shor
 
 The agent's capture handler maps an overrun to `Input::xrun` and all other capture failures to `Input::fault`. Both clear the wake listener and invalidate the switch state. The streaming and wake listener tests above also exercise all eight fault variants. The simulated console advances its own frame count on an injected xrun. A PCM fault does not advance that simulated clock.
 
-The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link libasound on 64-bit Linux (aarch64 or x86_64). Only `opendot_aloop` exposes the Loopback opener for generated data. The crate-private `opendot_ul9` opener would start physical microphone capture. It has no caller and cannot be built with the `simulation` feature. Image builds must set neither cfg. The CI lab compiles both backends and tests their checks without opening devices.
+The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link libasound on 64-bit Linux (aarch64 or x86_64). Only `opendot_aloop` exposes the Loopback opener for generated data. The `opendot_ul9` build exposes [Ul9](../voice-input/src/alsa/live.rs) with a gated tap. It cannot be built with the `simulation` feature. Image builds must set neither cfg.
+
+### Physical input admission
+
+`Ul9::open` takes the input and CPLD paths, the microphone layout and a microphone index. It accepts both supported layouts and indices zero through two. There is no caller-supplied polarity, timing policy, PCM name, clock or replacement switch. [HardwareSwitch::prepare](../tools/micprobe/src/hardware/switch.rs) currently returns `Unsupported` before looking up either path because the reader has no verified polarity or latency bound. No ALSA control or PCM is opened. Connecting a real agent still requires board-specific evidence, verified routing and a way to detect every relevant mute transition, including pulses between reads.
+
+With evidence available, preparation requires an initial verification with matching direct and cached levels, then a checked unmuted reading of the same level. The audio path limits the latency bound to 1–1000 ms. The caller owns the capture loop and calls `period` once per block. The agent has no CLI option for this path. Raw bytes stay inside the reader. Each block passes the end timestamp and uncertainty to the same processing code as the simulation. The queue checks freshness from before the CPLD poll so a slow query consumes the available time.
+
+Settling, clock qualification and session rearming can continue with the queue closed. Mute, lost confirmation, capture errors and other terminal closures invalidate the session and stop the PCM. Restart requires a new open. On a capture error the reader revokes access before waiting for ALSA to halt. A second halt error cannot replace the capture fault. The raw scratch buffer and the decoded channel buffers are cleared after processing.
+
+The ARM64 lab builds a separate `opendot_ul9` test executable with fake ALSA functions. It verifies refusal without a single ALSA call, revocation before a failing halt and the session lifecycle for both microphone layouts. The lifecycle test injects artificial switch readings into the private processing loop, checks for nonzero audio, then injects mute, unknown state, an observation failure or an overrun. It requires a lost session, discarded queued samples, cleared scratch space, a closed PCM and refusal of further reads. This test cannot establish physical microphone privacy.
+
+### ALSA identity and cleanup
+
 
 The backend verifies the card and PCM identity before opening and again before starting. It refuses software conversion and checks the installed hardware parameters, monotonic timestamps and readiness threshold. The UL9 identifiers come from driver source. Hardware identity, timing and physical mute evidence still need measurement before enabling any caller.
 
@@ -389,11 +402,11 @@ In a negative control the switch reported after 450 ms while the policy still as
 
 ### ARM64 capture in CI
 
-The [voice-input workflow](../.github/workflows/voice-input.yml) runs [twelve capture cases and one agent playback case](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds both the test binary and the agent with the Rust musl target and links them against ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
+The [voice-input workflow](../.github/workflows/voice-input.yml) runs [three UL9 safety checks, twelve capture cases and one agent playback case](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds both the test binary and the agent with the Rust musl target and links them against ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
 
 Linux 6.12.120 runs at 250 Hz. The job checks the stock driver hash and mounts a separate copy with the [diagnostic drain fix](player-loop.md#a-separate-linux-loopback-defect) over the source file for this build only. An initial run with the stock driver failed the trailing silence assertion in `six_channel_order`. The shipped kernel and source tree are unchanged.
 
-Each exact test must run once and leave both ALSA substreams closed. The host checks the ordered results, final marker and power down, then tries nine altered reports. A timeout or any unexpected failure stops the job. Inspect the serial output for the failing test. The guest does not test the physical mute switch, the board clock, the production root filesystem or Home Assistant Core.
+Each exact test must run once and leave both ALSA substreams closed. The host checks the ordered results, final marker and power down, then tries ten altered reports. A timeout or any unexpected failure stops the job. Inspect the serial output for the failing test. The guest does not test the physical mute switch, the board clock, the production root filesystem or Home Assistant Core.
 
 ### Replay in the disposable guest
 

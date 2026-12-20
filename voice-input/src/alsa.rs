@@ -1,4 +1,6 @@
 mod identity;
+#[cfg(opendot_ul9)]
+pub mod live;
 mod params;
 mod status;
 #[cfg(test)]
@@ -149,12 +151,6 @@ pub struct Stream {
 }
 
 impl Stream {
-    #[cfg(opendot_ul9)]
-    #[allow(dead_code)]
-    pub(crate) fn open() -> Result<Self, OpenError> {
-        Self::start(&identity::UL9)
-    }
-
     #[cfg(opendot_aloop)]
     pub fn open_loopback() -> Result<Self, OpenError> {
         Self::start(&identity::LOOPBACK)

@@ -12,7 +12,11 @@ export OPENDOT_WAKE_WORD_SPEECH=/word.pcm
 export OPENDOT_WAKE_WORD_COMMAND=/command.pcm
 while read -r test; do
     status=0
-    /test-agent --exact "$test" --ignored --nocapture --test-threads=1 </dev/null >/tmp/report 2>/tmp/errors || status=$?
+    case "$test" in
+        alsa::*|capture::*) set -- /test-ul9 ;;
+        *) set -- /test-agent --ignored ;;
+    esac
+    "$@" --exact "$test" --nocapture --test-threads=1 </dev/null >/tmp/report 2>/tmp/errors || status=$?
     busybox cat /tmp/report /tmp/errors
     [ "$status" = 0 ]
     busybox grep -q '^test result: ok\. 1 passed; 0 failed;' /tmp/report

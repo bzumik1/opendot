@@ -55,15 +55,25 @@ impl<P: CapturePcm> Reader<P> {
     }
 
     pub fn period(&mut self, bytes: &mut [u8]) -> Result<Timing, Fault> {
+        self.period_guarded(bytes, |_| {})
+    }
+
+    pub(crate) fn period_guarded(
+        &mut self,
+        bytes: &mut [u8],
+        revoke: impl FnOnce(Fault),
+    ) -> Result<Timing, Fault> {
         bytes.fill(0);
         if let Some(fault) = self.failed {
+            revoke(fault);
             return Err(fault);
         }
         let result = self.read_period(bytes);
         if let Err(fault) = result {
+            self.failed = Some(fault);
+            revoke(fault);
             bytes.fill(0);
             std::hint::black_box(&*bytes);
-            self.failed = Some(fault);
             let _ = self.halt();
         }
         result
@@ -105,4 +115,33 @@ impl<P: CapturePcm> Drop for Reader<P> {
     fn drop(&mut self) {
         let _ = self.halt();
     }
+}
+
+#[test]
+fn capture_revokes_before_waiting_for_halt() {
+    use std::cell::Cell;
+    struct Broken<'a>(&'a Cell<bool>);
+    impl CapturePcm for Broken<'_> {
+        fn wait(&mut self, _: Duration) -> Result<bool, Fault> {
+            Err(Fault::Xrun)
+        }
+        fn status(&mut self) -> Result<Observation, Fault> {
+            unreachable!()
+        }
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, Fault> {
+            unreachable!()
+        }
+        fn halt(&mut self) -> Result<(), Fault> {
+            assert!(self.0.get());
+            Err(Fault::Timeout)
+        }
+    }
+    let revoked = Cell::new(false);
+    let mut reader = Reader::new(Broken(&revoked), 1, 4).unwrap();
+    let result = reader.period_guarded(&mut [0; FRAME_BYTES], |fault| {
+        assert_eq!(fault, Fault::Xrun);
+        revoked.set(true);
+    });
+    assert_eq!(result, Err(Fault::Xrun));
+    assert_eq!(reader.halt(), Err(Fault::Timeout));
 }

@@ -1,5 +1,5 @@
 kernel 6.12.120 driver-sha256 a247e1499c0adf01174248355af35ec9b846411a83cf0867dc79e824c84b98aa
-micprobe-src-sha256 ff9f2b68eb3f185e8a8921bdb0c6199391784405ff8dd49e3ca50755c87c33b8
+micprobe-src-sha256 29c991208f14349e52ede6b6ed8bb7253411dd1f28b85a170ba889dbd6cc277d
 test-src-sha256 fd12a0ebbab99028c5a245ef0540e26dc24e594b4a8e9d5fcd0a8b8b982a64d2
 ok isolation: network or sound present: [], host file system: false
 ok gpio-fault-flag[cpld45575]: initial=0 diag:0r/0w driver:0r/0w keys:0r/0w other:0r/0w

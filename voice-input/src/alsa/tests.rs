@@ -341,3 +341,37 @@ fn failed_reads_discard_partial_audio_and_never_retry() {
         }
     }
 }
+
+#[cfg(opendot_ul9)]
+#[test]
+fn missing_mute_evidence_never_opens_alsa() {
+    use super::live::{Error, Sku, Ul9};
+    use std::{io::ErrorKind, path::Path};
+    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+        fake::install(TARGETS[0].1, &[]);
+        for mic in 0..3 {
+            assert!(
+                matches!(Ul9::open(Path::new(""), Path::new(""), sku, mic), Err(Error::Switch(e)) if e.kind() == ErrorKind::Unsupported)
+            );
+        }
+        assert!(matches!(
+            Ul9::open(Path::new(""), Path::new(""), sku, 3),
+            Err(Error::Configuration)
+        ));
+        assert!(finished(&[]).calls.is_empty());
+    }
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn with_ul9(xrun: bool, run: impl FnOnce(Stream)) {
+    let faults = if xrun {
+        vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]
+    } else {
+        vec![]
+    };
+    run(opened(&TARGETS[0], &faults));
+    let record = finished(&faults);
+    assert_eq!(count(&record, "snd_pcm_drop"), 1);
+    assert_eq!(count(&record, "snd_pcm_close"), 1);
+    assert_eq!(count(&record, "snd_pcm_wait"), 61);
+}
