@@ -142,7 +142,23 @@ Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no she
 
 The watchdog feeder must open the character device and successfully write before the protocol starts. PID 1 checks that the feeder is alive before each mixer read. After receiving `READ` and again after the mixer checks, it removes the last write marker and waits up to seven one-second intervals for the feeder to publish it again after a successful write. A stalled feeder with an old marker cannot pass. The separate 900 s timer stops feeding and requests a reset. An early mount or watchdog discovery failure prevents the 900 s timer from starting. The board may then reset earlier on an inherited watchdog or stay powered. Successful writes and a live process cannot establish timer expiry on the board. The NAND gate requires exactly eight MTD flag files, the expected partition names in order, every flag equal to `0x0`, the expected offset of `ubi0` on mtd7 and no attached ubi0. It also checks the disabled playback property is absent, the card is listed and the kernel reported successful verification. These conditions are checked before offering reads, after the operator request and after the last read.
 
-`sh tools/test-watchdog-handover.sh audio` extracts the init from a generated overlay using a stand-in for mkimage. It builds the helper with the native compiler on ARM64 and `aarch64-linux-gnu-gcc` elsewhere. Set `AUDIO_CC` to select another ARM64 compiler. It runs in bubblewrap with fake mounts, simulated control reads, shortened timers and pipes in place of serial I/O. It exercises NAND, watchdog, card, command framing and mixer failures. A separate local build using real mkimage produced two byte-identical FITs with SHA-256 `2433d3a4e1b9cd17ed80ad5662ddace17e4abf42f91838340983e71be0fb8cc8`. The extracted init and ARM64 helper matched the inputs. This is offline evidence only.
+`sh tools/test-watchdog-handover.sh audio` extracts the init from a generated overlay using a stand-in for mkimage. It builds the helper with the native compiler on ARM64 and `aarch64-linux-gnu-gcc` elsewhere. Set `AUDIO_CC` to select another ARM64 compiler. It runs in bubblewrap with fake mounts, simulated control reads, shortened timers and pipes in place of serial I/O. It exercises NAND, watchdog, card, command framing and mixer failures. The diagnostic requires the read-only switch message followed by the disabled playback message, each exactly once. It checks the pair in the initial log, immediately before reading the mixer and again in the final log. Other unrelated lines can occur between them. A probe retry or a truncated log can cause a refusal.
+
+### Local kernel and diagnostic build
+
+The local Buildroot run used the sources at `5e7ed7a`, a fresh Linux build directory and cached tools and packages. It applied patches 0009 through 0011 and compiled the agent. The Image and DTB together use 11,341,557 bytes before packaging. A repeat build reproduced all four checksums. The system binding checker accepted both the current and previous kernel with their respective SquashFS files and rejected both swapped pairs. These are local results with no device provisioning.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| Image | `e6c0cf43b2a33289c5e8a22ed6d909cafa1c7031ca9fedbd3bcad7525530f608` |
+| DTB | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` |
+| SquashFS | `5e7bf7ef00b3bc52242cf95065fe596001371190a310e1fe67be32cdf934d580` |
+| System manifest | `01e6d1a05794b6fc8035a3f19723ff8b0f0e8799c3b40e76c28fadc111ec0b91` |
+| Read-only helper | `c53adb85fbd3b8c512fe508809f8707dc407fea6e713a53b261a8b6f4a425997` |
+| Diagnostic init | `6f6a97929d93a4028f9763ae7b6110d768fd89aef23c79bb8ffbb1d10acc1d44` |
+| RAM FIT | `10b5188abae734d0e5682048375f0a5f8d2db4327827bfe2b4ec74c1cd8363ff` |
+
+The RAM FIT uses the updated diagnostic init in this checkout. Repeat packaging produced identical bytes. Both the builder and the independent checker refused the earlier 0008 kernel. The local FIT is unsigned and has no hardware clearance.
 
 ### Offline verification of the Session A FIT
 
@@ -152,11 +168,13 @@ Run the [checker](../tools/check-ram-audio-fit.py) from a trusted checkout of th
 python3 -IB tools/check-ram-audio-fit.py audio-ram.itb cannoli-612-Image mt8519-amazon-cannoli-ro.dtb od-alsactl-ro
 ```
 
+For audio diagnostic builds, the builder looks for both driver messages in the Image before packaging. The checker independently requires both message formats with their newline and terminating NUL. These checks detect stale inputs. They cannot establish that the driver ran or that the switches remained locked.
+
 The checker verifies the single boot configuration, component hashes, addresses, compression and the uncompressed kernel. It compares the DTB byte for byte, checks the sound limits and requires eight read-only partitions in order and both boot-state writers disabled in the DTB. It compares the entire decompressed overlay with a newc archive constructed from the reviewed init and helper, including paths, modes, ownership and trailer. It checks the static ARM64 helper and the stage-1 file layout. Save the five printed SHA-256 values with the manifest. The FIT is unsigned. Matching inputs cannot establish their provenance or prove electrical safety.
 
 The Image workflow runs `sh tools/test-ram-audio-board.sh IMAGE DTB HELPER` against the Buildroot outputs. It rebuilds the FIT with each deliberately altered DTB and supplies the same altered file for comparison. The checker must reject a writable UBI partition, a slot supplied through the source DTB, a disabled watchdog, either enabled boot-state writer and enabled playback even when all image hashes match.
 
-Run `python3 -IB tools/test-ram-audio-fit.py IMAGE DTB HELPER` to repeat the Image workflow’s payload checks. It compares two builds, verifies a separately assembled archive and rejects changes to the init, helper, metadata, configuration, load address and hashes. The tests rebuild the FIT after changing the archive so that its hashes still match. They also check for a second archive, a second gzip member and a truncated gzip trailer.
+Run `python3 -IB tools/test-ram-audio-fit.py IMAGE DTB HELPER` to repeat the Image workflow’s payload checks. It compares two builds, verifies a separately assembled archive and rejects changes to the init, helper, metadata, configuration, load address and hashes. The tests rebuild the FIT after changing the archive or removing either driver message from the kernel so that its hashes still match. Each modified kernel also serves as the comparison input. Additional cases cover a second archive, a second gzip member and a truncated gzip trailer.
 
 To use these exact inputs in the virtual mixer test, add `--mixer-dir NEW_DIRECTORY`. The checker writes only the verified init, helper, BusyBox and musl loader to a new directory. Set both `MIXER_STAGE1` and `MIXER_OVERLAY` to that directory. The offline check looks for applet names and links. The guest test exercises the actual BusyBox commands on the simulated board.
 
@@ -164,7 +182,7 @@ To use these exact inputs in the virtual mixer test, add `--mixer-dir NEW_DIRECT
 
 Run `sh tools/player-loop/ci/mixer.sh` after the `aloop` job's sysroot and kernel steps in `.github/workflows/voice-input.yml`, with the same `ALOOP_IMAGE`. The host needs a static AArch64 C toolchain, by default `aarch64-linux-gnu-gcc`. Set `MIXER_STAGE1` to the assembled stage-1 root and `MIXER_OVERLAY` to the extracted overlay directory to run the packaged BusyBox, init and helper instead of the CI builds.
 
-The [guest](../tools/player-loop/ci/mixer-init) boots Linux with snd-aloop and no network. A [fixture](../tools/player-loop/ci/mixer.c) adds ALSA user controls on the virtual card. It starts the unmodified diagnostic init as a child in a separate root, sends `REPORT` and `READ` through a pseudoterminal and checks the answers. ALSA handles the control lookup and read ioctls. The fixture supplies the mount results, board files, kernel verification message and a dummy watchdog. Only the fixture sets up and removes controls.
+The [guest](../tools/player-loop/ci/mixer-init) boots Linux with snd-aloop and no network. A [fixture](../tools/player-loop/ci/mixer.c) adds ALSA user controls on the virtual card. It starts the unmodified diagnostic init as a child in a separate root, sends `REPORT` and `READ` through a pseudoterminal and checks the answers. ALSA handles the control lookup and read ioctls. The fixture supplies the mount results, board files, both kernel verification messages and a dummy watchdog. Only the fixture sets up and removes controls.
 
 Both the CI configuration and the extracted FIT above passed all nine scenarios locally. Two valid route combinations returned seven values. A raised digital cap, a boolean speaker volume, Safe Mode off, an inactive ramp, a stereo ramp and a missing route each stopped the session. The last case injects a synthetic MAX98396 `-EREMOTEIO` message into the guest kernel log after the first value arrives. All seven values remain correct, but the diagnostic must return the new message in the final log and refuse the session. The fixture subscribed to ALSA control changes and received no events during the sessions. It read back the initial values after each scenario and found every PCM substream closed at the end. The test does not boot the Cannoli kernel, exercise the USB gadget driver or measure the amplifier.
 

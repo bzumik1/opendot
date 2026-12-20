@@ -138,11 +138,32 @@ def main():
 
         image_gz = work / "Image.gz"
         board_dtb = work / "board.dtb"
-        image_gz.write_bytes(gzip.compress(image.read_bytes(), 9, mtime=0))
+        reviewed = image.read_bytes()
+        compressed = gzip.compress(reviewed, 9, mtime=0)
+        image_gz.write_bytes(compressed)
         board_dtb.write_bytes(dtb_bytes)
         parts = canonical(init, helper_bytes)
         baseline = overlay_gz(parts)
         check(rebuild(work, baseline), image, dtb, helper, "accept the independently rebuilt FIT")
+
+        stale = work / "stale-Image"
+        for marker, reason in [
+            (b"OpenDot Safe Mode and ramp switches are read-only", "missing read-only speaker switches"),
+            (b"OpenDot limits verified on %s, speaker playback %s", "missing amplifier limits"),
+        ]:
+            if marker not in reviewed:
+                raise AssertionError(reason)
+            changed = reviewed.replace(marker, b"X" * len(marker))
+            stale.write_bytes(changed)
+            refused = work / "refused.itb"
+            result = subprocess.run(["sh", MAKE, "--image", stale, "--dtb", dtb, "--out", refused,
+                                     "--audio-read-only", helper], capture_output=True, text=True)
+            if result.returncode != 1 or reason not in result.stderr or refused.exists():
+                raise AssertionError(f"builder failed to reject {reason}: {result.stderr}")
+            print("ok builder refused", reason)
+            image_gz.write_bytes(gzip.compress(changed, 1, mtime=0))
+            check(rebuild(work, baseline), stale, dtb, helper, f"reject {reason}", reason)
+        image_gz.write_bytes(compressed)
 
         flipped = bytearray(helper_bytes)
         flipped[-1] ^= 1

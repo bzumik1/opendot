@@ -67,7 +67,7 @@ static void exercise(int fd, const char *scenario)
 	struct termios term;
 	int reads = 0, prompt = 0, diagnostic = 0, final = 0, verified = 0;
 	int late = !strcmp(scenario, "late");
-	int seen = 0;
+	int seen = 0, locked = 0;
 	int success = !strcmp(scenario, "ok") || !strcmp(scenario, "reverse");
 	int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
 	assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
@@ -97,15 +97,18 @@ static void exercise(int fd, const char *scenario)
 	for (;;) {
 		assert(fgets(line, sizeof(line), report));
 		if (!strcmp(line, "RAM audio awaiting READ\n")) {
-			assert(!prompt && !reads);
+			assert(!prompt && !reads && locked == 1 && verified == 1);
 			prompt = 1;
 			assert(write(master, "READ\n", 5) == 5);
 		} else if (!strcmp(line, "RAM audio final log\n")) {
 			assert(prompt && !final);
 			final = 1;
+		} else if (strstr(line, "OpenDot Safe Mode and ramp switches are read-only")) {
+			assert(locked == final && verified == final);
+			locked++;
 		} else if (strstr(line, "OpenDot limits verified on 2-0038, speaker playback disabled")) {
 			verified++;
-			assert(verified == 1 + final);
+			assert(verified == 1 + final && locked == verified);
 		} else if (strstr(line, "max98396 test -EREMOTEIO")) {
 			assert(late && final && !seen);
 			seen = 1;

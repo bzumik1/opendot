@@ -40,11 +40,17 @@ snapshot() {
 	[ "$?" = 1 ]
 }
 
+speaker_ready() {
+	messages=$(grep -Eo 'OpenDot (Safe Mode|limits verified).*' /dev/ram-audio-log) || return 1
+	[ "$messages" = 'OpenDot Safe Mode and ramp switches are read-only
+OpenDot limits verified on 2-0038, speaker playback disabled' ]
+}
+
 ready() {
 	feeding && nand_read_only &&
 		[ -d /proc/device-tree/sound ] &&
 		[ ! -e /proc/device-tree/sound/opendot,playback-enabled ] &&
-		grep -Fq 'OpenDot limits verified on 2-0038, speaker playback disabled' /dev/ram-audio-log &&
+		speaker_ready &&
 		grep -Fq 'mt-snd-card' /proc/asound/cards
 }
 

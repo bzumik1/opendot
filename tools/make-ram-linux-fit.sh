@@ -170,6 +170,10 @@ trap 'exit 1' INT TERM
 
 if [ -n "$audio" ]; then
 	[ -z "$extras" ] && [ "$deadman" = 0 ] || fail "audio diagnostics have a fixed 900 s deadline and helper"
+	LC_ALL=C grep -aFq 'OpenDot Safe Mode and ramp switches are read-only' "$image" ||
+		fail "missing read-only speaker switches"
+	LC_ALL=C grep -aFq 'OpenDot limits verified on %s, speaker playback %s' "$image" ||
+		fail "missing amplifier limits"
 	extras="/usr/sbin/od-alsactl-ro:$audio
 "
 	cp "$(dirname "$0")/ram-audio-init.sh" "$tmp/init"

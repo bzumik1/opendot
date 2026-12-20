@@ -160,6 +160,8 @@ ram_init() {
 		head -c 24 /dev/zero
 		printf 'ARMd'
 		head -c 36 /dev/zero
+		printf '%s\n\000' 'OpenDot Safe Mode and ramp switches are read-only' \
+			'OpenDot limits verified on %s, speaker playback %s'
 	} > "$WORK/ram-Image"
 	printf '\320\015\376\355' > "$WORK/ram.dtb"
 	out=$1
@@ -388,7 +390,8 @@ audio_tests() {
 	echo 3407872 > "$BASE/sys/class/mtd/mtd7/offset"
 	echo mt-snd-card > "$BASE/proc/asound/cards"
 	echo Linux > "$BASE/proc/version"
-	echo 'OpenDot limits verified on 2-0038, speaker playback disabled' > "$BASE/messages"
+	echo 'OpenDot Safe Mode and ramp switches are read-only' > "$BASE/messages"
+	echo 'OpenDot limits verified on 2-0038, speaker playback disabled' >> "$BASE/messages"
 	for prop in control-max amp-registers; do
 		echo fixture > "$BASE/proc/device-tree/sound/opendot,$prop"
 	done
@@ -399,6 +402,7 @@ echo "$2" >> /calls
 if [ "$2" = 'O05 I41 Switch' ]; then
 	[ ! -f /late ] || cat /late >> /messages
 	[ ! -f /lost ] || rm /messages
+	[ ! -f /droplock ] || { grep -vF 'Safe Mode and ramp switches are read-only' /messages > /messages.new; cat /messages.new > /messages; }
 fi
 case $2 in
 'Digital Volume') max=67; value=0 ;;
@@ -412,7 +416,7 @@ esac
 echo "$2 min=0 max=$max values=$value"
 S
 	chmod +x "$BASE/usr/sbin/od-alsactl-ro"
-	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error afe-ok afe-boot afe-before afe-after stale stalled late-stalled late-error late-fault late-ok lost; do
+	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error afe-ok afe-boot afe-before afe-after stale stalled late-stalled late-error late-fault late-ok lost prefixed missing-lock dup-lock dup-limits reversed wrong-lock wrong-limits drop-lock-pre drop-lock-post; do
 		ram_tree "$WORK/audio"
 		: > "$T/log"
 		sed -i -e 's|busybox dmesg|cat /messages|' -e 's| < /dev/ttyGS0 > /dev/ttyGS0 2>\&1||' \
@@ -435,6 +439,17 @@ S
 		late-fault) echo 'NACK from cannoli-board-probe' > "$T/late"; expected=7 ;;
 		late-ok) echo 'unrelated service timeout' > "$T/late"; expected=7; response=complete ;;
 		lost) touch "$T/lost"; expected=7 ;;
+		prefixed)
+			sed -i '1s/^/[  1.0] mt8519-mendocino: /; 2s/^/[  1.2] mt8519-mendocino: /; 1a unrelated event' "$T/messages"
+			expected=7; response=complete ;;
+		missing-lock) sed -i '1d' "$T/messages" ;;
+		dup-lock) sed -i '1p' "$T/messages" ;;
+		dup-limits) sed -i '2p' "$T/messages" ;;
+		reversed) sed -i '1h; 1d; 2G' "$T/messages" ;;
+		wrong-lock) sed -i '1s/$/ changed/' "$T/messages" ;;
+		wrong-limits) sed -i '2s/$/ changed/' "$T/messages" ;;
+		drop-lock-pre) sed -i '/request 5 READ/i\	grep -vF "Safe Mode and ramp switches are read-only" /messages > /m2; cat /m2 > /messages' "$T/init" ;;
+		drop-lock-post) touch "$T/droplock"; expected=7 ;;
 		writable) echo 0x400 > "$m/mtd7/flags" ;;
 		first) echo 0x400 > "$m/mtd0/flags" ;;
 		extra) mkdir "$m/mtd8"; echo 0x0 > "$m/mtd8/flags" ;;

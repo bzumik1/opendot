@@ -174,6 +174,10 @@ def verify(directory, blob, image, dtb, helper, init):
             and 0 < int.from_bytes(image[16:24], "little") <= MAX_IMAGE, "invalid ARM64 Image layout")
     match_gzip(payload(fit, "kernel-1", "kernel", KERNEL, compression="gzip", os="linux", entry=KERNEL),
                image, "kernel")
+    require(b"OpenDot Safe Mode and ramp switches are read-only\n\0" in image,
+            "missing read-only speaker switches")
+    require(b"OpenDot limits verified on %s, speaker playback %s\n\0" in image,
+            "missing amplifier limits")
     require(payload(fit, "fdt-1", "flat_dt", 0x46000000, compression="none") == dtb, "DTB mismatch")
     check_board(dtb_path)
     check_helper(helper_path, helper)

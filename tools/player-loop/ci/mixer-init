@@ -32,6 +32,7 @@ for name in brhgptlk_0 reserve_0 brhgptlk_1 reserve_1 brhgptlk_2 reserve_2 brhgp
 	i=$((i + 1))
 done
 echo 3407872 >/lab/sys/class/mtd/mtd7/offset
+echo '<7>OpenDot Safe Mode and ramp switches are read-only' >/dev/kmsg
 echo '<7>OpenDot limits verified on 2-0038, speaker playback disabled' >/dev/kmsg
 /mixer-test
 for sub in /proc/asound/card0/pcm*/sub*/status; do
