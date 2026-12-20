@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn key(path: &Path) -> io::Result<SigningKey> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
@@ -24,31 +24,106 @@ fn key(path: &Path) -> io::Result<SigningKey> {
             "expected a private root-owned 32-byte seed",
         ));
     }
+    read_seed(file)
+}
+
+fn read_seed(mut input: impl Read) -> io::Result<SigningKey> {
     let mut seed = [0; 32];
-    file.read_exact(&mut seed)?;
-    if file.read(&mut [0])? != 0 {
-        return Err(io::Error::other("seed changed"));
+    input.read_exact(&mut seed)?;
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::other("expected exactly 32 seed bytes"));
     }
     Ok(SigningKey::from_bytes(&seed))
 }
 
+fn usage() -> io::Error {
+    #[cfg(not(feature = "cannoli-read-only"))]
+    let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]";
+    #[cfg(feature = "cannoli-read-only")]
+    let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]
+       opendot-boot-observe --cannoli-read-only (SEED_FILE | --seed-stdin PUBLIC_KEY_HEX) [--samples COUNT | --listen-loopback PORT]";
+    io::Error::other(text)
+}
+
+fn samples(args: &[std::ffi::OsString]) -> io::Result<u8> {
+    match args {
+        [] => Ok(1),
+        [flag, count] if flag == "--samples" => count
+            .to_str()
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|n| (2..=16).contains(n))
+            .ok_or_else(|| io::Error::other("expected 2 to 16 samples")),
+        _ => Err(usage()),
+    }
+}
+
 fn arguments(args: &[std::ffi::OsString]) -> io::Result<(&Path, u8)> {
     match args {
-        [path] if path != "--cannoli-read-only" => Ok((Path::new(path), 1)),
-        [path, flag, count] if path != "--cannoli-read-only" && flag == "--samples" => {
-            let count = count
-                .to_str()
-                .and_then(|s| s.parse::<u8>().ok())
-                .filter(|n| (2..=16).contains(n))
-                .ok_or_else(|| io::Error::other("expected 2 to 16 samples"))?;
-            Ok((Path::new(path), count))
+        [path, rest @ ..] if !path.as_encoded_bytes().starts_with(b"--") => {
+            Ok((Path::new(path), samples(rest)?))
         }
-        _ => {
-            #[cfg(not(feature = "cannoli-read-only"))]
-            let usage = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]";
-            #[cfg(feature = "cannoli-read-only")]
-            let usage = "usage: opendot-boot-observe [--cannoli-read-only] SEED_FILE [--samples COUNT]\n       opendot-boot-observe --cannoli-read-only SEED_FILE --listen-loopback PORT";
-            Err(io::Error::other(usage))
+        _ => Err(usage()),
+    }
+}
+
+#[cfg(feature = "cannoli-read-only")]
+fn pipe_key(timeout: Duration) -> io::Result<SigningKey> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let (writer, reader) = mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = writer.send(read_seed(io::stdin().lock()));
+    })?;
+    match reader.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "seed input timed out",
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("seed input failed")),
+    }
+}
+
+#[cfg(feature = "cannoli-read-only")]
+enum Source<'a> {
+    File(&'a Path),
+    Pipe([u8; 32]),
+}
+
+#[cfg(feature = "cannoli-read-only")]
+impl<'a> Source<'a> {
+    fn parse(args: &'a [std::ffi::OsString]) -> io::Result<(Self, &'a [std::ffi::OsString])> {
+        match args {
+            [flag, pin, rest @ ..] if flag == "--seed-stdin" => {
+                let expected = pin
+                    .to_str()
+                    .and_then(bootctl::identity::unhex)
+                    .ok_or_else(usage)?;
+                Ok((Self::Pipe(expected), rest))
+            }
+            [path, rest @ ..] if !path.as_encoded_bytes().starts_with(b"--") => {
+                Ok((Self::File(Path::new(path)), rest))
+            }
+            _ => Err(usage()),
+        }
+    }
+
+    fn load(self) -> io::Result<SigningKey> {
+        use std::os::unix::fs::FileTypeExt;
+        match self {
+            Self::File(path) => key(path),
+            Self::Pipe(expected) => {
+                let kind = std::fs::metadata("/proc/self/fd/0")?.file_type();
+                if !kind.is_fifo() && !kind.is_socket() {
+                    return Err(io::Error::other("expected a pipe or socket on stdin"));
+                }
+                let device = pipe_key(Duration::from_secs(10))?;
+                if device.verifying_key().to_bytes() != expected {
+                    return Err(io::Error::other(
+                        "seed does not match the pinned public key",
+                    ));
+                }
+                Ok(device)
+            }
         }
     }
 }
@@ -99,11 +174,10 @@ fn report(
 
 #[cfg(feature = "cannoli-read-only")]
 fn listen(
-    path: &Path,
+    device: SigningKey,
     port: u16,
     observe: impl Fn(&RunningSystem) -> io::Result<bootctl::Snapshot>,
 ) -> io::Result<()> {
-    let device = key(path)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let mut samples = Samples::default();
     println!("{port}");
@@ -144,14 +218,10 @@ fn main() -> io::Result<()> {
             Continuous(u16),
             Bounded(u8),
         }
-        let (path, mode) = match rest {
-            [seed, flag, raw] if flag == "--listen-loopback" && seed != "--cannoli-read-only" => {
-                (Path::new(seed), Mode::Continuous(listen_port(raw)?))
-            }
-            _ => {
-                let (path, samples) = arguments(rest)?;
-                (path, Mode::Bounded(samples))
-            }
+        let (source, options) = Source::parse(rest)?;
+        let mode = match options {
+            [flag, raw] if flag == "--listen-loopback" => Mode::Continuous(listen_port(raw)?),
+            _ => Mode::Bounded(samples(options)?),
         };
         let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
         let pinned = RunningSystem::read().map_err(io::Error::other)?;
@@ -161,23 +231,23 @@ fn main() -> io::Result<()> {
             }
             observer.observe().map_err(io::Error::other)
         };
+        let device = source.load()?;
         return match mode {
-            Mode::Continuous(port) => listen(path, port, observe),
-            Mode::Bounded(samples) => serve(path, samples, observe),
+            Mode::Continuous(port) => listen(device, port, observe),
+            Mode::Bounded(samples) => serve(device, samples, observe),
         };
     }
     let (path, samples) = arguments(&args)?;
-    serve(path, samples, |_| {
+    serve(key(path)?, samples, |_| {
         bootctl_ubi::observe_cache().map_err(io::Error::other)
     })
 }
 
 fn serve(
-    path: &Path,
+    device: SigningKey,
     samples: u8,
     observe: impl Fn(&RunningSystem) -> io::Result<bootctl::Snapshot>,
 ) -> io::Result<()> {
-    let device = key(path)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(if samples == 1 { 30 } else { 300 });
@@ -206,6 +276,47 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn only_a_complete_seed_is_accepted() {
+        for size in [0, 1, 31, 33, 64] {
+            assert!(read_seed(vec![9; size].as_slice()).is_err());
+        }
+        let bytes = [9; 32];
+        assert!(read_seed(bytes.as_slice()).unwrap().to_bytes() == bytes);
+    }
+
+    #[cfg(feature = "cannoli-read-only")]
+    #[test]
+    fn piped_seed_requires_an_explicit_pin_and_valid_options() {
+        use std::ffi::OsString;
+        let flag = OsString::from("--seed-stdin");
+        let pin = "ab".repeat(32);
+        assert!(Source::parse(std::slice::from_ref(&flag)).is_err());
+        for text in [
+            String::new(),
+            pin.to_uppercase(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+        ] {
+            assert!(Source::parse(&[flag.clone(), text.into()]).is_err());
+        }
+        let args = [flag, pin.into(), "--samples".into(), "2".into()];
+        let (source, rest) = Source::parse(&args).unwrap();
+        assert!(matches!(source, Source::Pipe(raw) if raw == [0xab; 32]));
+        assert_eq!(samples(rest).unwrap(), 2);
+        assert!(samples(&["--seed-stdin".into(), "2".into()]).is_err());
+        assert!(
+            samples(&[
+                "--samples".into(),
+                "2".into(),
+                "--listen-loopback".into(),
+                "26174".into()
+            ])
+            .is_err()
+        );
+    }
 
     #[cfg(feature = "cannoli-read-only")]
     #[test]
@@ -265,6 +376,8 @@ mod tests {
             assert!(parse(&["seed", "--samples", n]).is_err());
         }
         assert!(parse(&[]).is_err());
+        assert!(parse(&["--seed-stdin"]).is_err());
+        assert!(parse(&["--seed-stdin", "ab"]).is_err());
         assert!(parse(&["--cannoli-read-only", "seed"]).is_err());
         assert!(parse(&["--cannoli-read-only", "--samples", "2"]).is_err());
         assert!(parse(&["seed", "--samples", "2", "extra"]).is_err());

@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,6 +25,7 @@ use otactl::service::{Service, Settings};
 const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
               [--link-timeout-ms N] [--prepare-limit-ms N]
+       opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT";
 
@@ -43,6 +44,26 @@ fn init(state: &Path) -> Result<(), Box<dyn Error>> {
         "{}",
         hex(&SigningKey::from_bytes(&seed).verifying_key().to_bytes())
     );
+    Ok(())
+}
+
+fn init_boot_key(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(|_| "no randomness")?;
+    let pin = hex(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    files::sync_parent(dir)?;
+    if fs::metadata(dir)?.permissions().mode() & 0o7777 != 0o700 {
+        return Err("expected a private directory with mode 0700".into());
+    }
+    let private = dir.join("boot.seed");
+    files::create(&private, &seed)?;
+    if fs::metadata(&private)?.permissions().mode() & 0o7777 != 0o600 {
+        return Err("expected a private seed with mode 0600".into());
+    }
+    let public = format!("{pin}\n");
+    files::create(&dir.join("boot.pub"), public.as_bytes())?;
+    io::stdout().write_all(public.as_bytes())?;
     Ok(())
 }
 
@@ -187,6 +208,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let fields: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match fields[..] {
+        ["init-boot-key", dir] => init_boot_key(Path::new(dir)),
         ["init", state] => init(Path::new(state)),
         ["serve", state, socket, ..] => {
             serve(&PathBuf::from(state), &PathBuf::from(socket), &args[3..])

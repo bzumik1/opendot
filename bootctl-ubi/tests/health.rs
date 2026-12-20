@@ -185,15 +185,123 @@ fn start_observer(samples: u8, cannoli: bool) -> Observer {
     }
 }
 
+fn piped_observer(pin: &str, bytes: &[u8], options: &[&str]) -> std::process::Child {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/observe-cannoli")
+        .args(["--cannoli-read-only", "--seed-stdin", pin])
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child
+}
+
+fn observer_port(server: &mut std::process::Child) -> String {
+    use std::io::{BufRead, BufReader};
+    let mut port = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    port.trim().to_owned()
+}
+
 fn start_service() -> Observer {
-    let service = launch_observer(true, &["--listen-loopback", SERVICE_PORT]);
-    assert_eq!(service.2, SERVICE_PORT);
-    service
+    let device = common::device_key(7);
+    let pin = bootctl::identity::hex(&device.verifying_key().to_bytes());
+    let mut child = piped_observer(
+        &pin,
+        &device.to_bytes(),
+        &["--listen-loopback", SERVICE_PORT],
+    );
+    let port = observer_port(&mut child);
+    assert_eq!(port, SERVICE_PORT);
+    (child, pin, port)
+}
+
+fn check_enrollment(running: &bootctl::RunningSystem) {
+    use std::process::{Command, Stdio};
+    let dir = "/run/boot-enrollment";
+    let created = Command::new("/controller")
+        .args(["init-boot-key", dir])
+        .output()
+        .unwrap();
+    assert!(created.status.success() && created.stderr.is_empty());
+    let public = fs::read_to_string(format!("{dir}/boot.pub")).unwrap();
+    let pin = public.strip_suffix('\n').unwrap();
+    assert!(bootctl::identity::unhex::<32>(pin).is_some());
+    assert!(created.stdout == public.as_bytes());
+    let path = format!("{dir}/boot.seed");
+    let seed = fs::read(&path).unwrap();
+    assert_eq!(seed.len(), 32);
+    let regular = Command::new("/observe-cannoli")
+        .args(["--cannoli-read-only", "--seed-stdin", pin])
+        .stdin(Stdio::from(fs::File::open(&path).unwrap()))
+        .output()
+        .unwrap();
+    assert_eq!(regular.status.code(), Some(1));
+    assert!(regular.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&regular.stderr).contains("expected a pipe or socket"));
+    fs::remove_file(path).unwrap();
+    fs::remove_file(format!("{dir}/boot.pub")).unwrap();
+    fs::remove_dir(dir).unwrap();
+    let mut wrong = seed.clone();
+    wrong[0] ^= 1;
+    let mut long = seed.clone();
+    long.push(0);
+    for (bytes, reason) in [
+        (&seed[..31], "failed to fill whole buffer"),
+        (&long[..], "expected exactly 32 seed bytes"),
+        (&wrong[..], "seed does not match the pinned public key"),
+    ] {
+        let refusal = piped_observer(pin, bytes, &[]).wait_with_output().unwrap();
+        assert_eq!(refusal.status.code(), Some(1));
+        assert!(refusal.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains(reason));
+    }
+    if !ha_bridge() {
+        use std::io::Write;
+        let mut stalled = Command::new("/observe-cannoli")
+            .args(["--cannoli-read-only", "--seed-stdin", pin])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut held = stalled.stdin.take().unwrap();
+        held.write_all(&seed).unwrap();
+        let started = std::time::Instant::now();
+        let refusal = stalled.wait_with_output().unwrap();
+        drop(held);
+        assert!(started.elapsed().as_secs() < 20);
+        assert_eq!(refusal.status.code(), Some(1));
+        assert!(refusal.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("seed input timed out"));
+    }
+    let mut server = piped_observer(pin, &seed, &[]);
+    let port = observer_port(&mut server);
+    let (status, reply) = ask_observer((server, pin.to_owned(), port));
+    assert!(status.success() && reply.status.success());
+    check_sample(
+        &String::from_utf8(reply.stdout).unwrap(),
+        running,
+        "other-slot",
+        "2",
+    );
+    assert!(!Path::new("/run/observe.key").exists());
+    assert_flash_changes(0);
+    println!(
+        "\nLAB controller enrollment slot={} pin=verified short=refused long=refused mismatch=refused regular=refused writes=0",
+        running.boot().slot
+    );
 }
 
 fn launch_observer(cannoli: bool, options: &[&str]) -> Observer {
     use bootctl::identity::hex;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
     let device = common::device_key(7);
@@ -215,16 +323,9 @@ fn launch_observer(cannoli: bool, options: &[&str]) -> Observer {
     };
     command.arg(path).args(options);
     let mut server = command.stdout(Stdio::piped()).spawn().unwrap();
-    let mut port = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut port)
-        .unwrap();
+    let port = observer_port(&mut server);
     fs::remove_file(path).unwrap();
-    (
-        server,
-        hex(&device.verifying_key().to_bytes()),
-        port.trim().to_owned(),
-    )
+    (server, hex(&device.verifying_key().to_bytes()), port)
 }
 
 fn query_boot(cannoli: bool) -> (std::process::ExitStatus, std::process::Output) {
@@ -521,6 +622,7 @@ fn read_only_observer() {
         bootctl_ubi::UbiStore::open(),
         Err(bootctl_ubi::UbiError::NotTheLab)
     ));
+    check_enrollment(&running);
     check_session_identity(&running);
     let (status, output) = query_boot(true);
     assert!(

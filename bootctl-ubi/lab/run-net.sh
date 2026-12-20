@@ -75,6 +75,8 @@ if [ "${1-}" = health ]; then
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
+        result="LAB controller enrollment slot=$slot pin=verified short=refused long=refused mismatch=refused regular=refused writes=0"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         for copy in 0 1; do
             result="LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated ECC check for $slot copy $copy" >&2; exit 1; }

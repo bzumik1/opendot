@@ -46,6 +46,7 @@ board=
 for slot in a b; do
     board="${board}LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0\n"
     board="${board}LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0\n"
+    board="${board}LAB controller enrollment slot=$slot pin=verified short=refused long=refused mismatch=refused regular=refused writes=0\n"
     for copy in 0 1; do
         ecc="${ecc}LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged\n"
     done
@@ -77,6 +78,8 @@ wrong=$(printf '%s' "$board" | sed 's/slot=b/slot=a/g')
 run fail healthduplicateboard 0 "$writers$reads$observations$ecc$recoveries$guard$wrong$end" health
 wrong=$(printf '%s' "$board" | sed 's/limit=16/limit=17/g')
 run fail healthwronglimit 0 "$writers$reads$observations$ecc$recoveries$guard$wrong$end" health
+wrong=$(printf '%s' "$board" | sed 's/pin=verified/pin=missing/g')
+run fail healthwrongpin 0 "$writers$reads$observations$ecc$recoveries$guard$wrong$end" health
 end="$guard$board$end"
 run fail healthnoecc 0 "$writers$reads$observations$recoveries$end" health
 wrong=$(printf '%s' "$ecc" | sed 's/copy=1/copy=0/g')
