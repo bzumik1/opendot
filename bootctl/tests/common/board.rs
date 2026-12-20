@@ -85,6 +85,7 @@ fn supervisor() -> &'static Path {
         let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
         let status = Command::new(cc)
             .args(["-O2", "-Wall", "-Wextra", "-Werror", "-U_FORTIFY_SOURCE"])
+            .arg("-DOD_TEST_CHILD_UMASK=0022")
             .args(WRAPPED.map(|f| format!("-Wl,--wrap={f}")))
             .arg(root.join("../buildroot/board/cannoli/stage1/opendot-watchdogd.c"))
             .arg(root.join("tests/supervisor/shim.c"))

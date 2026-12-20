@@ -98,6 +98,9 @@ static int inside(const char *name, int flags)
 
 __attribute__((constructor)) static void start(void)
 {
+#ifdef OD_TEST_CHILD_UMASK
+	umask(OD_TEST_CHILD_UMASK);
+#endif
 	set(getenv("OD_START"));
 	commands = __real_fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 100);
 	rounds = __real_fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 100);
