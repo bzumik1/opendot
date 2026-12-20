@@ -30,6 +30,7 @@ status) printf 'bssid=00:11:22:33:44:55\nssid=TestNet-Example\nwpa_state=%s\nip_
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
 list_networks) printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
 scan) cat "\$T/wpa/scan_reply" 2> /dev/null || echo OK ;;
+reconfigure) cat "\$T/wpa/reconfigure_reply" 2> /dev/null || echo OK ;;
 *) echo OK ;;
 esac
 EOF
@@ -242,6 +243,10 @@ logged() {
 	grep -c -- "$1" "$T/run/recover.log"
 }
 
+markers() {
+	find "$T/run" -type f -name 'improv-*' | sed 's|.*/||' | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
 actions() {
 	grep -cE '^(wpa_cli (scan|reassociate)$|ip link|wpa_supplicant |kill )' "$T/calls"
 }
@@ -266,7 +271,8 @@ common_checks() {
 	check "no reboot or driver reload" "$(grep -cE '^(reboot|halt|poweroff|rmmod|modprobe)' "$T/calls")" 0
 	check "no second udhcpc" "$(count '^udhcpc')" 0
 	check "runtime configuration unchanged" "$(cksum < "$T/run/wpa_supplicant.conf")" "$cfg_sum"
-	check "no configuration written by wpa_cli" "$(grep -cE 'wpa_cli (save_config|set_network|add_network|remove_network|reconfigure|enable_network|disable_network)' "$T/calls")" 0
+	check "no configuration written by wpa_cli" "$(grep -cE 'wpa_cli (save_config|set_network|add_network|remove_network|enable_network|disable_network)' "$T/calls")" 0
+	check "reconfigure requests" "$(count '^wpa_cli reconfigure$')" "${1:-0}"
 	check "logs carry no SSID" "$(cat "$T/run/recover.log" "$T/kmsg" 2> /dev/null | grep -c -e "$SSID" -e "$OTHER" -e "$ABSENT")" 0
 	check "logs carry no address" "$(cat "$T/run/recover.log" "$T/kmsg" 2> /dev/null | grep -cE '([0-9a-f]{2}:){5}|192\.0\.2\.')" 0
 	check "no temporary files left" "$(find "$T/run" -name 'call.*' -o -name 'act.out' -o -name 'link-restore*' | wc -l | tr -d ' ')" 0
@@ -813,6 +819,93 @@ check "lock held during link down and up" "$(cat "$T/lock_probe")" "held
 held"
 check "cycle completed" "$(link) $(ups)" "0x1003 1"
 check "lock released after the step" "$(if flock -n 8 8>> "$T/run/recover.lock"; then echo free; else echo held; fi)" free
+common_checks
+
+for blocker in lock hold watchdog; do
+	CASE=improv-restore-blocked-by-$blocker
+	setup
+	case $blocker in
+	lock)
+		exec 8>> "$T/run/recover.lock"
+		flock -n 8
+		;;
+	hold) touch "$T/run/recover-hold" ;;
+	watchdog) printf 'ELF...healthy...' > "$T/proc/1/exe" ;;
+	esac
+	at 600
+	: > "$T/run/improv-restore"
+	run_until 615 675 15
+	check "no reconfigure or renew" "$(count '^wpa_cli reconfigure$') $(count '^kill -USR1')" "0 0"
+	check "restore marker retained" "$(markers)" improv-restore
+	case $blocker in
+	lock)
+		flock -u 8
+		exec 8>&-
+		;;
+	hold) rm "$T/run/recover-hold" ;;
+	esac
+	if [ "$blocker" = watchdog ]; then
+		common_checks
+	else
+		at 690
+		check "reconfigure once the block ends" "$(count '^wpa_cli reconfigure$') $(markers)" "1 improv-renew"
+		common_checks 1
+	fi
+done
+
+CASE=improv-restore-reconfigure-fails-then-renews
+setup
+at 600
+: > "$T/run/improv-restore"
+echo FAIL > "$T/wpa/reconfigure_reply"
+at 615
+check "failed reconfigure keeps the restore marker" "$(count '^wpa_cli reconfigure$') $(markers)" "1 improv-restore"
+check "no renew after a failed reconfigure" "$(count '^kill -USR1')" 0
+rm "$T/wpa/reconfigure_reply"
+at 630
+check "retried reconfigure moves the marker" "$(count '^wpa_cli reconfigure$') $(markers)" "2 improv-renew"
+check "the reconfigure step ends without a renew" "$(count '^kill -USR1')" 0
+at 645
+check "renew on the next associated step despite a healthy lease" "$(count '^kill -USR1 200$')" 1
+check "renew marker removed" "$(markers)" ""
+run_until 660 1200 15
+check "no repeated renew on healthy steps" "$(count '^kill -USR1')" 1
+check "no repeated reconfigure" "$(count '^wpa_cli reconfigure$')" 2
+common_checks 2
+
+CASE=improv-restore-while-supplicant-is-unresponsive
+setup
+at 600
+: > "$T/run/improv-restore"
+touch "$T/wpa/hung"
+at 615
+at 1214
+check "no premature restart during restore" "$(count '^wpa_supplicant ')" 0
+at 1215
+check "restart still works after 600 seconds" "$(count '^wpa_supplicant ')" 1
+check "restore remains pending" "$(markers)" improv-restore
+rm "$T/wpa/hung"
+at 1230
+check "reload after restart" "$(markers)" improv-renew
+common_checks 4
+
+CASE=improv-renew-waits-for-association
+setup
+at 600
+echo DISCONNECTED > "$T/wpa/state"
+route_down
+rm "$T/ipv4"
+: > "$T/run/improv-renew"
+run_until 615 900 15
+check "no renew while disconnected" "$(count '^kill -USR1')" 0
+check "renew marker retained while disconnected" "$(markers)" improv-renew
+associate
+at 915
+check "renew once associated" "$(count '^kill -USR1 200$')" 1
+check "renew marker removed once associated" "$(markers)" ""
+renews=$(count '^kill -USR1')
+run_until 930 1500 15
+check "no repeated renew on healthy steps" "$(count '^kill -USR1')" "$renews"
 common_checks
 
 CASE=heartbeat

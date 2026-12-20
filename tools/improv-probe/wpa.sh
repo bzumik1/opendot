@@ -16,11 +16,14 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
 tar --no-same-owner -xzf source.tar.gz
 cd wpa_supplicant-2.11/wpa_supplicant
 printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFIG_TLS=openssl >.config
-make -s -j4 wpa_supplicant > /build/log || { tail /build/log; exit 1; }
+make -s -j4 wpa_supplicant wpa_cli > /build/log || { tail /build/log; exit 1; }
+cp wpa_cli /build/
 cp wpa_supplicant /build/wpa'
 printf 'improv\n' >"$work/marker"
-docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run \
+docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
     --security-opt=no-new-privileges -v "$work/wpa:/wpa:ro" -v "$testbin:/test:ro" \
+    -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
+    -v "$PWD/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover:/recover:ro" \
     -v "$work/marker:/lab-marker:ro" "$image" sh -euc '
 mkdir -m 700 /run/client
 echo "ctrl_interface=/run/ctrl
@@ -40,5 +43,39 @@ cp /run/conf /run/original
 cat /run/result
 grep -q "^test result: ok. 1 passed;" /run/result
 test -z "$(ls -A /run/client)"
+export OPENDOT_WIFI_RUN=/run/client OPENDOT_WIFI_CTRL=/run/ctrl OPENDOT_WIFI_IFACE=lo
+export OPENDOT_PROC=/run/proc OPENDOT_KMSG=/dev/null OPENDOT_KILL=false
+mkdir -p /run/proc/10 /run/proc/11 /run/proc/12
+echo 100.00 > /run/proc/uptime
+echo opendot-watchdo >/run/proc/10/comm
+echo "network lost for" >/run/proc/10/exe
+echo wpa_supplicant >/run/proc/11/comm
+echo 11 >/run/client/wpa_supplicant.pid
+echo udhcpc >/run/proc/12/comm
+echo 12 >/run/client/udhcpc.pid
+touch /run/crash
+/test --ignored --exact improv::wifi::tests::driver_none >/run/crashlog &
+trial=$!
+for i in $(seq 1 100); do
+    [ ! -f /run/selected ] || break
+    sleep 0.05
+done
+test -f /run/selected
+sh /recover step
+test -f /run/client/improv-restore
+kill -KILL "$trial"
+status=0
+wait "$trial" || status=$?
+test "$status" = 137
+wpa_cli -p /run/ctrl -i lo list_networks | grep -q "lab.*CURRENT"
+sh /recover step
+test ! -e /run/client/improv-restore
+test -f /run/client/improv-renew
+wpa_cli -p /run/ctrl -i lo list_networks > /run/restored
+test "$(wc -l </run/restored)" = 3
+grep -q "before" /run/restored
+if grep -q "before.*DISABLED" /run/restored; then exit 1; fi
+grep -q "off.*DISABLED" /run/restored
+echo "SIGKILL recovery passed"
 cmp /run/conf /run/original
 if grep -q abcdefgh /run/log; then exit 1; fi'

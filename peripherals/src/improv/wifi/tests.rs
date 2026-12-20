@@ -43,8 +43,30 @@ fn sequence() -> Script {
     ]))
 }
 
+struct Runtime(PathBuf);
+impl Runtime {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "improv-run-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
 fn run(script: &mut Script) -> io::Result<u32> {
-    Selection::begin(script)?.select(&credentials(), &AtomicBool::new(false))
+    let run = Runtime::new();
+    let result = Selection::begin(script, &run.0)?.select(&credentials(), &AtomicBool::new(false));
+    assert!(!run.0.join("improv-restore").exists());
+    result
 }
 
 #[test]
@@ -86,7 +108,8 @@ fn cancellation_drops_disabled_candidate_before_network_selection() {
     script.0.drain(9..12);
     script.0.drain(3..8);
     {
-        let mut trial = Selection::begin(&mut script).unwrap();
+        let run = Runtime::new();
+        let mut trial = Selection::begin(&mut script, &run.0).unwrap();
         assert_eq!(
             trial
                 .select(&credentials(), &AtomicBool::new(true))
@@ -111,7 +134,7 @@ fn malformed_or_ambiguous_snapshot_never_adds_a_network() {
             "LIST_NETWORKS",
             Some([BEFORE, line.as_bytes()].concat()),
         )]));
-        assert!(Selection::begin(&mut script).is_err());
+        assert!(Selection::begin(&mut script, &Runtime::new().0).is_err());
     }
 }
 
@@ -138,9 +161,31 @@ fn driver_none() {
     let before = profiles(&mut control).unwrap();
     assert_eq!(before.len(), 2);
     assert!(before[0].enabled && !before[1].enabled);
-    for _ in 0..3 {
+    if Path::new("/run/crash").exists() {
+        let lock = fs::File::create("/run/client/recover.lock").unwrap();
+        lock.try_lock().unwrap();
+        let mut selection = Selection::begin(new_control(), Path::new("/run/client")).unwrap();
+        let id = selection
+            .select(&credentials(), &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            profiles(&mut control)
+                .unwrap()
+                .iter()
+                .any(|p| p.id == id && p.current)
+        );
+        fs::write("/run/selected", []).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    for round in 0..3 {
+        if round == 1 {
+            control.ok("SELECT_NETWORK 0").unwrap();
+            assert!(profiles(&mut control).unwrap()[0].current);
+        }
         {
-            let mut selection = Selection::begin(new_control()).unwrap();
+            let mut selection = Selection::begin(new_control(), Path::new("/run/client")).unwrap();
             let id = selection
                 .select(&credentials(), &AtomicBool::new(false))
                 .unwrap();
@@ -149,6 +194,46 @@ fn driver_none() {
             assert!(during[0..2].iter().all(|p| !p.enabled));
             assert!(during[2].id == id && during[2].current && during[2].name == "lab");
         }
-        assert!(same_profiles(&profiles(&mut control).unwrap(), &before));
+        let restored = profiles(&mut control).unwrap();
+        assert!(same_profiles(&restored, &before));
+        if round >= 1 {
+            assert!(restored[0].current);
+        }
+        fs::remove_file("/run/client/improv-renew").unwrap();
     }
+}
+
+#[test]
+fn failed_reload_keeps_marker_and_blocks_another_add() {
+    let run = Runtime::new();
+    let mut script = sequence();
+    script.0.truncate(8);
+    script.0.extend([
+        ("REMOVE_NETWORK 3", None),
+        ("RECONFIGURE", None),
+        ("LIST_NETWORKS", Some(BEFORE.to_vec())),
+    ]);
+    Selection::begin(&mut script, &run.0)
+        .unwrap()
+        .select(&credentials(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(fs::read(run.0.join("improv-restore")).unwrap(), b"");
+    assert!(Selection::begin(&mut script, &run.0).is_err());
+    assert!(script.0.is_empty());
+}
+
+#[test]
+fn committed_selection_disarms_restore() {
+    let run = Runtime::new();
+    let mut script = sequence();
+    script.0.truncate(8);
+    let mut trial = Selection::begin(&mut script, &run.0).unwrap();
+    trial
+        .select(&credentials(), &AtomicBool::new(false))
+        .unwrap();
+    assert!(run.0.join("improv-restore").exists());
+    trial.committed().unwrap();
+    drop(trial);
+    assert_eq!(fs::read_dir(&run.0).unwrap().count(), 0);
+    assert!(script.0.is_empty());
 }

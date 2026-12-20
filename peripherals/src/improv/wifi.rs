@@ -1,7 +1,9 @@
 use super::{Settings, lease::Lease, linux::Trial, packet, wpa::Wpa};
 use std::{
     fmt::Write,
-    io,
+    fs, io,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -123,15 +125,23 @@ struct Selection<C: Control> {
     before: Vec<Profile>,
     candidate: Option<u32>,
     selected: bool,
+    marker: PathBuf,
 }
 
 impl<C: Control> Selection<C> {
-    fn begin(mut control: C) -> io::Result<Self> {
+    fn begin(mut control: C, run: &Path) -> io::Result<Self> {
         let before = profiles(&mut control)?;
         if before.len() > 16 || before.iter().any(|p| p.name.is_empty()) {
             return Err(invalid());
         }
+        let marker = run.join("improv-restore");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)?;
         let mut selection = Self {
+            marker,
             control,
             before,
             candidate: None,
@@ -149,9 +159,6 @@ impl<C: Control> Selection<C> {
             Ok(list) => list,
             Err(e) => {
                 selection.candidate = added;
-                if added.is_none() {
-                    let _ = selection.control.ok("RECONFIGURE");
-                }
                 return Err(e);
             }
         };
@@ -199,6 +206,11 @@ impl<C: Control> Selection<C> {
         Ok(id)
     }
 
+    fn committed(&mut self) -> io::Result<()> {
+        self.candidate = None;
+        fs::remove_file(&self.marker)
+    }
+
     fn restore(&mut self, id: u32) -> io::Result<()> {
         self.control.ok(&format!("REMOVE_NETWORK {id}"))?;
         if self.selected {
@@ -225,10 +237,17 @@ impl<C: Control> Selection<C> {
 
 impl<C: Control> Drop for Selection<C> {
     fn drop(&mut self) {
-        if let Some(id) = self.candidate.take()
-            && self.restore(id).is_err()
-        {
-            let _ = self.control.ok("RECONFIGURE");
+        let Some(id) = self.candidate.take() else {
+            return;
+        };
+        let reloaded = self.restore(id).is_err();
+        if reloaded && self.control.ok("RECONFIGURE").is_err() {
+            return;
+        }
+        if self.selected || reloaded {
+            let _ = fs::rename(&self.marker, self.marker.with_file_name("improv-renew"));
+        } else {
+            let _ = fs::remove_file(&self.marker);
         }
     }
 }
@@ -257,7 +276,7 @@ impl Candidate {
         let start = Instant::now();
         let lease = Lease::acquire()?;
         check(cancel)?;
-        let selection = Selection::begin(Wpa::open()?)?;
+        let selection = Selection::begin(Wpa::open()?, Path::new("/run/wifi"))?;
         let mut candidate = Self {
             selection,
             lease,
@@ -322,8 +341,7 @@ impl<F: FnOnce(Settings<'_>) -> io::Result<()>> Trial for WifiTrial<F> {
     fn persist(mut self) -> io::Result<()> {
         let mut candidate = self.candidate.take().ok_or_else(invalid)?;
         self.store.take().ok_or_else(invalid)?(candidate.credentials.settings())?;
-        candidate.selection.candidate = None;
-        Ok(())
+        candidate.selection.committed()
     }
 }
 

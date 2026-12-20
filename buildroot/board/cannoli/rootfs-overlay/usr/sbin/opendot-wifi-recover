@@ -19,6 +19,8 @@ LOG=$RUN/recover.log
 BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
 LINK_RESTORE=$RUN/link-restore
+IMPROV_RESTORE=$RUN/improv-restore
+IMPROV_RENEW=$RUN/improv-renew
 WATCHDOG_MARKER="network lost for"
 
 CHECK_SECONDS=15
@@ -539,8 +541,37 @@ note_class() {
 	cls=$1
 }
 
+restore_improv() {
+	[ "$watchdog" = ok ] && ! held || return 0
+	[ -f "$IMPROV_RESTORE" ] && [ ! -L "$IMPROV_RESTORE" ] && [ ! -d "$IMPROV_RENEW" ] || return 0
+	if reply=$(wpa reconfigure) && [ "$reply" = OK ] && mv -f "$IMPROV_RESTORE" "$IMPROV_RENEW"; then
+		log "reloaded runtime profiles after interrupted Improv"
+	else
+		log "Improv restoration pending"
+		if ! wpa status | grep -q '^wpa_state=.'; then
+			state=
+			results=
+			note_class no-answer
+			disassociated_step no-answer
+		else
+			act_since=-1
+		fi
+	fi
+}
+
 associated_step() {
 	reset_episode
+	if [ -f "$IMPROV_RENEW" ]; then
+		held && return 0
+		if signal_dhcp USR1 > /dev/null && rm -f "$IMPROV_RENEW"; then
+			log "requested DHCP renewal after Improv"
+			reset_dhcp
+			renew_done=1
+			lease_since=$now
+			assoc=1
+		fi
+		return 0
+	fi
 	if [ "$assoc" = 0 ]; then
 		act "renewing the lease after reassociation" signal_dhcp USR1
 		reset_dhcp
@@ -667,6 +698,11 @@ locked_step() {
 		return 0
 	fi
 	daemons_missing=0
+	if [ -e "$IMPROV_RESTORE" ]; then
+		restore_improv
+		save_state
+		return 0
+	fi
 	classify
 	if [ -z "$assoc" ]; then
 		if [ "$c" = associated ]; then assoc=1; else assoc=0; fi

@@ -109,13 +109,21 @@ The last check means a change made at run time (`set_network`, `disable_network`
 
 **DHCP.** When `wlan0` becomes associated again after a disassociated check, `udhcpc` gets `SIGUSR1` (renew) once, so a lease from before the outage is confirmed or replaced and a default route removed by a link cycle comes back. While associated without a usable lease (IPv4 address, default route on `wlan0`, and the gateway answering ARP when BusyBox `arping` exists): `SIGUSR1` after 60 s, `SIGUSR2` + `SIGUSR1` (release and discover) after 180 s (this covers a lost ACK), then `SIGUSR1` every 30 min.
 
-**What it never does:** reboot, reload or unbind the driver, write `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, use `set_network`, `add_network`, `remove_network`, `enable_network`, `disable_network`, `reconfigure` or `save_config`, start a second `udhcpc`, restart a daemon that died on its own, or touch `/run/opendot/reachable`.
+**What it never does:** reboot, reload or unbind the driver, write `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, use `set_network`, `add_network`, `remove_network`, `enable_network`, `disable_network` or `save_config`, start a second `udhcpc`, restart a daemon that died on its own, or touch `/run/opendot/reachable`.
 
 **Watchdog and trials.** Unchanged. The watchdog's checks stay true during every action except a `wpa_supplicant` restart (at most about 20 s, above). A trial boot still needs the remote confirmation; recovery can only make that confirmation possible, never create it.
 
-**Provisioning.** Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. The lock does not serialize S41wifi or manual changes.
+### Provisioning and recovery
 
-**Hold.** `touch /run/wifi/recover-hold` turns every action into a logged `hold: would …`. The hold does not spend the restart budget. It is on tmpfs, so a reboot clears it.
+Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. The lock does not serialize S41wifi or manual changes.
+
+Before adding a temporary profile, Improv creates an empty `improv-restore` file under the lock in `/run/wifi`. A new trial refuses to start while restoration is pending. After an interrupted trial the supervisor waits for the lock, both daemons and the watchdog check. A hold defers restoration. It asks the supplicant to reload its runtime file using `reconfigure`. A failed request leaves the marker for another step. If status also stops responding, the usual 600-second threshold and restart budgets apply. A reload discards any unrelated in-memory profile edits too, so provisioning requires exclusive control of the profiles.
+
+An acknowledged reload or a normal rollback after selecting a network renames the marker to `improv-renew`. On association the supervisor requests DHCP renewal even if the previous address still looks usable. It removes the marker after successfully signalling the DHCP client. Normal lease health checks still apply. The markers only survive a process restart within the same boot.
+
+### Operational controls
+
+**Hold.** `touch /run/wifi/recover-hold` defers Improv recovery and turns routine actions into a logged `hold: would …`. The hold does not spend the restart budget. It is on tmpfs, so a reboot clears it.
 
 **Logs.** Class changes (with `wpa_state` and the scan count) and actions go to the kernel log (`wifi-recover: …`) and `/run/wifi/recover.log`, with the uptime. They carry no SSID, BSSID, MAC or IP address. `opendot-wifi-recover diag` prints a redacted, read-only snapshot. It covers:
 - the watchdog marker, the class state and the daemons;
@@ -164,13 +172,14 @@ The cases:
 - an interface that was down before the cycle, is taken down after our `up`, raised by someone else, or replaced;
 - `TERM` and `SIGKILL` inside the 2 s window, a second instance, stale and broken records;
 - `S41wifi` starting, `wpa_supplicant` stopping, a hold and disabled networks inside the window;
+- interrupted Improv trials with a busy lock, hold, absent watchdog marker, failed reload, unresponsive supplicant and delayed association;
 - a redacted `diag`.
 
 Every case also checks:
 - nothing reboots or reloads the driver;
 - no `udhcpc` is started;
 - the runtime configuration is byte-identical;
-- no configuration command is sent;
+- only an interrupted Improv trial permits a configuration reload and the number of requests is checked;
 - no SSID or address reaches the logs;
 - no temporary file is left behind.
 

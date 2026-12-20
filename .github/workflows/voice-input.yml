@@ -24,6 +24,7 @@ on:
       - "tools/led-probe/**"
       - "tools/input-probe/**"
       - "tools/improv-probe/**"
+      - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover"
       - "buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv"
       - "tools/bench-supervise.rs"
       - "tools/light-probe/**"
