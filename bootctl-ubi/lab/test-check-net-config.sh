@@ -22,7 +22,7 @@ dropped() {
 		exit 1
 	fi
 }
-for sym in NET INET UNIX; do
+for sym in NET INET UNIX MISC_FILESYSTEMS UBIFS_FS; do
 	dropped "without $sym" "CONFIG_$sym=y"
 done
 dropped "without the base config" "CONFIG_MTD_UBI=y"

@@ -63,11 +63,13 @@ fn exchange(id: &[u8; 16], seconds: u64, epoch: &str) -> Option<TimeSample> {
     None
 }
 
-fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
+#[path = "weekly_store.rs"]
+mod weekly_store;
+
+fn fixture(current: &bootctl::RunningSystem, root: &Path) {
     use crate::common::{chosen, stage1, uuid};
     let slot = current.boot().slot;
-    let root = Path::new("/dev/shm").join(format!("scan-{slot:?}"));
-    fs::create_dir(&root).unwrap();
+    fs::create_dir(root).unwrap();
     let props = root.join("chosen");
     fs::create_dir(&props).unwrap();
     for (name, value) in chosen(current.boot(), &current.build().fit_sha256) {
@@ -79,6 +81,40 @@ fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
         stage1(slot, current.boot_id(), &current.build().system),
     )
     .unwrap();
+}
+
+fn invoke(rig: &Rig, slot: Slot, root: &Path, phase: &str) {
+    let out = Command::new("/clock")
+        .args([
+            "--exact",
+            "api::tests::maintenance_guest_scan",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("OPENDOT_SCAN", root)
+        .env("OPENDOT_SCAN_PHASE", phase)
+        .env("OPENDOT_APPROVED", rig.dir.join("approved"))
+        .env("OPENDOT_APPROVER", hex(&keys().1.to_bytes()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{text} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
+    assert_eq!(
+        text.matches(&format!("LAB scan {slot:?} {phase}")).count(),
+        1
+    );
+}
+
+fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
+    let slot = current.boot().slot;
+    let root = Path::new("/dev/shm").join(format!("scan-{slot:?}"));
+    fixture(current, &root);
     let mut extra = rig.old;
     extra.identity.fit_sha256[31] ^= 1;
     let mut wrong = rig.active;
@@ -90,38 +126,7 @@ fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
     )
     .unwrap();
     fs::write(root.join("wrong"), signed(&[wrong, rig.old])).unwrap();
-    let run = |phase: &str| {
-        let out = Command::new("/clock")
-            .args([
-                "--exact",
-                "api::tests::maintenance_guest_scan",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("OPENDOT_SCAN", &root)
-            .env("OPENDOT_SCAN_PHASE", phase)
-            .env("OPENDOT_APPROVED", rig.dir.join("approved"))
-            .env("OPENDOT_APPROVER", hex(&keys().1.to_bytes()))
-            .output()
-            .unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert!(
-            out.status.success(),
-            "{text} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
-        assert_eq!(
-            text.matches(&format!("LAB scan {slot:?} {phase}")).count(),
-            1
-        );
-    };
-    fs::create_dir(root.join("service")).unwrap();
-    fs::write(root.join("approver"), hex(&keys().1.to_bytes())).unwrap();
-    fs::copy(rig.dir.join("approved"), root.join("approved")).unwrap();
-    run("service");
-    assert!(checkpoint(&root.join("service")).is_some());
+    let run = |phase: &str| invoke(rig, slot, &root, phase);
     let schedule = root.join("schedule");
     run("initial");
     let success = checkpoint(&schedule).unwrap();
@@ -223,5 +228,6 @@ pub(super) fn run() -> String {
         untouched(&before, "clock checks changed the flash");
         rig.finish();
     }
-    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=6 agent_list_refusals=6 agent_read_errors=2 agent_retry_skips=2 agent_retries=2 service_scans=2 service_skips=2 service_stops=2".into()
+    weekly_store::run(old, new);
+    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=6 agent_list_refusals=6 agent_read_errors=2 agent_retry_skips=2 agent_retries=2 service_scans=2 service_skips=4 service_stops=4 ubifs_remounts=2 missing_mount_refusals=2 readonly_refusals=2".into()
 }

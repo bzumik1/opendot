@@ -210,12 +210,16 @@ fn configure(dir: &Path, packages: &[Package]) {
 
 impl Rig {
     pub fn new(active: Package, old: Package, target: Slot) -> Rig {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = PathBuf::from(format!("/device-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
         nand::detach();
         nand::ctl("revive");
         nand::format_good();
         nand::attach();
+        Self::on_formatted(active, old, target)
+    }
+
+    pub fn on_formatted(active: Package, old: Package, target: Slot) -> Rig {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = PathBuf::from(format!("/device-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
         let first = if target == Slot::A { old } else { active };
         let second = if target == Slot::A { active } else { old };
         let keys = keys();

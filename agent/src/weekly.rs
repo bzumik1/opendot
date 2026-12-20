@@ -3,6 +3,10 @@ use bootctl::{RunningSystem, confirm::VerifyingKey, identity::unhex};
 use bootctl_ubi::{UbiStore, maintenance::Approvals};
 use std::{
     fs,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::Path,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -28,6 +32,38 @@ pub struct Worker {
     cancel: AtomicBool,
 }
 
+fn schedule(root: &Path) -> Result<fs::File, String> {
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root.join("service"))
+        .map_err(|e| e.to_string())?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))
+        .map_err(|e| e.to_string())?;
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .ok_or("missing schedule mount ID")?
+        .trim();
+    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+    let mounted = mounts.lines().any(|line| {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut fields = head.split_whitespace();
+        fields.next() == Some(id)
+            && fields.nth(2) == Some("/")
+            && fields
+                .nth(1)
+                .is_some_and(|options| options.split(',').any(|o| o == "rw"))
+            && tail.starts_with("ubifs ubi0:lab_weekly ")
+    });
+    if !mounted || dir.metadata().map_err(|e| e.to_string())?.ino() != 1 {
+        return Err("weekly schedule requires the writable lab_weekly UBIFS mount".into());
+    }
+    Ok(dir)
+}
+
 impl Worker {
     pub fn start(root: &Path) -> Result<Arc<Self>, String> {
         drop(UbiStore::open().map_err(|e| e.to_string())?);
@@ -42,12 +78,14 @@ impl Worker {
             .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
             .ok_or("invalid weekly approver")?;
         let list = root.join("approved");
-        let dir = root.join("service");
+        let schedule = schedule(root)?;
         let worker = Arc::new(Self::default());
         let task = Arc::clone(&worker);
         thread::Builder::new()
             .name("weekly".into())
             .spawn(move || {
+                let dir =
+                    std::path::PathBuf::from(format!("/proc/self/fd/{}/.", schedule.as_raw_fd()));
                 let approvals = Approvals {
                     approver: &approver,
                     list: &list,

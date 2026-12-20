@@ -1482,7 +1482,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(all(feature = "announce-https", opendot_maintenance))]
-    fn weekly_service(root: &std::path::Path) {
+    fn weekly_service(root: &std::path::Path, phase: &str) {
         use std::{
             fs,
             io::{BufRead, BufReader, Write},
@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
             process::{Command, Stdio},
         };
         let mac = identity().mac.to_string();
-        let key = root.join("noise");
+        let key = root.join(format!("noise-{phase}"));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1518,6 +1518,14 @@ pub(crate) mod tests {
             .lines()
             .map(Result::unwrap);
         let banner = lines.next().unwrap();
+        if matches!(phase, "unmounted" | "readonly") {
+            assert!(
+                banner.contains("requires the writable lab_weekly UBIFS mount"),
+                "{banner}"
+            );
+            assert_eq!(child.wait().unwrap().code(), Some(1));
+            return;
+        }
         let addr: SocketAddr = banner
             .split_once(" on ")
             .unwrap_or_else(|| panic!("{banner}"))
@@ -1548,7 +1556,9 @@ pub(crate) mod tests {
             let result = lines.find(|line| line.starts_with("weekly:")).unwrap();
             assert_eq!(result, expected);
         };
-        report(1_800_000_000, "weekly: verified both boot volumes");
+        if phase == "service" {
+            report(1_800_000_000, "weekly: verified both boot volumes");
+        }
         let saved = fs::read(&checkpoint).unwrap();
         report(1_900_000_000, "weekly: not due");
         assert_eq!(fs::read(&checkpoint).unwrap(), saved);
@@ -1575,9 +1585,13 @@ pub(crate) mod tests {
             &root.join("stage1"),
         )
         .unwrap();
-        if std::env::var("OPENDOT_SCAN_PHASE").unwrap() == "service" {
-            weekly_service(&root);
-            println!("LAB scan {:?} service", running.boot().slot);
+        let phase = std::env::var("OPENDOT_SCAN_PHASE").unwrap();
+        if matches!(
+            phase.as_str(),
+            "service" | "remounted" | "unmounted" | "readonly"
+        ) {
+            weekly_service(&root, &phase);
+            println!("LAB scan {:?} {phase}", running.boot().slot);
             return;
         }
         let key =
@@ -1585,7 +1599,6 @@ pub(crate) mod tests {
                 .unwrap();
         let installed = PathBuf::from(std::env::var_os("OPENDOT_APPROVED").unwrap());
         let dir = root.join("schedule");
-        let phase = std::env::var("OPENDOT_SCAN_PHASE").unwrap();
         if phase == "initial" {
             fs::create_dir(&dir).unwrap();
         }
