@@ -283,4 +283,80 @@ mod tests {
         assert!(voice.closing().is_some());
         assert_eq!(voice.status().mute, Mute::Unknown);
     }
+
+    fn queued_action_after_window(queued: &[Tick]) {
+        subscribed(|voice| {
+            let mut ticks = [IDLE, OPEN].into_iter().chain(queued.iter().copied());
+            let mut windowed = false;
+            let mut settled = 0;
+            let panel = Script(
+                || {
+                    if windowed {
+                        assert_eq!(voice.status().mute, Mute::Unknown);
+                        windowed = false;
+                    }
+                    if let Some(tick) = ticks.next() {
+                        windowed = tick == OPEN;
+                        return Ok(tick);
+                    }
+                    settled += 1;
+                    Ok(match settled {
+                        1 => {
+                            assert_eq!(voice.status().mute, Mute::Off);
+                            assert_eq!(voice.status().phase, "idle");
+                            assert_eq!(voice.status().run, 0);
+                            IDLE
+                        }
+                        2 => TAP,
+                        3 => {
+                            assert_eq!(voice.status().phase, "starting");
+                            assert_eq!(voice.status().run, 1);
+                            voice.close();
+                            IDLE
+                        }
+                        _ => panic!(),
+                    })
+                },
+                |_: &Voice| Ok(()),
+            );
+            run(panel, voice).unwrap();
+            assert_eq!(settled, 3);
+        });
+    }
+
+    #[test]
+    fn a_tap_queued_across_the_window_cannot_start_assist() {
+        queued_action_after_window(&[TAP]);
+    }
+
+    #[test]
+    fn a_press_and_release_queued_across_the_window_cannot_start_assist() {
+        queued_action_after_window(&[PRESS, TAP]);
+    }
+
+    #[test]
+    fn the_first_read_with_mute_on_or_unknown_never_starts_assist() {
+        for (switch, expected) in [(Switch::On, Mute::On), (Switch::Unknown, Mute::Unknown)] {
+            for window in [false, true] {
+                subscribed(|voice| {
+                    let tap = (Decision::Assist, false, switch);
+                    let mut ticks = window.then_some(OPEN).into_iter().chain([tap, tap]);
+                    let panel = Script(
+                        || {
+                            if let Some(tick) = ticks.next() {
+                                return Ok(tick);
+                            }
+                            assert_eq!(voice.status().mute, expected);
+                            assert_eq!(voice.status().phase, "idle");
+                            assert_eq!(voice.status().run, 0);
+                            voice.close();
+                            Ok(IDLE)
+                        },
+                        |_: &Voice| Ok(()),
+                    );
+                    run(panel, voice).unwrap();
+                });
+            }
+        }
+    }
 }
