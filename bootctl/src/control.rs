@@ -399,6 +399,10 @@ impl Controller {
         Ok(nonce)
     }
 
+    pub(crate) fn cancel_query(&mut self, device: &DeviceKey) {
+        self.queries.remove(device);
+    }
+
     pub fn observe(
         &mut self,
         device: &DeviceKey,

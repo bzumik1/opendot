@@ -13,6 +13,7 @@ pub mod identity;
 pub mod link;
 pub mod mem;
 pub mod record;
+pub mod remote;
 pub mod seq;
 pub mod slot;
 pub mod snapshot;

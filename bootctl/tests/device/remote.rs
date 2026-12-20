@@ -1,14 +1,9 @@
 use crate::common;
-use bootctl::confirm::{SIGNATURE_BYTES, SIGNED_STATEMENT_BYTES};
 use bootctl::control::Outcome;
-use bootctl::{
-    Confirmer, Controller, Ledger, Order, RecordStore, RemoteConfirmation, Reply, RunningSystem,
-    Snapshot,
-};
-use std::io::{Read, Write};
+use bootctl::{Controller, Ledger, Order, RecordStore, RemoteConfirmation, Reply, RunningSystem};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LEDGER: &str = "/tmp/board/controller";
 
@@ -35,45 +30,31 @@ fn exchange(
 ) -> Option<RemoteConfirmation> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let timeout = Duration::from_secs(5);
-    let mut controller_side =
+    let controller_side =
         TcpStream::connect_timeout(&listener.local_addr().unwrap(), timeout).unwrap();
-    let (mut device_side, peer) = listener.accept().unwrap();
+    let (device_side, peer) = listener.accept().unwrap();
     assert_eq!(peer, controller_side.local_addr().unwrap());
-    for socket in [&device_side, &controller_side] {
-        socket.set_read_timeout(Some(timeout)).unwrap();
-        socket.set_write_timeout(Some(timeout)).unwrap();
-    }
     let worker = std::thread::spawn(move || {
         let device = common::device_key(1).verifying_key().to_bytes();
         let mut controller = Controller::new(
             common::controller_key(),
             Ledger::open(Path::new(LEDGER)).unwrap(),
         );
-        let nonce = controller.query(&device, Instant::now()).unwrap();
-        controller_side.write_all(&nonce).unwrap();
-        let mut bytes = [0; SIGNED_STATEMENT_BYTES];
-        controller_side.read_exact(&mut bytes).unwrap();
-        let reply = controller.receive(&device, &bytes, Instant::now()).unwrap();
+        let reply = bootctl::remote::decide(controller_side, &mut controller, &device).unwrap();
         if let Some(expected) = expected {
             assert_eq!(reply, expected);
         } else {
-            let Reply::Confirm(signature) = reply else {
-                panic!("no trial confirmation")
-            };
-            controller_side.write_all(&signature).unwrap();
+            assert!(matches!(reply, Reply::Confirm(_)));
         }
     });
-    let mut confirmer = Confirmer::new(
-        common::device_key(1),
-        common::controller_key().verifying_key(),
-    );
-    let mut nonce = [0; 32];
-    device_side.read_exact(&mut nonce).unwrap();
-    let record = Snapshot::load(store);
-    let statement = confirmer
-        .statement(running, &record, nonce, Instant::now())
-        .unwrap();
-    device_side.write_all(&statement).unwrap();
+    let confirmation = bootctl::remote::answer(
+        device_side,
+        &common::device_key(1),
+        &common::controller_key().verifying_key(),
+        running,
+        store,
+    )
+    .unwrap();
     worker.join().unwrap();
     let ledger = Ledger::open(Path::new(LEDGER)).unwrap();
     assert_eq!(ledger.attempts().len(), 1);
@@ -86,17 +67,8 @@ fn exchange(
             Outcome::Started
         }
     );
-    let mut response = Vec::new();
-    device_side
-        .take(SIGNATURE_BYTES as u64 + 1)
-        .read_to_end(&mut response)
-        .unwrap();
-    if expected.is_some() {
-        assert!(response.is_empty());
-        None
-    } else {
-        Some(confirmer.accept(&response, Instant::now()).unwrap())
-    }
+    assert_eq!(confirmation.is_none(), expected.is_some());
+    confirmation
 }
 
 pub(crate) fn confirm(running: &RunningSystem, store: &mut dyn RecordStore) -> RemoteConfirmation {
