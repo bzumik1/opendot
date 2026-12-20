@@ -73,7 +73,8 @@ if [ "${1-}" = health ]; then
     [ "$(grep -c 'LAB controller observation=other-slot current_seq=2 extra_writes=0$' "$log")" -eq 4 ] || exit 1
     [ "$(grep -c 'LAB controller observation=undecided current_seq=null extra_writes=0$' "$log")" -eq 4 ] || exit 1
     [ "$(grep -c 'LAB controller observation=committed current_seq=3 extra_writes=0$' "$log")" -eq 2 ] || exit 1
-    grep -qx 'LAB health ok trials=10 recoveries=5' "$log"
+    grep -qx 'LAB health ok trials=12 recoveries=5' "$log"
+    [ "$(grep -c '^LAB trial ' "$log")" -eq 12 ] || exit 1
     [ "$(grep -c 'LAB recovery read_errors=4 extra_writes=0 copies=2,3$' "$log")" -eq 4 ] || { echo "incomplete trial read fault checks" >&2; exit 1; }
     [ "$(grep -c '^LAB recovery reason=' "$log")" -eq 5 ] || exit 1
     [ "$(grep -c 'LAB controller ecc ' "$log")" -eq 4 ] || exit 1
@@ -110,6 +111,16 @@ if [ "${1-}" = health ]; then
         for scenario in split unsettled; do
             result="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated $scenario for $slot" >&2; exit 1; }
+        done
+        watchdog=b
+        [ "$slot" = b ] && watchdog=a
+        result="LAB trial unconfirmed slot=$slot agent=ok signed=yes commit=refused last_feed=295 expired=300 late=refused writes=0 watchdog_slot=$watchdog"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated unconfirmed for $slot" >&2; exit 1; }
+        result="LAB trial stalled_writes=0 last_feed=895 expired=yes watchdog_slot=$watchdog"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
+        for scenario in trial lost; do
+            result="LAB trial stalled_writes=0 retry_writes=2 settled=yes last_feed=930 watchdog_slot=$slot scenario=$scenario"
+            [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         done
     done
 fi

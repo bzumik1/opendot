@@ -45,6 +45,8 @@ ecc=
 recoveries=
 reads=
 board=
+unconfirmed=
+stalls=
 for slot in a b; do
     board="${board}LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0\n"
     board="${board}LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0\n"
@@ -73,9 +75,36 @@ for slot in a b; do
         writers="$writers$line\n"
         reads="${reads}LAB recovery read_errors=4 extra_writes=0 copies=2,3\n"
     done
+    watchdog=b
+    [ "$slot" = b ] && watchdog=a
+    unconfirmed="${unconfirmed}LAB trial unconfirmed slot=$slot agent=ok signed=yes commit=refused last_feed=295 expired=300 late=refused writes=0 watchdog_slot=$watchdog\n"
+    stalls="${stalls}LAB trial stalled_writes=0 last_feed=895 expired=yes watchdog_slot=$watchdog\n"
+    for scenario in trial lost; do
+        stalls="${stalls}LAB trial stalled_writes=0 retry_writes=2 settled=yes last_feed=930 watchdog_slot=$slot scenario=$scenario\n"
+    done
 done
 guard="LAB Cannoli observer refused QEMU before listening\n"
-end="LAB health ok trials=10 recoveries=5\n$pass"
+end="LAB health ok trials=12 recoveries=5\n$pass"
+summary="$guard$board$ecc$recoveries$observations$end"
+run fail healthnostalls 0 "$writers$reads$unconfirmed$summary" health
+wrong=$(printf '%s' "$stalls" | sed 's/stalled_writes=0/stalled_writes=1/g')
+run fail healthstalledwrite 0 "$writers$reads$unconfirmed$wrong$summary" health
+wrong=$(printf '%s' "$stalls" | sed 's/scenario=lost/scenario=trial/g')
+run fail healthlostreceipt 0 "$writers$reads$unconfirmed$wrong$summary" health
+wrong=$(printf '%s' "$stalls" | sed 's/last_feed=895/last_feed=900/g')
+run fail healthwrongexpiry 0 "$writers$reads$unconfirmed$wrong$summary" health
+summary="$stalls$summary"
+run fail healthunconfirmedmissing 0 "$writers$reads$summary" health
+wrong=$(printf '%s' "$unconfirmed" | sed 's/LAB trial unconfirmed slot=b.*$//')
+run fail healthunconfirmedoneslot 0 "$writers$reads$wrong$summary" health
+run fail healthunconfirmedduplicate 0 "$writers$reads$unconfirmed$unconfirmed$summary" health
+wrong=$(printf '%s' "$unconfirmed" | sed 's/unconfirmed slot=a/unconfirmed slot=b/')
+run fail healthunconfirmedwrongslot 0 "$writers$reads$wrong$summary" health
+wrong=$(printf '%s' "$unconfirmed" | sed 's/late=refused/late=accepted/g')
+run fail healthunconfirmedlate 0 "$writers$reads$wrong$summary" health
+wrong=$(printf '%s' "$unconfirmed" | sed 's/watchdog_slot=a/watchdog_slot=b/')
+run fail healthunconfirmedwrongwatchdog 0 "$writers$reads$wrong$summary" health
+end="$stalls$unconfirmed$end"
 run fail healthnoguard 0 "$writers$reads$observations$ecc$recoveries$board$end" health
 run fail healthnoboard 0 "$writers$reads$observations$ecc$recoveries$guard$end" health
 wrong=$(printf '%s' "$board" | sed 's/slot=b/slot=a/g')

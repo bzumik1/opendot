@@ -78,7 +78,7 @@ check() {
             ecc)
                 grep -E "LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$" /tmp/test
                 return 0 ;;
-            expired) changes=0 ;;
+            unconfirmed|expired) changes=0 ;;
             unsettled) changes=1 ;;
             trial|lost|split|fallback|both-failing|no-record) changes=2 ;;
             *) return 0 ;;
@@ -176,6 +176,7 @@ for slot in a b; do
         printf '\000\000\000\000' >"$chosen/opendot,fail-count"
         printf '\000\000\000\002' >"$chosen/opendot,record-seq"
     fi
+    check "missing-reach-$slot" unconfirmed
     for scenario in expired trial lost; do
         pause_check "mid-commit-$slot-$scenario" "$scenario"
     done
@@ -198,7 +199,7 @@ if [ "$ubi" = 1 ]; then
         [ "$trials" -eq 2 ]
         echo "LAB bridge ok trials=$trials"
     else
-        [ "$trials" -eq 10 ]
+        [ "$trials" -eq 12 ]
         [ "$recoveries" -eq 5 ]
         echo "LAB health ok trials=$trials recoveries=$recoveries"
     fi

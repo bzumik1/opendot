@@ -39,7 +39,7 @@ fn local_agent_health() {
     assert!(elapsed < Duration::from_secs(3));
     let expected = std::env::var("OPENDOT_EXPECT").unwrap();
     match expected.as_str() {
-        "trial" | "expired" | "lost" => {
+        "unconfirmed" | "trial" | "expired" | "lost" => {
             result.unwrap();
             return trial(running, link, &expected);
         }
@@ -72,7 +72,11 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    pub(crate) fn start(running: &RunningSystem, mut device: DeviceLink) -> Self {
+    pub(crate) fn start(running: &RunningSystem, device: DeviceLink) -> Self {
+        Self::launch(running, device, true)
+    }
+
+    fn launch(running: &RunningSystem, mut device: DeviceLink, reachable: bool) -> Self {
         let first = device.now().unwrap().uptime.as_millis() as u64 / 10;
         let board = Board::boot(
             Path::new("/tmp/board"),
@@ -92,7 +96,9 @@ impl Watched {
                 bootctl::link::SUPERVISOR_SOCKET.into(),
             ),
         );
-        board.mark_reachable();
+        if reachable {
+            board.mark_reachable();
+        }
         let mut watched = Self {
             device,
             board,
@@ -101,9 +107,9 @@ impl Watched {
             lose_message: false,
         };
         watched.round_now().unwrap();
-        eventually("the watchdog latches reachability", || {
+        eventually("the watchdog reports the expected reachability", || {
             SupervisorReport::read().is_ok_and(|r| {
-                r.confirmed().is_some() == running.boot().trial
+                r.confirmed().is_some() == (reachable && running.boot().trial)
                     && r.network()
                     && r.feed()
                     && r.boot_id() == running.boot_id()
@@ -201,6 +207,70 @@ fn trial(running: RunningSystem, device: DeviceLink, scenario: &str) {
     successor.seq = 3;
     successor.active = slot;
     let mut store = prepare(&initial);
+    if scenario == "unconfirmed" {
+        let mut link = Watched::launch(&running, device, false);
+        remote::begin(&running);
+        let proof = Proof {
+            remote: remote::confirm(&running, &mut store),
+            health: link.device.health(&running).unwrap(),
+        };
+        assert_eq!(
+            commit_trial(&mut store, &running, &proof, &mut link, 0),
+            Err(TxnError::Refused(Refusal::Supervisor(
+                SupervisorCheck::NotConfirmed
+            )))
+        );
+        assert_eq!((link.checks, link.settlements), (0, 0));
+        assert_eq!(
+            checkpoint(&mut store, 0),
+            [initial.clone(), initial.clone()]
+        );
+        let from = link.board.uptime().as_secs() + 1;
+        assert!(from <= 295);
+        for at in (from.div_ceil(5) * 5..=305).step_by(5) {
+            if at == 300 {
+                link.board.mark_reachable();
+            }
+            link.board.round(Round::at(at * 100));
+            if at >= 295 {
+                let read = || {
+                    SupervisorReport::read_from(
+                        &link.board.report(),
+                        &link.board.path("proc/uptime"),
+                    )
+                };
+                eventually("the trial deadline is observed", || {
+                    read().is_ok_and(|r| r.checked() == Duration::from_secs(at))
+                });
+                let report = read().unwrap();
+                assert!(report.network() && report.alive());
+                assert_eq!(report.confirmed(), None);
+                assert_eq!(report.committed(), None);
+                assert_eq!(report.expired(), at >= 300);
+                assert_eq!(report.feed(), at < 300);
+                assert_eq!(report.fed(), Some(Duration::from_secs(295)));
+                assert_eq!(report.keepalive_failures(), 0);
+            }
+        }
+        let events = link.board.events();
+        assert_eq!(
+            events
+                .iter()
+                .rev()
+                .find(|e| e.starts_with("keepalive "))
+                .map(String::as_str),
+            Some("keepalive 29500 0")
+        );
+        assert!(!events.iter().any(|e| e.starts_with("reboot ")));
+        let unchanged = checkpoint(&mut store, 0);
+        selection::verify(&unchanged, &running, false);
+        finish(store);
+        println!(
+            "\nLAB trial unconfirmed slot={slot} agent=ok signed=yes commit=refused last_feed=295 expired=300 late=refused writes=0 watchdog_slot={}",
+            slot.other()
+        );
+        return;
+    }
     let mut link = Watched::start(&running, device);
     remote::begin(&running);
     let previous = common::running_as(running.boot(), &common::boot_id(11), running.build());
