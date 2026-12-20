@@ -136,15 +136,17 @@ jobs:
           python-version: "3.13"
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user flite sox
+          sudo apt-get install -y --no-install-recommends qemu-user flite sox gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           tools/wake-word-models.sh local/wake-word
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent --features simulated-voice-input
           pip install aioesphomeapi==46.35.1
-      - name: Exercise Improv GATT and local sequenced packets under QEMU
+      - name: Exercise Improv GATT, sockets and saved profiles under QEMU
         env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
-        run: cargo test --locked --target aarch64-unknown-linux-musl -p opendot-peripherals --lib --test improv --test gatt
+        run: cargo test --locked --target aarch64-unknown-linux-musl -p opendot-peripherals --features improv-store --lib --test improv --test gatt
       - name: Stop encrypted audio on switch faults and missed deadlines under QEMU
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64

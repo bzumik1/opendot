@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$1" "$work/source.tar.gz"
 (cd "$work" && echo '912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a  source.tar.gz' | sha256sum -c -)
-cargo test --locked -p opendot-peripherals --lib --no-run --message-format=json >"$work/build"
+cargo test --locked -p opendot-peripherals --features improv-store --lib --no-run --message-format=json >"$work/build"
 testbin=$(python3 -c 'import json,sys
 exe, = [r["executable"] for r in map(json.loads,sys.stdin) if r.get("executable") and r["profile"]["test"]]
 print(exe)' <"$work/build")
@@ -78,4 +78,36 @@ if grep -q "before.*DISABLED" /run/restored; then exit 1; fi
 grep -q "off.*DISABLED" /run/restored
 echo "SIGKILL recovery passed"
 cmp /run/conf /run/original
-if grep -q abcdefgh /run/log; then exit 1; fi'
+if grep -q abcdefgh /run/log; then exit 1; fi
+mkdir -m 700 /run/profiles
+for POINT in 1 2 3 4; do
+    export POINT
+    status=0
+    /test --ignored --exact improv::store::tests::interrupted_write >/run/interrupted || status=$?
+    test "$status" = 76
+    REOPEN=1 /test --ignored --exact improv::store::tests::interrupted_write >/run/reopen
+    grep -q "^test result: ok. 1 passed;" /run/reopen
+    expected=lab
+    if [ "$POINT" = 4 ]; then expected=after; fi
+    python3 - "$expected" <<"PY"
+import hashlib, pathlib, sys
+ssid = sys.argv[1].encode()
+key = b"abcdefgh" if ssid == b"lab" else b"special\"#phrase"
+profile = pathlib.Path("/run/profiles/wpa_supplicant.conf").read_bytes()
+psk = hashlib.pbkdf2_hmac("sha1", key, ssid, 4096, 32).hex().encode()
+if key in profile or (b"psk=" + psk) not in profile.splitlines():
+    sys.exit(1)
+PY
+    /wpa -i lo -D none -c /run/profiles/wpa_supplicant.conf >/run/profile-log 2>&1 &
+    pid=$!
+    for i in $(seq 1 100); do
+        [ ! -S /run/wpa_supplicant/lo ] || break
+        sleep 0.05
+    done
+    wpa_cli -p /run/wpa_supplicant -i lo list_networks >/run/list
+    test "$(wc -l </run/list)" = 2
+    test "$(tail -1 /run/list | cut -f2)" = "$expected"
+    wpa_cli -p /run/wpa_supplicant -i lo terminate >/dev/null
+    wait "$pid"
+    echo "Store interruption $POINT passed"
+done'

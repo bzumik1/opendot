@@ -80,7 +80,7 @@ fn reserve(run: &Path) -> io::Result<File> {
         .create(true)
         .append(true)
         .mode(0o600)
-        .custom_flags(0o400000)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(run.join("recover.lock"))?;
     lock.try_lock()?;
     for marker in ["recover-hold", "link-restore", "improv-restore"] {
@@ -338,6 +338,10 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         drop(reserve(&dir).unwrap());
+        fs::remove_file(dir.join("recover.lock")).unwrap();
+        std::os::unix::fs::symlink("target", dir.join("recover.lock")).unwrap();
+        assert!(reserve(&dir).is_err());
+        assert!(!dir.join("target").exists());
         fs::remove_file(dir.join("recover.lock")).unwrap();
         fs::remove_dir(dir).unwrap();
     }

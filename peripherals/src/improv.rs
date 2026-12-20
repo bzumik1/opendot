@@ -11,6 +11,8 @@ mod mgmt;
 mod packet;
 #[cfg(target_os = "linux")]
 pub mod radio;
+#[cfg(all(target_os = "linux", feature = "improv-store"))]
+pub mod store;
 #[cfg(target_os = "linux")]
 pub mod wifi;
 #[cfg(target_os = "linux")]

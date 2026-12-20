@@ -4,9 +4,11 @@ work=$PWD/target/aloop-ci
 root=$(mktemp -d "$work/improv.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 target=aarch64-unknown-linux-musl
-cargo build --locked --target "$target" --release -p opendot-peripherals --lib
+cargo build --locked --target "$target" --release -p opendot-peripherals --lib --message-format=json >"$root/peripheral-build.json"
+deps=$(python3 "tools/improv-probe/libc-dir.py" <"$root/peripheral-build.json")
+rm "$root/peripheral-build.json"
 rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
-    --extern opendot_peripherals="target/$target/release/libopendot_peripherals.rlib" \
+    -L dependency="$deps" --extern opendot_peripherals="target/$target/release/libopendot_peripherals.rlib" \
     tools/improv-probe/listen.rs -o "$root/listen"
 mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys"
 cp "$work/sysroot/bin/busybox" "$root/bin"

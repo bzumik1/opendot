@@ -3,3 +3,10 @@ name = "opendot-peripherals"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[features]
+improv-store = ["dep:ring"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ring = { version = "0.17.14", optional = true }
