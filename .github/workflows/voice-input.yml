@@ -15,6 +15,8 @@ on:
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
       - "tools/amp-probe/**"
+      - "buildroot/patches/linux/0002-asoc-mt8519-*.patch"
+      - "buildroot/patches/linux/0008-asoc-mt8519-*.patch"
       - "buildroot/patches/linux/0006-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0007-asoc-max98396-*.patch"
       - "tools/ul9-timing*"

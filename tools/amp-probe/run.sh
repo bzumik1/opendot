@@ -7,7 +7,7 @@ hash=$(awk -v tar="$src.tar.xz" '$1=="sha256" && $3==tar { print $2 }' "$patches
 printf '%s  %s\n' "$hash" "$1" | sha256sum --check --status
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -xJf "$1" -C "$work" "$src/sound/soc/codecs/max98396.c" "$src/sound/soc/codecs/max98396.h"
+tar -xJf "$1" -C "$work" "$src/sound/soc/codecs/max98396.c" "$src/sound/soc/codecs/max98396.h" "$src/sound/soc/soc-ops.c"
 cd "$work/$src"
 codec=sound/soc/codecs
 extract() {
@@ -28,3 +28,23 @@ sed -n '/^static int max98396_trip(/,/^#define MAX98396_RATES/{ /^#define MAX983
     /^static int max98396_mux_put(/,/^}/p' "$codec/max98396.c" >playback.inc
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -I. -I"$codec" "$here/playback.c" -o playback
 ./playback
+machine=sound/soc/mediatek/mt8519
+mkdir -p "$machine"
+cp "$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/$machine/mendocino.c" "$machine/"
+patch -s --batch -F0 -p1 <"$patches/0002-asoc-mt8519-mendocino-opendot-control-limits.patch"
+patch -s --batch -F0 -p1 <"$patches/0008-asoc-mt8519-validate-speaker-profile.patch"
+sed -n '/^#define OPENDOT_CONTROL_NAMES/,/^[[:space:]]*DAI_LINK_NUM/p' "$machine/mendocino.c" >profile.inc
+printf '};\n' >>profile.inc
+sed -n '/^static int mendocino_control_info(/,/^static const struct snd_soc_ops/{ /^static const struct snd_soc_ops/!p; }
+    /^static int mendocino_find_limit(/,/^static struct snd_soc_card mendocino_card/{ /^static struct snd_soc_card mendocino_card/!p; }' "$machine/mendocino.c" >limits.inc
+sed -n '/^static int snd_soc_read_signed(/,/^}/p
+    /^int snd_soc_info_volsw(/,/^}/p
+    /^int snd_soc_get_volsw(/,/^}/p
+    /^int snd_soc_put_volsw(/,/^}/p
+    /^static int snd_soc_clip_to_platform_max(/,/^}/p
+    /^int snd_soc_limit_volume(/,/^}/p' sound/soc/soc-ops.c >volume.inc
+sed -n '/^static const struct snd_kcontrol_new max98396_snd_controls\[\]/,/^};/p' "$codec/max98396.c" |
+    grep -A1 -E 'SOC_SINGLE(_TLV)?\("(Digital Volume|Speaker Volume|Safe Mode Switch|Ramp Up Switch|Ramp Down Switch)"' |
+    sed '/^--$/d' >controls.inc
+"${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -O2 -I. -I"$codec" "$here/limits.c" -o limits
+./limits

@@ -27,13 +27,13 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 
 ## What this change adds
 
-### Kernel patch `0002`
+### Kernel patches `0002` and `0008`
 
 `buildroot/patches/linux/0002-asoc-mt8519-mendocino-opendot-control-limits.patch` adds to echo64's `mendocino.c`:
 
 **`late_probe`**, which ASoC runs after every component has probed and before `snd_card_register()`, so before any ALSA client can open the card. Any failure below fails it, and the card is not registered at all (no playback and no capture, rather than an amplifier without limits):
-1. `/sound` must carry `opendot,control-names`, `opendot,control-initial` and `opendot,control-max` of equal length (1 to 8 entries) and `opendot,amp-registers`. **Missing properties are an error**: a DTB without them gives no card.
-2. Each named control must be a mono single-register control (`snd_soc_info_volsw`/`get_volsw`/`put_volsw`, `min` 0, no sign bit), and all of them must belong to one component with a regmap: the amplifier.
+1. Patch `0008` clears playback permission on entry and requires the five control names in order, their exact initial values and limits, and all nine register check words from the profile below. A playback property carrying data is invalid.
+2. Before any mixer write, the driver checks all five ALSA control definitions against the MAX98396 register fields on one component. It reads the chip directly to verify revision 0x41 and both enable bits clear.
 3. Per control: `snd_soc_limit_volume()` sets the cap and clips; the control must then report the range `0..cap`; the initial value is written (an I2C error is returned as the error); a write of `cap + 1` through the same `put` an ALSA write takes must be refused with `EINVAL`; the value must read back as the initial one.
 4. Every control is then read **from the chip** with `regmap_read_bypassed()` (under the regmap lock, cache untouched) and must equal both the cached value and its initial value.
 5. Each `opendot,amp-registers` triplet (register, mask, value) is read from the chip the same way and must match. The DTS asks for the revision R21FF `0x41` (the bench unit's), `AMP_EN` 0 and `GLOBAL_EN` 0.
@@ -41,7 +41,7 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 
 **Back end `ETDM2_OUT`** (`startup` and `prepare`, every front end that can reach the speaker goes through it):
 - without `opendot,playback-enabled`, both return `EPERM`: no PCM reaches the amplifier, and `Amp Enable` is never powered;
-- with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, or on a value above its cap, before DAPM can power the output stage.
+- with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, on a value above its cap, or if Safe Mode or either ramp is off, before DAPM can power the output stage.
 
 What this does not cover, and why playback stays off:
 - the check runs at boot and at each `prepare`, not continuously during a stream;
@@ -83,11 +83,11 @@ A small static helper for the RAM check below, where neither `libasound` nor `am
 - absence of `S45audio` and shell syntax of `check-sound-dtb.sh`;
 - `od-alsactl` builds static with `-Wall -Wextra -Werror`, and its usage, number parsing, missing device, non-ALSA device and over-long name paths exit as expected. Its behaviour against a real card is only checked on the bench.
 
-The kernel side is checked by building it: `0001` and `0002` must apply with `-F0` on Linux 6.12.120 and echo64's series, `mendocino.o` must build with `W=1` without warnings, and the `Image` must build. No test runs the patch's logic against an amplifier.
+Run `tools/amp-probe/run.sh /path/to/linux-6.12.120.tar.xz` to test the patched machine driver with Linux volume operations and simulated hardware. Native and emulated ARM64 runs passed 75 refusal cases, including incorrect profiles, failed chip reads and mixer errors. Playback permission is simulated in memory only. These tests cannot measure speaker output.
 
 ## Combined image
 
-The offline HP build used a freshly unpacked Linux 6.12.120 tree and a cached Buildroot toolchain. It applied patches 0001 through 0007, including the machine driver limits from PR #26 and both MAX98396 patches. No local provisioning files were supplied. A repeat build with the extra post-image checks produced byte-identical outputs.
+The offline HP build at `13150e2` used a freshly unpacked Linux 6.12.120 tree and a cached Buildroot toolchain. It applied patches 0001 through 0007, including the machine driver limits from PR #26 and both MAX98396 patches. No local provisioning files were supplied. A repeat build with the extra post-image checks produced byte-identical outputs.
 
 | Output | SHA-256 |
 |---|---|
@@ -95,6 +95,8 @@ The offline HP build used a freshly unpacked Linux 6.12.120 tree and a cached Bu
 | Read-only DTB | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` |
 | SquashFS | `1f97b0ce0192214f563c24e3fbf76b649d016c94d5c8eb9728c9f9f8217770b9` |
 | System manifest | `d578f71cf214dad0db46b66e025612580b22a5860296d9b1340db3f34ac67dcd` |
+
+A fresh kernel build with patch 0008 produced SHA-256 `16d5b52b0f338c669e2d3a2d687ffae6b1a584cea946c3e790cd5115364b9c60`. The other three hashes stayed unchanged. All 51 chosen-node checks and 22 audio checks passed.
 
 The kernel and DTB total 11,341,557 bytes before packaging. The build checks the machine and codec configuration, five symbols in System.map and the amplifier verification message in the kernel. These detect stale builds but cannot establish runtime behavior. The DTB check also matches the board and sound node references to the amplifier and checks both descriptions of GPIO 46. The codec uses active-low reset and the board probe drives the raw level. Seven changed copies with incorrect routing or reset properties were refused. The post-image checks separately refused an old kernel, an old build tree and a leftover `S45audio`. The SquashFS listing contained no such script.
 
