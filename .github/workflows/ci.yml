@@ -36,6 +36,18 @@ jobs:
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
           python3 -I -B tools/test-bench-status.py
+  bench-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check mute logs and process supervision with simulated input
+        run: |
+          python3 -IB tools/mute_log_check_test.py
+          cargo build --locked -p opendot-agent
+          sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:
     runs-on: ubuntu-latest
     timeout-minutes: 30
