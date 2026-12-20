@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod approved;
 pub mod chosen;
 pub mod confirm;
 pub mod control;
