@@ -32,9 +32,22 @@ pub fn signed(packages: &[Package]) -> Vec<u8> {
 }
 
 pub fn signed_at(sequence: u64, packages: &[Package]) -> Vec<u8> {
-    let body = body(sequence, &builds(packages));
+    sign(sequence, &builds(packages))
+}
+
+fn sign(sequence: u64, builds: &Builds) -> Vec<u8> {
+    let body = body(sequence, builds);
     let signature = approver_key().sign(&signed_message(&body)).to_bytes();
     with_signature(&body, &signature)
+}
+
+pub fn signed_versions<const N: usize>(versions: [&str; N], packages: &[Package; N]) -> Vec<u8> {
+    let mut builds = Builds::default();
+    for (version, p) in versions.iter().zip(packages) {
+        let line = format!("{version} {p}");
+        builds.add(&line.split(' ').collect::<Vec<_>>()).unwrap();
+    }
+    sign(1, &builds)
 }
 
 pub fn bench() -> Bench {

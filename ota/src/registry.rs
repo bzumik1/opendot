@@ -137,6 +137,13 @@ impl Registry {
         self.builds.version(version).filter(|_| allowed)
     }
 
+    pub(crate) fn matches_approval(&self, device: &Device, approved: &Builds) -> bool {
+        device.versions.iter().all(|version| {
+            self.build(device, version)
+                .is_some_and(|build| approved.version(version) == Some(build))
+        })
+    }
+
     pub fn version_of(&self, device: &Device, identity: &BuildIdentity) -> Option<&str> {
         self.builds
             .iter()
@@ -190,6 +197,34 @@ mod tests {
             .identity;
         assert_eq!(r.version_of(one, &foreign), None);
         assert_eq!(r.device("three"), None);
+    }
+
+    #[test]
+    fn approval_covers_each_allowed_version_with_its_own_exact_package() {
+        let first = build("1.0", 1);
+        let second = build("1.1", 3);
+        let extra = build("1.2", 5);
+        let registry = parse(&format!(
+            "{first}{second}{extra}device one {} simulation:/s 1.1 1.0,1.1\n",
+            key(1)
+        ))
+        .unwrap();
+        let device = registry.device("one").unwrap();
+        let matches =
+            |lines: String| registry.matches_approval(device, &parse(&lines).unwrap().builds);
+        assert!(matches(format!("{second}{first}")));
+        assert!(matches(format!("{first}{second}{extra}")));
+        assert!(!matches(first.clone()));
+        assert!(!matches(second.clone()));
+        assert!(!matches(format!("{first}{}", build("2.0", 3))));
+        assert!(!matches(format!("{}{}", build("1.0", 3), build("1.1", 1))));
+        assert!(!matches(
+            format!("{first}{second}").replace("1.1 100", "1.1 101")
+        ));
+        assert!(!matches(format!("{first}{second}").replace("8192", "4096")));
+        assert!(!matches(
+            format!("{first}{second}").replace(&hex(&[4; 32]), &hex(&[8; 32]))
+        ));
     }
 
     #[test]

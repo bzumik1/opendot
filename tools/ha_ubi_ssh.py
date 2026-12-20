@@ -119,8 +119,18 @@ async def exercise(home, check, config):
         await operate(home, check, "install", version="1.1")
         settled(home, check, "1.1", "b", "1.0", "install")
 
-        await operate(home, check, "rollback")
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(operate(home, check, "rollback"))
+            await home.until(lambda: home.state().attributes.get("note") == "approval_not_available",
+                             "Core sees that approval is unavailable")
+            attributes = home.state().attributes
+            check(attributes["job"] == "rollback" and attributes["job_phase"] == "trial"
+                  and "withholding confirmation" in attributes["release_summary"]
+                  and "signed build list" in attributes["release_summary"],
+                  "Core displays the trial approval warning")
         settled(home, check, "1.0", "a", "1.1", "rollback")
+        check("withholding confirmation" not in home.state().attributes["release_summary"],
+              "the approval warning clears after rollback")
 
         check(await hass.config_entries.async_unload(entry.entry_id), "the integration unloads cleanly")
         check(True, "Core recovered the interrupted SSH install and rolled back")

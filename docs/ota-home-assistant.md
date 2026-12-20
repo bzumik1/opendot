@@ -101,7 +101,7 @@ The signature is plain Ed25519 over the bytes `opendot approved builds 1`, a zer
 | Controller (Ed25519) | The controller | The confirmation of a trial. Set-up refuses a device whose approver is its controller |
 | FIT (RSA-4096) | Whoever builds the images | The signature of the kernel configurations |
 
-The controller reads the list from `approved` in its state directory and passes it on as it is. It neither checks nor changes it, and has no key to make one. Home Assistant never sees it.
+In the Unix socket simulator the controller forwards `approved` from its state directory unchanged for the device to verify. In the [SSH lab](ota-rounds.md#home-assistant-recovery-over-ssh-in-the-lab) the controller also verifies its own copy against the pinned approver, sequence and registry version names. The SSH receiver has its own installed list. Neither controller mode has a key to sign the list. Home Assistant never sees it.
 
 **Delivery.** It is part of every install, before the journal records a transfer and before `begin_update`: `approve BYTES`, then exactly that many bytes. The device takes the list only if all of this holds, otherwise it answers `refused` and keeps the one it has:
 
@@ -282,7 +282,9 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
 | Approved files missing, changed or swapped in the controller | `build_not_available`; the device is not contacted and the earlier build stays available for a rollback |
 | Transfer interrupted, or its answer lost | `transfer_unknown`; nothing is sent again, no trial |
-| The list of approved builds in the controller is unreadable, a link or too long | `approval_not_available`; the device is not asked to install |
+| The controller cannot verify its approval list before a transfer | `approval_not_available`. Check the signed list, registry and configured sequence. |
+| The list changes during an SSH upload | The target may already contain the new build. The controller checks again before ordering the trial. A failed check ends the job with `approval_not_available`. |
+| The list is missing or changed while an SSH trial is pending | The entity shows that confirmation is withheld. Review the signed list and trial status. Restoring the original file can resume the open job without a new request. The device deadlines still apply. |
 | Device refuses the list of approved builds | `job_failed`, `device_refused:approval-…` in `last_error`; the device keeps its list, both builds and the rollback |
 | Answer to the list lost, or the device restarts there | The list is sent again; `device_silent` after the preparation limit |
 | Device refuses the build or its readback differs | `job_failed` in Home Assistant, `device_refused:WHY` in `last_error`; no trial |

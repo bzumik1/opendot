@@ -62,7 +62,7 @@
   "exceptions": {
     "abandoned": { "message": "The trial of {version} was abandoned and counts as failed." },
     "already_running": { "message": "The device already runs {version}." },
-    "approval_not_available": { "message": "The signed list of approved builds in the controller cannot be read. Nothing was sent to the device." },
+    "approval_not_available": { "message": "The controller could not verify approval for {version}. Check the signed build list before retrying." },
     "attempt_open": { "message": "A trial of this device is still open." },
     "build_failed": { "message": "{version} is blocked on all devices. Allow a retry first." },
     "build_not_available": { "message": "The approved files of {version} are missing or damaged in the controller. Nothing was sent to the device." },

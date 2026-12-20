@@ -1189,6 +1189,11 @@ async def new_build(home):
     await lab.carry(bytes(17 * 1024))
     before = await lab.untouched()
     await home.fails("approval_not_available", "install", version="1.1")
+    attrs = home.state().attributes
+    check(attrs["last_error"] == "approval_not_available" and
+          "could not verify approval for 1.1" in attrs["release_summary"] and
+          "signed build list" in attrs["release_summary"],
+          "the approval error identifies the version and the signed build list")
     check(await lab.untouched() == before, "a file that is too long is not sent")
 
     await lab.carry(second)

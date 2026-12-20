@@ -162,7 +162,9 @@ docker pull "$(sh tools/ha-ota-check.sh --print-image)"
 sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core
 ```
 
-The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE`. This mode supports exactly one simulated device. The controller checks that the signed list has the pinned sequence and covers both the running identity and the requested package. It measures the files before recording departure in the job journal. The receiver independently checks its local approval and running identity.
+The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE`. This mode supports exactly one simulated device. Before opening the control socket the controller verifies the list signature and pinned sequence. Every version available to this device in the registry must have the same name, lengths and digests as one signed build. A signed list may cover additional builds, including the original inactive 0.9. The SSH guest signs 1.0 and each offered 1.x version under the name shown in Home Assistant. The runner no longer renames signed entries. On restart an open job with a recorded trial order must still resolve to the ordered identity.
+
+The controller keeps the verified list in memory for the process lifetime. It checks the running identity against that list and compares the on-disk list byte for byte before proceeding with an install or rollback. It checks again after measuring the upload, before recording a trial order, before sending a trial request and on both sides of the reachability exchange before confirmation. If the file disappears or changes, a new transfer fails with `approval_not_available`. An existing trial order stays observable and the controller withholds further trial requests and confirmation while the mismatch persists. These checks cannot recall a message already sent or prevent a change after the last read. A new approved set requires a restart with matching registry and sequence. The receiver independently checks its local approval and running identity.
 
 The Core runner also supplies `--lab-control-ssh PRIVATE_DIR PORT`. This option requires the SSH installer and connects only to root on loopback. The runner generates a second client key for control and pins the same guest host key in both directories. Startup rejects the same port, directory, byte-identical identity files or different host pins. The registry still labels the device simulated. There is no listener at its simulation socket and the controller cannot fall back to it.
 
@@ -176,6 +178,8 @@ For the first trial the guest refuses one request, replies with the previous boo
 
 After the first signed observation the runner temporarily replaces the control host pin. The controller must mark the device unreachable without opening another connection and recover after the runner restores the original file.
 
+Before serving a device the runner checks 23 invalid configurations. Nine cover signed approvals. The controller must refuse relabeling either the running or offered version, exchanging their packages, an incorrect approval sequence, a missing list, a truncated list, a bad signature, a different approver and a symlink. Neither SSH listener may receive a connection. With the service running, the runner truncates the signed list and verifies that the install fails before an upload. Restoring the list permits a new request.
+
 The test starts on A at version 1.0 and record sequence 2. It exercises two transfer failures and two further controller crashes during the same Core session.
 
 1. Before starting Core, the runner requests 1.1. A temporary forced command forwards the receiver’s readiness line and holds its final receipt inside the guest. The guest verifies the exact receipt and both records at sequence 4 with B bootable and A still active. The runner kills the controller with SIGKILL before the receipt reaches it. The guest restores the original forced command, reattaches UBI and checks both images. The restarted controller must report `transfer_unknown` even when the runner repeats the same request ID. It must leave the transfer and trial stopped. Core must show the failed install and keep offering 1.1.
@@ -183,9 +187,13 @@ The test starts on A at version 1.0 and record sequence 2. It exercises two tran
 
 During the successful retry the runner kills the controller after the simulator starts the trial on B and before it returns the reply to the controller. During rollback the runner kills the controller again after the simulator accepts the confirmation on A and before the reply reaches the controller. Both Home Assistant calls must finish successfully without restarting Core. The runner requires exactly one accepted trial and confirmation per switch and rejects additional uploads.
 
+At each of those two crashes the runner first tries to restart with the job journal naming the other signed version. The controller must reject the mismatch with the recorded trial order before serving requests. The runner restores the original journal and starts the controller. After the guest accepts the rollback trial, the runner removes the signed list from the controller. It waits until Core displays the warning about withheld confirmation and verifies the rollback job is still open. Restoring the original list lets the trial finish. Core must clear the warning.
+
 Both uploads and control requests use SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
 
 With the stricter stage 1 marker checks, the ARM64 lab passed all 55 Core checks. The guest recorded 36 SSH control sessions, two trials, two stale requests, one refusal, one wrong boot ID and one lost reachability reply. It finished at sequence 8 after losing an installation receipt, interrupting a transfer, completing two installations and rolling back once. The guest compiled the watchdog source with the simulated clock and watchdog interface. There were zero physical power cuts.
+
+With signed version names, the local recovery run passed 58 Core checks, including the displayed warning and its removal. Both mismatched journals were refused. There were 40 control sessions, four accepted trial or confirmation events and no physical resets. The synthetic packages test the Ed25519 approval contract. The guest does not boot these FIT files or verify their RSA signatures.
 
 ## Fifty changing uploads from Home Assistant
 
@@ -201,11 +209,11 @@ Each of the three approved fixtures has a distinct 8192-byte system image and 40
 
 The guest checks that the two incoming digests differ from both slots before each upload. It checks write order, reads the installed bytes back, measures the active pair and compares both metadata copies. An early confirmation refused with `Supervisor::NotConfirmed` stays pending. Only accepted confirmations count. The guest checks 25 installs per slot and 75 committed trials, reattaches UBI and checks both slots again.
 
-The local ARM64 run with the SSH reachability exchange passed 764 Core checks and 200 ordered events across uploads and control sessions. Its final report was:
+The ARM64 run using signed version names and the SSH reachability exchange passed 764 Core checks and 200 ordered events with 712 control sessions. The guest reported the following results.
 
 ```text
 LAB SSH reach trials=75 stale=75 refused=1 wrong_boot=1 lost=1
-LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=367
+LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=376
 LAB physical power cuts: 0
 LAB PASSED
 ```

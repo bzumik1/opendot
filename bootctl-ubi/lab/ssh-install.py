@@ -352,12 +352,12 @@ def prepare_state(controller, state, device, approved, packages, device_socket):
     key.unlink()
     private_file(key, TEST_CONTROLLER_KEY)
     text = approved.decode("ascii")
-    approval_package(text, "v1")
-    running = approval_package(text, "v0")
+    approval_package(text, "0.9")
+    running = approval_package(text, "1.0")
     entries = [f"build 1.0 {running}"]
     versions = ["1.0"]
     for index, package in enumerate(packages, 1):
-        check(approval_package(text, f"v{index + 1}") == package, "unexpected approved package")
+        check(approval_package(text, f"1.{index}") == package, "unexpected approved package")
         versions.append(f"1.{index}")
         entries.append(f"build {versions[-1]} {package}")
     private_file(state / "approved", approved)
@@ -504,7 +504,51 @@ def core(guest, controller, root, private, state, packages, rounds):
         other = (root / "client.pub").read_text().split()[1]
         (duplicate / "known_hosts").write_text(f"opendot ssh-ed25519 {other}\n")
         refused(["--simulation", *lab, "--lab-control-ssh", duplicate, command_port], b"same host pin")
-        print("ok: fourteen invalid lab configurations refused", flush=True)
+        reason = b"matching signed approval"
+        for version in (b"1.0", b"1.1"):
+            registry.write_bytes(original.replace(version, b"9.9"))
+            refused(["--simulation", *lab], reason)
+        registry.write_bytes(original.replace(b"build 1.0 ", b"build temp ")
+                            .replace(b"build 1.1 ", b"build 1.0 ").replace(b"build temp ", b"build 1.1 "))
+        refused(["--simulation", *lab], reason)
+        registry.write_bytes(original)
+        refused(["--simulation", *lab[:-1], "2"], reason)
+        approval_path = state / "approved"
+        approval_path.unlink()
+        refused(["--simulation", *lab], reason)
+        private_file(approval_path, approved[:-1])
+        refused(["--simulation", *lab], reason)
+        bad_signature = approved[:-2] + (b"0" if approved[-2:-1] != b"0" else b"1") + b"\n"
+        approval_path.write_bytes(bad_signature)
+        refused(["--simulation", *lab], reason)
+        approval_path.write_bytes(approved)
+        refused(["--simulation", *lab[:-2], device, "1"], reason)
+        backup = root / "approved-original"
+        approval_path.rename(backup)
+        approval_path.symlink_to(backup)
+        refused(["--simulation", *lab], reason)
+        approval_path.unlink()
+        backup.rename(approval_path)
+        check(not select.select([commands, ssh], [], [], 0)[0], "invalid configuration reached SSH")
+        print("ok: 23 invalid lab configurations refused", flush=True)
+
+        def check_restart():
+            journal = state / "journal"
+            original = journal.read_bytes()
+            other = root / "refused.sock"
+            change = {b"1.0": b"1.1", b"1.1": b"1.0"}
+            altered, count = re.subn(rb"(?m)^(job one [0-9a-f]+ (?:install|rollback) )(1\.[01]) ",
+                                     lambda m: m[1] + change[m[2]] + b" ", original)
+            check(count == 1, "expected exactly one open job at restart")
+            try:
+                journal.write_bytes(altered)
+                result = subprocess.run([controller, "serve", state, other, "--simulation", *lab, *control_args],
+                                        capture_output=True, timeout=5, env=environment, cwd=root)
+                check(result.returncode == 1 and reason in result.stderr and not other.exists(),
+                      "restart accepted a different signed version for the recorded trial")
+            finally:
+                journal.write_bytes(original)
+            print("ok: restart refused a job inconsistent with its recorded trial", flush=True)
 
         def start():
             return subprocess.Popen(
@@ -519,11 +563,16 @@ def core(guest, controller, root, private, state, packages, rounds):
         done = {"ok": True, "state": "done", "error": None}
         process = start()
         home = None
+        home_log = root / "core.log"
         try:
             events = []
             command_sessions = 0
             startup_deadline = time.monotonic() + REQUEST_SECONDS
             submitted = False
+            approval_probe = "2" * 32
+            checking_approval = False
+            withheld = False
+            restored = False
             requests = []
             checked = 0.0
             home_deadline = None
@@ -538,7 +587,20 @@ def core(guest, controller, root, private, state, packages, rounds):
                     if initial_ready(control_socket):
                         if not rounds:
                             if not submitted:
-                                print("ok: signed observation recovered after restoring the control host pin", flush=True)
+                                if not checking_approval:
+                                    print("ok: signed observation recovered after restoring the control host pin", flush=True)
+                                    approval_path.write_bytes(approved[:-1])
+                                    check(api(control_socket, f"install {approval_probe} one 1.1") == {"ok": True},
+                                          "approval probe did not start")
+                                    checking_approval = True
+                                    continue
+                                rejected = api(control_socket, f"result {approval_probe}")
+                                if rejected and rejected.get("state") == "open":
+                                    continue
+                                check(rejected == {"ok": True, "state": "failed", "error": "approval_not_available"},
+                                      "a changed approval was not refused before transfer")
+                                approval_path.write_bytes(approved)
+                                print("ok: a changed signed list prevented transfer, original list restored", flush=True)
                                 check(api(control_socket, upload) == {"ok": True}, "initial upload was refused")
                                 submitted = True
                                 continue
@@ -557,10 +619,11 @@ def core(guest, controller, root, private, state, packages, rounds):
                                   "the completed upload without a receipt changed the running or retained version")
                             print("ok: controller recovered transfer_unknown, starting Core", flush=True)
                         submitted = True
-                        home = subprocess.Popen(
-                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh-rounds" if rounds else "ubi-ssh", shared],
-                            stdin=subprocess.DEVNULL, env=environment, cwd=root,
-                        )
+                        with home_log.open("xb") as output:
+                            home = subprocess.Popen(
+                                ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh-rounds" if rounds else "ubi-ssh", shared],
+                                stdin=subprocess.DEVNULL, stdout=None if rounds else output, env=environment, cwd=root,
+                            )
                         home_deadline = guest.deadline if rounds else now + HOME_SECONDS
                 if home is not None:
                     status = home.poll()
@@ -568,6 +631,16 @@ def core(guest, controller, root, private, state, packages, rounds):
                         check(status == 0, f"the Home Assistant check exited with status {status}")
                         break
                     check(now < home_deadline, "the Home Assistant check did not finish in time")
+                if withheld and not restored:
+                    check(len(events) == 3, "rollback confirmed without approval")
+                    status = api(control_socket, "status")["devices"][0]
+                    if (status["note"] == "approval_not_available" and
+                            b"ok: Core displays the trial approval warning" in home_log.read_bytes().splitlines()):
+                        check(status["job"]["trial"] and status["job"]["op"] == "rollback",
+                              "approval change lost the rollback order")
+                        private_file(approval_path, approved)
+                        restored = True
+                        print("ok: missing approval withheld rollback confirmation until restored", flush=True)
                 guest.drain()
                 ready, _, _ = select.select([commands, ssh, guest.output], [], [], 0.1)
                 if commands in ready:
@@ -575,7 +648,11 @@ def core(guest, controller, root, private, state, packages, rounds):
                     if connection is not None:
                         command_sessions += 1
                         if control(guest, connection, process, events, rounds):
+                            check_restart()
                             process = start()
+                        if not rounds and len(events) == 3 and not withheld:
+                            approval_path.unlink()
+                            withheld = True
                         if not rounds and command_sessions == 1:
                             check_pin_change(control_socket, control_dir, duplicate, commands, ssh)
                 if ssh in ready:
@@ -617,7 +694,7 @@ def core(guest, controller, root, private, state, packages, rounds):
                       final["running"]["slot"] == "b" and final["running"]["committed"], "wrong final boot")
                 results = [(requests[-1], done)]
             else:
-                check(len(events) == 4, "missing trial or confirmation")
+                check(restored and len(events) == 4, "missing approval recovery, trial or confirmation")
                 check(len(requests) == 3, "missing SSH transfer")
                 results = zip(requests, (lost, lost, done), strict=True)
             print(f"ok: {command_sessions} SSH control sessions, {len(events)} ordered events", flush=True)
@@ -628,6 +705,8 @@ def core(guest, controller, root, private, state, packages, rounds):
             if home is not None:
                 stop_gently(home)
             stop_gently(process)
+            if home is not None and not rounds:
+                print(home_log.read_text(), end="", flush=True)
     guest.send("finish\n")
     guest.rest()
     trials = 75 if rounds else 2

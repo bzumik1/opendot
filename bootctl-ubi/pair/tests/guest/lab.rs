@@ -199,6 +199,10 @@ pub struct Rig {
 }
 
 pub(crate) fn configure(dir: &Path, packages: &[Package]) {
+    configure_approved(dir, packages, &signed(packages));
+}
+
+pub(crate) fn configure_approved(dir: &Path, packages: &[Package], list: &[u8]) {
     let mut behaviours = String::new();
     let mut seen = Vec::new();
     for p in packages {
@@ -208,7 +212,7 @@ pub(crate) fn configure(dir: &Path, packages: &[Package]) {
         behaviours += &format!("{} good\n", hex(&p.identity.fit_sha256));
         seen.push(*p);
     }
-    fs::write(dir.join("approved"), signed(packages)).unwrap();
+    fs::write(dir.join("approved"), list).unwrap();
     fs::write(dir.join("behaviours"), behaviours).unwrap();
 }
 

@@ -128,8 +128,8 @@ struct Inner {
 struct SshInstall {
     control: Option<Arc<Endpoint>>,
     endpoint: Endpoint,
-    approver: bootctl::confirm::VerifyingKey,
-    sequence: u64,
+    approved: Approved,
+    list: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -241,11 +241,35 @@ impl Service {
         if self.registry.devices().len() != 1 || sequence == 0 || !endpoint.is_loopback() {
             return Err(StartError("lab SSH requires one simulated device, a loopback endpoint and a positive approval sequence".into()));
         }
+        let invalid = || StartError("lab SSH requires matching signed approval".into());
+        let list = carried(&self.approved)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        let approved = Approved::open(&approver, &list).map_err(|_| invalid())?;
+        let device = &self.registry.devices()[0];
+        if approved.sequence != sequence
+            || !self.registry.matches_approval(device, &approved.builds)
+        {
+            return Err(invalid());
+        }
+        {
+            let inner = self.lock();
+            for job in &inner.journal.entries().jobs {
+                if let Some(attempt) = attempts(&inner.control, device).nth(job.attempts_before)
+                    && self
+                        .registry
+                        .build(device, &job.version)
+                        .is_none_or(|build| build.package.identity != attempt.order.build)
+                {
+                    return Err(invalid());
+                }
+            }
+        }
         self.ssh = Some(SshInstall {
             control: None,
             endpoint,
-            approver,
-            sequence,
+            approved,
+            list,
         });
         Ok(self)
     }
@@ -730,6 +754,12 @@ impl Service {
         Ok(())
     }
 
+    fn approval_current(&self) -> bool {
+        self.ssh
+            .as_ref()
+            .is_none_or(|ssh| matches!(carried(&self.approved), Ok(Some(list)) if list == ssh.list))
+    }
+
     fn prepare(
         &self,
         device: &Device,
@@ -773,6 +803,16 @@ impl Service {
         let boot = running.boot();
         let slot = boot.slot.other();
         let from_boot = running.boot_id();
+        if let Some(ssh) = &self.ssh
+            && (!self.approval_current()
+                || !ssh
+                    .approved
+                    .builds
+                    .by_fit(&running.build().fit_sha256)
+                    .is_some_and(|p| p.identity == *running.build()))
+        {
+            return failed("approval_not_available".to_owned());
+        }
         let answer = if boot.reason == BootReason::Trial {
             link.reboot(from_boot).map(|()| None)
         } else if job.op == Op::Rollback {
@@ -787,31 +827,19 @@ impl Service {
             let Some(seq) = seen.current_seq else {
                 return failed("device_undecided".to_owned());
             };
-            let Ok(Some(list)) = carried(&self.approved) else {
-                return failed("approval_not_available".to_owned());
-            };
-            let Ok(approved) = Approved::open(&ssh.approver, &list) else {
-                return failed("approval_not_available".to_owned());
-            };
-            if approved.sequence != ssh.sequence
-                || !approved.builds.holds(&build.package)
-                || !approved
-                    .builds
-                    .by_fit(&running.build().fit_sha256)
-                    .is_some_and(|p| p.identity == *running.build())
-            {
-                return failed("approval_not_available".to_owned());
-            }
             let request = bootctl::install::Install {
                 boot_id: *from_boot,
                 slot,
                 seq,
-                approval_sequence: ssh.sequence,
+                approval_sequence: ssh.approved.sequence,
                 package: build.package,
             };
             let Ok(prepared) = Prepared::open(&request, &self.builds) else {
                 return failed("build_not_available".to_owned());
             };
+            if !self.approval_current() {
+                return failed("approval_not_available".to_owned());
+            }
             if let Departure::Blocked =
                 self.depart(device, job, running.build(), &build.package.identity)?
             {
@@ -865,6 +893,9 @@ impl Service {
                 return Ok(Step::Again);
             }
         };
+        if !self.approval_current() {
+            return failed("approval_not_available".to_owned());
+        }
         let order = Order {
             device: device.key,
             from_boot: *running.boot_id(),
@@ -914,7 +945,18 @@ impl Service {
         Ok(Departure::Ready(kept))
     }
 
+    fn approval_ready(&self, device: &Device) -> bool {
+        if self.approval_current() {
+            return true;
+        }
+        self.note(device, Some("approval_not_available".to_owned()));
+        false
+    }
+
     fn demand(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<(), Fatal> {
+        if !self.approval_ready(device) {
+            return Ok(());
+        }
         let Err(error) = link.try_slot(order, op == Op::Rollback) else {
             return Ok(());
         };
@@ -970,8 +1012,14 @@ impl Service {
                 Ok(Step::Again)
             }
             Reply::Confirm(confirmation) => {
+                if !self.approval_ready(device) {
+                    return Ok(Step::Again);
+                }
                 if !link.reach(&boot_id) {
                     self.note(device, Some("commit_unreachable".to_owned()));
+                    return Ok(Step::Again);
+                }
+                if !self.approval_ready(device) {
                     return Ok(Step::Again);
                 }
                 let note = match link.confirm(&confirmation) {

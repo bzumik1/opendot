@@ -248,8 +248,8 @@ fn relay(cut: bool, held: Option<&str>, mut control: Option<&mut Control<'_>>) {
     nand::settle();
 }
 
-fn provision(active: Package, old: Package) -> (Package, String, Vec<u8>) {
-    let new = Package {
+fn payload() -> Package {
+    Package {
         fit_bytes: 70001,
         identity: BuildIdentity {
             fit_sha256: Sha256::digest(vec![0x39; 70001]).into(),
@@ -258,12 +258,14 @@ fn provision(active: Package, old: Package) -> (Package, String, Vec<u8>) {
                 sha256: Sha256::digest(vec![0x5a; 131072]).into(),
             },
         },
-    };
+    }
+}
+
+fn provision(list: &[u8]) -> String {
     let pin = hex(&trust::keys().1.to_bytes());
-    let list = trust::signed(&[active, old, new]);
     fs::write("/etc/opendot/approver.pub", format!("{pin}\n")).unwrap();
-    fs::write("/run/opendot/approved", &list).unwrap();
-    (new, pin, list)
+    fs::write("/run/opendot/approved", list).unwrap();
+    pin
 }
 
 fn stall_eof(order: bootctl::install::Install, transfer: impl FnOnce()) {
@@ -347,7 +349,9 @@ fn check(target: Slot) {
     let [active, old, _] = smalls();
     let mut rig = Rig::new(active, old, target);
     let running = install::identity(&rig);
-    let (new, pin, list) = provision(active, old);
+    let new = payload();
+    let list = trust::signed(&[active, old, new]);
+    let pin = provision(&list);
     let transfer = |mode: &str, seq: u32| {
         nand::settle();
         nand::ctl("logreset");
@@ -463,8 +467,11 @@ pub fn core() -> String {
     fs::create_dir_all("/run/opendot").unwrap();
     let [active, old, _] = smalls();
     let rig = Rig::new(active, old, Slot::B);
-    let (new, pin, list) = provision(active, old);
-    lab::configure(&rig.dir, &[active, old, new]);
+    let new = payload();
+    let packages = [active, old, new];
+    let list = trust::signed_versions(["1.0", "0.9", "1.1"], &packages);
+    let pin = provision(&list);
+    lab::configure_approved(&rig.dir, &packages, &list);
     assert_eq!(fs::read(rig.dir.join("approved")).unwrap(), list);
     let mut dev = rig.power_on();
     let mut reach = reach::Reach::start(&rig.dir, &dev);
@@ -610,11 +617,9 @@ pub fn rounds() -> String {
         },
     });
     let packages = [active, old, one, two, three];
-    let pin = hex(&trust::keys().1.to_bytes());
-    let list = trust::signed(&packages);
-    fs::write("/etc/opendot/approver.pub", format!("{pin}\n")).unwrap();
-    fs::write("/run/opendot/approved", &list).unwrap();
-    lab::configure(&rig.dir, &packages);
+    let list = trust::signed_versions(["1.0", "0.9", "1.1", "1.2", "1.3"], &packages);
+    let pin = provision(&list);
+    lab::configure_approved(&rig.dir, &packages, &list);
     let mut dev = rig.power_on();
     let mut reach = reach::Reach::start(&rig.dir, &dev);
     let listener = std::os::unix::net::UnixListener::bind(crate::server::socket(&rig.dir)).unwrap();

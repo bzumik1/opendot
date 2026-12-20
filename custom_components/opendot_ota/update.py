@@ -133,10 +133,20 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             parts.append("Simulated device.")
         if self._recovery_required:
             parts.append("This device needs manual recovery before another update.")
-        if status["reverted"]:
+        if status["job"] and status["note"] == "approval_not_available":
+            parts.append(
+                "Trial approval is unavailable. The controller is withholding confirmation. "
+                "Check the signed build list before the trial expires."
+            )
+        elif status["reverted"]:
             parts.append("The last installed build fell back after its commit.")
         elif (last := status["last"]) and last["error"]:
-            if last["op"] == "install" and last["error"] == "transfer_unknown":
+            if last["error"] == "approval_not_available":
+                parts.append(
+                    f"The controller could not verify approval for {last['version']}. "
+                    "Check the signed build list before retrying."
+                )
+            elif last["op"] == "install" and last["error"] == "transfer_unknown":
                 parts.append(
                     f"The controller could not confirm the transfer of {last['version']}. "
                     "It did not request a trial boot or retry the transfer."
