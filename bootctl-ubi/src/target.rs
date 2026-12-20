@@ -290,55 +290,162 @@ mod tests {
     fn all_slot_volumes_require_the_exact_slot_geometry_and_health() {
         let root = tree("boot");
         let class = root.join("ubi");
-        for (slot, id, label, dev, lebs, bytes) in [
-            (Slot::A, 7, "boot_a", "245:8", "53", "13676544"),
-            (Slot::B, 8, "boot_b", "245:9", "53", "13676544"),
-            (Slot::A, 9, "system_a", "245:10", "508", "131088384"),
-            (Slot::B, 10, "system_b", "245:11", "508", "131088384"),
+        for (slot, node, label, minor, count) in [
+            (Slot::A, "/dev/ubi0_7", "boot_a", 8, 53),
+            (Slot::B, "/dev/ubi0_8", "boot_b", 9, 53),
+            (Slot::A, "/dev/ubi0_9", "system_a", 10, 508),
+            (Slot::B, "/dev/ubi0_10", "system_b", 11, 508),
         ] {
-            let volume = if id < 9 {
+            let dev = format!("245:{minor}");
+            let lebs = count.to_string();
+            let exact = count * 258_048;
+            let bytes = exact.to_string();
+            let volume = if label.starts_with("boot_") {
                 SlotVolume::boot
             } else {
                 SlotVolume::system
             };
-            let boot = volume(slot, 245);
-            let dir = class.join(format!("ubi0_{id}"));
+            let target = volume(slot, 245);
+            assert_eq!(target.node(), node);
+            let dir = class.join(node.strip_prefix("/dev/").unwrap());
             fs::create_dir_all(&dir).unwrap();
             let fields = [
-                ("name", label, "uboot_a"),
-                ("type", "dynamic", "static"),
-                ("reserved_ebs", lebs, "52"),
-                ("usable_eb_size", "258048", "262144"),
-                ("data_bytes", bytes, "13676543"),
-                ("alignment", "1", "2"),
-                ("upd_marker", "0", "1"),
-                ("corrupted", "0", "1"),
-                ("dev", dev, "245:12"),
+                ("name", label),
+                ("type", "dynamic"),
+                ("reserved_ebs", lebs.as_str()),
+                ("usable_eb_size", "258048"),
+                ("data_bytes", bytes.as_str()),
+                ("alignment", "1"),
+                ("corrupted", "0"),
+                ("dev", dev.as_str()),
             ];
-            for (field, value, _) in fields {
+            let write = |field, value: &str| fs::write(dir.join(field), value).unwrap();
+            for (field, value) in fields {
                 fs::write(dir.join(field), format!("{value}\n")).unwrap();
             }
-            boot.check_attributes(&class).unwrap();
-            assert!(volume(slot, 246).check_attributes(&class).is_err());
-            for (field, value, wrong) in fields {
-                let path = dir.join(field);
-                fs::remove_file(&path).unwrap();
-                assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
-                fs::write(&path, wrong).unwrap();
-                assert!(boot.check_attributes(&class).is_err(), "{label}/{field}");
-                assert_eq!(
-                    boot.attributes_for_update(&class, true).is_ok(),
-                    field == "upd_marker",
-                    "{label}/{field}"
+            let attempt = |volume: SlotVolume, retry: bool| {
+                if retry {
+                    volume.attributes_for_update(&class, true)
+                } else {
+                    volume.check_attributes(&class)
+                }
+            };
+
+            let marker = dir.join("upd_marker");
+            write("upd_marker", "0\n");
+            attempt(target, false).unwrap();
+            attempt(target, true).unwrap();
+            for retry in [false, true] {
+                fs::remove_file(&marker).unwrap();
+                assert!(
+                    matches!(attempt(target, retry), Err(UbiError::Unreadable { path, .. }) if path == marker),
+                    "{label} retry={retry}"
                 );
-                if field == "upd_marker" {
-                    for malformed in ["", "01", "2", "1\n\n"] {
-                        fs::write(&path, malformed).unwrap();
-                        assert!(boot.attributes_for_update(&class, true).is_err());
+                for malformed in ["", "01", "2", "1\n\n"] {
+                    write("upd_marker", malformed);
+                    assert!(
+                        matches!(attempt(target, retry), Err(UbiError::Unclear(path)) if path == marker),
+                        "{label} retry={retry} marker {malformed:?}"
+                    );
+                }
+            }
+            write("upd_marker", "1\n");
+            assert!(matches!(
+                attempt(target, false),
+                Err(UbiError::Unclear(path)) if path == marker
+            ));
+            attempt(target, true).unwrap();
+
+            for (retry, state) in [(false, "0\n"), (true, "1\n")] {
+                write("upd_marker", state);
+                attempt(target, retry).unwrap();
+
+                let foreign_major = attempt(volume(slot, 246), retry);
+                assert!(
+                    matches!(foreign_major, Err(UbiError::Foreign { path, found, want })
+                        if path == dir.join("dev") && found == dev && want == format!("246:{minor}")),
+                    "{label} retry={retry} accepted another major"
+                );
+
+                for (field, value) in fields {
+                    let path = dir.join(field);
+                    fs::remove_file(&path).unwrap();
+                    assert!(
+                        matches!(attempt(target, retry), Err(UbiError::Unreadable { path: failed, .. }) if failed == path),
+                        "{label}/{field} retry={retry} accepted a missing attribute"
+                    );
+                    write(field, value);
+                }
+
+                let reject = |field, wrong: &str, expected: &str| {
+                    write(field, wrong);
+                    assert!(
+                        matches!(attempt(target, retry), Err(UbiError::Foreign { path, found, want })
+                            if path == dir.join(field) && found == wrong && want == expected),
+                        "{label}/{field} retry={retry} accepted {wrong:?} or rejected the wrong attribute"
+                    );
+                    write(field, expected);
+                };
+                for (id, name) in [
+                    (0, "uboot_a"),
+                    (1, "uboot_b"),
+                    (2, "tee1"),
+                    (3, "tee2"),
+                    (4, "idme_nand"),
+                    (5, "persist"),
+                    (6, "misc"),
+                    (7, "boot_a"),
+                    (8, "boot_b"),
+                    (9, "system_a"),
+                    (10, "system_b"),
+                    (11, "cache"),
+                    (12, "userdata"),
+                    (13, "mcupm_a"),
+                    (14, "mcupm_b"),
+                    (15, "scp_a"),
+                    (16, "scp_b"),
+                ] {
+                    if name != label {
+                        reject("name", name, label);
+                        reject("dev", &format!("245:{}", id + 1), &dev);
                     }
                 }
-                fs::write(&path, value).unwrap();
-                boot.check_attributes(&class).unwrap();
+                let raw_mtd7_name = "ubi0";
+                for wrong in [&format!("{label}x"), &format!(" {label}"), raw_mtd7_name] {
+                    reject("name", wrong, label);
+                }
+                for wrong in ["90:0", "90:14", &format!("246:{minor}")] {
+                    reject("dev", wrong, &dev);
+                }
+                for wrong in [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    20,
+                    791,
+                    if count == 53 { 508 } else { 53 },
+                    count - 1,
+                    count + 1,
+                ] {
+                    reject("reserved_ebs", &wrong.to_string(), &lebs);
+                    reject("data_bytes", &(wrong * 258_048).to_string(), &bytes);
+                }
+                for wrong in [exact - 1, exact + 1] {
+                    reject("data_bytes", &wrong.to_string(), &bytes);
+                }
+                for (field, wrong, value) in [
+                    ("type", "static", "dynamic"),
+                    ("usable_eb_size", "258047", "258048"),
+                    ("usable_eb_size", "258049", "258048"),
+                    ("usable_eb_size", "262144", "258048"),
+                    ("alignment", "2", "1"),
+                    ("corrupted", "1", "0"),
+                ] {
+                    reject(field, wrong, value);
+                }
+                attempt(target, retry).unwrap();
             }
         }
         fs::remove_dir_all(root).unwrap();
