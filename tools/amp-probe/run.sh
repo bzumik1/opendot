@@ -18,19 +18,22 @@ patch -s --batch -F0 -p1 <"$patches/0006-asoc-max98396-propagate-initialization-
 patch -s --batch -F0 -p1 <"$patches/0007-asoc-max98396-guard-playback-transitions.patch"
 patch -s --batch -F0 -p1 <"$patches/0009-asoc-max98396-stop-on-shutdown-and-remove.patch"
 patch -s --batch -F0 -p1 <"$patches/0010-asoc-max98396-verify-card-removal.patch"
+patch -s --batch -F0 -p1 <"$patches/0012-asoc-max98396-monitor-cannoli-playback.patch"
+grep -q 'ret = max98396_init_monitor(&i2c->dev, max98396);' "$codec/max98396.c"
 for id in 98396 98397; do
     sed -n "/^static const struct snd_soc_component_driver soc_codec_dev_max$id = {/,/^};/p" "$codec/max98396.c" >component
     grep -q '^[[:space:]]*\.probe[[:space:]]*= max98396_component_probe,$' component
     grep -q '^[[:space:]]*\.remove[[:space:]]*= max98396_component_remove,$' component
 done
 extract >candidate.inc
+sed -n '/^static int max98396_init_monitor(/,/^}/p' "$codec/max98396.c" >>candidate.inc
 sed -n '/^static int max98396_component_probe(/,/^}/p' "$codec/max98396.c" >>candidate.inc
 sed -n '/^static int max98396_resume(/,/^}/p' "$codec/max98396.c" >>candidate.inc
 "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -O2 -I. -I"$codec" "$here/test.c" -o test
 ./test
 grep -q '^[[:space:]]*\.remove = max98396_stop,$' "$codec/max98396.c"
 grep -q '^[[:space:]]*\.shutdown = max98396_shutdown,$' "$codec/max98396.c"
-sed -n '/^static void max98396_latch_off(/,/^#define MAX98396_RATES/{ /^#define MAX98396_RATES/!p; }
+sed -n '/^static void max98396_cancel_monitor(/,/^#define MAX98396_RATES/{ /^#define MAX98396_RATES/!p; }
     /^static int max98396_dac_event(/,/^}/p
     /^static int max98396_mux_get(/,/^}/p
     /^static int max98396_suspend(/,/^}/p

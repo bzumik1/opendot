@@ -1,6 +1,6 @@
 # Audio output
 
-Speaker output on `cannoli` with the MAX98396 amplifier (`echo1` and the USB bench unit), offline work for #21 "Audio out". **Speaker playback is disabled in this image**: the kernel refuses every PCM that would reach the amplifier until a later, separately reviewed change enables it (conditions below). Nothing here has run on any Echo.
+This covers speaker output on the Cannoli bench unit with the MAX98396 amplifier for #21. **Speaker playback is disabled in this image.** A separate review is required before enabling a PCM path to the amplifier. The bench currently has Wi-Fi access only. The new driver and RAM diagnostic have not run on the Echo.
 
 ## What was already there
 
@@ -15,7 +15,7 @@ The table lists the starting configuration before the OpenDot patches. The vendo
 | `/sound`: `etdm2-out` → `max98396-aif1`, fixed I2S 96 kHz, 32 bit, 2 channels (`etdm2-out-force-on`) | `mt8519-amazon-cannoli.dts` | enabled by `cannoli-board-probe` |
 | `alsa-utils`: `amixer`, `aplay`, `arecord`, `alsactl` | `opendot_cannoli_defconfig` | no ALSA init script, `/var/lib/alsa` empty |
 
-The bench unit's Phase 5b boot log (`full-os-dmesg.log`, 2026-12-18) shows the probe on this board: `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, `ALSA device list: #0: mt-snd-card`. `echo1` has the same SKU (MAX98396 at `3-0038` under Fire OS, `research/echo1-inventory.md` on the Mac); its revision is not recorded. No PCM was ever opened.
+The bench unit's Phase 5b boot log (`full-os-dmesg.log`, 2026-12-18) shows the probe on this board: `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, `ALSA device list: #0: mt-snd-card`. The [20 December preflight](recovery-limits.md#current-bench-access) confirmed the same chip and revision over pinned SSH. All 12 PCM substreams were closed during the check. The historical inventory of `echo1` recorded the same part under Fire OS without a revision. That unit is no longer available.
 
 Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outputs `O04`/`O05` → back end `ETDM2_OUT` → MAX98396. The output stage is the DAPM widget `Amp Enable` (`AMP_EN`, R20AF bit 0) on the codec's `HiFi Playback` stream; its `POST_PMU` event sets `GLOBAL_EN` (R210F bit 0) and its `PRE_PMD` event clears it. ASoC powers it only after the back end's `prepare` has succeeded (`__soc_pcm_prepare()`: link `prepare` before `snd_soc_dapm_stream_event()`).
 
@@ -45,9 +45,9 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 - with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, on a value above its cap, or if Safe Mode or either ramp is off, before DAPM can power the output stage.
 
 What this does not cover, and why playback stays off:
-- the check runs at boot and at each `prepare`, not continuously during a stream;
+- the full comparison with the register cache runs at boot and at each `prepare`. A volume change within the caps can pass the periodic check even if the cached value differs.
 - [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. [Patch 0010](amp-probe.md#card-removal) checks global disable when the sound card alone is removed. The electrical cutoff and actual silence remain unverified.
-- the driver checks `AMP_EN` before global enable and reads `GLOBAL_EN` after switching, with no continuous monitoring during playback;
+- [Patch 0012](amp-probe.md#periodic-monitoring) checks both enable bits, the gain limits and the three fixed switches during playback. Its 100 ms delay is provisional. No bench measurement bounds detection latency or proves that reset prevents damage.
 - root can still reach the chip outside ALSA through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
 
 ### Device tree
@@ -101,7 +101,7 @@ The offline HP build at `13150e2` used a freshly unpacked Linux 6.12.120 tree an
 
 A fresh kernel build with patch 0008 produced SHA-256 `16d5b52b0f338c669e2d3a2d687ffae6b1a584cea946c3e790cd5115364b9c60`. The other three hashes stayed unchanged. All 51 chosen-node checks and 22 audio checks passed.
 
-The current post-image check also requires the component probe and removal symbols, I²C stop and shutdown symbols, and the read-only switch message. The check was exercised locally with the compiled ARM64 objects and their symbol listings. It rejected each of four missing symbols and a removed message. The historical build above predates these checks.
+The current post-image check also requires the component probe and removal symbols, I²C stop and shutdown symbols, the playback monitor symbol and the read-only switch message. The check was exercised locally with the compiled ARM64 objects and their symbol listings. It rejected each of four missing symbols and a removed message. The historical build above predates these checks.
 
 The kernel and DTB total 11,341,557 bytes before packaging. That build checked the machine and codec configuration, five symbols in System.map and the amplifier verification message in the kernel. These checks detect stale builds but cannot establish runtime behavior. The DTB check also matches the board and sound node references to the amplifier and checks both descriptions of GPIO 46. The codec uses active-low reset and the board probe drives the raw level. Seven changed copies with incorrect routing or reset properties were refused. The post-image checks separately refused an old kernel, an old build tree and a leftover `S45audio`. The SquashFS listing contained no such script.
 
@@ -117,7 +117,7 @@ What this work could not establish from the repository, upstream, TECHO5, WallVi
 7. **Channels**: how many speakers, and which ETDM channel reaches one (`DAI Sel Mux`, the probe's `PCM_RX_SRC1`/`SRC2` writes).
 8. **The AFE switches before Linux**: what the vendor loader or mainline U-Boot leaves in `O04`/`O05`.
 9. **Power transitions**: what the output does when `AMP_EN`/`GLOBAL_EN` change, with and without the ramps; whether the chip's output stage is off whenever `GLOBAL_EN` is 0.
-10. **The revision on `echo1`**: only the bench unit's `0x41` is known; another revision fails `late_probe` and leaves `echo1` without a card.
+10. **Other revisions.** Only the bench unit’s `0x41` is verified. Another revision fails `late_probe` and leaves the board without a sound card.
 11. **The TAS2764 SKU**: its control names differ, so `late_probe` fails there and the card does not register.
 
 ## Conditions for enabling speaker playback
@@ -138,7 +138,7 @@ Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` unt
 
 **Not cleared for hardware.** These are proposed checks only. The previous RAM test image did not establish NAND write protection before shell access, watchdog handoff or silence during power transitions. A new review of the exact RAM image is still required.
 
-Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no shell, accepts one report request and one read request and has no deadline override. The kernel still initializes the chip and programs the mixer during probe. Only the diagnostic helper is read-only. There is no PCM open. Session B requires a separate image and review before any operator mixer writes. Both sessions require Jakub's go and an independent review of the exact artifacts. USB bench unit only, never `echo1`.
+Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no shell, accepts one report request and one read request and has no deadline override. The kernel still initializes the chip and programs the mixer during probe. Only the diagnostic helper is read-only. There is no PCM open. Session B requires a separate image and review before any operator mixer writes. Both sessions require Jakub's go and an independent review of the exact artifacts. These sessions need restored and tested USB recovery on the bench unit.
 
 The watchdog feeder must open the character device and successfully write before the protocol starts. PID 1 checks that the feeder is alive before each mixer read. After receiving `READ` and again after the mixer checks, it removes the last write marker and waits up to seven one-second intervals for the feeder to publish it again after a successful write. A stalled feeder with an old marker cannot pass. The separate 900 s timer stops feeding and requests a reset. An early mount or watchdog discovery failure prevents the 900 s timer from starting. The board may then reset earlier on an inherited watchdog or stay powered. Successful writes and a live process cannot establish timer expiry on the board. The NAND gate requires exactly eight MTD flag files, the expected partition names in order, every flag equal to `0x0`, the expected offset of `ubi0` on mtd7 and no attached ubi0. It also checks the disabled playback property is absent, the card is listed and the kernel reported successful verification. These conditions are checked before offering reads, after the operator request and after the last read.
 
@@ -159,6 +159,8 @@ The local Buildroot run used the sources at `5e7ed7a`, a fresh Linux build direc
 | RAM FIT | `10b5188abae734d0e5682048375f0a5f8d2db4327827bfe2b4ec74c1cd8363ff` |
 
 The RAM FIT uses the updated diagnostic init in this checkout. Repeat packaging produced identical bytes. Both the builder and the independent checker refused the earlier 0008 kernel. The local FIT is unsigned and has no hardware clearance.
+
+A subsequent local kernel build including patch 0012 produced Image SHA-256 `330f97592527ca82d49d180c63cb7d869d48ba73dbc2eebf91495f6858533753`. The DTB, SquashFS and manifest retained the hashes above. With the same helper and init, the RAM FIT hash became `be134ce8747a3eef2f702bd088462cec25fa7b8c93a1da4e36219127c001f4dc`. The updated post-image check rejected the previous kernel built through patch 0011 because it lacked the monitor symbol. Repeating the 0012 build and RAM packaging reproduced the hashes. The diagnostic keeps playback off, so it cannot exercise the monitor.
 
 ### Offline verification of the Session A FIT
 

@@ -2,10 +2,13 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stddef.h>
 
 struct regulator_bulk_data { int id; };
 struct mutex { bool held; };
 struct gpio_desc { int requests; };
+struct work_struct { int id; };
+struct delayed_work { struct work_struct work; bool pending; };
 #include "max98396.h"
 
 struct regmap { unsigned int values[0x2300]; bool only, dirty; };
@@ -156,6 +159,24 @@ static int max98396_probe(struct snd_soc_component *component)
 	return probe_ret;
 }
 
+#define container_of(p, type, field) ((type *)((char *)(p) - offsetof(type, field)))
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define msecs_to_jiffies(ms) (ms)
+
+static void schedule_delayed_work(struct delayed_work *job, int ms)
+{
+	assert(chip.playback_lock.held && ms == 100 && job == &chip.monitor_work);
+	assert(chip.monitor_enabled && chip.monitor_active && !chip.playback_failed);
+	assert(chip.regmap->values[MAX98396_R210F_GLOBAL_EN] & 1);
+	job->pending = true;
+}
+
+static void cancel_delayed_work(struct delayed_work *job)
+{
+	assert(chip.playback_lock.held && !chip.monitor_active && job == &chip.monitor_work);
+	job->pending = false;
+}
+
 #include "playback.inc"
 
 enum action { START, STOP, FORMAT, PARAMS, SLOTS, GET, PUT, PROBE, REMOVE };
@@ -296,8 +317,116 @@ static void card_remove(int id, bool gpio, int fault, bool on)
 	}
 }
 
+static void monitored(bool start)
+{
+	setup(CODEC_TYPE_MAX98396, false);
+	chip.monitor_enabled = true;
+	chip.regmap->values[MAX98396_R2090_AMP_VOL_CTRL] = 60;
+	chip.regmap->values[MAX98396_R2091_AMP_PATH_GAIN] = 1;
+	chip.regmap->values[MAX98396_R2092_AMP_DSP_CFG] = 0x38;
+	if (start)
+		assert(!run(START) && calls == 6 && chip.monitor_work.pending);
+}
+
+static void sample(void)
+{
+	assert(chip.monitor_work.pending);
+	chip.monitor_work.pending = false;
+	max98396_monitor(&chip.monitor_work.work);
+	assert(!chip.playback_lock.held);
+}
+
+static void idle_monitor(void)
+{
+	int n = calls;
+	assert(!chip.monitor_active && !chip.monitor_work.pending);
+	max98396_monitor(&chip.monitor_work.work);
+	assert(calls == n && !chip.monitor_work.pending && !chip.playback_lock.held);
+}
+
+static void monitor_tests(void)
+{
+	struct device dev = { &chip };
+	struct i2c_client client = { &chip, 0 };
+	int rejected = 0, accepted = 0, faults = 0;
+
+	for (int active = 0; active <= 1; active++) {
+		for (int i = 1; i <= (active ? 5 : 6); i++) {
+			monitored(active);
+			fail = calls + i;
+			if (active)
+				sample();
+			else
+				assert(run(START) == -EREMOTEIO);
+			assert(calls == fail);
+			idle_monitor();
+			locked_out();
+			faults++;
+		}
+		for (int field = 0; field < 3; field++) {
+			for (int raw = 0; raw < 256; raw++) {
+				monitored(active);
+				chip.regmap->values[0x2090 + field] = raw;
+				bool ok = field == 0 ? (raw & 127) >= 60 :
+					  field == 1 ? (raw & 31) <= 1 : (raw & 56) == 56;
+				if (active)
+					sample();
+				else
+					assert(run(START) == (ok ? 0 : -EIO));
+				assert(chip.monitor_active == ok && chip.monitor_work.pending == ok);
+				if (ok) {
+					assert(!run(STOP));
+					accepted++;
+				} else {
+					assert(enables == active);
+					locked_out();
+					rejected++;
+				}
+				idle_monitor();
+			}
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		monitored(true);
+		chip.regmap->values[i ? MAX98396_R20AF_AMP_EN : MAX98396_R210F_GLOBAL_EN] = 0;
+		sample();
+		idle_monitor();
+		locked_out();
+	}
+	for (int action = FORMAT; action <= SLOTS; action++) {
+		monitored(true);
+		assert(!run(action) && enables == 2);
+		sample();
+		assert(!run(STOP));
+		idle_monitor();
+		assert(!run(START));
+		sample();
+		assert(!run(REMOVE));
+		idle_monitor();
+	}
+	monitored(true);
+	max98396_shutdown(&client);
+	idle_monitor();
+	locked_out();
+	monitored(true);
+	assert(!max98396_suspend(&dev));
+	idle_monitor();
+	assert(!chip.regmap->values[MAX98396_R210F_GLOBAL_EN]);
+	assert(!max98396_resume(&dev));
+	idle_monitor();
+	monitored(true);
+	fail = calls + 1;
+	assert(max98396_suspend(&dev) == -EREMOTEIO);
+	idle_monitor();
+	locked_out();
+	assert(faults == 11 && accepted == 368 && rejected == 1168);
+	printf("PASS monitor faults=%d accepted=%d rejected=%d enable_losses=2\n",
+	       faults, accepted, rejected);
+}
+
 int main(void)
 {
+	monitor_tests();
 	int errors = 0, stops = 0;
 	for (int id = 0; id <= 1; id++)
 		for (int gpio = 0; gpio <= 1; gpio++)

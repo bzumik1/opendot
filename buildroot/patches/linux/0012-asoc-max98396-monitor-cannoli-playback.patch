@@ -1,0 +1,209 @@
+Subject: [PATCH] ASoC: max98396: monitor Cannoli output while enabled
+
+Check volume, path gain and the fixed switches directly before each
+global enable. Sample the same fields and both enable bits while on.
+Use the existing reset latch on a mismatch or failed read. Cancel
+without waiting under the playback mutex and drain the work before
+devres releases the GPIO. Keep playback policy in the machine driver.
+
+---
+--- a/sound/soc/codecs/max98396.h
++++ b/sound/soc/codecs/max98396.h
+@@ -305,7 +305,13 @@
+ 
+ #define  MAX98396_NUM_CORE_SUPPLIES 3
+ 
++#define MAX98396_CANNOLI_DIGITAL_MAX	67
++#define MAX98396_CANNOLI_SPEAKER_MAX	1
++
+ struct max98396_priv {
++	struct delayed_work monitor_work;
++	bool monitor_enabled;
++	bool monitor_active;
+ 	struct mutex playback_lock;
+ 	bool playback_failed;
+ 	struct regmap *regmap;
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -1,11 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2022, Analog Devices Inc.
+ 
++#include <linux/devm-helpers.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include <linux/regulator/consumer.h>
+ #include <sound/soc.h>
+@@ -340,9 +343,18 @@
+ 	{MAX98397_R22FF_REVISION_ID, 0x00},
+ };
+ 
++static void max98396_cancel_monitor(struct max98396_priv *max98396)
++{
++	if (max98396->monitor_active) {
++		max98396->monitor_active = false;
++		cancel_delayed_work(&max98396->monitor_work);
++	}
++}
++
+ static void max98396_latch_off(struct max98396_priv *max98396)
+ {
+ 	max98396->playback_failed = true;
++	max98396_cancel_monitor(max98396);
+ 	if (max98396->reset_gpio) {
+ 		gpiod_set_value_cansleep(max98396->reset_gpio, 1);
+ 		regcache_cache_only(max98396->regmap, true);
+@@ -359,6 +371,63 @@
+ 	return error;
+ }
+ 
++static int max98396_check_output(struct max98396_priv *max98396)
++{
++	struct regmap *map = max98396->regmap;
++	unsigned int value;
++	int ret;
++
++	ret = regmap_read_bypassed(map, MAX98396_R20AF_AMP_EN, &value);
++	if (ret || !(value & 1))
++		return ret ?: -EIO;
++	if (!max98396->monitor_enabled)
++		return 0;
++
++	ret = regmap_read_bypassed(map, MAX98396_R2090_AMP_VOL_CTRL, &value);
++	if (ret || (value & 0x7f) < 0x7f - MAX98396_CANNOLI_DIGITAL_MAX)
++		return ret ?: -EIO;
++
++	ret = regmap_read_bypassed(map, MAX98396_R2091_AMP_PATH_GAIN, &value);
++	if (ret || (value & 0x1f) > MAX98396_CANNOLI_SPEAKER_MAX)
++		return ret ?: -EIO;
++
++	ret = regmap_read_bypassed(map, MAX98396_R2092_AMP_DSP_CFG, &value);
++	if (ret || (value & 0x38) != 0x38)
++		return ret ?: -EIO;
++
++	return 0;
++}
++
++static void max98396_queue_monitor(struct max98396_priv *max98396)
++{
++	schedule_delayed_work(&max98396->monitor_work, msecs_to_jiffies(100));
++}
++
++static void max98396_monitor(struct work_struct *work)
++{
++	struct max98396_priv *max98396 =
++		container_of(to_delayed_work(work), struct max98396_priv, monitor_work);
++	unsigned int value;
++	int ret;
++
++	guard(mutex)(&max98396->playback_lock);
++	if (!max98396->monitor_active)
++		return;
++
++	ret = max98396_check_output(max98396);
++	if (!ret)
++		ret = regmap_read_bypassed(max98396->regmap,
++					   MAX98396_R210F_GLOBAL_EN, &value);
++	if (ret || !(value & 1)) {
++		max98396_trip(max98396, ret ?: -EIO);
++		dev_err(regmap_get_device(max98396->regmap),
++			"speaker monitor failed, reset requested: %d\n", ret ?: -EIO);
++		return;
++	}
++
++	max98396_queue_monitor(max98396);
++}
++
+ static int max98396_global_enable_onoff(struct max98396_priv *max98396, bool on)
+ {
+ 	unsigned int value;
+@@ -371,10 +440,11 @@
+ 	}
+ 
+ 	if (on) {
+-		ret = regmap_read_bypassed(max98396->regmap,
+-					   MAX98396_R20AF_AMP_EN, &value);
+-		if (ret || !(value & 1))
+-			return max98396_trip(max98396, ret ?: -EIO);
++		ret = max98396_check_output(max98396);
++		if (ret)
++			return max98396_trip(max98396, ret);
++	} else {
++		max98396_cancel_monitor(max98396);
+ 	}
+ 
+ 	ret = regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, on);
+@@ -387,6 +457,11 @@
+ 	if (ret || (value & 1) != on)
+ 		return max98396_trip(max98396, ret ?: -EIO);
+ 
++	if (on && max98396->monitor_enabled) {
++		max98396->monitor_active = true;
++		max98396_queue_monitor(max98396);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1735,11 +1810,18 @@
+ static int max98396_suspend(struct device *dev)
+ {
+ 	struct max98396_priv *max98396 = dev_get_drvdata(dev);
++	int ret;
+ 
+ 	guard(mutex)(&max98396->playback_lock);
+ 	if (max98396->playback_failed)
+ 		return 0;
+ 
++	if (max98396->monitor_active) {
++		ret = max98396_global_enable_onoff(max98396, false);
++		if (ret)
++			return ret;
++	}
++
+ 	regcache_cache_only(max98396->regmap, true);
+ 	regcache_mark_dirty(max98396->regmap);
+ 	regulator_bulk_disable(MAX98396_NUM_CORE_SUPPLIES,
+@@ -1938,6 +2020,25 @@
+ 	regulator_disable((struct regulator *) r);
+ }
+ 
++static int max98396_init_monitor(struct device *dev, struct max98396_priv *max98396)
++{
++	int ret;
++
++	if (max98396->device_id != CODEC_TYPE_MAX98396 ||
++	    !of_machine_is_compatible("amazon,cannoli"))
++		return 0;
++
++	if (!max98396->reset_gpio)
++		return dev_err_probe(dev, -ENODEV, "speaker monitor requires reset GPIO\n");
++
++	ret = devm_delayed_work_autocancel(dev, &max98396->monitor_work, max98396_monitor);
++	if (ret)
++		return ret;
++
++	max98396->monitor_enabled = true;
++	return 0;
++}
++
+ static int max98396_i2c_probe(struct i2c_client *i2c)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(i2c);
+@@ -2050,6 +2151,10 @@
+ 		return ret;
+ 	}
+ 
++	ret = max98396_init_monitor(&i2c->dev, max98396);
++	if (ret)
++		return ret;
++
+ 	if (max98396->reset_gpio) {
+ 		usleep_range(5000, 6000);
+ 		gpiod_set_value_cansleep(max98396->reset_gpio, 0);

@@ -29,6 +29,7 @@ on:
       - "buildroot/patches/linux/0007-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0009-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0010-asoc-max98396-*.patch"
+      - "buildroot/patches/linux/0012-asoc-max98396-*.patch"
       - "tools/ul9-timing*"
       - "tools/ul9_timing*"
       - "tools/micprobe/**"
@@ -241,6 +242,8 @@ jobs:
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
       - name: Check amplifier initialization and playback faults
         run: tools/amp-probe/run.sh target/linux.tar.xz
+      - name: Race amplifier monitoring with shutdown in Linux on ARM64
+        run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
       - name: Read the Session A mixer over a virtual serial port
         run: sh tools/player-loop/ci/mixer.sh
       - name: Check UL9 capture, mute, wake and encrypted streaming

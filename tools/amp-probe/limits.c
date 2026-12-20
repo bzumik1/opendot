@@ -9,6 +9,7 @@
 typedef unsigned int u32;
 struct regulator_bulk_data { int id; };
 struct mutex { int held; };
+struct delayed_work { int pending; };
 #include "max98396.h"
 
 #define BIT(n) (1U << (n))
@@ -261,6 +262,8 @@ static void reject(int error, bool untouched)
 int main(void)
 {
 	setup();
+	assert(speaker_profile[0].max == MAX98396_CANNOLI_DIGITAL_MAX);
+	assert(speaker_profile[1].max == MAX98396_CANNOLI_SPEAKER_MAX);
 	assert(mendocino_late_probe(&card) == 0);
 	assert(bus.chip[0x2090] == 127 && bus.chip[0x2091] == 0 && bus.chip[0x2092] == 0x79);
 	assert(reads == 11 && writes == 10);

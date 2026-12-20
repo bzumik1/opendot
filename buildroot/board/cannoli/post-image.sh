@@ -47,7 +47,7 @@ done
 	fail "the built-in initramfs is not zstd"
 
 for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
-	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown; do
+	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor; do
 	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
 		fail "missing $symbol in System.map, rebuild Linux from clean sources"
 done

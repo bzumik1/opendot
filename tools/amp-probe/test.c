@@ -2,11 +2,14 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct regulator_bulk_data { int id; };
 struct regulator { int id; };
 struct mutex { bool held; };
+struct delayed_work { int pending; };
+struct gpio_desc { int requests; };
 #include "max98396.h"
 
 static struct mutex *lock(struct mutex *m)
@@ -85,6 +88,27 @@ static int regcache_drop_region(struct regmap *m, unsigned int first, unsigned i
 	return 0;
 }
 
+static bool cannoli;
+static int registrations, register_error;
+#define dev_err_probe(dev, error, ...) (error)
+
+static bool of_machine_is_compatible(const char *compatible)
+{
+	assert(!strcmp(compatible, "amazon,cannoli"));
+	return cannoli;
+}
+
+static void max98396_monitor(void) { abort(); }
+
+static int devm_delayed_work_autocancel(struct device *dev, struct delayed_work *work,
+				       void (*callback)(void))
+{
+	assert(dev->priv->reset_gpio && work == &dev->priv->monitor_work);
+	assert(callback == max98396_monitor && !dev->priv->monitor_enabled);
+	registrations++;
+	return register_error;
+}
+
 #include "baseline.inc"
 #include "candidate.inc"
 
@@ -96,8 +120,33 @@ static void begin(int failure, int skip)
 	memset(trace, 0, sizeof(trace));
 }
 
+static void monitor_setup(void)
+{
+	struct gpio_desc gpio = {0};
+	int cases = 0;
+
+	for (int i = 0; i < 16; i++) {
+		struct max98396_priv chip = { .device_id = i & 1 };
+		struct device dev = { &chip };
+		cannoli = i & 2;
+		chip.reset_gpio = i & 4 ? &gpio : NULL;
+		register_error = i & 8 ? -ENOMEM : 0;
+		registrations = 0;
+		bool needed = cannoli && chip.device_id == CODEC_TYPE_MAX98396;
+		int expected = !needed ? 0 : chip.reset_gpio ? register_error : -ENODEV;
+
+		assert(max98396_init_monitor(&dev, &chip) == expected);
+		assert(registrations == (needed && chip.reset_gpio));
+		assert(chip.monitor_enabled == (needed && !expected));
+		assert(!chip.monitor_active && !chip.monitor_work.pending);
+		cases++;
+	}
+	printf("PASS monitor setup cases=%d\n", cases);
+}
+
 int main(void)
 {
+	monitor_setup();
 	struct regmap map = {0};
 	struct regulator supply = {0};
 	struct max98396_priv chip = { .regmap = &map };
