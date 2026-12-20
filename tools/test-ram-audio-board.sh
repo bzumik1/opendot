@@ -20,7 +20,7 @@ check() {
 build "$dtb"
 check "$dtb"
 bad=$work/modified.dtb
-for case_name in writable spoofed disabled bootstate reboot-mode-opendot playback; do
+for case_name in writable spoofed disabled bootstate reboot-mode-opendot playback cap mask; do
 	cp "$dtb" "$bad"
 	case "$case_name" in
 	writable) fdtput -d "$bad" /soc/spi@11018000/flash@0/partitions/partition@340000 read-only ;;
@@ -28,6 +28,8 @@ for case_name in writable spoofed disabled bootstate reboot-mode-opendot playbac
 	disabled) fdtput -t s "$bad" /soc/watchdog@10007000 status disabled ;;
 	bootstate|reboot-mode-opendot) fdtput -t s "$bad" "/soc/watchdog@10007000/$case_name" status okay ;;
 	playback) fdtput "$bad" /sound opendot,playback-enabled ;;
+	cap) fdtput -t u "$bad" /sound opendot,control-max 68 1 1 1 1 ;;
+	mask) fdtput -t x "$bad" /sound opendot,amp-registers 21ff ff 41 20af 0 0 210f 1 0 ;;
 	esac
 	build "$bad"
 	status=0

@@ -421,9 +421,8 @@ audio_tests() {
 	echo Linux > "$BASE/proc/version"
 	echo 'OpenDot Safe Mode and ramp switches are read-only' > "$BASE/messages"
 	echo 'OpenDot limits verified on 2-0038, speaker playback disabled' >> "$BASE/messages"
-	for prop in control-max amp-registers; do
-		echo fixture > "$BASE/proc/device-tree/sound/opendot,$prop"
-	done
+	printf '\000\000\000\103\000\000\000\001\000\000\000\001\000\000\000\001\000\000\000\001' > "$BASE/proc/device-tree/sound/opendot,control-max"
+	printf '\000\000\041\377\000\000\000\377\000\000\000\101\000\000\040\257\000\000\000\001\000\000\000\000\000\000\041\017\000\000\000\001\000\000\000\000' > "$BASE/proc/device-tree/sound/opendot,amp-registers"
 	cat > "$BASE/usr/sbin/od-alsactl-ro" <<'S'
 #!/bin/sh
 [ "$#" = 2 ] && [ "$1" = get ] || exit 1
@@ -432,6 +431,7 @@ if [ "$2" = 'O05 I41 Switch' ]; then
 	[ ! -f /late ] || cat /late >> /messages
 	[ ! -f /lost ] || rm /messages
 	[ ! -f /droplock ] || { grep -vF 'Safe Mode and ramp switches are read-only' /messages > /messages.new; cat /messages.new > /messages; }
+	[ ! -f /driftprop ] || busybox dd if=/proc/device-tree/sound/opendot,control-max bs=1 count=1 2>/dev/null >> /proc/device-tree/sound/opendot,control-max
 fi
 case $2 in
 'Digital Volume') max=67; value=0 ;;
@@ -445,12 +445,13 @@ esac
 echo "$2 min=0 max=$max values=$value"
 S
 	chmod +x "$BASE/usr/sbin/od-alsactl-ro"
-	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error afe-ok afe-boot afe-before afe-after stale stalled late-stalled late-error late-fault late-ok lost prefixed missing-lock dup-lock dup-limits reversed wrong-lock wrong-limits drop-lock-pre drop-lock-post; do
+	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error afe-ok afe-boot afe-before afe-after stale stalled late-stalled late-error late-fault late-ok lost prefixed missing-lock dup-lock dup-limits reversed wrong-lock wrong-limits drop-lock-pre drop-lock-post control-max-absent control-max-short control-max-trailing control-max-changed amp-registers-absent amp-registers-short amp-registers-trailing amp-registers-changed drift-pre drift-post; do
 		ram_tree "$WORK/audio"
 		: > "$T/log"
 		sed -i -e 's|busybox dmesg|cat /messages|' -e 's| < /dev/ttyGS0 > /dev/ttyGS0 2>\&1||' \
 			-e 's|^while :; do sleep 60; done|exit 0|' "$T/init"
 		m=$T/sys/class/mtd
+		dt=$T/proc/device-tree/sound
 		expected=0
 		response=refused
 		request='REPORT\nREAD\n'
@@ -479,6 +480,16 @@ S
 		wrong-limits) sed -i '2s/$/ changed/' "$T/messages" ;;
 		drop-lock-pre) sed -i '/request 5 READ/i\	grep -vF "Safe Mode and ramp switches are read-only" /messages > /m2; cat /m2 > /messages' "$T/init" ;;
 		drop-lock-post) touch "$T/droplock"; expected=7 ;;
+		control-max-absent) rm "$dt/opendot,control-max" ;;
+		control-max-short) printf '\000\000\000\103\000\000\000\001\000\000\000\001\000\000\000\001\000\000\000' > "$dt/opendot,control-max" ;;
+		control-max-trailing) printf '\000' >> "$dt/opendot,control-max" ;;
+		control-max-changed) printf '\000\000\000\177\000\000\000\001\000\000\000\001\000\000\000\001\000\000\000\001' > "$dt/opendot,control-max" ;;
+		amp-registers-absent) rm "$dt/opendot,amp-registers" ;;
+		amp-registers-short) printf '\000\000\041\377\000\000\000\377\000\000\000\101\000\000\040\257\000\000\000\001\000\000\000\000\000\000\041\017\000\000\000\001\000\000\000' > "$dt/opendot,amp-registers" ;;
+		amp-registers-trailing) printf '\000' >> "$dt/opendot,amp-registers" ;;
+		amp-registers-changed) printf '\000\000\041\376\000\000\000\377\000\000\000\101\000\000\040\257\000\000\000\001\000\000\000\000\000\000\041\017\000\000\000\001\000\000\000\000' > "$dt/opendot,amp-registers" ;;
+		drift-pre) sed -i '/request 5 READ/i\	busybox dd if=/proc/device-tree/sound/opendot,control-max bs=1 count=1 2>/dev/null >> /proc/device-tree/sound/opendot,control-max' "$T/init" ;;
+		drift-post) touch "$T/driftprop"; expected=7 ;;
 		writable) echo 0x400 > "$m/mtd7/flags" ;;
 		first) echo 0x400 > "$m/mtd0/flags" ;;
 		extra) mkdir "$m/mtd8"; echo 0x0 > "$m/mtd8/flags" ;;

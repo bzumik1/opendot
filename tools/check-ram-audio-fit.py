@@ -136,12 +136,12 @@ def check_stage1(image):
         link = files.get("bin/" + applet)
         require(link and stat.S_ISLNK(link[0]) and link[2] == b"busybox\0", f"missing BusyBox link {applet}")
     busybox = files["bin/busybox"][2]
-    for applet in ("sh", "mount", "grep", "cat", "rm", "sleep", "dd", "od", "dmesg"):
+    for applet in ("sh", "mount", "grep", "cat", "rm", "sleep", "dd", "od", "tr", "dmesg"):
         require(b"\0" + applet.encode() + b"\0" in busybox, f"missing BusyBox name {applet}")
     return files
 
 
-def export_mixer(directory, files, init, helper):
+def export_mixer(directory, files, init, helper, sound):
     directory.mkdir(mode=0o700)
     for name, data in (("bin/busybox", files["bin/busybox"][2]),
                        ("lib/ld-musl-aarch64.so.1", files["lib/ld-musl-aarch64.so.1"][2]),
@@ -151,6 +151,9 @@ def export_mixer(directory, files, init, helper):
         with path.open("xb") as output:
             output.write(data)
         path.chmod(0o755)
+    for prop, data in sound.items():
+        with (directory / prop).open("xb") as output:
+            output.write(data)
 
 
 def verify(directory, blob, image, dtb, helper, init):
@@ -194,9 +197,15 @@ def check(fit, image_path, dtb_path, helper_path, mixer_dir):
     init = (TOOLS / "ram-audio-init.sh").read_bytes()
     with tempfile.TemporaryDirectory() as directory:
         files = verify(Path(directory), blob, image, dtb, helper, init)
+        sound = {}
+        if mixer_dir is not None:
+            for prop, length in (("opendot,control-max", 20), ("opendot,amp-registers", 36)):
+                raw = run("fdtget", "-t", "r", Path(directory) / "board.dtb", "/sound", prop)
+                require(len(raw) == length + 1 and raw.endswith(b"\n"), f"unexpected /sound {prop}")
+                sound[prop] = raw[:-1]
     require(read(fit, LIMIT) == blob, "FIT changed during verification")
     if mixer_dir is not None:
-        export_mixer(mixer_dir, files, init, helper)
+        export_mixer(mixer_dir, files, init, helper, sound)
     for label, data in (("Image", image), ("DTB", dtb), ("helper", helper),
                         ("init", init), ("FIT", blob)):
         print(f"{label} sha256 {hashlib.sha256(data).hexdigest()}")
@@ -204,7 +213,7 @@ def check(fit, image_path, dtb_path, helper_path, mixer_dir):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Check the offline Cannoli Session A FIT against reviewed inputs")
-    parser.add_argument("--mixer-dir", type=Path, help="write the four ARM64 mixer test inputs to a new directory")
+    parser.add_argument("--mixer-dir", type=Path, help="write the ARM64 mixer test inputs and sound properties to a new directory")
     for arg in ("fit", "image", "dtb", "helper"):
         parser.add_argument(arg, type=Path)
     args = parser.parse_args()

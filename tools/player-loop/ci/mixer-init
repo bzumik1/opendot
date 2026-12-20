@@ -20,9 +20,6 @@ done
 busybox mount --bind /dev/snd/controlC0 /lab/dev/snd/controlC0
 echo mt-snd-card >/lab/proc/asound/cards
 echo 'virtual mixer' >/lab/proc/version
-for prop in control-max amp-registers; do
-	echo fixture >"/lab/proc/device-tree/sound/opendot,$prop"
-done
 i=0
 for name in brhgptlk_0 reserve_0 brhgptlk_1 reserve_1 brhgptlk_2 reserve_2 brhgptlk_3 ubi0; do
 	m=/lab/sys/class/mtd/mtd$i

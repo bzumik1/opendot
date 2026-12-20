@@ -20,13 +20,19 @@ done
 printf '#!/bin/sh\nexit 0\n' >"$root/lab/bin/mount"
 cp "$dir/mixer-init" "$root/init"
 cc=${MIXER_CC:-aarch64-linux-gnu-gcc}
-mkdir -p "$root/lab/usr/sbin"
+sound=$root/lab/proc/device-tree/sound
+mkdir -p "$root/lab/usr/sbin" "$sound"
 helper=$root/lab/usr/sbin/od-alsactl-ro
 if [ -n "${MIXER_OVERLAY:-}" ]; then
 	cmp tools/ram-audio-init.sh "$MIXER_OVERLAY/init"
+	for prop in control-max amp-registers; do
+		cp "$MIXER_OVERLAY/opendot,$prop" "$sound/"
+	done
 	cp "$MIXER_OVERLAY/init" "$root/lab/init"
 	cp "$MIXER_OVERLAY/usr/sbin/od-alsactl-ro" "$helper"
 else
+	printf '\000\000\000\103\000\000\000\001\000\000\000\001\000\000\000\001\000\000\000\001' >"$sound/opendot,control-max"
+	printf '\000\000\041\377\000\000\000\377\000\000\000\101\000\000\040\257\000\000\000\001\000\000\000\000\000\000\041\017\000\000\000\001\000\000\000\000' >"$sound/opendot,amp-registers"
 	cp tools/ram-audio-init.sh "$root/lab/init"
 	"$cc" -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY tools/od-alsactl.c -o "$helper"
 fi

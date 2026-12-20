@@ -61,12 +61,26 @@ static void check_control(int fd, int i, const char *scenario, int create)
 	}
 }
 
+static void change_byte(const char *path, off_t offset, unsigned char from, unsigned char to)
+{
+	unsigned char value;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	assert(fd >= 0);
+	assert(pread(fd, &value, 1, offset) == 1 && value == from);
+	assert(pwrite(fd, &to, 1, offset) == 1);
+	assert(close(fd) == 0);
+}
+
 static void exercise(int fd, const char *scenario)
 {
 	char line[1024], path[128];
 	struct termios term;
 	int reads = 0, prompt = 0, diagnostic = 0, final = 0, verified = 0;
 	int late = !strcmp(scenario, "late");
+	int cap = !strcmp(scenario, "dt-cap");
+	int mask = !strcmp(scenario, "dt-mask");
+	const char *limits = "/lab/proc/device-tree/sound/opendot,control-max";
+	const char *registers = "/lab/proc/device-tree/sound/opendot,amp-registers";
 	int seen = 0, locked = 0;
 	int success = !strcmp(scenario, "ok") || !strcmp(scenario, "reverse");
 	int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -99,16 +113,18 @@ static void exercise(int fd, const char *scenario)
 		if (!strcmp(line, "RAM audio awaiting READ\n")) {
 			assert(!prompt && !reads && locked == 1 && verified == 1);
 			prompt = 1;
+			if (cap)
+				change_byte(limits, 3, 67, 68);
 			assert(write(master, "READ\n", 5) == 5);
 		} else if (!strcmp(line, "RAM audio final log\n")) {
 			assert(prompt && !final);
 			final = 1;
 		} else if (strstr(line, "OpenDot Safe Mode and ramp switches are read-only")) {
-			assert(locked == final && verified == final);
+			assert(locked == (final || (cap && prompt)) && verified == locked);
 			locked++;
 		} else if (strstr(line, "OpenDot limits verified on 2-0038, speaker playback disabled")) {
 			verified++;
-			assert(verified == 1 + final && locked == verified);
+			assert(verified == 1 + (final || (cap && prompt)) && locked == verified);
 		} else if (strstr(line, "max98396 test -EREMOTEIO")) {
 			assert(late && final && !seen);
 			seen = 1;
@@ -127,6 +143,8 @@ static void exercise(int fd, const char *scenario)
 				assert(strstr(line, state ? "values=1\n" : "values=0\n"));
 			}
 			reads++;
+			if (mask && reads == 1)
+				change_byte(registers, 19, 1, 0);
 			if (late && reads == 1) {
 				int log = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 				assert(log >= 0);
@@ -134,14 +152,22 @@ static void exercise(int fd, const char *scenario)
 				close(log);
 			}
 		} else if (!strncmp(line, "RAM audio ", 10)) {
-			assert(prompt && final && verified == 2);
+			assert(prompt && final == !cap && verified == 2);
 			assert(!strcmp(line, success ? "RAM audio complete\n" : "RAM audio refused\n"));
 			break;
 		}
 	}
+	if (cap) {
+		assert(reads == 0);
+		change_byte(limits, 3, 68, 67);
+	}
+	if (mask) {
+		assert(reads == 7);
+		change_byte(registers, 19, 0, 1);
+	}
 	assert(!success || reads == 7);
 	assert(seen == late);
-	assert(diagnostic == (!success && !late && strcmp(scenario, "unsafe") != 0));
+	assert(diagnostic == (!success && !late && !cap && !mask && strcmp(scenario, "unsafe") != 0));
 	assert(kill(-child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child);
 	alarm(0);
 	struct pollfd events = { .fd = fd, .events = POLLIN };
@@ -161,7 +187,7 @@ static void exercise(int fd, const char *scenario)
 int main(void)
 {
 	struct snd_ctl_card_info card = { 0 };
-	const char *cases[] = { "ok", "cap", "type", "unsafe", "inactive", "stereo", "missing", "reverse", "late" };
+	const char *cases[] = { "ok", "cap", "type", "unsafe", "inactive", "stereo", "missing", "dt-cap", "dt-mask", "reverse", "late" };
 	setbuf(stdout, NULL);
 	assert(getppid() == 1);
 

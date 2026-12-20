@@ -1,6 +1,7 @@
 import gzip
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,14 @@ def main():
             raise AssertionError("different FITs from identical inputs")
         print("ok reproducible FIT")
         check(fit1, image, dtb, helper, "accept the produced FIT")
+        mixer = work / "mixer"
+        subprocess.run([sys.executable, "-IB", CHECK, fit1, image, dtb, helper, "--mixer-dir", mixer],
+                       check=True, stdout=subprocess.DEVNULL)
+        for name, cells in (("control-max", (67, 1, 1, 1, 1)),
+                            ("amp-registers", (0x21ff, 0xff, 0x41, 0x20af, 1, 0, 0x210f, 1, 0))):
+            if (mixer / f"opendot,{name}").read_bytes() != struct.pack(f">{len(cells)}I", *cells):
+                raise AssertionError(f"wrong mixer property {name}")
+        print("ok exact mixer properties")
 
         image_gz = work / "Image.gz"
         board_dtb = work / "board.dtb"

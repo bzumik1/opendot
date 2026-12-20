@@ -46,11 +46,20 @@ speaker_ready() {
 OpenDot limits verified on 2-0038, speaker playback disabled' ]
 }
 
+sound_properties() {
+	maxima=$(busybox od -An -v -tx1 /proc/device-tree/sound/opendot,control-max) || return 1
+	registers=$(busybox od -An -v -tx1 /proc/device-tree/sound/opendot,amp-registers) || return 1
+	limits=$(printf '%s' "$maxima" | busybox tr -d ' \n') || return 1
+	checks=$(printf '%s' "$registers" | busybox tr -d ' \n') || return 1
+	[ "$limits" = 0000004300000001000000010000000100000001 ] &&
+		[ "$checks" = 000021ff000000ff00000041000020af00000001000000000000210f0000000100000000 ]
+}
+
 ready() {
 	feeding && nand_read_only &&
 		[ -d /proc/device-tree/sound ] &&
 		[ ! -e /proc/device-tree/sound/opendot,playback-enabled ] &&
-		speaker_ready &&
+		sound_properties && speaker_ready &&
 		grep -Fq 'mt-snd-card' /proc/asound/cards
 }
 
@@ -75,9 +84,7 @@ report() {
 	snapshot show || return 1
 	ready || return 1
 	cat /proc/version /proc/asound/cards || return 1
-	for prop in control-max amp-registers; do
-		busybox od -An -tx1 "/proc/device-tree/sound/opendot,$prop" || return 1
-	done
+	printf '%s\n' "$maxima" "$registers" || return 1
 	echo 'RAM audio awaiting READ'
 	request 5 READ && next_feed || return 1
 	if ! snapshot check || ! ready; then
