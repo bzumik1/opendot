@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import socket
 import subprocess
 import sys
 import tempfile
@@ -56,8 +57,18 @@ def pinned_key(path):
     return data.rstrip() + b"\n"
 
 
+def bench_address(address):
+    if address != "opendot":
+        return ipaddress.IPv4Address(address)
+    answers = socket.getaddrinfo("opendot", None, socket.AF_INET, socket.SOCK_STREAM)
+    ip, = {ipaddress.IPv4Address(info[4][0]) for info in answers}
+    if not any(ip in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError
+    return ip
+
+
 def command(address, identity, *, audio=False):
-    ip = ipaddress.IPv4Address(address)
+    ip = bench_address(address)
     if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved:
         raise ValueError
     key = str(identity.resolve(strict=True))
@@ -138,7 +149,7 @@ def main(argv):
     if audio:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight] IPV4 KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv

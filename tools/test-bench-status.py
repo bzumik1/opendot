@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import socket
 from pathlib import Path
 import struct
 import subprocess
@@ -168,6 +169,35 @@ class Status(unittest.TestCase):
                         "224.0.0.1", self.address + "\n" + self.address]:
                 self.assertEqual(bench.main([bad, *self.args[1:]]), 2)
             self.assertEqual(bench.main([*self.args, "true"]), 2)
+            call.assert_not_called()
+
+    def test_bench_name_is_resolved_once_and_pinned(self):
+        for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
+            address = str(bench.ipaddress.IPv4Network(network)[17])
+            row = (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
+            for audio in (False, True):
+                with patch.object(socket, "getaddrinfo", return_value=[row, row]) as lookup:
+                    args = bench.command("opendot", self.key, audio=audio)
+                    lookup.assert_called_once_with("opendot", None, socket.AF_INET, socket.SOCK_STREAM)
+                    self.assertEqual(args, bench.command(address, self.key, audio=audio))
+                    self.assertIn("HostKeyAlias=opendot-bench", args)
+                    self.assertIn("StrictHostKeyChecking=yes", args)
+
+    def test_ambiguous_or_nonlocal_name_never_connects(self):
+        local = str(bench.ipaddress.IPv4Network("10.0.0.0/8")[17])
+        other = str(bench.ipaddress.IPv4Network("10.0.0.0/8")[18])
+        with patch.object(bench, "exchange") as call, contextlib.redirect_stderr(io.StringIO()):
+            for addresses in [[], [local, other], [local, self.address], [self.address],
+                              ["127.0.0.1"], ["224.0.0.1"], ["0.0.0.0"]]:
+                rows = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0)) for a in addresses]
+                with patch.object(socket, "getaddrinfo", return_value=rows):
+                    self.assertEqual(bench.main(["opendot", *self.args[1:]]), 2)
+            with patch.object(socket, "getaddrinfo", side_effect=socket.gaierror):
+                self.assertEqual(bench.main(["opendot", *self.args[1:]]), 2)
+            with patch.object(socket, "getaddrinfo") as lookup:
+                for name in ("echo1", "opendot.local", "opendot.", "opendot\n"):
+                    self.assertEqual(bench.main([name, *self.args[1:]]), 2)
+                lookup.assert_not_called()
             call.assert_not_called()
 
     def test_handoff(self):
