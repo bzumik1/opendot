@@ -182,18 +182,54 @@ async def refused(hass, agent, player, port, key):
     await client.disconnect()
 
 
-async def privacy(hass, agent, satellite, player):
+async def privacy(hass, agent, satellite, player, told):
     say("-- the microphone")
-    for command, mute in (("switch 1", "on"), ("drop", "unknown")):
-        check((await panel(agent, command))["mute"] == mute, f"{command}: the microphone's mute is {mute}")
+    for command, mute, control in (("switch 1", "on", "muted"), ("drop", "unknown", "mute_unknown")):
+        await ready(agent)
+        runs = core.pipeline_runs(hass)
+        call = await core.streaming(hass, agent, command)
+        mark = agent.mark()
+        if command == "switch 1":
+            status = await panel(agent, "press mute", command, "repeat mute", "release mute")
+        else:
+            status = await panel(agent, command)
+        line = await agent.wait_for(mark, "aborting, muted")
+        check(status["mute"] == mute and not status["lit"], f"{command}: the microphone is {mute} and the ring released")
+        await core.until(lambda: call.outcome != "listening", f"{command}: the STT call ends")
+        await agent.wait_for(mark, "idle, ended by the client")
+        await core.until(lambda: satellite.state == "idle", f"{command}: the satellite is idle")
+        core.check_cut(call, line, command)
+        check(call.outcome == "CancelledError", f"{command}: Core cancelled recognition")
+        await told.told("off", control, CHECK_THE_RESULT, command)
         await player.call("volume_mute", is_volume_muted=True)
         await agreed(agent, player, 65, True, f"{command}, output muted")
         await player.call("volume_mute", is_volume_muted=False)
         status = await agreed(agent, player, 65, False, f"{command}, output unmuted")
         check(status["mute"] == mute and not status["lit"], f"{command}: the microphone's mute is still {mute}, the ring dark")
         check((await agent.command("start")).startswith("voice: refused"), f"{command}: a start is refused")
-        await panel(agent, "switch 0", "report")
+        status = await panel(agent, "wake")
+        check(status["mute"] == mute and agent.since(mark, "wake word ignored, the wake is off"),
+              f"{command}: wake stays disabled")
+        await core.quiet(hass, agent, command)
+        if command == "switch 1":
+            await panel(agent, "tap action")
+            check(agent.since(mark, "action refused, muted"), "Action is refused while muted")
+            await panel(agent, "press mute", "switch 0", "repeat mute", "repeat mute", "release mute")
+        else:
+            await panel(agent, "tap action")
         await microphone(agent, "off")
+        await ready(agent)
+        await told.told("off", "ready", CHECK_THE_RESULT, f"{command} recovered")
+        await core.quiet(hass, agent, f"{command} recovered")
+        fresh = core.new_runs(hass, runs)
+        check(len(fresh) == 1, f"{command}: no new pipeline before a fresh request")
+        stages = core.event_names(fresh[0])
+        check("stt-start" in stages and "stt-end" not in stages and "intent-start" not in stages,
+              f"{command}: no transcript or intent from the interrupted request")
+        check(not agent.since(mark, "requested"), f"{command}: Action and recovery start nothing")
+        check(not agent.since(mark, "client gone"), f"{command}: the original connection stays open")
+        await core.full_run(hass, agent, satellite, core.FRAMES, f"fresh request after {command}")
+        await told.told("off", "ready", "none", f"fresh request after {command}")
     label = "output changed during a run"
     call = await core.streaming(hass, agent, label)
     await player.call("volume_mute", is_volume_muted=True)
@@ -285,7 +321,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await told.told("off", "ready", "none", "verified")
         await both_ways(hass, agent, player)
         await refused(hass, agent, player, port, key)
-        await privacy(hass, agent, satellite, player)
+        await privacy(hass, agent, satellite, player, told)
         await broken_ring(hass, agent, satellite, player, told)
         agent = await outages(hass, agent, satellite, player, told, entry, make_agent)
     finally:

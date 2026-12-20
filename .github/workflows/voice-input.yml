@@ -13,6 +13,7 @@ on:
       - "bootctl-ubi/Cargo.toml"
       - "tools/ha-core-check.sh"
       - "tools/ha-core-check.py"
+      - "tools/ha-core-output-check.py"
       - "tools/ha-core-stall-check.py"
       - "tools/ha-core-loss-check.py"
       - "tools/ha-core-reconnect-check.py"
@@ -176,6 +177,12 @@ jobs:
           agent=target/x86_64-unknown-linux-gnu/release/opendot-agent
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
+          done
+      - name: Check Mute during speech and input recovery on both simulated rings
+        run: |
+          agent=target/x86_64-unknown-linux-gnu/release/opendot-agent
+          for mode in simulated-lp5036 simulated-is31fl3246; do
+            HA_PULL=never sh tools/ha-core-check.sh "$agent" "$mode"
           done
       - name: Check immediate voice reconnection with stock Core
         run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent reconnect

@@ -207,6 +207,21 @@ python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-bui
 
 On 2026-12-20 the independent ring owner passed all 58 checks in `test-ring-owner.py` with the x86-64 debug agent. With the static all-features agent and aioesphomeapi 46.30.0, four isolated runs of `ha-peripherals-check.py` passed. Each chip had 279 successful checks with synthetic input and 263 with simulated UL9, including repeated setup checks across runs. Home Assistant Core 2026.12.2 passed 140 checks per chip. These are simulated peripherals. The separate [ARM64 Linux test](peripherals.md#tests) checks the indicator against kernel sysfs under failed transfers.
 
+### Mute during an Assist request
+
+The [Core panel test](../tools/ha-core-output-check.py) starts an encrypted voice request and waits for more than ten frames of synthetic audio at the test recognizer. It then interrupts the request in two ways.
+
+- The simulated Mute button sends a press, a switch change to 1, one repeat and a release. The return press sends a change to 0 and two repeats. These follow the [observed order](peripherals.md#two-physical-mute-presses). The simulator assumes 1 means muted. This does not establish hardware polarity.
+- A lost input report makes the switch unknown. The test tries wake while the state is still unknown. A subsequent Action tap provides a sync for reading the current switch again. That tap must not start a request.
+
+Both cases require cancelled recognition, only a prefix of the transmitted PCM, no transcript or intent stage, a released ring and an idle satellite. Changing output mute cannot open the microphone. Core must retain the cancellation notice through recovery. Only a fresh request may start a new pipeline, which must complete with the expected PCM and clear the notice.
+
+On 2026-12-20 the static x86-64 release agent with all features and stock Core 2026.12.2 passed 207 checks per simulated ring (LP5036 and IS31FL3246) in containers with networking disabled. Both profiles are included in the voice-input workflow.
+
+This checks the connected case. If the connection breaks before Core receives the cancellation, [stock Core can still act on a partial sentence](voice-satellite.md#limits). The test uses no real microphone, LED output or hardware switch.
+
+### Earlier runs
+
 With the rules for a faulty ring, on 2026-12-19, without network, one shared CPU core, aioesphomeapi 46.35.1 and Home Assistant 2026.12.2:
 
 | Check | Build | Result |
