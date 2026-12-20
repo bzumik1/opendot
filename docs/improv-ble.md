@@ -1,6 +1,6 @@
-# Wi-Fi from Home Assistant over Bluetooth (Improv via BLE): design
+# Wi-Fi from Home Assistant over Bluetooth (Improv via BLE)
 
-Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) is a design. The image has no provisioning service.
+Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a tested Rust protocol and button state machine. The image has no provisioning service.
 
 On 20 December 2026 a [read-only check of the bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) found `hci0` bound to `btmtksdio`, with both Bluetooth rfkill flags clear. Neither `bluetoothd` nor `opendot-improv` was installed on the command path or running. The check did not change radio power or test advertising, GATT or a connection. The [combined build](audio.md#combined-build-through-patch-0016) enables `CONFIG_BT_LE` and `CONFIG_BT_MTKSDIO` and omits BlueZ. It has not booted on this bench.
 
@@ -14,7 +14,7 @@ Getting an Echo into Home Assistant is two steps with different secrets, owners 
 | Transport | Improv over BLE GATT, no encryption of its own | ESPHome native API over TCP, Noise `NNpsk0` |
 | Home Assistant side | the `improv_ble` integration | the `esphome` integration |
 | Device side | a future Improv service | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
-| Today | not implemented | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
+| Today | offline protocol only | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
 
 A successful Wi-Fi handover does not pair the device. Without a key the agent listens on loopback only and sends no mDNS, so Home Assistant does not discover it; the key is provisioned on its own path. The reverse also holds: losing or changing Wi-Fi never touches the key, and a key problem never opens Improv.
 
@@ -22,12 +22,22 @@ Improv carries the Wi-Fi passphrase in plaintext over the air (it has no encrypt
 
 ## Rules for the window
 
-- **Opened only by a physical action on the Echo**: a long press (for example 5 s on the Action button). Never at boot, never because Wi-Fi is missing or lost, never from the network or from Home Assistant. Losing Wi-Fi is handled by `S41wifi`, `wpa_supplicant` and the Wi-Fi recovery service in this tree, not by Improv.
+- **Opened only by a physical action on the Echo**: a 5–15 s press and release of Action. Never at boot, never because Wi-Fi is missing or lost, never from the network or from Home Assistant. Losing Wi-Fi is handled by `S41wifi`, `wpa_supplicant` and the Wi-Fi recovery service in this tree, not by Improv.
 - **Limited in time**: BLE advertising and the GATT service exist only while the window is open, at most 5 minutes; it closes after a success, after the time runs out or on a second long press. Bluetooth goes back to off (or to whatever it did before).
-- **Authorization by the button**: the Improv state starts at `AUTHORIZATION_REQUIRED` (0x01). A short press within the window moves it to `AUTHORIZED` (0x02) for 60 s, enough for one provisioning attempt; Home Assistant's flow waits for that and tells the user to press the button.
+- **Authorization by the button**: the Improv state starts at `AUTHORIZATION_REQUIRED` (0x01). A short press within the window moves it to `AUTHORIZED` (0x02) for 60 s, with one attempt at a time; Home Assistant's flow waits for that and tells the user to press the button.
 - **The working network survives a failure**: the new credentials are tried at runtime, next to the current ones, and written only after they worked (below). A wrong passphrase, an access point out of reach, or a power cut during the attempt leaves the previous Wi-Fi settings in place.
 
-## Provisioning attempt
+## Protocol core
+
+[Session](../peripherals/src/improv.rs) takes evdev events and monotonic time since boot. A complete Action press and release of at most one second authorizes an open window. Repeats do nothing. Another tap during authorization cannot extend it. An in-flight attempt can finish after the authorization expires, but never at or beyond its own 45 s deadline or the five-minute window. A second long press, lost events, duplicate presses or a backwards clock close the session. A release after the window expires cannot reopen it.
+
+The [packet reader](../peripherals/src/improv/packet.rs) accepts one complete Wi-Fi settings write. It checks the payload size, wrapping byte sum and both length-prefixed strings. The initial policy accepts UTF-8 without control characters, SSIDs of 1–32 bytes and passphrases of 8–63 bytes. Open networks, binary SSIDs and raw 64-digit PSKs are outside this policy. The settings borrow the request bytes and have no debug formatter. Neither the session nor the attempt token stores credentials.
+
+The transport must poll even when idle, close on input failure, assemble a complete write per peer, and stop advertising on closure. Polling alone cannot undo a network change. The network worker must check the attempt token before persistence, cancel and restore on expiry or closure, report a connection error on timeout, and signal success only after durable storage. A stale completion cannot finish a later attempt. The caller must deliver the final state and empty URL result before tearing down the connection.
+
+Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [session tests](../peripherals/tests/improv.rs) use a synthetic request generated with the Home Assistant dependency `py-improv-ble-client` 2.0.1. Its protocol module decoded the six-byte service data and the three-byte empty result. The host and ARM64 user-mode QEMU tests exercise no radio, live credentials or persistent storage.
+
+## Planned provisioning attempt
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
 2. Hold the Wi-Fi recovery service for the attempt, so it does not reassociate or restart `wpa_supplicant` underneath it (see the [recovery hold](wifi-recovery.md)).
@@ -45,7 +55,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 |---|---|
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
 | `opendot-improv` (new service) | started by the input service with the window length; runs the BLE peripheral and the Improv GATT service (state `…8001`, error `…8002`, RPC command `…8003`, RPC result `…8004`, capabilities `…8005` under the service UUID above), and the service-data advertisement; exits when the window closes |
-| `opendot-wifi-try SSID PSK` | the attempt of steps 2–5; exit 0 connected and persisted, 3 unable to connect with the old network restored, 1 any other error; never prints the passphrase |
+| `opendot-wifi-try` (credentials on a private pipe, never in argv) | the attempt of steps 2–5; exit 0 connected and persisted, 3 unable to connect with the old network restored, 1 any other error; never prints the passphrase |
 | Persistent Wi-Fi settings | a file OpenDot owns, read by stage 1 before TECHO5's (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
 | Agent | unchanged: the Wi-Fi handover is invisible to it apart from the address change, which it already follows |
 
@@ -53,7 +63,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 
 - **First boot.** Stage 1 currently resets before starting userspace if there is no Wi-Fi configuration or no authorized SSH key. A first-time BLE flow needs a separate reviewed startup path that preserves recovery.
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
-- **Buttons.** Whether echo64's device tree exposes the Echo's buttons as `gpio-keys`/ADC keys on this kernel, and which key codes they send, is not checked.
+- **Buttons.** The [bench](peripherals.md) reports Action as code 138. The input owner still needs to arbitrate between voice and provisioning so a long press cannot also start Assist.
 - **Bluetooth.** The `btmtksdio` driver and its firmware load in stage 1, but there is no Bluetooth stack in the image: BlueZ (`bluetoothd`, D-Bus) as WallView uses it through `bluer`, or a small HCI/GATT peripheral in Rust. Size, the Echo's Bluetooth address and coexistence with Wi-Fi on the MT7663 are unmeasured.
 - **Coordination with Wi-Fi recovery.** The recovery service already honours `/run/wifi/recover-hold`. The provisioning service still needs to coordinate with any operation already in progress and release the hold on failure.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
