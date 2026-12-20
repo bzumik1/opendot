@@ -242,12 +242,36 @@ fn storage_failure_never_reports_success() {
     let (server, fd, log) = pending(&mut s);
     log.ready.set(true);
     log.fail.set(true);
-    let _server = step(server, 9, &[], &log);
+    let server = step(server, 9, &[], &log);
     expect(&fd, &[27, 10, 0, 3]);
     expect(&fd, &[27, 7, 0, 2]);
     assert_eq!(log.restored.get(), 1);
     assert_eq!(log.persisted.get(), 0);
     assert!(receive(&fd, &mut [0; MTU + 1]).unwrap().is_none());
+    assert_eq!(log.starts.get(), 1);
+
+    log.fail.set(false);
+    log.ready.set(false);
+    write(&fd, WRITE);
+    let server = step(server, 10, &[], &log);
+    expect(&fd, &[19]);
+    expect(&fd, &[27, 10, 0, 0]);
+    expect(&fd, &[27, 7, 0, 3]);
+    assert!(receive(&fd, &mut [0; MTU + 1]).unwrap().is_none());
+    assert_eq!(log.starts.get(), 2);
+    assert_eq!(log.restored.get(), 1);
+    assert_eq!(log.persisted.get(), 0);
+
+    log.ready.set(true);
+    assert!(server.step(|| at(11), &[], |_| panic!()).unwrap().is_none());
+    expect(&fd, &[27, 7, 0, 4]);
+    expect(&fd, &[27, 15, 0, 1, 0, 1]);
+    let error = receive(&fd, &mut [0; MTU + 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(log.starts.get(), 2);
+    assert_eq!(log.restored.get(), 1);
+    assert_eq!(log.persisted.get(), 1);
+    assert_eq!(s.poll(at(11)), None);
 }
 
 #[test]
