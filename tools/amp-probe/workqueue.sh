@@ -11,7 +11,8 @@ trap 'rm -rf "$work"' EXIT
 tar -xJf "$1" -C "$work"
 tree=$work/$src
 cp "$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/leds/leds-is31fl3246.c" "$tree/drivers/leds/"
-for patchfile in "$patches"/000[679]-asoc-max98396-*.patch "$patches"/001[02]-asoc-max98396-*.patch "$patches"/0013-leds-multicolor-*.patch "$patches"/0014-leds-cannoli-*.patch; do
+patch -s --batch -F0 -d "$tree" -p1 <"$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/0013-iio-light-add-ams-tsl2540.patch"
+for patchfile in "$patches"/000[679]-asoc-max98396-*.patch "$patches"/001[02]-asoc-max98396-*.patch "$patches"/0013-leds-multicolor-*.patch "$patches"/0014-leds-cannoli-*.patch "$patches"/0015-iio-tsl2540-*.patch; do
 	patch -s --batch -F0 -d "$tree" -p1 <"$patchfile"
 done
 cp "$tree/sound/soc/codecs/max98396.h" "$tree/lib/"
@@ -20,6 +21,7 @@ sed -n '/^static void max98396_cancel_monitor(/,/^static int max98396_dai_set_fm
 cp "$here/workqueue.c" "$tree/lib/amp-monitor.c"
 cp "$here/../led-probe/ring.c" "$tree/lib/led-ring.c"
 cp "$here/../input-probe/keys.c" "$tree/lib/key-lab.c"
+cp "$here/../light-probe/bus.c" "$tree/lib/light-lab.c"
 cp "$here/../led-probe/probe.c" "$tree/lib/led-probe.c"
 cp "$here/../led-probe/bus.c" "$tree/lib/led-bus.c"
 sed -n '/^#define LP50XX_DEV_CFG0/,/^static int lp50xx_set_banks(/{ /^static int lp50xx_set_banks(/!p; }' "$tree/drivers/leds/leds-lp50xx.c" >"$tree/lib/lp.inc"
@@ -28,14 +30,14 @@ mkdir -p "$tree/root/dev" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
 cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --lib
 cargo build --locked --target "$target" --target-dir "$work/rust" --release --manifest-path "$here/../micprobe/Cargo.toml" --lib
-for probe in led-probe/ring input-probe/keys; do
+for probe in led-probe/ring input-probe/keys light-probe/registers; do
 	rustc --edition 2024 -O --target "$target" -C linker=rust-lld -C panic=abort -D warnings \
 		--extern micprobe="$work/rust/$target/release/libmicprobe.rlib" \
 		--extern opendot_peripherals="$work/rust/$target/release/libopendot_peripherals.rlib" \
 		"$here/../$probe.rs" -o "$tree/root/${probe##*/}"
 done
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$here/../led-probe/init.c" -o "$tree/root/init"
-printf '\nobj-y += amp-monitor.o led-probe.o led-bus.o led-ring.o key-lab.o\n' >>"$tree/lib/Makefile"
+printf '\nobj-y += amp-monitor.o led-probe.o led-bus.o led-ring.o key-lab.o light-lab.o\n' >>"$tree/lib/Makefile"
 printf '\nconfig AMP_LAB\n\tdef_bool y\n\tselect REGMAP\n' >>"$tree/lib/Kconfig"
 docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	-u 0 -v "$tree:/linux" -v "$here/../../bootctl-ubi/lab/kernel.config:/base.config:ro" \
@@ -43,15 +45,16 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	cd /linux
 	export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=lab KBUILD_BUILD_HOST=lab KBUILD_BUILD_VERSION=1
 	grep -vE "^CONFIG_(MTD|LOCALVERSION)" /base.config >amp.config
-	printf "%s\n" CONFIG_HZ_250=y CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
+	printf "%s\n" CONFIG_IIO=y CONFIG_I2C=y CONFIG_TSL2540=y CONFIG_HZ_250=y CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_NEW_LEDS=y CONFIG_LEDS_CLASS=y CONFIG_LEDS_CLASS_MULTICOLOR=y >>amp.config
 	make -s KCONFIG_ALLCONFIG=amp.config allnoconfig
 	grep -qx CONFIG_INPUT_EVDEV=y .config
+	grep -qx CONFIG_TSL2540=y .config
 	grep -qx CONFIG_HZ=250 .config
 	grep -qx CONFIG_SMP=y .config
 	grep -qx CONFIG_REGMAP=y .config
 	grep -qx CONFIG_LEDS_CLASS_MULTICOLOR=y .config
 	make -s -j4 Image
-	(cd root; printf "%s\n" dev sys init ring keys | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
+	(cd root; printf "%s\n" dev sys init ring keys registers | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
 	exec timeout -k 5 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 2 -m 256M \
 		-no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
 		-initrd initrd -kernel arch/arm64/boot/Image -append "console=ttyAMA0 loglevel=6 panic=-1"
@@ -74,3 +77,5 @@ done
 test "$(grep -cx 'INPUT-PASS clients=3 overflow=2 removed=3' "$work/log")" = 1
 test "$(grep -cx 'INPUT-VOICE streaming=2 lost=1 recovered=1 removed=1' "$work/log")" = 1
 test "$(grep -cx 'INPUT-EDGES short=1 lost=1 unverified=1' "$work/log")" = 1
+test "$(grep -cx 'LIGHT-PASS settings=16 channels=2 recovered=18' "$work/log")" = 1
+test "$(grep -cx 'LIGHT-REGISTERS gains=6 times=6 pairs=36' "$work/log")" = 1

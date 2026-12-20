@@ -1,0 +1,136 @@
+Subject: [PATCH] iio: light: tsl2540: reject samples after partial configuration
+
+A failed SMBus write can leave the ADC stopped or only partly configured.
+Publish the new settings only after the whole enable sequence succeeds.
+Serialize settings reads with reconfiguration and refuse samples and
+settings until the next successful enable. Keep the last successful pair
+for a retry or resume. Reject integration times off the advertised grid.
+
+---
+--- a/drivers/iio/light/tsl2540.c
++++ b/drivers/iio/light/tsl2540.c
+@@ -86,6 +86,7 @@
+ 	/* Serializes setting changes, the enable sequence and data reads */
+ 	struct mutex lock;
+ 	unsigned long ready;	/* jiffies when the first cycle completes */
++	bool configured;
+ 	unsigned int itime_ms;
+ 	unsigned int gain;	/* index into tsl2540_calibscales */
+ };
+@@ -95,21 +96,23 @@
+  * time is kept in whole milliseconds and reported as set, which existing
+  * userspace calibrations rely on; the ADC runs whole 2.816 ms steps of it.
+  */
+-static int tsl2540_enable(struct tsl2540_data *data)
++static int tsl2540_enable(struct tsl2540_data *data, unsigned int gain,
++			  unsigned int itime_ms)
+ {
+-	unsigned int steps = data->itime_ms * 1000 / TSL2540_ATIME_STEP_US;
++	unsigned int steps = itime_ms * 1000 / TSL2540_ATIME_STEP_US;
+ 	const u8 seq[][2] = {
+ 		{ TSL2540_REG_ENABLE, 0 },
+ 		{ TSL2540_REG_INTENAB, 0 },
+ 		{ TSL2540_REG_ATIME, steps - 1 },
+ 		{ TSL2540_REG_CFG0, TSL2540_CFG0_DEFAULT },
+-		{ TSL2540_REG_CFG1, tsl2540_gain_cfg1[data->gain] },
+-		{ TSL2540_REG_CFG2, tsl2540_gain_cfg2[data->gain] },
++		{ TSL2540_REG_CFG1, tsl2540_gain_cfg1[gain] },
++		{ TSL2540_REG_CFG2, tsl2540_gain_cfg2[gain] },
+ 		{ TSL2540_REG_ENABLE, TSL2540_ENABLE_PON },
+ 	};
+ 	unsigned int i;
+ 	int ret;
+ 
++	data->configured = false;
+ 	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+ 		ret = i2c_smbus_write_byte_data(data->client, seq[i][0],
+ 						seq[i][1]);
+@@ -126,13 +129,17 @@
+ 
+ 	/* One full cycle plus margin before the data registers are valid */
+ 	data->ready = jiffies +
+-		      msecs_to_jiffies(data->itime_ms + data->itime_ms / 8 + 1);
++		      msecs_to_jiffies(itime_ms + itime_ms / 8 + 1);
+ 
++	data->gain = gain;
++	data->itime_ms = itime_ms;
++	data->configured = true;
+ 	return 0;
+ }
+ 
+ static int tsl2540_disable(struct tsl2540_data *data)
+ {
++	data->configured = false;
+ 	return i2c_smbus_write_byte_data(data->client, TSL2540_REG_ENABLE, 0);
+ }
+ 
+@@ -147,7 +154,7 @@
+ 	unsigned long now;
+ 	int ret;
+ 
+-	guard(mutex)(&data->lock);
++	lockdep_assert_held(&data->lock);
+ 
+ 	now = jiffies;
+ 	if (time_before(now, data->ready))
+@@ -174,19 +181,17 @@
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&data->lock);
+-	data->gain = i;
+-	return tsl2540_enable(data);
++	return tsl2540_enable(data, i, data->itime_ms);
+ }
+ 
+ static int tsl2540_set_itime(struct tsl2540_data *data, int val, int val2)
+ {
+-	if (val || val2 < TSL2540_ITIME_MIN_MS * 1000 ||
++	if (val || val2 % 1000 || val2 < TSL2540_ITIME_MIN_MS * 1000 ||
+ 	    val2 > TSL2540_ITIME_MAX_MS * 1000)
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&data->lock);
+-	data->itime_ms = val2 / 1000;
+-	return tsl2540_enable(data);
++	return tsl2540_enable(data, data->gain, val2 / 1000);
+ }
+ 
+ static int tsl2540_read_raw(struct iio_dev *indio_dev,
+@@ -195,6 +200,10 @@
+ {
+ 	struct tsl2540_data *data = iio_priv(indio_dev);
+ 
++	guard(mutex)(&data->lock);
++	if (!data->configured)
++		return -EIO;
++
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_RAW:
+ 		return tsl2540_read_channel(data, chan->channel, val);
+@@ -303,8 +312,6 @@
+ 
+ 	data = iio_priv(indio_dev);
+ 	data->client = client;
+-	data->itime_ms = TSL2540_ITIME_MAX_MS;
+-	data->gain = TSL2540_GAIN_DEFAULT;
+ 	i2c_set_clientdata(client, indio_dev);
+ 
+ 	ret = devm_mutex_init(dev, &data->lock);
+@@ -333,7 +340,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = tsl2540_enable(data);
++	ret = tsl2540_enable(data, TSL2540_GAIN_DEFAULT, TSL2540_ITIME_MAX_MS);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to enable\n");
+ 
+@@ -359,7 +366,7 @@
+ 	struct tsl2540_data *data = iio_priv(dev_get_drvdata(dev));
+ 
+ 	guard(mutex)(&data->lock);
+-	return tsl2540_enable(data);
++	return tsl2540_enable(data, data->gain, data->itime_ms);
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(tsl2540_pm_ops, tsl2540_suspend,

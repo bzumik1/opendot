@@ -198,6 +198,8 @@ int main(void)
 	device = "evdev";
 	check(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL), "mount");
 	run_probe("/keys");
+	device = "tsl2540";
+	run_probe("/registers");
 	dprintf(1, "LED-PASS max=255,31\n");
 	halt();
 	return 0;
