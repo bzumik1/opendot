@@ -400,12 +400,69 @@ pub(crate) fn ubi_ro() -> bool {
     fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap() == "1\n"
 }
 
+fn retained_trials(rig: &Rig, new: Package) -> usize {
+    let target = rig.target;
+    let before = cache_copies();
+    let seq = records()[0].seq;
+    let mut trials = 0;
+    for part in Part::ALL {
+        let mut dev = rig.power_on();
+        let boot = dev.boot_id();
+        let damaged = flash_peb(part.id(target), 0) + 13;
+        nand::settle();
+        nand::ctl("logreset");
+        nand::ctl(&format!("mark {damaged} 1 127"));
+        let error = dev
+            .try_retained(&boot, target, seq, &new.identity)
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EBADMSG)
+        );
+        nand::ctl(&format!("mark {damaged} 1 0"));
+        nand::settle();
+        assert_eq!(dev.boot_id(), boot);
+        assert!(cache_copies() == before);
+        assert!(nand::log().iter().all(|op| op.class == "read"));
+
+        let running = target.other();
+        let peb = flash_peb(part.id(running), 0) + 13;
+        nand::ctl(&format!("mark {peb} 1 127"));
+        let unreadable = || {
+            assert_eq!(
+                measure(running, part, &[part.bytes(&rig.active)])
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EBADMSG)
+            );
+        };
+        unreadable();
+        dev.try_retained(&boot, target, seq, &new.identity).unwrap();
+        let system = dev.running().unwrap();
+        assert_ne!(system.boot_id(), &boot);
+        assert!(system.boot().trial);
+        assert_eq!(system.boot().slot, target);
+        assert_eq!(system.build(), &new.identity);
+        unreadable();
+        nand::ctl(&format!("mark {peb} 1 0"));
+        drop(dev);
+        nand::settle();
+        assert!(cache_copies() == before);
+        assert!(nand::log().iter().all(|op| op.class == "read"));
+        trials += 1;
+    }
+    trials
+}
+
 fn active_pair() -> String {
     let [active, old, new] = smalls();
     let mut refused = 0;
     let mut trial_refusals = 0;
     let mut rollback_refusals = 0;
     let mut rollback_allowed = 0;
+    let mut retained_trials_started = 0;
     for target in Slot::ALL {
         let mut rig = Rig::new(active, old, target);
         for part in Part::ALL {
@@ -520,15 +577,17 @@ fn active_pair() -> String {
             }
         }
         drop(store);
+        retained_trials_started += retained_trials(&rig, new);
         rig.finish();
     }
     assert_eq!(refused, 4);
+    assert_eq!(retained_trials_started, 4);
     assert_eq!(
         (trial_refusals, rollback_refusals, rollback_allowed),
         (8, 4, 4)
     );
     format!(
-        "refused={refused} trial_refusals={trial_refusals} rollback_refusals={rollback_refusals} rollback_allowed={rollback_allowed} writes=0 retries=2"
+        "refused={refused} trial_refusals={trial_refusals} rollback_refusals={rollback_refusals} rollback_allowed={rollback_allowed} retained_trials={retained_trials_started} writes=0 retries=2"
     )
 }
 
