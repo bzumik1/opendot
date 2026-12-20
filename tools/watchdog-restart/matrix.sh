@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+cd /work
+
+trial() {
+    kernel=$1
+    board=$2
+    action=$3
+    expected=$4
+    option=${5:-}
+    name=$kernel-$board-$action${option:+-$option}
+    case "$action" in
+        restart|inactive|inherited|try-a|try-b|bootloader) code=1 ;;
+        halt) code=2 ;;
+        poweroff) code=3 ;;
+        *) exit 2 ;;
+    esac
+    state=5a53c0d7
+    case "$action" in
+        try-a) state=5a53a1d7 ;;
+        try-b) state=5a53b1d7 ;;
+        bootloader) state=5a53c1d3 ;;
+    esac
+    opened=1
+    armed=1
+    detail='irq=1 dual=1 ticks=960 reload=6513'
+    if [ "$action" = inactive ]; then
+        opened=0
+        armed=0
+        detail='irq=0 dual=0 ticks=0 reload=0'
+    fi
+    if [ "$action" = inherited ]; then
+        opened=0
+        detail='irq=0 dual=0 ticks=1024 reload=6513'
+    fi
+    log="$name.log"
+    timeout -k 2 20 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 384M \
+        -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
+        -dtb "$board.dtb" -kernel "$kernel" -initrd initrd \
+        -append "console=ttyAMA0 panic=0 mem=192M lab.action=$action $option" </dev/null >"$log" 2>&1 || {
+        tail -25 "$log" >&2
+        exit 1
+    }
+    if grep -Eq 'Kernel panic|BUG:|WARNING:|Oops:|LAB init error' "$log"; then
+        tail -25 "$log" >&2
+        exit 1
+    fi
+    tr -d '\r' <"$log" | grep '^LAB ' >"$name.actual"
+    cat >"$name.expected" <<RESULT
+LAB init action=$action opened=$opened
+LAB before code=$code en=$armed $detail state=5a5382d7
+LAB after code=$code en=$expected $detail state=$state
+LAB shutdown code=$code en=$expected $detail state=$state
+RESULT
+    diff -u "$name.expected" "$name.actual"
+    echo "PASS $name armed=$armed shutdown=$expected"
+}
+
+for kernel in baseline candidate; do
+    trial "$kernel" lab halt 0
+    trial "$kernel" lab poweroff 0
+    trial "$kernel" lab inactive 0
+    trial "$kernel" other restart 0
+    trial "$kernel" lab restart 0 watchdog.stop_on_reboot=1
+    trial "$kernel" lab restart 1 watchdog.stop_on_reboot=0
+done
+trial baseline lab restart 0
+trial candidate lab restart 1
+for action in inherited try-a try-b bootloader; do
+    trial baseline lab "$action" 0
+    trial candidate lab "$action" 1
+done
+
+cc -std=c11 -O2 -Wall -Wextra -Werror -I. /lab/selection.c opendot_ab.c -o selection
+for kernel in baseline candidate; do
+    set --
+    for action in try-a try-b restart bootloader; do
+        set -- "$@" "$(sed -n 's/^LAB shutdown .* state=//p' "$kernel-lab-$action.actual")"
+    done
+    ./selection "$@"
+done

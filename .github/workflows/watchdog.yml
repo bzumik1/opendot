@@ -1,0 +1,44 @@
+name: Watchdog restart lab
+on:
+  workflow_dispatch:
+  push:
+    paths: &paths
+      - ".github/workflows/watchdog.yml"
+      - "tools/watchdog-restart/**"
+      - "bootloader/u-boot/src/board/opendot/cannoli/opendot_ab.[ch]"
+      - "bootctl-ubi/lab/ci.Dockerfile"
+      - "buildroot/patches/linux/linux.hash"
+      - "buildroot/board/cannoli/stage1/opendot-watchdogd.c"
+      - "buildroot/board/cannoli/stage1/check-watchdog.sh"
+      - "buildroot/board/cannoli/linux.fragment"
+      - "buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts"
+      - "buildroot/board/cannoli/echo64/dts/mt8519.dtsi"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  restart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare ARM64 tools and pinned kernel archive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross shellcheck
+          for script in tools/watchdog-restart/*.sh; do sh -n "$script"; done
+          shellcheck -S warning tools/watchdog-restart/*.sh
+          mkdir -p target
+          docker build --iidfile target/restart-tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+      - name: Compare MediaTek watchdog registers through Linux device shutdown
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/restart-tools.id) sh tools/watchdog-restart/run.sh target/linux.tar.xz target/restart
+          grep -Fx 'LAB shutdown code=1 en=0 irq=1 dual=1 ticks=960 reload=6513 state=5a53c0d7' target/restart/baseline-lab-restart.actual
+          grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53c0d7' target/restart/candidate-lab-restart.actual
+          grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53a1d7' target/restart/candidate-lab-try-a.actual
+          grep -Fx 'LAB shutdown code=1 en=1 irq=1 dual=1 ticks=960 reload=6513 state=5a53b1d7' target/restart/candidate-lab-try-b.actual
