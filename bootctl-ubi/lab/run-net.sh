@@ -73,6 +73,8 @@ if [ "${1-}" = health ]; then
     for slot in a b; do
         result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
+        result="LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         for copy in 0 1; do
             result="LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated ECC check for $slot copy $copy" >&2; exit 1; }

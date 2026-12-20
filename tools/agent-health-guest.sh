@@ -21,12 +21,23 @@ if tr -s '[:space:]' '\n' </proc/cmdline | grep -Fxq lab.groups=health; then
 fi
 trap 'echo LAB-FAIL; poweroff -f' EXIT
 if [ "$ubi" = 1 ]; then
-    if /observe --cannoli-read-only /run/absent-seed >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
-    [ ! -s /tmp/board-port ]
-    grep -Fq 'usage: opendot-boot-observe' /tmp/board-refusal
-    if /observe-cannoli --cannoli-read-only /run/absent-seed >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
-    [ ! -s /tmp/board-port ]
-    grep -Fq 'Unclear("/proc/device-tree/compatible")' /tmp/board-refusal
+    for observer in /observe /observe-cannoli; do
+        if "$observer" /run/absent-seed --listen-loopback 26174 >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
+        [ ! -s /tmp/board-port ]
+        grep -Fq 'usage: opendot-boot-observe' /tmp/board-refusal
+        for mode in bounded continuous; do
+            set -- --cannoli-read-only /run/absent-seed
+            if [ "$mode" = continuous ]; then set -- "$@" --listen-loopback 26174; fi
+            if "$observer" "$@" >/tmp/board-port 2>/tmp/board-refusal; then exit 1; fi
+            [ ! -s /tmp/board-port ]
+            if [ "$observer" = /observe ]; then
+                grep -Fq 'usage: opendot-boot-observe' /tmp/board-refusal
+            else
+                grep -Fq 'Unclear("/proc/device-tree/compatible")' /tmp/board-refusal
+            fi
+        done
+    done
+    set --
     echo "LAB Cannoli observer refused QEMU before listening"
 fi
 /bin/busybox ifconfig lo up

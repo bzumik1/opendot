@@ -177,6 +177,19 @@ async def exercise(home, check, config):
         check(delivered == len(invalid_answers), "all malformed replies reached the client")
         controller = await start_controller()
         await refresh("committed", "committed", 8)
+        port = listener.sockets[0].getsockname()[1]
+        listener.close()
+        await listener.wait_closed()
+        before = len(device.nonces)
+        await hass.services.async_call("homeassistant", "update_entity", {"entity_id": entity}, blocking=True)
+        state = hass.states.get(entity)
+        check(state.state == "unavailable" and not set(sample).intersection(state.attributes)
+              and not set(sample["build"]).intersection(state.attributes),
+              "a stopped observer clears all boot attributes while the adapter stays online")
+        check(controller.returncode is None and len(device.nonces) == before,
+              "an absent observer leaves the adapter running without a sample")
+        listener = await asyncio.start_server(device.serve, "localhost", port, family=socket.AF_INET)
+        await refresh("foreign", "unavailable")
         before = len(device.nonces)
         device.mode = "undecided"
         async with asyncio.timeout(75):

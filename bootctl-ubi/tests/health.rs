@@ -172,7 +172,26 @@ fn interrupt(link: &mut health::Watched) {
     );
 }
 
-fn start_observer(samples: u8, cannoli: bool) -> (std::process::Child, String, String) {
+type Observer = (std::process::Child, String, String);
+
+const SERVICE_PORT: &str = "26174";
+
+fn start_observer(samples: u8, cannoli: bool) -> Observer {
+    let count = samples.to_string();
+    if samples > 1 {
+        launch_observer(cannoli, &["--samples", &count])
+    } else {
+        launch_observer(cannoli, &[])
+    }
+}
+
+fn start_service() -> Observer {
+    let service = launch_observer(true, &["--listen-loopback", SERVICE_PORT]);
+    assert_eq!(service.2, SERVICE_PORT);
+    service
+}
+
+fn launch_observer(cannoli: bool, options: &[&str]) -> Observer {
     use bootctl::identity::hex;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -194,10 +213,7 @@ fn start_observer(samples: u8, cannoli: bool) -> (std::process::Child, String, S
     } else {
         Command::new("/observe")
     };
-    command.arg(path);
-    if samples > 1 {
-        command.arg("--samples").arg(samples.to_string());
-    }
+    command.arg(path).args(options);
     let mut server = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut port = String::new();
     BufReader::new(server.stdout.take().unwrap())
@@ -216,13 +232,76 @@ fn query_boot(cannoli: bool) -> (std::process::ExitStatus, std::process::Output)
 }
 
 fn ask_observer(
-    (mut server, device, port): (std::process::Child, String, String),
+    (mut server, device, port): Observer,
 ) -> (std::process::ExitStatus, std::process::Output) {
-    let output = std::process::Command::new("/controller")
-        .args(["observe-boot", &device, &port])
-        .output()
-        .unwrap();
+    let output = probe_observer(&device, &port);
     (server.wait().unwrap(), output)
+}
+
+fn probe_observer(device: &str, port: &str) -> std::process::Output {
+    std::process::Command::new("/controller")
+        .args(["observe-boot", device, port])
+        .output()
+        .unwrap()
+}
+
+fn check_service(service: &mut Observer, running: &bootctl::RunningSystem) {
+    let output = probe_observer(&service.1, &service.2);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    check_sample(&json, running, "other-slot", "2");
+    assert_eq!(service.0.try_wait().unwrap(), None);
+    assert_flash_changes(0);
+}
+
+fn disturb_service(port: u16, query: &[u8], disconnect: bool) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::time::Duration;
+
+    let limit = Duration::from_secs(8);
+    let mut socket =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit).unwrap();
+    socket.set_read_timeout(Some(limit)).unwrap();
+    socket.set_write_timeout(Some(limit)).unwrap();
+    socket.write_all(query).unwrap();
+    if disconnect {
+        return;
+    }
+    match socket.read(&mut [0]) {
+        Ok(count) => assert_eq!(count, 0),
+        Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionReset),
+    }
+}
+
+fn wait_for_refusal((mut server, _, _): Observer) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            server.kill().unwrap();
+            server.wait().unwrap();
+            panic!("the observer kept serving after a storage refusal");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+}
+
+fn stop_service((mut server, _, _): Observer) {
+    use std::os::unix::process::ExitStatusExt;
+
+    assert_eq!(server.try_wait().unwrap(), None);
+    server.kill().unwrap();
+    assert_eq!(server.wait().unwrap().signal(), Some(libc::SIGKILL));
 }
 
 fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str) {
@@ -333,13 +412,6 @@ fn ha_bridge() -> bool {
             .any(|arg| arg == "lab.ha=1")
     );
     bridge
-}
-
-fn relay_cannoli(slot: bootctl::Slot, step: u64, observer: (std::process::Child, String, String)) {
-    let (mut child, _, port) = observer;
-    relay_sample(port.parse().unwrap(), slot, step);
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(if step == 4 { 1 } else { 0 }));
 }
 
 fn attach_read_only() {
@@ -463,43 +535,63 @@ fn read_only_observer() {
     assert_flash_changes(0);
     let bridge = ha_bridge();
     let slot = running.boot().slot;
-    let pending = start_observer(if bridge { 4 } else { 1 }, true);
+    let mut pending = start_service();
+    let port = pending.2.parse().unwrap();
+    disturb_service(port, b"ODREAD2", true);
+    check_service(&mut pending, &running);
+    let mut wrong = [0; 40];
+    wrong[..8].copy_from_slice(b"ODBOOT2\n");
+    disturb_service(port, &wrong, false);
+    check_service(&mut pending, &running);
     if bridge {
-        let port = pending.2.parse().unwrap();
         relay_sample(port, slot, 3);
         if slot == bootctl::Slot::A {
             relay_sample(port, slot, 3);
         }
-        assert_flash_changes(0);
     }
+    assert!(raw_copies() == [initial.clone(), initial.clone()]);
+    assert_flash_changes(0);
     nand::detach();
     nand::ctl("reg ubi0 2027 0");
     nand::attach();
     nand::settle();
     nand::ctl("logreset");
     if bridge {
-        relay_cannoli(slot, 4, pending);
+        relay_sample(port, slot, 4);
     } else {
-        let (status, output) = ask_observer(pending);
-        assert_eq!(status.code(), Some(1));
+        let output = probe_observer(&pending.1, &pending.2);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("UnexpectedEof"));
     }
+    wait_for_refusal(pending);
     assert_flash_changes(0);
     nand::detach();
+    attach_read_only();
+    let mut restarted = start_service();
+    check_service(&mut restarted, &running);
     if bridge {
-        attach_read_only();
-        relay_cannoli(slot, 5, start_observer(1, true));
-        assert!(raw_copies() == [initial.clone(), initial]);
-        assert_flash_changes(0);
-        nand::detach();
-        nand::ctl("reg ubi0 2027 0");
+        relay_sample(port, slot, 5);
     }
+    disturb_service(port, b"ODREAD2", true);
+    for _ in (1 + usize::from(bridge))..16 {
+        check_service(&mut restarted, &running);
+    }
+    let limited = probe_observer(&restarted.1, &restarted.2);
+    assert_eq!(limited.status.code(), Some(1));
+    assert!(limited.stdout.is_empty());
+    stop_service(restarted);
+    assert!(raw_copies() == [initial.clone(), initial]);
+    assert_flash_changes(0);
+    nand::detach();
+    nand::ctl("reg ubi0 2027 0");
     fs::remove_file(fixture).unwrap();
     println!(
         "\nLAB controller cannoli slot={} writable=refused signed=yes changed=refused writes=0",
         running.boot().slot
+    );
+    println!(
+        "LAB controller persistent slot={slot} short=tolerated header=tolerated writable=refused restarted={SERVICE_PORT} limit=16 writes=0"
     );
 }
 
