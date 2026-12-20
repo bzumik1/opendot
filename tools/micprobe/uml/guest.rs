@@ -430,6 +430,52 @@ fn follows_level(bus: &Bus, report: &mut Report) {
     );
 }
 
+fn unverified_gate(bus: &Bus, report: &mut Report) {
+    use micprobe::{
+        frame::{Layout, Sku, UL9_CHANNELS, UL9_RATE},
+        hardware::HardwareSwitch,
+        mute::{Evidence, Policy},
+        split::Pipeline,
+    };
+    bus.reset();
+    let before = bus.stats();
+    let mut switch = HardwareSwitch::new(bus.event.as_ref(), &bus.dev).unwrap();
+    let mut revoked = 0;
+    let mut silent = true;
+    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+        let mut pipeline = Pipeline::new(
+            &Layout::ul9(sku),
+            Policy::live(UL9_RATE, Evidence::NONE),
+            true,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            switch.poll_into(&mut pipeline, || revoked += 1).unwrap();
+            let out = pipeline.process(&vec![vec![1 << 29; 960]; UL9_CHANNELS]);
+            silent &= !pipeline.gate().is_open()
+                && out
+                    .voice_mics
+                    .iter()
+                    .chain(&out.wideband)
+                    .all(|ch| !ch.is_empty() && ch.iter().all(|v| *v == 0.0));
+            pause(10);
+        }
+    }
+    let after = bus.stats();
+    report.check(
+        &bus.name("unverified-gate"),
+        revoked == 6
+            && silent
+            && switch.opens() == 1
+            && after.since(&before, "diag_mute_reads") == 6
+            && after.writes(&before) == 0,
+        format!(
+            "revoked={revoked} silent={silent} {}",
+            after.origins(&before)
+        ),
+    );
+}
+
 fn steady_and_announced(bus: &Bus, report: &mut Report) {
     bus.reset();
     let before = bus.stats();
@@ -1166,6 +1212,7 @@ fn run(report: &mut Report) {
             quiet_reads,
             follows_level,
             steady_and_announced,
+            unverified_gate,
             held_window,
             held_reader,
             edge_in_window,

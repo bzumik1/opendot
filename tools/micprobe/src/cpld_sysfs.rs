@@ -85,8 +85,15 @@ impl crate::cpld::CpldSensor<SysfsOpener> {
     }
 
     pub fn check_during<T>(&mut self, poll: impl FnOnce() -> T) -> (T, DriverHealth) {
+        self.check_guarded(|_| poll())
+    }
+
+    pub(crate) fn check_guarded<T>(
+        &mut self,
+        poll: impl FnOnce(DriverHealth) -> T,
+    ) -> (T, DriverHealth) {
         let before = self.health();
-        let value = poll();
+        let value = poll(before);
         (value, before.combine(self.health()))
     }
 

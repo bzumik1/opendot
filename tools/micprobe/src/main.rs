@@ -341,13 +341,9 @@ fn mute_events(_: &Args) -> Result<(), Failure> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn mute_direct(args: &Args) -> Result<(), Failure> {
-    use micprobe::cpld::CpldSensor;
-    use micprobe::cpld_sysfs::{DriverHealth, EventNode, SysfsOpener, is_sysfs, still_bound};
-    use micprobe::evdev::{BoundPairOpener, EvdevPairOpener, Syscalls, linux::Kernel};
+    use micprobe::cpld_sysfs::DriverHealth;
+    use micprobe::hardware::{HardwareSwitch, Observation};
     use micprobe::mute_compare::{Comparator, Tally};
-    use micprobe::mute_events::MuteEvents;
-    use std::cell::RefCell;
-    use std::os::unix::fs::MetadataExt;
 
     let input = args
         .input
@@ -357,30 +353,11 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
         .cpld
         .as_ref()
         .ok_or("--source direct needs an explicit --cpld /sys/bus/i2c/devices/N-0008")?;
-    let node = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?;
-    let opener = SysfsOpener {
-        sys: "/sys".into(),
-        device: cpld.into(),
-        input: EventNode::from_rdev(node.rdev()),
-        is_sysfs,
-    };
-    let known = RefCell::new(None);
-    let mut events = MuteEvents::new(
-        BoundPairOpener {
-            pair: EvdevPairOpener {
-                sys: Kernel,
-                path: input.into(),
-            },
-            input: opener.input,
-            bound: || still_bound(&mut opener.clone(), known.borrow().as_ref()),
-        },
-        Polarity::Unverified,
-    );
-    let mut sensor = CpldSensor::new(opener.clone());
+    let mut sensor =
+        HardwareSwitch::new(input.as_ref(), cpld.as_ref()).map_err(|e| format!("{input}: {e}"))?;
     let mut comparator = Comparator::new();
     let mut tally = Tally::default();
     let mut health_failures = 0u32;
-    let mut guard = micprobe::checked_switch::SwitchGuard::default();
     println!(
         "input={input} cpld={cpld} source=direct state=cpld-register polarity=unverified gate=not-fed"
     );
@@ -389,9 +366,14 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
         }
         let identified = sensor.identity().is_some();
-        let direct = sensor.read(|| Kernel.monotonic_ns());
+        let Observation {
+            direct,
+            poll,
+            health,
+            now_ns: now,
+            checked,
+        } = sensor.diagnostic().map_err(|_| Failure::Diagnostic)?;
         if !identified && let Some(i) = sensor.identity() {
-            known.replace(Some(i.clone()));
             println!(
                 "identity path={} model={} active_low={}",
                 i.path,
@@ -399,20 +381,11 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
                 i.active_low
             );
         }
-        let mut clock = Some(direct.map_or(0, |r| r.end_ns));
-        let mut tick = || {
-            clock =
-                clock.and_then(|previous| Kernel.monotonic_ns().ok().filter(|t| *t >= previous));
-            clock
-        };
-        let (poll, health) = sensor.check_during(|| events.poll(|| tick().unwrap_or(0)));
-        let now = tick().ok_or(Failure::Diagnostic)?;
         let busy = health == DriverHealth::Busy && direct == Err(micprobe::cpld::Fault::Busy);
         if health != DriverHealth::Clear && !busy {
             health_failures += 1;
         }
         let active_low = sensor.identity().is_some_and(|i| i.active_low);
-        let checked = guard.check(direct, active_low, &poll, health, now);
         let found = comparator.observe(direct.ok(), active_low, &poll, now);
         for e in &poll.edges {
             println!("edge sample={n} raw={} at_ns={}", u8::from(e.raw), e.at_ns);

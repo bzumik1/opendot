@@ -85,6 +85,7 @@ build_userspace() {
 	RUSTFLAGS="-C target-feature=+crt-static" cargo build -q --locked --release -j1 \
 		--manifest-path "$here/../Cargo.toml" --target "$target" --target-dir "$work/cargo"
 	rustc --edition 2024 -O -D warnings -C target-feature=+crt-static --target "$target" \
+		-C panic=abort --extern "micprobe=$work/cargo/$target/release/libmicprobe.rlib" \
 		-o "$work/init" "$here/guest.rs"
 	"$build/scripts/dtc/dtc" -q -O dtb -o "$work/board.dtb" "$here/board.dts"
 	cat > "$work/initramfs.list" <<-LIST

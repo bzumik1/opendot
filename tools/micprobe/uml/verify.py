@@ -17,8 +17,8 @@ def reference():
     tests = set(names)
     per_model = {name.split("[")[0] for name in tests - COMMON}
     paired = {f"{name}[{model}]" for model in MODELS for name in per_model}
-    require(len(names) == len(tests) == 110 and tests == paired | COMMON,
-            "expected 54 distinct checks per CPLD and two common checks")
+    require(len(names) == len(tests) == 112 and tests == paired | COMMON,
+            "expected 55 distinct checks per CPLD and two common checks")
     return tests
 
 

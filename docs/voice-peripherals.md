@@ -162,7 +162,7 @@ Nothing plays through it yet. `output measure` sends a full-scale square wave th
 
 - `--voice` accepts `synthetic` and, with the feature, `simulated-ul9...`. Every other name is refused in both builds, `simulated-ul9:live` included.
 - `voice-input` accepts only micprobe's synthetic profile. The live and the simulated profile are refused, with and without evidence, and its switch type is sealed.
-- micprobe opens its live profile only with an unbroken chain of `HardwareReading`s. Only micprobe's own unit tests can make one; a test crate, the agent or `voice-input` cannot, and a simulated confirmation is another call with another type ([mic.md](mic.md)). The agent makes no confirmation of either kind.
+- micprobe opens its live profile only with an unbroken chain of `HardwareReading`s. The Linux switch reader can supply only unknown hardware confirmation until polarity and timing are established. Simulated confirmation uses a separate call ([mic.md](mic.md)). The agent makes no confirmation of either kind.
 
 ### A lost short press
 

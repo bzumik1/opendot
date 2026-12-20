@@ -31,6 +31,10 @@ pub struct SwitchGuard {
 }
 
 impl SwitchGuard {
+    pub(crate) fn invalidate(&mut self) {
+        self.failed = true;
+    }
+
     pub fn check(
         &mut self,
         direct: Result<DirectRead, Fault>,

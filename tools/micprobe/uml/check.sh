@@ -11,7 +11,10 @@ die() { echo "check.sh: $*" >&2; exit 1; }
 
 shellcheck -S warning "$here/run.sh" "$here/check.sh"
 rustfmt --edition 2024 --check "$here/guest.rs"
-rustc --edition 2024 --emit=metadata -D warnings -o "$tmp/guest.rmeta" "$here/guest.rs"
+rustc --edition 2024 --crate-name micprobe --crate-type lib --emit=metadata -D warnings \
+	-o "$tmp/libmicprobe.rmeta" "$here/../src/lib.rs"
+rustc --edition 2024 --emit=metadata -D warnings --extern "micprobe=$tmp/libmicprobe.rmeta" \
+	-o "$tmp/guest.rmeta" "$here/guest.rs"
 
 mkdir -p "$tmp/$(dirname "$driver")"
 cp "$repo/buildroot/board/cannoli/echo64/patches/mt8519-612/$driver" "$tmp/$driver"
