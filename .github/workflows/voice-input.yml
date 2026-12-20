@@ -1,5 +1,6 @@
 name: voice-input
 on:
+  workflow_dispatch:
   push:
     paths:
       - "voice-input/**"
@@ -16,6 +17,8 @@ on:
       - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "tools/player-loop/**"
+      - "bootctl-ubi/lab/**"
+      - "buildroot/patches/linux/linux.hash"
       - "tools/loopback-pcm.rs"
       - "Cargo.*"
       - ".cargo/config.toml"
@@ -36,6 +39,8 @@ on:
       - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "tools/player-loop/**"
+      - "bootctl-ubi/lab/**"
+      - "buildroot/patches/linux/linux.hash"
       - "tools/loopback-pcm.rs"
       - "Cargo.*"
       - ".cargo/config.toml"
@@ -147,3 +152,37 @@ jobs:
             exit 1
           fi
           grep -F 'UL9 requires a physical mute source' guard.log
+  aloop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare ARM64 ALSA and the generated phrases
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends jq flite sox
+          rustup target add aarch64-unknown-linux-musl
+          sh tools/player-loop/ci/root.sh
+          tools/wake-word-models.sh target/aloop-ci
+          cd target/aloop-ci
+          for clip in word command; do
+            phrase="okay nabu"
+            if [ "$clip" = command ]; then phrase="lights on"; fi
+            flite -voice slt -t "$phrase" -o "$clip.wav"
+            sox -R "$clip.wav" -r 16000 -c 1 -b 16 -t raw "$clip.pcm" gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          done
+      - name: Build the isolated Linux guest with snd-aloop
+        run: |
+          docker build --iidfile target/aloop-ci/tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          ALOOP_IMAGE=$(cat target/aloop-ci/tools.id)
+          export ALOOP_IMAGE
+          echo "ALOOP_IMAGE=$ALOOP_IMAGE" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+          sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
+          ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
+      - name: Check UL9 capture, mute, wake and encrypted streaming
+        run: |
+          sh tools/player-loop/ci/build.sh
+          sh tools/player-loop/ci/run.sh

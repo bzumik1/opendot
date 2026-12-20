@@ -1,0 +1,12 @@
+voice_input::tests::encrypted_ul9_timed_mute
+voice_input::tests::encrypted_ul9_timed_gate
+encrypted_loop::ul9::timed_gate
+encrypted_loop::ul9::delayed_capture
+encrypted_loop::ul9::missed_period
+encrypted_loop::ul9::capture_overrun
+encrypted_loop::ul9::six_channel_order
+voice_input::tests::encrypted_ul9_overrun
+voice_input::tests::encrypted_ul9_missed_period
+voice_input::tests::encrypted_ul9_periods
+voice_input::tests::encrypted_ul9_delayed_mute
+voice_input::tests::encrypted_ul9_timed_wake

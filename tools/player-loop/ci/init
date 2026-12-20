@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/usr/bin
+trap 'echo ALOOP-FAIL; busybox poweroff -f' EXIT
+for fs in devtmpfs:/dev proc:/proc sysfs:/sys tmpfs:/tmp; do
+    busybox mount -t "${fs%:*}" none "${fs#*:}"
+done
+exec >/dev/console 2>&1
+busybox ifconfig lo up
+export OPENDOT_WAKE_WORD_MODEL=/okay_nabu.tflite
+export OPENDOT_WAKE_WORD_SPEECH=/word.pcm
+export OPENDOT_WAKE_WORD_COMMAND=/command.pcm
+while read -r test; do
+    status=0
+    /test-agent --exact "$test" --ignored --nocapture --test-threads=1 </dev/null >/tmp/report 2>/tmp/errors || status=$?
+    busybox cat /tmp/report /tmp/errors
+    [ "$status" = 0 ]
+    busybox grep -q '^test result: ok\. 1 passed; 0 failed;' /tmp/report
+    for sub in pcm0p pcm1c; do
+        [ "$(busybox cat /proc/asound/card0/$sub/sub0/status)" = closed ]
+    done
+    echo "ALOOP-CLOSED $test"
+done </cases
+echo ALOOP-PASS
+trap - EXIT
+busybox poweroff -f

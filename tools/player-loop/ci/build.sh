@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+work=$PWD/target/aloop-ci
+root=$work/sysroot
+export CARGO_TARGET_DIR="$work/cargo"
+export RUSTFLAGS="--cfg opendot_aloop -Ctarget-feature=-crt-static -Lnative=$root/usr/lib -Clink-arg=$root/usr/lib/Scrt1.o -Clink-arg=$root/usr/lib/crti.o -Clink-arg=$root/usr/lib/crtn.o -Clink-arg=--sysroot=$root -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
+cargo test --locked --target aarch64-unknown-linux-musl --release --no-run \
+    -p opendot-agent --bin opendot-agent --features announce,simulated-voice-input --message-format=json-render-diagnostics >"$work/build.json"
+bin=$(jq -ser 'map(select(.target.name=="opendot-agent" and .profile.test and .executable)) | if length==1 then .[0].executable else error("missing or duplicate test binary") end' "$work/build.json")
+cp "$bin" "$work/test-agent"

@@ -381,6 +381,14 @@ For the comparison, take only consecutive whole periods whose end time plus unce
 
 In a negative control the switch reported after 450 ms while the policy still assumed 250 ms. The reader waited after 21 more periods instead of eleven. The queue extended to sample count 13598 against a safe prefix of 12480. Even the 25 transmitted frames alone contained 12800 samples. This demonstrates that exceeding the assumed latency can expose audio. No physical latency bound has been measured.
 
+### ARM64 capture in CI
+
+The [voice-input workflow](../.github/workflows/voice-input.yml) runs the [twelve capture cases](../tools/player-loop/ci/cases) in a single disposable ARM64 QEMU guest. The job also supports manual dispatch. The host builds the test binary with the Rust musl target and links it against ARM64 Alpine libraries. The Alpine image is pinned by digest. Package revisions come from the signed Alpine 3.22 repositories and can change. The guest uses generated clips, a pinned model, virtual ALSA and loopback networking only.
+
+Linux 6.12.120 runs at 250 Hz. The job checks the stock driver hash and mounts a separate copy with the [diagnostic drain fix](player-loop.md#a-separate-linux-loopback-defect) over the source file for this build only. An initial run with the stock driver failed the trailing silence assertion in `six_channel_order`. The shipped kernel and source tree are unchanged.
+
+Each exact test must run once and leave both ALSA substreams closed. The host checks the ordered results, final marker and power down, then tries nine altered reports. A timeout or any unexpected failure stops the job. Inspect the serial output for the failing test. The guest does not test the physical mute switch, the board clock, the production root filesystem or Home Assistant Core.
+
 ### Replay in the disposable guest
 
 Follow the [player lab](player-loop.md) for the isolated ARM64 guest and the Buildroot host and sysroot. Include the stock ALSA configuration, libasound, aplay and BusyBox. Use the diagnostic kernel with no passthrough devices, `-nic none`, only loopback up and exactly one of each kernel argument `opendot.player_loop=1` and `opendot.ul9_loop=1`. Build from the repository root.

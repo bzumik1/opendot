@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+image=alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+work=$PWD/target/aloop-ci
+mkdir -p "$work"
+docker pull --platform=linux/arm64 "$image"
+id=$(docker create --platform=linux/arm64 --network=none "$image")
+trap 'docker rm "$id" >/dev/null' EXIT
+docker cp "$id:/etc/apk/keys" "$work/keys"
+docker run --rm --platform=linux/amd64 --cap-drop ALL --security-opt=no-new-privileges -v "$work:/w" "$image" sh -ec '
+    apk --arch aarch64 --root /w/sysroot --initdb --no-cache --no-scripts --no-chown \
+        --keys-dir /w/keys --repositories-file /etc/apk/repositories add alsa-utils alsa-lib-dev busybox musl-dev libgcc
+    ln -s libgcc_s.so.1 /w/sysroot/usr/lib/libgcc_s.so
+'

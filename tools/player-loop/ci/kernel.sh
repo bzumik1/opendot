@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+out=$PWD/target/aloop-ci
+mkdir -p "$out/kernel"
+cp "${ALOOP_TREE:?}/sound/drivers/aloop.c" "$out/aloop.c"
+echo "75188dc9df915c21f0ccfb9a2e583d9a554874eee3a7154de837a49ae2e2cfe3  $out/aloop.c" | sha256sum -c
+patch -F0 "$out/aloop.c" <tools/player-loop/aloop-drain-offset.patch
+docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
+    -u 0 -v "${ALOOP_TREE:?}:/linux:ro" -v "$out/kernel:/out" \
+    -v "$out/aloop.c:/linux/sound/drivers/aloop.c:ro" -v "$PWD/bootctl-ubi/lab:/lab:ro" "${ALOOP_IMAGE:?}" sh -euc '
+    export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=lab KBUILD_BUILD_HOST=lab KBUILD_BUILD_VERSION=1
+    make -s -C /linux O=/out allnoconfig
+    grep -vE "^CONFIG_(MTD|LOCALVERSION)" /lab/kernel.config >> /out/.config
+    cat /lab/kernel-net.config >> /out/.config
+    for name in SOUND SND SND_DRIVERS SND_ALOOP SND_PROC_FS SND_PCM HZ_250; do
+        echo "CONFIG_$name=y" >> /out/.config
+    done
+    make -s -C /linux O=/out olddefconfig
+    for name in SND_ALOOP SND_PROC_FS SND_PCM HZ_250 INET; do
+        grep -x "CONFIG_$name=y" /out/.config
+    done
+    make -s -C /linux O=/out -j2 Image
+'
