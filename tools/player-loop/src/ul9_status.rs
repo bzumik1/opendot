@@ -1,7 +1,7 @@
-use super::PERIOD;
+use super::pcm_error;
 use libc::timespec;
 use std::ffi::{c_int, c_ulong, c_void};
-use voice_input::pointer::{Observation, Tracker};
+use voice_input::{capture::Fault, pointer::Observation};
 
 const RUNNING: c_int = 3;
 const XRUN: c_int = 4;
@@ -64,10 +64,6 @@ pub(super) fn nanos(value: timespec) -> Result<u64, i32> {
 
 pub(super) struct Monitor {
     raw: *mut c_void,
-    tracker: Tracker,
-    pub(super) count: u64,
-    pub(super) peak: u64,
-    max_error: u64,
 }
 
 impl Drop for Monitor {
@@ -78,26 +74,12 @@ impl Drop for Monitor {
 
 impl Monitor {
     pub(super) fn new() -> Self {
-        let tracker = Tracker::new(PERIOD as u64, 4 * PERIOD as u64).unwrap();
         let mut raw = std::ptr::null_mut();
         assert_eq!(unsafe { snd_pcm_status_malloc(&raw mut raw) }, 0);
-        Self {
-            raw,
-            tracker,
-            count: 0,
-            peak: 0,
-            max_error: 0,
-        }
+        Self { raw }
     }
 
-    pub(super) fn report(&self) {
-        println!(
-            "UL9 clock checked={} peak_avail={} max_abs_ns={}",
-            self.count, self.peak, self.max_error
-        );
-    }
-
-    pub(super) fn check(&mut self, pcm: *mut c_void) -> Result<voice_input::Captured, i32> {
+    pub(super) fn status(&mut self, pcm: *mut c_void) -> Result<Observation, Fault> {
         let mut query = timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -107,34 +89,26 @@ impl Monitor {
         let obs = unsafe {
             let rc = snd_pcm_status(pcm, self.raw);
             if rc < 0 {
-                return Err(rc);
+                return Err(pcm_error(rc));
             }
             if libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut query) != 0 {
-                return Err(-libc::EIO);
+                return Err(Fault::Errno(-libc::EIO));
             }
             match snd_pcm_status_get_state(self.raw) {
                 RUNNING => {}
-                XRUN => return Err(-libc::EPIPE),
-                _ => return Err(-libc::EIO),
+                XRUN => return Err(Fault::Xrun),
+                _ => return Err(Fault::State),
             }
             snd_pcm_status_get_htstamp(self.raw, &raw mut status);
             snd_pcm_status_get_trigger_htstamp(self.raw, &raw mut trigger);
             Observation {
-                trigger_ns: nanos(trigger)?,
-                status_ns: nanos(status)?,
-                queried_ns: nanos(query)?,
+                trigger_ns: nanos(trigger).map_err(Fault::Errno)?,
+                status_ns: nanos(status).map_err(Fault::Errno)?,
+                queried_ns: nanos(query).map_err(Fault::Errno)?,
                 avail: snd_pcm_status_get_avail(self.raw) as u64,
                 avail_max: snd_pcm_status_get_avail_max(self.raw) as u64,
             }
         };
-        let avail = obs.avail;
-        let timing = self.tracker.observe_period(obs).map_err(|why| {
-            eprintln!("UL9 clock refused after {} periods: {why:?}", self.count);
-            -libc::ESTALE
-        })?;
-        self.peak = self.peak.max(avail);
-        self.max_error = self.max_error.max(timing.residual_ns.unsigned_abs());
-        self.count += 1;
-        Ok(timing.end)
+        Ok(obs)
     }
 }

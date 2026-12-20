@@ -7,6 +7,7 @@ The crate `voice-input/` connects micprobe's `Pipeline` for the UL9 layout (6 ch
 | Part | Where | In the default agent |
 |---|---|---|
 | Adapter: `Input` (capture side), `Tap` and `Session` (voice side) | `voice-input/src/input.rs`, `tap.rs` | no |
+| Whole-period PCM reader and timestamp checks | `voice-input/src/capture.rs`, `pointer.rs` | no |
 | Bounded adapter for one interleaved `S32_LE` period, `Input::period` | `voice-input/src/period.rs` | no |
 | Deterministic frames and simulated evdev switch, feature `simulation` | `voice-input/src/simulation.rs` | no |
 | `--voice simulated-ul9`, feature `simulated-voice-input`; its capture feeds every generated period through `Input::period_with` | `agent/src/voice_input.rs` | no |
@@ -122,7 +123,7 @@ A second test (`a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for
 - after the client's `run-end` the voice is idle; a `start` is refused as `the mute state is unknown` after the run ended and at every step until the gate opens, which takes at least 250 ms of audio; the mute state turns off only when the input is open;
 - the next run of 12 frames, started after the gate opened, delivers 12 whole frames and the end marker, all at the noise level, none from the dropped queue.
 
-The test paces the client's reads against the voice's real clock (a frame every 32 ms, one second of lag allowed), and the tap holds one second of audio, so the amounts of stepped audio in it are chosen to stay under both. Under heavy load that pacing can fail the test, not pass it falsely. With the bad period's mute change removed from the capture the test fails, and with the tap's drop of its queue removed it fails. Removing the capture's call to `captured()` does not make it fail, because the mute change aborts the run first. The ignored wake word test is unchanged. The test does not use the console, a build option or any other path to inject a period.
+The test paces the client's reads against the voice's real clock (a frame every 32 ms, one second of lag allowed), and the tap holds one second of audio, so the amounts of stepped audio in it are chosen to stay under both. Under heavy load that pacing can fail the test, not pass it falsely. With the bad period's mute change removed from the capture the test fails, and with the tap's drop of its queue removed it fails. Removing the capture's call to `captured()` does not make it fail, because the mute change aborts the run first. The test does not use the console, a build option or any other path to inject a period.
 
 What this does **not** show, and what is a hardware gap:
 
@@ -283,15 +284,27 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent sim
 tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent simulated-ul9
 ```
 
+## Reading one UL9 period
+
+`voice_input::capture::Reader` owns one configured PCM backend and its pointer history. The caller supplies the negotiated period and buffer sizes in frames. A period must fit in the buffer and contain 1 to 4800 frames. Each destination must have exactly 24 bytes per frame. The adapter checks these sizes before waiting. The backend must enforce the six-channel interleaved S32_LE format at 96 kHz.
+
+The reader asks the backend to wait up to 80 ms, takes one running status, validates the timestamps and pointer, then makes one nonblocking read. The backend returns a frame count. Only an exact count releases a `Timing` and the filled buffer. The wait budget leaves 20 ms below the default 100 ms switch freshness limit. It does not bound scheduling delays or the duration of a backend call. The input must still check freshness separately, especially with the 50 ms profile.
+
+Any error clears the whole destination before requesting a halt. A timeout, short or oversized transfer, wrong state, overrun, invalid geometry, wrong destination size, clock failure and backend error have distinct results. The first fault persists. No subsequent call waits or reads. Halt runs at most once, including on drop. A halt failure remains available through `halt()` without replacing the original capture error. Recovery requires a new reader and fresh clock history.
+
+The agent's capture handler maps an overrun to `Input::xrun` and all other capture failures to `Input::fault`. Both clear the wake listener and invalidate the switch state. The streaming and wake listener tests above also exercise all eight fault variants. The simulated console advances its own frame count on an injected xrun. A PCM fault does not advance that simulated clock.
+
+The library reader has no device opener or ALSA link dependency. Only the guest test supplies an ALSA implementation of `CapturePcm`. The shipped agent still has no physical microphone input. The test backend checks the Loopback card and asserts its parameters in the guest. Production device identity, negotiation, mute evidence and board measurements remain open.
+
 ## Six-channel capture and encrypted voice in ARM64 QEMU
 
 The opt-in agent tests use a virtual ALSA card and generated audio. The guest has no network adapter, physical sound card or microphone. A local Rust Noise client takes the role of the Assist client. The switch is simulated throughout. `timed_gate`, `encrypted_ul9_timed_gate`, `encrypted_ul9_timed_mute` and `encrypted_ul9_timed_wake` use the guest monotonic clock and raw ALSA period timestamps. Other encrypted tests use stepped capture time. The [Home Assistant Core checks](#with-a-real-home-assistant-core) run separately.
 
-The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, waits up to 500 ms per period and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
+The test opens the nonblocking capture substream on the single verified Loopback card. It checks the kernel's installed parameters for six interleaved S32_LE channels at 96000 Hz, 1920 frames per period and 7680 frames per buffer. It starts capture explicitly, uses the library reader with an 80 ms readiness timeout and requires each read to return a whole period. A writer feeds generated data through aplay on the paired playback substream. A leading marker identifies the first payload frame. The test reassembles 1920-frame blocks across read boundaries and checks every byte against the source before delivery.
 
 Before each read the lab checks the ALSA running state and reads the monotonic trigger and status times. It compares elapsed time with the sum of frames already read and frames available, divided by 96000. This counts queued frames even when the reader falls behind. Status age, absolute timing error and the change in timing error each have a 5 ms limit. The reader clears the destination on failure and refuses subsequent reads. This check measures PCM continuity. It cannot establish when an ADC sampled the audio.
 
-The lab reader returns the time at the end of the raw period only after an exact read. At 96 kHz, subtract `(avail - period) × 31250 / 3` ns from the ALSA status time to account for newer frames still queued. Reject a result at or before the trigger. Round down to whole nanoseconds. The uncertainty is the smallest whole-nanosecond radius covering both the unrounded estimate and the trigger plus the nominal duration of all frames read so far. This measures agreement between two estimates under the same rate assumption. It gives no bound on hardware latency. The marker can split a raw period, so these times do not directly date the reassembled payload blocks.
+The library reader returns the time at the end of the raw period only after an exact read. At 96 kHz, subtract `(avail - period) × 31250 / 3` ns from the ALSA status time to account for newer frames still queued. Reject a result at or before the trigger. Round down to whole nanoseconds. The uncertainty is the smallest whole-nanosecond radius covering both the unrounded estimate and the trigger plus the nominal duration of all frames read so far. This measures agreement between two estimates under the same rate assumption. It gives no bound on hardware latency. The marker can split a raw period, so these times do not directly date the reassembled payload blocks.
 
 | Test | Evidence |
 | --- | --- |
@@ -300,17 +313,23 @@ The lab reader returns the time at the end of the raw period only after an exact
 | `encrypted_ul9_timed_gate` | Raw periods and ALSA timestamps drive the agent while a Noise client receives voice. Lost switch events must abort the run and block restart. |
 | `timed_gate` | The unaligned raw periods go straight to the input with their ALSA end times and uncertainties. A 50 ms reader delay must preserve the session. A simulated switch event loss must close it. |
 | `delayed_capture` | After a 50 ms delay the reader catches up with at least two periods queued. Six reads succeed. Relative to the first read, each end time agrees with the expected multiple of 20 ms within the sum of the two uncertainties. |
-| `missed_period` | A separate read consumes one period outside the tracker. The next two calls return ESTALE and clear the buffer. |
+| `missed_period` | A separate read consumes one period outside the tracker. The next two calls return the latched pointer clock fault and clear the buffer. |
 | `encrypted_ul9_missed_period` | After the payload, a separate read consumes one period while the voice session is streaming. The next check detects the jump. The test passes the fault to the input, verifies the client received only a matching prefix without an end marker and checks that unknown mute blocks a restart. |
 | `six_channel_order` | All 2304000 bytes of a one-second counter pattern agree, including low bits and slot order. |
-| `capture_overrun` | A 300 ms pause produces EPIPE. The failed read returns a cleared buffer. |
-| `encrypted_ul9_overrun` | The agent processes blocks during capture. A separate client receives audio and answers pings. A 160 ms pause after the payload produces EPIPE while the session is streaming. The test passes the fault to the same capture handler as the console xrun. The input closes, the run aborts without an end marker and the next start is refused with unknown mute state. All received frames match the separately decimated first channel. |
+| `capture_overrun` | A 300 ms pause produces an overrun reported as `Fault::Xrun`. The failed read returns a cleared buffer. |
+| `encrypted_ul9_overrun` | The agent processes blocks during capture. A separate client receives audio and answers pings. A 160 ms pause after the payload produces `Fault::Xrun` while the session is streaming. The test passes the fault to the same capture handler as the console xrun. The input closes, the run aborts without an end marker and the next start is refused with unknown mute state. All received frames match the separately decimated first channel. |
 | `encrypted_ul9_delayed_mute` | A simulated press is reported 250 ms late during live loopback delivery. The receiver checks the audio against a reference truncated before the press. The test accounts for every queued sample, checks refusal while muted and compares the first three frames of a fresh run against a different signal. |
 | `encrypted_ul9_periods` | A one-second capture of six distinct signals is replayed through 86 uneven periods. The client receives 31 full frames and an end marker. The 15872 samples match the first channel after the 120-sample offset. Eight samples remain short of another frame. Separate replays with a cut frame and a 4800-frame gap abort the run and discard queued audio. |
 
 Before the delayed mute case was added, three boots passed all seven tests. Both missed-period checks detected a timing step on each boot. The largest absolute timing error among accepted observations was 3791904 ns. Both PCM substreams were closed after each test. In the overrun case the agent had sent 19 or 20 frames by the last payload block and the client received 20 before the abort. An earlier test allowed the client to time out first. The current test checks the phase immediately before handling the error. The replay uses the same decimator implementation for the reference and the pipeline. The separate Python comparison above checks the filter independently.
 
 The test executable SHA-256 was `3dd22dd6b9995226cac156ab2100d0a57b0667027fd66086e822396b5f396fa7`. The [diagnostic player kernel](player-loop.md) was `c387ac529ff20a9f57f6db7d6a0414869b452e56c2bf952a462755e5fbf97cbd`. Missing and duplicate UL9 opt-ins both failed before opening capture.
+
+### Shared reader verification
+
+On 20 December 2026 the HP host ran the 17 scripted PCM tests natively and under ARM64 user-mode emulation. They include backend failures on both the first and third periods, incomplete transfers that have already filled the destination, a failed halt after an earlier error, and rejection of further reads. The host agent tests exercised the same fault types with the wake listener and with a streaming Noise client.
+
+In an isolated ARM64 guest on the diagnostic kernel above, all twelve cases in the table passed with test executable SHA-256 `f16c7b17169a5ed8993ef61d8da7d2fb4293849cc7eb30dd4efd7bd336cbdffe`. Both substreams were closed after each case. Across 3148 accepted periods the peak availability was 5760 frames and the largest absolute timing residual was 4059360 ns. The overrun and missed-period runs each delivered twenty frames to the client before aborting. The delayed switch case delivered fifteen frames and discarded 357 samples. The wake run transmitted source frames 216720 to 351888 (exclusive), covering the complete command from 240000 to 304428 (exclusive). All audio came from the generator or the synthetic clips below.
 
 ### Delayed mute during encrypted capture
 

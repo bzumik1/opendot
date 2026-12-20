@@ -10,6 +10,10 @@ use std::{
     ptr, thread,
     time::Duration,
 };
+use voice_input::{
+    capture::{self, CapturePcm, Fault},
+    pointer::Observation,
+};
 
 const PERIOD: usize = 1920;
 const FRAME: usize = 24;
@@ -44,14 +48,57 @@ unsafe extern "C" {
     fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
 }
 
-struct Reader {
+fn pcm_error(code: i32) -> Fault {
+    if code == -libc::EPIPE {
+        Fault::Xrun
+    } else {
+        Fault::Errno(code)
+    }
+}
+
+struct Backend {
     pcm: *mut c_void,
     monitor: status::Monitor,
-    failed: Option<i32>,
+}
+
+impl CapturePcm for Backend {
+    fn wait(&mut self, limit: Duration) -> Result<bool, Fault> {
+        match unsafe { snd_pcm_wait(self.pcm, limit.as_millis() as c_int) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            n if n < 0 => Err(pcm_error(n)),
+            _ => Err(Fault::State),
+        }
+    }
+
+    fn status(&mut self) -> Result<Observation, Fault> {
+        self.monitor.status(self.pcm)
+    }
+
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, Fault> {
+        let frames = bytes.len() / FRAME;
+        let rc = unsafe { snd_pcm_readi(self.pcm, bytes.as_mut_ptr().cast(), frames as c_ulong) };
+        usize::try_from(rc).map_err(|_| pcm_error(rc as i32))
+    }
+
+    fn halt(&mut self) -> Result<(), Fault> {
+        match unsafe { snd_pcm_drop(self.pcm) } {
+            0 => Ok(()),
+            rc => Err(pcm_error(rc)),
+        }
+    }
+}
+
+struct Reader {
+    pcm: *mut c_void,
+    inner: capture::Reader<Backend>,
+    count: u64,
+    max_error: u64,
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        let _ = self.inner.halt();
         if !self.pcm.is_null() {
             unsafe { snd_pcm_close(self.pcm) };
         }
@@ -79,8 +126,17 @@ impl Reader {
         );
         let reader = Self {
             pcm: handle,
-            monitor,
-            failed: None,
+            inner: capture::Reader::new(
+                Backend {
+                    pcm: handle,
+                    monitor,
+                },
+                PERIOD,
+                4 * PERIOD,
+            )
+            .unwrap(),
+            count: 0,
+            max_error: 0,
         };
         assert_eq!(unsafe { snd_pcm_type(handle) }, 0);
         assert_eq!(
@@ -103,39 +159,24 @@ impl Reader {
         reader
     }
 
-    fn period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, i32> {
-        assert_eq!(bytes.len(), BYTES);
-        bytes.fill(0);
-        if let Some(code) = self.failed {
-            return Err(code);
-        }
-        let result = self.read_period(bytes);
-        if let Err(code) = result {
-            self.failed = Some(code);
-            bytes.fill(0);
-        }
-        result
-    }
-
-    fn read_period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, i32> {
-        let ready = unsafe { snd_pcm_wait(self.pcm, 500) };
-        if ready != 1 {
-            return Err(ready);
-        }
-        let end = self.monitor.check(self.pcm)?;
-        let read = unsafe { snd_pcm_readi(self.pcm, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) };
-        if read != PERIOD as c_long {
-            return Err(read as i32);
-        }
-        Ok(end)
+    fn period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, Fault> {
+        let timing = self.inner.period(bytes)?;
+        self.count += 1;
+        self.max_error = self.max_error.max(timing.residual_ns.unsigned_abs());
+        Ok(timing.end)
     }
 
     fn close(mut self) {
+        let stopped = self.inner.halt();
         let handle = std::mem::replace(&mut self.pcm, ptr::null_mut());
-        let stopped = unsafe { snd_pcm_drop(handle) };
         let closed = unsafe { snd_pcm_close(handle) };
-        assert_eq!((stopped, closed), (0, 0));
-        self.monitor.report();
+        assert_eq!((stopped, closed), (Ok(()), 0));
+        println!(
+            "UL9 clock checked={} peak_avail={} max_abs_ns={}",
+            self.count,
+            self.inner.peak_avail(),
+            self.max_error
+        );
     }
 }
 
@@ -194,8 +235,8 @@ fn play(write: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()>
 pub(crate) fn stream(
     source: &[u8],
     interruption: Option<Interruption>,
-    mut deliver: impl FnMut(Result<&[u8], i32>),
-) -> Result<(), i32> {
+    mut deliver: impl FnMut(Result<&[u8], Fault>),
+) -> Result<(), Fault> {
     assert_eq!(source.len(), 96000 * FRAME);
     let mut buffer = vec![0; BYTES];
     let mut aligned = Vec::with_capacity(BYTES);
@@ -281,7 +322,7 @@ fn capture_overrun() {
     reader.period(&mut bytes).unwrap();
     thread::sleep(Duration::from_millis(300));
     bytes.fill(0x55);
-    assert_eq!(reader.period(&mut bytes), Err(-libc::EPIPE));
+    assert_eq!(reader.period(&mut bytes), Err(Fault::Xrun));
     assert!(bytes.iter().all(|&v| v == 0));
     reader.close();
 }
@@ -313,8 +354,8 @@ fn delayed_capture() {
             end.uncertainty_ns
         );
     }
-    assert!(reader.monitor.peak >= 2 * PERIOD as u64);
-    assert_eq!(reader.monitor.count, 6);
+    assert!(reader.inner.peak_avail() >= 2 * PERIOD as u64);
+    assert_eq!(reader.count, 6);
     reader.close();
 }
 
@@ -327,10 +368,10 @@ fn missed_period() {
     skip_period(&reader, &mut bytes);
     for _ in 0..2 {
         bytes.fill(0x55);
-        assert_eq!(reader.period(&mut bytes), Err(-libc::ESTALE));
+        assert!(matches!(reader.period(&mut bytes), Err(Fault::Clock(_))));
         assert!(bytes.iter().all(|&b| b == 0));
     }
-    assert_eq!(reader.monitor.count, 1);
+    assert_eq!(reader.count, 1);
     reader.close();
 }
 
@@ -369,7 +410,7 @@ pub(crate) fn timed_stream<T>(
             })
         });
         let result = run(&mut |bytes| reader.period(bytes).unwrap());
-        assert!(reader.monitor.peak >= 2 * PERIOD as u64);
+        assert!(reader.inner.peak_avail() >= 2 * PERIOD as u64);
         drop(stop);
         reader.close();
         writer.join().unwrap();

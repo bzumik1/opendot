@@ -1,3 +1,4 @@
+pub mod capture;
 mod input;
 mod period;
 pub mod pointer;

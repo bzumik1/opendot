@@ -25,6 +25,7 @@ use std::{
 };
 use voice_input::{
     Captured, Clock, Input, MAX_LATENCY_MS, Polarity, Reason, Session, State, Tap,
+    capture::Fault as CaptureFault,
     simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, Switch, Timebase, policy},
 };
 use wake_word::{Detector, MAX_MODEL};
@@ -372,7 +373,8 @@ impl Capture {
                 }
             }
             if xrun {
-                self.xrun();
+                self.microphones.lose_frames(LOST_FRAMES);
+                self.capture_fault(CaptureFault::Xrun);
             }
             let (period, captured, due) = self.generate();
             thread::sleep(Duration::from_nanos(due.saturating_sub((self.real)())));
@@ -392,9 +394,11 @@ impl Capture {
         }
     }
 
-    fn xrun(&mut self) {
-        self.microphones.lose_frames(LOST_FRAMES);
-        let state = self.input.xrun();
+    fn capture_fault(&mut self, fault: CaptureFault) {
+        let state = match fault {
+            CaptureFault::Xrun => self.input.xrun(),
+            _ => self.input.fault(),
+        };
         if let Some(listener) = &mut self.listener {
             listener.clear();
         }
@@ -1109,9 +1113,9 @@ mod tests {
     #[cfg(all(opendot_aloop, feature = "announce"))]
     fn interrupted_ul9(action: crate::encrypted_loop::Interruption) {
         use crate::encrypted_loop::Interruption;
-        let (code, reason) = match action {
-            Interruption::Overrun => (-libc::EPIPE, Closed::Xrun),
-            Interruption::Missed => (-libc::ESTALE, Closed::Fault),
+        let reason = match action {
+            Interruption::Overrun => Closed::Xrun,
+            Interruption::Missed => Closed::Fault,
         };
         let Built {
             voice, mut capture, ..
@@ -1136,21 +1140,19 @@ mod tests {
                 }
                 Err(error) => {
                     let before = voice.status();
-                    if error == -libc::EPIPE {
-                        capture.xrun();
-                    } else {
-                        let state = capture.input.fault();
-                        if let Some(listener) = &mut capture.listener {
-                            listener.clear();
-                        }
-                        capture.seen = capture.follow(capture.seen, state);
-                    }
-                    assert_eq!(error, code);
+                    capture.capture_fault(error);
                     assert_eq!(before.phase, "streaming");
                     assert_eq!(before.mute, Mute::Off);
                 }
             });
-        assert_eq!(result, Err(code));
+        assert!(
+            matches!(
+                (action, result),
+                (Interruption::Overrun, Err(CaptureFault::Xrun))
+                    | (Interruption::Missed, Err(CaptureFault::Clock(_)))
+            ),
+            "{action:?}: {result:?}"
+        );
         assert!(live >= 10, "only {live} frames sent during capture");
         assert_eq!(capture.input.state(), State::Closed(Reason::Gate(reason)));
         assert_eq!(voice.status().mute, Mute::Unknown);
@@ -1285,6 +1287,45 @@ mod tests {
             .collect()
     }
 
+    fn interruptions() -> impl Iterator<Item = (String, Option<CaptureFault>)> {
+        let faults = [
+            CaptureFault::Geometry,
+            CaptureFault::Buffer,
+            CaptureFault::Timeout,
+            CaptureFault::Xrun,
+            CaptureFault::State,
+            CaptureFault::Short(1),
+            CaptureFault::Clock(voice_input::pointer::Error::Step),
+            CaptureFault::Errno(-5),
+        ];
+        KINDS
+            .into_iter()
+            .map(|name| (name.to_owned(), None))
+            .chain(faults.into_iter().map(|f| (format!("{f:?}"), Some(f))))
+    }
+
+    fn interrupt(capture: &mut Capture, how: &str, fault: Option<CaptureFault>) {
+        if let Some(fault) = fault {
+            capture.capture_fault(fault);
+            let closed = if fault == CaptureFault::Xrun {
+                Closed::Xrun
+            } else {
+                Closed::Fault
+            };
+            assert_eq!(
+                capture.input.state(),
+                State::Closed(Reason::Gate(closed)),
+                "{how}"
+            );
+        } else {
+            assert_eq!(
+                malformed(capture, how),
+                State::Closed(Reason::Malformed),
+                "{how}"
+            );
+        }
+    }
+
     #[test]
     fn a_malformed_period_aborts_a_streaming_run_and_leaves_nothing_for_the_next() {
         let speech: Arc<[i16]> = (0..4000)
@@ -1296,7 +1337,7 @@ mod tests {
         while synthetic.read(&mut synthetic_frame) == Supply::Frame {
             synthetic_frames.push(synthetic_frame.to_vec());
         }
-        for how in KINDS {
+        for (how, fault) in interruptions() {
             let Built {
                 voice, mut capture, ..
             } = build(stepped(), &options(None)).unwrap();
@@ -1325,11 +1366,7 @@ mod tests {
             capture.microphones.say(Arc::clone(&speech));
             steps(&mut capture, 500 * FRAMES_PER_MS);
             assert_eq!(voice.status().phase, "streaming", "{how}");
-            assert_eq!(
-                malformed(&mut capture, how),
-                State::Closed(Reason::Malformed),
-                "{how}"
-            );
+            interrupt(&mut capture, &how, fault);
             let status = voice.status();
             assert!(matches!(status.phase, "aborting" | "draining"), "{how}");
             assert_eq!(status.run, run, "{how}");
@@ -1568,7 +1605,7 @@ mod tests {
     #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
     fn a_malformed_period_clears_the_wake_listener() {
         let model = env::var_os("OPENDOT_WAKE_WORD_MODEL").expect("OPENDOT_WAKE_WORD_MODEL");
-        for how in KINDS {
+        for (how, fault) in interruptions() {
             let Built {
                 voice, mut capture, ..
             } = build(stepped(), &options(Some(PathBuf::from(&model)))).unwrap();
@@ -1577,11 +1614,7 @@ mod tests {
             open(&mut capture);
             steps(&mut capture, 200 * FRAMES_PER_MS);
             assert!(capture.listener.as_ref().unwrap().is_listening(), "{how}");
-            assert_eq!(
-                malformed(&mut capture, how),
-                State::Closed(Reason::Malformed),
-                "{how}"
-            );
+            interrupt(&mut capture, &how, fault);
             assert!(!capture.listener.as_ref().unwrap().is_listening(), "{how}");
             assert_eq!(voice.status().mute, Mute::Unknown, "{how}");
             assert_eq!(voice.status().phase, "idle", "{how}");
