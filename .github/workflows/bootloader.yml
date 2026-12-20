@@ -83,6 +83,8 @@ jobs:
           python3 -I -c 'compile(open("tools/check-system-binding.py").read(), "check-system-binding.py", "exec")'
           python3 -I -c 'compile(open("tools/sign-with-key.py").read(), "sign-with-key.py", "exec")'
           shellcheck -x -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/sandbox-run.sh tools/test-sandbox-run.sh tools/test-sign-key.sh tools/test-linux-fit-signatures.sh tools/load-slot-sandbox.sh tools/test-load-slot.sh tools/export-handover.sh tools/replay-handover-offline.sh tools/replay-fit-offline.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh
+      - name: Model the loader update interruptions offline
+        run: python3 -I -B bootloader/u-boot/tests/test_loader_update.py
       - name: Test the source fetch against a failing server
         run: tools/test-fetch-pinned-source.sh
       - name: Test that a crashed, cut or unclear sandbox run is no result
