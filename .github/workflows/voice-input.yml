@@ -12,6 +12,10 @@ on:
       - "bootctl-ubi/src/**"
       - "bootctl-ubi/Cargo.toml"
       - "tools/ha-core-check.sh"
+      - "tools/ha-core-check.py"
+      - "tools/ha-core-stall-check.py"
+      - "tools/ha-core-loss-check.py"
+      - "tools/ha-core-loss.patch"
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
       - "tools/amp-probe/**"
@@ -154,6 +158,8 @@ jobs:
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Cancel interrupted speech in a disposable patched Home Assistant Core
+        run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent loss
       - name: Check output failure and recovery with a modified copy of the agent
         run: HA_PULL=never sh tools/test-ha-output-failure.sh
   lab:

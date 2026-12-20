@@ -323,6 +323,20 @@ After the real loss with an immediate reconnect Home Assistant carried out the c
 
 On 2026-12-20 the deadline changes passed 798 checks with Core 2026.12.2 and generated audio. All 22 mid-sentence stalls cancelled transcription and kept the connection open. Both disconnect cases reproduced the results above. In a separate encrypted loopback test with the default timers, the first client stopped answering pings but kept reading. It received 32 frames and a stop. A waiting client took over after ten seconds and completed a new three-frame run without receiving any of the earlier run. The ARM64 tests also check late pongs during streaming and handover and a source read that crosses the deadline.
 
+### Cancelling incomplete speech in a disposable Core
+
+```sh
+sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent loss
+```
+
+Only `loss` applies the [experimental Core patch](../tools/ha-core-loss.patch). It extracts the ESPHome satellite module from the pinned Core 2026.12.2 image, checks the original and patched SHA-256 values, and mounts the modified file read-only over that module in a network-isolated test container. The scratch directory is removed on exit. The stock image, other test modes and installed Home Assistant instances remain unchanged.
+
+On entity removal the patch marks the satellite inactive and cancels its pipeline before awaiting superclass cleanup. The original implementation queued a normal end of audio. The patch also prevents the removed satellite from sending pipeline events to a disconnected or replacement client. Without that check the cancelled pipeline raised `ConnectionNotEstablishedAPIError` on its final event when the agent was killed.
+
+The [loss test](../tools/ha-core-loss-check.py) uses a real encrypted agent with synthetic PCM and a test recognizer. It disconnects the stream with immediate reconnection, holds it offline for five seconds, disables the entry and kills the agent. Each case must have exactly one nonempty speech call ending with `CancelledError`, with neither a transcript nor an intent. A full command must complete before the first interruption and after each recovery. During an immediate reconnect the test queries status because a replacement subscription may already exist by the time the test sees the disconnect. It attempts a refused start during the enforced offline interval.
+
+On 2026-12-20 the stock module failed the immediate reconnect case and Core started an intent. The patched module passed 152 checks, including all four cancellations and five full commands. This is a candidate change to Core, shared by ESPHome satellites in that test container. It can discard an otherwise complete utterance if the entity disappears during recognition. It cannot retract an action already started, and the tests do not establish behavior with every speech engine or UDP satellite. The [stock Core limitations](#limits) still apply to users.
+
 ### Two fixes for the voice check
 
 `tools/ha-voice-check.py` was flaky on one CPU: "the answer that comes later finds no run" failed in 8 of 12 runs. The test and the agent each had a part in it, and they are fixed in separate commits. All numbers are from `x86_64` debug builds on one CPU; "loaded" means two more busy processes on that CPU.

@@ -9,6 +9,7 @@ synthetic) check=ha-core-check.py ;;
 announcements) check=ha-core-announce-check.py ;;
 output-failure) check=ha-core-output-failure-check.py ;;
 stall) check=ha-core-stall-check.py ;;
+loss) check=ha-core-loss-check.py ;;
 stop) check=ha-core-stop-check.py ;;
 answers) check=ha-core-answer-check.py ;;
 wake-light | wake-light:stepped | wake-light:age50 | wake-light:age50:stepped | wake-light-gap | wake-light-gap:stepped | wake-light-answer | wake-light-answer:stepped | wake-light-feedback | wake-light-feedback:stepped) check=ha-core-light-check.py ;;
@@ -27,7 +28,7 @@ wake*) most=4 ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|stall|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|https]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|stall|loss|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|https]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-media|wake-media:stepped MODEL RECORDINGS" >&2
 	exit 2
 fi
@@ -63,7 +64,23 @@ esac
 tools=$(dirname "$(realpath "$0")")
 shift
 
-if [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ] || [ "$check" = ha-core-wake-check.py ]; then
+overlay=
+if [ "$source" = loss ]; then
+	network=none
+	scratch=$(mktemp -d "$PWD/target/ha-loss.XXXXXXXX")
+	trap 'rm -rf "$scratch"' EXIT
+	trap 'exit 130' INT TERM
+	module=/usr/src/homeassistant/homeassistant/components/esphome/assist_satellite.py
+	docker run --rm --pull "${HA_PULL:-missing}" --network none --read-only --cap-drop ALL \
+	    --security-opt no-new-privileges --entrypoint cat "$image" "$module" >"$scratch/original.py"
+	(
+	    cd "$scratch"
+	    echo "0901223e5c6eba644ccc56e703c3cbe0aca2f0d6a4d27b9d59e0334653c51ff4  original.py" | sha256sum -c -
+	    patch -F0 --batch -o patched.py original.py <"$tools/ha-core-loss.patch"
+	    echo "241dc1d4a47cc1c457088dfcaedf39453ed7b61923b0ca8448d6ccc81e209f65  patched.py" | sha256sum -c -
+	)
+	overlay="type=bind,src=$scratch/patched.py,dst=$module,readonly"
+elif [ "$check" = ha-core-input-check.py ] || [ "$check" = ha-core-light-check.py ] || [ "$check" = ha-core-wake-check.py ]; then
 	network=none
 else
 	network=opendot-ha-check-$$
@@ -73,7 +90,7 @@ fi
 trap 'exit 130' INT TERM
 
 nice -n 10 docker run --rm --init --pull "${HA_PULL:-missing}" ${HA_CPUS:+--cpus "$HA_CPUS"} \
-	--network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	${overlay:+--mount "$overlay"} --network "$network" --dns 127.0.0.1 --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \

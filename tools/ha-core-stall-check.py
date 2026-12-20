@@ -170,7 +170,10 @@ class Lab:
         self.proxy.cut()
         await self.agent.wait_for(mark, "voice: client gone")
         check(self.agent.since(mark, "idle, "), f"{label}: the agent drops the run")
-        check((await self.agent.command("start")).startswith("voice: refused"), f"{label}: a start is refused")
+        if offline:
+            check((await self.agent.command("start")).startswith("voice: refused"), f"{label}: a start is refused")
+        else:
+            check(" idle, " in await self.agent.command("status"), f"{label}: idle during immediate reconnect")
         await asyncio.sleep(offline)
         self.proxy.accepting = True
         await self.agent.wait_for(mark, "client subscribed", 90)

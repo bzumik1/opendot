@@ -1,0 +1,21 @@
+--- a/homeassistant/components/esphome/assist_satellite.py
++++ b/homeassistant/components/esphome/assist_satellite.py
+@@ -388,8 +388,7 @@
+     async def async_will_remove_from_hass(self) -> None:
+         """Run when entity will be removed from hass."""
+-        await super().async_will_remove_from_hass()
+-
+         self._is_running = False
+-        self._stop_pipeline()
++        self._abort_pipeline()
++        await super().async_will_remove_from_hass()
+
+     @override
+@@ -494,5 +493,6 @@
+                 self._entry_data.async_set_assist_pipeline_state(False)
+
+-        self.cli.send_voice_assistant_event(event_type, data_to_send)
++        if self._is_running:
++            self.cli.send_voice_assistant_event(event_type, data_to_send)
+
+     @convert_api_error_ha_error
