@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
@@ -23,6 +24,13 @@ PIN = b"opendot-bench ssh-ed25519 " + base64.b64encode(
 def reply(slot=b"a", reason=b"normal", trial=0, fails=0, seq=7):
     return (b"6.12.120-echo64\n127.11 84.29\n" + slot + b"\0" + reason + b"\0"
             + struct.pack(">III", trial, fails, seq))
+
+
+def fit(magic=b"\xd0\x0d\xfe\xed", total=bench.FIT_SIZE):
+    body = bytearray(bench.FIT_SIZE)
+    body[0:4] = magic
+    body[4:8] = total.to_bytes(4, "big")
+    return bytes(body)
 
 
 class Status(unittest.TestCase):
@@ -53,6 +61,79 @@ class Status(unittest.TestCase):
         self.assertEqual(output.getvalue(), "kernel=6.12.120-echo64 uptime_s=127.11 slot=a reason=normal trial=0 failures=0 boot_seq=7\n")
         self.assertEqual(len(saved), 1)
         self.assertFalse(saved[0].exists())
+
+    def test_audio_preflight_one_request_and_full_report(self):
+        good = fit()
+        saved = []
+
+        def exchange(args, directory, timeout=12, limit=256):
+            saved.append((args[-1], Path(directory)))
+            self.assertEqual((saved[-1][1] / "pin").read_bytes(), PIN)
+            self.assertEqual(args[-2], "root@" + self.address)
+            return reply() + good + good
+
+        output = io.StringIO()
+        with patch.object(bench, "FIT_SHA256", hashlib.sha256(good).hexdigest()), \
+                patch.object(bench, "exchange", exchange), contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--audio-preflight", *self.args]), 0)
+        self.assertEqual([command for command, _ in saved], [bench.AUDIO_REQUEST])
+        self.assertEqual(
+            output.getvalue(),
+            "kernel=6.12.120-echo64 uptime_s=127.11 slot=a reason=normal trial=0 "
+            "failures=0 boot_seq=7 boot_a=match boot_b=match\n",
+        )
+        self.assertFalse(saved[0][1].exists())
+
+    def test_audio_preflight_bad_header_even_with_matching_digest(self):
+        for blob in [fit(magic=b"\x00\x0d\xfe\xed"), fit(total=bench.FIT_SIZE + 1),
+                     fit(total=bench.FIT_SIZE - 1)]:
+            with patch.object(bench, "FIT_SHA256", hashlib.sha256(blob).hexdigest()), \
+                    patch.object(bench, "exchange", return_value=reply() + blob + blob), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--audio-preflight", *self.args]), 1)
+
+    def test_audio_preflight_corruption_on_each_side(self):
+        good = fit()
+        damaged = bytearray(good)
+        damaged[64] ^= 1
+        damaged = bytes(damaged)
+        for data in [reply() + damaged + good, reply() + good + damaged]:
+            with patch.object(bench, "FIT_SHA256", hashlib.sha256(good).hexdigest()), \
+                    patch.object(bench, "exchange", return_value=data), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--audio-preflight", *self.args]), 1)
+
+    def test_audio_preflight_short_or_trailing_bytes(self):
+        good = fit()
+        full = reply() + good + good
+        for data in [full[:-1], full + b"\0"]:
+            with patch.object(bench, "FIT_SHA256", hashlib.sha256(good).hexdigest()), \
+                    patch.object(bench, "exchange", return_value=data), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--audio-preflight", *self.args]), 1)
+
+    def test_audio_preflight_bad_handoff(self):
+        good = fit()
+        for handoff in [reply(b"b"), reply(seq=1), reply(reason=b"manual"),
+                        reply(fails=1), reply(reason=b"trial", trial=1),
+                        reply().replace(b"6.12.120", b"6.12.119")]:
+            with patch.object(bench, "FIT_SHA256", hashlib.sha256(good).hexdigest()), \
+                    patch.object(bench, "exchange", return_value=handoff + good + good), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--audio-preflight", *self.args]), 1)
+
+    def test_audio_preflight_no_private_output_on_failure(self):
+        output = io.StringIO()
+        with patch.object(bench, "exchange", side_effect=OSError(str(self.key))), \
+                contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--audio-preflight", *self.args]), 1)
+        self.assertNotIn(str(self.directory), output.getvalue())
+        self.assertNotIn(self.address, output.getvalue())
+
+    def test_audio_preflight_rejects_extra_arguments(self):
+        with patch.object(bench, "exchange") as call, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bench.main(["--audio-preflight", *self.args, "true"]), 2)
+            call.assert_not_called()
 
     def test_openssh_configuration_without_connecting(self):
         args = bench.command(self.address, self.key)
