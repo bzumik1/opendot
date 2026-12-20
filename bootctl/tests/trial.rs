@@ -1999,3 +1999,77 @@ fn monitoring_preserves_open_attempts_and_reports_unrelated_boot_mismatches() {
         assert_eq!(last(&control), Outcome::Committed);
     }
 }
+
+#[test]
+fn refusal_requires_the_open_order_and_fresh_evidence_of_the_original_boot() {
+    let dir = scratch("refused-before-boot");
+    let mut unit = Unit::new(&dir, 1, Slot::A);
+    let mut control = controller(&dir);
+    let order = unit.install(&identity(build(9)));
+    control.begin(&order).unwrap();
+    let now = Instant::now();
+    let query =
+        |c: &mut Controller, u: &mut Unit| u.statement(c.query(&order.device, now).unwrap(), now);
+    let signed = query(&mut control, &mut unit);
+    let mut forged = signed;
+    forged[0] ^= 1;
+    assert!(control.record_refusal(&order, &forged, now).is_err());
+    let signed = query(&mut control, &mut unit);
+    assert!(
+        control
+            .record_refusal(&order, &signed, now + CONFIRMATION_TTL)
+            .is_err()
+    );
+    let signed = query(&mut control, &mut unit);
+    assert!(
+        control
+            .record_refusal(
+                &Order {
+                    seq: order.seq + 1,
+                    ..order
+                },
+                &signed,
+                now
+            )
+            .is_err()
+    );
+    let original = unit.files();
+    let mut record = bootctl::record::parse(&original[0]).unwrap();
+    record.seq += 1;
+    for copy in 0..2 {
+        unit.dev
+            .store
+            .change(copy, &record.encode().unwrap())
+            .unwrap();
+        let signed = query(&mut control, &mut unit);
+        assert!(control.record_refusal(&order, &signed, now).is_err());
+        assert_eq!(last(&control), Outcome::Started);
+    }
+    for (copy, data) in original.iter().enumerate() {
+        unit.dev.store.change(copy, data).unwrap();
+    }
+    let signed = query(&mut control, &mut unit);
+    fs::create_dir(dir.join("ledger.new")).unwrap();
+    assert!(matches!(
+        control.record_refusal(&order, &signed, now),
+        Err(ControlError::Io(_))
+    ));
+    assert_eq!(last(&control), Outcome::Started);
+    fs::remove_dir(dir.join("ledger.new")).unwrap();
+    let mut control = reopened(&dir, control);
+    assert_eq!(last(&control), Outcome::Started);
+    let signed = query(&mut control, &mut unit);
+    control.record_refusal(&order, &signed, now).unwrap();
+    let mut control = reopened(&dir, control);
+    assert_eq!(last(&control), Outcome::NotStarted);
+    assert!(!control.build_failed(&order.build));
+    control.begin(&order).unwrap();
+    assert!(control.record_refusal(&order, &signed, now).is_err());
+    unit.try_it(&order);
+    let signed = query(&mut control, &mut unit);
+    assert!(matches!(
+        control.record_refusal(&order, &signed, now),
+        Err(ControlError::Mismatch(Item::BootId))
+    ));
+    assert_eq!(last(&control), Outcome::Started);
+}

@@ -1472,3 +1472,57 @@ fn explicit_rollback_can_leave_a_damaged_running_pair() {
     b.runs("one", "1.0");
     assert_eq!(b.record("one").active, Slot::A);
 }
+
+#[test]
+fn a_refused_install_trial_keeps_an_explicit_way_out() {
+    let mut b = Bench::new(&["one", "two"]);
+    let boots = b.boots("one");
+    let request = id();
+    b.fault("one", "lose-request try 100000");
+    b.service().install(&request, "one", "1.1").unwrap();
+    b.lost("one", "try");
+    b.stop();
+    let pending = fs::read(b.dir.join("journal")).unwrap();
+    let path = b.dir.join("one/volumes").join(Part::Fit.volume(Slot::A));
+    let mut damaged = fs::read(&path).unwrap();
+    damaged[1] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    let snapshot = b.snapshot("one");
+    b.release("one");
+    b.start();
+    assert_eq!(b.finish(&request), some("trial_not_started"));
+    assert_eq!(b.outcomes(), [Outcome::NotStarted]);
+    assert_eq!(b.boots("one"), boots);
+    assert_eq!(b.snapshot("one"), snapshot);
+    assert!(b.trials("one").is_empty());
+    b.stop();
+    fs::write(b.dir.join("journal"), pending).unwrap();
+    b.start();
+    assert_eq!(b.finish(&request), some("trial_not_started"));
+    assert_eq!(b.boots("one"), boots);
+    assert_eq!(b.outcomes(), [Outcome::NotStarted]);
+    let status = b.status("one");
+    assert!(!status.trial_open && status.blocked.is_empty());
+    assert_eq!(status.previous.as_deref(), Some("1.1"));
+    assert_eq!(b.install("two", "1.1"), None);
+    let retained = b.dir.join("one/volumes").join(Part::System.volume(Slot::B));
+    let good = fs::read(&retained).unwrap();
+    let mut broken = good.clone();
+    broken[0] ^= 1;
+    fs::write(&retained, broken).unwrap();
+    assert_eq!(
+        b.rollback("one"),
+        some("device_refused:the-slot-holds-another-build")
+    );
+    assert_eq!(b.snapshot("one"), snapshot);
+    assert_eq!(b.boots("one"), boots);
+    assert!(b.trials("one").is_empty());
+    assert_eq!(b.outcomes(), [Outcome::NotStarted, Outcome::Committed]);
+    fs::write(retained, good).unwrap();
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.1");
+    assert_eq!(
+        b.outcomes(),
+        [Outcome::NotStarted, Outcome::Committed, Outcome::Committed]
+    );
+}

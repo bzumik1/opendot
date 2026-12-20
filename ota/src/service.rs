@@ -637,6 +637,7 @@ impl Service {
                 None => Step::Again,
             },
             Some(Outcome::Committed) => Step::Finish(None),
+            Some(Outcome::NotStarted) => Step::Finish(Some("trial_not_started".to_owned())),
             Some(Outcome::Failed | Outcome::RetryAllowed) => {
                 Step::Finish(Some("trial_failed".to_owned()))
             }
@@ -661,6 +662,9 @@ impl Service {
                 .any(|d| d.op == Op::Abandon && d.version == done.request);
             if done.error.is_some() && abandoned {
                 done.error = Some("abandoned".to_owned());
+            }
+            if done.error.as_deref() == Some("trial_not_started") && job.op == Op::Install {
+                e.previous.insert(device.id.clone(), job.version.clone());
             }
             if done.error.is_none() {
                 match from {
@@ -787,7 +791,7 @@ impl Service {
                 return failed(code.to_owned());
             }
         }
-        self.demand(device, link, &order, job.op);
+        self.demand(device, link, &order, job.op)?;
         Ok(Step::Again)
     }
 
@@ -820,10 +824,23 @@ impl Service {
         Ok(Departure::Ready(kept))
     }
 
-    fn demand(&self, device: &Device, link: &Link, order: &Order, op: Op) {
-        if let Err(e) = link.try_slot(order, op == Op::Rollback) {
-            self.note(device, Some(format!("trial_{}", describe(&e))));
+    fn demand(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<(), Fatal> {
+        let Err(error) = link.try_slot(order, op == Op::Rollback) else {
+            return Ok(());
+        };
+        self.note(device, Some(format!("trial_{}", describe(&error))));
+        if matches!(&error, LinkError::Refused(reason) if reason != "busy" && reason != "another-boot")
+            && let Ok(signed) = self.statement(device, link)?
+        {
+            let mut inner = self.lock();
+            if let Err(e) = inner.control.record_refusal(order, &signed, Instant::now())
+                && storage(&e)
+            {
+                self.fail(&mut inner, e.to_string());
+                return Err(e.into());
+            }
         }
+        Ok(())
     }
 
     fn start_committed(&self, device: &Device, link: &Link) -> Result<(), Fatal> {
@@ -851,7 +868,7 @@ impl Service {
         match self.receive(device, link)? {
             None => Ok(Step::Again),
             Some(Reply::NotYet) => {
-                self.demand(device, link, order, op);
+                self.demand(device, link, order, op)?;
                 Ok(Step::Again)
             }
             Some(Reply::Confirm(confirmation)) => {

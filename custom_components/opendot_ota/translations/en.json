@@ -81,6 +81,7 @@
     "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
     "still_open": { "message": "The request is still open. The controller continues with it." },
     "transfer_unknown": { "message": "The transfer of {version} was interrupted or its result was lost. It was not repeated and {version} was not tried. The device keeps its running system. Start the update again if you still want it." },
+    "trial_not_started": { "message": "The device refused to start {version} and confirmed it is still on the original boot. Check storage before requesting a rollback. The retained files will be verified again." },
     "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },
     "unknown_build": { "message": "{version} is not a build registered for this device." },
     "unknown_device": { "message": "The controller does not know this device." }

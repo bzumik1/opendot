@@ -41,6 +41,7 @@ FAILURES = {
     "device_undecided",
     "transfer_unknown",
     "trial_failed",
+    "trial_not_started",
 }
 
 

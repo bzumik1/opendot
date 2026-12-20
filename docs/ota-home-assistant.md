@@ -58,7 +58,7 @@ The socket has mode 0600. A request is one line and the answer one line of JSON:
 
 A running image may have changed on storage since the device booted. The device reads both running volumes before disabling the other slot, even if the target is already disabled. An unreadable volume, a changed pair or a pair missing from the signed list yields `device_refused:running-pair-unverified`. A different approved pair also fails. The record check requires the running system's nonzero build ID. A refusal at either check leaves the target intact. When the controller receives that refusal before `ready`, it restores the previous rollback offer. A signed list already accepted in step 2 stays installed. A rollback checks the retained pair independently, so it remains possible to leave a damaged system.
 
-The simulator uses `try` for installs and `try-retained` for explicit rollbacks. The controller takes that distinction from the journal even when retrying after a lost request. The latter repeats the retained target check before setting trial state, with the same boot ID, sequence, active build ID, unchanged records and signed list. It can leave damaged running files behind. Neither operation repairs the files. A refused trial after ordering leaves the attempt open. An operator can abandon it. Both endpoints must be upgraded together. The simulator socket is trusted and the operation itself is not a signed instruction to a physical device.
+The simulator uses `try` for installs and `try-retained` for explicit rollbacks. The controller takes that distinction from the journal even when retrying after a lost request. The latter repeats the retained target check before setting trial state, with the same boot ID, sequence, active build ID, unchanged records and signed list. It can leave damaged running files behind. Neither operation repairs the files. A definite refusal can close an order only after a fresh signed check of the original boot. Silence, a busy device, another boot, uncertain restart errors or inconclusive evidence leave the order open. Both endpoints must be upgraded together. The simulator socket is trusted and the operation itself is not a signed instruction to a physical device.
 
 After the target is disabled, an interrupted transfer can leave it disabled until an explicit retry. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
 
@@ -270,6 +270,7 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 |---|---|
 | Second request while one is open, also from another client | `busy`; nothing starts |
 | The running version is requested again | `already_running` |
+| Refusal before restart with signed evidence of the original boot | `trial_not_started` closes the job without blocking the build. Check the device before choosing a retained boot. |
 | Trial failed (unhealthy, crash, no confirmation) | `trial_failed`; the device falls back and the build is blocked on all devices (`build_failed`) until `allow_retry` |
 | Commit without a clear result | The job stays open, `record_undecided` while the copies do not agree; see [above](#when-the-result-of-a-commit-is-unclear) |
 | Boot record undecided when an update is requested | `device_undecided` after the preparation limit; nothing is sent and the build is not blocked |
@@ -289,7 +290,11 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Committed build falls back later | `reverted`, and the build is blocked |
 | Controller cannot write its state | It stops; after a restart it resumes from the last durable state |
 
-**Rollback** starts a normal trial of the build from before the last successful update, which is still in the other slot, with the same evidence. After a rollback the two swap, so a second rollback returns to the newer build. An install clears the target before it writes, so from that moment, and after a failed install, there is nothing to roll back to. The committed system keeps running.
+**Rollback** explicitly tries the build retained in the opposite slot. Normally this is the version that ran before the last successful update. An install removes that offer before writing the target. An interrupted transfer does not restore it.
+
+If transfer and registration succeeded but the device refused to start the trial, the controller can finish with `trial_not_started`. It offers the newly installed version as the retained candidate. This gives the operator a way out if the running files went bad after the transfer started. The offer is not evidence that the files are intact. The device checks the retained pair against the signed list before ordering and again before restart. A damaged target cannot be tried. There is no automatic transition to a retained boot.
+
+The controller saves the refusal in the ledger before finishing the job in the journal. If it restarts between those writes, it reconstructs the same result and offer without sending another trial request. Upgrade the controller, simulator and integration together. Older controllers cannot open a ledger containing `not-started`.
 
 ## Reproduction
 

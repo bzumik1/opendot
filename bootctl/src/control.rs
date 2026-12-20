@@ -30,14 +30,16 @@ pub enum Outcome {
     Committed,
     Failed,
     RetryAllowed,
+    NotStarted,
 }
 
 impl Outcome {
-    const ALL: [Outcome; 4] = [
+    const ALL: [Outcome; 5] = [
         Outcome::Started,
         Outcome::Committed,
         Outcome::Failed,
         Outcome::RetryAllowed,
+        Outcome::NotStarted,
     ];
 
     fn name(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Outcome {
             Outcome::Committed => "committed",
             Outcome::Failed => "failed",
             Outcome::RetryAllowed => "retry-allowed",
+            Outcome::NotStarted => "not-started",
         }
     }
 }
@@ -331,6 +334,41 @@ impl Controller {
         self.ledger.replace(attempts)
     }
 
+    pub fn record_refusal(
+        &mut self,
+        order: &Order,
+        signed: &[u8],
+        now: Instant,
+    ) -> Result<(), ControlError> {
+        let index = self
+            .ledger
+            .last(&order.device)
+            .ok_or(ControlError::NoAttempt)?;
+        let attempt = self.ledger.attempts[index];
+        if attempt.outcome != Outcome::Started || attempt.order != *order {
+            return Err(ControlError::NoAttempt);
+        }
+        let statement = self.answer(&order.device, signed, now)?;
+        let running = &statement.running;
+        if running.boot_id() != &order.from_boot {
+            return Err(ControlError::Mismatch(Item::BootId));
+        }
+        if running.boot().trial
+            || !matches!(
+                running.boot().reason,
+                BootReason::Normal | BootReason::TrialFailed | BootReason::TrialLoadFailed
+            )
+        {
+            return Err(ControlError::Mismatch(Item::BootReason));
+        }
+        if running.boot().slot == order.slot || statement.standing != Standing::Committed {
+            return Err(ControlError::Mismatch(Item::Slot));
+        }
+        Self::check_record(&statement, running.boot().slot, running.build(), order.seq)?;
+        Self::check_record(&statement, order.slot, &order.build, order.seq)?;
+        self.ledger.set(index, Outcome::NotStarted)
+    }
+
     pub fn abandon(&mut self, device: &DeviceKey) -> Result<(), ControlError> {
         let index = self.ledger.last(device).ok_or(ControlError::NoAttempt)?;
         if self.ledger.attempts[index].outcome != Outcome::Started {
@@ -416,6 +454,7 @@ impl Controller {
             Outcome::Started => self.judge(index, &order, &statement),
             Outcome::Committed => self.review_commit(index, &statement),
             Outcome::Failed | Outcome::RetryAllowed => Ok(Reply::Failed),
+            Outcome::NotStarted => Err(ControlError::NoAttempt),
         }
     }
 

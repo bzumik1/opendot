@@ -302,7 +302,7 @@ class Lab:
 
     def attempts(self):
         lines = (self.state / "ledger").read_text().splitlines()
-        return [line for line in lines if line.startswith(("started", "committed", "failed", "retry"))]
+        return [line for line in lines if line.startswith(("started", "committed", "failed", "retry", "not-started"))]
 
     def committed(self):
         return sum(line.startswith("committed") for line in self.attempts())
@@ -1285,12 +1285,21 @@ async def real_files(home):
         finally:
             await lab.flip_running_byte(active, part)
         check(await lab.pair(active) == pairs["1.1"], f"the lab restored the original {label}")
+    await lab.fault("one", "lose-request try 100000")
+    waiting = await background(home.fails("trial_not_started", "install", version="1.0"))
+    await home.until(lambda: home.state().attributes["job_phase"] == "trial", "the install is waiting to start the trial")
     await lab.flip_running_byte(active, 1)
     try:
+        await lab.heal("one")
+        await waiting
+        refused = await lab.attempts()
+        check(len(refused) == len(attempts) + 1 and refused[-1].startswith("not-started ")
+              and await lab.boots("one") == boots, "the install refusal closed one order without a restart")
+        check(home.state().attributes["rollback_version"] == "1.0", "the retained slot is offered after refusal")
         check(await lab.pair(active) != pairs["1.1"], "the running FIT is still damaged at rollback")
         await lab.fault("one", "lose-request try-retained 1")
         await step("rollback", "1.0")
-        check(len(await lab.attempts()) == len(attempts) + 1,
+        check(len(await lab.attempts()) == len(refused) + 1,
               "one rollback leaves a damaged running FIT after a lost trial request")
     finally:
         await lab.heal("one")
