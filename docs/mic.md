@@ -1,6 +1,6 @@
 # Microphones
 
-Part of #21 ("Hardware: Microphones: both SKUs"). This is the first part of the capture path for `cannoli`: what the UL9 capture should hold on the TLV320ADC5140 board (the bench unit and `echo1`) and on the AK5704 board, a host tool that checks a capture against that, and the tests that a future AEC and an optional ultrasonic presence detector need. **Offline only:** nothing here ran on an Echo, no PCM was opened, nothing played, no mute state was read or changed, and no real sound was recorded or stored. The tool lives apart from the agent (`agent/`) and from the audio output work (#26): `tools/micprobe/` is its own Cargo workspace, and this page is its only document.
+Part of #21 ("Hardware: Microphones: both SKUs"). This is the first part of the capture path for `cannoli`: what the UL9 capture should hold on the TLV320ADC5140 board (the bench unit and `echo1`) and on the AK5704 board, a host tool that checks a capture against that, and the tests that a future AEC and an optional ultrasonic presence detector need. The capture analysis is offline. A separate physical button check read input events without opening PCM, playing or recording audio. The tool lives apart from the agent (`agent/`) and from the audio output work (#26): `tools/micprobe/` is its own Cargo workspace, and this page is its only document.
 
 ## What is known, and how
 
@@ -22,7 +22,8 @@ Each row says where the fact comes from. **Measured (OpenDot)** is evidence from
 | `O30 I40` and `O31 I41` put DL2's two channels on UL9 channels 4 and 5: the digital playback before the MAX98396, on the microphones' own memory interface and clock | Measured (TECHO5, 2026-11-22) on 5.4; Source on mainline (`{"O30", "I40 Switch", "I40V"}`, `{"O31", "I41 Switch", "I41V"}` through the virtual DL source) | `cannoliStreamRef`, `cannoliRefControls`; `mt8519-afe-pcm.c` |
 | The microphones hear the speaker 8 samples at 16 kHz (0.5 ms) after that reference, ch2 9 samples; same polarity; ch2 hears the speaker 6 dB less than ch0/ch1 | Measured (TECHO5, five runs) | `device_cannoli.go` |
 | Mute state on mainline: CPLD line 4 as `gpio-keys` switch `SW_MUTE_DEVICE` (`0x0e`), active-low (`MUTE_STATE_L`). The kernel debounces it twice, 50 ms in `gpio-amzncpld` (the driver's default) and 50 ms in `gpio-keys` (see [The path of a press](#the-path-of-a-press-in-the-kernel)); the button is `KEY_MUTE` on CPLD line 3 | Source (DTS `mute_switch`, `mute_button`) | `mt8519-amazon-cannoli.dts` |
-| The switch reads 1 while muted | Assumption (follows from active-low and TECHO5's reading of the same latch on 5.4; not read under OpenDot) | |
+| Two Mute presses produced switch values 1 then 0. No red light was visible. | Measured (OpenDot), evdev and visual observation | [Two physical Mute presses](peripherals.md#two-physical-mute-presses) |
+| The switch reads 1 while muted | Assumption based on active-low wiring and TECHO5's reading on 5.4 | No correlation with microphone data under OpenDot yet |
 | The latch cuts the microphones in hardware, before software sees the key | TECHO5 statement for the 5.4 driver (`HardwareActs`), not measured; the latency TECHO5 uses (500 ms) is marked there as unmeasured | `privacy/platform_donut.go` |
 | What a cut looks like in the UL9 data (digital zero, the converter's noise floor, or nothing) | Unknown | |
 | Whether the MEMS microphones and the ADC pass anything above 20 kHz | Unknown | |
@@ -148,7 +149,7 @@ The revocation callback must invalidate any audio already queued for consumers. 
 
 ### The path of a press in the kernel
 
-Read from the sources of the Linux 6.12.120 tree the image is built from, with echo64's patches and this repository's device tree; not measured on a device. `gpio-amzncpld.c` in that tree is the same file as in `buildroot/board/cannoli/echo64/`.
+Read from the sources of the Linux 6.12.120 tree the image is built from, with echo64's patches and this repository's device tree. The [two evdev observations](peripherals.md#two-physical-mute-presses) do not measure the individual driver delays. `gpio-amzncpld.c` in that tree is the same file as in `buildroot/board/cannoli/echo64/`.
 
 1. **CPLD interrupt, 50 ms.** The interrupt handler (re)starts a delayed work with `sw_debounce_ms`. The `cpld@8` node has no `swdebounce-interval`, so the driver's default of 50 ms applies.
 2. **I2C.** The work reads the interrupt status, then clears it with two writes that have a sleep of about 1 ms between them. While the status stays non-zero it repeats with sleeps of 50 to 60 ms.
@@ -231,7 +232,7 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 | no read for 100 ms | the gate goes `stale` and forgets the hold | |
 | the kernel lost the event of a press | **the old value, with status `ok`**; not detectable here, only a hardware reading can contradict it | `ok` |
 
-**Polarity.** Until a bench step has shown which value the line takes while muted (step 1 below), the polarity stays `unverified`, so the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
+**Polarity.** Until a bench step has shown which value the line takes while muted (step 3 below), the polarity stays `unverified`, so the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
 
 **State only, and what that misses.** `MuteSensor` asks for the cached state on every read. A press and release between two readings leaves no trace in it, and the gate releases what was said in between: with readings up to 100 ms apart the probes heard up to 79.5 ms of audio captured while muted. Polling every 10 ms makes such a pulse short, but a stalled thread makes it long again. The event source closes that gap.
 

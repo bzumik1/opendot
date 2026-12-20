@@ -32,7 +32,7 @@ On 20 December 2026 a [read-only Linux check](https://github.com/bzumik1/opendot
 | Volume Down | 114 | 188 ms | +5 |
 | Action | 138 | 246 ms | +2 |
 
-The intervals come from kernel event timestamps and describe these taps only. The [input regression test](../peripherals/tests/input.rs) replays the event types, codes and values with a read boundary at each of the eleven possible splits. All 17 input tests passed on the host and under QEMU user mode for ARM64 and ARMv7. U-Boot samples the CPLD separately. This test does not establish Volume Up detection during boot.
+The intervals come from kernel event timestamps and describe these taps only. The [input regression test](../peripherals/tests/input.rs) replays the event types, codes and values with a read boundary at each of the eleven possible splits. All 19 input tests passed on the host and under QEMU user mode for ARM64 and ARMv7. U-Boot samples the CPLD separately. This test does not establish Volume Up detection during boot.
 
 For a passive snapshot with the [pinned bench connection](recovery-limits.md#current-bench-access), run
 
@@ -41,6 +41,19 @@ python3 -IB tools/bench-status.py --button-irqs opendot "$BENCH_KNOWN_HOSTS" "$B
 ```
 
 This reads the boot handoff and selected rows of `/proc/interrupts`. Compare snapshots within one boot with the same online CPUs. Interrupts do not count taps. The [CPLD driver](../buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/gpio/gpio-amzncpld.c) polls held volume keys and can dispatch a mute-state interrupt on empty status to compensate for events missed while clearing the register. During the three taps the mute-state count increased by two, the mute-key count stayed unchanged and evdev delivered no switch change. Neither the interrupt counts nor this sequence establish mute polarity or microphone silence.
+
+### Two physical Mute presses
+
+In a [separate check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7889177322) on the same day with only power connected, Linux reported two Mute presses 6.14 seconds apart. Each produced one key down (113), one switch change (14), key repeats and a key release. No events were dropped. The mute key and switch interrupt counts each rose by four. All twelve PCM substreams were closed before and after the check. The reader did not open audio.
+
+| Press | Switch value | Key down to switch event | Key repeats |
+|---|---:|---:|---:|
+| First | 1 | 64.015 ms | 1 |
+| Second | 0 | 63.802 ms | 2 |
+
+These intervals measure the separation of two debounced Linux events. They cannot bound the delay from a physical press to microphone cutoff. The observer saw no red light before, between or after the presses. The cause remains open. The [board source](../buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts) removes the PWM node and the CPLD driver exposes `MUTE_PWM_L` as an input. Neither fact identifies what drives the light on this unit.
+
+The input test replays all 18 records, including the repeat sync values, at all 17 read boundaries. With unverified polarity the raw switch changes but the microphone state stays unknown. See [microphone evidence](mic.md) for what still requires measurement.
 
 ## Finding the devices
 

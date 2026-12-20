@@ -234,6 +234,56 @@ fn bench_volume_and_action_taps_survive_split_reads() {
 }
 
 #[test]
+fn bench_mute_taps_survive_split_reads_without_assuming_polarity() {
+    let packets = [
+        (KEY, 113, 1),
+        REPORT,
+        (SW, SW_MUTE_DEVICE, 1),
+        REPORT,
+        (KEY, 113, 2),
+        (0, 0, 1),
+        (KEY, 113, 0),
+        REPORT,
+        (KEY, 113, 1),
+        REPORT,
+        (SW, SW_MUTE_DEVICE, 0),
+        REPORT,
+        (KEY, 113, 2),
+        (0, 0, 1),
+        (KEY, 113, 2),
+        (0, 0, 1),
+        (KEY, 113, 0),
+        REPORT,
+    ];
+    let key = |action| Event::Button(Button::Mute, action);
+    let expected = [
+        key(Action::Press),
+        Event::MuteSwitch(true),
+        key(Action::Repeat),
+        key(Action::Release),
+        key(Action::Press),
+        Event::MuteSwitch(false),
+        key(Action::Repeat),
+        key(Action::Repeat),
+        key(Action::Release),
+    ];
+    for split in 1..packets.len() {
+        let mut inputs = open(Synthetic::new(), Polarity::Unverified);
+        assert_eq!(inputs.switch(), Some(false));
+        let reports = split / 2;
+        inputs.device_mut().send(&packets[..split]);
+        assert_eq!(inputs.read().unwrap(), &expected[..reports]);
+        assert_eq!(inputs.switch(), Some((2..6).contains(&reports)));
+        assert_eq!(inputs.mute(), Mute::Unknown);
+        inputs.device_mut().send(&packets[split..]);
+        assert_eq!(inputs.read().unwrap(), &expected[reports..]);
+        assert_eq!(inputs.switch(), Some(false));
+        assert_eq!(inputs.mute(), Mute::Unknown);
+        assert!(!inputs.held(Button::Mute));
+    }
+}
+
+#[test]
 fn reports_presses_repeats_and_releases() {
     let mut inputs = open(Synthetic::new(), Polarity::Unverified);
     assert!(inputs.read().unwrap().is_empty());
