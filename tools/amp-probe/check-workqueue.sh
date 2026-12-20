@@ -12,6 +12,8 @@ grep -qx 'reboot: Power down' "$log"
 test "$(grep -cx 'LED-PASS max=255,31' "$log")" = 1
 test "$(grep -cx 'LED-SYNC errors=4 retries=4 refused=5' "$log")" = 1
 test "$(grep -cx 'LED-CALIB colors=3 levels=256 scales=256 limits=3' "$log")" = 1
+test "$(grep -cx 'LED-BLANK attempts=16 failed=8' "$log")" = 1
+test "$(grep -cx 'LED-MODULES count=12 writes=96 refused=4' "$log")" = 1
 for width in 3 4; do
 	test "$(grep -cx "LED-BUS width=$width complete" "$log")" = 1
 done

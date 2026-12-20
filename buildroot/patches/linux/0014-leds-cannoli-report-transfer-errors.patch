@@ -7,6 +7,8 @@ as a failed transfer may already have changed some registers. Drain
 earlier work and serialize unregistration against these stores.
 Clamp calibrated synchronous module PWM to the requested intensity on
 IS31FL3246 so a per-unit gain cannot exceed the application limit.
+Write LP5036 colour registers before applying nonzero brightness. Try
+to blank the affected module on failure and return the original error.
 
 ---
 --- a/include/linux/leds.h
@@ -178,7 +180,61 @@ IS31FL3246 so a per-unit gain cannot exceed the application limit.
  #include <linux/regmap.h>
  #include <linux/regulator/consumer.h>
  #include <linux/slab.h>
-@@ -538,6 +539,10 @@
+@@ -304,6 +305,43 @@
+ 	return container_of(mc_cdev, struct lp50xx_led, mc_cdev);
+ }
+ 
++static int lp5036_module_set(struct lp50xx_led *led, enum led_brightness brightness)
++{
++	struct lp50xx *priv = led->priv;
++	unsigned int level, mix;
++	int ret, i;
++
++	if (led->ctrl_bank_enabled || led->led_number < 0 ||
++	    led->led_number >= LP5036_MAX_LED_MODULES ||
++	    led->mc_cdev.num_colors != LP50XX_LEDS_PER_MODULE)
++		return -EINVAL;
++
++	level = LP5036_LED0_BRT + led->led_number;
++	mix = LP5036_OUT0_CLR + led->led_number * LP50XX_LEDS_PER_MODULE;
++	guard(mutex)(&priv->lock);
++	if (!brightness) {
++		ret = regmap_write(priv->regmap, level, 0);
++		if (ret)
++			goto blank;
++	}
++	for (i = 0; i < LP50XX_LEDS_PER_MODULE; i++) {
++		ret = regmap_write(priv->regmap, mix + i,
++				   led->mc_cdev.subled_info[i].intensity);
++		if (ret)
++			goto blank;
++	}
++	if (brightness) {
++		ret = regmap_write(priv->regmap, level, brightness);
++		if (ret)
++			goto blank;
++	}
++	return 0;
++
++blank:
++	regmap_write(priv->regmap, level, 0);
++	return ret;
++}
++
+ static int lp50xx_brightness_set(struct led_classdev *cdev,
+ 			     enum led_brightness brightness)
+ {
+@@ -314,6 +352,9 @@
+ 	int ret = 0;
+ 	int i;
+ 
++	if (cdev->flags & LED_SYSFS_SYNC)
++		return lp5036_module_set(led, brightness);
++
+ 	mutex_lock(&led->priv->lock);
+ 	if (led->ctrl_bank_enabled)
+ 		reg_val = led_chip->bank_brt_reg;
+@@ -538,6 +579,10 @@
  		led->mc_cdev.subled_info = mc_led_info;
  		led_cdev = &led->mc_cdev.led_cdev;
  		led_cdev->brightness_set_blocking = lp50xx_brightness_set;

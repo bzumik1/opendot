@@ -14,6 +14,9 @@ struct bus {
 	unsigned int fail;
 	unsigned int pos;
 	unsigned int reads;
+	bool blank;
+	unsigned int blanks;
+	unsigned int blank_failed;
 };
 
 static int transmit(void *context, const void *data, size_t count)
@@ -22,7 +25,9 @@ static int transmit(void *context, const void *data, size_t count)
 	unsigned int pos = bus->pos;
 	u8 red = bus->step < 2 ? 7 : 0;
 	u8 level = bus->step == 1 || bus->step == 2 ? 19 : 0;
-	u8 lp[][2] = { { 11, level }, { 29, red }, { 30, 2 * red }, { 31, 3 * red } };
+	u8 lp[][2] = { { 11, level }, { 29, red }, { 30, 2 * red }, { 31, 3 * red }, { 11, level } };
+	u8 (*ti_seq)[2] = level ? lp + 1 : lp;
+	static const u8 blank[2] = { 11, 0 };
 	u8 is[][4] = { { 0x52, 2 * red, red, 3 * red }, { 7, bus->step ? level : 255 }, { 0x6d, 0 } };
 	bool ti = bus->width == 4;
 
@@ -31,13 +36,25 @@ static int transmit(void *context, const void *data, size_t count)
 		is[0][2] = 7;
 		is[0][3] = 17;
 	}
-	if (!mutex_is_locked(&bus->led->led_access) || bus->step >= 4 ||
-	    count != (!ti && !pos ? 4 : 2) ||
-	    memcmp(data, ti ? lp[pos] : is[pos], count))
+	if (!mutex_is_locked(&bus->led->led_access))
+		panic("LED-FAIL bus %u step %u pos %u unlocked", bus->width, bus->step, pos);
+	if (bus->blank) {
+		bus->blank = false;
+		if (count != sizeof(blank) || memcmp(data, blank, sizeof(blank)))
+			panic("LED-FAIL blank step %u fail %u", bus->step, bus->fail);
+		if (++bus->blanks % 2 == 0) {
+			bus->blank_failed++;
+			return -EIO;
+		}
+		return 0;
+	}
+	if (bus->step >= 4 || count != (!ti && !pos ? 4 : 2) ||
+	    memcmp(data, ti ? ti_seq[pos] : is[pos], count))
 		panic("LED-FAIL bus %u step %u pos %u", bus->width, bus->step, pos);
 	if (pos == bus->fail) {
 		bus->fail++;
 		bus->pos = 0;
+		bus->blank = ti;
 		return -EREMOTEIO;
 	}
 	if (++bus->pos == bus->width) {
@@ -53,8 +70,14 @@ static int transmit(void *context, const void *data, size_t count)
 			issi_chip.pwm_limit[1] = 255;
 			issi_chip.pwm_limit[2] = 17;
 		}
-		if (bus->step == 4)
+		if (bus->step == 4) {
+			if (ti && (bus->blanks != 16 || bus->blank_failed != 8))
+				panic("LED-FAIL blank attempts %u failed %u",
+				      bus->blanks, bus->blank_failed);
 			pr_notice("LED-BUS width=%u complete\n", bus->width);
+			if (ti)
+				pr_notice("LED-BLANK attempts=16 failed=8\n");
+		}
 	}
 	return 0;
 }
@@ -191,3 +214,80 @@ static int __init test_calib(void)
 	return 0;
 }
 late_initcall(test_calib);
+
+struct module_probe {
+	unsigned int index;
+	unsigned int writes;
+};
+
+static int module_write(void *context, const void *data, size_t count)
+{
+	struct module_probe *probe = context;
+	unsigned int module = probe->index;
+	unsigned int level = 8 + module;
+	unsigned int mix = 20 + 3 * module;
+	u8 expected[][2] = {
+		{ mix, 3 }, { mix + 1, 5 }, { mix + 2, 7 }, { level, 1 },
+		{ level, 0 }, { mix, 3 }, { mix + 1, 5 }, { mix + 2, 7 },
+	};
+
+	if (probe->writes >= ARRAY_SIZE(expected) || count != 2 ||
+	    memcmp(data, expected[probe->writes], count))
+		panic("LED-FAIL module %u write %u", module, probe->writes);
+	probe->writes++;
+	return 0;
+}
+
+static int module_read(void *context, const void *reg, size_t size, void *val, size_t count)
+{
+	panic("LED-FAIL unexpected module read");
+}
+
+static const struct regmap_bus module_bus = {
+	.write = module_write,
+	.read = module_read,
+};
+
+static int __init test_modules(void)
+{
+	struct module_probe probe = {};
+	static struct lp50xx chip;
+	struct mc_subled rgb[] = { { .intensity = 3 }, { .intensity = 5 }, { .intensity = 7 } };
+	struct lp50xx_led led = { .priv = &chip };
+	struct led_classdev *cdev = &led.mc_cdev.led_cdev;
+
+	mutex_init(&chip.lock);
+	chip.chip_info = &lp50xx_chip_info_tbl[LP5036];
+	led.mc_cdev.num_colors = 3;
+	led.mc_cdev.subled_info = rgb;
+	cdev->flags = LED_SYSFS_SYNC;
+	chip.regmap = regmap_init(NULL, &module_bus, &probe, &lp5036_regmap_config);
+	if (IS_ERR(chip.regmap))
+		panic("LED-FAIL module regmap");
+	for (probe.index = 0; probe.index < 12; probe.index++) {
+		led.led_number = probe.index;
+		probe.writes = 0;
+		if (lp50xx_brightness_set(cdev, 1) || lp50xx_brightness_set(cdev, 0) ||
+		    probe.writes != 8)
+			panic("LED-FAIL module sequence %u", probe.index);
+	}
+	led.led_number = -1;
+	if (lp50xx_brightness_set(cdev, 1) != -EINVAL)
+		panic("LED-FAIL negative module");
+	led.led_number = 12;
+	if (lp50xx_brightness_set(cdev, 1) != -EINVAL)
+		panic("LED-FAIL high module");
+	led.led_number = 0;
+	led.ctrl_bank_enabled = true;
+	if (lp50xx_brightness_set(cdev, 1) != -EINVAL)
+		panic("LED-FAIL bank");
+	led.ctrl_bank_enabled = false;
+	led.mc_cdev.num_colors = 2;
+	if (lp50xx_brightness_set(cdev, 1) != -EINVAL)
+		panic("LED-FAIL short module");
+	regmap_exit(chip.regmap);
+
+	pr_notice("LED-MODULES count=12 writes=96 refused=4\n");
+	return 0;
+}
+late_initcall(test_modules);
