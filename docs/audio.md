@@ -151,6 +151,8 @@ python3 -IB tools/check-ram-audio-fit.py audio-ram.itb cannoli-612-Image mt8519-
 
 The checker verifies the single boot configuration, component hashes, addresses, compression and the uncompressed kernel. It compares the DTB byte for byte, checks the sound limits and requires eight read-only partitions in order and both boot-state writers disabled in the DTB. It compares the entire decompressed overlay with a newc archive constructed from the reviewed init and helper, including paths, modes, ownership and trailer. It checks the static ARM64 helper and the stage-1 file layout. Save the five printed SHA-256 values with the manifest. The FIT is unsigned. Matching inputs cannot establish their provenance or prove electrical safety.
 
+The Image workflow runs `sh tools/test-ram-audio-board.sh IMAGE DTB HELPER` against the Buildroot outputs. It rebuilds the FIT with each deliberately altered DTB and supplies the same altered file for comparison. The checker must reject a writable UBI partition, a slot supplied through the source DTB, a disabled watchdog, either enabled boot-state writer and enabled playback even when all image hashes match.
+
 To use these exact inputs in the virtual mixer test, add `--mixer-dir NEW_DIRECTORY`. The checker writes only the verified init, helper, BusyBox and musl loader to a new directory. Set both `MIXER_STAGE1` and `MIXER_OVERLAY` to that directory. The offline check looks for applet names and links. The guest test exercises the actual BusyBox commands on the simulated board.
 
 ### ARM64 mixer and serial test

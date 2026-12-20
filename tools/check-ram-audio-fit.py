@@ -96,7 +96,11 @@ def check_helper(path, data):
 
 
 def check_board(dtb):
-    run("sh", TOOLS.parent / "buildroot/board/cannoli/check-sound-dtb.sh", "dtc", dtb)
+    board = TOOLS.parent / "buildroot/board/cannoli"
+    run("sh", board / "check-chosen.sh", dtb)
+    run("sh", board / "check-sound-dtb.sh", "dtc", dtb)
+    require(run("fdtget", "-t", "r", dtb, "/", "compatible") == b"amazon,cannoli\0mediatek,mt8519\0\n",
+            "expected the Cannoli board")
     base = "/soc/spi@11018000/flash@0/partitions"
     labels = ["brhgptlk_0", "reserve_0", "brhgptlk_1", "reserve_1",
               "brhgptlk_2", "reserve_2", "brhgptlk_3", "ubi0"]
@@ -107,6 +111,10 @@ def check_board(dtb):
     for node, label, start, end in zip(nodes, labels, offsets, offsets[1:] + [0x1FE00000], strict=True):
         reg = start.to_bytes(4, "big") + (end - start).to_bytes(4, "big")
         check_node(dtb, f"{base}/{node}", [], {"label": label, "reg": reg, "read-only": b""})
+    check_node(dtb, "/soc/watchdog@10007000", ["bootstate", "reboot-mode", "reboot-mode-opendot"], {
+        "compatible": b"mediatek,mt8519-wdt\0mediatek,mt6589-wdt\0syscon\0simple-mfd\0",
+        "reg": None, "interrupts": None, "#reset-cells": 1,
+    })
     for node in ("bootstate", "reboot-mode-opendot"):
         status = run("fdtget", "-t", "r", dtb, "/soc/watchdog@10007000/" + node, "status")
         require(status == b"disabled\0\n", f"{node} must be disabled")

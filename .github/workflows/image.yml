@@ -31,6 +31,12 @@ on:
       - bootloader/u-boot/src/board/opendot/cannoli/**
       - bootctl-ubi/Cargo.*
       - tools/check-observer-image.sh
+      - tools/check-ram-audio-fit.py
+      - tools/test-ram-audio-board.sh
+      - tools/check-system-binding.py
+      - tools/make-ram-linux-fit.sh
+      - tools/ram-audio-init.sh
+      - tools/od-alsactl.c
       - Cargo.toml
       - Cargo.lock
       - tools/build-image.sh
@@ -87,6 +93,12 @@ jobs:
           if [ "$BOOT_OBSERVER" = 1 ]; then
             cp out/build/images/system-cannoli-base.sqfs "$RUNNER_TEMP/observer.sqfs"
           fi
+      - name: Check the read-only RAM audio FIT against the built kernel and DTB
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross u-boot-tools device-tree-compiler
+          helper="$RUNNER_TEMP/od-alsactl-ro"
+          aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY -o "$helper" tools/od-alsactl.c
+          sh tools/test-ram-audio-board.sh out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
       - name: Enable the boot observer and reproduce the default image after removing it
         if: github.event_name == 'pull_request'
         run: |
@@ -107,7 +119,7 @@ jobs:
         if: github.event_name == 'pull_request' || env.BOOT_OBSERVER == '1'
         timeout-minutes: 45
         run: |
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
+          sudo apt-get install -y --no-install-recommends jq
           rustup target add aarch64-unknown-linux-musl
           cargo fetch --locked
           cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
