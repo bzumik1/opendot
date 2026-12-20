@@ -85,6 +85,22 @@ After marking the slot bootable the receiver sends `installed NEW_SEQUENCE ` fol
 
 For each slot, the ARM64 test closes the socket after zero bytes, 4095 bytes and 65537 bytes of payload. It checks zero flash changes for the first two, reattaches UBI after the third and retries using the updated record. It also fails the receipt write after an installation, reattaches, verifies both records and both target files, and checks that replaying a completed request causes no writes.
 
+### SSH installation in the lab
+
+The controller has a single-transfer command for an isolated test endpoint.
+
+```sh
+opendot-ota-controller install-ssh PRIVATE_DIR USER IPV4 PORT SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE BUILDS_DIR BOOT_ID_HEX RECORD_SEQUENCE
+```
+
+Use a dedicated 0700 SSH directory with just a 0600 client `identity` and 0600 `known_hosts` containing one independently verified `opendot ssh-ed25519 BASE64` line. Protect the entire directory path against changes during the command. Use a separate key restricted on the server to `/usr/bin/opendot-ubi-install --receive`. Disable terminal access and forwarding. Never give the observation key this permission.
+
+Supply the current boot ID as 32 lowercase hex digits and the current record sequence as canonical decimal. The controller checks the signed list against the supplied approver, approval sequence and version, measures both digest-named files in BUILDS_DIR and keeps them open before starting OpenSSH. The transfer uses the fixed remote command and a ten-minute SSH deadline. Success requires the full matching receipt, EOF and SSH exit status zero. On error, observe the device again before deciding whether to retry. This command neither starts a trial nor manages the Home Assistant job journal.
+
+The `lab-install` feature builds the receiver only when explicitly selected. It requires the synthetic NAND guest, reads the running identity from the kernel and stage 1, and uses the local approval key at `/etc/opendot/approver.pub` (64 lowercase hex characters and LF) and signed list at `/run/opendot/approved`. Provision both independently in the guest. The stream cannot change either. The receiver accepts only a pipe or socket and limits input waits to 30 seconds per read and ten minutes overall. These deadlines do not bound kernel flash operations. The receiver is absent from both Echo image profiles.
+
+Two tests cover different boundaries. `tools/test-boot-ssh.py CONTROLLER --install` uses real loopback OpenSSH and a synthetic peer, including missing and malformed replies, wrong host keys and nonzero exit after a valid receipt. The ARM64 `install` group runs the actual receiver as a child process with pipes, synthetic chosen properties and stage-1 identity, the guest kernel boot ID and Linux UBI. It checks refusal with a different local approver and a stale boot ID before installing each slot. With slot A as the target it also holds the input pipe open after readiness, checks a timeout with zero flash changes and starts another receiver. This does not exercise a physical device or an SSH connection into QEMU.
+
 ## Final check before setting trial state
 
 In the independent comparison the guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.

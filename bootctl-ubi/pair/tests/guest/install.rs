@@ -436,9 +436,17 @@ pub fn run() -> String {
         }
     }
     assert_eq!(sums, [12, 6, 8, 2, 8]);
+    let chosen = c"/sys/firmware/devicetree/base/chosen";
+    crate::mount(c"tmpfs", chosen);
+    fs::create_dir_all("/etc/opendot").unwrap();
+    fs::create_dir_all("/run/opendot").unwrap();
+    for slot in Slot::ALL {
+        receiver(slot, packages);
+    }
+    assert_eq!(unsafe { libc::umount(chosen.as_ptr()) }, 0);
     let [refusals, interrupted, damaged, approval_changes, installs] = sums;
     format!(
-        "refusals={refusals} interrupted={interrupted} damaged={damaged} approval_changes={approval_changes} installs={installs} streamed=6 disconnects=6 lost_receipts=2 replays=6"
+        "refusals={refusals} interrupted={interrupted} damaged={damaged} approval_changes={approval_changes} installs={installs} streamed=6 disconnects=6 lost_receipts=2 replays=6 receiver=2 receiver_refusals=4 idle_timeout=1"
     )
 }
 
@@ -576,4 +584,141 @@ fn stream(target: Slot, [active, old, new]: [Package; 3]) {
         assert!(cache_copies() == before);
     }
     rig.finish();
+}
+
+fn receiver(target: Slot, [active, old, new]: [Package; 3]) {
+    use bootctl::identity::{BOOT_ID_FILE, CHOSEN_DIR, RUNNING_SYSTEM_FILE, hex};
+    use std::process::{Command, Stdio};
+
+    let rig = Rig::new(active, old, target);
+    let simulated = rig.power_on().running().unwrap();
+    let boot = simulated.boot();
+    let chosen = Path::new(CHOSEN_DIR);
+    let write = |field: &str, data: &[u8]| {
+        fs::write(chosen.join(format!("opendot,{field}")), data).unwrap()
+    };
+    write("slot", format!("{}\0", boot.slot).as_bytes());
+    write(
+        "boot-reason",
+        format!("{}\0", boot.reason.name()).as_bytes(),
+    );
+    write("trial", &u32::from(boot.trial).to_be_bytes());
+    write("fail-count", &boot.fail_count.to_be_bytes());
+    write("record-seq", &boot.record_seq.to_be_bytes());
+    write("fit-sha256", &active.identity.fit_sha256);
+    let id = fs::read_to_string(BOOT_ID_FILE).unwrap();
+    let system = active.identity.system;
+    fs::write(
+        RUNNING_SYSTEM_FILE,
+        format!(
+            "format 1\nboot-id {}\nslot {}\nslot-policy uboot\nbytes {}\nsha256 {}\n",
+            id.trim_end(),
+            boot.slot,
+            system.bytes,
+            hex(&system.sha256)
+        ),
+    )
+    .unwrap();
+    let running = RunningSystem::read().unwrap();
+    assert_eq!(running.boot(), boot);
+    assert_eq!(running.build(), simulated.build());
+    let order = request(&running, target, new, 1);
+    let before = cache_copies();
+    let pin = "/etc/opendot/approver.pub";
+    let (other, approver) = keys();
+    fs::write("/run/opendot/approved", signed_at(1, &[active, old, new])).unwrap();
+    let launch = || {
+        nand::settle();
+        nand::ctl("logreset");
+        Command::new("/usr/bin/opendot-ubi-install")
+            .arg("--receive")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let invoke = |order: &Install| {
+        let mut child = launch();
+        let reply = otactl::install_stream::send(
+            order,
+            Path::new(BUILDS),
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            || Ok(()),
+        );
+        let result = child.wait_with_output().unwrap();
+        nand::settle();
+        (reply, result)
+    };
+    fs::write(pin, format!("{}\n", hex(&other.to_bytes()))).unwrap();
+    let (reply, result) = invoke(&order);
+    assert!(reply.is_err());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("bad-signature"),
+        "{result:?}"
+    );
+    assert!(nand::log().iter().all(|op| op.class == "read"));
+    assert!(before == cache_copies());
+    fs::write(pin, format!("{}\n", hex(&approver.to_bytes()))).unwrap();
+    let mut stale = order;
+    stale.boot_id[0] ^= 1;
+    let (reply, result) = invoke(&stale);
+    assert!(reply.is_err());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("wrong install boot or slot"));
+    assert!(nand::log().iter().all(|op| op.class == "read"));
+    assert!(before == cache_copies());
+    if target == Slot::A {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let mut child = launch();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(order.header().as_bytes()).unwrap();
+        let mut ready = [0; 6];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(&ready, b"ready\n");
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(45) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("installer stayed open without a payload");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let result = child.wait_with_output().unwrap();
+        drop(pipe);
+        assert!(start.elapsed() >= Duration::from_secs(29));
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("timed out"),
+            "{result:?}"
+        );
+        nand::settle();
+        assert!(nand::log().iter().all(|op| op.class == "read"));
+        assert!(before == cache_copies());
+    }
+    let (reply, result) = invoke(&order);
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    ordered(target, true);
+    let record = newest();
+    assert_eq!(reply.unwrap(), record.seq);
+    assert_eq!(records(), [record; 2]);
+    assert_eq!(record.active, boot.slot);
+    assert_eq!(rig.check(&new).name(), "New/New/bootable");
+    rig.finish();
+    for file in [RUNNING_SYSTEM_FILE, pin, "/run/opendot/approved"] {
+        fs::remove_file(file).unwrap();
+    }
 }

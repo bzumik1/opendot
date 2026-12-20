@@ -31,7 +31,8 @@ const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot-ssh SOCKET PUBLIC_KEY_HEX PRIVATE_DIR USER IPV4 PORT
-       opendot-ota-controller verify-slot-ssh PRIVATE_DIR USER IPV4 PORT SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE";
+       opendot-ota-controller verify-slot-ssh PRIVATE_DIR USER IPV4 PORT SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE
+       opendot-ota-controller install-ssh PRIVATE_DIR USER IPV4 PORT SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE BUILDS_DIR BOOT_ID_HEX RECORD_SEQUENCE";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -182,6 +183,58 @@ fn verify_slot(args: &[&str]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn install_ssh(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let [
+        dir,
+        user,
+        host,
+        port,
+        slot,
+        pin,
+        seq,
+        version,
+        path,
+        builds,
+        boot_id,
+        record,
+    ] = *args
+    else {
+        return Err(USAGE.into());
+    };
+    let slot = bootctl::Slot::from_letter(slot).ok_or(USAGE)?;
+    let (key, port) = endpoint(pin, port)?;
+    let approver = VerifyingKey::from_bytes(&key).map_err(|_| USAGE)?;
+    let approval_sequence = seq.parse::<u64>()?;
+    let record_sequence = record.parse::<u32>()?;
+    if !otactl::approved::is_name(version)
+        || approval_sequence.to_string() != seq
+        || record_sequence.to_string() != record
+    {
+        return Err(USAGE.into());
+    }
+    let list = otactl::approved::carried(Path::new(path))?.ok_or("missing approval list")?;
+    let approved = otactl::approved::Approved::open(&approver, &list)?;
+    if approved.sequence != approval_sequence {
+        return Err("unexpected approval sequence".into());
+    }
+    let request = bootctl::install::Install {
+        boot_id: unhex(boot_id).ok_or(USAGE)?,
+        slot,
+        seq: record_sequence,
+        approval_sequence: approved.sequence,
+        package: approved
+            .builds
+            .version(version)
+            .ok_or("version absent from approval")?
+            .package,
+    };
+    let prepared = otactl::install_stream::Prepared::open(&request, Path::new(builds))?;
+    let remote = boot_ssh::Endpoint::address(PathBuf::from(dir), user, host, port)?;
+    let installed = remote.install(prepared)?;
+    io::stdout().write_all(request.receipt(installed).as_bytes())?;
+    Ok(())
+}
+
 fn probe(device: &DeviceKey, port: u16) -> Result<String, Box<dyn Error>> {
     let socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
     let observation =
@@ -277,6 +330,7 @@ fn main() -> ExitCode {
         ["serve-boot-ssh", socket, key, dir, user, host, port] => {
             serve_boot(Path::new(socket), key, port, Some((dir, user, host)))
         }
+        ["install-ssh", ref rest @ ..] => install_ssh(rest),
         ["verify-slot-ssh", ref rest @ ..] => verify_slot(rest),
         ["observe-boot", key, port] => observe_boot(key, port),
         _ => Err(USAGE.into()),

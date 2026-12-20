@@ -1,3 +1,8 @@
+#[cfg(feature = "lab-install")]
+mod input;
+#[cfg(feature = "lab-install")]
+pub use input::install_stdin;
+
 use std::io::{self, Read, Write};
 
 pub use bootctl::install::Install;

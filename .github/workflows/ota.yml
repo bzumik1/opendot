@@ -61,6 +61,7 @@ jobs:
           test -x /usr/sbin/sshd
           python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller"
           python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller" --slot
+          python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller" --install
           python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller" --core
       - name: Generate signed lists and synthetic payloads at the two image sizes
         if: matrix.mode != 'all'
@@ -100,7 +101,7 @@ jobs:
           grep -Ex 'LAB refusal ok refused=2 writes_on_refusal=0 committed=1 seq=5 detached=yes seconds=[0-9]+' out/ubi-lab-net/refusal.log
           LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh active,lease,points
           LAB_LOG=install.log sh bootctl-ubi/lab/run-net.sh install
-          grep -Ex 'LAB install ok refusals=12 interrupted=6 damaged=8 approval_changes=2 installs=8 streamed=6 disconnects=6 lost_receipts=2 replays=6 seconds=[0-9]+' out/ubi-lab-net/install.log
+          grep -Ex 'LAB install ok refusals=12 interrupted=6 damaged=8 approval_changes=2 installs=8 streamed=6 disconnects=6 lost_receipts=2 replays=6 receiver=2 receiver_refusals=4 idle_timeout=1 seconds=[0-9]+' out/ubi-lab-net/install.log
           LAB_LOG=rounds.log sh bootctl-ubi/lab/run-net.sh rounds
           work=out/ubi-lab-net
           grep -Ex 'LAB active ok refused=4 trial_refusals=8 rollback_refusals=4 rollback_allowed=4 retained_trials=4 writes=0 retries=2 seconds=[0-9]+' "$work/points.log"

@@ -25,6 +25,40 @@ fn invalid() -> io::Error {
     io::Error::other("invalid boot SSH configuration or reply")
 }
 
+struct Channel {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl Channel {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+    fn finish(&self) -> io::Result<()> {
+        self.stream.shutdown(Shutdown::Write)
+    }
+}
+
+impl Read for &Channel {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        (&self.stream).read(buf)
+    }
+}
+
+impl Write for &Channel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        (&self.stream).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&self.stream).flush()
+    }
+}
+
 impl Endpoint {
     pub fn new(
         dir: PathBuf,
@@ -38,7 +72,7 @@ impl Endpoint {
         Ok(endpoint)
     }
 
-    fn address(dir: PathBuf, user: &str, host: &str, port: u16) -> io::Result<Self> {
+    pub fn address(dir: PathBuf, user: &str, host: &str, port: u16) -> io::Result<Self> {
         if !dir.is_absolute()
             || dir.canonicalize()? != dir
             || !user.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -168,10 +202,38 @@ impl Endpoint {
         length: usize,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
+        self.session(&command, deadline, |mut stream| {
+            for part in input {
+                stream.write_all(part)?;
+            }
+            stream.finish()?;
+            let mut answer = Vec::new();
+            stream.take(length as u64 + 1).read_to_end(&mut answer)?;
+            if answer.len() != length {
+                return Err(invalid());
+            }
+            Ok(answer)
+        })
+    }
+
+    pub fn install(&self, prepared: otactl::install_stream::Prepared) -> io::Result<u32> {
+        self.session(
+            "/usr/bin/opendot-ubi-install --receive",
+            Instant::now() + Duration::from_secs(600),
+            |stream| prepared.send(stream, stream, || stream.finish()),
+        )
+    }
+
+    fn session<T>(
+        &self,
+        command: &str,
+        deadline: Instant,
+        exchange: impl FnOnce(&Channel) -> io::Result<T>,
+    ) -> io::Result<T> {
         if self.host_pin()? != self.known {
             return Err(invalid());
         }
-        let (mut stream, peer) = UnixStream::pair()?;
+        let (stream, peer) = UnixStream::pair()?;
         let mut child = Command::new("/usr/bin/ssh")
             .env_clear()
             .current_dir(&self.dir)
@@ -206,38 +268,17 @@ impl Endpoint {
             .stdout(OwnedFd::from(peer))
             .stderr(Stdio::null())
             .spawn()?;
-        let remaining = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
-        };
+        let channel = Channel { stream, deadline };
         let result = (|| {
-            for part in input {
-                stream.set_write_timeout(Some(remaining()?))?;
-                stream.write_all(part)?;
-            }
-            stream.shutdown(Shutdown::Write)?;
-            let mut answer = vec![0; length + 1];
-            let mut count = 0;
+            let answer = exchange(&channel)?;
             loop {
-                stream.set_read_timeout(Some(remaining()?))?;
-                let n = stream.read(&mut answer[count..])?;
-                if n == 0 {
-                    break;
-                }
-                count += n;
-                if count == answer.len() {
-                    return Err(invalid());
-                }
-            }
-            loop {
-                remaining()?;
+                channel.remaining()?;
                 if let Some(status) = child.try_wait()? {
-                    if !status.success() || count != length {
-                        return Err(invalid());
-                    }
-                    answer.truncate(count);
-                    return Ok(answer);
+                    return if status.success() {
+                        Ok(answer)
+                    } else {
+                        Err(invalid())
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }

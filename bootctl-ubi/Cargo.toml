@@ -14,7 +14,12 @@ name = "bootctl_ubi"
 name = "guest"
 harness = false
 
+[[bin]]
+name = "opendot-ubi-install"
+required-features = ["lab-install"]
+
 [features]
+lab-install = []
 cannoli-read-only = []
 
 [dependencies]

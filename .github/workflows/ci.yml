@@ -24,6 +24,8 @@ jobs:
           cargo test --locked --lib --bins --test scrub --test health
           cargo clippy --locked --features cannoli-read-only --lib --bins --tests -- -D warnings
           cargo test --locked --features cannoli-read-only --lib --bins
+          cargo clippy --locked --features lab-install --lib --bin opendot-ubi-install -- -D warnings
+          cargo test --locked --features lab-install --lib --bin opendot-ubi-install
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
       - name: Compile the paired UBI guest and check its network fixtures

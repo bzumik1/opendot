@@ -55,6 +55,13 @@ BAD_SLOT_REPLIES = tuple(WRONG_FIELDS) + (
     "uppercase-hash", "empty", "unterminated", "trailing", "late-trailing", "doubled", "banner",
     "exit-after-reply", "exit-without-reply",
 )
+INSTALL_COMMAND = "/usr/bin/opendot-ubi-install --receive"
+READY = b"ready\n"
+SEQ_LAST = 0xFFFFFFFE
+BAD_RECEIPTS = (
+    "stale", "far", "wrong-header", "empty", "unterminated", "trailing", "late-trailing", "doubled", "banner",
+    "exit-after-receipt", "exit-without-receipt",
+)
 
 
 class Failure(Exception):
@@ -207,6 +214,82 @@ def answer_slot(state, settings):
     return status
 
 
+def next_seq(seq):
+    return seq + 1 if 1 <= seq < SEQ_LAST else 1
+
+
+def receipt(seq, header):
+    return f"installed {seq} {header}".encode()
+
+
+def other_slot(header):
+    fields = header.split(" ")
+    fields[2] = "b" if fields[2] == "a" else "a"
+    return " ".join(fields)
+
+
+def send(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def answer_install(state, settings):
+    with open(state / "launches", "ab") as launches:
+        launches.write(b"x")
+    mode = (state / "mode").read_text()
+    check(os.environ.get("SSH_ORIGINAL_COMMAND") == INSTALL_COMMAND, "the remote command differs")
+    check("SSH_TTY" not in os.environ and not os.isatty(0), "the remote command has a terminal")
+    header = bytearray()
+    while not header.endswith(b"\n"):
+        part = os.read(0, 1)
+        check(part and len(header) < 256, "the install header did not end")
+        header += part
+    header = header.decode()
+    check(header == settings["header"], "the install header differs")
+    check(not select.select([0], [], [], 0.3)[0], "bytes arrived before the peer was ready")
+    send(b"busy\n" if mode == "not-ready" else READY)
+    payload, count = hashlib.sha256(), 0
+    while (mode != "not-ready" or select.select([0], [], [], 1)[0]) and (part := os.read(0, 65536)):
+        payload.update(part)
+        count += len(part)
+    with open(state / "received", "a") as received:
+        received.write(f"{count} {payload.hexdigest()}\n")
+    following = next_seq(settings["seq"])
+    good = receipt(following, header)
+    reply, status = good, 0
+    if mode == "skip":
+        reply = receipt(next_seq(following), header)
+    elif mode == "stale":
+        reply = receipt(settings["seq"], header)
+    elif mode in ("not-ready", "empty"):
+        reply = b""
+    elif mode == "far":
+        reply = receipt(next_seq(next_seq(following)), header)
+    elif mode == "wrong-header":
+        reply = receipt(following, other_slot(header))
+    elif mode == "unterminated":
+        reply = good[:-1]
+    elif mode == "trailing":
+        reply = good + b"x"
+    elif mode == "doubled":
+        reply = good * 2
+    elif mode == "banner":
+        reply = b"hello\n" + good
+    elif mode == "exit-after-receipt":
+        status = 3
+    elif mode == "exit-without-receipt":
+        reply, status = b"", 3
+    else:
+        check(mode in ("good", "late-trailing"), "the peer mode is unknown")
+    send(reply)
+    if mode == "late-trailing":
+        time.sleep(0.3)
+        send(b"\n")
+    with open(state / "served", "a") as served:
+        served.write(mode + "\n")
+    return status
+
+
 def peer(state):
     def expired(*_):
         raise Failure("the query did not end in time")
@@ -215,6 +298,8 @@ def peer(state):
     signal.alarm(8)
     try:
         settings = json.loads((state / "settings").read_text())
+        if "header" in settings:
+            return answer_install(state, settings)
         if "approver" in settings:
             return answer_slot(state, settings)
         return answer_query(state)
@@ -667,11 +752,257 @@ def exercise_slot(controller_path, root, cleanup):
     print("ok: private files are unchanged and no private key is printed", flush=True)
 
 
+class InstallBench:
+    def __init__(self, controller_path, root, state, server, private, user, approver, packages, defaults):
+        self.controller_path = controller_path
+        self.root = root
+        self.state = state
+        self.server = server
+        self.private = private
+        self.user = user
+        self.approver = approver
+        self.packages = packages
+        self.defaults = defaults
+        self.environment = {key: value for key, value in os.environ.items() if not key.startswith("SSH_")}
+        self.printed = []
+        self.attempts = 0
+
+    def launches(self):
+        path = self.state / "launches"
+        return path.stat().st_size if path.exists() else 0
+
+    def healthy(self, label):
+        faults = lines(self.state / "faults")
+        check(not faults, f"{label}: {faults[0] if faults else ''}")
+
+    def header(self, request):
+        package = self.packages.get(request["version"], self.packages["2.0"])
+        return (f"ODINSTALL1 {request['boot_id']} {request['slot']} {request['record']} {request['sequence']} "
+                f"{package['fit_bytes']} {package['fit']} {package['system_bytes']} {package['system']}\n")
+
+    def attempt(self, mode, changes):
+        request = dict(self.defaults, **changes)
+        (self.state / "mode").write_text(mode)
+        settings = {"header": self.header(request), "seq": int(request["record"])}
+        (self.state / "settings").write_text(json.dumps(settings))
+        self.attempts += 1
+        approved = self.root / f"install-approved-{self.attempts}"
+        if request["listing"] is not None:
+            private_file(approved, request["listing"])
+        result = subprocess.run(
+            [self.controller_path, "install-ssh", self.private, self.user, "127.0.0.1", str(self.server.port),
+             request["slot"], self.approver, str(request["sequence"]), request["version"], approved,
+             request["builds"], request["boot_id"], str(request["record"])],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=self.environment, cwd=self.root,
+        )
+        self.printed += [result.stdout, result.stderr]
+        return request, result
+
+    def settled(self, label, served):
+        deadline = time.monotonic() + 5
+        while len(lines(self.state / "served")) == served:
+            check(time.monotonic() < deadline, f"{label}: the peer did not finish")
+            time.sleep(0.02)
+
+    def delivered(self, label, request, received):
+        package = self.packages[request["version"]]
+        expected = f"{package['payload_bytes']} {package['payload']}"
+        check(lines(self.state / "received")[received:] == [expected],
+              f"{label}: the peer did not receive the system and FIT followed by EOF")
+
+    def accepted(self, label, mode="good", **changes):
+        launches = self.launches()
+        served, received = len(lines(self.state / "served")), len(lines(self.state / "received"))
+        request, result = self.attempt(mode, changes)
+        self.healthy(label)
+        check(self.launches() == launches + 1, f"{label}: the installer was not launched exactly once")
+        check(lines(self.state / "served")[served:] == [mode], f"{label}: the peer did not send its receipt")
+        self.delivered(label, request, received)
+        check(result.returncode == 0, f"{label}: the controller failed with status {result.returncode}")
+        following = next_seq(int(request["record"]))
+        installed = next_seq(following) if mode == "skip" else following
+        check(result.stdout == receipt(installed, self.header(request)),
+              f"{label}: the controller printed another receipt")
+        print(f"ok: {label}", flush=True)
+
+    def bad_receipt(self, label, mode):
+        launches = self.launches()
+        served, received = len(lines(self.state / "served")), len(lines(self.state / "received"))
+        request, result = self.attempt(mode, {})
+        self.settled(label, served)
+        self.healthy(label)
+        check(self.launches() == launches + 1, f"{label}: the installer was not launched exactly once")
+        if mode == "not-ready":
+            check(lines(self.state / "received")[received:] == [f"0 {hashlib.sha256().hexdigest()}"],
+                  f"{label}: the payload was sent to a peer that was not ready")
+        else:
+            self.delivered(label, request, received)
+        if mode != "late-trailing":
+            check(lines(self.state / "served")[served:] == [mode], f"{label}: the peer did not send its receipt")
+        check(result.returncode == 1 and result.stdout == b"", f"{label}: the receipt was not refused")
+        print(f"ok: {label}", flush=True)
+
+    def refused(self, label, connects=False, **changes):
+        launches = self.launches()
+        mark = len(self.server.text())
+        _, result = self.attempt("good", changes)
+        self.healthy(label)
+        check(self.launches() == launches, f"{label}: the installer was launched")
+        check(result.returncode == 1 and result.stdout == b"", f"{label}: the controller did not refuse")
+        attempt = self.server.text()[mark:]
+        if connects:
+            check("Connection from" in attempt, f"{label}: the controller did not reach the server")
+            check("Accepted" not in attempt, f"{label}: the controller authenticated")
+        else:
+            check("Connection from" not in attempt, f"{label}: the controller connected")
+        print(f"ok: {label}", flush=True)
+
+
+def snapshot(directory):
+    return {path.name: (path.read_bytes(), path.stat().st_mode) for path in directory.iterdir()}
+
+
+def exercise_install(controller_path, root, cleanup):
+    keygen, openssl = program("ssh-keygen"), program("openssl")
+    check(os.access("/usr/bin/ssh", os.X_OK), "/usr/bin/ssh is not installed")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    private, state, builds = root / "private", root / "state", root / "builds"
+    for directory in (private, state, builds):
+        directory.mkdir(mode=0o700)
+    for path in (root / "client", root / "host", root / "other-host"):
+        run(keygen, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", path)
+    identity = (root / "client").read_bytes()
+    private_file(private / "identity", identity)
+    kind, encoded = (root / "host.pub").read_text().split()[:2]
+    check(kind == "ssh-ed25519", "the host key is not ed25519")
+    private_file(private / "known_hosts", f"opendot {kind} {encoded}\n".encode())
+    original = snapshot(private)
+
+    packages, approvals = {}, []
+    for version, system, fit in (("1.0", os.urandom(4096), os.urandom(1000)),
+                                 ("2.0", os.urandom(49 * 4096), os.urandom(70001))):
+        package = {
+            "fit_bytes": len(fit), "fit": hashlib.sha256(fit).hexdigest(),
+            "system_bytes": len(system), "system": hashlib.sha256(system).hexdigest(),
+            "payload_bytes": len(system) + len(fit), "payload": hashlib.sha256(system + fit).hexdigest(),
+        }
+        private_file(builds / f"{package['system']}.sqfs", system)
+        private_file(builds / f"{package['fit']}.itb", fit)
+        packages[version] = package
+        approvals.append((version, package["fit_bytes"], package["fit"], package["system_bytes"], package["system"]))
+    large = packages["2.0"]
+    check(large["system_bytes"] > 65536 and large["fit_bytes"] > 65536, "the large package fits in one chunk")
+    built = snapshot(builds)
+
+    seed, other_seed = os.urandom(32), os.urandom(32)
+    approver, listing = approved_list(openssl, seed, 7, approvals)
+    _, foreign = approved_list(openssl, other_seed, 7, approvals)
+    signature_at = listing.rindex(b"signature ") + len(b"signature ")
+    corrupt = listing[:signature_at] + (b"0" if listing[signature_at:signature_at + 1] != b"0" else b"1") \
+        + listing[signature_at + 1:]
+    tampered = listing.replace(f"build 2.0 {large['fit_bytes']} ".encode(),
+                               f"build 2.0 {large['fit_bytes'] + 1} ".encode())
+    check(tampered != listing, "the approval list was not tampered")
+    unsigned = approved_body(7, approvals)
+
+    def variant(name, change):
+        path = root / f"builds-{name}"
+        shutil.copytree(builds, path)
+        change(path)
+        return path
+
+    system_name, fit_name = f"{large['system']}.sqfs", f"{large['fit']}.itb"
+
+    def corrupt_system(path):
+        data = bytearray((path / system_name).read_bytes())
+        data[70000] ^= 1
+        (path / system_name).write_bytes(data)
+
+    def extend_fit(path):
+        with open(path / fit_name, "ab") as file:
+            file.write(b"x")
+
+    def link_fit(path):
+        (path / fit_name).unlink()
+        (path / fit_name).symlink_to(builds / fit_name)
+
+    broken = {
+        "a missing system image": variant("no-system", lambda path: (path / system_name).unlink()),
+        "a missing FIT": variant("no-fit", lambda path: (path / fit_name).unlink()),
+        "a corrupted system image": variant("corrupt-system", corrupt_system),
+        "a FIT with an extra byte": variant("long-fit", extend_fit),
+        "a truncated FIT": variant("short-fit", lambda path: os.truncate(path / fit_name, large["fit_bytes"] - 1)),
+        "a symlinked FIT": variant("linked-fit", link_fit),
+        "a missing builds directory": root / "no-builds",
+    }
+
+    server = Server(root, state, user, (root / "client.pub").read_bytes())
+    cleanup.callback(server.stop)
+    server.start(root / "host")
+    defaults = {"slot": "a", "sequence": 7, "version": "2.0", "listing": listing, "builds": str(builds),
+                "boot_id": os.urandom(16).hex(), "record": 7}
+    bench = InstallBench(controller_path, root, state, server, private, user, approver, packages, defaults)
+
+    bench.accepted("a multi-chunk package is installed into slot a")
+    bench.accepted("a single-chunk package is installed into slot b", slot="b", version="1.0", record=41)
+    bench.accepted("the last record sequence wraps to the first", slot="b", record=SEQ_LAST)
+    bench.accepted("a receipt two sequences ahead is accepted", "skip")
+    bench.accepted("a skipped receipt wraps after the last sequence", "skip", slot="b", version="1.0",
+                   record=SEQ_LAST - 1)
+
+    for record in ("0", str(2**32 - 1), "07", "-1"):
+        bench.refused(f"record sequence {record} is refused locally", record=record)
+    for slot, boot_id in (("c", defaults["boot_id"]), ("a", "AB" * 16),
+                          ("a", defaults["boot_id"][:-2])):
+        bench.refused("a malformed install request is refused locally", slot=slot, boot_id=boot_id)
+    bench.refused("a version outside the list is refused without a connection", version="3.0")
+    bench.refused("an approval sequence mismatch is refused without a connection", sequence=8)
+    bench.refused("a padded approval sequence is refused without a connection", sequence="07")
+    for label, data in (("signed by another key", foreign), ("with a corrupt signature", corrupt),
+                        ("with a tampered build", tampered), ("without a signature", unsigned),
+                        ("over the size limit", listing + b"x" * 16384)):
+        bench.refused(f"a list {label} is refused without a connection", listing=data)
+    bench.refused("a missing approval list is refused without a connection", listing=None)
+    for label, path in broken.items():
+        bench.refused(f"{label} is refused without a connection", builds=str(path))
+    for name in ("identity", "known_hosts"):
+        file = private / name
+        file.chmod(0o644)
+        bench.refused(f"unsafe mode on {name} is refused without a connection")
+        file.chmod(0o600)
+    hosts = private / "known_hosts"
+    hosts.write_bytes(original["known_hosts"][0] * 2)
+    bench.refused("an extra host pin is refused without a connection")
+    hosts.write_bytes(original["known_hosts"][0])
+    bench.accepted("installation recovers after refused inputs")
+
+    bench.bad_receipt("the payload waits until the peer is ready", "not-ready")
+    for mode in BAD_RECEIPTS:
+        bench.bad_receipt(f"a bad receipt is refused ({mode})", mode)
+    bench.accepted("installation recovers after bad receipts", slot="b")
+
+    server.stop()
+    server.start(root / "other-host")
+    bench.refused("a server with another key is refused without a launch", connects=True)
+    server.stop()
+    server.start(root / "host")
+    bench.accepted("installation recovers with the original key")
+
+    check(snapshot(private) == original, "the private directory changed")
+    check(snapshot(builds) == built, "the builds directory changed")
+    printed = b"".join(bench.printed) + server.text().encode()
+    secrets = [seed, seed.hex().encode(), other_seed, other_seed.hex().encode()]
+    secrets += [line for line in identity.splitlines() if line and not line.startswith(b"-----")]
+    check(not any(secret in printed for secret in secrets), "private key material was printed")
+    print("ok: private files and builds are unchanged and no private key is printed", flush=True)
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--peer":
         return peer(Path(sys.argv[2]))
-    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] in ("--core", "--slot")):
-        print("usage: python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER [--core | --slot]", file=sys.stderr)
+    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] in ("--core", "--slot", "--install")):
+        print("usage: python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER [--core | --slot | --install]",
+              file=sys.stderr)
         return 2
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -680,6 +1011,11 @@ def main():
             with tempfile.TemporaryDirectory(prefix="boot-ssh-") as name, contextlib.ExitStack() as cleanup:
                 exercise_slot(os.path.abspath(sys.argv[1]), Path(name), cleanup)
             print("slot verification over SSH: all checks passed")
+            return 0
+        if len(sys.argv) == 3 and sys.argv[2] == "--install":
+            with tempfile.TemporaryDirectory(prefix="boot-ssh-") as name, contextlib.ExitStack() as cleanup:
+                exercise_install(os.path.abspath(sys.argv[1]), Path(name), cleanup)
+            print("installation over SSH: all checks passed")
             return 0
         for scenario in (("core",) if len(sys.argv) == 3 else ("replies", "outages")):
             with tempfile.TemporaryDirectory(prefix="boot-ssh-") as name, contextlib.ExitStack() as cleanup:

@@ -38,3 +38,18 @@ pub fn start_volume_update(volume: &File, bytes: u32) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "lab-install")]
+pub fn wait_readable(file: &File, timeout: i32) -> io::Result<()> {
+    let mut entry = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&raw mut entry, 1, timeout) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        _ if entry.revents & (libc::POLLIN | libc::POLLHUP) != 0 => Ok(()),
+        _ => Err(io::Error::other("install input unavailable")),
+    }
+}
