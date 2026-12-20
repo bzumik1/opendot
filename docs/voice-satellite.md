@@ -254,6 +254,8 @@ The test STT takes up to two seconds of incoming PCM and compares it with the tw
 
 The test sends “lights on” alone first. It must start no pipeline. A wake phrase followed by a reversed command must stop before intent handling. Then “Okay Nabu” followed by “lights on” and “lights off” in separate runs must produce the expected transcripts, completed actions and exactly two state changes. The test compares each STT sample with a separate reconstruction of the simulated microphone and checks the wake phrase ended before the transmitted audio began. This run is separate from the [ARM64 virtual sound card test](voice-input.md#wake-phrase-and-command-on-the-guest-clock).
 
+Each wake-phrase recording has an artificial pause between the word and the command: `PAUSE` in `tools/ha-core-light-check.py` is 12,000 samples at 16 kHz, which is 750 ms. These successes therefore do not test joined speech, where the command follows the word directly. Where the audio at the speech engine begins in that case is reported in [the command clip and the speech in it](wake-word.md#the-command-clip-and-the-speech-in-it).
+
 Use the static release agent built with `simulated-voice-input` as in [the input checks](voice-input.md#with-a-real-home-assistant-core). Generate the recordings with flite and SoX in a dedicated directory containing only these test clips.
 
 ```sh
@@ -320,6 +322,20 @@ For the remote lamp the test TTS inserts two seconds of silence, “Okay Nabu”
 The microphone must advance through the entire phrase and the gate's retention interval before the response ends. Even a detection that the agent refuses counts as a failure. The test checks for extra capture starts, requests, transcripts and Assist runs through two seconds after playback. The next fresh wake phrase must still start the local off command. This tests a delayed copy at full volume. The software sink and microphone have no acoustic coupling.
 
 On 2026-12-19 both clock modes passed 145 checks each with Core 2026.12.2. The count includes microphone status polls and can vary with timing. A control build omitted the responding, playing and quiet checks in `Voice::listening` only. It detected the replayed phrase, then refused the request in `Voice::wake`. The test failed on that detection.
+
+On 2026-12-20 the HP host ran the five light modes once per mode and clock with the static x86-64 agent from f2e31cb, the same five synthetic PCM clips and stock Core 2026.12.2 in a loopback-only container. The stepped and host-clock runs used separate temporary directories and logs. All ten runs passed.
+
+| Mode | Stepped clock | Host clock |
+|---|---:|---:|
+| `wake-light` | 81 | 81 |
+| `wake-light:age50` | 81 | 81 |
+| `wake-light-gap` | 105 | 105 |
+| `wake-light-answer` | 132 | 132 |
+| `wake-light-feedback` | 147 | 147 |
+
+Both `wake-light-gap` runs ended the speech call on the partial command with `CancelledError`, with no transcript, intent or light change. In both `wake-light-answer` runs the output received each reply sample for sample: 76,487 samples for each local acknowledgement and 38,316 for the remote reply. Both `wake-light-feedback` runs saw no extra transcription or pipeline run. The totals differ from those of 2026-12-19 above; the check scripts were revised after those runs and the count includes polls, so compare only the two clocks. These are synthetic clips and the test speech engine on simulated timelines. They say nothing about arbitrary speech, acoustics or hardware.
+
+The cancellation in `wake-light-gap` reached Core and the speech call ended. This differs from the lost stop in [Mute when the cancellation cannot reach Core](#mute-when-the-cancellation-cannot-reach-core), where stock Core finished recognition on a partial stream and reached `intent-start`.
 
 ### A stalled connection with Home Assistant
 
