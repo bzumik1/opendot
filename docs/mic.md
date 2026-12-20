@@ -249,6 +249,8 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 On the first read containing `KEY_MUTE`, the guarded reader revokes the active session before it asks the kernel for another batch. It reports `Unknown` while the key is held and on the poll containing its release. A valid tap has a press, one switch change and a release, with optional repeats while held. A switch may also change independently. A key never supplies a switch level or proves polarity. A release without the change, a duplicate press, an extra change during a press or a polling fault during a tap makes the sequence unreliable. The reader stays closed for its lifetime, even if the cached switch still says unmuted. This conservative rule can reject a physical tap if the key release arrives before the switch change. Neither the order nor a maximum delay is established for all boards.
 
+After `SYN_DROPPED`, the press itself may have disappeared while the key remains held. The reader revokes audio before the next event read. After draining, it checks `EVIOCGKEY` on the separate state descriptor. A held key or an unreadable bit leaves the reader closed for its lifetime. A clear bit allows normal recovery only if there is no other evidence of an interrupted gesture. A whole tap lost before this query can still go undetected.
+
 **One poll** stamps the time *T*, asks for the state, then drains the queue until it would block. It returns, in this order:
 
 - `Muted` at the edge's own time for every edge to muted, also when the switch is back to unmuted by the time of the poll. The gate closes, discards the retention and starts a new hold;

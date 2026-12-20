@@ -216,8 +216,31 @@ fn missing_edge(path: &Path) {
     println!("INPUT-MUTE key=1 held=refused revoked=1 missing_edge=blocked");
 }
 
+fn hidden_press(path: &Path) {
+    let mut stream = Stream::new(path);
+    let mut session = stream.streaming();
+    send("mute-down");
+    send("flood");
+    assert_eq!(stream.cut(&mut session, 2), Status::EventsLost);
+    for command in [None, Some("mute-up")] {
+        if let Some(command) = command {
+            send(command);
+        }
+        for _ in 0..100 {
+            assert_eq!(
+                stream.step(),
+                State::Closed(Reason::Switch(Status::BadSequence))
+            );
+            assert!(stream.tap.start(160).is_none());
+            lost(&mut session);
+        }
+    }
+    println!("INPUT-HIDDEN revoked=1 held=blocked released=blocked");
+}
+
 pub fn run(path: &Path) {
     missing_edge(path);
+    hidden_press(path);
     let mut stream = Stream::new(path);
     let mut first = stream.streaming();
     send("mute");

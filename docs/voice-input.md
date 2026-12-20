@@ -310,6 +310,8 @@ The [edge test](../tools/input-probe/edges.rs) checks two independent pairs of d
 
 The [stream test](../tools/input-probe/voice.rs) delivers interleaved six-channel S32_LE periods of 960 frames. It reads nonzero 16 kHz audio, leaves a known number of samples in the session queue and sends a mute pulse followed by enough button events to overflow the kernel queue. The cached switch has already returned to open. The next period must report `EventsLost`, skip the listener callback and discard every queued sample before the second event read. After at least 250 ms of generated time a fresh session can deliver audio. The old session must remain lost. Unregistering the device during the fresh session must discard all queued samples before the first event read following the failed state query. A failed reopen keeps the tap closed.
 
+A separate stream starts with an open switch. The guest holds Mute and floods the queue until the original press is lost. No switch edge follows. The tap must discard the queued audio before the second read and refuse new sessions for 100 generated periods while held and 100 more after release. The old session must remain lost throughout. The test requires the `INPUT-HIDDEN` result on both ring layouts.
+
 On 2026-12-20 the Linux 6.12.120 guest passed both checks. In a separate build, querying the cached state on the event descriptor erased the pulse and failed the edge check. A build that omitted immediate queue closure in the input callback failed before the second event read.
 
 This verifies revocation at the tap. It does not measure real switch latency, prove the wiring or retract a sample already read by a network client.

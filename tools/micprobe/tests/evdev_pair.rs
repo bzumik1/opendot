@@ -513,6 +513,42 @@ fn an_overflow_of_the_client_buffer_is_lost_events() {
 }
 
 #[test]
+fn overflow_checks_the_mute_key_on_the_state_descriptor_before_recovery() {
+    for (key, bytes, blocked) in [
+        (Some(113), 16, true),
+        (None, 14, true),
+        (Some(115), 15, false),
+    ] {
+        let sim = Sim::new(CLEAN);
+        let mut s = sim.events();
+        assert_eq!(sim.poll(&mut s).status, Status::Verifying);
+        assert_eq!(kinds(&sim.poll(&mut s)), [Unmuted]);
+        {
+            let mut m = sim.edit();
+            m.calls.clear();
+            m.key = key;
+            m.key_bytes = bytes;
+            let now = m.now;
+            m.clients[0].pass(now, 0, 3, 0);
+            m.clients[0].pass(now, 0, 0, 0);
+        }
+        let p = sim.poll(&mut s);
+        assert_eq!(p.status, Status::EventsLost);
+        assert_eq!(kinds(&p), [Unknown]);
+        assert!(matches!(sim.get().calls.last(), Some(Call::Keys(1))));
+        sim.edit().key = None;
+        sim.edit().key_bytes = 16;
+        let next = sim.poll(&mut s);
+        if blocked {
+            assert_eq!(next.status, Status::BadSequence);
+            assert_eq!(kinds(&next), [Unknown]);
+        } else {
+            assert_eq!(kinds(&next), [Unmuted]);
+        }
+    }
+}
+
+#[test]
 fn the_same_input_is_taken_back_after_a_reopen() {
     let sim = Sim::new(CLEAN);
     let mut s = sim.events();

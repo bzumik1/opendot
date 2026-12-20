@@ -20,6 +20,7 @@ done
 test "$(grep -cx 'INPUT-PASS clients=3 overflow=2 removed=3' "$log")" = 1
 test "$(grep -cx 'INPUT-LOSS mute_press=2 released=2 next_read_clear=1' "$log")" = 1
 test "$(grep -cx 'INPUT-MUTE key=1 held=refused revoked=1 missing_edge=blocked' "$log")" = 1
+test "$(grep -cx 'INPUT-HIDDEN revoked=1 held=blocked released=blocked' "$log")" = 1
 test "$(grep -cx 'INPUT-VOICE streaming=2 lost=1 recovered=1 removed=1' "$log")" = 1
 test "$(grep -cx 'INPUT-EDGES short=1 lost=1 unverified=1' "$log")" = 1
 test "$(grep -cx 'LIGHT-PASS settings=16 channels=2 recovered=18' "$log")" = 1

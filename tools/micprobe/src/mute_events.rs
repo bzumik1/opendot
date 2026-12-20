@@ -218,6 +218,14 @@ where
         if drained.doubt.is_some() {
             close();
         }
+        if drained
+            .events
+            .iter()
+            .any(|e| e.kind == EV_SYN && e.code == SYN_DROPPED)
+            && dev.require_released_mute_key().is_err()
+        {
+            self.key = MuteKey::Invalid;
+        }
         if drained.gone || state.is_err() {
             self.device = None;
             self.failures += 1;
