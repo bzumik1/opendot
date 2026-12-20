@@ -1556,8 +1556,12 @@ pub(crate) mod tests {
             let result = lines.find(|line| line.starts_with("weekly:")).unwrap();
             assert_eq!(result, expected);
         };
-        if phase == "service" {
-            report(1_800_000_000, "weekly: verified both boot volumes");
+        match phase {
+            "service" => report(1_800_000_000, "weekly: verified both boot volumes"),
+            "after-success" => report(1_800_000_060, "weekly: not due"),
+            "after-attempt" => report(1_800_604_860, "weekly: not due"),
+            "remounted" => (),
+            _ => panic!("unknown weekly service phase"),
         }
         let saved = fs::read(&checkpoint).unwrap();
         report(1_900_000_000, "weekly: not due");
@@ -1588,7 +1592,7 @@ pub(crate) mod tests {
         let phase = std::env::var("OPENDOT_SCAN_PHASE").unwrap();
         if matches!(
             phase.as_str(),
-            "service" | "remounted" | "unmounted" | "readonly"
+            "service" | "remounted" | "unmounted" | "readonly" | "after-success" | "after-attempt"
         ) {
             weekly_service(&root, &phase);
             println!("LAB scan {:?} {phase}", running.boot().slot);

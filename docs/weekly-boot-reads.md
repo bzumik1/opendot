@@ -18,6 +18,20 @@ After the first successful scan and clean termination the guest unmounts UBIFS, 
 
 The lab uses disposable credentials and simulated boot identity. The other schedule tests use tmpfs. The guest has only loopback. A production service still needs a trusted time source, durable schedule storage, a provisioned approver, board-specific access controls and verification of real UBI relocation. The lab binary must stay out of device images.
 
+## Emergency restarts with UBIFS mounted
+
+The separate `weeklyreset` group runs four emergency kernel restarts in ARM64 QEMU. Run it alone with the same guest and inputs as `clock,scrub`. The runner enables kernel log level 7 and [checks the recovery messages](../bootctl-ubi/lab/check-weekly-reset.sh) for volume 17 in order.
+
+```sh
+LAB_LOG=weekly-reset.log sh bootctl-ubi/lab/run-net.sh weeklyreset
+```
+
+For each active slot the standalone agent first completes a scan and shuts down. The guest resets the kernel without unmounting UBIFS. On the next boot the guest recovers the checkpoint, asks the agent to accept a new time reference about a minute after the success and then advances simulated uptime to the weekly deadline. The second restart occurs inside the maintenance library after the attempt file and directory have been synced and both FITs opened, before reading their payloads. The next boot must recover the attempt and retain the prior success. This time the retry is due after one hour.
+
+Each boot checks that the Linux boot UUID changed and gives the simulated device a new boot ID. The driver’s separate test state holds the step, previous kernel UUID, digest of both volume tables, mappings outside the schedule volume and the matching raw cache records, plus the expected checkpoint inode and bytes. The harness compares this evidence without restoring the file. The guest regenerates the signed fixture list and test credentials. After UBIFS recovery it checks the actual slot and running build, the saved state and the new boot reference. A second client clock far ahead must leave the new reference intact. The library then skips a poll one nanosecond before the deadline. The final hourly retry must verify the payloads and clear the pending attempt.
+
+QEMU retains the synthetic flash across kernel resets. Both resets follow completed checkpoint writes. These runs exercise unclean filesystem recovery and do not simulate torn writes inside UBIFS, a physical power cut during a boot record commit or the behaviour of the Echo’s NAND.
+
 ## Automated maintenance checks
 
 The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in the ARM64 job. It uses the two generated full-size pairs. The clock test uses a Rust Noise client inside the guest to simulate the Home Assistant time response. The separate API workflow tests the Python client. No week of wall time passes.

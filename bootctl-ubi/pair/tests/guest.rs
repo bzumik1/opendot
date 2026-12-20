@@ -95,7 +95,8 @@ fn wanted() -> Option<Vec<String>> {
     let mut selected = Vec::new();
     for name in list.split(',') {
         assert!(
-            name == "reset" || groups::GROUPS.iter().any(|(group, _)| *group == name),
+            matches!(name, "reset" | "weeklyreset")
+                || groups::GROUPS.iter().any(|(group, _)| *group == name),
             "unknown group {name:?}"
         );
         assert!(
@@ -111,6 +112,15 @@ fn run() {
     volumes::refuse_everything_but_the_lab().unwrap();
     net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
     let only = wanted();
+    if let Some(selected) = &only
+        && selected.iter().any(|name| name == "weeklyreset")
+    {
+        assert_eq!(selected.len(), 1);
+        groups::weekly_reset();
+        println!("LAB physical power cuts: 0");
+        println!("LAB PASSED");
+        return;
+    }
     let skip = |name: &str| match &only {
         Some(list) => !list.iter().any(|w| w == name),
         None => groups::ONLY_BY_NAME.contains(&name),

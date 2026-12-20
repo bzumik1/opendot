@@ -1,5 +1,6 @@
 #[path = "clock.rs"]
 mod clock;
+pub use clock::weekly_store::weekly_reset;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Seek;

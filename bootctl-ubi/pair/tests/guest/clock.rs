@@ -64,7 +64,7 @@ fn exchange(id: &[u8; 16], seconds: u64, epoch: &str) -> Option<TimeSample> {
 }
 
 #[path = "weekly_store.rs"]
-mod weekly_store;
+pub mod weekly_store;
 
 fn fixture(current: &bootctl::RunningSystem, root: &Path) {
     use crate::common::{chosen, stage1, uuid};
