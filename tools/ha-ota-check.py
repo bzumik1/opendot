@@ -17,6 +17,7 @@ import time
 import aiohttp
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from ha_boot_check import exercise
 from homeassistant import bootstrap, runner
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.components import conversation
@@ -1458,6 +1459,10 @@ async def real_rounds(home):
 
 
 async def scenario(root, mode):
+    if mode == "boot":
+        lab = Lab(root)
+        await exercise(Home(lab), check, lab.config)
+        return
     lab = Aside(Lab(root))
     real = mode in ("real", "real-rounds")
     await lab.prepare(real)
@@ -1556,11 +1561,12 @@ def main():
         run(resumed(*sys.argv[2:]), "note: after the restart")
         return
     mode = sys.argv[1]
-    if mode not in ("checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
-        raise SystemExit("mode: checks, fallback, unclear, outages, rounds, all, real or real-rounds")
+    if mode not in ("boot", "checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
+        raise SystemExit("mode: boot, checks, fallback, unclear, outages, rounds, all, real or real-rounds")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     if mode == "all":
+        subprocess.run([sys.executable, __file__, "boot"], check=True)
         subprocess.run([sys.executable, __file__, "fallback"], check=True)
     run(in_own_directory(mode), "PASS")
 

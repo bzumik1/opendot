@@ -1,0 +1,58 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "OpenDot Boot",
+        "description": "Add a read-only view of which system an OpenDot device booted. The controller next to Home Assistant must serve this device on opendot_boot/NAME.sock in the configuration directory.",
+        "data": {
+          "name": "Name",
+          "public_key": "Device public key"
+        },
+        "data_description": {
+          "name": "Name of the controller socket without .sock: a lowercase letter, then up to 31 lowercase letters, digits or underscores.",
+          "public_key": "The pinned ed25519 public key of the device, 64 lowercase hexadecimal digits."
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Use a lowercase letter, then up to 31 lowercase letters, digits or underscores.",
+      "invalid_public_key": "Enter exactly 64 lowercase hexadecimal digits.",
+      "name_exists": "Another device already uses this name.",
+      "cannot_connect": "The controller gave no fresh observation of the device. Check that it serves opendot_boot/NAME.sock and that the device is reachable.",
+      "invalid_answer": "The controller sent an answer that is not a valid observation.",
+      "wrong_device": "The controller answered for a device with another public key."
+    },
+    "abort": {
+      "already_configured": "A device with this public key is already configured.",
+      "already_in_progress": "A device with this public key is already being added."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "boot": {
+        "name": "Boot",
+        "state": {
+          "committed": "Committed",
+          "other-slot": "Other slot",
+          "undecided": "Undecided"
+        },
+        "state_attributes": {
+          "boot_id": { "name": "Boot ID" },
+          "slot": { "name": "Running slot" },
+          "reason": { "name": "Boot reason" },
+          "fail_count": { "name": "Failed boots" },
+          "boot_seq": { "name": "Record sequence at boot" },
+          "current_seq": { "name": "Current record sequence" },
+          "fit_sha256": { "name": "FIT SHA-256" },
+          "system_bytes": { "name": "System size in bytes" },
+          "system_sha256": { "name": "System SHA-256" }
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "cannot_connect": { "message": "The controller gave no fresh observation of the device." },
+    "invalid_answer": { "message": "The controller sent an answer that is not a valid observation." },
+    "wrong_device": { "message": "The controller answered for a device with another public key." }
+  }
+}

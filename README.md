@@ -86,6 +86,7 @@ procfs, without emulating the Echo board or peripherals.
 
 - [Wi-Fi recovery](docs/wifi-recovery.md) and [bench boot history](docs/mainline-uboot.md)
 - [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
+- [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
 - [Production checklist](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 

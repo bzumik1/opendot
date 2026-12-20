@@ -9,7 +9,7 @@ if [ "$#" -eq 1 ] && [ "$1" = --print-image ]; then
 fi
 mode=${4:-all}
 if [ $# -lt 3 ] || [ $# -gt 6 ] || [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; then
-	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR [checks|fallback|unclear|outages|rounds|all]" >&2
+	echo "usage: $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR [boot|checks|fallback|unclear|outages|rounds|all]" >&2
 	echo "       $0 STATIC_X86_64_CONTROLLER STATIC_X86_64_SIMULATOR STATIC_X86_64_SUPERVISOR real|real-rounds APPROVALS_DIR TEST_PACKAGE_DIR" >&2
 	exit 2
 fi

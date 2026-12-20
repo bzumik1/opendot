@@ -34,37 +34,52 @@ fn key(path: &Path) -> io::Result<SigningKey> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [path] = args.as_slice() else {
-        return Err(io::Error::other("usage: opendot-boot-observe SEED_FILE"));
+    let (path, samples) = match args.as_slice() {
+        [path] => (path, 1),
+        [path, flag, count] if flag == "--samples" => {
+            let count = count
+                .to_str()
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|n| (2..=16).contains(n))
+                .ok_or_else(|| io::Error::other("expected 2 to 16 samples"))?;
+            (path, count)
+        }
+        _ => {
+            return Err(io::Error::other(
+                "usage: opendot-boot-observe SEED_FILE [--samples COUNT]",
+            ));
+        }
     };
     let device = key(Path::new(path))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(if samples == 1 { 30 } else { 300 });
     println!("{}", listener.local_addr()?.port());
     io::stdout().flush()?;
-    let socket = loop {
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
+    for _ in 0..samples {
+        let socket = loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-            Err(e) => return Err(e),
-        }
-    };
-    drop(listener);
-    remote::report_with(socket, &device, || {
-        let running = RunningSystem::read().map_err(io::Error::other)?;
-        let snapshot = bootctl_ubi::observe_cache().map_err(io::Error::other)?;
-        if RunningSystem::read().map_err(io::Error::other)? != running {
-            return Err(io::Error::other("running identity changed"));
-        }
-        Ok((running, snapshot))
-    })
-    .map_err(|e| io::Error::other(format!("{e:?}")))
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        remote::report_with(socket, &device, || {
+            let running = RunningSystem::read().map_err(io::Error::other)?;
+            let snapshot = bootctl_ubi::observe_cache().map_err(io::Error::other)?;
+            if RunningSystem::read().map_err(io::Error::other)? != running {
+                return Err(io::Error::other("running identity changed"));
+            }
+            Ok((running, snapshot))
+        })
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

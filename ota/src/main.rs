@@ -3,8 +3,10 @@
 use std::env;
 use std::error::Error;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,7 +25,8 @@ use otactl::service::{Service, Settings};
 const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
               [--link-timeout-ms N] [--prepare-limit-ms N]
-       opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT";
+       opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
+       opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -116,7 +119,7 @@ fn observation_json(observation: &Observation) -> String {
     )
 }
 
-fn observe_boot(key: &str, port: &str) -> Result<(), Box<dyn Error>> {
+fn endpoint(key: &str, port: &str) -> Result<(DeviceKey, u16), Box<dyn Error>> {
     let device: DeviceKey = unhex(key)
         .filter(|raw| VerifyingKey::from_bytes(raw).is_ok())
         .ok_or("PUBLIC_KEY_HEX is not an ed25519 public key in lowercase hex")?;
@@ -125,10 +128,58 @@ fn observe_boot(key: &str, port: &str) -> Result<(), Box<dyn Error>> {
         .ok()
         .filter(|number| *number != 0 && number.to_string() == port)
         .ok_or("PORT is not a TCP port")?;
+    Ok((device, port))
+}
+
+fn probe(device: &DeviceKey, port: u16) -> Result<String, Box<dyn Error>> {
     let socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
     let observation =
-        remote::probe(socket, &device).map_err(|e| format!("observation failed: {e:?}"))?;
-    println!("{}", observation_json(&observation));
+        remote::probe(socket, device).map_err(|e| format!("observation failed: {e:?}"))?;
+    Ok(observation_json(&observation))
+}
+
+fn observe_boot(key: &str, port: &str) -> Result<(), Box<dyn Error>> {
+    let (device, port) = endpoint(key, port)?;
+    println!("{}", probe(&device, port)?);
+    Ok(())
+}
+
+fn serve_sample(stream: &mut UnixStream, device: &DeviceKey, port: u16) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let mut request = [0; 8];
+    stream.read_exact(&mut request)?;
+    if &request != b"observe\n" {
+        return stream.write_all(b"{\"ok\":false,\"error\":\"malformed\"}\n");
+    }
+    match probe(device, port) {
+        Ok(sample) => writeln!(
+            stream,
+            "{{\"ok\":true,\"device\":\"{}\",\"observation\":{sample}}}",
+            hex(device)
+        ),
+        Err(_) => stream.write_all(b"{\"ok\":false,\"error\":\"unavailable\"}\n"),
+    }
+}
+
+fn serve_boot(path: &Path, key: &str, port: &str) -> Result<(), Box<dyn Error>> {
+    let (device, port) = endpoint(key, port)?;
+    let listener = api::bind(path)?;
+    writeln!(io::stdout(), "ready")?;
+    io::stdout().flush()?;
+    let active = Arc::new(());
+    for stream in listener.incoming() {
+        let mut stream = stream?;
+        if Arc::strong_count(&active) > 1 {
+            continue;
+        }
+        let busy = Arc::clone(&active);
+        std::thread::Builder::new().spawn(move || {
+            let _ = serve_sample(&mut stream, &device, port);
+            drop(busy);
+            drop(stream);
+        })?;
+    }
     Ok(())
 }
 
@@ -140,6 +191,7 @@ fn main() -> ExitCode {
         ["serve", state, socket, ..] => {
             serve(&PathBuf::from(state), &PathBuf::from(socket), &args[3..])
         }
+        ["serve-boot", socket, key, port] => serve_boot(Path::new(socket), key, port),
         ["observe-boot", key, port] => observe_boot(key, port),
         _ => Err(USAGE.into()),
     };

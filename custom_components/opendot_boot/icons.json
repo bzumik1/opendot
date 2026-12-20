@@ -1,0 +1,13 @@
+{
+  "entity": {
+    "sensor": {
+      "boot": {
+        "default": "mdi:help-circle-outline",
+        "state": {
+          "committed": "mdi:check-circle-outline",
+          "other-slot": "mdi:swap-horizontal"
+        }
+      }
+    }
+  }
+}

@@ -2,7 +2,9 @@
 
 Home Assistant starts an update or a rollback and shows its state. A separate controller process decides, using the `Controller` of `bootctl` ([bootctl.md](bootctl.md)). Part of roadmap issue #21.
 
-**Scope of this stage.** An install streams the real files of a build, the signed FIT and its SquashFS, from the controller to a separate device process over a local Unix socket. Every device is still a simulator over regular files: there is no transport to an Echo and no UBI backend, nothing opens a device node or a network listener, and the controller refuses to start without `--simulation`. Nothing here has run on an Echo, and no result below is a hardware test of #21.
+**Scope of this stage.** An install streams the real files of a build, the signed FIT and its SquashFS, from the controller to a separate device process over a local Unix socket. Every device is still a simulator over regular files: there is no transport to an Echo and no UBI backend, nothing opens a device node or a network listener, and the OTA service refuses to start without `--simulation`. Nothing here has run on an Echo, and no result below is a hardware test of #21.
+
+For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor), use OpenDot Boot. It does not expose OTA operations.
 
 ## Parts
 

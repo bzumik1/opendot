@@ -172,7 +172,7 @@ fn interrupt(link: &mut health::Watched) {
     );
 }
 
-fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
+fn start_observer(samples: u8) -> (std::process::Child, String, String) {
     use bootctl::identity::hex;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -187,29 +187,34 @@ fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
         .unwrap();
     file.write_all(&device.to_bytes()).unwrap();
     drop(file);
-    let mut server = Command::new("/observe")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new("/observe");
+    command.arg(path);
+    if samples > 1 {
+        command.arg("--samples").arg(samples.to_string());
+    }
+    let mut server = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut port = String::new();
     BufReader::new(server.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
     fs::remove_file(path).unwrap();
-    let output = Command::new("/controller")
-        .args([
-            "observe-boot",
-            &hex(&device.verifying_key().to_bytes()),
-            port.trim(),
-        ])
+    (
+        server,
+        hex(&device.verifying_key().to_bytes()),
+        port.trim().to_owned(),
+    )
+}
+
+fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
+    let (mut server, device, port) = start_observer(1);
+    let output = std::process::Command::new("/controller")
+        .args(["observe-boot", &device, &port])
         .output()
         .unwrap();
     (server.wait().unwrap(), output)
 }
 
 fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str) {
-    use bootctl::identity::hex;
     let (status, output) = query_boot();
     assert!(
         output.status.success(),
@@ -218,6 +223,11 @@ fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str
     );
     assert!(status.success());
     let json = String::from_utf8(output.stdout).unwrap();
+    check_sample(&json, running, standing, seq);
+}
+
+fn check_sample(json: &str, running: &bootctl::RunningSystem, standing: &str, seq: &str) {
+    use bootctl::identity::hex;
     assert!(
         json.contains(&format!(r#""boot_id":"{}""#, hex(running.boot_id()))),
         "{json}"
@@ -230,9 +240,27 @@ fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str
     );
 }
 
+const READ_SOCKET: &str = "/run/boot-read.sock";
+
 fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, seq: &str) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     let before = raw_copies();
-    check_observation(running, standing, seq);
+    let mut stream = UnixStream::connect(READ_SOCKET).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(18)))
+        .unwrap();
+    stream.write_all(b"observe\n").unwrap();
+    let mut json = String::new();
+    stream.read_to_string(&mut json).unwrap();
+    let key = bootctl::identity::hex(&common::device_key(7).verifying_key().to_bytes());
+    assert!(
+        json.starts_with(&format!(
+            "{{\"ok\":true,\"device\":\"{key}\",\"observation\":{{"
+        )),
+        "{json}"
+    );
+    check_sample(&json, running, standing, seq);
     assert_eq!(before, raw_copies());
     assert_flash_changes(changes);
     println!("LAB controller observation={standing} current_seq={seq} extra_writes=0");
@@ -303,6 +331,21 @@ fn interrupted_trial() {
     let new = expected.encode().unwrap();
     let mut store = prepare(&initial);
     store.close();
+    let (mut observer, device, port) = start_observer(if scenario == "split" { 3 } else { 2 });
+    let mut adapter = std::process::Command::new("/controller")
+        .args(["serve-boot", READ_SOCKET, &device, &port])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Read;
+    let mut ready = [0; 6];
+    adapter
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
     observe_boot(&running, 0, "other-slot", "2");
     let mut link = health::Watched::start(&running, DeviceLink::default());
     health::remote::begin(&running);
@@ -359,6 +402,10 @@ fn interrupted_trial() {
         assert_eq!(checkpoint(&mut store, 1), divergent);
         selection::verify(&divergent, &running, true);
     }
+    assert!(observer.wait().unwrap().success());
+    adapter.kill().unwrap();
+    adapter.wait().unwrap();
+    fs::remove_file(READ_SOCKET).unwrap();
     finish(store);
     println!(
         "LAB trial scenario={scenario} writer=killed copies=2,3 early_settlement=refused watchdog_slot={slot}"

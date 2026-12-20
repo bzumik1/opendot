@@ -218,3 +218,121 @@ fn a_failed_observation_leaves_no_files() {
     assert_refused(&output, "observation failed");
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 }
+
+#[test]
+fn the_read_only_socket_samples_again_and_never_takes_orders() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("observe-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let socket = dir.join("read.sock");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let device = public(&key(1));
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_opendot-ota-controller"))
+            .current_dir(&dir)
+            .arg("serve-boot")
+            .arg(&socket)
+            .args([&device, &port])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = [0; 6];
+    server
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
+    let ask = |request: &[u8]| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request).unwrap();
+        let mut line = String::new();
+        stream.read_to_string(&mut line).unwrap();
+        line
+    };
+    assert_eq!(
+        ask(b"install\n"),
+        "{\"ok\":false,\"error\":\"malformed\"}\n"
+    );
+    assert_eq!(
+        socket.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    let mut first = UnixStream::connect(&socket).unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    first.write_all(b"observe\n").unwrap();
+    let (mut stalled, _) = listener.accept().unwrap();
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut query = Vec::new();
+    stalled.read_to_end(&mut query).unwrap();
+    assert_eq!(query.len(), 40);
+    let mut other = UnixStream::connect(&socket).unwrap();
+    other
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(other.read(&mut [0]).unwrap(), 0);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    drop(stalled);
+    let mut refused = String::new();
+    first.read_to_string(&mut refused).unwrap();
+    assert_eq!(refused, "{\"ok\":false,\"error\":\"unavailable\"}\n");
+    let worker = thread::spawn(move || {
+        for (seq, seed) in [(7, 1), (8, 2), (9, 1)] {
+            let (socket, _) = listener.accept().unwrap();
+            let raw = copy(seq, Slot::B);
+            let snapshot = Snapshot::load(&mut MemStore::with_copies(raw.clone(), raw));
+            remote::report(
+                socket,
+                &key(seed),
+                &running("normal", false, 0, seq),
+                &snapshot,
+            )
+            .unwrap();
+        }
+    });
+    for seq in [7, 8, 9] {
+        let answer = ask(b"observe\n");
+        if seq == 8 {
+            assert_eq!(answer, "{\"ok\":false,\"error\":\"unavailable\"}\n");
+        } else {
+            let expected = expected("normal", 0, seq, &seq.to_string(), "committed");
+            assert_eq!(
+                answer,
+                format!(
+                    "{{\"ok\":true,\"device\":\"{device}\",\"observation\":{}}}\n",
+                    expected.trim_end()
+                )
+            );
+        }
+    }
+    worker.join().unwrap();
+    drop(server);
+    fs::remove_file(socket).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
