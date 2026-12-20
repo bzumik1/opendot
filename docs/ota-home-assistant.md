@@ -323,7 +323,9 @@ tools/build-ota-sim-supervisor.sh $bin/ota-sim-supervisor -static
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-sim-supervisor all
 ```
 
-The real files need a clone with commit `6ef409b`, the two U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
+The host CI runs `tools/test-approval-inputs.sh` with empty files. It checks sequence and fingerprint syntax, key permissions and rejection of package-supplied trust files including symlinks. Valid inputs must reach the missing handover repository check. These tests stop before Docker or signing and leave the output directory empty.
+
+The full package approval test runs separately. The real files need a clone with commit `6ef409b`, the three U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
 
 ```
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems

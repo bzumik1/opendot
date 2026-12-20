@@ -38,6 +38,8 @@ jobs:
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
           python3 -I -B tools/test-bench-status.py
+      - name: Check approval inputs before loading the pinned handover tools
+        run: sh tools/test-approval-inputs.sh
   bench-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
