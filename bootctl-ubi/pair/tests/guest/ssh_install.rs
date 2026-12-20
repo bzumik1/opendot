@@ -213,6 +213,83 @@ fn provision(active: Package, old: Package) -> (Package, String, Vec<u8>) {
     (new, pin, list)
 }
 
+fn stall_eof(order: bootctl::install::Install, transfer: impl FnOnce()) {
+    let original = fs::read_to_string(AUTH).unwrap();
+    fs::write(
+        "/run/stall",
+        r#"{
+    /bin/busybox tee /run/input || exit 1
+    : >/run/input-ended
+    /bin/busybox head -n 1 /run/input | /usr/bin/opendot-ubi-install --receive >/run/second-out 2>/run/second-error
+    echo "$?" >/run/second-status
+    while [ ! -f /run/status ]; do /bin/busybox sleep 1; done
+} | {
+    /usr/bin/opendot-ubi-install --receive 2>/run/error
+    status=$?
+    echo "$status" >/run/status
+    exit "$status"
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        AUTH,
+        original.replace(
+            "/usr/bin/opendot-ubi-install --receive",
+            "/bin/sh /run/stall",
+        ),
+    )
+    .unwrap();
+    transfer();
+    let modified = |path| fs::metadata(path).unwrap().modified().unwrap();
+    let waited = modified("/run/status")
+        .duration_since(modified("/run/input-ended"))
+        .unwrap();
+    assert!((29..45).contains(&waited.as_secs()), "{waited:?}");
+    println!(
+        "LAB SSH withheld EOF slot={} wait_ms={}",
+        order.slot,
+        waited.as_millis()
+    );
+    let input = fs::read("/run/input").unwrap();
+    let payload = input.strip_prefix(order.header().as_bytes()).unwrap();
+    let (system, fit) = payload.split_at(order.package.identity.system.bytes as usize);
+    assert_eq!(fit.len(), order.package.fit_bytes as usize);
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(system)),
+        order.package.identity.system.sha256
+    );
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(fit)),
+        order.package.identity.fit_sha256
+    );
+    assert_eq!(fs::read_to_string("/run/status").unwrap(), "1\n");
+    assert!(
+        fs::read_to_string("/run/error")
+            .unwrap()
+            .contains("timed out")
+    );
+    assert_eq!(fs::read_to_string("/run/second-status").unwrap(), "1\n");
+    assert!(fs::read("/run/second-out").unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string("/run/second-error").unwrap(),
+        "opendot-ubi-install: another writer holds the volume\n"
+    );
+    fs::write(AUTH, original).unwrap();
+    for path in [
+        "/run/second-status",
+        "/run/second-out",
+        "/run/second-error",
+        "/run/stall",
+        "/run/input",
+        "/run/input-ended",
+        "/run/status",
+        "/run/error",
+    ] {
+        fs::remove_file(path).unwrap();
+    }
+}
+
 fn check(target: Slot) {
     let [active, old, _] = smalls();
     let mut rig = Rig::new(active, old, target);
@@ -235,6 +312,20 @@ fn check(target: Slot) {
     assert_eq!(partial.system, lab::Held::Torn);
     let seq = lab::records()[0].seq;
     assert_eq!(seq, bootctl::seq::next(before));
+    let disabled = lab::cache_copies();
+    let order = bootctl::install::Install {
+        boot_id: *running.boot_id(),
+        slot: target,
+        seq,
+        approval_sequence: 1,
+        package: new,
+    };
+    stall_eof(order, || transfer("stall", seq));
+    assert!(disabled == lab::cache_copies());
+    let partial = install::unmarked(&rig, &new, "SSH missing EOF");
+    assert_eq!(partial.system, lab::Held::New);
+    assert_eq!(partial.fit, lab::Held::Torn);
+    assert!(lab::marker(target, Part::Fit));
     transfer("install", seq);
     install::ordered(target, false);
     let record = lab::records()[0];
@@ -257,7 +348,7 @@ fn check(target: Slot) {
     assert_eq!(rig.active, active);
     assert_eq!(rig.target, target);
     println!(
-        "LAB SSH slot={target} interrupted=torn retry=verified replay=writes-0 confirmed=yes rollback=yes active={}",
+        "LAB SSH slot={target} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 confirmed=yes rollback=yes active={}",
         record.active
     );
 }
@@ -266,7 +357,8 @@ pub fn run() -> String {
     setup();
     install::with_identity(check);
     cleanup();
-    "installs=2 interrupted=2 replays=2 replay_writes=0 confirmations=2 rollbacks=2".into()
+    "installs=2 interrupted=2 eof_timeouts=2 busy=2 replays=2 replay_writes=0 confirmations=2 rollbacks=2"
+        .into()
 }
 
 fn cleanup() {

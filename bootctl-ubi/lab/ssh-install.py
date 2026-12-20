@@ -15,8 +15,8 @@ from pathlib import Path
 
 SYSTEM = bytes([0x5A]) * 131072
 FIT = bytes([0x39]) * 70001
-PLAN = tuple((mode, slot) for slot in "ab" for mode in ("cut", "install", "replay"))
-EXPECTED_STATUS = {"cut": 1, "install": 0, "replay": 1}
+PLAN = tuple((mode, slot) for slot in "ab" for mode in ("cut", "stall", "install", "replay"))
+EXPECTED_STATUS = {"cut": 1, "stall": 1, "install": 0, "replay": 1}
 SEQ_LAST = 0xFFFFFFFE
 TOTAL_SECONDS = 300
 REQUEST_SECONDS = 90
@@ -591,10 +591,10 @@ def exercise(controller, name, root, with_core):
             transfer(guest, controller, root, private, builds, index, mode, slot, package)
         guest.rest()
         for slot, active in (("a", "b"), ("b", "a")):
-            marker = (f"LAB SSH slot={slot} interrupted=torn retry=verified replay=writes-0 "
+            marker = (f"LAB SSH slot={slot} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 "
                       f"confirmed=yes rollback=yes active={active}")
             check(guest.reports.count(marker) == 1, f"missing or repeated result for slot {slot}")
-        summary = (r"LAB sshinstall ok installs=2 interrupted=2 replays=2 replay_writes=0 "
+        summary = (r"LAB sshinstall ok installs=2 interrupted=2 eof_timeouts=2 busy=2 replays=2 replay_writes=0 "
                    r"confirmations=2 rollbacks=2 seconds=[0-9]+")
         check(sum(bool(re.fullmatch(summary, line)) for line in guest.reports) == 1, "wrong SSH installation totals")
         check(guest.reports.count("LAB PASSED") == 1, "the guest did not report LAB PASSED")
