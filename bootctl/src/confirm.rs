@@ -205,9 +205,40 @@ impl Statement {
     }
 
     pub fn open(key: &VerifyingKey, signed: &[u8]) -> Option<Statement> {
+        Self::open_in(key, signed, STATEMENT_CONTEXT)
+    }
+
+    pub(crate) fn issue(
+        device: &SigningKey,
+        running: &RunningSystem,
+        record: &Snapshot,
+        controller_nonce: Nonce,
+        context: &[u8],
+    ) -> Result<(Self, [u8; SIGNED_STATEMENT_BYTES]), ConfirmError> {
+        let header = agreed_header(record);
+        let statement = Statement {
+            device: device.verifying_key().to_bytes(),
+            controller_nonce,
+            device_nonce: fresh_nonce()?,
+            standing: Standing::of(&header, running),
+            can_recreate: recovery_boot(running)
+                && record.fully_readable()
+                && record.chosen().is_none(),
+            raw: header,
+            running: *running,
+        };
+        let raw = statement.encode();
+        let signature = device.sign(&in_context(context, &raw));
+        let mut out = [0; SIGNED_STATEMENT_BYTES];
+        out[..STATEMENT_BYTES].copy_from_slice(&raw);
+        out[STATEMENT_BYTES..].copy_from_slice(&signature.to_bytes());
+        Ok((statement, out))
+    }
+
+    pub(crate) fn open_in(key: &VerifyingKey, signed: &[u8], context: &[u8]) -> Option<Statement> {
         let signed: &[u8; SIGNED_STATEMENT_BYTES] = signed.try_into().ok()?;
         let (raw, signature) = signed.split_first_chunk::<STATEMENT_BYTES>()?;
-        if !verified(key, STATEMENT_CONTEXT, raw, signature) {
+        if !verified(key, context, raw, signature) {
             return None;
         }
         Statement::decode(raw).filter(|s| s.device == key.to_bytes())
@@ -271,23 +302,13 @@ impl Confirmer {
         now: Instant,
     ) -> Result<[u8; SIGNED_STATEMENT_BYTES], ConfirmError> {
         self.pending = None;
-        let header = agreed_header(record);
-        let statement = Statement {
-            device: self.device.verifying_key().to_bytes(),
+        let (statement, out) = Statement::issue(
+            &self.device,
+            running,
+            record,
             controller_nonce,
-            device_nonce: fresh_nonce()?,
-            standing: Standing::of(&header, running),
-            can_recreate: recovery_boot(running)
-                && record.fully_readable()
-                && record.chosen().is_none(),
-            raw: header,
-            running: *running,
-        };
-        let raw = statement.encode();
-        let signature = self.device.sign(&in_context(STATEMENT_CONTEXT, &raw));
-        let mut out = [0; SIGNED_STATEMENT_BYTES];
-        out[..STATEMENT_BYTES].copy_from_slice(&raw);
-        out[STATEMENT_BYTES..].copy_from_slice(&signature.to_bytes());
+            STATEMENT_CONTEXT,
+        )?;
         self.pending = Some(Pending {
             statement,
             valid_until: now + CONFIRMATION_TTL,

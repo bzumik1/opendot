@@ -33,8 +33,12 @@ install -m 755 "$overlay/usr/sbin/opendot-agent-supervise" "$root/usr/sbin/"
 install -m 755 "$agent" "$root/usr/bin/opendot-agent"
 install -m 755 "$repo/tools/agent-health-guest.sh" "$root/init"
 root=$(realpath "$root")
+(cd "$repo" && cargo build --frozen --release --target aarch64-unknown-linux-musl -p opendot-ota-controller)
+install -m 755 "${CARGO_TARGET_DIR:-$repo/target}/aarch64-unknown-linux-musl/release/opendot-ota-controller" "$root/controller"
 export CARGO_TARGET_DIR="$root/../target-health"
 cd "$repo"
+cargo build --frozen --manifest-path bootctl-ubi/Cargo.toml --release --target aarch64-unknown-linux-musl --bin opendot-boot-observe
+install -m 755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-boot-observe" "$root/observe"
 cargo test --frozen --manifest-path bootctl-ubi/Cargo.toml --release --no-run \
     --target aarch64-unknown-linux-musl --test health --message-format=json-render-diagnostics >"$root/../health.json"
 testbin=$(jq -ser '[.[] | select(.target.name? == "health") | .executable | strings] | if length == 1 then .[0] else error("expected one health test") end' "$root/../health.json")
@@ -43,4 +47,4 @@ board=bootloader/u-boot/src/board/opendot/cannoli
 aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
     bootctl/tests/oracle/driver.c "$board/opendot_ab.c" -o "$root/oracle"
 CC=aarch64-linux-gnu-gcc sh tools/build-ota-sim-supervisor.sh "$root/supervisor" -static
-sha256sum "$root/init" "$root/test-device" "$root/supervisor" "$root/oracle" "$root/usr/bin/opendot-agent"
+sha256sum "$root/observe" "$root/controller" "$root/init" "$root/test-device" "$root/supervisor" "$root/oracle" "$root/usr/bin/opendot-agent"

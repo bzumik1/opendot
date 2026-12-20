@@ -263,3 +263,75 @@ fn slow_fragments_share_one_deadline() {
     assert!(elapsed < Duration::from_secs(16), "{elapsed:?}");
     assert_eq!(controller.ledger().attempts()[0].outcome, Outcome::Started);
 }
+
+fn diagnostic(system: RunningSystem, snapshot: Snapshot, nonce: [u8; 32]) -> Vec<u8> {
+    let (mut client, server) = sockets();
+    let worker = thread::spawn(move || remote::report(server, &device_key(1), &system, &snapshot));
+    client.write_all(b"ODREAD2\n").unwrap();
+    client.write_all(&nonce).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut signed = Vec::new();
+    client.read_to_end(&mut signed).unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(signed.len(), SIGNED_STATEMENT_BYTES);
+    signed
+}
+
+#[test]
+fn diagnostics_cannot_close_a_trial_or_be_replayed() {
+    let (mut control, order, system, mut store) = setup("diagnostic");
+    let raw = record(8, Slot::B, [build(1), build(2)]).encode().unwrap();
+    store.lebs = [raw.clone(), raw];
+    let nonce = control.query(&order.device, Instant::now()).unwrap();
+    let signed = diagnostic(system, Snapshot::load(&mut store), nonce);
+    assert!(matches!(
+        control.receive(&order.device, &signed, Instant::now()),
+        Err(ControlError::BadStatement)
+    ));
+    assert_eq!(control.ledger().attempts()[0].outcome, Outcome::Started);
+    let (client, mut server) = sockets();
+    let worker = thread::spawn(move || {
+        let mut query = Vec::new();
+        server.read_to_end(&mut query).unwrap();
+        assert_eq!(query.len(), 40);
+        assert_ne!(query[8..], nonce);
+        server.write_all(&signed).unwrap();
+    });
+    assert!(matches!(
+        remote::probe(client, &order.device),
+        Err(Error::Control(ControlError::AnotherNonce))
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
+fn the_diagnostic_source_is_only_read_after_an_exact_query() {
+    for (header, extra) in [
+        (b"ODBOOT2\n", false),
+        (b"ODREAD2\n", true),
+        (b"ODREAD2\n", false),
+    ] {
+        let (mut client, server) = sockets();
+        client.write_all(header).unwrap();
+        client.write_all(&[5; 32]).unwrap();
+        if extra {
+            client.write_all(&[1; 65]).unwrap();
+        }
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut sampled = false;
+        let result = remote::report_with(server, &device_key(1), || {
+            sampled = true;
+            Err(std::io::ErrorKind::InvalidData.into())
+        });
+        if extra || header != b"ODREAD2\n" {
+            assert!(!sampled);
+            assert!(matches!(result, Err(Error::Protocol)));
+        } else {
+            assert!(sampled);
+            assert!(matches!(result, Err(Error::Source(_))));
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).unwrap();
+            assert!(out.is_empty());
+        }
+    }
+}

@@ -3,15 +3,17 @@
 use std::env;
 use std::error::Error;
 use std::fs;
+use std::net::{Ipv4Addr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bootctl::confirm::SigningKey;
+use bootctl::confirm::{DeviceKey, SigningKey, VerifyingKey};
 use bootctl::control::Ledger;
 use bootctl::identity::{hex, unhex};
+use bootctl::remote::{self, Observation};
 use otactl::api;
 use otactl::files;
 use otactl::journal::Journal;
@@ -20,7 +22,10 @@ use otactl::service::{Service, Settings};
 
 const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
-              [--link-timeout-ms N] [--prepare-limit-ms N]";
+              [--link-timeout-ms N] [--prepare-limit-ms N]
+       opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn init(state: &Path) -> Result<(), Box<dyn Error>> {
     let mut seed = [0; 32];
@@ -85,6 +90,48 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     Err(why.unwrap_or_else(|| "stopped".to_owned()).into())
 }
 
+fn observation_json(observation: &Observation) -> String {
+    let seen = &observation.seen;
+    let boot = seen.running.boot();
+    let build = seen.running.build();
+    let standing = match (seen.committed, seen.undecided) {
+        (true, _) => "committed",
+        (false, true) => "undecided",
+        (false, false) => "other-slot",
+    };
+    let current = observation
+        .current
+        .as_ref()
+        .map_or_else(|| "null".to_owned(), |record| record.seq.to_string());
+    format!(
+        "{{\"boot_id\":\"{}\",\"slot\":\"{}\",\"reason\":\"{}\",\"fail_count\":{},\"boot_seq\":{},\"current_seq\":{current},\"standing\":\"{standing}\",\"build\":{{\"fit_sha256\":\"{}\",\"system_bytes\":{},\"system_sha256\":\"{}\"}}}}",
+        hex(seen.running.boot_id()),
+        boot.slot,
+        boot.reason.name(),
+        boot.fail_count,
+        boot.record_seq,
+        hex(&build.fit_sha256),
+        build.system.bytes,
+        hex(&build.system.sha256),
+    )
+}
+
+fn observe_boot(key: &str, port: &str) -> Result<(), Box<dyn Error>> {
+    let device: DeviceKey = unhex(key)
+        .filter(|raw| VerifyingKey::from_bytes(raw).is_ok())
+        .ok_or("PUBLIC_KEY_HEX is not an ed25519 public key in lowercase hex")?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|number| *number != 0 && number.to_string() == port)
+        .ok_or("PORT is not a TCP port")?;
+    let socket = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), CONNECT_TIMEOUT)?;
+    let observation =
+        remote::probe(socket, &device).map_err(|e| format!("observation failed: {e:?}"))?;
+    println!("{}", observation_json(&observation));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let fields: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -93,6 +140,7 @@ fn main() -> ExitCode {
         ["serve", state, socket, ..] => {
             serve(&PathBuf::from(state), &PathBuf::from(socket), &args[3..])
         }
+        ["observe-boot", key, port] => observe_boot(key, port),
         _ => Err(USAGE.into()),
     };
     match result {

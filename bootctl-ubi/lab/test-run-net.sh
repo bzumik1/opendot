@@ -38,6 +38,7 @@ run() {
 pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
 writers=
+observations=
 recoveries=
 reads=
 for slot in a b; do
@@ -52,11 +53,21 @@ for slot in a b; do
     done
     for scenario in split unsettled; do
         line="LAB trial scenario=$scenario writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
+        observations="${observations}LAB controller observation=other-slot current_seq=2 extra_writes=0\nLAB controller observation=undecided current_seq=null extra_writes=0\n"
+        if [ "$scenario" = split ]; then
+            observations="${observations}LAB controller observation=committed current_seq=3 extra_writes=0\n"
+        fi
         writers="$writers$line\n"
         reads="${reads}LAB recovery read_errors=4 extra_writes=0 copies=2,3\n"
     done
 done
 end="LAB health ok trials=10 recoveries=5\n$pass"
+summary="$recoveries$end"
+run fail healthnoobservations 0 "$writers$reads$summary" health
+run fail healthduplicateobservations 0 "$observations$observations$writers$reads$summary" health
+wrong=$(printf '%s' "$observations" | sed 's/current_seq=null/current_seq=2/g')
+run fail healthwrongseq 0 "$wrong$writers$reads$summary" health
+end="$observations$end"
 summary="$recoveries$end"
 run fail healthnorecovery 0 "$writers$reads$end" health
 run fail healthduplicaterecovery 0 "$writers$reads$recoveries$summary" health

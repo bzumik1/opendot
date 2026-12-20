@@ -3,7 +3,8 @@ use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::confirm::{
-    DeviceKey, SIGNATURE_BYTES, SIGNED_STATEMENT_BYTES, SigningKey, VerifyingKey,
+    DeviceKey, SIGNATURE_BYTES, SIGNED_STATEMENT_BYTES, SigningKey, Statement, VerifyingKey,
+    fresh_nonce,
 };
 use crate::control::Seen;
 use crate::{
@@ -22,6 +23,7 @@ pub enum Error {
     Protocol,
     Control(ControlError),
     Confirmation(ConfirmError),
+    Source(io::Error),
 }
 
 impl From<io::Error> for Error {
@@ -184,4 +186,62 @@ pub fn answer(
                 .map_err(Error::Confirmation)
         })
         .transpose()
+}
+
+const OBSERVE_HEADER: &[u8; 8] = b"ODREAD2\n";
+const OBSERVE_CONTEXT: &[u8] = b"opendot boot observation 2\0";
+
+#[derive(Debug)]
+pub struct Observation {
+    pub seen: Seen,
+    pub current: Option<crate::Record>,
+}
+
+pub fn probe(socket: TcpStream, device: &DeviceKey) -> Result<Observation, Error> {
+    let mut channel = Channel::new(socket);
+    let key =
+        VerifyingKey::from_bytes(device).map_err(|_| Error::Control(ControlError::BadStatement))?;
+    let nonce = fresh_nonce().map_err(Error::Confirmation)?;
+    channel.send(OBSERVE_HEADER)?;
+    channel.send(&nonce)?;
+    channel.finish()?;
+    let signed = channel.take::<SIGNED_STATEMENT_BYTES>()?;
+    channel.end()?;
+    let statement = Statement::open_in(&key, &signed, OBSERVE_CONTEXT)
+        .ok_or(Error::Control(ControlError::BadStatement))?;
+    if statement.controller_nonce != nonce {
+        return Err(Error::Control(ControlError::AnotherNonce));
+    }
+    Ok(Observation {
+        seen: Controller::seen(&statement),
+        current: statement.current(),
+    })
+}
+
+pub fn report(
+    socket: TcpStream,
+    device: &SigningKey,
+    running: &RunningSystem,
+    snapshot: &Snapshot,
+) -> Result<(), Error> {
+    report_with(socket, device, || Ok((*running, snapshot.clone())))
+}
+
+pub fn report_with(
+    socket: TcpStream,
+    device: &SigningKey,
+    sample: impl FnOnce() -> io::Result<(RunningSystem, Snapshot)>,
+) -> Result<(), Error> {
+    let mut channel = Channel::new(socket);
+    if channel.take::<8>()? != *OBSERVE_HEADER {
+        return Err(Error::Protocol);
+    }
+    let nonce = channel.take()?;
+    channel.end()?;
+    let (running, snapshot) = sample().map_err(Error::Source)?;
+    let (_, signed) = Statement::issue(device, &running, &snapshot, nonce, OBSERVE_CONTEXT)
+        .map_err(Error::Confirmation)?;
+    channel.send(&signed)?;
+    channel.finish()?;
+    Ok(())
 }

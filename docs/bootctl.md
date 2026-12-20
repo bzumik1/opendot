@@ -220,6 +220,19 @@ Each peer has one ten-second socket budget across all fragments. This does not i
 
 The host suite runs under `cargo test --locked -p opendot-bootctl --test remote`. The ARM64 health guest exercises the same exchange with the supervisor and synthetic NAND.
 
+### Read-only boot observation
+
+For an independent check without a controller signing key or ledger, the ARM64 health guest runs two separate processes. Both use IPv4 loopback only.
+
+1. `opendot-boot-observe SEED_FILE` takes a raw 32-byte device seed from a root-owned regular file with mode 0600 and one link in a trusted directory. It rejects a final symlink. It prints an ephemeral port and waits up to 30 seconds for one connection. The guest supplies a disposable test key in RAM. The executable is absent from the shipped image.
+2. `opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT` takes the independently pinned public key in lowercase hex and a decimal port. It allows five seconds to connect. Each side then has a ten-second socket budget.
+3. The client sends `ODREAD2\n` and 32 fresh random bytes, then closes its write half. Only after a complete query and EOF does the server read the running identity, open the validated cache volume read-only, read both raw copies twice and check the target and running identity again. A short read, an I/O failure or a change aborts the exchange. This path still requires the synthetic NAND guest. Matching reads cannot exclude concurrent writes between samples.
+4. The server sends one 320-byte signed statement and closes its write half. It uses the v2 body with the separate signing context `opendot boot observation 2\0`. It never creates a pending confirmation. The trial controller refuses this signature even on a matching challenge. The client checks EOF, signature, device key and challenge before printing one JSON line.
+
+The output includes `boot_id`, `slot`, `reason`, `fail_count`, `boot_seq`, `current_seq`, `standing` and the running `build` (FIT hash, system length and system hash). A successful query may still report `undecided` with a null current sequence when copies are invalid or disagree. Compare the build against a trusted release separately. A committed standing alone establishes neither the success of a particular order nor agent health.
+
+The guest checks both slots before interruption, with a split record and after repair. It checks unchanged record bytes and NAND operation counts at every observation. The lab uses no router, real NAND or power cuts. Production still needs device enrollment and a trusted path to the device.
+
 ## The controller and failed builds
 
 `Controller` runs on the remote side. An `Order` says what is expected before the device reboots: device key, the `boot_id` it starts from, slot, `seq` and `BuildIdentity`. The build must come from the release manifest, not from the device.

@@ -20,8 +20,8 @@ jobs:
         working-directory: bootctl-ubi
         run: |
           cargo fmt --check --package opendot-bootctl-ubi
-          cargo clippy --locked --lib --test scrub --test health -- -D warnings
-          cargo test --locked --lib --test scrub --test health
+          cargo clippy --locked --lib --bins --test scrub --test health -- -D warnings
+          cargo test --locked --lib --bins --test scrub --test health
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
       - name: Compile the paired UBI guest and check its network fixtures

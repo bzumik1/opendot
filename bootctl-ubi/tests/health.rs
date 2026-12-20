@@ -162,6 +162,62 @@ fn interrupt(link: &mut health::Watched) {
     );
 }
 
+fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, seq: &str) {
+    use bootctl::identity::hex;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+    let before = raw_copies();
+    let device = common::device_key(7);
+    let path = "/run/observe.key";
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(&device.to_bytes()).unwrap();
+    drop(file);
+    let mut server = Command::new("/observe")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    let output = Command::new("/controller")
+        .args([
+            "observe-boot",
+            &hex(&device.verifying_key().to_bytes()),
+            port.trim(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(server.wait().unwrap().success());
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        json.contains(&format!(r#""boot_id":"{}""#, hex(running.boot_id()))),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!(
+            r#""boot_seq":2,"current_seq":{seq},"standing":"{standing}""#
+        )),
+        "{json}"
+    );
+    assert_eq!(before, raw_copies());
+    assert_flash_changes(changes);
+    println!("LAB controller observation={standing} current_seq={seq} extra_writes=0");
+}
+
 #[test]
 #[ignore = "requires an isolated ARM64 guest with synthetic NAND and agent"]
 fn interrupted_trial() {
@@ -180,11 +236,13 @@ fn interrupted_trial() {
     let new = expected.encode().unwrap();
     let mut store = prepare(&initial);
     store.close();
+    observe_boot(&running, 0, "other-slot", "2");
     let mut link = health::Watched::start(&running, DeviceLink::default());
     health::remote::begin(&running);
     interrupt(&mut link);
     nand::wait_for("the first copy's old block", || nand::status("log") >= 4);
     assert_flash_changes(1);
+    observe_boot(&running, 1, "undecided", "null");
     store.reopen();
     store.changes += 1;
     let divergent = checkpoint(&mut store, 1);
@@ -222,6 +280,7 @@ fn interrupted_trial() {
         );
         let repaired = checkpoint(&mut store, 2);
         assert_eq!(repaired, [new.clone(), new]);
+        observe_boot(&running, 2, "committed", "3");
         let report = settle_trial(&mut store, &running, &mut link).unwrap();
         report.settled.unwrap();
         assert_eq!(report.record, expected);

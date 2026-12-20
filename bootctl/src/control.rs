@@ -413,7 +413,7 @@ impl Controller {
         Ok(Self::seen(&statement))
     }
 
-    fn seen(statement: &Statement) -> Seen {
+    pub(crate) fn seen(statement: &Statement) -> Seen {
         Seen {
             running: statement.running,
             committed: statement.standing == Standing::Committed,

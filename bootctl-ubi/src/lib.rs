@@ -85,6 +85,10 @@ fn current_target() -> Result<Target, UbiError> {
 }
 
 fn open_volume(target: &Target) -> Result<File, UbiError> {
+    open_cache(target, true)
+}
+
+fn open_cache(target: &Target, writable: bool) -> Result<File, UbiError> {
     let wrong = || UbiError::WrongNode(VOLUME_NODE.into());
     let rdev = libc::makedev(target.major, target.minor);
     let is_target = |meta: &fs::Metadata| meta.file_type().is_char_device() && meta.rdev() == rdev;
@@ -93,7 +97,7 @@ fn open_volume(target: &Target) -> Result<File, UbiError> {
     }
     let volume = OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(writable)
         .custom_flags(libc::O_NOFOLLOW)
         .open(VOLUME_NODE)
         .map_err(|e| match e.raw_os_error() {
@@ -104,6 +108,30 @@ fn open_volume(target: &Target) -> Result<File, UbiError> {
         return Err(wrong());
     }
     Ok(volume)
+}
+
+pub fn observe_cache() -> Result<bootctl::Snapshot, UbiError> {
+    require_lab()?;
+    let target = current_target()?;
+    let volume = open_cache(&target, false)?;
+    let read = |lnum: usize| {
+        let mut data = vec![0; LEB_SIZE];
+        let count = volume
+            .read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64)
+            .map_err(UbiError::Io)?;
+        if count != LEB_SIZE {
+            return Err(UbiError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(data)
+    };
+    let a = read(0)?;
+    let b = read(1)?;
+    if a != read(0)? || b != read(1)? || current_target()? != target {
+        return Err(UbiError::Changed);
+    }
+    Ok(bootctl::Snapshot::load(
+        &mut bootctl::mem::MemStore::with_copies(a, b),
+    ))
 }
 
 impl UbiStore {
@@ -190,6 +218,7 @@ mod tests {
     #[test]
     fn nothing_opens_outside_the_lab() {
         assert!(!Path::new(LAB_FLASH).exists());
+        assert!(matches!(observe_cache(), Err(UbiError::NotTheLab)));
         assert!(matches!(UbiStore::open(), Err(UbiError::NotTheLab)));
     }
 }

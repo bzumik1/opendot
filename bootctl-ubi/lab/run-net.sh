@@ -59,6 +59,10 @@ if [ "${1-}" = weeklyreset ]; then
     sh "$(dirname "$0")/check-weekly-reset.sh" "$log"
 fi
 if [ "${1-}" = health ]; then
+    [ "$(grep -c 'LAB controller observation=' "$log")" -eq 10 ] || exit 1
+    [ "$(grep -c 'LAB controller observation=other-slot current_seq=2 extra_writes=0$' "$log")" -eq 4 ] || exit 1
+    [ "$(grep -c 'LAB controller observation=undecided current_seq=null extra_writes=0$' "$log")" -eq 4 ] || exit 1
+    [ "$(grep -c 'LAB controller observation=committed current_seq=3 extra_writes=0$' "$log")" -eq 2 ] || exit 1
     grep -qx 'LAB health ok trials=10 recoveries=5' "$log"
     [ "$(grep -c 'LAB recovery read_errors=4 extra_writes=0 copies=2,3$' "$log")" -eq 4 ] || { echo "incomplete trial read fault checks" >&2; exit 1; }
     [ "$(grep -c '^LAB recovery reason=' "$log")" -eq 5 ] || exit 1
