@@ -49,14 +49,16 @@ The socket has mode 0600. A request is one line and the answer one line of JSON:
 |---|---|---|
 | 1 | Checks both files. On a mismatch the job ends with `build_not_available` and the device is not touched | |
 | 2 | Sends the signed list, if it has one, and waits for `ok`. Then writes to the journal that the transfer starts | Verifies the list and stores it, or keeps the one it has |
-| 3 | `install BOOT_ID SLOT FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256` | Checks that it is the same boot and that the build is in its own `approved`, then runs `begin_update`. Only then it answers `ready` |
+| 3 | `install BOOT_ID SLOT FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256` | Checks the boot ID and approval of the incoming build. Reads back the running pair and verifies it against the boot identity and signed list. Runs `begin_verified_update` before answering `ready` |
 | 4 | Sends the system | Empties the target's FIT, then its system. Writes the system and syncs it. A wrong length or hash ends here, before any byte of the FIT is written |
 | 5 | Sends the FIT and closes its side | Writes the FIT and syncs it. Data after the last byte are refused |
 | 6 | | Opens both files again and reads them in full. Takes the system that belongs to this FIT from `approved`, by the hash it has just read |
 | 7 | | `mark_installed`, then `ok SEQ` |
 | 8 | Orders the trial | |
 
-Any failure answers `refused WHY` and leaves the target not bootable. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
+A running image may have changed on storage since the device booted. The device reads both running volumes before disabling the other slot, even if the target is already disabled. An unreadable volume, a changed pair or a pair missing from the signed list yields `device_refused:running-pair-unverified`. A different approved pair also fails. The record check requires the running system's nonzero build ID. A refusal at either check leaves the target intact. When the controller receives that refusal before `ready`, it restores the previous rollback offer. A signed list already accepted in step 2 stays installed. A rollback checks the retained pair independently, so it remains possible to leave a damaged system.
+
+After the target is disabled, an interrupted transfer can leave it disabled until an explicit retry. Both sides work in pieces of 64 KiB. During a transfer the device answers every other connection with `refused busy`.
 
 **A failure on another device.** A request may be queued while the same build is still working elsewhere. The controller checks the block list after observing the device and again under the journal lock before starting an install or requesting the retained pair. A blocked request ends with `build_failed` and keeps the previous slot available. If another device fails after the transfer has started, the transfer can still finish. The controller checks eligibility again at step 8 before ordering a trial. An already ordered trial runs under its existing supervision.
 

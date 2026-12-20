@@ -1315,3 +1315,59 @@ fn preparation_records_a_fallback_before_finishing_the_new_request() {
     );
     assert_eq!(b.outcomes(), [Outcome::Failed]);
 }
+
+#[test]
+fn a_changed_running_pair_cannot_cost_the_device_its_fallback() {
+    for active in Slot::ALL {
+        let mut b = Bench::new(&["one"]);
+        assert_eq!(b.install("one", "1.1"), None);
+        if active == Slot::A {
+            assert_eq!(b.rollback("one"), None);
+        }
+        b.power_off("one");
+        b.power_on("one");
+        b.wait("one", "normal boot", |s| {
+            s.seen.is_some_and(|seen| {
+                seen.committed && seen.running.boot().reason == BootReason::Normal
+            })
+        });
+        let previous = b.status("one").previous.unwrap();
+        let fallback = b.pair("one", active.other());
+        let original = b.pair("one", active);
+        let before = b.snapshot("one");
+        let boots = b.boots("one");
+        let outcomes = b.outcomes();
+        let paths = Part::ALL.map(|part| b.dir.join("one/volumes").join(part.volume(active)));
+        let replacement = b.files("1.2").map(|file| fs::read(file).unwrap());
+        for case in ["system", "fit", "missing", "approved"] {
+            let mut changed = original.clone();
+            match case {
+                "system" => changed[0][4000] ^= 1,
+                "fit" => changed[1][4000] ^= 1,
+                "missing" => fs::remove_file(&paths[0]).unwrap(),
+                "approved" => changed = replacement.clone(),
+                _ => unreachable!(),
+            }
+            if case != "missing" {
+                for (file, bytes) in paths.iter().zip(&changed) {
+                    fs::write(file, bytes).unwrap();
+                }
+            }
+            assert_eq!(
+                b.install("one", "1.2"),
+                some("device_refused:running-pair-unverified"),
+                "{active} {case}"
+            );
+            assert_eq!(b.snapshot("one"), before);
+            assert_eq!(b.pair("one", active.other()), fallback);
+            assert_eq!(b.boots("one"), boots);
+            assert_eq!(b.outcomes(), outcomes);
+            assert_eq!(b.status("one").previous.as_ref(), Some(&previous));
+            for (file, bytes) in paths.iter().zip(&original) {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+        assert_eq!(b.rollback("one"), None);
+        b.runs("one", &previous);
+    }
+}

@@ -710,13 +710,22 @@ impl Device {
         transfer: &mut dyn Transfer,
     ) -> Result<u32, Failure> {
         self.same_boot(from)?;
-        if !self.approved()?.builds.holds(package) {
+        let approved = self.approved()?;
+        if !approved.builds.holds(package) {
             return Err("not-approved".into());
+        }
+        let running = self.running()?;
+        let active = self
+            .volumes
+            .read_back(self.boot.slot)
+            .map_err(|_| "running-pair-unverified")?;
+        if active.identity != self.build || !approved.builds.holds(&active) {
+            return Err("running-pair-unverified".into());
         }
         self.settle()?;
         let lease = self
-            .on_record(Stage::Begin, |store, boot| {
-                txn::begin_update(store, boot, slot)
+            .on_record(Stage::Begin, |store, _| {
+                txn::begin_verified_update(store, &running, slot, &active.identity)
             })?
             .map_err(|e| told(&e))?;
         transfer.ready()?;

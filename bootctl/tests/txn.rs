@@ -903,3 +903,57 @@ fn rechecking_a_lease_never_writes_or_switches_the_target() {
         assert!(changes(&s).is_empty());
     }
 }
+
+#[test]
+fn disabling_the_fallback_requires_the_same_running_build_on_flash_and_in_the_record() {
+    for active in Slot::ALL {
+        let target = active.other();
+        let boot = info(active, BootReason::Normal, 4);
+        let build_id = build(active.index() + 1);
+        let measured = identity(build_id);
+        let running = running_as(&boot, &id(2), &measured);
+        for disabled in [false, true] {
+            let mut s = store(4, active);
+            if disabled {
+                txn::begin_update(&mut s, &boot, target).unwrap();
+                s.log.clear();
+            }
+            let original = Snapshot::load(&mut s);
+            let mut fit = measured;
+            fit.fit_sha256[31] ^= 1;
+            let mut system = measured;
+            system.system.sha256[31] ^= 1;
+            let mut length = measured;
+            length.system.bytes += 1;
+            for other in [fit, system, length] {
+                assert_eq!(other.system.build_id(), build_id);
+                assert_eq!(
+                    refused(txn::begin_verified_update(&mut s, &running, target, &other)),
+                    Refusal::BuildMismatch
+                );
+            }
+            for (recorded, reason) in [
+                ([0; 8], Refusal::NoBuildId),
+                (build(8), Refusal::BuildMismatch),
+            ] {
+                let mut rec = *original.newest().unwrap();
+                rec.build_id[active.index() as usize] = recorded;
+                let raw = rec.encode().unwrap();
+                let mut wrong = MemStore::with_copies(raw.clone(), raw);
+                assert_eq!(
+                    refused(txn::begin_verified_update(
+                        &mut wrong, &running, target, &measured
+                    )),
+                    reason
+                );
+                assert!(changes(&wrong).is_empty());
+            }
+            assert!(changes(&s).is_empty());
+            assert_eq!(Snapshot::load(&mut s), original);
+            let lease = txn::begin_verified_update(&mut s, &running, target, &measured).unwrap();
+            assert_eq!(lease.seq(), 5);
+            assert_eq!(lease.recheck(&mut s, &boot), Ok(target));
+            assert_eq!(changes(&s).len(), if disabled { 0 } else { 2 });
+        }
+    }
+}

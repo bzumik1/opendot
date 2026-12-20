@@ -255,6 +255,14 @@ class Lab:
         while not self.socket.exists():
             time.sleep(0.05)
 
+    def flip_running_byte(self, slot, part):
+        path = self.root / "one" / "volumes" / VOLUMES[slot][part]
+        with path.open("r+b") as file:
+            file.seek(-1, 2)
+            last, = file.read(1)
+            file.seek(-1, 2)
+            file.write(bytes([last ^ 1]))
+
     def damage_committed_fit(self):
         if "one" in self.processes:
             raise RuntimeError("stop the simulator before changing its FIT")
@@ -1260,6 +1268,23 @@ async def real_files(home):
     await unapproved("1.0")
     await step("install", "1.1", version="1.1")
     await unapproved("1.1")
+    active = home.state().attributes["slot"]
+    check(home.state().attributes["boot_reason"] == "normal", "the running pair is checked after a normal boot")
+    boots = await lab.boots("one")
+    attempts = await lab.attempts()
+    for part, label in enumerate(("system", "FIT")):
+        await lab.flip_running_byte(active, part)
+        try:
+            before = await lab.storage("one")
+            await home.fails("job_failed", "install", version="1.0")
+            state = home.state().attributes
+            check(state["last_error"] == "device_refused:running-pair-unverified"
+                  and state["rollback_version"] == "1.0", f"a changed running {label} preserves the rollback offer")
+            check(await lab.storage("one") == before and await lab.boots("one") == boots
+                  and await lab.attempts() == attempts, "neither slot nor the records changed and no trial started")
+        finally:
+            await lab.flip_running_byte(active, part)
+        check(await lab.pair(active) == pairs["1.1"], f"the lab restored the original {label}")
     await step("rollback", "1.0")
     await step("rollback", "1.1")
     await step("install", "1.0", version="1.0")

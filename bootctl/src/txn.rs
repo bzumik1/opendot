@@ -620,12 +620,41 @@ pub fn begin_update(
     boot: &BootInfo,
     target: Slot,
 ) -> Result<InactiveSlotLease, TxnError> {
+    disable_target(store, boot, target, None)
+}
+
+pub fn begin_verified_update(
+    store: &mut dyn RecordStore,
+    running: &RunningSystem,
+    target: Slot,
+    readback: &BuildIdentity,
+) -> Result<InactiveSlotLease, TxnError> {
+    if running.build() != readback {
+        return Err(Refusal::BuildMismatch.into());
+    }
+    disable_target(
+        store,
+        running.boot(),
+        target,
+        Some(readback.system.build_id()),
+    )
+}
+
+fn disable_target(
+    store: &mut dyn RecordStore,
+    boot: &BootInfo,
+    target: Slot,
+    running_build: Option<BuildId>,
+) -> Result<InactiveSlotLease, TxnError> {
     require_committed_boot(boot)?;
     if target == boot.slot {
         return Err(Refusal::TargetIsRunning.into());
     }
     let (snap, rec) = writable(store)?;
     require_running_committed(boot, &rec)?;
+    if let Some(build) = running_build {
+        require_build(&rec, boot.slot, build)?;
+    }
     if !rec.is_bootable(target) {
         rec.validate().map_err(Refusal::Record)?;
         return Ok(InactiveSlotLease {
