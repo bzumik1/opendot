@@ -306,6 +306,30 @@ fn reports_presses_repeats_and_releases() {
 }
 
 #[test]
+fn a_pending_switch_cannot_leave_the_microphone_open() {
+    for polarity in [Polarity::SetIsMuted, Polarity::SetIsUnmuted] {
+        let mut device = Synthetic::new();
+        device.set = polarity == Polarity::SetIsUnmuted;
+        let mut inputs = open(device, polarity);
+        assert_eq!(inputs.mute(), Mute::Off);
+        for settled in [Mute::On, Mute::Off] {
+            let previous = inputs.switch().unwrap();
+            inputs
+                .device_mut()
+                .send(&[(SW, SW_MUTE_DEVICE, i32::from(!previous))]);
+            for _ in 0..2 {
+                assert!(inputs.read().unwrap().is_empty());
+                assert_eq!(inputs.switch(), Some(previous));
+                assert_ne!(inputs.mute(), Mute::Off);
+            }
+            inputs.device_mut().send(&[REPORT]);
+            assert_eq!(inputs.read().unwrap(), [Event::MuteSwitch(!previous)]);
+            assert_eq!(inputs.mute(), settled);
+        }
+    }
+}
+
+#[test]
 fn an_invalid_switch_value_never_unmutes_or_delivers_a_button() {
     for polarity in [
         Polarity::SetIsMuted,

@@ -307,11 +307,18 @@ impl<D: EventDevice> Inputs<D> {
         self.switch
     }
 
+    fn switch_pending(&self) -> bool {
+        self.packet
+            .iter()
+            .any(|&(kind, code, _)| (kind, code) == (EV_SW, SW_MUTE_DEVICE))
+    }
+
     pub fn mute(&self) -> Mute {
         match (self.polarity, self.switch) {
             (Polarity::Unverified, _) | (_, None) => Mute::Unknown,
             (Polarity::SetIsMuted, Some(set)) if set => Mute::On,
             (Polarity::SetIsUnmuted, Some(set)) if !set => Mute::On,
+            _ if self.switch_pending() => Mute::Unknown,
             _ => Mute::Off,
         }
     }

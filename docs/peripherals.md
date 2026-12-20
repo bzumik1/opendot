@@ -32,7 +32,7 @@ On 20 December 2026 a [read-only Linux check](https://github.com/bzumik1/opendot
 | Volume Down | 114 | 188 ms | +5 |
 | Action | 138 | 246 ms | +2 |
 
-The intervals come from kernel event timestamps and describe these taps only. The [input regression test](../peripherals/tests/input.rs) replays the event types, codes and values with a read boundary at each of the eleven possible splits. All 19 input tests passed on the host and under QEMU user mode for ARM64 and ARMv7. U-Boot samples the CPLD separately. This test does not establish Volume Up detection during boot.
+The intervals come from kernel event timestamps and describe these taps only. The [input regression test](../peripherals/tests/input.rs) replays the event types, codes and values with a read boundary at each of the eleven possible splits. All 20 input tests passed on the host and under QEMU user mode for ARM64 and ARMv7. U-Boot samples the CPLD separately. This test does not establish Volume Up detection during boot.
 
 For a passive snapshot with the [pinned bench connection](recovery-limits.md#current-bench-access), run
 
@@ -98,7 +98,7 @@ The first matching row wins.
 ### Inputs
 
 - Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. The last loss in the read must have a following report. Only then does the reader query the kernel at the end of the read. The snapshot supersedes the tail of the buffer, so old button and switch records cannot overwrite the fresh state. The key and switch queries are separate. Linux evdev and the simulator each flush queued events of the queried type. A short press between samples can still disappear.
-- Only the switch reports the mute state. A mute key event alone leaves that state unchanged. A switch value outside 0 and 1 closes the reader, clears held keys and makes mute unknown. The reader rejects the entire read, including earlier button reports in that buffer, even if the invalid switch event has no following sync. This check covers malformed input. It cannot detect a missing hardware event.
+- Only the switch reports the mute state. Between a switch record and its closing `SYN_REPORT`, `switch()` retains the last complete value for diagnostics. During that interval `mute()` returns `Unknown` if it was previously `Off`, and stays `On` if already muted. An empty nonblocking read cannot clear this restriction. A mute key event alone leaves that state unchanged. A switch value outside 0 and 1 closes the reader, clears held keys and makes mute unknown. The reader rejects the entire read, including earlier button reports in that buffer, even if the invalid switch event has no following sync. This check covers malformed input. It cannot detect a missing hardware event.
 - The polarity of the switch is not measured ([mic.md](mic.md)), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
 
 ### Light

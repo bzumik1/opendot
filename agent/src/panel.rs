@@ -1408,6 +1408,29 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_switch_report_aborts_streaming_before_sync() {
+        on_both(|panel, link| {
+            panel.voice.step(link.id, &mut Open).unwrap();
+            let sent = panel.voice.status().sent;
+            assert!(sent > 0);
+            panel.input.pending_switch(true);
+            panel.step(clock());
+            let status = panel.voice.status();
+            assert_eq!(
+                (status.mute, status.phase),
+                (voice::Mute::Unknown, "aborting")
+            );
+            assert!(!status.wake());
+            assert!(dark(panel));
+            panel.voice.step(link.id, &mut Open).unwrap();
+            panel.input.report();
+            panel.step(clock());
+            assert_eq!(panel.voice.status().mute, voice::Mute::On);
+            assert_eq!(panel.voice.status().sent, sent);
+        });
+    }
+
+    #[test]
     fn the_switch_aborts_the_run_and_releases_the_ring() {
         on_both(|panel, _| {
             act(panel, "switch 1");

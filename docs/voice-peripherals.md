@@ -47,6 +47,7 @@ With `--output`, `output volume 0-100`, `output mute on|off|toggle`, `output sta
 
 - **The real transitions, not a copy.** `Voice` has one observer, called whenever its lock is released after the mute state or the phase changed. Every transition of the satellite goes through that lock: start, answer, abort, disconnection, gate and switch. The panel then reads `Voice::status` and shows it.
 - **The strictest mute wins.** The satellite keeps the state of the microphone gate and of the switch apart. A run needs both to be `off`; `on` or `unknown` from either ends the run. Neither can overrule the other.
+- **Split input reports.** If the reader receives a mute switch record without its closing sync, the panel stops an active stream on that read. The simulated test on both ring types sends audio first, checks that the ring goes dark and wake is disabled before sync, then checks that no further audio frame went out. This covers the panel after the event reaches it. It gives no timing guarantee for physical mute.
 - **A short mute is not merged away.** A counter (`closings`) rises each time the mute state leaves `off`. If it changed, the ring is released first, even when the state is `off` again by the time the panel looks.
 - **Buttons.** Action starts a run, or stops the one in progress. Volume changes the output volume below by 5 %. The mute button only logs: the switch decides. The panel ignores button events in a read that reports loss or starts with unknown switch state. This includes volume changes inferred from held keys during recovery. If the switch changes in the same read as an Action press, the panel ignores that press even if the final state is unmuted. Release and press again after unmuting to start a run.
 
@@ -187,7 +188,7 @@ Only readings of the hardware can contradict the second case, and they are sampl
 
 ## The input of the USB bench
 
-A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 13:64, with keys 113, 114, 115 and 138 and switch 14. The discovery is tested with these parameters. They are the **codes the driver announces**. They confirm neither which physical button sends which code nor the polarity of the switch; nobody pressed anything.
+A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 13:64, with keys 113, 114, 115 and 138 and switch 14. The discovery is tested with these parameters. [Physical taps the following day](peripherals.md#sources) confirmed all four button codes and two changes of switch 14 with only power connected. The switch polarity remains unverified.
 
 ## Tests
 

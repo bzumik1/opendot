@@ -75,6 +75,11 @@ impl Keys {
         });
     }
 
+    fn switch(&mut self, set: bool) {
+        self.set = set;
+        self.push(EV_SW, SW_MUTE_DEVICE, set.into());
+    }
+
     fn push(&mut self, kind: u16, code: u16, value: i32) {
         let mut event = [0; EVENT_BYTES];
         let (_, rest) = event.split_at_mut(EVENT_BYTES - 8);
@@ -113,9 +118,12 @@ impl SimulatedInput {
 
     pub fn switch(&self, set: bool) {
         let mut keys = self.lock();
-        keys.set = set;
-        keys.push(EV_SW, SW_MUTE_DEVICE, set.into());
+        keys.switch(set);
         keys.push(EV_SYN, SYN_REPORT, 0);
+    }
+
+    pub fn pending_switch(&self, set: bool) {
+        self.lock().switch(set);
     }
 
     pub fn lose_events(&self) {
