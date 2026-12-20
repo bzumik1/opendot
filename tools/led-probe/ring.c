@@ -1,5 +1,6 @@
 #include <linux/device.h>
 #include <linux/init.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/led-class-multicolor.h>
 
@@ -14,6 +15,8 @@ struct module_probe {
 };
 
 static struct module_probe modules[3][12];
+static bool issi_panel;
+module_param(issi_panel, bool, 0);
 
 static struct module_probe *probe(struct led_classdev *led)
 {
@@ -65,7 +68,7 @@ static DEVICE_ATTR_WO(fail_next);
 
 static void register_bank(struct device *parent, int bank)
 {
-	bool chip = bank == 1;
+	bool chip = bank == 1 || (bank == 2 && issi_panel);
 
 	for (int i = 0; i < 12; i++) {
 		struct module_probe *p = &modules[bank][i];
@@ -111,8 +114,10 @@ static int __init register_rings(void)
 		panic("LED-FAIL ring parent");
 	register_bank(parent, 0);
 	register_bank(parent, 1);
+	if (issi_panel)
+		panel_driver.driver.name = "is31fl3246_led";
 	if (platform_driver_register(&panel_driver) ||
-	    IS_ERR(platform_device_register_simple("lp50xx", -1, NULL, 0)))
+	    IS_ERR(platform_device_register_simple(panel_driver.driver.name, -1, NULL, 0)))
 		panic("LED-FAIL panel");
 	return 0;
 }

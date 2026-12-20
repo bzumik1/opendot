@@ -75,6 +75,21 @@ The scans are sequential. They can miss brief changes or a lost hardware edge. T
 
 On 20 December 2026 the owner reported seeing no red light during the earlier two taps. Linux recorded switch values 1 then 0 during that check. In a separate attended run from RAM, the LP5036 baseline showed `switch=0 sysfs_nonzero=0 sysfs_red_only=0`. The 60 second window expired without a recorded tap. The supervisor reaped the observer with exit 1. No comparison was possible. The tracked interrupts, kernel log, boot and service PIDs were unchanged, all twelve PCM substreams were closed before and after, and the temporary files and lock were removed. The baseline cannot be paired with the earlier taps.
 
+### ARM64 checks of the Mute observer
+
+The [Mute and ring test](../tools/input-probe/mute_ring.rs) runs the supervised CLI against Linux evdev and twelve LED class devices. Two separate QEMU boots expose one synthetic platform driver each. This exercises the same discovery checks as the CLI on the board, including the driver name and each module's channel order.
+
+| LED controller | Driver | Channel order | Initial brightness | Initial intensity |
+|---|---|---|---|---|
+| LP5036 | `lp50xx` | green, red, blue | 0 | 0, 0, 0 |
+| IS31FL3246 | `is31fl3246_led` | red, green, blue | 255 | 0, 0, 0 |
+
+Each boot checks that Action aborts the observation. It then runs three pairs of Mute taps with one key repeat during the first tap and two during the second. A second evdev reader checks the press, switch edge, repeats and release for each tap. It must still report unknown microphone state. The test reproduces the observed event order and repeat counts without assuming the physical timing.
+
+The three pairs differ in what happens to the LED cache. One leaves the cached values unchanged, one lights module 5 red and restores it, and one leaves that module red after the second tap. The last case must report `sysfs_unrestored=1`. The observer must leave the module alone so the test can inspect it before cleanup. The guest verifies the applied state and transfer count of every module. Only the fixture may write, with eight transfers to module 5 including cleanup. These tests cannot establish physical light output or mute polarity.
+
+On 20 December 2026 both guest boots passed with six Mute taps, nine repeats, one Action refusal and zero observer writes per controller. A scratch IS31FL3246 fixture using the LP5036 channel order failed at the first changed sample. The observer counted one nonzero module and zero red-only modules. Restoring RGB passed. The host rejected 22 altered or mismatched reports, including swapped controller logs, missing supervisor exits and an unexpected observer write.
+
 ## Finding the devices
 
 Nothing is found by its number, which depends on the probe order.
@@ -126,8 +141,6 @@ The first matching row wins.
 `visible_raw` and `infrared_raw` are ADC counts, reported with `calibscale` (twice the analog gain, so 256 is 128×) and the integration time. **There is no lux value**: the driver has none, and no calibration of this sensor behind the Echo's cover is documented. Counts taken with different settings must not be compared. `at_register_limit` marks 65535; whether the ADC saturates earlier at short integration times is not known. The two channels are two reads, not one instant.
 
 [Patch 0015](../buildroot/patches/linux/0015-iio-tsl2540-reject-incomplete-settings.patch) keeps the last gain and integration time that successfully started the ADC. If any configuration write fails, both settings and both raw readings return `EIO` until a complete configuration succeeds. A write to either setting retries the full sequence with the last successful value of the other setting. An integration time off the advertised millisecond grid is rejected before any transfer. A failure reading a channel invalidates that sample without changing the settings. The agent only reads the sensor. It publishes missing light values on error and does not attempt to reconfigure the device.
-
-The [Mute and ring test](../tools/input-probe/mute_ring.rs) runs the ARM64 CLI against Linux evdev and twelve LED class devices on a synthetic platform driver named `lp50xx`. It checks refusal of Action, then two Mute taps with no LED changes and two with one red module that returns to the baseline. The guest injects the colour between the switch edge and key release. It checks all four output lines and each child's exit status. The independent LED callback counts must show only the four fixture writes to module 5. This covers device discovery, event delivery and cached values. It cannot establish physical light output or mute polarity.
 
 The [ARM64 guest](amp-probe.md#arm64-workqueue-test) registers a synthetic I²C adapter and a TSL2540 client. The Linux driver and IIO sysfs interface handle all reads and setting changes. The test adapter accepts a register change before reporting a transfer error. That models an ambiguous write. The Rust test checks each failed setting through sysfs and through the same `light::read` as the agent. This cannot detect an unreported chip reset or prove the response to illumination.
 
