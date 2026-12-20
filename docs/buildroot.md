@@ -51,6 +51,21 @@ Set `OPENDOT_BOOT_OBSERVER=1` to include the [read-only boot observer](bootctl.m
 
 A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the four files and `SHA256SUMS` for 14 days.
 
+### Incremental packaging evidence (2026-12-20)
+
+An offline Buildroot run reused the existing build container and a copy of `out/`. Earlier attempts refused stale Linux and stage1 inputs. After `linux-dirclean` and `opendot-stage1-dirclean`, the run went from default to observer + Improv + UL9 ring and back to default, with `OPENDOT_AGENT_HTTPS=0` throughout.
+
+| Profile | SquashFS bytes | SHA-256 prefix |
+| --- | ---: | --- |
+| Default, both passes | 6,791,168 | `165a54e4e397` |
+| Observer + Improv + UL9 ring | 7,884,800 | `22faff85c1da` |
+
+Returning to default reproduced all four SHA-256 sums exactly (kernel, DTB, SquashFS and manifest). The regular `opendot-agent` was byte-identical across all three builds. Packaging checks found the Improv S43 script only in the optional image. No startup hooks were found in the paths the checker covers: the observer `etc/init.d`, and the UL9 `etc`, `sbin` and `usr/sbin`. All three kernel builds included the IS31FL3246 and LP50XX LED drivers. Each kernel's embedded initramfs contained one manifest binding it to the matching SquashFS size and SHA-256 under the U-Boot slot policy.
+
+Both matching pairs produced 11,344,580-byte unsigned FITs and 11,361,706-byte signed FITs, within the 12,697,600-byte `boot_a` limit. The `sign-fit.sh` used for handover verified all 15 configurations in each signed FIT with `fit_check_sign`, using a temporary DTB with the test public key marked required for configuration signatures (`-r conf`). Both SquashFS swaps were refused without signed output. The evidence covers incremental packaging and offline verification with a temporary test key.
+
+`tools/test-rootfs-binding.sh` init, run with `REAL_SQFS` and `REAL_MANIFEST` for each final variant (default and observer), passed 676/676 checks per variant. It ran in `bwrap` with the real `/init` against file-backed simulated slots, with stubbed mounts, reboot and `switch_root`. No hardware boot or target execution took place.
+
 ### Per-device files
 
 The images in CI and in a plain build carry no Wi-Fi credentials, SSH keys, host keys or addresses. For a device-specific test build, put any of these files into the git-ignored `local/` folder at the repository root, or point `OPENDOT_LOCAL_DIR` at another folder (mounted read-only into the build container; a folder that does not exist means nothing is injected), before building:
