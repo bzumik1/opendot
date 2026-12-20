@@ -63,6 +63,21 @@ async def operate(home, check, service, **data):
     check(problem is None, f"the administrator's {service} {data or ''} succeeds ({problem or 'done'})")
 
 
+def lost_receipt(home, check):
+    settled(home, check, "1.0", "a", None, None)
+    attributes = home.state().attributes
+    check(attributes["last_operation"] == "install" and attributes["last_version"] == "1.1"
+          and attributes["last_error"] == "transfer_unknown",
+          "the lost receipt names install 1.1 with transfer_unknown "
+          f"(got {attributes['last_operation']}, {attributes['last_version']}, {attributes['last_error']})")
+    check(attributes["rollback_version"] is None and attributes["job"] is None,
+          "an upload without a trial creates no rollback offer or pending job")
+    summary = attributes["release_summary"]
+    check("could not confirm the transfer of 1.1" in summary
+          and "did not request a trial boot or retry" in summary,
+          f"the operator reads that the interrupted transfer is unconfirmed: {summary}")
+
+
 async def exercise(home, check, config):
     await asyncio.to_thread(prepare, config)
     try:
@@ -76,7 +91,7 @@ async def exercise(home, check, config):
         entry = result["result"]
         state = home.state()
         check(state.state == "on" and state.attributes["latest_version"] == "1.1", "Core offers 1.1")
-        settled(home, check, "1.0", "a", None, None)
+        lost_receipt(home, check)
 
         services = hass.services.async_services()["opendot_ota"]
         check(set(services) == {"rollback", "allow_retry", "abandon"}, "there is no service to commit or confirm")
@@ -84,7 +99,12 @@ async def exercise(home, check, config):
         await refused(home, check, "unauthorized", "rollback", "guest")
         await refused(home, check, "operator_only", "install", None)
         await refused(home, check, "operator_only", "rollback", None)
-        settled(home, check, "1.0", "a", None, None)
+        await home.fails("nothing_to_roll_back_to", "rollback")
+        await hass.services.async_call(
+            "homeassistant", "update_entity", {"entity_id": state.entity_id}, blocking=True
+        )
+        await hass.async_block_till_done()
+        lost_receipt(home, check)
 
         async with asyncio.timeout(OPERATION_SECONDS):
             await home.fails("transfer_unknown", "install")
