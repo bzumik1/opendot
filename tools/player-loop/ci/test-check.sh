@@ -9,6 +9,7 @@ for change in \
     '/^test result:/d' \
     's/1 passed/0 passed/' \
     '/^ALOOP-CLOSED .*timed_gate$/d' \
+    '/^ALOOP-CLOSED .*agent_cli_voice_handoff$/d' \
     '/^ALOOP-CLOSED .*timed_mute$/p' \
     's/six_channel_order/other/' \
     '/^ALOOP-PASS$/d' \
@@ -22,4 +23,4 @@ do
         exit 1
     fi
 done
-echo "Rejected ten altered ALSA reports"
+echo "Rejected eleven altered ALSA reports"

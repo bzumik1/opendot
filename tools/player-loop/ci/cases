@@ -18,4 +18,5 @@ voice_input::tests::encrypted_ul9_periods
 voice_input::tests::encrypted_ul9_delayed_mute
 voice_input::tests::encrypted_ul9_timed_wake
 encrypted_loop::agent_cli_playback
+encrypted_loop::agent_cli_voice_handoff
 encrypted_loop::agent_ul9_admission

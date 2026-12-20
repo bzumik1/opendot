@@ -250,6 +250,25 @@ fn tone() -> Vec<u8> {
 #[test]
 #[ignore = "only in an isolated ARM64 snd-aloop guest"]
 fn agent_cli_playback() {
+    let data = agent_cli(None, |_, _, _| {});
+    let (clip, _, _) = extract(&data);
+    assert_eq!(
+        digest(&clip),
+        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
+    );
+}
+
+type Logs = std::sync::mpsc::Receiver<String>;
+
+fn log_line(logs: &Logs) -> String {
+    logs.recv_timeout(Duration::from_secs(5))
+        .expect("agent log")
+}
+
+fn agent_cli(
+    voice: Option<&str>,
+    playing: impl FnOnce(std::net::SocketAddr, &mut std::process::Child, &Logs),
+) -> Vec<u8> {
     use std::{
         io::{BufRead, BufReader},
         os::unix::fs::OpenOptionsExt,
@@ -306,25 +325,42 @@ fn agent_cli_playback() {
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         stream.write_all(&wav).unwrap();
     });
-    let mut child = agent(&format!("http://{}/announce/", source.addr))
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut cmd = agent(&format!("http://{}/announce/", source.addr));
+    if let Some(profile) = voice {
+        cmd.args(["--voice", profile]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let (send, logs) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in lines {
+            let line = line.unwrap();
+            eprintln!("{line}");
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut opened = false;
+    let mut ready = false;
     let addr = loop {
-        let line = lines.next().expect("agent exited before serving").unwrap();
-        eprintln!("{line}");
+        let line = log_line(&logs);
+        ready |= line.starts_with("input: open at frame ");
         opened |= line == "announce: ALSA Loopback DL2 in isolated guest";
         if let Some(prefix) = line.strip_suffix(" with Noise encryption") {
             break prefix.rsplit_once(" on ").unwrap().1.parse().unwrap();
         }
     };
     assert!(opened);
+    if voice.is_some() && !ready {
+        while !log_line(&logs).starts_with("input: open at frame ") {}
+    }
     std::fs::remove_file(key).unwrap();
     let capture = record();
-    let client = crate::output::tests::play_clip(addr, source.addr, |_| {});
+    let client =
+        crate::output::tests::play_clip(addr, source.addr, |_| playing(addr, &mut child, &logs));
     assert!(
         source
             .handle
@@ -336,13 +372,102 @@ fn agent_cli_playback() {
     drop(client);
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
     let result = capture.join().unwrap();
     assert!(result.status.success());
-    let (clip, _, _) = extract(&result.stdout);
-    assert_eq!(
-        digest(&clip),
-        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
-    );
+    result.stdout
+}
+
+#[cfg(feature = "simulated-voice-input")]
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn agent_cli_voice_handoff() {
+    use crate::voice::{
+        AUDIO, FRAME_BYTES, RUN_REQUEST,
+        tests::{accept, audio, connect, end_run, expect_silence, subscribe},
+    };
+    let data = agent_cli(Some("simulated-ul9:stepped"), |addr, child, logs| {
+        let mut voice = connect(addr);
+        subscribe(&mut voice, 4);
+        let input = child.stdin.as_mut().unwrap();
+        let status = || std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !status().contains("RUNNING") || position().0 < 9600 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        writeln!(input, "start 100").unwrap();
+        accept(&mut voice);
+        let stopped = status();
+        assert!(stopped.contains("SETUP"), "{stopped}");
+        let check = |payload: &[u8]| {
+            let frame = audio(payload).expect("voice data");
+            assert_eq!(frame.len(), FRAME_BYTES);
+            assert!(frame.iter().any(|b| *b != 0));
+        };
+        for _ in 0..3 {
+            check(&voice.expect(AUDIO));
+        }
+        writeln!(input, "press 0").unwrap();
+        let mut sent = 3;
+        loop {
+            let (kind, payload) = voice.receive().unwrap();
+            if kind == RUN_REQUEST {
+                assert!(payload.is_empty());
+                break;
+            }
+            assert_eq!(kind, AUDIO);
+            check(&payload);
+            sent += 1;
+            assert!(sent < 100);
+        }
+        end_run(&mut voice);
+        expect_silence(&mut voice);
+        writeln!(input, "start 3").unwrap();
+        let mut interrupted = false;
+        let mut requested = false;
+        loop {
+            let line = log_line(logs);
+            interrupted |= line.contains("interrupted by the voice input");
+            if line == "voice: run 1 requested" {
+                assert!(interrupted);
+                requested = true;
+            }
+            if line == "voice: refused, muted" {
+                break;
+            }
+        }
+        assert!(requested);
+        expect_silence(&mut voice);
+        writeln!(input, "release").unwrap();
+        while !log_line(logs).starts_with("input: open at frame ") {}
+        writeln!(input, "start 3").unwrap();
+        accept(&mut voice);
+        for _ in 0..3 {
+            check(&voice.expect(AUDIO));
+        }
+        assert_eq!(voice.expect(AUDIO), [0x10, 1]);
+        end_run(&mut voice);
+        expect_silence(&mut voice);
+    });
+    assert_eq!(data.len(), 3 * 384000);
+    let frames = data.as_chunks::<4>().0;
+    let first = frames.iter().position(|f| *f != [0; 4]).unwrap();
+    let last = frames.iter().rposition(|f| *f != [0; 4]).unwrap();
+    assert!((4800..96000).contains(&(last - first + 1)));
+    assert!(frames.len() - last > 96000);
+    for (i, &[a, b, c, d]) in frames[first..=last].iter().enumerate() {
+        assert_eq!([a, b], [c, d]);
+        if (64..4800).contains(&i) {
+            let phase = std::f64::consts::TAU * 550.0 * i as f64 / 96000.0;
+            let sample = f64::from(i16::from_le_bytes([a, b]));
+            assert!(
+                (sample - 6000.0 * phase.sin()).abs() < 4.0,
+                "frame {i} sample {sample}"
+            );
+        }
+    }
+    println!("voice interrupted playback first={first} last={last}");
 }
 
 #[test]
