@@ -153,6 +153,8 @@ The checker verifies the single boot configuration, component hashes, addresses,
 
 The Image workflow runs `sh tools/test-ram-audio-board.sh IMAGE DTB HELPER` against the Buildroot outputs. It rebuilds the FIT with each deliberately altered DTB and supplies the same altered file for comparison. The checker must reject a writable UBI partition, a slot supplied through the source DTB, a disabled watchdog, either enabled boot-state writer and enabled playback even when all image hashes match.
 
+Run `python3 -IB tools/test-ram-audio-fit.py IMAGE DTB HELPER` to repeat the Image workflow’s payload checks. It compares two builds, verifies a separately assembled archive and rejects changes to the init, helper, metadata, configuration, load address and hashes. The tests rebuild the FIT after changing the archive so that its hashes still match. They also check for a second archive, a second gzip member and a truncated gzip trailer.
+
 To use these exact inputs in the virtual mixer test, add `--mixer-dir NEW_DIRECTORY`. The checker writes only the verified init, helper, BusyBox and musl loader to a new directory. Set both `MIXER_STAGE1` and `MIXER_OVERLAY` to that directory. The offline check looks for applet names and links. The guest test exercises the actual BusyBox commands on the simulated board.
 
 ### ARM64 mixer and serial test

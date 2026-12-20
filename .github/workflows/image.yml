@@ -33,6 +33,7 @@ on:
       - tools/check-observer-image.sh
       - tools/check-ram-audio-fit.py
       - tools/test-ram-audio-board.sh
+      - tools/test-ram-audio-fit.py
       - tools/check-system-binding.py
       - tools/make-ram-linux-fit.sh
       - tools/ram-audio-init.sh
@@ -99,6 +100,7 @@ jobs:
           helper="$RUNNER_TEMP/od-alsactl-ro"
           aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY -o "$helper" tools/od-alsactl.c
           sh tools/test-ram-audio-board.sh out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
+          python3 -IB tools/test-ram-audio-fit.py out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
       - name: Enable the boot observer and reproduce the default image after removing it
         if: github.event_name == 'pull_request'
         run: |
