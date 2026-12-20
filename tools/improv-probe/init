@@ -13,12 +13,33 @@ mkdir -p /run/wifi /data /etc/wpa_supplicant
 /volume
 busybox mount -t ubifs -o nodev,nosuid,noexec ubi0:userdata /data
 mkdir /data/opendot /data/techo5-linux
+. /boot-functions
+CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+empty=/run/wifi/wpa_supplicant.conf
+empty_config
+test "$(cat "$empty")" = "ctrl_interface=DIR=/run/wpa_supplicant
+update_config=0"
+test "$(busybox stat -c %a "$empty")" = 600
+if empty_config 2>/dev/null; then exit 1; fi
+if /usr/bin/opendot-improv --prepare-empty extra 2>/dev/null; then exit 1; fi
+test ! -e "$CONF"
+test ! -e /data/opendot/wpa_supplicant.conf
+/buttons 2>/run/buttons.log || { cat /run/buttons.log; exit 1; }
+test "$(grep -cx 'Improv requires one Bluetooth controller' /run/buttons.log)" = 1
+test ! -e /data/opendot/wpa_supplicant.conf
+echo 'IMPROV-SERVICE exclusive=1 long=1 stop=1 removed=1'
 echo 'country=CZ' > /data/techo5-linux/wpa_supplicant.conf
 echo 'country=CZ' > /etc/wpa_supplicant/wpa_supplicant.conf
 /store-test --ignored --exact improv::store::publication::tests::ubifs_save > /run/result || { cat /run/result; exit 1; }
 grep -q "^test result: ok. 1 passed;" /run/result
+rm "$CONF" "$empty"
+if empty_config 2>/dev/null; then exit 1; fi
+test ! -e "$empty"
 busybox umount /data
 busybox mount -t ubifs -o ro,nodev,nosuid,noexec ubi0:userdata /data
+if /usr/bin/opendot-improv 2>/run/refused; then exit 1; fi
+grep -qi 'read-only' /run/refused
+echo 'IMPROV-EMPTY prepared=1 duplicate=refused saved=refused readonly=refused'
 CHECK_RO=1 /store-test --ignored --exact improv::store::publication::tests::ubifs_save > /run/result || { cat /run/result; exit 1; }
 grep -q "^test result: ok. 1 passed;" /run/result
 busybox umount /data
@@ -26,7 +47,6 @@ busybox mount -t ubifs -o ro,nodev,nosuid,noexec ubi0:userdata "$DATA"
 grep -q ' /mnt/data ro,' /proc/self/mountinfo
 echo 'IMPROV-UBIFS saves=2 readonly=1 write_refused=1'
 log() { :; }
-. /boot-functions
 take_wifi
 export CONF=$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf
 export CTRL=/run/wpa_supplicant

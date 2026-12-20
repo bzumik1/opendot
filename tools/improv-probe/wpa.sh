@@ -88,6 +88,22 @@ grep -q "^test result: ok. 1 passed;" /run/result
 echo "Single active profile after commit passed"
 cmp /run/conf /run/original
 if grep -q abcdefgh /run/log; then exit 1; fi
+wpa_cli -p /run/ctrl -i lo terminate >/dev/null
+for i in $(seq 1 100); do
+    [ -S /run/ctrl/lo ] || break
+    sleep 0.05
+done
+test ! -S /run/ctrl/lo
+printf "%s\n" ctrl_interface=DIR=/run/ctrl update_config=0 >/run/empty.conf
+cp /run/empty.conf /run/empty.original
+/wpa -B -i lo -D none -c /run/empty.conf >>/run/log
+/test --ignored --exact improv::wifi::tests::driver_none >/run/result || { cat /run/result; exit 1; }
+grep -q "^test result: ok. 1 passed;" /run/result
+test ! -e /run/client/improv-restore
+test ! -e /run/client/improv-renew
+cmp /run/empty.conf /run/empty.original
+if grep -q abcdefgh /run/log; then exit 1; fi
+echo "Empty configuration trial and commit passed"
 mkdir -m 700 /run/profiles
 for POINT in 1 2 3 4; do
     export POINT

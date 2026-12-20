@@ -63,6 +63,13 @@ build_conf() {
 	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF"
 }
 
+empty_config() {
+	[ ! -e "$CONF" ] && [ ! -L "$CONF" ] &&
+		[ -f /usr/bin/opendot-improv ] && [ -x /usr/bin/opendot-improv ] &&
+		[ ! -L /usr/bin/opendot-improv ] &&
+		/usr/bin/opendot-improv --prepare-empty
+}
+
 associated() {
 	wpa_cli -p "$CTRL" -i "$IFACE" status 2> /dev/null | grep -qx 'wpa_state=COMPLETED'
 }
@@ -76,7 +83,9 @@ connect() {
 	[ -d "/sys/class/net/$IFACE" ] || { log "no $IFACE after 60 s"; return 1; }
 	set_mac
 	: > "$ADDRESS_SET"
-	build_conf || { log "no network block in $CONF"; return 1; }
+	if [ "$ASSOC_SECONDS" -gt 0 ]; then
+		build_conf || { log "no network block in $CONF"; return 1; }
+	fi
 	mkdir -p -m 0700 "$CTRL"
 	: >> "$RUN/wpa_supplicant.log"
 	: >> "$RUN/udhcpc.log"
@@ -101,7 +110,11 @@ start() {
 	umask 077
 	mkdir -p -m 0700 "$RUN"
 	rm -f "$ADDRESS_SET"
-	[ -r "$CONF" ] || { log "no $CONF"; return 0; }
+	if [ ! -r "$CONF" ]; then
+		empty_config || { log "no $CONF"; return 0; }
+		ASSOC_SECONDS=0
+		log "waiting for a local Improv gesture"
+	fi
 	printf "Starting Wi-Fi on %s: " "$IFACE"
 	connect >> "$LOG" 2>&1 &
 	echo $! > "$CONNECT_PID"

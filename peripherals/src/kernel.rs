@@ -42,6 +42,10 @@ impl Evdev {
             .map(Evdev)
     }
 
+    pub(crate) fn claim_buttons(&self) -> io::Result<()> {
+        self.0.try_lock().map_err(Into::into)
+    }
+
     pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
         let mut fd = PollFd {
             fd: self.0.as_raw_fd(),

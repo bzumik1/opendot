@@ -159,6 +159,39 @@ fn driver_none() {
     let new_control = || Wpa::connect(Path::new("/run/client"), Path::new("/run/ctrl/lo")).unwrap();
     let mut control = new_control();
     let before = profiles(&mut control).unwrap();
+    if Path::new("/run/empty.conf").exists() {
+        let run = Path::new("/run/client");
+        assert!(before.is_empty());
+        {
+            let mut selection = Selection::begin(new_control(), run).unwrap();
+            let id = selection
+                .select(&credentials(), &AtomicBool::new(false))
+                .unwrap();
+            let during = profiles(&mut control).unwrap();
+            assert!(
+                during.len() == 1
+                    && during[0].id == id
+                    && during[0].current
+                    && during[0].name == "lab"
+            );
+        }
+        assert!(profiles(&mut control).unwrap().is_empty());
+        assert!(!run.join("improv-restore").exists());
+        fs::remove_file(run.join("improv-renew")).unwrap();
+        let mut selection = Selection::begin(new_control(), run).unwrap();
+        let id = selection
+            .select(&credentials(), &AtomicBool::new(false))
+            .unwrap();
+        selection.committed().unwrap();
+        drop(selection);
+        let after = profiles(&mut control).unwrap();
+        assert!(
+            after.len() == 1 && after[0].current && after[0].id == id && after[0].name == "lab"
+        );
+        assert!(!run.join("improv-restore").exists());
+        assert!(!run.join("improv-renew").exists());
+        return;
+    }
     assert_eq!(before.len(), 2);
     assert!(before[0].enabled && !before[1].enabled);
     if Path::new("/run/commit").exists() {

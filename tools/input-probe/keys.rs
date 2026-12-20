@@ -91,6 +91,8 @@ fn gestures(path: &Path, info: &buttons::InputInfo) {
     ));
     assert!(!session.route(release[0].0, release[0].1));
     assert_eq!(session.poll(release[0].0), None);
+    assert!(Buttons::open(path, info, PanelPolarity::Unverified).is_err());
+    drop(owner);
     let mut fresh = Buttons::open(path, info, PanelPolarity::SetIsMuted).unwrap();
     send("down");
     send("up");

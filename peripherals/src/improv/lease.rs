@@ -75,7 +75,7 @@ pub struct Lease {
     watch: Option<Watch>,
 }
 
-fn reserve(run: &Path) -> io::Result<File> {
+pub(super) fn reserve(run: &Path) -> io::Result<File> {
     let lock = File::options()
         .create(true)
         .append(true)

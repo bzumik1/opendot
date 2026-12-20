@@ -1,6 +1,6 @@
 # Wi-Fi from Home Assistant over Bluetooth (Improv via BLE)
 
-Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a tested Rust ATT/GATT implementation and button state machine. The image has no provisioning service.
+Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a Rust ATT/GATT implementation, a button state machine and an optional standalone service. The shipping image does not include that service.
 
 On 20 December 2026 a [read-only check of the bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) found `hci0` bound to `btmtksdio`, with both Bluetooth rfkill flags clear. Neither `bluetoothd` nor `opendot-improv` was installed on the command path or running. The check did not change radio power or test advertising, GATT or a connection. The [combined build](audio.md#combined-build-through-patch-0016) enables `CONFIG_BT_LE` and `CONFIG_BT_MTKSDIO` and omits BlueZ. It has not booted on this bench.
 
@@ -13,7 +13,7 @@ Getting an Echo into Home Assistant is two steps with different secrets, owners 
 | Secret | the Wi-Fi SSID and passphrase | the device's 32-byte API key |
 | Transport | Improv over BLE GATT, no encryption of its own | ESPHome native API over TCP, Noise `NNpsk0` |
 | Home Assistant side | the `improv_ble` integration | the `esphome` integration |
-| Device side | optional UL9 button worker | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
+| Device side | optional standalone service or UL9 button worker | `opendot-agent serve` with `--encryption-key-file` ([home-assistant.md](home-assistant.md)) |
 | Today | offline protocol only | the key is generated on a trusted machine and installed into `userdata` under TECHO5, or for a test into RAM on a running OpenDot (`tools/opendot-api-key.sh install`, `install-ram`) |
 
 A successful Wi-Fi handover does not pair the device. Without a key the agent listens on loopback only and sends no mDNS, so Home Assistant does not discover it; the key is provisioned on its own path. The reverse also holds: losing or changing Wi-Fi never touches the key, and a key problem never opens Improv.
@@ -54,7 +54,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 | Piece | Contract |
 |---|---|
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
-| `opendot-improv` (new service) | started by the input service with the window length; runs the BLE peripheral and the Improv GATT service (state `…8001`, error `…8002`, RPC command `…8003`, RPC result `…8004`, capabilities `…8005` under the service UUID above), and the service-data advertisement; exits when the window closes |
+| [`opendot-improv`](../peripherals/src/improv_service.rs) | Owns the button reader and drives one BLE controller during the window. Returns to waiting for the next physical gesture after the window closes. |
 | [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. The `saved_trial` factory supplies the callback with the `improv-store` feature. No installed service calls it. |
 | Persistent Wi-Fi settings | a file OpenDot owns, preferred at boot when valid (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
 | Agent | The boot helper imports the saved profile. The running server follows address changes. |
@@ -68,9 +68,17 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 - **Network worker.** The worker selects a temporary profile, checks association and DHCP, and restores the original selection on cancellation. Publication and recovery are tested in isolation. The optional UL9 worker supplies the saved trial callback. The shipping image does not start it.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
 
+## Standalone provisioning
+
+Build with `cargo build --locked --release -p opendot-peripherals --features improv-store --bin opendot-improv`. Running the binary without arguments discovers the panel and waits for Action. It never opens a microphone or starts Assist. Both button owners take the same advisory lock on the evdev node. Other read-only diagnostics can still observe events. The service checks that the private store is on writable userdata before opening the input. Both owners repeat this check before advertising. Neither mounts storage.
+
+If the binary is present at `/usr/bin/opendot-improv` and the normal configuration is absent, [S41wifi](../buildroot/board/cannoli/rootfs-overlay/etc/init.d/S41wifi) invokes `--prepare-empty`. The helper creates only a private runtime supplicant configuration without networks and takes the recovery lock during preparation. It refuses to overwrite an existing runtime file or ignore a saved, staged or previous profile. DHCP starts without waiting for association so a later trial can request a lease. An interrupted preparation that leaves a file in RAM prevents a second preparation until the runtime state is cleared. Installing this binary alone does not start the service or change the stage 1 boot requirements.
+
+The ARM64 lab uses RAM-backed UBIFS, a virtual input device and the real service executable. It checks empty preparation, refusal of a second owner, a long gesture without a Bluetooth controller, SIGTERM and device removal. The isolated supplicant lab separately starts with no networks and checks cancellation and commit. Neither lab tests physical Bluetooth, obtains a real wireless lease or changes a physical Echo.
+
 ## Linux button owner
 
-The `ul9-improv` feature includes the writer and the [button thread](../agent/src/live_voice/buttons.rs). It depends on admission to the encrypted UL9 agent, including a provisioned key and verified hardware. First boot without those prerequisites still needs its own path.
+The `ul9-improv` feature includes the writer and the [button thread](../agent/src/live_voice/buttons.rs). It depends on admission to the encrypted UL9 agent, including a provisioned key and verified hardware. The standalone service below does not depend on voice admission or an API key.
 
 [Buttons](../peripherals/src/improv/buttons.rs) reads one nonblocking evdev descriptor with monotonic timestamps. Poll it until it reports a decision. A short tap can request Assist only with a known open mute switch. The caller must still check the live microphone gate and voice session. A missing switch transition after a Mute press blocks Action, including when a held Mute key is recovered from an overflow snapshot.
 

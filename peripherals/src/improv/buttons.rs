@@ -35,8 +35,9 @@ pub struct Buttons {
 
 impl Buttons {
     pub fn open(path: &Path, info: &InputInfo, polarity: Polarity) -> io::Result<Self> {
-        let keys =
-            Inputs::new_monotonic(Evdev::open(path)?, info, polarity).map_err(io::Error::other)?;
+        let device = Evdev::open(path)?;
+        device.claim_buttons()?;
+        let keys = Inputs::new_monotonic(device, info, polarity).map_err(io::Error::other)?;
         Ok(Self {
             awaiting_switch: keys.held(Button::Mute),
             keys,
@@ -124,6 +125,10 @@ impl Buttons {
     #[cfg(feature = "improv-store")]
     pub fn serve_window(&mut self, controller: u16, stop: impl Fn() -> bool) -> io::Result<()> {
         use super::{radio::Radio, wifi::saved_trial};
+        if let Err(error) = super::store::Store::check_writable() {
+            self.session.close();
+            return Err(error);
+        }
         let time = now();
         if stop()
             || self.session.poll(time) != Some(State::AuthorizationRequired)

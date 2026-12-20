@@ -153,6 +153,53 @@ impl Store {
     }
 
     #[cfg(feature = "improv-store")]
+    pub fn check_writable() -> io::Result<()> {
+        Self::for_trial().map(drop)
+    }
+
+    #[cfg(feature = "improv-store")]
+    pub fn prepare_empty() -> io::Result<()> {
+        let store = Self::for_trial()?;
+        store.empty_runtime(Path::new(BOOT), Path::new(RUN))
+    }
+
+    #[cfg(feature = "improv-store")]
+    fn empty_runtime(&self, boot: &Path, run: &Path) -> io::Result<()> {
+        let meta = boot.symlink_metadata()?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(invalid());
+        }
+        let meta = run.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(invalid());
+        }
+        private(&meta, 0o700)?;
+        let _lock = crate::improv::lease::reserve(run)?;
+        for path in [
+            boot.join(ACTIVE),
+            self.path(ACTIVE)?,
+            self.path(OLD)?,
+            self.path(STAGE)?,
+            run.join("improv-renew"),
+            run.join("wpa_supplicant.pid"),
+            run.join("udhcpc.pid"),
+        ] {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(io::ErrorKind::AlreadyExists.into()),
+            }
+        }
+        let mut file = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(run.join(ACTIVE))?;
+        file_ok(&file.metadata()?)?;
+        file.write_all(b"ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\n")?;
+        file.sync_all()
+    }
+
+    #[cfg(feature = "improv-store")]
     pub(crate) fn for_trial() -> io::Result<Self> {
         let store = Self::open(Path::new(DATA))?;
         let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", store.dir.as_raw_fd()))?;
@@ -247,6 +294,49 @@ mod tests {
         arm(&run);
         check(&store, &boot, &run);
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn empty_runtime_refuses_existing_profiles_links_and_incomplete_recovery() {
+        fixture(|store, boot, run| {
+            fs::remove_file(run.join(RESTORE)).unwrap();
+            fs::remove_file(run.join(ACTIVE)).unwrap();
+            assert!(store.empty_runtime(boot, run).is_err());
+            fs::remove_file(boot.join(ACTIVE)).unwrap();
+            for path in [
+                boot.join(ACTIVE),
+                store.path(ACTIVE).unwrap(),
+                store.path(OLD).unwrap(),
+                store.path(STAGE).unwrap(),
+                run.join(ACTIVE),
+                run.join("udhcpc.pid"),
+                run.join("wpa_supplicant.pid"),
+                run.join("recover-hold"),
+                run.join(RESTORE),
+                run.join(PUBLISH),
+                run.join("improv-renew"),
+            ] {
+                std::os::unix::fs::symlink("missing", &path).unwrap();
+                assert!(store.empty_runtime(boot, run).is_err());
+                assert!(path.is_symlink());
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"existing").unwrap();
+                assert!(store.empty_runtime(boot, run).is_err());
+                assert!(fs::read(&path).unwrap() == b"existing");
+                fs::remove_file(path).unwrap();
+                assert!(!run.join(ACTIVE).exists());
+            }
+            let lock = crate::improv::lease::reserve(run).unwrap();
+            assert!(store.empty_runtime(boot, run).is_err());
+            drop(lock);
+            store.empty_runtime(boot, run).unwrap();
+            assert!(store.empty_runtime(boot, run).is_err());
+            assert!(
+                fs::read(run.join(ACTIVE)).unwrap()
+                    == b"ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\n"
+            );
+            assert!(store.selected().unwrap().is_none());
+        });
     }
 
     #[test]

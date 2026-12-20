@@ -3,6 +3,12 @@ name = "opendot-peripherals"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "opendot-peripherals"
+
+[[bin]]
+name = "opendot-improv"
+path = "src/improv_service.rs"
+required-features = ["improv-store"]
 
 [features]
 improv-read = ["dep:sha2"]
