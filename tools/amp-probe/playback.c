@@ -147,9 +147,18 @@ static void disable_irq(int irq)
 	disabled++;
 }
 
+static int probes, probe_ret;
+
+static int max98396_probe(struct snd_soc_component *component)
+{
+	assert(component->priv == &chip && chip.playback_lock.held);
+	probes++;
+	return probe_ret;
+}
+
 #include "playback.inc"
 
-enum action { START, STOP, FORMAT, PARAMS, SLOTS, GET, PUT };
+enum action { START, STOP, FORMAT, PARAMS, SLOTS, GET, PUT, PROBE, REMOVE };
 
 static int run(enum action action)
 {
@@ -172,6 +181,8 @@ static int run(enum action action)
 	case PUT:
 		value.value.enumerated.item[0] = 1;
 		return max98396_mux_put(&control, &value);
+	case PROBE: return max98396_component_probe(&component);
+	case REMOVE: max98396_component_remove(&component); return 0;
 	}
 	return -EINVAL;
 }
@@ -240,6 +251,49 @@ static void teardown(int id, bool gpio, int irq, int fault, bool on)
 	if (!gpio)
 		assert(!chip.regmap->values[MAX98396_R210F_GLOBAL_EN]);
 	locked_out();
+}
+
+static void card_remove(int id, bool gpio, int fault, bool on)
+{
+	setup(id, on);
+	if (!gpio)
+		chip.reset_gpio = NULL;
+	probes = probe_ret = 0;
+	if (fault == 3)
+		mismatch = 2;
+	else
+		fail = fault;
+
+	assert(run(REMOVE) == 0);
+
+	int expected = fail == 1 || fail == -1 ? 1 : 2;
+	if (!gpio && fault)
+		expected++;
+	assert(calls == expected && !enables && !probes);
+	assert(delays == (fail != 1 && fail != -1));
+	assert(chip.regmap->values[MAX98396_R210F_GLOBAL_EN] ==
+	       (on && (fail == -1 || (gpio && fail == 1))));
+	assert(chip.playback_failed == (fault != 0) && !chip.playback_lock.held);
+	if (gpio)
+		assert(chip.reset_gpio->requests == (fault != 0));
+
+	if (!fault) {
+		int n = calls;
+		assert(run(PROBE) == 0 && probes == 1 && calls == n);
+		probe_ret = -EINVAL;
+		assert(run(PROBE) == -EINVAL && probes == 2 && calls == n);
+		assert(!chip.playback_failed && !chip.playback_lock.held);
+	} else {
+		int n = calls;
+		assert(run(PROBE) == -EIO && !probes && calls == n);
+		assert(!chip.playback_lock.held);
+		fail = mismatch = 0;
+		assert(run(REMOVE) == 0 && calls == n + !gpio && !probes);
+		if (!gpio)
+			assert(!chip.regmap->values[MAX98396_R210F_GLOBAL_EN]);
+		assert(run(PROBE) == -EIO && !probes);
+		locked_out();
+	}
 }
 
 int main(void)
@@ -319,5 +373,20 @@ int main(void)
 		assert(!chip.regmap->values[MAX98396_R210F_GLOBAL_EN]);
 	}
 	printf("PASS playback faults=%d mismatches=6 without_gpio=4\n", errors);
+	int removals = 0, rebinds = 0, blocked = 0;
+	for (int id = 0; id <= 1; id++)
+		for (int gpio = 0; gpio <= 1; gpio++)
+			for (int on = 0; on <= 1; on++)
+				for (int fault = -1; fault <= 3; fault++) {
+					card_remove(id, gpio != 0, fault, on != 0);
+					removals++;
+					if (fault)
+						blocked++;
+					else
+						rebinds++;
+				}
+	assert(removals == 40 && rebinds == 8 && blocked == 32);
+	printf("PASS card removal cases=%d rebinds=%d blocked=%d\n",
+	       removals, rebinds, blocked);
 	return 0;
 }

@@ -1,0 +1,50 @@
+Subject: [PATCH] ASoC: max98396: verify global disable on component removal
+
+Card cleanup can leave the I2C device bound. Check global disable
+after DAPM shutdown even if no DAC power event ran. Keep the device
+available for a clean card rebind. Serialize probe with teardown and
+reject new binds after a latched fault before resetting the chip.
+
+---
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -1809,8 +1809,28 @@
+ 	SET_SYSTEM_SLEEP_PM_OPS(max98396_suspend, max98396_resume)
+ };
+ 
++static int max98396_component_probe(struct snd_soc_component *component)
++{
++	struct max98396_priv *max98396 = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&max98396->playback_lock);
++	if (max98396->playback_failed)
++		return -EIO;
++
++	return max98396_probe(component);
++}
++
++static void max98396_component_remove(struct snd_soc_component *component)
++{
++	struct max98396_priv *max98396 = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&max98396->playback_lock);
++	max98396_global_enable_onoff(max98396, false);
++}
++
+ static const struct snd_soc_component_driver soc_codec_dev_max98396 = {
+-	.probe			= max98396_probe,
++	.probe			= max98396_component_probe,
++	.remove			= max98396_component_remove,
+ 	.controls		= max98396_snd_controls,
+ 	.num_controls		= ARRAY_SIZE(max98396_snd_controls),
+ 	.dapm_widgets		= max98396_dapm_widgets,
+@@ -1823,7 +1843,8 @@
+ };
+ 
+ static const struct snd_soc_component_driver soc_codec_dev_max98397 = {
+-	.probe			= max98396_probe,
++	.probe			= max98396_component_probe,
++	.remove			= max98396_component_remove,
+ 	.controls		= max98397_snd_controls,
+ 	.num_controls		= ARRAY_SIZE(max98397_snd_controls),
+ 	.dapm_widgets		= max98396_dapm_widgets,

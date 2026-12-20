@@ -6,7 +6,23 @@
 
 struct regulator_bulk_data { int id; };
 struct regulator { int id; };
+struct mutex { bool held; };
 #include "max98396.h"
+
+static struct mutex *lock(struct mutex *m)
+{
+	assert(!m->held);
+	m->held = true;
+	return m;
+}
+
+static void unlock(struct mutex **m)
+{
+	assert((*m)->held);
+	(*m)->held = false;
+}
+
+#define guard(kind) struct mutex *held __attribute__((cleanup(unlock))) = lock
 
 struct device { struct max98396_priv *priv; };
 struct snd_soc_component { struct device *dev; };
@@ -107,24 +123,29 @@ int main(void)
 			memcpy(expected, trace, sizeof(trace));
 			for (int j = 1; j <= total; j++) {
 				begin(j, 0);
-				assert(max98396_probe(&component) == -EREMOTEIO);
+				assert(max98396_component_probe(&component) == -EREMOTEIO);
 				assert(calls == j && reads == (j != 1));
 				assert(!memcmp(expected, trace, j * sizeof(*trace)));
 				begin(0, 0);
-				assert(max98396_probe(&component) == 0 && drops == 1);
+				assert(max98396_component_probe(&component) == 0 && drops == 1);
 				assert(calls == total && !memcmp(expected, trace, sizeof(trace)));
 				faults++;
 			}
 			begin(-1, 0);
-			assert(max98396_probe(&component) == -EIO && calls == 1);
+			assert(max98396_component_probe(&component) == -EIO && calls == 1);
 			for (int n = 0; n <= 3; n++) {
 				begin(0, n);
-				assert(max98396_probe(&component) == (n == 3 ? -ETIMEDOUT : 0));
+				assert(max98396_component_probe(&component) == (n == 3 ? -ETIMEDOUT : 0));
 				assert(reads == (n == 3 ? 3 : n + 1));
 				assert(calls == (n == 3 ? 1 : total));
 			}
 			profiles++;
 		}
+		begin(0, 0);
+		chip.playback_failed = true;
+		assert(max98396_component_probe(&component) == -EIO);
+		assert(!calls && !reads && !drops && !chip.playback_lock.held);
+		chip.playback_failed = false;
 		chip.pvdd = chip.vbat = &supply;
 		for (int i = 0; i < 3; i++) {
 			begin(i == 1, i == 2 ? 3 : 0);

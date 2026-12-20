@@ -37,7 +37,8 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 3. Per control: `snd_soc_limit_volume()` sets the cap and clips; the control must then report the range `0..cap`; the initial value is written (an I2C error is returned as the error); a write of `cap + 1` through the same `put` an ALSA write takes must be refused with `EINVAL`; the value must read back as the initial one.
 4. Every control is then read **from the chip** with `regmap_read_bypassed()` (under the regmap lock, cache untouched) and must equal both the cached value and its initial value.
 5. Each `opendot,amp-registers` triplet (register, mask, value) is read from the chip the same way and must match. The DTS asks for the revision R21FF `0x41` (the bench unit's), `AMP_EN` 0 and `GLOBAL_EN` 0.
-6. `opendot,playback-enabled` is read (absent in the OpenDot DTS). One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
+6. [Patch 0011](../buildroot/patches/linux/0011-asoc-mt8519-lock-speaker-switches.patch) requires each control to have a single active element with read and write access before setup. After the checks above, it clears ALSA write access for Safe Mode, Ramp Up and Ramp Down before card registration. Even a write of the existing value returns `EPERM`. Both volume controls retain their caps and write access. Internal kernel callbacks and direct chip access can still change the registers.
+7. `opendot,playback-enabled` is read (absent in the OpenDot DTS). One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
 
 **Back end `ETDM2_OUT`** (`startup` and `prepare`, every front end that can reach the speaker goes through it):
 - without `opendot,playback-enabled`, both return `EPERM`: no PCM reaches the amplifier, and `Amp Enable` is never powered;
@@ -45,7 +46,7 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 
 What this does not cover, and why playback stays off:
 - the check runs at boot and at each `prepare`, not continuously during a stream;
-- [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. The electrical cutoff and actual silence remain unverified.
+- [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. [Patch 0010](amp-probe.md#card-removal) checks global disable when the sound card alone is removed. The electrical cutoff and actual silence remain unverified.
 - the driver checks `AMP_EN` before global enable and reads `GLOBAL_EN` after switching, with no continuous monitoring during playback;
 - root can still reach the chip outside ALSA through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
 
@@ -85,7 +86,7 @@ The Session A build uses `-DOD_READ_ONLY`. Its only command is `get NAME` for th
 - absence of `S45audio` and shell syntax of `check-sound-dtb.sh`;
 - `od-alsactl` builds static with `-Wall -Wextra -Werror`, and its usage, number parsing, missing device, non-ALSA device and over-long name paths exit as expected. Its behaviour against a real card is only checked on the bench.
 
-Run `tools/amp-probe/run.sh /path/to/linux-6.12.120.tar.xz` to test the patched machine driver with Linux volume operations and simulated hardware. Native and emulated ARM64 runs passed 75 refusal cases, including incorrect profiles, failed chip reads and mixer errors. Playback permission is simulated in memory only. These tests cannot measure speaker output.
+Run `tools/amp-probe/run.sh /path/to/linux-6.12.120.tar.xz` to test the patched machine driver with Linux volume operations and simulated hardware. Native and emulated ARM64 runs passed 100 refusal cases, including incorrect profiles, failed chip reads and mixer errors. The test runs Linux 6.12.120 `snd_ctl_elem_write` with simulated control lookup and locking and optional input validation disabled. It checks 12 refused switch writes across both playback settings, both volume maxima and above-limit refusals. It calls the internal mixer callback separately to verify that `prepare` still detects a disabled switch. Playback permission is simulated in memory only. These tests cannot measure speaker output.
 
 ## Combined image
 
@@ -100,7 +101,9 @@ The offline HP build at `13150e2` used a freshly unpacked Linux 6.12.120 tree an
 
 A fresh kernel build with patch 0008 produced SHA-256 `16d5b52b0f338c669e2d3a2d687ffae6b1a584cea946c3e790cd5115364b9c60`. The other three hashes stayed unchanged. All 51 chosen-node checks and 22 audio checks passed.
 
-The kernel and DTB total 11,341,557 bytes before packaging. The build checks the machine and codec configuration, five symbols in System.map and the amplifier verification message in the kernel. These detect stale builds but cannot establish runtime behavior. The DTB check also matches the board and sound node references to the amplifier and checks both descriptions of GPIO 46. The codec uses active-low reset and the board probe drives the raw level. Seven changed copies with incorrect routing or reset properties were refused. The post-image checks separately refused an old kernel, an old build tree and a leftover `S45audio`. The SquashFS listing contained no such script.
+The current post-image check also requires the component probe and removal symbols, I²C stop and shutdown symbols, and the read-only switch message. The check was exercised locally with the compiled ARM64 objects and their symbol listings. It rejected each of four missing symbols and a removed message. The historical build above predates these checks.
+
+The kernel and DTB total 11,341,557 bytes before packaging. That build checked the machine and codec configuration, five symbols in System.map and the amplifier verification message in the kernel. These checks detect stale builds but cannot establish runtime behavior. The DTB check also matches the board and sound node references to the amplifier and checks both descriptions of GPIO 46. The codec uses active-low reset and the board probe drives the raw level. Seven changed copies with incorrect routing or reset properties were refused. The post-image checks separately refused an old kernel, an old build tree and a leftover `S45audio`. The SquashFS listing contained no such script.
 
 ## Not documented
 
@@ -191,6 +194,8 @@ The unit starts from a cold power-on (at least 10 s without power) into the USB 
 3. **Amplifier.** The saved log shows `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, the five lines `Digital Volume: 0, limit 67`, `Speaker Volume: 0, limit 1`, `Safe Mode Switch: 1, limit 1`, `Ramp Up Switch: 1, limit 1`, `Ramp Down Switch: 1, limit 1`, the three lines `amplifier register 0x21ff: 0x41`, `0x20af: …` (bit 0 clear), `0x210f: 0x0`, and `OpenDot limits verified on 2-0038, speaker playback disabled`. `cat /proc/asound/cards` lists `mt-snd-card`.
 4. **Reads.** Only after 1–3 pass, send `READ` followed by LF. Require all five controls (`Digital Volume min=0 max=67 values=0`, `Speaker Volume min=0 max=1 values=0`, `values=1` for the three switches) and both route readings for `O04 I40 Switch` and `O05 I41 Switch`. Record both values. Require `RAM audio final log`, a second full log meeting steps 1 and 3, then `RAM audio complete`. Save both logs even on refusal. The init also takes a fresh snapshot immediately before the reads. The automated error filter covers the patterns from step 1 and cannot replace reviewing the logs. A refusal, lost connection or missing line ends the session.
 5. **End.** Power cut at the plug, at least 10 s without power, then power on **without the USB loader running**, so the unit starts from NAND. The `/chosen` line must again read slot `a`, seq 7, no trial, fail count 0, and SSH must answer with the bench host key. Anything else stops further work and goes to Jakub.
+
+For kernels with patches 0010 and 0011, also require `OpenDot Safe Mode and ramp switches are read-only` before the limits message. Older session reports cannot verify the new access policy. The read-only helper checks values and readability only.
 
 ### Session B: writes to the mixer (later)
 

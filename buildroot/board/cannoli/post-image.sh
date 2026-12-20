@@ -46,12 +46,15 @@ done
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
 	fail "the built-in initramfs is not zstd"
 
-for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip; do
+for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
+	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown; do
 	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
 		fail "missing $symbol in System.map, rebuild Linux from clean sources"
 done
 LC_ALL=C grep -aqF 'OpenDot limits verified on' "$BINARIES_DIR/Image" ||
 	fail "kernel lacks the OpenDot amplifier limits"
+LC_ALL=C grep -aqF 'OpenDot Safe Mode and ramp switches are read-only' "$BINARIES_DIR/Image" ||
+	fail "kernel lacks read-only speaker switches"
 [ ! -e "$TARGET_DIR/etc/init.d/S45audio" ] || fail "stale audio startup script in target"
 
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"

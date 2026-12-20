@@ -24,6 +24,11 @@ struct mutex { int held; };
 #define dev_warn_ratelimited(...) ((void)0)
 #define SNDRV_CTL_ELEM_TYPE_INTEGER 2
 #define SNDRV_CTL_ELEM_TYPE_BOOLEAN 1
+#define SNDRV_CTL_ELEM_ACCESS_READ 1
+#define SNDRV_CTL_ELEM_ACCESS_WRITE 2
+#define SNDRV_CTL_ELEM_ACCESS_READWRITE 3
+#define SNDRV_CTL_ELEM_ACCESS_TLV_READ 16
+#define SNDRV_CTL_ELEM_ACCESS_INACTIVE 256
 #define snd_kcontrol_chip(k) ((k)->component)
 #define snd_soc_volsw_is_stereo(mc) ((mc)->reg != (mc)->rreg || (mc)->shift != (mc)->rshift)
 #define snd_soc_substream_to_rtd(s) (s)
@@ -44,11 +49,15 @@ struct snd_soc_pcm_runtime { struct snd_soc_card *card; struct link *dai_link; }
 struct regmap { u32 cached[0x2200], chip[0x2200]; };
 struct snd_soc_component { struct regmap *regmap; };
 struct snd_ctl_elem_info {
+	int id;
 	int type, count;
 	struct { struct { long min, max; } integer; } value;
 };
-struct snd_ctl_elem_value { struct { struct { long value[2]; } integer; } value; };
+struct snd_ctl_elem_value { int id; struct { struct { long value[2]; } integer; } value; };
 struct soc_mixer_control { int reg, rreg, shift, rshift, min, max, platform_max, sign_bit, invert; };
+struct snd_ctl_file { int id; };
+struct snd_card { int lock; };
+struct snd_kcontrol_volatile { unsigned int access; struct snd_ctl_file *owner; };
 struct snd_kcontrol {
 	struct { const char *name; } id;
 	struct snd_soc_component *component;
@@ -56,6 +65,8 @@ struct snd_kcontrol {
 	int (*info)(struct snd_kcontrol *, struct snd_ctl_elem_info *);
 	int (*get)(struct snd_kcontrol *, struct snd_ctl_elem_value *);
 	int (*put)(struct snd_kcontrol *, struct snd_ctl_elem_value *);
+	unsigned int count;
+	struct snd_kcontrol_volatile vd[1];
 };
 
 static void release(struct snd_ctl_elem_value **p) { free(*p); }
@@ -155,7 +166,7 @@ static bool of_find_property(struct device_node *n, const char *key, int *len)
 
 #define SOC_SINGLE(name, reg, shift, max, invert) \
 	{ {name}, &amp, &(struct soc_mixer_control){reg, reg, shift, shift, 0, max, 0, 0, invert}, \
-	  snd_soc_info_volsw, snd_soc_get_volsw, snd_soc_put_volsw }
+	  snd_soc_info_volsw, snd_soc_get_volsw, snd_soc_put_volsw, 1, {{SNDRV_CTL_ELEM_ACCESS_READWRITE, NULL}} }
 #define SOC_SINGLE_TLV(name, reg, shift, max, invert, tlv) SOC_SINGLE(name, reg, shift, max, invert)
 static const struct snd_kcontrol original[] = {
 #include "controls.inc"
@@ -167,6 +178,8 @@ static void setup(void)
 	static struct soc_mixer_control values[5];
 	for (int i = 0; i < 5; i++) {
 		controls[i] = original[i];
+		if (i < 2)
+			controls[i].vd[0].access |= SNDRV_CTL_ELEM_ACCESS_TLV_READ;
 		values[i] = *original[i].private_value;
 		controls[i].private_value = &values[i];
 	}
@@ -185,6 +198,56 @@ static void setup(void)
 	reads = writes = fail_read = fail_write = flip_read = 0;
 }
 
+#define down_write(m) ((void)0)
+#define up_write(m) ((void)0)
+#define downgrade_write(m) ((void)0)
+#define up_read(m) ((void)0)
+#define snd_ctl_find_id(c, id) (state.limits[*(id)].kctl)
+#define snd_ctl_get_ioff(k, id) 0
+#define snd_ctl_build_ioff(id, k, index) ((void)0)
+#define IS_ENABLED(config) 0
+#define __snd_ctl_elem_info(c, k, info, f) 0
+#define sanity_check_input_values(c, v, info, read) 0
+#define snd_ctl_notify_one(c, e, k, i) ((void)0)
+#include "write.inc"
+
+static int switch_denials;
+
+static void check_access(void)
+{
+	struct snd_card sound = {0};
+	struct snd_ctl_file file = {0};
+
+	for (int i = 0; i < 5; i++) {
+		struct snd_kcontrol *k = state.limits[i].kctl;
+		struct snd_ctl_elem_value v = { .id = i };
+		int before = writes;
+		long value;
+
+		if (i < 2) {
+			v.value.integer.value[0] = node.max[i] + 1;
+			assert(snd_ctl_elem_write(&sound, &file, &v) == -EINVAL);
+			v.value.integer.value[0] = node.max[i];
+			assert(!snd_ctl_elem_write(&sound, &file, &v));
+			assert(!mendocino_control_get(k, &value) && value == node.max[i]);
+			v.value.integer.value[0] = 0;
+			assert(!snd_ctl_elem_write(&sound, &file, &v));
+		} else {
+			for (int j = 0; j <= 1; j++) {
+				v.value.integer.value[0] = j;
+				assert(snd_ctl_elem_write(&sound, &file, &v) == -EPERM);
+				switch_denials++;
+			}
+			assert(writes == before);
+			assert(!mendocino_control_get(k, &value) && value == 1);
+		}
+		unsigned int expected = SNDRV_CTL_ELEM_ACCESS_READ;
+		if (i < 2)
+			expected |= SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ;
+		assert(k->vd[0].access == expected);
+	}
+}
+
 static int refused;
 static void reject(int error, bool untouched)
 {
@@ -201,6 +264,7 @@ int main(void)
 	assert(mendocino_late_probe(&card) == 0);
 	assert(bus.chip[0x2090] == 127 && bus.chip[0x2091] == 0 && bus.chip[0x2092] == 0x79);
 	assert(reads == 11 && writes == 10);
+	check_access();
 	assert(mendocino_etdm_startup(&stream) == -EPERM && mendocino_etdm_prepare(&stream) == -EPERM);
 	link.id = DAI_LINK_ETDM1_IN;
 	assert(!mendocino_etdm_startup(&stream) && !mendocino_etdm_prepare(&stream));
@@ -211,6 +275,11 @@ int main(void)
 		setup(); node.max[i]++; reject(-EINVAL, true);
 		setup(); controls[i].private_value->reg++; reject(-EINVAL, true);
 		setup(); controls[i].private_value->invert ^= 1; reject(-EINVAL, true);
+		setup(); controls[i].count = 0; reject(-EINVAL, true);
+		setup(); controls[i].count = 2; reject(-EINVAL, true);
+		setup(); controls[i].vd[0].access = SNDRV_CTL_ELEM_ACCESS_READ; reject(-EINVAL, true);
+		setup(); controls[i].vd[0].access = SNDRV_CTL_ELEM_ACCESS_WRITE; reject(-EINVAL, true);
+		setup(); controls[i].vd[0].access |= SNDRV_CTL_ELEM_ACCESS_INACTIVE; reject(-EINVAL, true);
 		setup(); controls[i].id.name = "missing"; reject(-ENOENT, true);
 	}
 	for (int i = 0; i < 9; i++) {
@@ -229,6 +298,7 @@ int main(void)
 	setup();
 	node.enabled = 0;
 	assert(!mendocino_late_probe(&card));
+	check_access();
 	assert(!mendocino_etdm_startup(&stream));
 	for (int i = 0; i < 5; i++) {
 		struct snd_kcontrol *k = state.limits[i].kctl;
@@ -245,6 +315,7 @@ int main(void)
 	assert(mendocino_etdm_prepare(&stream) == -EIO);
 	node.size = 0;
 	reject(-EINVAL, false);
-	printf("PASS speaker profile refusals=%d controls=5\n", refused);
+	assert(refused == 100 && switch_denials == 12);
+	printf("PASS speaker profile refusals=%d controls=5 switch_denials=%d\n", refused, switch_denials);
 	return 0;
 }

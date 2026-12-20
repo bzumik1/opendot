@@ -1,0 +1,38 @@
+Subject: [PATCH] ASoC: mt8519: keep fixed speaker switches read-only
+
+After validating the chip and before registering the sound card,
+remove ALSA write access to Safe Mode and the two ramp switches.
+Require a single active element with read and write access before
+setup. Keep volume adjustments available within the existing caps.
+
+---
+--- a/sound/soc/mediatek/mt8519/mendocino.c
++++ b/sound/soc/mediatek/mt8519/mendocino.c
+@@ -736,7 +736,11 @@
+ 				     name);
+ 
+ 	mc = (struct soc_mixer_control *)kctl->private_value;
+-	if (kctl->info != snd_soc_info_volsw || kctl->get != snd_soc_get_volsw ||
++	if (kctl->count != 1 ||
++	    (kctl->vd[0].access & SNDRV_CTL_ELEM_ACCESS_READWRITE) !=
++	    SNDRV_CTL_ELEM_ACCESS_READWRITE ||
++	    (kctl->vd[0].access & SNDRV_CTL_ELEM_ACCESS_INACTIVE) ||
++	    kctl->info != snd_soc_info_volsw || kctl->get != snd_soc_get_volsw ||
+ 	    kctl->put != snd_soc_put_volsw || !mc ||
+ 	    snd_soc_volsw_is_stereo(mc) ||
+ 	    mc->min || mc->sign_bit ||
+@@ -905,6 +909,14 @@
+ 	if (ret)
+ 		return ret;
+ 
++	for (i = 0; i < count; i++) {
++		struct snd_kcontrol *kctl = priv->limits[i].kctl;
++
++		if (speaker_profile[i].initial == speaker_profile[i].max)
++			kctl->vd[0].access &= ~SNDRV_CTL_ELEM_ACCESS_WRITE;
++	}
++	dev_info(dev, "OpenDot Safe Mode and ramp switches are read-only\n");
++
+ 	priv->playback_enabled = of_property_read_bool(np,
+ 						       OPENDOT_PLAYBACK_ENABLED);
+ 
