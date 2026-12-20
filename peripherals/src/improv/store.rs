@@ -1,18 +1,23 @@
+#[cfg(feature = "improv-store")]
 use super::{Settings, packet};
-use ring::{digest, pbkdf2};
+#[cfg(feature = "improv-store")]
+use ring::pbkdf2;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Read, Write},
-    num::NonZeroU32,
+    io::{self, Read},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
 };
+#[cfg(feature = "improv-store")]
+use std::{io::Write, num::NonZeroU32};
 
 const ACTIVE: &str = "wpa_supplicant.conf";
 const OLD: &str = "wpa_supplicant.conf.prev";
+#[cfg(feature = "improv-store")]
 const STAGE: &str = "wpa_supplicant.conf.new";
 const LIMIT: u64 = 512;
 const START: &[u8] = b"ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\nnetwork={\nssid=";
@@ -30,6 +35,7 @@ fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "improv-store")]
 fn render(ssid: &[u8], key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(LIMIT as usize);
     out.extend_from_slice(START);
@@ -37,13 +43,14 @@ fn render(ssid: &[u8], key: &[u8]) -> Vec<u8> {
     out.extend_from_slice(MIDDLE);
     hex(&mut out, key);
     out.extend_from_slice(b"\n}\n");
-    let sum = digest::digest(&digest::SHA256, &out);
+    let sum = Sha256::digest(&out);
     out.extend_from_slice(b"# opendot-sha256=");
     hex(&mut out, sum.as_ref());
     out.push(b'\n');
     out
 }
 
+#[cfg(feature = "improv-store")]
 fn config(s: Settings<'_>) -> io::Result<Vec<u8>> {
     packet::checked(s.ssid, s.passphrase).map_err(|_| invalid())?;
     let mut psk = [0; 32];
@@ -91,7 +98,7 @@ fn valid(bytes: &[u8]) -> bool {
     let Some(tail) = bytes[end..].strip_prefix(b"\n}\n# opendot-sha256=") else {
         return false;
     };
-    let sum = digest::digest(&digest::SHA256, &bytes[..end + 3]);
+    let sum = Sha256::digest(&bytes[..end + 3]);
     let mut expected = Vec::with_capacity(65);
     hex(&mut expected, sum.as_ref());
     expected.push(b'\n');
@@ -174,6 +181,7 @@ impl Store {
         }
     }
 
+    #[cfg(feature = "improv-store")]
     fn replace(
         &self,
         name: &str,
@@ -206,6 +214,7 @@ impl Store {
         self.dir.sync_all()
     }
 
+    #[cfg(feature = "improv-store")]
     fn update(
         &self,
         s: Settings<'_>,
@@ -233,10 +242,11 @@ impl Store {
         self.replace(ACTIVE, &next, &mut checkpoint)
     }
 
+    #[cfg(feature = "improv-store")]
     pub fn save(&self, s: Settings<'_>) -> io::Result<()> {
         self.update(s, |_, _| Ok(()))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "improv-store"))]
 mod tests;

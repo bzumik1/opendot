@@ -17,9 +17,16 @@ ln -s busybox "$root/bin/sh"
 for name in init default.script udhcpc; do
     install -m 755 "tools/improv-probe/$name" "$root/$name"
 done
-for name in cat rm mv; do
+for name in cat rm mv awk chmod dirname grep mkdir sha256sum; do
     ln -s busybox "$root/bin/$name"
 done
+cargo build --locked --target "$target" --release -p opendot-agent
+mkdir -p "$root/newroot/usr/bin" "$root/newroot/etc/wpa_supplicant" "$root/mnt/data"
+install -m 755 "target/$target/release/opendot-agent" "$root/newroot/usr/bin/opendot-agent"
+board=buildroot/board/cannoli
+sed -n '/^take() {$/,/^}$/p; /^take_wifi() {$/,/^}$/p' "$board/stage1/init" >"$root/boot-functions"
+sed -n '/^build_conf() {$/,/^}$/p' "$board/rootfs-overlay/etc/init.d/S41wifi" >>"$root/boot-functions"
+sed -n '/^runtime_matches_file() {$/,/^}$/p' "$board/rootfs-overlay/usr/sbin/opendot-wifi-recover" >>"$root/boot-functions"
 install -m 755 buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv "$root/lease-hook"
 touch "$root/improv-lab"
 image=${IMPROV_KERNEL:-$work/kernel/arch/arm64/boot/Image}
@@ -38,5 +45,6 @@ tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
 [ "$status" = 0 ]
 if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
-[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-BOOT saved=1 country=1 matched=1 changed=refused
+IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
 reboot: Power down' ]

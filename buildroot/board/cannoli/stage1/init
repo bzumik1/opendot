@@ -33,6 +33,23 @@ take() {
 	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
 }
 
+take_wifi() {
+	wifi_dir=$NEWROOT/etc/wpa_supplicant
+	wifi_file=$wifi_dir/wpa_supplicant.conf
+	wifi_store=$DATA/opendot
+	wifi_agent=$NEWROOT/usr/bin/opendot-agent
+	take "$DATA/techo5-linux/wpa_supplicant.conf" "$wifi_file" 0600 ||
+		take "$DATA/misc/wifi/wpa_supplicant.conf" "$wifi_file" 0600
+	[ -d "$wifi_store" ] && [ ! -L "$wifi_store" ] || return 0
+	[ -f "$wifi_store/wpa_supplicant.conf" ] || [ -f "$wifi_store/wpa_supplicant.conf.prev" ] || return 0
+	if [ -f "$wifi_agent" ] && [ -x "$wifi_agent" ] && [ ! -L "$wifi_agent" ] &&
+		mkdir -p "$wifi_dir" && "$wifi_agent" stage1-wifi < /dev/null > /dev/null 2>&1; then
+		log "loaded the saved OpenDot Wi-Fi profile"
+	else
+		log "OpenDot Wi-Fi profile unavailable; keeping the initial configuration"
+	fi
+}
+
 ca_writable() {
 	ca_found=$(find "$1" -maxdepth 0 -perm /022 2> /dev/null) || return 0
 	[ -n "$ca_found" ]
@@ -213,8 +230,7 @@ mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,work
 
 umask 077
 if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
-	take "$DATA/techo5-linux/wpa_supplicant.conf" "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" 0600 ||
-		take "$DATA/misc/wifi/wpa_supplicant.conf" "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" 0600
+	take_wifi
 	mkdir -p "$NEWROOT/root/.ssh"
 	chmod 0700 "$NEWROOT/root/.ssh"
 	keys=$NEWROOT/root/.ssh/authorized_keys

@@ -47,6 +47,8 @@ mod sensors;
 mod session_time;
 #[cfg(feature = "announce")]
 mod speech;
+#[cfg(target_os = "linux")]
+mod stage1_wifi;
 mod stop;
 #[cfg(any(
     feature = "simulated-voice-input",
@@ -737,6 +739,8 @@ fn main() -> ExitCode {
         _ => {}
     }
     match args.first().and_then(|a| a.to_str()) {
+        #[cfg(target_os = "linux")]
+        Some("stage1-wifi") if args.len() == 1 => stage1_wifi::run(),
         #[cfg(feature = "simulated-peripherals")]
         Some("simulated-ring-owner") if args.len() == 2 => {
             match args[1].to_str().and_then(panel::profile) {

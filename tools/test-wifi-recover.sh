@@ -960,5 +960,20 @@ check "diag reports the watchdog" "$(echo "$out" | grep -c '^watchdog PR #22 mar
 check "diag compares memory and file" "$(echo "$out" | grep -c '^networks in memory match the runtime file$')" 1
 check "diag changes nothing" "$(actions)" 0
 
+CASE=hex-ssid
+setup
+echo 1700 > "$T/proc/uptime"
+printf 'network={\nssid=6c6162225cc3a9\n}\n' > "$T/run/wpa_supplicant.conf"
+hex_compare() {
+	printf '0\t%s\tany\t[CURRENT]\n' "$1" > "$T/wpa/networks"
+	PATH="$WORK/bin:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL="$T/ctrl" OPENDOT_PROC="$T/proc" \
+		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" $SHELL_UNDER_TEST "$SCRIPT" diag |
+		grep -c '^networks in memory match the runtime file$'
+}
+check "hex profile with escaped characters matches" "$(hex_compare 'lab\"\\\xc3\xa9')" 1
+check "another SSID with the same profile count refuses restart" "$(hex_compare other)" 0
+printf 'network={\nssid=616\n}\n' > "$T/run/wpa_supplicant.conf"
+check "odd hex length refuses restart" "$(hex_compare a)" 0
+
 echo "$TESTS checks, $FAILS failed ($SHELL_UNDER_TEST)"
 [ "$FAILS" = 0 ]

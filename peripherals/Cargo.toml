@@ -5,8 +5,10 @@ edition = "2024"
 publish = false
 
 [features]
-improv-store = ["dep:ring"]
+improv-read = ["dep:sha2"]
+improv-store = ["improv-read", "dep:ring"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 ring = { version = "0.17.14", optional = true }
+sha2 = { version = "0.11.3", default-features = false, optional = true }

@@ -41,6 +41,13 @@ make_sqfs() {
 	} > "$1"
 }
 
+libs() {
+	for lib in $(ldd "$1" 2> /dev/null | grep -o '/[^ ]*'); do
+		mkdir -p "$2$(dirname "$lib")"
+		cp -L "$lib" "$2$lib"
+	done
+}
+
 stub() {
 	cat > "$BASE/usr/sbin/$1"
 	chmod 0755 "$BASE/usr/sbin/$1"
@@ -52,10 +59,7 @@ base_tree() {
 		"$BASE/proc" "$BASE/realproc" "$BASE/mnt/data" "$BASE/mnt/lower" "$BASE/mnt/overlay" "$BASE/newroot" \
 		"$BASE/sys/firmware/devicetree/base/chosen" "$BASE/nand" "$BASE/tmp"
 	cp "$BUSYBOX" "$BASE/bin/busybox"
-	for lib in $(ldd "$BUSYBOX" 2> /dev/null | grep -o '/[^ ]*'); do
-		mkdir -p "$BASE$(dirname "$lib")"
-		cp -L "$lib" "$BASE$lib"
-	done
+	libs "$BUSYBOX" "$BASE"
 	for a in sh awk cat chmod dirname grep mkdir rm sort tr touch cp ln kill head; do
 		ln -s busybox "$BASE/bin/$a"
 	done
@@ -660,6 +664,99 @@ ca_tests() {
 	ca_quiet "the rename fails over a bundle of the image"
 }
 
+hexof() {
+	printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
+wifi_key() {
+	printf 'opendot-synthetic-wifi-%s-not-a-secret' "$1" | sha256sum | cut -c1-64
+}
+
+wifi_conf() {
+	printf 'ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\nnetwork={\nssid=%s\nkey_mgmt=WPA-PSK\nproto=RSN\npsk=%s\n}\n' \
+		"$(hexof "$2")" "$3" > "$1"
+	printf '# opendot-sha256=%s\n' "${4:-$(sha256sum < "$1" | cut -c1-64)}" >> "$1"
+}
+
+wifi_put() {
+	cat "$W/$2" > "$D/$1"
+	chmod 0600 "$D/$1"
+}
+
+wifi_snapshot() {
+	find "$T/mnt/data" -path "$T/mnt/data/techo5-linux" -prune -o -print | sort | while read -r f; do
+		stat -c '%n %a %u %h %F' "$f"
+		[ ! -f "$f" ] || [ -L "$f" ] || sha256sum < "$f"
+	done
+}
+
+wifi_case() {
+	case_tree "$1" 1
+	cp -a "$W/root/." "$T/"
+	D=$T/mnt/data/opendot
+	mkdir -p "$D" "$T/mnt/data/techo5-linux"
+	eval "$3"
+	chmod 0700 "$D"
+	WIFI_BEFORE=$(wifi_snapshot)
+	[ "$1" = a ] && vol=4 || vol=5
+	boots "$2" "$vol"
+}
+
+wifi_took() {
+	got=$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$W/$1" && [ "$(stat -c %a "$got")" = 600 ]
+	verdict $? "stage 1 installs the $1 Wi-Fi profile with mode 600, $2"
+	expect_test "no temporary Wi-Fi file is left in the new root, $2" "$(ls -A "$T/newroot/etc/wpa_supplicant")" = wpa_supplicant.conf
+	expect_test "the stored Wi-Fi profiles keep their contents, owner and modes, $2" "$(wifi_snapshot)" = "$WIFI_BEFORE"
+	! grep -qF -e "$WIFI_KEY_ACTIVE" -e "$WIFI_KEY_PREV" -e "$WIFI_KEY_CORRUPT" "$T/log" "$T/events" "$T/out"
+	verdict $? "no Wi-Fi key reaches the log, the events or the output, $2"
+}
+
+wifi_tests() {
+	if [ ! -f "$WIFI_AGENT" ] || [ ! -x "$WIFI_AGENT" ]; then
+		echo "WIFI_AGENT is not an executable file" >&2
+		exit 2
+	fi
+	W=$WORK/wifi
+	mkdir -p "$W/root/newroot/usr/bin" "$W/root/newroot/etc/wpa_supplicant" "$W/root/proc"
+	chmod 0755 "$W/root/newroot/etc/wpa_supplicant"
+	cp "$WIFI_AGENT" "$W/root/newroot/usr/bin/opendot-agent"
+	chmod 0755 "$W/root/newroot/usr/bin/opendot-agent"
+	libs "$WIFI_AGENT" "$W/root"
+	ln -s /realproc/self "$W/root/proc/self"
+	WIFI_KEY_ACTIVE=$(wifi_key active)
+	WIFI_KEY_PREV=$(wifi_key prev)
+	WIFI_KEY_CORRUPT=$(wifi_key corrupt)
+	wifi_conf "$W/active" "OpenDot Active" "$WIFI_KEY_ACTIVE"
+	wifi_conf "$W/prev" "OpenDot Previous" "$WIFI_KEY_PREV"
+	wifi_conf "$W/corrupt" "OpenDot Corrupt" "$WIFI_KEY_CORRUPT" "$(printf %064d 0)"
+	printf 'network\n' > "$W/techo5"
+
+	for slot in a b; do
+		wifi_case "$slot" "slot $slot with stored Wi-Fi profiles" 'wifi_put wpa_supplicant.conf active; wifi_put wpa_supplicant.conf.prev prev'
+		wifi_took active "slot $slot"
+	done
+	wifi_case b "a previous Wi-Fi profile without an active one" 'wifi_put wpa_supplicant.conf.prev prev'
+	wifi_took prev "no active profile"
+	wifi_case b "a corrupt active Wi-Fi profile and a valid previous one" 'wifi_put wpa_supplicant.conf corrupt; wifi_put wpa_supplicant.conf.prev prev'
+	wifi_took prev "corrupt active profile"
+	wifi_case b "corrupt active and previous Wi-Fi profiles" 'wifi_put wpa_supplicant.conf corrupt; wifi_put wpa_supplicant.conf.prev corrupt'
+	wifi_took techo5 "both profiles corrupt"
+	wifi_case b "an active Wi-Fi profile that is a link" 'wifi_put ../elsewhere.conf active; ln -s ../elsewhere.conf $D/wpa_supplicant.conf; wifi_put wpa_supplicant.conf.prev prev'
+	wifi_took techo5 "active profile is a link"
+	wifi_case b "stored Wi-Fi profiles without the helper" 'wifi_put wpa_supplicant.conf active; wifi_put wpa_supplicant.conf.prev prev; rm $T/newroot/usr/bin/opendot-agent'
+	wifi_took techo5 "no helper"
+	wifi_case b "a stored Wi-Fi profile and no TECHO5 profile" 'wifi_put wpa_supplicant.conf active; echo "rm /mnt/data/techo5-linux/wpa_supplicant.conf" > $T/nand/at_userdata'
+	wifi_took active "no TECHO5 profile"
+	printf 'country=CZ\n' > "$W/region"
+	cat "$W/active" >> "$W/region"
+	wifi_case a "a saved profile with an existing country" 'wifi_put wpa_supplicant.conf active; echo "echo country=CZ > /mnt/data/techo5-linux/wpa_supplicant.conf" > $T/nand/at_userdata'
+	wifi_took region "country retained"
+	printf 'country=invalid\n' > "$W/invalid"
+	wifi_case a "an ambiguous regulatory setting" 'wifi_put wpa_supplicant.conf active; echo "echo country=invalid > /mnt/data/techo5-linux/wpa_supplicant.conf" > $T/nand/at_userdata'
+	wifi_took invalid "unrecognized country leaves the initial file alone"
+}
+
 init_tests() {
 	[ -d "$WORK/base" ] || base_tree
 	case_tree a 0; boots "committed slot a" 4
@@ -684,6 +781,7 @@ init_tests() {
 
 	api_key_tests
 	ca_tests
+	[ -z "${WIFI_AGENT:-}" ] || wifi_tests
 
 	for trial in 0 1; do
 		case_tree b $trial; rm "${CHOSEN:?}/opendot,slot"; refuses "missing slot, trial=$trial" "no /chosen/opendot,slot"

@@ -97,7 +97,8 @@ jobs:
             busybox ash -n "$f"
           done
           shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
-          sudo sh tools/test-rootfs-binding.sh init
+          cargo build --locked -p opendot-agent
+          sudo env WIFI_AGENT="$PWD/target/debug/opendot-agent" sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
           sh tools/test-stage1-inputs.sh
   check-chosen:

@@ -56,8 +56,8 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
 | `opendot-improv` (new service) | started by the input service with the window length; runs the BLE peripheral and the Improv GATT service (state `…8001`, error `…8002`, RPC command `…8003`, RPC result `…8004`, capabilities `…8005` under the service UUID above), and the service-data advertisement; exits when the window closes |
 | [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. The profile store is available separately. No installed callback publishes the new settings. |
-| Persistent Wi-Fi settings | a file OpenDot owns, planned for stage 1 before TECHO5's (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
-| Agent | unchanged: the Wi-Fi handover is invisible to it apart from the address change, which it already follows |
+| Persistent Wi-Fi settings | a file OpenDot owns, preferred at boot when valid (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
+| Agent | The boot helper imports the saved profile. The running server follows address changes. |
 
 ## What is missing
 
@@ -118,4 +118,12 @@ The file contains one WPA2 network with a hexadecimal SSID and a derived PSK. Th
 
 A save syncs and verifies `wpa_supplicant.conf.new` before each rename, then syncs the directory. It preserves the last valid active profile in `wpa_supplicant.conf.prev` before publishing `wpa_supplicant.conf`. Loading ignores the staging file and checks the exact format and digest. Missing or corrupt active content permits fallback to the previous profile. An unsafe active file fails closed. After a directory sync error the renamed file may already be visible. Recheck the selected profile before deciding whether to restore a live connection.
 
-Run `cargo test --locked -p opendot-peripherals --features improv-store` on Linux. The isolated supplicant fixture also exits the writer immediately before and after each of the two renames. A fresh reader checks the selected bytes, Python independently derives the expected PSK and a fresh supplicant lists the selected network. These process exits on tmpfs exercise visibility of completed renames. Physical power loss, UBIFS durability, country selection, copying to the RAM configuration and stage 1 fallback remain unverified. The feature does not mount userdata or change the boot image.
+Run `cargo test --locked -p opendot-peripherals --features improv-store` on Linux. The isolated supplicant fixture also exits the writer immediately before and after each of the two renames. A fresh reader checks the selected bytes, Python independently derives the expected PSK and a fresh supplicant lists the selected network. These process exits on tmpfs exercise visibility of completed renames. Physical power loss and UBIFS durability remain unverified. The installed agent only enables the reader.
+
+## Reading a profile at boot
+
+After verifying the selected system and mounting userdata read-only, stage 1 prepares the existing TECHO5, Fire OS or image configuration. If an OpenDot profile exists, PID 1 invokes the selected system's static `opendot-agent stage1-wifi`. The command takes no options, uses fixed paths and exits without starting a server. It reads `/mnt/data/opendot` with the same validation as the writer. It preserves a single uppercase two-letter country setting from the initial configuration and atomically renames a 0600 file into the RAM overlay at `/newroot/etc/wpa_supplicant/wpa_supplicant.conf`.
+
+If the active profile is missing or damaged, the reader tries the previous generation. Unsafe metadata, an unavailable reader, ambiguous country settings or no usable saved generation leave the initial configuration in place. Stage 1 still resets if no configuration or SSH key is available. This fallback covers file validation. A valid profile whose network is unreachable does not automatically select a different network. No step writes userdata.
+
+The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and exercise both slots, fallback, permissions, country handling and unchanged stored profiles. The ARM64 Improv guest runs the production import and S41wifi configuration functions against read-only tmpfs, then checks the recovery script against escaped and mismatched SSIDs. These tests use synthetic profiles and no radio.

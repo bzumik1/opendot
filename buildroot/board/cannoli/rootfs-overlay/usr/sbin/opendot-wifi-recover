@@ -177,18 +177,47 @@ networks_all_disabled() {
 	wpa list_networks | awk -F '\t' 'NR > 1 && NF { n++; if ($4 ~ /\[DISABLED\]/) d++ } END { exit !(n > 0 && n == d) }'
 }
 
-file_ssids() {
-	awk '/^[[:space:]]*ssid="/ { s = $0; sub(/^[[:space:]]*ssid="/, "", s); sub(/"[[:space:]]*$/, "", s); print s }' "$RUN_CONF"
-}
-
 runtime_matches_file() {
-	listed=$(wpa list_networks | awk 'NR > 1 && NF')
-	[ "$(grep -c '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null)" = "$(printf '%s\n' "$listed" | awk 'NF' | wc -l | tr -d ' ')" ] || return 1
-	[ "$(grep -c '^[[:space:]]*disabled=1' "$RUN_CONF" 2> /dev/null)" = "$(printf '%s\n' "$listed" | grep -c '\[DISABLED\]')" ] || return 1
-	memory=$(printf '%s\n' "$listed" | awk -F '\t' '{ print $2 }')
-	file_ssids | while IFS= read -r s; do
-		printf '%s\n' "$memory" | grep -Fxq -- "$s" || exit 1
-	done
+	listed=$(wpa list_networks) || return 1
+	printf '%s\n' "$listed" | LC_ALL=C awk -F '\t' '
+		function decode(s,   i,n,h,out,digits) {
+			digits = "0123456789abcdef"
+			if (length(s) < 2 || length(s) > 64 || length(s) % 2 || s ~ /[^0-9a-f]/) return ""
+			for (i = 1; i <= length(s); i += 2) {
+				h = substr(s,i,2)
+				n = (index(digits,substr(h,1,1))-1)*16 + index(digits,substr(h,2,1))-1
+				if (n < 32 || n == 127) return ""
+				if (n > 126) out = out "\\x" h
+				else {
+					if (n == 34 || n == 92) out = out "\\"
+					out = out sprintf("%c",n)
+				}
+			}
+			return out
+		}
+		FILENAME != "-" {
+			if ($0 ~ /^[[:space:]]*network[[:space:]]*=/) blocks++
+			if ($0 ~ /^[[:space:]]*disabled=1/) disabled++
+			if ($0 ~ /^[[:space:]]*ssid=/) {
+				s = $0
+				sub(/^[[:space:]]*ssid=/,"",s)
+				sub(/[[:space:]]*$/,"",s)
+				if (s ~ /^".*"$/) s = substr(s,2,length(s)-2)
+				else s = decode(tolower(s))
+				if (!length(s)) bad = 1
+				names["s" s]++
+				total++
+			}
+			next
+		}
+		FNR == 1 { if ($0 != "network id / ssid / bssid / flags") bad = 1; next }
+		{
+			if (NF != 4 || --names["s" $2] < 0) bad = 1
+			if ($4 ~ /\[DISABLED\]/) off++
+			seen++
+		}
+		END { exit (bad || !blocks || blocks != total || seen != total || off+0 != disabled+0) }
+	' "$RUN_CONF" -
 }
 
 load_state() {
