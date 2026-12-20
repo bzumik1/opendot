@@ -24,6 +24,7 @@ KCONFIG=$LINUX_DIR/.config
 for cfg in CONFIG_SND_SOC_MT8519_MENDOCINO=y CONFIG_SND_SOC_MAX98396=y \
 	CONFIG_MTD_UBI_BLOCK=y CONFIG_SQUASHFS_ZSTD=y CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
 	CONFIG_MTK_SOC_THERMAL=y CONFIG_TSL2540=y CONFIG_PWM_MEDIATEK=y CONFIG_LEDS_AW210XX=y \
+	CONFIG_LEDS_CLASS_MULTICOLOR=y CONFIG_LEDS_IS31FL3246=y CONFIG_LEDS_LP50XX=y '# CONFIG_LEDS_TRIGGERS is not set' \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_MT7663S=y CONFIG_CMDLINE_FORCE=y \
 	CONFIG_MEDIATEK_WATCHDOG=y CONFIG_WATCHDOG_NOWAYOUT=y CONFIG_BLK_DEV_INITRD=y \
 	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"' \
@@ -47,7 +48,8 @@ done
 	fail "the built-in initramfs is not zstd"
 
 for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
-	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor; do
+	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor \
+	opendot_sync_show opendot_temperatures_show tsl2540_read_raw; do
 	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
 		fail "missing $symbol in System.map, rebuild Linux from clean sources"
 done
@@ -114,7 +116,7 @@ if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
 	echo "post-image: development build for the stock loader, not for a production slot" >&2
 fi
 PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/stage1/check-binding.sh" "$IMAGE_OUT" "$LINUX_DIR/System.map" \
-	"$LINUX_DIR/usr/initramfs_inc_data" "$SQFS_OUT" "$policy"
+	"$LINUX_DIR/usr/initramfs_inc_data" "$SQFS_OUT" "$policy" "$BUILD_DIR/opendot-stage1"
 sh "$BOARD_DIR/stage1/system-manifest.sh" "$SQFS_OUT" "$policy" | cmp -s - "$MANIFEST_OUT" ||
 	fail "$MANIFEST_OUT does not describe $SQFS_OUT"
 sh "$BOARD_DIR/stage1/check-watchdog.sh" "$KCONFIG" "$LINUX_DIR/System.map" "$IMAGE_OUT"

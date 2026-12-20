@@ -105,6 +105,19 @@ The current post-image check also requires the component probe and removal symbo
 
 The kernel and DTB total 11,341,557 bytes before packaging. That build checked the machine and codec configuration, five symbols in System.map and the amplifier verification message in the kernel. These checks detect stale builds but cannot establish runtime behavior. The DTB check also matches the board and sound node references to the amplifier and checks both descriptions of GPIO 46. The codec uses active-low reset and the board probe drives the raw level. Seven changed copies with incorrect routing or reset properties were refused. The post-image checks separately refused an old kernel, an old build tree and a leftover `S45audio`. The SquashFS listing contained no such script.
 
+### Combined build through patch 0016
+
+An offline build of the sources at `ebe8f4a` with the [build input checks](buildroot.md) used the cached toolchain and no local provisioning. A second build after removing both the Linux and stage 1 build directories reproduced all four hashes. A changed patch 0016 under the same name stopped the build. Restoring it reproduced the same files. The check on the embedded watchdog rejected the earlier kernel containing a supervisor that followed symbolic links for the reachability marker.
+
+| Output | SHA-256 |
+|---|---|
+| Kernel | `c7f52bfdecaf39e7feb89141ba8b668a34c6dc6cf2a9f6c2916c55da345a8a33` |
+| Read-only DTB | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` |
+| SquashFS | `ec844938ca825da2163826fcd99e58216560b6b9167845bc45038f801733f17d` |
+| System manifest | `79305ec59656984c899d30b03491e87be90c7f8c06aa58184178bd5d8a5db796` |
+
+All 50 chosen-node checks, 37 audio checks and 24 system binding checks passed. Packaging with the pinned template from `b5a6c70` and a temporary RSA-4096 key produced an 11,361,646-byte FIT with 15 signed configurations. Changing one byte of the SquashFS at offset 4096 prevented signing. This was an offline test. The image was never booted on the bench and speaker playback remains disabled.
+
 ## Not documented
 
 What this work could not establish from the repository, upstream, TECHO5, WallView or the bench logs; none of it is filled in by estimate:

@@ -29,6 +29,9 @@ bytes=$(($(wc -c < "$INITRAMFS")))
 tail -c "+$((offset + 1))" "$IMAGE" | head -c "$bytes" > "$tmp/initramfs"
 cmp -s "$tmp/initramfs" "$INITRAMFS" || fail "$IMAGE does not contain $INITRAMFS"
 zstd -q -d -c < "$tmp/initramfs" > "$tmp/cpio" || fail "the initramfs in $IMAGE does not unpack"
+if [ "$#" -eq 6 ]; then
+	sh "$HERE/check-inputs.sh" "$6" "$tmp/cpio"
+fi
 [ "$(cpio -it --quiet < "$tmp/cpio" | grep -cx etc/opendot/system.manifest)" = 1 ] ||
 	fail "the initramfs in $IMAGE does not have exactly one system manifest"
 cpio -i --quiet --to-stdout etc/opendot/system.manifest < "$tmp/cpio" > "$tmp/embedded"

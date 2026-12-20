@@ -86,7 +86,7 @@ INNER
 	(
 		cd "$work/src-kernel"
 		PATH=$work/shim:$PATH OPENDOT_JOBS=1 OPENDOT_LOCAL_DIR=/nonexistent OPENDOT_STOCK_LOADER=0 OPENDOT_OUT=$work/out \
-			tools/build-image.sh opendot-stage1-dirclean linux-reconfigure all
+			tools/build-image.sh opendot-stage1-dirclean linux-dirclean all
 	) >"$work/log/kernel.log" 2>&1 || fail "the build failed: $(tail -5 "$work/log/kernel.log")"
 	grep -q 'Compiling opendot-agent ' "$work/log/kernel.log" || fail "the agent was not built from this commit"
 	linux=$(ls -d "$work"/out/build/build/linux-6.*)

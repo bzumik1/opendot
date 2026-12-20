@@ -8,6 +8,7 @@ OPENDOT_STAGE1_INSTALL_IMAGES = YES
 define OPENDOT_STAGE1_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -static -s -Wall -Wextra -Werror \
 		-o $(@D)/opendot-watchdogd $(@D)/opendot-watchdogd.c
+	cd $(@D) && sha256sum opendot-watchdogd.c opendot-watchdogd > .opendot-watchdog
 endef
 
 define OPENDOT_STAGE1_INSTALL_IMAGES_CMDS

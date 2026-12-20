@@ -89,13 +89,14 @@ jobs:
       - run: |
           set -e
           stage1=buildroot/board/cannoli/stage1
-          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh; do
+          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh; do
             sh -n "$f"
             busybox ash -n "$f"
           done
-          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/build-identity.sh
+          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
           sudo sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
+          sh tools/test-stage1-inputs.sh
   check-chosen:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -108,11 +109,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
       - run: |
           set -e
-          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh; do
+          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh; do
             sh -n "$f"
           done
-          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh
+          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh
           sh tools/test-check-chosen.sh
+          sh tools/test-linux-inputs.sh
           sh tools/test-audio.sh
   watchdog-handover:
     runs-on: ubuntu-24.04
