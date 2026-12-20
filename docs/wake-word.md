@@ -272,3 +272,39 @@ Times are medians in milliseconds for five successful starts per row. The first 
 | 50 ms | 500 ms | 0 / 5 | 435 | 440 | 346 |
 
 The shorter policy removes exactly 50 ms from the retention buffer. Detector alignment, retries and scheduling vary between runs. This small sample does not establish a change in recognition accuracy. Joined commands still lose their beginning. Both profiles passed the press immediately after detection and the fresh run after release. With the host clock and the longer 750 ms pause, `wake-light:age50` passed 79 checks on x86-64 and 79 with the ARM64 agent under QEMU. No physical input or on-board timing was tested here.
+
+### The command clip and the speech in it
+
+`tools/ha-core-wake-check.py` plays the word clip and then a 1.5 s command clip, either at once (*joined*) or after exactly 0.5 s of zero samples (*paused*: 8,000 samples, 48,000 input frames). The clip offsets in the table below, *lost after the word* and *word end to decision* are differences of input frame indices at 96 frames per millisecond; *word end to decision* takes the input start marker as the decision. The rows that start with *decision to* are host monotonic times between the observed `wake: heard` log line and the observed later log line or the arrival of the first PCM at the STT, so they include the timing of that observation and are not sample indices. The tool checks that the PCM at the STT contains no sample captured before the input start marker; it says nothing about what the agent holds internally.
+
+| Printed row | From | To | Meaning |
+|---|---|---|---|
+| lost after the word | end of the word clip | first input frame of the first sample at the STT | Unchanged. In a paused run it can include part or all of the 0.5 s pause, so a value near 500 ms does not mean 500 ms of the command was lost. |
+| command clip skipped | start of the command clip | first input frame of the first sample at the STT, 0 if that is earlier | Where the PCM at the STT begins inside the command clip. It does not show that the rest of the clip reaches the STT: only its first 6,144 samples are compared with the input. |
+| leading silence kept | first input frame of the first sample at the STT | start of the command clip, inside the pause only | The part of the pause that still comes before the command. Always 0 when joined. |
+
+When joined, lost equals skipped; when paused, lost = 500 ms − kept + skipped, and at most one of kept and skipped is not zero. The tool measures offsets in the clips, not speech: it does not find where speech begins in either clip, so these figures do not show how much speech was skipped or kept.
+
+The run also prints, for joined and paused separately, the attempts the detector missed out of all attempts, and the final press case (it replays the paused clip) on its own line. The line with the total number of missed words is unchanged.
+
+These numbers are not the concatenated-command table in the previous section. That run joins three light commands and uses the first 1.5 s of them; this one uses the synthetic sentence render.
+
+The same check was run before these rows existed on the static x86-64 agent from f2e31cb, stepped input clock, Home Assistant Core 2026.12.2 without a network, synthetic speech, five runs per condition. The earlier output printed one total for missed words, but its log lines name the condition of each miss: with the 100 ms limit 1 of 6 joined attempts, 0 of 5 paused attempts and 0 of 1 final press attempts; with 50 ms 2 of 7 joined attempts, 0 of 5 and 0 of 1. The last column is derived from the printed range of lost after the word.
+
+| Reading limit | Condition | Word end → decision | Decision → first PCM at the STT | Lost after the word | Skipped clip / silence kept |
+|---|---|---:|---:|---:|---|
+| 100 ms | joined | 481 (472–490) | 392 (391–411) | 486 (478–496) | 478–496 / 0 |
+| 100 ms | paused | 485 (459–524) | 397 (392–404) | 491 (464–529) | 0–29 / 0–36 |
+| 50 ms | joined | 425 (410–438) | 352 (343–360) | 430 (415–443) | 415–443 / 0 |
+| 50 ms | paused | 430 (420–440) | 346 (341–358) | 435 (425–445) | 0 / 55–75 |
+
+Median (least–most) in milliseconds. In the joined runs the first 0.41–0.50 s of the command clip was skipped. After the 0.5 s pause the STT PCM began at or before the start of the command clip, or skipped at most 29 ms of it with the 100 ms limit. These are synthetic runs on the simulated input timeline; they do not describe an Echo, real room speech or a rate for the detector.
+
+A later run of the check with the printed offsets, with the same Core version, stepped input clock, synthetic speech and five runs per condition, passed 187 checks with each limit. It missed 0 of 5 joined, 0 of 5 paused and 0 of 1 final press attempts with each limit. Values are rounded to whole milliseconds as printed. This sample does not show a difference from the earlier run or between the limits.
+
+| Reading limit | Condition | Word end → decision | Decision → first PCM at the STT | Lost after the word | Command clip skipped | Leading silence kept |
+|---|---|---:|---:|---:|---:|---:|
+| 100 ms | joined | 472 (461–494) | 394 (392–402) | 478 (466–499) | 478 (466–499) | 0 |
+| 100 ms | paused | 480 (465–495) | 395 (392–401) | 485 (470–500) | 0 | 15 (0–30) |
+| 50 ms | joined | 438 (409–451) | 349 (341–357) | 443 (414–456) | 443 (414–456) | 0 |
+| 50 ms | paused | 418 (415–482) | 348 (341–349) | 423 (420–487) | 0 | 77 (13–80) |

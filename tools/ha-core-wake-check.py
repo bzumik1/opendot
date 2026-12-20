@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import collections
 import importlib.util
 import pathlib
 import statistics
@@ -13,12 +14,21 @@ core, chain, check, say = wired.core, wired.chain, wired.check, wired.say
 
 RATE = 16000
 PAUSE = 0.5
+PAUSE_SAMPLES = int(PAUSE * RATE)
+SILENCE = {"joined": 0, "paused": PAUSE_SAMPLES}
 COMMAND = 1.5
 WARM = 1.6
 MISSES = 30
 COMPARED = 12 * core.FRAME_BYTES
 CLOCK_ERROR = 480
 ROUNDING = {"stepped": 16, "real": 1920}
+
+
+def command_offsets(word_end, silence, first_retained):
+    command = word_end + silence * chain.FACTOR
+    skipped = max(0, first_retained - command)
+    kept = max(0, command - max(first_retained, word_end))
+    return chain.milliseconds(skipped), chain.milliseconds(kept)
 
 
 class Agent(core.Agent):
@@ -42,8 +52,9 @@ class Bench:
         self.content = wired.Content()
         self.calls = hass.data["opendot_test"]
         self.missed = 0
+        self.attempts, self.misses = collections.Counter(), collections.Counter()
 
-    async def spoken(self, name):
+    async def spoken(self, name, condition):
         loop = asyncio.get_running_loop()
         while True:
             await wired.until_open(self.agent)
@@ -53,6 +64,7 @@ class Bench:
             await self.agent.command(f"say {self.numbers[name]}")
             [first] = await wired.logged(self.agent, mark, r"input: speaking from frame (\d+)")
             self.content.microphones.say(first, self.samples[name])
+            self.attempts[condition] += 1
             end = loop.time() + len(self.samples[name]) / RATE
             while loop.time() < end:
                 if self.agent.since(mark, "wake: heard"):
@@ -60,6 +72,7 @@ class Bench:
                     return count, runs, mark, first + len(self.samples["word"]) * chain.FACTOR, started
                 await asyncio.sleep(0.002)
             self.missed += 1
+            self.misses[condition] += 1
             check(self.missed <= MISSES, f"the detector missed {name!r}, {self.missed} so far")
 
     async def stopped(self, count, runs, mark, label):
@@ -73,7 +86,7 @@ class Bench:
 
     async def handed_over(self, name):
         label = f"the wake word, {name}"
-        count, runs, mark, word_end, started = await self.spoken(name)
+        count, runs, mark, word_end, started = await self.spoken(name, name)
         await core.until(
             lambda: len(self.calls) == count + 1 and len(self.calls[-1].audio) >= COMPARED,
             f"{label}: audio reaches the test STT",
@@ -85,6 +98,7 @@ class Bench:
             CLOCK_ERROR <= missing < CLOCK_ERROR + ROUNDING[wired.CLOCKS[self.agent.source]],
             f"{label}: {missing} frames after the start are missing",
         )
+        skipped, kept = command_offsets(word_end, SILENCE[name], started + missing)
         heard = self.agent.at(mark, "wake: heard")
         await self.agent.command("stop")
         await self.stopped(count, runs, mark, label)
@@ -94,11 +108,13 @@ class Bench:
             "decision to the accepted run": (self.agent.at(mark, " streaming") - heard) * 1000,
             "decision to the first PCM at the STT": (call.arrivals[0][0] - heard) * 1000,
             "lost after the word": chain.milliseconds(started + missing - word_end),
+            "command clip skipped": skipped,
+            "leading silence kept": kept,
         }
 
     async def muted(self):
         label = "a press right after the wake word"
-        count, runs, mark, _, _ = await self.spoken("paused")
+        count, runs, mark, _, _ = await self.spoken("paused", "muted")
         await self.agent.command("press 0")
         pressed, _ = await wired.logged(self.agent, mark, r"pressed at frame (\d+), reported at frame (\d+)")
         await self.stopped(count, runs, mark, label)
@@ -116,7 +132,7 @@ class Bench:
 def record(directory):
     word, sentences = ((directory / f"{name}.pcm").read_bytes() for name in ("word", "sentences"))
     command = sentences[: int(COMMAND * RATE) * 2]
-    return {"word": word, "joined": word + command, "paused": word + bytes(int(PAUSE * RATE) * 2) + command}
+    return {"word": word, "joined": word + command, "paused": word + bytes(PAUSE_SAMPLES * 2) + command}
 
 
 async def scenario(hass, binary, key_file, key, wrong_key):
@@ -135,6 +151,10 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         tables = {name: [await bench.handed_over(name) for _ in range(arguments.repeat)] for name in ("joined", "paused")}
         await bench.muted()
         say(f"== the detector missed {bench.missed} words")
+        say("== missed of all attempts, per condition")
+        for name in tables:
+            say(f"   {name}: {bench.misses[name]} of {bench.attempts[name]}")
+        say(f"== the final press case: missed {bench.misses['muted']} of {bench.attempts['muted']} attempts")
         for name, rows in tables.items():
             say(f"== {name}, {arguments.repeat} runs, median (least-most) ms")
             for title in rows[0]:
