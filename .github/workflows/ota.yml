@@ -18,6 +18,7 @@ on:
       - "custom_components/opendot_boot/**"
       - "tools/ha_boot_check.py"
       - "tools/ha_nand_check.py"
+      - "tools/ha_ubi_update.py"
       - "tools/ha-ota-check.*"
       - "tools/compare-ota-rounds.py"
       - "tools/*ota-sim-supervisor*"
@@ -32,7 +33,7 @@ permissions:
 jobs:
   simulation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: ${{ matrix.mode == 'real-rounds' && 66 || 50 }}
     strategy:
       fail-fast: false
       matrix:
@@ -92,6 +93,11 @@ jobs:
           grep -Ex 'LAB active ok refused=4 trial_refusals=8 rollback_refusals=4 rollback_allowed=4 writes=0 retries=2 seconds=[0-9]+' "$work/points.log"
           grep -E '^LAB .* ok ' "$work/base.log" "$work/points.log" "$work/rounds.log"
           python3 -I tools/compare-ota-rounds.py target/ci-fixture/approvals/second "$work/root-pair/inputs" target/home-assistant.log "$work/rounds.log"
+
+      - name: Install and roll back on ARM64 UBI from Home Assistant Core
+        if: matrix.mode == 'real-rounds'
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh "$BIN" ubi-update
 
       - name: Reset during signed trial commits on both slots
         if: matrix.mode == 'real-rounds'

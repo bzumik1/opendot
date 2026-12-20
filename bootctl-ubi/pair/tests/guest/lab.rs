@@ -91,7 +91,7 @@ impl Flash {
         [0, 1].map(|c: usize| self.rows[c][id as usize * ROW + 13])
     }
 
-    fn frozen(&self, target: Slot) -> (Map, Vec<u8>) {
+    pub(crate) fn frozen(&self, target: Slot) -> (Map, Vec<u8>) {
         let ids = Part::ALL.map(|p| p.id(target));
         let moves = |v: u32, l: u32| v == LAYOUT || ids.contains(&v) || (v == nand::CACHE && l < 2);
         let map = self
@@ -198,7 +198,7 @@ pub struct Rig {
     frozen: (Map, Vec<u8>),
 }
 
-fn configure(dir: &Path, packages: &[Package]) {
+pub(crate) fn configure(dir: &Path, packages: &[Package]) {
     let mut behaviours = String::new();
     let mut seen = Vec::new();
     for p in packages {

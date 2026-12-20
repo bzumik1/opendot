@@ -142,6 +142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendot-ota-controller"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "opendot-bootctl",
+ "sha2",
+]
+
+[[package]]
 name = "opendot-pair-compat"
 version = "0.1.0"
 dependencies = [
@@ -176,6 +185,7 @@ dependencies = [
 name = "opendot-pair-otactl"
 version = "0.1.0"
 dependencies = [
+ "opendot-ota-controller",
  "opendot-pair-compat",
  "sha2",
 ]

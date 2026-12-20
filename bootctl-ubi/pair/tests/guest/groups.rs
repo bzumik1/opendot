@@ -31,7 +31,8 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 13] = [
+pub const GROUPS: [Group; 14] = [
+    ("haupdate", crate::ha_update::run),
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
@@ -47,7 +48,7 @@ pub const GROUPS: [Group; 13] = [
     ("clock", clock::run),
 ];
 
-pub const ONLY_BY_NAME: [&str; 3] = ["rounds", "scrub", "clock"];
+pub const ONLY_BY_NAME: [&str; 4] = ["haupdate", "rounds", "scrub", "clock"];
 const INSTALLS: u32 = 50;
 const FLIPS: u32 = 20;
 
@@ -395,7 +396,7 @@ fn flash_peb(volume: u32, lnum: u32) -> usize {
         .0
 }
 
-fn ubi_ro() -> bool {
+pub(crate) fn ubi_ro() -> bool {
     fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap() == "1\n"
 }
 
@@ -839,7 +840,7 @@ fn outside_the_records() -> BTreeMap<usize, (u32, u32, u64)> {
     map
 }
 
-fn bad_blocks() -> u32 {
+pub(crate) fn bad_blocks() -> u32 {
     let text = fs::read_to_string("/sys/class/ubi/ubi0/bad_peb_count").unwrap();
     text.trim().parse().unwrap()
 }

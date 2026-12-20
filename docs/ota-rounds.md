@@ -1,6 +1,6 @@
 # Full-size update and rollback series
 
-Code at `bee1e71` exercises the same two releases through two paths. The Home Assistant integration drives a controller and a separate simulated device backed by regular files. An ARM64 QEMU guest drives the transfer and boot control code against Linux UBI on a synthetic NAND. Home Assistant does not control that guest. Neither path boots the transferred kernel or runs on an Echo. Physical updates, power cuts and cold boots in these experiments are all zero.
+The [linked run](#home-assistant-controlling-the-ubi-guest) uses Home Assistant Core to drive the ARM64 controller and updater against Linux UBI on synthetic NAND. The comparison introduced at `bee1e71` still runs two independent series. One uses Core with regular files and the other drives the guest directly. All three use simulated boots. None boots a transferred kernel or counts toward physical updates, power cuts or cold boots.
 
 ## Automated coverage
 
@@ -10,11 +10,30 @@ Code at `bee1e71` exercises the same two releases through two paths. The Home As
 | --- | --- |
 | `all` | Home Assistant Core with two simulated devices, late fallback, shared blocking, trial failures, outages, service restarts and repeated updates |
 | `real` | Full-size transfers through Home Assistant, damaged running files, signed approval changes, process kills, damaged transfers and lost confirmations |
-| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, [16 resets during signed commits](#resets-during-signed-commits), manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
+| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs, followed by the same series with Core controlling the guest. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, [16 resets during signed commits](#resets-during-signed-commits), manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
 
 The mode names predate CI. **Both full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
 
 The ARM64 job verifies the Linux archive against the Buildroot hash and adds the lab NAND driver to a fresh source tree. It builds the loopback kernel with the network disabled and runs QEMU with no external interfaces. The health guest uses a static ARM64 BusyBox from a digest-pinned container instead of the Buildroot userspace. The test scripts, supervisor, default agent and U-Boot selection code come from the checkout. The workflow never publishes an image or deploys to a device.
+
+## Home Assistant controlling the UBI guest
+
+After building the pair guest and the host binaries as in the OTA lab workflow, run this from the repository root with both container images cached.
+
+```sh
+LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh target/x86_64-unknown-linux-gnu/release ubi-update
+```
+
+Core loads `opendot_ota` in an isolated container. Its Unix socket forwards status, result, install and rollback requests through a private QEMU serial socket. The ARM64 guest calls the controller API and runs the service workers and simulator listener. The updater uses the paired UBI store and a lab supervisor. Neither container has external networking. The guest supplies fixture identities, test keys, a signed approval list and the expected volume lengths. The update entity must report simulated evidence throughout.
+
+1. Begin on A at sequence 2. B originally had no bootable flag, so seeding it with a small filler advanced the record only once.
+2. Install 50 times and roll back after every even install. Each successful install advances the record three times and rollback advances it once. Core checks the committed version, slot, retained version, request history and errors. Retransmitting the same request ID counts once.
+3. At each checkpoint the guest compares both raw records, checks the C boot selection, reads back both FIT and system hashes for each slot and checks the erased tails. Every target eraseblock must have a fresh UBI sequence number on install. Outside the two records, only the target volumes and the UBI layout table may move on install. On rollback the entire mapping outside the records must stay unchanged.
+4. Stop the workers and listener. Reopen the ledger and journal in the guest filesystem. Require 75 committed trials, the last 64 completed jobs in order and no open jobs. Detach and reattach UBI, verify both pairs again and require a fresh simulated boot of 1.1 on B at sequence 177. Detach before powering down.
+
+The guest kernel stays up through these operations. The serial relay is lab infrastructure. This does not test a network updater on an Echo, real NAND endurance, or a hardware rollback after power loss.
+
+On 20 December 2026 Core 2026.12.2 and the ARM64 guest completed 50 installs and 25 rollbacks with both generated CI payloads and full-size Buildroot fixtures. Each first run took 166 seconds in the guest and passed 768 Core checks. With the additional layout, overwrite and entity refresh checks, the Buildroot run took 165 seconds and passed 843 checks. It recorded 49 identical rewrites and ended on B at sequence 177. The system hashes match the table below. The lab FIT hashes were `e76f0862a8fba755ff1a143691f3b3b36f237e8bf17b2fdfba074bb25c58fbdb` and `0ad775e1556b3894c9d2ea8e9be25d183f1a29a7cecc786e1a4c07b7a6884ee1`. The guest init hash for the 843 checks was `19e0047c55adc2f8cf27eec7a6c5394ebd902daf36334a853cd862235d4bf253`. These local results do not establish the hosted runner time.
 
 ## Inputs
 

@@ -248,6 +248,8 @@ Use the independent `opendot_boot` integration for read-only lab observations. I
 
 The `boot` mode of `tools/ha-ota-check.sh` exercises Core and the real Rust adapter against a loopback test peer with a disposable key. The OTA lab includes this mode in `all`. Separately, the ARM64 health guest uses the same adapter and the real observer across a split commit and repair. Neither test runs Core against physical NAND or establishes device reachability through a router.
 
+The [linked update series](ota-rounds.md#home-assistant-controlling-the-ubi-guest) uses the separate `opendot_ota` integration and the pair guest. It adds no write operation to the boot sensor.
+
 ### Observing an interrupted ARM64 commit from Core
 
 After the OTA lab builds the health guest and static host binaries, run the following from the repository root with the pinned Core image available locally.

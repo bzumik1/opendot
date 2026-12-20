@@ -11,6 +11,8 @@ mod device;
 mod faults;
 #[path = "guest/groups.rs"]
 mod groups;
+#[path = "guest/ha_update.rs"]
+mod ha_update;
 #[path = "guest/lab.rs"]
 mod lab;
 #[path = "../../tests/guest/nand.rs"]
@@ -20,6 +22,9 @@ mod nand;
 mod net;
 #[path = "guest/resets.rs"]
 mod resets;
+#[path = "../../../out/ubi-lab/transfer/server.rs"]
+#[allow(dead_code)]
+mod server;
 #[path = "guest/spec.rs"]
 mod spec;
 #[path = "../../../out/ubi-lab/transfer/supervision.rs"]
@@ -107,6 +112,7 @@ fn wanted() -> Option<Vec<String>> {
         );
         selected.push(name.to_owned());
     }
+    assert!(selected.len() == 1 || !selected.iter().any(|name| name == "haupdate"));
     Some(selected)
 }
 

@@ -1,6 +1,6 @@
 # Project status and recovery limits
 
-**There is no supported installation for an Echo.** This guide describes the evidence available on 19 December 2026. A successful build, a signed test image or a passing simulator run does not qualify a device for migration. The [production checklist](https://github.com/bzumik1/opendot/issues/21) remains open.
+**There is no supported installation for an Echo.** This guide describes the evidence available on 20 December 2026. A successful build, a signed test image or a passing simulator run does not qualify a device for migration. The [production checklist](https://github.com/bzumik1/opendot/issues/21) remains open.
 
 ## Current bench access
 
@@ -23,7 +23,7 @@ A failure before Wi-Fi, a broken SSH key or two unusable slots can leave the uni
 | Former USB bench, development bootloader | On 18 December, both OpenDot OS slots reached userspace. Both bootloader slots held OpenDot. The bench showed fallback after a bad hash, an unconfirmed trial and real watchdog expiry. See [boot records](mainline-uboot.md), sections 3.12–3.16, including the kernel at `a9b18fe` in 3.16. | There was no TECHO5 fallback in those slots. These runs did not exercise release signatures or Linux committing the slot record on NAND. |
 | No-USB unit (`echo1`), vendor loader | TECHO5 in B is the intended default and must remain usable. The [stock-loader proposal](buildroot.md) depends on a one-time A boot. | No OpenDot boot or return to TECHO5 after a failed OpenDot trial has been demonstrated here. A reset proves nothing about which slot the vendor loader will select. |
 | Integrated Buildroot image | The [integration record](cannoli-integration-20261219.md) covers an offline build of `04a71a7`. The [signing tests](fit-signatures.md) use temporary keys. | No production key or signed boot chain has been demonstrated on an Echo. |
-| Home Assistant Core and ARM64 QEMU | The [update trials](ota-rounds.md) at `bee1e71` exercised 50 installs and 25 rollbacks on each of two paths. Core controlled a file-backed simulator. A separate guest used [Linux UBI on synthetic NAND](ubi-current-results.md). | Core did not control the NAND guest. Neither path booted the delivered kernel on hardware. [Weekly reads](weekly-boot-reads.md) also remain a lab feature. |
+| Home Assistant Core and ARM64 QEMU | The [update trials](ota-rounds.md) at `bee1e71` exercised 50 installs and 25 rollbacks on each of two paths. Core controlled a file-backed simulator. A separate guest used [Linux UBI on synthetic NAND](ubi-current-results.md). | The [linked series](ota-rounds.md#home-assistant-controlling-the-ubi-guest) adds control from Core over a lab serial socket. No series boots the delivered kernel on hardware. [Weekly reads](weekly-boot-reads.md) also remain a lab feature. |
 
 ## How a boot can fail
 

@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ha_boot_check import exercise
 from ha_nand_check import exercise as nand_exercise
+from ha_ubi_update import exercise as ubi_update_exercise
 from homeassistant import bootstrap, runner
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.components import conversation
@@ -1460,10 +1461,10 @@ async def real_rounds(home):
 
 
 async def scenario(root, mode):
-    if mode in ("boot", "nand"):
+    guests = {"boot": exercise, "nand": nand_exercise, "ubi-update": ubi_update_exercise}
+    if mode in guests:
         lab = Lab(root)
-        run_boot = nand_exercise if mode == "nand" else exercise
-        await run_boot(Home(lab), check, lab.config)
+        await guests[mode](Home(lab), check, lab.config)
         return
     lab = Aside(Lab(root))
     real = mode in ("real", "real-rounds")
@@ -1563,8 +1564,8 @@ def main():
         run(resumed(*sys.argv[2:]), "note: after the restart")
         return
     mode = sys.argv[1]
-    if mode not in ("boot", "nand", "checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
-        raise SystemExit("mode: boot, nand, checks, fallback, unclear, outages, rounds, all, real or real-rounds")
+    if mode not in ("boot", "nand", "ubi-update", "checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
+        raise SystemExit("mode: boot, nand, ubi-update, checks, fallback, unclear, outages, rounds, all, real or real-rounds")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     if mode == "all":

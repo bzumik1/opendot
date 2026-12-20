@@ -12,3 +12,4 @@ doctest = false
 [dependencies]
 bootctl = { package = "opendot-pair-compat", path = "../compat" }
 sha2 = { version = "0.11.3", default-features = false }
+controller = { package = "opendot-ota-controller", path = "../../../ota" }
