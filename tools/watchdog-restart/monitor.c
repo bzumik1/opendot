@@ -1,4 +1,5 @@
 #include <linux/arm-smccc.h>
+#include <trace/events/watchdog.h>
 #include <linux/completion.h>
 #include <linux/init.h>
 #include <linux/platform_device.h>
@@ -91,8 +92,22 @@ static const struct proc_ops feed_ops = {
 	.proc_write = finish_shutdown,
 };
 
+static bool worker_test;
+static int worker_result;
+
+static void observe_ping(void *data, struct watchdog_device *wdd, int err)
+{
+	if (wdd->id || watchdog_active(wdd) || !watchdog_hw_running(wdd) ||
+	    !(current->flags & PF_KTHREAD) || strcmp(current->comm, "watchdogd"))
+		return;
+	worker_result = err;
+	complete(&done);
+}
+
 static int stall_probe(struct platform_device *pdev)
 {
+	if (worker_test)
+		return 0;
 	return proc_create("lab_shutdown", 0600, NULL, &feed_ops) ? 0 : -ENOMEM;
 }
 
@@ -102,6 +117,17 @@ static void stall_shutdown(struct platform_device *pdev)
 		panic("stall test requires restart");
 	writel(0, regs + 8);
 	sample("stall", SYS_RESTART);
+	if (worker_test) {
+		if (register_trace_watchdog_ping(observe_ping, NULL))
+			panic("cannot observe watchdog worker");
+		if (!wait_for_completion_timeout(&done, 25 * HZ))
+			panic("watchdog worker did not ping");
+		unregister_trace_watchdog_ping(observe_ping, NULL);
+		tracepoint_synchronize_unregister();
+		pr_emerg("LAB worker inactive=1 running=1 result=%d\n", worker_result);
+		sample("resume", SYS_RESTART);
+		return;
+	}
 	complete(&ready);
 	if (!wait_for_completion_timeout(&done, 5 * HZ))
 		panic("late feeder did not answer");
@@ -118,7 +144,8 @@ static int __init stall_init(void)
 {
 	struct platform_device *pdev;
 
-	if (!regs || !strstr(saved_command_line, "lab.feed=1"))
+	worker_test = strstr(saved_command_line, "lab.worker=1") != NULL;
+	if (!regs || (!worker_test && !strstr(saved_command_line, "lab.feed=1")))
 		return 0;
 	if (platform_driver_register(&stall_driver))
 		panic("cannot register lab driver");

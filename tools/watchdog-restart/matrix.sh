@@ -34,7 +34,9 @@ trial() {
         detail='irq=0 dual=0 ticks=1024 reload=6513'
     fi
     log="$name.log"
-    timeout -k 2 20 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 384M \
+    limit=20
+    if [ "$option" = lab.worker=1 ]; then limit=40; fi
+    timeout -k 2 "$limit" qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 384M \
         -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
         -dtb "$board.dtb" -kernel "$kernel" -initrd initrd \
         -append "console=ttyAMA0 panic=0 mem=192M lab.action=$action $option" </dev/null >"$log" 2>&1 || {
@@ -51,6 +53,19 @@ LAB init action=$action opened=$opened
 LAB before code=$code en=$armed $detail state=5a5382d7
 LAB after code=$code en=$expected $detail state=$state
 RESULT
+    if [ "$option" = lab.worker=1 ]; then
+        err=-108
+        detail='irq=0 dual=0 ticks=1024 reload=0'
+        if [ "$kernel" = keep ]; then
+            err=0
+            detail='irq=0 dual=0 ticks=1024 reload=6513'
+        fi
+        cat >>"$name.expected" <<RESULT
+LAB stall code=$code en=$expected irq=0 dual=0 ticks=1024 reload=0 state=$state
+LAB worker inactive=1 running=1 result=$err
+LAB resume code=$code en=$expected $detail state=$state
+RESULT
+    fi
     if [ "$option" = lab.feed=1 ]; then
         err=108
         detail='irq=1 dual=1 ticks=960 reload=0'
@@ -86,6 +101,8 @@ for action in inherited try-a try-b bootloader; do
     trial candidate lab "$action" 1
 done
 
+trial keep lab inherited 1 lab.worker=1
+trial candidate lab inherited 1 lab.worker=1
 trial keep lab restart 1 lab.feed=1
 for action in restart try-a try-b; do
     trial candidate lab "$action" 1 lab.feed=1

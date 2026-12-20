@@ -46,3 +46,5 @@ jobs:
           for action in restart try-a try-b; do
             grep -Fx 'LAB feed keep=108 write=108 timeout=108 pretimeout=108' "target/restart/candidate-lab-$action-lab.feed=1.actual"
           done
+          grep -Fx 'LAB worker inactive=1 running=1 result=0' target/restart/keep-lab-inherited-lab.worker=1.actual
+          grep -Fx 'LAB worker inactive=1 running=1 result=-108' target/restart/candidate-lab-inherited-lab.worker=1.actual

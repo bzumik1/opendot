@@ -5,7 +5,7 @@ export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBU
 cp /lab/monitor.c linux/drivers/watchdog/lab-monitor.c
 printf '\nobj-y += lab-monitor.o\n' >>linux/drivers/watchdog/Makefile
 KCONFIG_ALLCONFIG=/lab/kernel.config make -s -C linux O=/work/out allnoconfig
-for option in SYSCON_REBOOT_MODE WATCHDOG WATCHDOG_CORE WATCHDOG_SYSFS MEDIATEK_WATCHDOG WATCHDOG_NOWAYOUT WATCHDOG_HANDLE_BOOT_ENABLED; do
+for option in TRACEPOINTS SYSCON_REBOOT_MODE WATCHDOG WATCHDOG_CORE WATCHDOG_SYSFS MEDIATEK_WATCHDOG WATCHDOG_NOWAYOUT WATCHDOG_HANDLE_BOOT_ENABLED; do
     grep -qx "CONFIG_$option=y" out/.config
 done
 grep -qx 'CONFIG_WATCHDOG_OPEN_TIMEOUT=120' out/.config
