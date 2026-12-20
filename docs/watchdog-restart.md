@@ -85,6 +85,20 @@ The two-CPU extension passed 39 boots and four selection passes. All 20 addition
 
 Both lab patches applied without fuzz to a separate copy of the Linux 6.12.120 tree from the Cannoli Buildroot build. With its original four-CPU configuration and cross compiler, `mtk_wdt.o`, `watchdog_dev.o` and `watchdog_core.o` compiled at `W=1` without warnings. The driver object contained `mtk_wdt_prepare_restart`. The board image still uses the original driver.
 
+## Shutdown before the restart syscall
+
+The tests above begin at the restart syscall, but a normal restart reaches it only after init has finished its shutdown actions. In a committed normal boot, the unmodified daemon from `f2e31cb` can keep feeding through that earlier stage. BusyBox init runs the inittab `shutdown` actions before it sends its mass TERM and KILL to all processes. The first is `rcK`, which calls every `S??*` script with `stop` in reverse numerical order. `S99opendot-boot` therefore stops first and removes `/run/opendot-boot-completed`. `S60opendot-agent` stops before `S50dropbear`, so port 22 is normally still open while the agent stops.
+
+The daemon's four alive predicates are that `wlan0` exists, `wpa_supplicant` and `udhcpc` run and port 22 listens. None reads the marker. While all four hold, the daemon feeds however far `rcK` has progressed. After a predicate fails, 60 s of tolerance run from the last passing check. The first 180 s after boot are fed whatever the predicates say, so a restart begun that early has no earlier cutoff. A trial that is not confirmed by 300 s or not committed by 900 s expires, and expiry overrides all of this: the daemon stops feeding. Everything below is limited to a committed normal boot.
+
+A scratch simulation of the unmodified daemon observed a committed normal boot with a simulated clock and services. The marker was removed at 240 s with all four services left in place. All 1441 checks from 240 s to 7440 s, five seconds apart, reported alive, network up, feeding and a successful keepalive. Each check issued exactly one keepalive. The trial expiry flag stayed clear, and no reboot or sync was requested. A separate control removed the marker the same way and closed port 22 at 245 s. The last alive check was at 240 s, the last feed at 295 s and the first missed feed at 300 s. The listener returned at 395 s and feeding resumed.
+
+Six further runs started without a listener on port 22. In the one where none ever appeared, the daemon fed through 175 s and first withheld a feed at 180 s. In the other five a listener appeared at 170, 180, 185, 205 and 210 s, and they skipped zero, zero, one, five and six feeds.
+
+This covers only the daemon's decisions. The simulation did not run init or a stop script, hang a real script, model the timer or reach a reset, so no run shows a watchdog expiry. It does not assume that the hardware timeout equals the 30 s the daemon requests. It shows that in a committed normal boot no daemon check can notice a stalled `rcK`. It does not show that any script in the image can stall.
+
+The daemon's own recovery path differs. It calls `sync` and the restart syscall from the feeding loop only after a network seen earlier has been lost for 3600 s, and only in a check that feeds. No further keepalive is issued while those calls block. A restart requested through init leaves that loop running during the shutdown actions.
+
 ## Remaining hardware gates
 
 The page stores writes. It has no countdown, write-key enforcement, interrupt delivery or reset output. The lab checks the values the kernel writes, including the slot request and preserved fail-count bits. The host runs the selection code only. The test does not boot the U-Boot binary, prove retention across a reset or measure how long the board takes to shut down.
