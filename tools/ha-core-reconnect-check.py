@@ -66,6 +66,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         )
 
         await lab.full_run("run after the reconnect")
+        await lab.lose_stop(patched=False)
     finally:
         proxy.flowing.set()
         await agent.kill()

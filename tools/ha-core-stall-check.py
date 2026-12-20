@@ -163,6 +163,50 @@ class Lab:
         check(self.stages()[0].count("intent-start") == 1, f"{label}: the command is carried out once")
         check(self.proxy.accepted == self.accepted, f"{label}: the connection stays open")
 
+    async def lose_stop(self, *, patched):
+        label = "mute with a lost stop"
+        call = await self.speak(label)
+        mark = self.agent.mark()
+        self.proxy.flowing.clear()
+        try:
+            await self.agent.command("mute on")
+            abort = await self.agent.wait_for(mark, "aborting, muted")
+            async with asyncio.timeout(2):
+                while " draining, " not in await self.agent.command("status"):
+                    await asyncio.sleep(0.01)
+            check(call.outcome == "listening", f"{label}: Core is still listening after the local abort")
+            self.proxy.cut()
+        finally:
+            self.proxy.flowing.set()
+        await self.agent.wait_for(mark, "voice: client gone")
+        await self.agent.wait_for(mark, "client subscribed", 90)
+        check("voice: mute on" in await self.agent.command("status"), f"{label}: mute survives reconnection")
+        await until(lambda: call.outcome != "listening", f"{label}: recognition ends")
+        await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle")
+        async with asyncio.timeout(4):
+            while "waiting for the previous pipeline" in await self.agent.command("status"):
+                await asyncio.sleep(0.05)
+        check(await self.agent.command("start") == "voice: refused, muted", f"{label}: still muted after recovery")
+        await base.quiet(self.hass, self.agent, label)
+        sent = int(abort.split(" frames sent")[0].split(", ")[-1])
+        check(0 < len(call.audio) <= sent * base.FRAME_BYTES < FRAMES * base.FRAME_BYTES
+              and base.synthetic(FRAMES).startswith(bytes(call.audio)), f"{label}: only pre-mute audio arrived")
+        stages = self.stages()
+        check(len(stages) == 1 and "stt-start" in stages[0], f"{label}: one interrupted pipeline")
+        executed = "intent-start" in stages[0]
+        if patched:
+            check(call.outcome == "CancelledError" and "stt-end" not in stages[0] and not executed,
+                  f"{label}: Core cancelled recognition without an intent")
+        else:
+            check(call.outcome in ("CancelledError", "finished"), f"{label}: known recognition outcome")
+        self.lost.append(executed)
+        say(f"note: {label}: recognition={call.outcome} intent={executed}")
+        check(len(self.calls) == self.count + 1 and not self.agent.since(mark, "requested"),
+              f"{label}: no automatic retry")
+        await self.agent.command("mute off")
+        await base.quiet(self.hass, self.agent, f"{label}, unmuted")
+        await self.full_run("new command after a lost stop")
+
     async def lose(self, label, offline):
         call = await self.speak(label)
         self.proxy.accepting = not offline

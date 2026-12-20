@@ -54,6 +54,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await lab.full_run("run after the reconnect")
         await interrupted("offline", lab.lose("lost, offline for 5 s", 5))
         await lab.full_run("run after 5 s offline")
+        await lab.lose_stop(patched=True)
 
         await interrupted("entry disabled", base.drop_by_home_assistant(hass, lab.agent, satellite, entry))
         await lab.full_run("run after enabling")

@@ -329,6 +329,7 @@ struct Probe {
     since: Instant,
     sent: bool,
     answered: bool,
+    before_stop: bool,
 }
 
 #[cfg(feature = "announce")]
@@ -1288,7 +1289,8 @@ impl Voice {
                 Phase::Streaming { .. }
                     | Phase::AwaitingEnd { .. }
                     | Phase::Aborting
-                    | Phase::Draining { heard: false, .. }
+                    | Phase::Draining { .. }
+                    | Phase::Retiring { .. }
             )
         {
             inner.previous_until = Some(Instant::now() + self.timing.drain);
@@ -1379,27 +1381,37 @@ impl Voice {
         None
     }
 
-    fn pong(&self, id: u64) -> io::Result<()> {
+    fn pong(&self, id: u64) -> io::Result<Reply> {
         let mut inner = self.lock();
         if !inner.owned_by(id) {
-            return Ok(());
+            return Ok(None);
         }
         self.check_deadlines(&mut inner, Instant::now())?;
+        let draining = matches!(inner.phase, Phase::Draining { heard: false, .. });
         if let Some(probe) = &mut inner.probe
             && probe.sent
         {
-            probe.answered = true;
+            let retry = draining && probe.before_stop;
+            probe.answered = !retry;
+            if retry {
+                probe.before_stop = false;
+                probe.since = Instant::now();
+            }
             if inner.waiting.take().is_some() {
                 eprintln!("voice: subscription refused, the current client answers");
             }
-            if matches!(inner.phase, Phase::Draining { heard: false, .. }) {
+            if retry {
+                return Ok(Some((PING_REQUEST, Vec::new())));
+            }
+            if draining {
                 inner.phase = Phase::Draining {
                     deadline: Instant::now() + self.timing.drain,
                     heard: true,
                 };
+                inner.wake();
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn event(&self, id: u64, kind: u64) -> bool {
@@ -1513,6 +1525,7 @@ impl Voice {
                 since: now,
                 sent: false,
                 answered: false,
+                before_stop: false,
             }),
         };
         if !probe.sent && outlet.writable()? {
@@ -1669,7 +1682,9 @@ impl Voice {
                             since: now,
                             sent: false,
                             answered: false,
+                            before_stop: false,
                         });
+                        probe.before_stop = probe.sent;
                         if !probe.sent {
                             outlet.send(PING_REQUEST, &[])?;
                             probe.sent = true;
@@ -1786,10 +1801,7 @@ impl Link<'_> {
                 }
                 Ok(None)
             }
-            PING_RESPONSE => {
-                self.voice.pong(self.id)?;
-                Ok(None)
-            }
+            PING_RESPONSE => self.voice.pong(self.id),
             #[cfg(feature = "announce")]
             ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
@@ -2527,6 +2539,9 @@ pub(crate) mod tests {
         assert_eq!(voice.start(1), Err(Refused::NoClient));
         let mut next = connect(addr);
         subscribe(&mut next, 4);
+        let until = voice.lock().previous_until.unwrap();
+        assert!(until <= Instant::now() + voice.timing.drain);
+        thread::sleep(until.saturating_duration_since(Instant::now()));
         full_run(&voice, &mut next, 5);
     }
 
@@ -2907,6 +2922,59 @@ pub(crate) mod tests {
         let mut next = connect(addr);
         subscribe(&mut next, 4);
         (voice, addr, next, heard)
+    }
+
+    #[test]
+    fn a_pre_mute_ping_cannot_confirm_the_stop_or_skip_the_reconnect_wait() {
+        for answer_stop in [false, true] {
+            let (voice, addr, mut first) = ready(timing());
+            first.answers_pings = false;
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut first);
+            event(&mut first, EVENT_RUN_START);
+            let mut ping = false;
+            loop {
+                match first.receive().unwrap().0 {
+                    PING_REQUEST => ping = true,
+                    AUDIO if ping && voice.lock().started => break,
+                    AUDIO => (),
+                    kind => panic!("unexpected message {kind}"),
+                }
+            }
+            voice.set_mute(Mute::On);
+            wait_phase(&voice, "draining");
+            first.send(PONG as u16, &[]);
+            loop {
+                match first.receive().unwrap() {
+                    (AUDIO, _) => (),
+                    (RUN_REQUEST, payload) => break assert!(payload.is_empty()),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(first.expect(PING_REQUEST).is_empty());
+            assert!(matches!(
+                voice.lock().phase,
+                Phase::Draining { heard: false, .. }
+            ));
+            if answer_stop {
+                first.send(PONG as u16, &[]);
+                sync(&mut first);
+                assert!(matches!(
+                    voice.lock().phase,
+                    Phase::Draining { heard: true, .. }
+                ));
+            }
+            drop(first);
+            wait_phase(&voice, "idle");
+            let mut next = connect(addr);
+            subscribe(&mut next, 4);
+            assert_eq!(voice.start(2), Err(Refused::Muted));
+            voice.set_mute(Mute::Off);
+            assert_eq!(voice.start(2), Err(Refused::Reconnecting));
+            event(&mut next, EVENT_RUN_END);
+            sync(&mut next);
+            full_run(&voice, &mut next, 3);
+        }
     }
 
     #[test]
