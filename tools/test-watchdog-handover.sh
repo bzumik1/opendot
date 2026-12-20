@@ -407,7 +407,7 @@ esac
 echo "$2 min=0 max=$max values=$value"
 S
 	chmod +x "$BASE/usr/sbin/od-alsactl-ro"
-	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error stale stalled late-stalled late-error late-fault late-ok lost; do
+	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error afe-ok afe-boot afe-before afe-after stale stalled late-stalled late-error late-fault late-ok lost; do
 		ram_tree "$WORK/audio"
 		: > "$T/log"
 		sed -i -e 's|busybox dmesg|cat /messages|' -e 's| < /dev/ttyGS0 > /dev/ttyGS0 2>\&1||' \
@@ -419,6 +419,10 @@ S
 		case $scenario in
 		ok) expected=7; response=complete ;;
 		boot-error) echo 'I2C bus error' >> "$T/messages" ;;
+		afe-ok) echo "mt8519-afe-pcm: registered" >> "$T/messages"; expected=7; response=complete ;;
+		afe-boot) echo 'mt8519-afe-pcm: failed to enable clock' >> "$T/messages" ;;
+		afe-before) sed -i '/request 5 READ/i\	echo "timeout in mt8519-afe" >> /messages' "$T/init" ;;
+		afe-after) echo 'mt8519-afe-pcm: register read -EIO' > "$T/late"; expected=7 ;;
 		stale) sed -i '/request 5 READ/i\	echo "timeout in mt65xx" >> /messages' "$T/init" ;;
 		stalled) sed -i '/^5)$/a\	exec /bin/busybox sleep 3' "$T/usr/sbin/sleep" ;;
 		late-stalled) sed -i '/^		: > \/dev\/ram-audio-fed/i\		[ ! -s /calls ] || /bin/busybox sleep 3' "$T/init"; expected=7 ;;

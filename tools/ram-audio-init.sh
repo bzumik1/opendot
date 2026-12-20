@@ -34,7 +34,7 @@ snapshot() {
 	if [ "$1" = show ]; then
 		cat /dev/ram-audio-log || return 1
 	fi
-	component='i2c|mt65xx|max98396|mt8519-mendocino|cannoli-board-probe'
+	component='i2c|mt65xx|max98396|mt8519-mendocino|mt8519-afe|cannoli-board-probe'
 	fault='error|fail|timeout|nack|-EIO|-ETIMEDOUT|-ENXIO|-EREMOTEIO'
 	grep -Eiq "Reset failed|($component).*($fault)|($fault).*($component)" /dev/ram-audio-log
 	[ "$?" = 1 ]
