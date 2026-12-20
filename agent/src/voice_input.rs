@@ -1354,6 +1354,10 @@ mod tests {
                     feed(&mut mics)
                 });
                 waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                if cause != "clear" {
+                    assert!(client.expect(RUN_REQUEST).is_empty(), "{cause}");
+                    assert_eq!(voice.status().sent, 0, "{cause}");
+                }
                 client.send(crate::voice::RUN_RESPONSE as u16, &[]);
                 if cause == "clear" {
                     assert_eq!(audio(&client.expect(AUDIO)).unwrap().len(), FRAME_BYTES);
