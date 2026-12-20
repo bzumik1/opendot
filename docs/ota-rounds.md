@@ -323,3 +323,34 @@ python3 -I tools/compare-ota-rounds.py "$LAB/approvals/second" "$work/root-pair/
 Specify `rounds` explicitly. The default group set includes the small lease cases and skips the full series. An older guest printed success for an unknown group without running it. The guest now rejects unknown, empty and duplicate names. The runner requires one success line per requested group and a successful container exit. Tests cover a stale guest, missing or repeated results, panic and timeout after a printed success.
 
 The comparison needs Python 3.11 or later. It checks both input directories and the two logs separately. It cannot authenticate logs or tie a log to a particular signing key. Keep the directories unchanged from preparation through comparison and check both runner exit codes first. The comparison rejected nine altered inputs, including a different slot, version or sequence, repeated logs, a missing success line, a panic, a different check count and a bad block.
+
+### Alternative profile with the UL9 ring
+
+`tools/make-ota-rounds-lab.sh --ul9-ring` builds the same fixtures from a different pair of images. It is an alternative to the plain and HTTPS profile above, not a replacement. Without the option the script behaves as before. The option must be the first argument. The five positional arguments keep their order, but the fourth is the observer pair instead of the HTTPS pair. Any other argument starting with `-` is rejected.
+
+| Profile | Option | Tools commit | First pair | Second pair |
+| --- | --- | --- | --- | --- |
+| Original | none | `0f82422fe550b085abc379635358465ea6e943f6` | `plain` | `https` |
+| UL9 ring | `--ul9-ring` | `f2e31cbee0d14df70f3123d77e9f0cf068609aeb` | `default` | `observer-improv-ul9-ring` |
+
+The images for the UL9 ring profile come from `f2e31cb`. Both were built with `OPENDOT_AGENT_HTTPS=0` and `OPENDOT_STOCK_LOADER=0`, so they use OpenDot U-Boot, and both manifests show `slot-policy uboot`. The default pair used `OPENDOT_BOOT_OBSERVER=0 OPENDOT_IMPROV=0 OPENDOT_UL9_RING=0`. The observer pair used all three set to `1`, which requires OpenDot U-Boot.
+
+| File | `default` SHA-256 | `observer-improv-ul9-ring` SHA-256 |
+| --- | --- | --- |
+| `cannoli-612-Image` | `fef6c48254cadda0e285ce75a864dbb7eeffd1edfc72a56213448455f96e154c` | `e2098b38f2b58af0430b234bb992d0470a54ea829e40a248975f84e72dadea97` |
+| `mt8519-amazon-cannoli-ro.dtb` | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` |
+| `system-cannoli-base.manifest` | `113d95c367cfcc01aeac4d3ac44fe669f6e65d8639d04754c4d4f37caf32d365` | `6867afa43c17a72dc3ca35ad848627c796407aa1e908cc2ca57dfa65c5ddf633` |
+| `system-cannoli-base.sqfs` | `165a54e4e397b9bdc30e7ab1a4654c5da5fd495be6cae7b17c5e0e2a64cb17c6` | `22faff85c1da4564c7804cdcaf379c009b15b86e3eb00d75ce302526dc0bfafe` |
+
+The original profile keeps its commit and eight image hashes unchanged. Each profile carries its own commit and its hashes. The script extracts a private copy of the packaging scripts from the selected commit with `git archive` and sets `TOOLS_COMMIT` in the copy to it. Each pair directory must match its four hashes before anything is signed, and a mismatch stops the script. The commit and the profile name are then written to the pair's `ORIGIN` file. Only the selected profile's commit must be present in the checkout.
+
+```sh
+set -eu
+tools/make-ota-rounds-lab.sh --ul9-ring "$UBOOT_TOOLS" "$PACKAGING" "$DEFAULT_PAIR" "$OBSERVER_PAIR" "$LAB"
+```
+
+`DEFAULT_PAIR` and `OBSERVER_PAIR` are the image directories of the two builds. Only the four files in the table are read from them. Use a fresh checkout and a new `LAB` path that is separate from any lab made with the other profile. New keys change the FIT hashes on every run, and the pair guest refuses an existing `out/ubi-lab/pairs`. Do not mix approvals, pairs or logs between the two profiles. The remaining replay steps above apply to this `LAB` alone.
+
+Both pairs were rebuilt from a `git archive` of `f2e31cb` (805 files, matching its tree listing) with Buildroot 2026.02.3, offline downloads and no network in the build container. After `linux-dirclean` and `opendot-stage1-dirclean`, the default build ran first. The observer build then ran incrementally on top of it. For each variant, all four SHA-256 sums matched those of the earlier incremental run. The image checks and the UL9 startup comparison of the two system images passed. Both images contain an identical agent binary, `8ec30beb15e8aec9aa997f6642c94fab0242b13322e4d84409848534a1ea7d06`. The earlier run used a working-tree copy that differed from the archive only in a workflow file, three documents, one test file and the improv probe tools. The agent sources were identical.
+
+A packaging run with this profile used temporary lab keys. The log shows 15 configurations that verify in each of the two signed FITs, which are 11,361,646 B each. The `ORIGIN` files of `1.0` and `1.1` name `f2e31cb` with the profiles `default` and `observer-improv-ul9-ring`, and the approval file records both system hashes from the table above. This profile has no Home Assistant or UBI results yet. All series results above belong to the original profile.
