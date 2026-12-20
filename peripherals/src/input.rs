@@ -307,6 +307,10 @@ impl<D: EventDevice> Inputs<D> {
         self.switch
     }
 
+    pub fn at_report_boundary(&self) -> bool {
+        !self.closed && !self.dropping && self.packet.is_empty()
+    }
+
     fn switch_pending(&self) -> bool {
         self.packet
             .iter()

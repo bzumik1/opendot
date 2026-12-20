@@ -139,6 +139,9 @@ fn refuses_incomplete_options() {
         &["inventory", "--ceiling", "9"],
         &["inventory", "--sysfs"],
         &["inputs", "--seconds", "x"],
+        &["mute-ring", "--sysfs", "/tmp"],
+        &["mute-ring", "--mute", "off"],
+        &["mute-ring", "extra"],
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");
     }

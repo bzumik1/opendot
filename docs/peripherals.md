@@ -55,6 +55,24 @@ These intervals measure the separation of two debounced Linux events. They canno
 
 The input test replays all 18 records, including the repeat sync values, at all 17 read boundaries. With unverified polarity the raw switch changes but the microphone state stays unknown. See [microphone evidence](mic.md) for what still requires measurement.
 
+### Comparing Mute with the LED ring
+
+The archived Wi-Fi image's board DTB lists key 113 and switch 14 on separate active-low CPLD lines (3 and 4). It has no PWM node for a mute light. In TECHO5, `echod/internal/hardware/privacy/platform_donut.go` selects `noLED` for `dot && (donut || cannoli)`. The generic GPIO 88 brightness control from another platform is therefore no basis for driving a pin on Cannoli. These sources do not settle whether a separate indicator exists.
+
+For an attended check with only power attached and **all USB and service wires disconnected**, use `opendot-peripherals mute-ring` after the [input precautions](mic.md#before-any-device-step). The program does not open a microphone or mixer and reads LED attributes without writing them. The program opens evdev without grabbing it. Opening the input and pressing keys can still cause kernel CPLD transactions.
+
+1. Leave the buttons alone until `sample=0`. Observe the button and ring separately.
+2. Tap Mute once. Wait for `sample=1` before the second tap. Observe both lights again.
+3. Tap Mute once more and check for `sample=2` and the final `complete` line. The input wait budget is 60 seconds total. Use an external supervisor to bound a stuck kernel read. If the check ends early, the physical switch might remain toggled. The program never changes it back.
+
+Each tap needs a press, one opposite switch edge and a release. Repeats are allowed. The program rejects event loss, other button events, unfinished packets at sampling, input queued during a scan, conflicting consecutive ring reads and changes of LED layout. Only a complete run with exit code zero compares all three samples.
+
+- `switch` is the Linux switch bit. Its polarity remains unknown.
+- `sysfs_nonzero` counts modules with nonzero brightness and at least one nonzero intensity. `sysfs_red_only` counts those with just red, using each module's own channel order.
+- `sysfs_changed` and `sysfs_unrestored` count modules whose brightness or intensity differs from the initial sample after the first and second taps respectively. A nonzero count is an observation. There is no automatic repair.
+
+The scans are sequential. They can miss brief changes or a lost hardware edge. The [driver cache](#what-sysfs-does-not-tell) cannot prove physical light output. This diagnostic covers the twelve ring modules only. It cannot determine microphone cutoff or inspect a separate button light. Tests use synthetic inputs and both simulated ring layouts. The earlier physical taps predate this command.
+
 ## Finding the devices
 
 Nothing is found by its number, which depends on the probe order.

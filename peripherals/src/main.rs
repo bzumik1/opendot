@@ -1,3 +1,5 @@
+mod mute_ring;
+
 use opendot_peripherals::{
     Error, Result,
     files::{Files, Tree},
@@ -20,6 +22,7 @@ use std::{
 };
 
 const USAGE: &str = "Usage: opendot-peripherals inventory [--sysfs DIR]
+       opendot-peripherals mute-ring
        opendot-peripherals inputs [--seconds N]
        opendot-peripherals simulate --ceiling 1-255 [--mute on|off|unknown] [--voice PHASE] [--volume 0-100] [--sysfs DIR]";
 
@@ -187,11 +190,16 @@ fn inventory(sysfs: &str) -> Result<ExitCode> {
     })
 }
 
-fn inputs(seconds: u64) -> Result<()> {
+fn open_inputs() -> Result<(String, input::Inputs<Evdev>)> {
     let info = input::discover(&Tree::new("/sys"))?;
     let path = format!("/dev/input/{}", info.event);
     let device = Evdev::open(Path::new(&path)).map_err(|e| Error::Io(path.clone(), e))?;
-    let mut inputs = input::Inputs::new(device, &info, Polarity::Unverified)?;
+    let inputs = input::Inputs::new(device, &info, Polarity::Unverified)?;
+    Ok((path, inputs))
+}
+
+fn inputs(seconds: u64) -> Result<()> {
+    let (path, mut inputs) = open_inputs()?;
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds);
     say(&format!("0 ms: {path} open, switch {:?}", inputs.switch()))?;
@@ -244,6 +252,7 @@ fn main() -> ExitCode {
     let parsed = options(command, args.get(1..).unwrap_or_default());
     let done = match (command, parsed) {
         ("inventory", Some(o)) => inventory(&o.sysfs),
+        ("mute-ring", Some(_)) => mute_ring::run().map(|()| ExitCode::SUCCESS),
         ("inputs", Some(o)) => inputs(o.seconds).map(|()| ExitCode::SUCCESS),
         (
             "simulate",
