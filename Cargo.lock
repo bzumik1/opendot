@@ -424,6 +424,7 @@ dependencies = [
  "base64",
  "libc",
  "micprobe",
+ "opendot-bootctl",
  "opendot-bootctl-ubi",
  "opendot-peripherals",
  "rustls",

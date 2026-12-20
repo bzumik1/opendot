@@ -165,6 +165,34 @@ impl Clock {
         })
     }
 
+    #[cfg(all(test, opendot_maintenance))]
+    pub fn maintain(
+        &self,
+        running: &bootctl::RunningSystem,
+        approvals: bootctl_ubi::maintenance::Approvals<'_>,
+        dir: &std::path::Path,
+        uptime: impl Fn() -> Duration,
+        cancel: &AtomicBool,
+    ) -> io::Result<bool> {
+        let sample = self
+            .maintenance_sample(*running.boot_id(), &uptime, cancel)
+            .map_err(|why| {
+                io::Error::from(match why {
+                    Missing::Cancelled => io::ErrorKind::Interrupted,
+                    Missing::Invalid => io::ErrorKind::InvalidData,
+                    Missing::Unanswered => io::ErrorKind::NotConnected,
+                })
+            })?;
+        let now = uptime();
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.lock().closed {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        approvals.poll(dir, sample, now, running)
+    }
+
     pub fn take_request(&self) -> bool {
         let mut state = self.lock();
         let wanted = matches!(state.phase, Phase::Wanted);

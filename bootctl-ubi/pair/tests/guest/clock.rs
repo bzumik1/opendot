@@ -63,6 +63,56 @@ fn exchange(id: &[u8; 16], seconds: u64, epoch: &str) -> Option<TimeSample> {
     None
 }
 
+fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem) {
+    use crate::common::{chosen, stage1, uuid};
+    let slot = current.boot().slot;
+    let root = Path::new("/dev/shm").join(format!("scan-{slot:?}"));
+    fs::create_dir(&root).unwrap();
+    let props = root.join("chosen");
+    fs::create_dir(&props).unwrap();
+    for (name, value) in chosen(current.boot(), &current.build().fit_sha256) {
+        fs::write(props.join(name), value).unwrap();
+    }
+    fs::write(root.join("uuid"), uuid(current.boot_id())).unwrap();
+    fs::write(
+        root.join("stage1"),
+        stage1(slot, current.boot_id(), &current.build().system),
+    )
+    .unwrap();
+    let mut extra = rig.old;
+    extra.identity.fit_sha256[31] ^= 1;
+    let mut wrong = rig.active;
+    wrong.identity.fit_sha256[31] ^= 1;
+    fs::write(root.join("missing"), signed(&[rig.active])).unwrap();
+    fs::write(
+        root.join("ambiguous"),
+        signed(&[rig.active, rig.old, extra]),
+    )
+    .unwrap();
+    fs::write(root.join("wrong"), signed(&[wrong, rig.old])).unwrap();
+    let out = Command::new("/clock")
+        .args([
+            "--exact",
+            "api::tests::maintenance_guest_scan",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("OPENDOT_SCAN", root)
+        .env("OPENDOT_APPROVED", rig.dir.join("approved"))
+        .env("OPENDOT_APPROVER", hex(&keys().1.to_bytes()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{text} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
+    assert_eq!(text.matches(&format!("LAB scan {slot:?}")).count(), 1);
+}
+
 pub(super) fn run() -> String {
     loopback();
     let [old, new] = ["old", "new"].map(real);
@@ -90,6 +140,7 @@ pub(super) fn run() -> String {
         let id = current.boot_id();
         rig.freeze();
         let before = Flash::scan();
+        agent_scan(&rig, &current);
         let check = |sample, seconds, due| {
             let mut opened = false;
             let result = poll(
@@ -145,5 +196,5 @@ pub(super) fn run() -> String {
         untouched(&before, "clock checks changed the flash");
         rig.finish();
     }
-    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1".into()
+    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=4 agent_list_refusals=6".into()
 }

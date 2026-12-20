@@ -51,7 +51,23 @@ pub struct Plan<'a> {
     pub list: &'a Path,
 }
 
-impl Plan<'_> {
+#[derive(Clone, Copy)]
+pub struct Approvals<'a> {
+    pub approver: &'a VerifyingKey,
+    pub list: &'a Path,
+}
+
+impl Approvals<'_> {
+    pub fn poll(
+        self,
+        dir: &Path,
+        sample: TimeSample,
+        uptime: Duration,
+        running: &RunningSystem,
+    ) -> io::Result<bool> {
+        poll_inner(dir, Some(sample), uptime, running, self, None, || Ok(()))
+    }
+
     fn read_list(&self) -> io::Result<Vec<u8>> {
         let invalid = || {
             io::Error::new(
@@ -80,18 +96,41 @@ impl Plan<'_> {
         Ok(bytes)
     }
 
-    fn authorize(&self) -> io::Result<Vec<u8>> {
+    fn authorize(&self) -> io::Result<(Vec<u8>, Approved)> {
         let bytes = self.read_list()?;
         let approved = Approved::open(self.approver, &bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if !self.packages.iter().all(|p| approved.builds.holds(p)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "maintenance pair is not approved",
-            ));
-        }
-        Ok(bytes)
+        Ok((bytes, approved))
     }
+}
+
+fn resolve(
+    approved: &Approved,
+    before: &Snapshot,
+    running: &RunningSystem,
+) -> io::Result<[Package; 2]> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or ambiguous maintenance build",
+        )
+    };
+    let record = before.newest().ok_or_else(invalid)?;
+    let package = |slot: Slot| {
+        let mut matches = approved.builds.iter().map(|b| b.package).filter(|p| {
+            if slot == running.boot().slot {
+                p.identity == *running.build()
+            } else {
+                p.identity.system.build_id() == record.build_id[usize::from(slot.index())]
+            }
+        });
+        let package = matches.next().ok_or_else(invalid)?;
+        if matches.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(package)
+    };
+    Ok([package(Slot::A)?, package(Slot::B)?])
 }
 
 fn eligible(
@@ -154,6 +193,30 @@ pub fn poll(
     plan: Plan<'_>,
     opened: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<bool> {
+    let approvals = Approvals {
+        approver: plan.approver,
+        list: plan.list,
+    };
+    poll_inner(
+        dir,
+        sample,
+        uptime,
+        running,
+        approvals,
+        Some(plan.packages),
+        opened,
+    )
+}
+
+fn poll_inner(
+    dir: &Path,
+    sample: Option<TimeSample>,
+    uptime: Duration,
+    running: &RunningSystem,
+    approvals: Approvals<'_>,
+    expected: Option<[Package; 2]>,
+    opened: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
     let now = project_time(sample, running.boot_id(), uptime)?;
     let mut store = UbiStore::open().map_err(|error| match error {
         UbiError::Busy => io::ErrorKind::WouldBlock.into(),
@@ -161,15 +224,24 @@ pub fn poll(
     })?;
     let held = &mut store;
     poll_prepared(dir, now, Some((*running.boot_id(), uptime)), move || {
-        let fits = plan.packages;
         let before = Snapshot::load(held);
+        let (approved, list) = approvals.authorize()?;
+        let fits = match expected {
+            Some(pair) if pair.iter().all(|p| list.builds.holds(p)) => pair,
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "maintenance pair is not approved",
+                ));
+            }
+            None => resolve(&list, &before, running)?,
+        };
         if !eligible(&before, running.boot(), running.build(), &fits) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "boot records do not authorize maintenance",
             ));
         }
-        let approved = plan.authorize()?;
         let volumes = Slot::ALL.map(|slot| BootVolume::new(slot, held.target.major));
         let check = move || volumes.into_iter().try_for_each(BootVolume::check);
         check()?;
@@ -180,7 +252,7 @@ pub fn poll(
             opened()?;
             verify(files.each_ref(), fits)?;
             check()?;
-            if plan.read_list()? != approved {
+            if approvals.read_list()? != approved {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "maintenance approval changed",

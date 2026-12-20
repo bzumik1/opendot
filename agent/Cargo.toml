@@ -25,4 +25,5 @@ wake-word = { path = "../wake-word", optional = true }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_maintenance)'] }
 
 [dev-dependencies]
+opendot-bootctl = { path = "../bootctl" }
 opendot-bootctl-ubi = { path = "../bootctl-ubi" }

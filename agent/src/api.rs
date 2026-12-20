@@ -1467,6 +1467,96 @@ pub(crate) mod tests {
 
     #[cfg(all(feature = "announce-https", opendot_maintenance))]
     #[test]
+    #[ignore = "requires the synthetic NAND guest and its installed signed list"]
+    fn maintenance_guest_scan() {
+        use bootctl::{RunningSystem, confirm::VerifyingKey, identity::unhex};
+        use bootctl_ubi::{maintenance::Approvals, scrub::WEEK};
+        use std::{fs, io::ErrorKind, path::PathBuf, sync::atomic::AtomicBool};
+        let root = PathBuf::from(std::env::var_os("OPENDOT_SCAN").unwrap());
+        let running = RunningSystem::read_from(
+            &root.join("chosen"),
+            &root.join("uuid"),
+            &root.join("stage1"),
+        )
+        .unwrap();
+        let key =
+            VerifyingKey::from_bytes(&unhex(&std::env::var("OPENDOT_APPROVER").unwrap()).unwrap())
+                .unwrap();
+        let installed = PathBuf::from(std::env::var_os("OPENDOT_APPROVED").unwrap());
+        let dir = root.join("schedule");
+        fs::create_dir(&dir).unwrap();
+        let checkpoint = dir.join("weekly");
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, slots) = start_counted(config);
+        assert!(addr.is_ipv4() && addr.ip().is_loopback());
+        let connect = || {
+            let mut client = NoiseClient::connect(addr);
+            client.session();
+            (client, rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        };
+        let cancel = AtomicBool::new(false);
+        let tick = |clock: &session_time::Clock, list: &std::path::Path, seconds| {
+            clock.maintain(
+                &running,
+                Approvals {
+                    approver: &key,
+                    list,
+                },
+                &dir,
+                || Duration::from_secs(seconds),
+                &cancel,
+            )
+        };
+        let (mut client, clock) = connect();
+        thread::scope(|s| {
+            let pending = s.spawn(|| tick(&clock, &installed, 4));
+            client.expect(session_time::REQUEST);
+            drop(client);
+            assert_eq!(
+                pending.join().unwrap().unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
+        });
+        wait_for_free_slots(&slots);
+        let (mut client, clock) = connect();
+        let mut poll = |list: &std::path::Path, seconds, epoch| {
+            thread::scope(|s| {
+                let pending = s.spawn(|| tick(&clock, list, seconds));
+                client.expect(session_time::REQUEST);
+                client.send(
+                    session_time::RESPONSE as u16,
+                    &session_time::tests::response(epoch),
+                );
+                pending.join().unwrap()
+            })
+        };
+        assert_eq!(
+            poll(&installed, 5, 0).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        let base = 1_800_000_000;
+        for name in ["missing", "ambiguous", "wrong"] {
+            let error = poll(&root.join(name), 6, base).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "missing or ambiguous maintenance build");
+        }
+        assert!(!checkpoint.try_exists().unwrap());
+        assert!(poll(&installed, 10, base).unwrap());
+        let first = fs::read(&checkpoint).unwrap();
+        let week = WEEK.as_secs();
+        assert!(!poll(&installed, 9 + week, base + 100 * week as u32).unwrap());
+        assert_eq!(fs::read(&checkpoint).unwrap(), first);
+        assert!(poll(&installed, 10 + week, base + week as u32).unwrap());
+        assert_ne!(fs::read(&checkpoint).unwrap(), first);
+        drop(client);
+        wait_for_free_slots(&slots);
+        println!("LAB scan {:?}", running.boot().slot);
+    }
+
+    #[cfg(all(feature = "announce-https", opendot_maintenance))]
+    #[test]
     #[ignore = "requires the simulated OPENDOT_LAB_BOOT, OPENDOT_LAB_UPTIME and OPENDOT_LAB_EPOCH"]
     fn maintenance_guest_clock() {
         use session_time::Missing;
