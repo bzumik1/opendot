@@ -244,6 +244,10 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 **Two descriptors.** `evdev::EvdevPairOpener` opens the path twice, read-only and non-blocking, the event descriptor first, and refuses the pair if the two are not the same device node, or if their names, physical paths and IDs differ. One descriptor is not enough: `EVIOCGSW` removes the queued switch events of the client that asks (`evdev_handle_get_val` in Linux 6.12), so a state query would delete the very press it should confirm; a test shows that. The event descriptor is set to `CLOCK_MONOTONIC` with `EVIOCSCLOCKID`, the clock of the anchors; if that fails, the input is refused. The readings' *T* comes from the same `CLOCK_MONOTONIC`, so edges, readings and anchors share one clock.
 
+**Mute key and switch.** The two [observed taps](peripherals.md#two-physical-mute-presses) each delivered key 113 around 64 ms before switch 14 changed. At attachment the state descriptor must return enough bytes from `EVIOCGKEY` to show that Mute is released. The separate event descriptor keeps its queued key events. A held key or an unreadable key bit prevents attachment. This query cannot detect a completed tap before the device was opened.
+
+On the first read containing `KEY_MUTE`, the guarded reader revokes the active session before it asks the kernel for another batch. It reports `Unknown` while the key is held and on the poll containing its release. A valid tap has a press, one switch change and a release, with optional repeats while held. A switch may also change independently. A key never supplies a switch level or proves polarity. A release without the change, a duplicate press, an extra change during a press or a polling fault during a tap makes the sequence unreliable. The reader stays closed for its lifetime, even if the cached switch still says unmuted. This conservative rule can reject a physical tap if the key release arrives before the switch change. Neither the order nor a maximum delay is established for all boards.
+
 **One poll** stamps the time *T*, asks for the state, then drains the queue until it would block. It returns, in this order:
 
 - `Muted` at the edge's own time for every edge to muted, also when the switch is back to unmuted by the time of the poll. The gate closes, discards the retention and starts a new hold;
@@ -255,6 +259,9 @@ The gate then treats these as any other reading: age, anchor, 100 ms freshness a
 
 | Doubt | Status |
 |---|---|
+| held or unreadable Mute key at attachment | `query-failed:<kind>` |
+| Mute key held or a valid key record in this poll | `changed` |
+| invalid or incomplete tap ending without a switch change | `bad-sequence` |
 | the first poll after every open, since events before it are not known | `verifying` |
 | `SYN_DROPPED`: the kernel's queue for this client overflowed | `events-lost` |
 | the poll reaches 1024 events before the queue is known to be empty | `event-flood` |
@@ -267,7 +274,7 @@ The gate then treats these as any other reading: age, anchor, 100 ms freshness a
 
 The reader requests at most 64 events at a time and limits the final read to the remaining budget. A short first read can otherwise push the total above 1024. The flood test exercises all first read sizes from 1 to 64.
 
-After any of them the source forgets what it knew. The next poll must be clean, after a reopen the one after the `verifying` poll, and the gate then waits its full 250 ms.
+For recoverable faults the next poll must be clean. After reopening, a clean poll must follow the `verifying` poll. The gate then waits its full 250 ms. A failed key sequence remains latched across descriptor reopens.
 
 #### What is guaranteed, and what is not
 

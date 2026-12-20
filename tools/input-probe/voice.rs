@@ -185,7 +185,39 @@ fn lost(session: &mut Session) {
     assert_eq!(out, [97; 160]);
 }
 
+fn missing_edge(path: &Path) {
+    let mut stream = Stream::new(path);
+    let mut session = stream.streaming();
+    send("mute-down");
+    assert_eq!(stream.cut(&mut session, 2), Status::Changed);
+    let late = EvdevPairOpener {
+        sys: Kernel,
+        path: path.into(),
+    };
+    let mut events = micprobe::mute_events::MuteEvents::new(late, simulation::POLARITY);
+    let held = events.poll(|| Kernel.monotonic_ns().unwrap());
+    assert!(matches!(held.status, Status::QueryFailed(_)));
+    for _ in 0..7 {
+        assert_eq!(
+            stream.step(),
+            State::Closed(Reason::Switch(Status::Changed))
+        );
+        lost(&mut session);
+    }
+    send("mute-up");
+    for _ in 0..100 {
+        assert_eq!(
+            stream.step(),
+            State::Closed(Reason::Switch(Status::BadSequence))
+        );
+        assert!(stream.tap.start(160).is_none());
+        lost(&mut session);
+    }
+    println!("INPUT-MUTE key=1 held=refused revoked=1 missing_edge=blocked");
+}
+
 pub fn run(path: &Path) {
+    missing_edge(path);
     let mut stream = Stream::new(path);
     let mut first = stream.streaming();
     send("mute");

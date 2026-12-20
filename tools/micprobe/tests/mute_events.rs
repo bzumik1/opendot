@@ -147,6 +147,9 @@ impl SwitchDevice for Device {
 }
 
 impl EventDevice for Device {
+    fn require_released_mute_key(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn use_monotonic_clock(&mut self) -> io::Result<()> {
         if self.0.borrow().clock_error {
             return Err(io::Error::from_raw_os_error(22));
@@ -1044,6 +1047,9 @@ mod linux {
     }
 
     impl EventDevice for Socket {
+        fn require_released_mute_key(&mut self) -> io::Result<()> {
+            Ok(())
+        }
         fn use_monotonic_clock(&mut self) -> io::Result<()> {
             self.events.set_nonblocking(true)
         }
@@ -1098,6 +1104,7 @@ fn guarded_poll_revokes_before_another_device_read() {
     for (case, expected) in [
         ("clear", None),
         ("unrelated", None),
+        ("mute-key", Some(1)),
         ("state", Some(0)),
         ("muted", Some(0)),
         ("edge", Some(1)),
@@ -1111,6 +1118,7 @@ fn guarded_poll_revokes_before_another_device_read() {
         match case {
             "clear" => {}
             "unrelated" => kernel.packet(now, 1, 115, 1),
+            "mute-key" => kernel.packet(now, 1, 113, 1),
             "state" => kernel.state_error = true,
             "muted" => kernel.switch(now, true),
             "edge" => kernel.press_after_state = Some(now),
@@ -1135,4 +1143,82 @@ fn guarded_poll_revokes_before_another_device_read() {
             assert_eq!(poll.readings[0].reading, MuteReading::Unmuted);
         }
     }
+}
+
+#[test]
+fn mute_key_blocks_until_a_switch_and_release_have_both_arrived() {
+    for polarity in [Polarity::SetMeansMuted, Polarity::SetMeansUnmuted] {
+        let mut b = Bench::new(polarity);
+        let unmuted = polarity == Polarity::SetMeansUnmuted;
+        b.kernel.borrow_mut().state = unmuted;
+        assert_eq!(b.poll().status, Status::Verifying);
+        assert_eq!(kinds(&b.poll()), [Unmuted]);
+        for (next, repeats) in [(!unmuted, 1), (unmuted, 2)] {
+            b.kernel.borrow_mut().packet(b.at(1), 1, 113, 1);
+            for _ in 0..6 {
+                let p = b.poll();
+                assert_eq!(p.status, Status::Changed);
+                assert!(p.edges.is_empty());
+                assert!(kinds(&p).contains(&Unknown));
+                assert!(!kinds(&p).contains(&Unmuted));
+            }
+            b.switch(5, next);
+            let edge = b.poll();
+            assert_eq!(edge.edges.len(), 1);
+            assert!(!kinds(&edge).contains(&Unmuted));
+            for _ in 0..repeats {
+                b.kernel.borrow_mut().packet(b.at(1), 1, 113, 2);
+                assert!(!kinds(&b.poll()).contains(&Unmuted));
+            }
+            assert!(!kinds(&b.poll()).contains(&Unmuted));
+            b.kernel.borrow_mut().packet(b.at(1), 1, 113, 0);
+            assert!(!kinds(&b.poll()).contains(&Unmuted));
+            assert_eq!(
+                kinds(&b.poll()),
+                [if next == unmuted { Unmuted } else { Muted }]
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unmatched_mute_key_cannot_be_cleared_by_the_cached_switch() {
+    for values in [&[1, 0][..], &[1, 1], &[0], &[2], &[3]] {
+        let mut b = Bench::ready();
+        for &value in values {
+            b.kernel.borrow_mut().packet(b.at(1), 1, 113, value);
+        }
+        for _ in 0..4 {
+            let p = b.poll();
+            assert_eq!(p.status, Status::BadSequence, "{values:?}");
+            assert_eq!(kinds(&p), [Unknown]);
+        }
+    }
+}
+
+#[test]
+fn an_invalid_switch_edge_does_not_complete_a_mute_press() {
+    let mut b = Bench::ready();
+    b.kernel.borrow_mut().packet(b.at(1), 1, 113, 1);
+    assert_eq!(b.poll().status, Status::Changed);
+    b.kernel.borrow_mut().raw(b.at(2), 0);
+    b.kernel.borrow_mut().packet(b.at(3), 1, 113, 0);
+    assert_eq!(b.poll().status, Status::BadSequence);
+    let next = b.poll();
+    assert_eq!(next.status, Status::BadSequence);
+    assert_eq!(kinds(&next), [Unknown]);
+}
+
+#[test]
+fn a_complete_mute_cycle_in_one_read_still_needs_a_clean_poll() {
+    let mut b = Bench::ready();
+    for (ms, raw) in [(1, true), (5, false)] {
+        b.kernel.borrow_mut().packet(b.at(ms), 1, 113, 1);
+        b.switch(ms + 1, raw);
+        b.kernel.borrow_mut().packet(b.at(ms + 2), 1, 113, 0);
+    }
+    let p = b.poll();
+    assert_eq!(p.status, Status::Changed);
+    assert_eq!(kinds(&p), [Muted, Unknown]);
+    assert_eq!(kinds(&b.poll()), [Unmuted]);
 }

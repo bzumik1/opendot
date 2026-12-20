@@ -35,6 +35,7 @@ const ENXIO: i32 = 6;
 enum Call {
     Open(i32),
     Clock(usize),
+    Keys(usize),
     State(usize),
     Read(usize),
 }
@@ -102,6 +103,8 @@ struct Machine {
     now: u64,
     line: bool,
     cached: bool,
+    key: Option<u16>,
+    key_bytes: usize,
     moves: VecDeque<(u64, bool)>,
     path: SwitchPath,
     cpld_due: Option<u64>,
@@ -190,6 +193,8 @@ impl Sim {
             now: START,
             line: false,
             cached: false,
+            key: None,
+            key_bytes: 16,
             moves: VecDeque::new(),
             path,
             cpld_due: None,
@@ -306,6 +311,14 @@ impl Syscalls for Sim {
             0x02 => Ok(fill(arg, &input.id)),
             0x06 => Ok(fill(arg, format!("{}\0", input.name).as_bytes())),
             0x07 => Ok(fill(arg, format!("{}\0", input.phys).as_bytes())),
+            0x18 => {
+                m.calls.push(Call::Keys(fd.n));
+                arg.fill(0);
+                if let Some(key) = m.key {
+                    arg[usize::from(key / 8)] |= 1 << (key % 8);
+                }
+                Ok(m.key_bytes)
+            }
             0x1b => {
                 m.calls.push(Call::State(fd.n));
                 let cached = m.cached;
@@ -363,6 +376,25 @@ fn kinds(p: &Poll) -> Vec<MuteReading> {
 use MuteReading::{Muted, Unknown, Unmuted};
 
 #[test]
+fn the_pair_refuses_a_held_or_unreadable_mute_key() {
+    for (key, bytes) in [(Some(113), 16), (None, 14), (None, 0)] {
+        let sim = Sim::new(CLEAN);
+        sim.edit().key = key;
+        sim.edit().key_bytes = bytes;
+        let mut events = sim.events();
+        let poll = sim.poll(&mut events);
+        assert!(matches!(poll.status, Status::QueryFailed(_)));
+        assert_eq!(kinds(&poll), [Unknown]);
+        assert_eq!(sim.get().live(), 0);
+    }
+    let sim = Sim::new(CLEAN);
+    sim.edit().key = Some(115);
+    let mut events = sim.events();
+    assert_eq!(sim.poll(&mut events).status, Status::Verifying);
+    assert_eq!(kinds(&sim.poll(&mut events)), [Unmuted]);
+}
+
+#[test]
 fn the_pair_is_two_nonblocking_descriptors_with_one_job_each() {
     let sim = Sim::new(CLEAN);
     let mut s = sim.events();
@@ -375,6 +407,7 @@ fn the_pair_is_two_nonblocking_descriptors_with_one_job_each() {
             Call::Open(O_NONBLOCK),
             Call::Open(O_NONBLOCK),
             Call::Clock(0),
+            Call::Keys(1),
             Call::State(1),
             Call::Read(0),
             Call::State(1),

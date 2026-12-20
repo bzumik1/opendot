@@ -1,7 +1,8 @@
 use crate::cpld_sysfs::EventNode;
-use crate::mute_events::{EVIOCSCLOCKID, EventDevice};
+use crate::mute_events::{EVIOCSCLOCKID, EventDevice, KEY_MUTE};
 use crate::mute_sensor::{
     EV_SW, Identity, Opener, SwitchDevice, eviocgbit, eviocgid, eviocgname, eviocgphys, eviocgsw,
+    ioc_read,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -143,6 +144,18 @@ impl<S: Syscalls> EventDevice for EvdevPair<S> {
         self.events
             .query(EVIOCSCLOCKID, &mut CLOCK_MONOTONIC.to_ne_bytes())
             .map(|_| ())
+    }
+
+    fn require_released_mute_key(&mut self) -> io::Result<()> {
+        let mut keys = [0u8; 16];
+        let n = self
+            .state
+            .query(ioc_read(0x18, keys.len() as u32), &mut keys)?;
+        let byte = usize::from(KEY_MUTE / 8);
+        if n <= byte || keys[byte] & (1 << (KEY_MUTE % 8)) != 0 {
+            return Err(io::Error::other("mute key is held or unavailable"));
+        }
+        Ok(())
     }
 
     fn read_events(&mut self, buf: &mut [u8]) -> io::Result<usize> {

@@ -577,6 +577,9 @@ mod guarded_tests {
     }
 
     impl EventDevice for Input {
+        fn require_released_mute_key(&mut self) -> io::Result<()> {
+            Ok(())
+        }
         fn use_monotonic_clock(&mut self) -> io::Result<()> {
             Ok(())
         }

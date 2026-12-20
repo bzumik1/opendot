@@ -39,6 +39,16 @@ pub fn run(path: &Path) {
     };
     assert!(sample(Status::Verifying, true, &[Unknown]).is_empty());
     assert!(sample(Status::Ok, false, &[Unmuted]).is_empty());
+    send("mute-down");
+    assert!(sample(Status::Changed, true, &[Unknown]).is_empty());
+    assert!(sample(Status::Changed, true, &[Unknown]).is_empty());
+    for command in ["mute", "mute-up", "mute-down", "open", "mute-up"] {
+        send(command);
+    }
+    let cycle = sample(Status::Changed, true, &[Muted, Unknown]);
+    assert_eq!(cycle.len(), 2);
+    assert!(cycle[0].raw && !cycle[1].raw);
+    assert!(sample(Status::Ok, false, &[Unmuted]).is_empty());
     let start = now();
     send("mute");
     send("open");

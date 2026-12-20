@@ -12,6 +12,8 @@ pub const EVIOCSCLOCKID: u64 = (1 << 30) | (4 << 16) | ((b'E' as u64) << 8) | 0x
 
 const EVENTS_PER_READ: usize = 64;
 const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+pub(crate) const KEY_MUTE: u16 = 113;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 const TIMESTAMP_STEP_NS: u64 = 1_000;
@@ -50,6 +52,10 @@ impl InputEvent {
         b
     }
 
+    fn mute_key(&self) -> bool {
+        self.kind == EV_KEY && self.code == KEY_MUTE
+    }
+
     pub fn time_ns(&self) -> Option<u64> {
         let sec = u64::try_from(self.sec).ok()?;
         let usec = u64::try_from(self.usec).ok().filter(|&u| u < 1_000_000)?;
@@ -59,6 +65,7 @@ impl InputEvent {
 
 pub trait EventDevice: SwitchDevice {
     fn use_monotonic_clock(&mut self) -> io::Result<()>;
+    fn require_released_mute_key(&mut self) -> io::Result<()>;
     fn read_events(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
@@ -83,6 +90,33 @@ struct Drained {
     gone: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuteKey {
+    Idle,
+    Pressed,
+    Switched,
+    Invalid,
+}
+
+impl MuteKey {
+    fn key(&mut self, value: i32) {
+        *self = match (*self, value) {
+            (Self::Idle, 1) => Self::Pressed,
+            (Self::Pressed | Self::Switched, 2) => *self,
+            (Self::Switched, 0) => Self::Idle,
+            _ => Self::Invalid,
+        };
+    }
+
+    fn edge(&mut self) {
+        *self = match self {
+            Self::Idle => Self::Idle,
+            Self::Pressed => Self::Switched,
+            Self::Switched | Self::Invalid => Self::Invalid,
+        };
+    }
+}
+
 pub struct MuteEvents<O>
 where
     O: Opener,
@@ -93,6 +127,7 @@ where
     polarity: Polarity,
     identity: Option<Identity>,
     folded: Option<bool>,
+    key: MuteKey,
     last_event_ns: u64,
     last_poll_ns: u64,
     opens: u64,
@@ -111,6 +146,7 @@ where
             polarity,
             identity: None,
             folded: None,
+            key: MuteKey::Idle,
             last_event_ns: 0,
             last_poll_ns: 0,
             opens: 0,
@@ -140,6 +176,8 @@ where
         same_input(&mut dev, &mut self.identity)?;
         dev.use_monotonic_clock()
             .map_err(|e| Status::ClockFailed(e.kind()))?;
+        dev.require_released_mute_key()
+            .map_err(|e| Status::QueryFailed(e.kind()))?;
         self.device = Some(dev);
         self.folded = None;
         self.last_event_ns = 0;
@@ -160,7 +198,7 @@ where
         };
         let taken_ns = now_ns();
         let attaching = self.device.is_none();
-        if attaching || taken_ns < self.last_poll_ns {
+        if attaching || self.key != MuteKey::Idle || taken_ns < self.last_poll_ns {
             close();
         }
         if attaching && let Err(status) = self.attach() {
@@ -197,6 +235,15 @@ where
         if attaching {
             doubt = doubt.or(Some(Status::Verifying));
         }
+        if self.key != MuteKey::Idle || drained.events.iter().any(InputEvent::mute_key) {
+            if doubt.is_some() {
+                self.key = MuteKey::Invalid;
+            } else if self.key == MuteKey::Invalid {
+                doubt = Some(Status::BadSequence);
+            } else {
+                doubt = Some(Status::Changed);
+            }
+        }
         self.conclude(taken_ns, edges, raw, doubt)
     }
 
@@ -217,6 +264,14 @@ where
             }
             if report {
                 dropping = false;
+            }
+            if e.mute_key() {
+                if dropping {
+                    self.key = MuteKey::Invalid;
+                } else {
+                    self.key.key(e.value);
+                }
+                continue;
             }
             if usize::from(e.kind) != EV_SW || usize::from(e.code) != SW_MUTE_DEVICE {
                 continue;
@@ -240,6 +295,7 @@ where
                 *doubt = doubt.or(Some(Status::BadSequence));
             }
             if !dropping {
+                self.key.edge();
                 self.folded = Some(raw);
             }
             edges.push(Edge { raw, at_ns });
@@ -271,7 +327,11 @@ where
         if settled && state == MuteReading::Unmuted {
             readings.push(at(MuteReading::Unmuted, taken_ns));
         }
-        self.folded = if doubt.is_some() { None } else { raw };
+        self.folded = if matches!(doubt, None | Some(Status::Changed)) {
+            raw
+        } else {
+            None
+        };
         let status = match doubt {
             Some(status) => status,
             None if self.polarity == Polarity::Unverified => Status::PolarityUnverified,
@@ -323,7 +383,8 @@ fn drain(dev: &mut impl EventDevice, close: &mut impl FnMut()) -> Drained {
         };
         let (events, rest) = buf[..n].as_chunks::<EVENT_BYTES>();
         for event in events.iter().map(InputEvent::decode) {
-            if (event.kind == EV_SYN && event.code == SYN_DROPPED)
+            if event.mute_key()
+                || (event.kind == EV_SYN && event.code == SYN_DROPPED)
                 || (usize::from(event.kind) == EV_SW && usize::from(event.code) == SW_MUTE_DEVICE)
             {
                 close();
