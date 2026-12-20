@@ -1,4 +1,5 @@
 mod fake;
+pub(super) use fake::clock_gettime;
 
 use super::{OpenError, PERIOD, Stream, identity};
 use crate::{FRAME_BYTES, capture::Fault};
@@ -278,6 +279,7 @@ fn a_capture_fault_halts_once_and_close_keeps_the_halt_result() {
             (code("snd_pcm_wait", 0), Fault::Timeout),
             (code("snd_pcm_wait", 2), Fault::State),
             (code("snd_pcm_wait", -libc::EPIPE), Fault::Xrun),
+            (code("clock_gettime", -1), Fault::Errno(EIO)),
             (code("snd_pcm_status", ENODEV), Fault::Errno(ENODEV)),
             (fail("snd_pcm_status_get_state", 1, How::Wrong), Fault::Xrun),
         ] {
@@ -294,6 +296,46 @@ fn a_capture_fault_halts_once_and_close_keeps_the_halt_result() {
                 assert_eq!(stream.close(), result, "{fails:?}");
                 let record = finished(&fails);
                 assert_eq!(count(&record, "snd_pcm_wait"), 1);
+                assert_eq!(record.calls[record.calls.len() - 3..], STOPPED[1..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_reads_discard_partial_audio_and_never_retry() {
+    for target in &TARGETS {
+        for nth in [1, 3] {
+            for (rc, expected) in [
+                (-libc::EPIPE, Fault::Xrun),
+                (-libc::EAGAIN, Fault::Errno(-libc::EAGAIN)),
+                (EIO, Fault::Errno(EIO)),
+                (0, Fault::Short(0)),
+                (1919, Fault::Short(1919)),
+                (1921, Fault::Short(1921)),
+            ] {
+                let fails = [
+                    fail("snd_pcm_readi", nth, How::Code(rc)),
+                    code("snd_pcm_drop", ENODEV),
+                ];
+                let mut stream = opened(target, &fails);
+                let mut bytes = vec![0; PERIOD * FRAME_BYTES];
+                for _ in 1..nth {
+                    stream.period(&mut bytes).unwrap();
+                    assert!(bytes.iter().all(|b| *b == 0x71));
+                }
+                for _ in 0..2 {
+                    bytes.fill(0xa5);
+                    assert_eq!(stream.period(&mut bytes).err(), Some(expected));
+                    assert!(bytes.iter().all(|b| *b == 0));
+                    let record = fake::record();
+                    for name in ["snd_pcm_wait", "snd_pcm_status", "snd_pcm_readi"] {
+                        assert_eq!(count(&record, name), nth);
+                    }
+                    assert_eq!(count(&record, "snd_pcm_drop"), 1);
+                }
+                assert_eq!(stream.close(), Err(Fault::Errno(ENODEV)));
+                let record = finished(&fails);
                 assert_eq!(record.calls[record.calls.len() - 3..], STOPPED[1..]);
             }
         }

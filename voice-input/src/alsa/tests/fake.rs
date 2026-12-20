@@ -1,3 +1,4 @@
+use super::{FRAME_BYTES, PERIOD};
 use libc::timespec;
 use std::{
     cell::RefCell,
@@ -331,8 +332,8 @@ number! {
     snd_pcm_info_get_subdevice: "pcm info", c_uint, |_| 0;
     snd_pcm_info_get_stream: "pcm info", c_int, |_| CAPTURE;
     snd_pcm_status_get_state: "status", c_int, |_| RUNNING;
-    snd_pcm_status_get_avail: "status", c_ulong, |_| 0;
-    snd_pcm_status_get_avail_max: "status", c_ulong, |_| 0;
+    snd_pcm_status_get_avail: "status", c_ulong, |f| f.params.period;
+    snd_pcm_status_get_avail_max: "status", c_ulong, |f| f.params.period;
 }
 
 macro_rules! set {
@@ -486,21 +487,56 @@ extern "C" fn snd_pcm_wait(pcm: *mut c_void, _: c_int) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn snd_pcm_readi(_: *mut c_void, _: *mut c_void, _: c_ulong) -> c_long {
-    with(|f| f.require(false, "snd_pcm_readi"));
-    c_long::from(-libc::EIO)
-}
-
-macro_rules! no_time {
-    ($($name:ident)*) => {$(
-        #[unsafe(no_mangle)]
-        extern "C" fn $name(_: *const c_void, _: *mut timespec) {
-            with(|f| f.require(false, stringify!($name)));
+unsafe extern "C" fn snd_pcm_readi(pcm: *mut c_void, buf: *mut c_void, frames: c_ulong) -> c_long {
+    with(|f| {
+        f.holds("snd_pcm_readi", pcm, "pcm");
+        let valid = frames as usize == PERIOD && !buf.is_null();
+        f.require(valid, "read buffer");
+        if valid {
+            unsafe { ptr::write_bytes(buf.cast::<u8>(), 0x71, PERIOD * FRAME_BYTES) };
         }
-    )*};
+        match f.fallible("snd_pcm_readi") {
+            Some(How::Code(code)) => c_long::from(code),
+            _ => frames as c_long,
+        }
+    })
 }
 
-no_time! {
-    snd_pcm_status_get_htstamp
-    snd_pcm_status_get_trigger_htstamp
+fn stamp(periods: usize) -> timespec {
+    let ns = periods as i64 * 20_000_000;
+    timespec {
+        tv_sec: 1 + ns / 1_000_000_000,
+        tv_nsec: ns % 1_000_000_000,
+    }
+}
+
+fn current(f: &Fake) -> timespec {
+    stamp(f.calls.iter().filter(|n| **n == "snd_pcm_status").count())
+}
+
+pub(in crate::alsa) unsafe fn clock_gettime(id: libc::clockid_t, time: *mut timespec) -> c_int {
+    with(|f| {
+        f.require(id == libc::CLOCK_MONOTONIC, "query clock");
+        unsafe { time.write(current(f)) };
+        f.code("clock_gettime")
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn snd_pcm_status_get_htstamp(status: *const c_void, time: *mut timespec) {
+    with(|f| {
+        f.holds("snd_pcm_status_get_htstamp", status, "status");
+        unsafe { time.write(current(f)) };
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn snd_pcm_status_get_trigger_htstamp(
+    status: *const c_void,
+    time: *mut timespec,
+) {
+    with(|f| {
+        f.holds("snd_pcm_status_get_trigger_htstamp", status, "status");
+        unsafe { time.write(stamp(0)) };
+    });
 }

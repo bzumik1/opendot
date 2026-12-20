@@ -1,5 +1,9 @@
+#[cfg(test)]
+use super::tests::clock_gettime;
 use super::{Owned, pcm_error};
 use crate::{capture::Fault, pointer::Observation};
+#[cfg(not(test))]
+use libc::clock_gettime;
 use libc::timespec;
 use std::ffi::{c_int, c_ulong, c_void};
 
@@ -45,7 +49,7 @@ impl Monitor {
             if rc < 0 {
                 return Err(pcm_error(rc));
             }
-            if libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut query) != 0 {
+            if clock_gettime(libc::CLOCK_MONOTONIC, &raw mut query) != 0 {
                 return Err(Fault::Errno(-libc::EIO));
             }
             match snd_pcm_status_get_state(self.0.raw) {
