@@ -270,7 +270,9 @@ fn agent_cli(
     playing: impl FnOnce(std::net::SocketAddr, &mut std::process::Child, &Logs),
 ) -> Vec<u8> {
     agent_session(voice, &[], |addr, source, child, logs| {
-        crate::output::tests::play_clip(addr, source, |_| playing(addr, child, logs))
+        crate::output::tests::play_clip(addr, source, voice.is_some(), |_| {
+            playing(addr, child, logs)
+        })
     })
 }
 
@@ -572,6 +574,18 @@ fn voice_answer(reconnect: bool) {
                 if !opened {
                     while !log_line(logs).starts_with("input: open at frame ") {}
                 }
+                writeln!(input, "start 3").unwrap();
+                loop {
+                    let line = log_line(logs);
+                    assert!(!line.ends_with(" requested"));
+                    if line.starts_with("voice: refused,") {
+                        assert_eq!(line, "voice: refused, waiting for the previous pipeline");
+                        break;
+                    }
+                }
+                expect_silence(&mut voice);
+                end_run(&mut voice);
+                crate::voice::tests::sync(&mut voice);
                 expect_silence(&mut voice);
             } else {
                 assert_eq!(voice.expect(RESPONSE_FINISHED), [8, 1]);

@@ -91,7 +91,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         voice.set_mute(Mute::On);
     }
     let mut listener = Listener::new(Arc::clone(&voice), detector, tap);
-    config.voice = Some(Arc::clone(&voice));
+    config.enable_voice(Arc::clone(&voice))?;
     let server = Server::bind(listen, config)?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
     let (done, stopped) = sync_channel(1);

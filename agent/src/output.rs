@@ -1128,12 +1128,25 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "announce")]
+    fn expect_notice(client: &mut NoiseClient, value: &str) {
+        let expected = crate::proto::Message::default()
+            .fixed32(1, fnv1_hash("voice_notice"))
+            .string(2, value)
+            .into_bytes();
+        assert_eq!(client.expect(27), expected);
+    }
+
+    #[cfg(feature = "announce")]
     pub(crate) fn play_clip(
         addr: SocketAddr,
         source: SocketAddr,
+        voice_handoff: bool,
         on_playing: impl FnOnce(&mut NoiseClient),
     ) -> NoiseClient {
         let mut client = subscribed_player(addr, false);
+        if voice_handoff {
+            expect_notice(&mut client, "none");
+        }
 
         let full = level(100, false);
         let idle = state(key(), full);
@@ -1159,6 +1172,13 @@ pub(crate) mod tests {
             reported = client.expect(STATE_RESPONSE);
         }
         assert_eq!(reported, idle);
+        if voice_handoff {
+            expect_notice(
+                &mut client,
+                "The last request was cancelled, check its result",
+            );
+            expect_notice(&mut client, "none");
+        }
         client
     }
 
@@ -1190,7 +1210,7 @@ pub(crate) mod tests {
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
         let (addr, server) = start_once(config);
-        let mut client = play_clip(addr, source.addr, on_playing);
+        let mut client = play_clip(addr, source.addr, false, on_playing);
         let full = level(100, false);
         assert_eq!(output.level(), full);
 

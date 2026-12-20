@@ -200,8 +200,10 @@ async def reconnect(hass, agent, satellite, content, entry, while_disabled=None)
     await agent.wait_for(mark, "voice: client subscribed")
     await core.until(lambda: satellite.state == "idle", f"{label}: the satellite is back after enabling")
     await core.quiet(hass, agent, "entry enabled again")
+    await core.notice(hass, core.CANCELLED, "entry enabled again after lost speech")
     content.not_before = opened
     await run(hass, agent, satellite, content, "new start after enabling")
+    await core.notice(hass, "none", "fresh UL9 request after enabling")
 
 
 async def scenario(hass, binary, key_file, key, wrong_key):

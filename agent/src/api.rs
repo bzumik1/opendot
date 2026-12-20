@@ -178,6 +178,22 @@ impl Config {
             diagnostics: None,
         }
     }
+
+    pub fn enable_voice(&mut self, voice: Arc<Voice>) -> Result<(), String> {
+        if self.voice.is_some() {
+            return Err("voice is already configured".into());
+        }
+        if self.diagnostics.is_none() {
+            let diagnostics = Arc::new(Diagnostics::notice_only());
+            let publisher = Arc::clone(&diagnostics);
+            if !voice.observe(move |notice| publisher.publish_notice(notice)) {
+                return Err("the voice satellite already has an observer".into());
+            }
+            self.diagnostics = Some(diagnostics);
+        }
+        self.voice = Some(voice);
+        Ok(())
+    }
 }
 
 pub struct Server {
@@ -961,6 +977,41 @@ pub(crate) mod tests {
 
     pub(crate) fn identity() -> Identity {
         Identity::new(None, Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn enable_voice_registers_notice_diagnostics() {
+        let voice = Arc::new(Voice::synthetic());
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.enable_voice(Arc::clone(&voice)).unwrap();
+        assert!(config.diagnostics.is_some());
+        assert!(config.enable_voice(Arc::new(Voice::synthetic())).is_err());
+        assert!(Arc::ptr_eq(config.voice.as_ref().unwrap(), &voice));
+        assert!(!voice.observe(|_| {}));
+    }
+
+    #[test]
+    fn enable_voice_keeps_the_panel_publisher() {
+        let voice = Arc::new(Voice::synthetic());
+        assert!(voice.observe(|_| {}));
+        let panel = Arc::new(Diagnostics::default());
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.diagnostics = Some(Arc::clone(&panel));
+        config.enable_voice(voice).unwrap();
+        assert!(Arc::ptr_eq(config.diagnostics.as_ref().unwrap(), &panel));
+    }
+
+    #[test]
+    fn enable_voice_rejects_a_conflicting_observer_without_mutation() {
+        let voice = Arc::new(Voice::synthetic());
+        assert!(voice.observe(|_| {}));
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        assert_eq!(
+            config.enable_voice(Arc::clone(&voice)).unwrap_err(),
+            "the voice satellite already has an observer"
+        );
+        assert!(config.voice.is_none());
+        assert!(config.diagnostics.is_none());
     }
 
     #[test]
