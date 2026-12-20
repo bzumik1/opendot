@@ -20,6 +20,7 @@ voice_input::tests::encrypted_ul9_timed_wake
 voice_input::tests::ring_wake::ul9_timed_ring_wake
 voice_input::tests::ring_interrupt::ul9_timed_ring_mute
 voice_input::tests::ring_interrupt::ul9_timed_ring_failure
+voice_input::tests::ring_interrupt::ul9_timed_ring_client
 encrypted_loop::agent_cli_playback
 encrypted_loop::agent_cli_voice_handoff
 encrypted_loop::agent_cli_voice_answer

@@ -11,6 +11,7 @@ for change in \
     '/^ALOOP-CLOSED voice_input::tests::ring_wake::ul9_timed_ring_wake$/d' \
     '/^ALOOP-CLOSED voice_input::tests::ring_interrupt::ul9_timed_ring_mute$/d' \
     '/^ALOOP-CLOSED voice_input::tests::ring_interrupt::ul9_timed_ring_failure$/d' \
+    '/^ALOOP-CLOSED voice_input::tests::ring_interrupt::ul9_timed_ring_client$/d' \
     '/^ALOOP-CLOSED .*timed_gate$/d' \
     '/^ALOOP-CLOSED .*agent_cli_voice_handoff$/d' \
     '/^ALOOP-CLOSED .*agent_cli_voice_answer$/d' \
@@ -28,4 +29,4 @@ do
         exit 1
     fi
 done
-echo "Rejected sixteen altered ALSA reports"
+echo "Rejected seventeen altered ALSA reports"
