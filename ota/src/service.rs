@@ -10,8 +10,10 @@ use bootctl::confirm::{SIGNED_STATEMENT_BYTES, SigningKey};
 use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome, Reply, Seen};
 use bootctl::identity::BuildIdentity;
 
-use crate::approved::carried;
+use crate::approved::{Approved, carried};
+use crate::boot_ssh::Endpoint;
 use crate::files::is_request;
+use crate::install_stream::Prepared;
 use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
 use crate::measure::Sources;
@@ -123,7 +125,15 @@ struct Inner {
 }
 
 #[derive(Debug)]
+struct SshInstall {
+    endpoint: Endpoint,
+    approver: bootctl::confirm::VerifyingKey,
+    sequence: u64,
+}
+
+#[derive(Debug)]
 pub struct Service {
+    ssh: Option<SshInstall>,
     registry: Registry,
     builds: PathBuf,
     approved: PathBuf,
@@ -205,6 +215,7 @@ impl Service {
             .map(|d| (d.id.clone(), Live::default()))
             .collect();
         Ok(Service {
+            ssh: None,
             registry,
             builds: state.join("builds"),
             approved: state.join("approved"),
@@ -218,6 +229,23 @@ impl Service {
             }),
             wake: Condvar::new(),
         })
+    }
+
+    pub fn with_lab_install_ssh(
+        mut self,
+        endpoint: Endpoint,
+        approver: bootctl::confirm::VerifyingKey,
+        sequence: u64,
+    ) -> Result<Self, StartError> {
+        if self.registry.devices().len() != 1 || sequence == 0 || !endpoint.is_loopback() {
+            return Err(StartError("lab SSH requires one simulated device, a loopback endpoint and a positive approval sequence".into()));
+        }
+        self.ssh = Some(SshInstall {
+            endpoint,
+            approver,
+            sequence,
+        });
+        Ok(self)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -734,6 +762,44 @@ impl Service {
             }
             link.retained(from_boot, slot, &build.package.identity)
                 .map(Some)
+        } else if let Some(ssh) = &self.ssh {
+            let Some(seq) = seen.current_seq else {
+                return failed("device_undecided".to_owned());
+            };
+            let Ok(Some(list)) = carried(&self.approved) else {
+                return failed("approval_not_available".to_owned());
+            };
+            let Ok(approved) = Approved::open(&ssh.approver, &list) else {
+                return failed("approval_not_available".to_owned());
+            };
+            if approved.sequence != ssh.sequence
+                || !approved.builds.holds(&build.package)
+                || !approved
+                    .builds
+                    .by_fit(&running.build().fit_sha256)
+                    .is_some_and(|p| p.identity == *running.build())
+            {
+                return failed("approval_not_available".to_owned());
+            }
+            let request = bootctl::install::Install {
+                boot_id: *from_boot,
+                slot,
+                seq,
+                approval_sequence: ssh.sequence,
+                package: build.package,
+            };
+            let Ok(prepared) = Prepared::open(&request, &self.builds) else {
+                return failed("build_not_available".to_owned());
+            };
+            if let Departure::Blocked =
+                self.depart(device, job, running.build(), &build.package.identity)?
+            {
+                return failed(Denied::BuildFailed.code().to_owned());
+            }
+            match ssh.endpoint.install(prepared) {
+                Ok(seq) => Ok(Some(seq)),
+                Err(_) => return failed("transfer_unknown".to_owned()),
+            }
         } else {
             let Ok(mut sources) = Sources::open(&self.builds, &build.package) else {
                 return failed("build_not_available".to_owned());

@@ -94,6 +94,7 @@ pub struct Recovery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
+    pub current_seq: Option<u32>,
     pub running: RunningSystem,
     pub committed: bool,
     pub undecided: bool,
@@ -463,6 +464,7 @@ impl Controller {
 
     pub(crate) fn seen(statement: &Statement) -> Seen {
         Seen {
+            current_seq: statement.current().map(|record| record.seq),
             running: statement.running,
             committed: statement.standing == Standing::Committed,
             undecided: statement.standing == Standing::Undecided,

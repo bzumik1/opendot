@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod boot_ssh;
+use otactl::boot_ssh;
 
 use std::env;
 use std::error::Error;
@@ -27,6 +27,7 @@ use otactl::service::{Service, Settings};
 const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
        opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
               [--link-timeout-ms N] [--prepare-limit-ms N]
+              [--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE]
        opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
@@ -84,10 +85,31 @@ fn read_key(path: &Path) -> Result<SigningKey, Box<dyn Error>> {
 fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn Error>> {
     let mut settings = Settings::default();
     let mut simulation = false;
+    let mut ssh = None;
     let mut rest = options.iter();
     while let Some(option) = rest.next() {
         if option == "--simulation" {
             simulation = true;
+            continue;
+        }
+        if option == "--lab-install-ssh" {
+            if ssh.is_some() {
+                return Err(USAGE.into());
+            }
+            let mut arg = || rest.next().map(String::as_str).ok_or(USAGE);
+            let (dir, user, host, port, pin, seq) =
+                (arg()?, arg()?, arg()?, arg()?, arg()?, arg()?);
+            let (key, port) = endpoint(pin, port)?;
+            let sequence = seq.parse::<u64>().map_err(|_| USAGE)?;
+            if host != "127.0.0.1" || sequence == 0 || sequence.to_string() != seq {
+                return Err(USAGE.into());
+            }
+            let remote = boot_ssh::Endpoint::address(dir.into(), user, host, port)?;
+            ssh = Some((
+                remote,
+                VerifyingKey::from_bytes(&key).map_err(|_| USAGE)?,
+                sequence,
+            ));
             continue;
         }
         let field = match option.as_str() {
@@ -108,7 +130,11 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     }
     let registry = Registry::load(&state.join("registry"))?;
     let key = read_key(&state.join("controller.key"))?;
-    let service = Arc::new(Service::open(state, registry, key, settings)?);
+    let mut service = Service::open(state, registry, key, settings)?;
+    if let Some((remote, key, sequence)) = ssh {
+        service = service.with_lab_install_ssh(remote, key, sequence)?;
+    }
+    let service = Arc::new(service);
     api::serve(&service, api::bind(socket)?);
     let workers = service.start();
     eprintln!("opendot-ota-controller: ready, simulated devices only");

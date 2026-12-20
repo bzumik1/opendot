@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod approved;
+pub mod boot_ssh;
 pub mod files;
 pub mod install_stream;
 pub mod journal;

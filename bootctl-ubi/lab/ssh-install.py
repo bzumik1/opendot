@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import os
 import re
 import select
@@ -34,6 +35,17 @@ BOOT_ID = re.compile(r"[0-9a-f]{32}")
 APPROVER = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,9}")
 BASE64 = re.compile(r"[A-Za-z0-9+/]{1,128}={0,2}")
+CORE_SECONDS = 1200
+HOME_SECONDS = 900
+ANSWER_SECONDS = 25
+STATUS_SECONDS = 2
+STATUS_PERIOD = 0.5
+CONTROL_LIMIT = 1024
+CONTROL_COMMANDS = ("statement", "try", "confirm", "reboot", "try-retained", "retained")
+TEST_CONTROLLER_KEY = b"c0" * 32 + b"\n"
+REGISTRY_HEADER = "opendot-ota-registry 2"
+DEVICE_KEY = re.compile(r"[0-9a-f]{64}")
+CORE_SUMMARY = r"LAB hassh ok interrupted=1 installs=1 rollbacks=1 seq=6 seconds=[0-9]+"
 
 
 class Failure(Exception):
@@ -130,6 +142,31 @@ class Guest:
             check(line is not None, "the guest stopped during the exchange")
             if line == "ODSSH" or line.startswith("ODSSH "):
                 return line.split(" ")[1:]
+            self.lab(line)
+
+    def drain(self):
+        while True:
+            ready, _, _ = select.select([self.output], [], [], 0)
+            if not ready:
+                break
+            try:
+                data = os.read(self.output, 65536)
+            except BlockingIOError:
+                break
+            if not data:
+                self.ended = True
+                break
+            self.buffer += data
+        while True:
+            end = self.buffer.find(b"\n")
+            if end < 0:
+                check(len(self.buffer) <= LINE_LIMIT, "a guest line is too long")
+                check(not self.ended, "the guest stopped while Core was running")
+                return
+            check(end <= LINE_LIMIT, "a guest line is too long")
+            raw, self.buffer = self.buffer[:end], self.buffer[end + 1:]
+            line = raw.removesuffix(b"\r").decode("ascii", errors="replace")
+            check(line != "ODSSH" and not line.startswith("ODSSH "), "the guest sent an unrequested ODSSH line")
             self.lab(line)
 
     def send(self, text):
@@ -264,10 +301,205 @@ def transfer(guest, controller, root, private, builds, index, mode, slot, packag
     print(f"ok: {mode} {slot}", flush=True)
 
 
-def exercise(controller, name, root):
+def stop_gently(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+    stop(process)
+
+
+def approval_package(text, version):
+    found = [line.split(" ", 2)[2] for line in text.split("\n") if line.startswith(f"build {version} ")]
+    check(len(found) == 1, f"the approval does not list {version} once")
+    return found[0]
+
+
+def core_request(guest):
+    fields = guest.odssh(time.monotonic() + REQUEST_SECONDS)
+    check(len(fields) == 4 and fields[0] == "core", "the guest did not send its core request")
+    _, device, approver, approved = fields
+    check(DEVICE_KEY.fullmatch(device) is not None, "the device key is malformed")
+    check(APPROVER.fullmatch(approver) is not None, "the approver is malformed")
+    check(len(approved) <= APPROVED_HEX_LIMIT and HEX.fullmatch(approved) is not None,
+          "the approved list is malformed")
+    return device, approver, bytes.fromhex(approved)
+
+
+def prepare_state(controller, state, device, approved, package, device_socket):
+    run(controller, "init", state)
+    key = state / "controller.key"
+    key.unlink()
+    private_file(key, TEST_CONTROLLER_KEY)
+    text = approved.decode("ascii")
+    approval_package(text, "v1")
+    running = approval_package(text, "v0")
+    check(approval_package(text, "v2") == package, "the approved v2 is not the test package")
+    private_file(state / "approved", approved)
+    registry = (f"{REGISTRY_HEADER}\nbuild 1.0 {running}\nbuild 1.1 {package}\n"
+                f"device one {device} simulation:{device_socket} 1.1 1.0,1.1\n")
+    private_file(state / "registry", registry.encode("ascii"))
+
+
+def initial_ready(socket_path):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(STATUS_SECONDS)
+            client.connect(str(socket_path))
+            client.sendall(b"status\n")
+            data = b""
+            while not data.endswith(b"\n") and len(data) <= LINE_LIMIT:
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return False
+    try:
+        status = json.loads(data)
+    except ValueError:
+        return False
+    devices = status.get("devices") if isinstance(status, dict) and status.get("ok") is True else None
+    if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], dict):
+        return False
+    running = devices[0].get("running")
+    return devices[0].get("reachable") is True and isinstance(running, dict) and running.get("version") == "1.0"
+
+
+def control(guest, connection):
+    with connection:
+        connection.settimeout(WRITE_SECONDS)
+        request = b""
+        while True:
+            chunk = connection.recv(CONTROL_LIMIT + 1 - len(request))
+            if not chunk:
+                break
+            request += chunk
+            check(len(request) <= CONTROL_LIMIT, "the controller sent a request that is too long")
+        check(request.endswith(b"\n") and request.count(b"\n") == 1 and request.isascii(),
+              "the controller sent a malformed request")
+        check(request[:-1].decode("ascii").split(" ")[0] in CONTROL_COMMANDS,
+              "the controller sent a request that this lab does not relay")
+        guest.send(f"control {request.hex()}\n")
+        fields = guest.odssh(time.monotonic() + ANSWER_SECONDS)
+        check(len(fields) == 2 and fields[0] == "answer", "the guest did not send an answer")
+        check(len(fields[1]) <= 2 * CONTROL_LIMIT and HEX.fullmatch(fields[1]) is not None,
+              "the guest sent a malformed answer")
+        answer = bytes.fromhex(fields[1])
+        check(answer.endswith(b"\n") and answer.count(b"\n") == 1, "the guest sent a malformed answer")
+        connection.sendall(answer)
+
+
+def accept_local(listener):
+    try:
+        connection, address = listener.accept()
+    except BlockingIOError:
+        return None
+    if listener.family == socket.AF_INET and address[0] != "127.0.0.1":
+        connection.close()
+        return None
+    connection.setblocking(True)
+    return connection
+
+
+def core(guest, controller, root, private, state, package):
+    guest.deadline = time.monotonic() + CORE_SECONDS
+    device, approver, approved = core_request(guest)
+    device_socket, control_socket = root / "device.sock", root / "control.sock"
+    prepare_state(controller, state, device, approved, package, device_socket)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("SSH_")}
+    repo = Path(__file__).resolve().parents[2]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix, socket.socket() as ssh:
+        unix.bind(str(device_socket))
+        unix.listen(4)
+        unix.setblocking(False)
+        ssh.bind(("127.0.0.1", 0))
+        ssh.listen(2)
+        ssh.setblocking(False)
+        port = ssh.getsockname()[1]
+        lab = ["--lab-install-ssh", private, "root", "127.0.0.1", str(port), approver, "1"]
+        base = [controller, "serve", state, control_socket]
+        def refused(args, reason):
+            result = subprocess.run(base + args, capture_output=True, timeout=5, env=environment, cwd=root)
+            check(result.returncode == 1 and reason in result.stderr and not control_socket.exists(),
+                  "invalid lab configuration was not refused as expected")
+
+        refused(lab, b"only --simulation")
+        for seq in ("0", "01", "-1"):
+            refused(["--simulation", *lab[:-1], seq], b"usage:")
+        refused(["--simulation", *lab[:3], "192.0.2.1", *lab[4:]], b"usage:")
+        refused(["--simulation", *lab, *lab], b"usage:")
+        registry = state / "registry"
+        original = registry.read_bytes()
+        registry.write_bytes(original + f"device two {approver} simulation:{root}/two.sock 1.1 1.0,1.1\n".encode())
+        refused(["--simulation", *lab], b"one simulated device")
+        registry.write_bytes(original)
+        print("ok: seven invalid lab configurations refused", flush=True)
+        process = subprocess.Popen(
+            base + ["--simulation", "--idle-ms", "500", "--step-ms", "100", "--link-timeout-ms", "30000", *lab],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=environment, cwd=root,
+        )
+        home = None
+        try:
+            transfers = 0
+            checked = 0.0
+            home_deadline = None
+            while True:
+                check(process.poll() is None, f"the controller exited with status {process.returncode}")
+                now = time.monotonic()
+                check(now < guest.deadline, "the Core exercise did not finish in time")
+                if home is None and now - checked >= STATUS_PERIOD:
+                    checked = now
+                    if initial_ready(control_socket):
+                        print("ok: controller ready, starting Core", flush=True)
+                        home = subprocess.Popen(
+                            ["sh", repo / "tools" / "ha-ota-check.sh", "ubi-ssh",
+                             control_socket],
+                            stdin=subprocess.DEVNULL, env=environment, cwd=root,
+                        )
+                        home_deadline = now + HOME_SECONDS
+                if home is not None:
+                    status = home.poll()
+                    if status is not None:
+                        check(status == 0, f"the Home Assistant check exited with status {status}")
+                        break
+                    check(now < home_deadline, "the Home Assistant check did not finish in time")
+                guest.drain()
+                ready, _, _ = select.select([unix, ssh, guest.output], [], [], 0.1)
+                if unix in ready:
+                    connection = accept_local(unix)
+                    if connection is not None:
+                        control(guest, connection)
+                if ssh in ready:
+                    connection = accept_local(ssh)
+                    if connection is not None:
+                        transfers += 1
+                        check(transfers <= 2, "the controller opened more than two SSH transfers")
+                        guest.send(f"transfer {'cut' if transfers == 1 else 'install'}\n")
+                        with connection:
+                            connection.settimeout(WRITE_SECONDS)
+                            relay(guest, connection, time.monotonic() + REQUEST_SECONDS)
+                        print(f"ok: SSH transfer {transfers}", flush=True)
+            check(transfers == 2, f"the controller opened {transfers} SSH transfers instead of two")
+        finally:
+            if home is not None:
+                stop_gently(home)
+            stop_gently(process)
+    guest.send("finish\n")
+    guest.rest()
+    check(sum(bool(re.fullmatch(CORE_SUMMARY, line)) for line in guest.reports) == 1, "wrong Core SSH totals")
+    check(guest.reports.count("LAB PASSED") == 1, "the guest did not report LAB PASSED")
+    status = guest.finish()
+    check(status == 0, f"docker exited with status {status}")
+
+
+def exercise(controller, name, root, with_core):
     docker, keygen = program("docker"), program("ssh-keygen")
-    private, builds = root / "private", root / "builds"
-    for directory in (private, builds):
+    private, state = root / "private", root / "state"
+    builds = state / "builds" if with_core else root / "builds"
+    for directory in (private, state, builds) if with_core else (private, builds):
         directory.mkdir(mode=0o700)
     run(keygen, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", root / "client")
     private_file(private / "identity", (root / "client").read_bytes())
@@ -281,6 +513,9 @@ def exercise(controller, name, root):
     try:
         private_file(private / "known_hosts", f"opendot ssh-ed25519 {host_key(guest)}\n".encode())
         guest.send(f"client {client}\n")
+        if with_core:
+            core(guest, controller, root, private, state, package)
+            return
         for index, (mode, slot) in enumerate(PLAN):
             transfer(guest, controller, root, private, builds, index, mode, slot, package)
         guest.rest()
@@ -300,14 +535,15 @@ def exercise(controller, name, root):
 
 
 def main():
-    if len(sys.argv) != 3 or CONTAINER_ID.fullmatch(sys.argv[2]) is None:
-        print("usage: python3 -IB bootctl-ubi/lab/ssh-install.py CONTROLLER DOCKER_CONTAINER_ID", file=sys.stderr)
+    if len(sys.argv) not in (3, 4) or CONTAINER_ID.fullmatch(sys.argv[2]) is None or sys.argv[3:] not in ([], ["--core"]):
+        print("usage: python3 -IB bootctl-ubi/lab/ssh-install.py CONTROLLER DOCKER_CONTAINER_ID [--core]",
+              file=sys.stderr)
         return 2
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         with tempfile.TemporaryDirectory(prefix="ssh-install-") as name:
-            exercise(os.path.abspath(sys.argv[1]), sys.argv[2], Path(name))
+            exercise(os.path.abspath(sys.argv[1]), sys.argv[2], Path(name), sys.argv[3:] == ["--core"])
     except (Failure, OSError, ValueError, subprocess.SubprocessError) as error:
         text = str(error) if isinstance(error, Failure) else type(error).__name__
         print(f"FAILED: {text}", file=sys.stderr)

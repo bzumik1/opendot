@@ -22,6 +22,8 @@ on:
       - bootctl-ubi/tests/**
       - bootctl-ubi/lab/**
       - bootctl-ubi/pair/**
+      - tools/ha*
+      - custom_components/opendot_ota/**
       - tools/agent-health-guest.sh
       - tools/build-ota-sim-supervisor.sh
       - ota/**
@@ -131,6 +133,8 @@ jobs:
           sh bootctl-ubi/lab/extract-transfer.sh . --head
           sh bootctl-ubi/lab/build-pair-guest.sh --ssh-install
           sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller
+          docker pull "$(sh tools/ha-ota-check.sh --print-image)"
+          sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core
       - name: Summarize the build
         if: always()
         run: |

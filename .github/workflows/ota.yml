@@ -20,6 +20,7 @@ on:
       - "tools/test-boot-ssh.py"
       - "tools/ha_nand_check.py"
       - "tools/ha_ubi_update.py"
+      - "tools/ha_ubi_ssh.py"
       - "tools/ha-ota-check.*"
       - "tools/compare-ota-rounds.py"
       - "tools/*ota-sim-supervisor*"

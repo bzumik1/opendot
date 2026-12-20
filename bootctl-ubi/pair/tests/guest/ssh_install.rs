@@ -150,10 +150,7 @@ fn relay(cut: bool) {
     nand::settle();
 }
 
-fn check(target: Slot) {
-    let [active, old, _] = smalls();
-    let mut rig = Rig::new(active, old, target);
-    let running = install::identity(&rig);
+fn provision(active: Package, old: Package) -> (Package, String, Vec<u8>) {
     let new = Package {
         fit_bytes: 70001,
         identity: BuildIdentity {
@@ -168,6 +165,14 @@ fn check(target: Slot) {
     let list = trust::signed(&[active, old, new]);
     fs::write("/etc/opendot/approver.pub", format!("{pin}\n")).unwrap();
     fs::write("/run/opendot/approved", &list).unwrap();
+    (new, pin, list)
+}
+
+fn check(target: Slot) {
+    let [active, old, _] = smalls();
+    let mut rig = Rig::new(active, old, target);
+    let running = install::identity(&rig);
+    let (new, pin, list) = provision(active, old);
     let transfer = |mode: &str, seq: u32| {
         nand::settle();
         nand::ctl("logreset");
@@ -215,6 +220,11 @@ fn check(target: Slot) {
 pub fn run() -> String {
     setup();
     install::with_identity(check);
+    cleanup();
+    "installs=2 interrupted=2 replays=2 replay_writes=0 confirmations=2 rollbacks=2".into()
+}
+
+fn cleanup() {
     for file in [
         AUTH,
         HOST,
@@ -225,5 +235,140 @@ pub fn run() -> String {
     ] {
         fs::remove_file(file).unwrap();
     }
-    "installs=2 interrupted=2 replays=2 replay_writes=0 confirmations=2 rollbacks=2".into()
+}
+
+fn publish(simulated: &bootctl::RunningSystem) {
+    let id = hex(simulated.boot_id());
+    let uuid = format!(
+        "{}-{}-{}-{}-{}\n",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    );
+    fs::write("/run/fixture-id", uuid).unwrap();
+    let result = unsafe {
+        libc::mount(
+            c"/run/fixture-id".as_ptr(),
+            c"/proc/sys/kernel/random/boot_id".as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    assert_eq!(install::publish(simulated).boot_id(), simulated.boot_id());
+}
+
+pub fn core() -> String {
+    setup();
+    let chosen = c"/sys/firmware/devicetree/base/chosen";
+    crate::mount(c"tmpfs", chosen);
+    fs::create_dir_all("/etc/opendot").unwrap();
+    fs::create_dir_all("/run/opendot").unwrap();
+    let [active, old, _] = smalls();
+    let rig = Rig::new(active, old, Slot::B);
+    let (new, pin, list) = provision(active, old);
+    lab::configure(&rig.dir, &[active, old, new]);
+    assert_eq!(fs::read(rig.dir.join("approved")).unwrap(), list);
+    let mut dev = rig.power_on();
+    let running = dev.running().unwrap();
+    assert_eq!(running.boot().slot, Slot::A);
+    publish(&running);
+    let listener = std::os::unix::net::UnixListener::bind(crate::server::socket(&rig.dir)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let public = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
+    println!("ODSSH core {public} {pin} {}", hex(&list));
+    let mut transfers = 0;
+    let mut steps = Vec::new();
+    loop {
+        let input = line();
+        if input == "finish" {
+            break;
+        }
+        if let Some(mode) = input.strip_prefix("transfer ") {
+            assert_eq!(mode, ["cut", "install"][transfers]);
+            assert_eq!(dev.running().unwrap().boot_id(), running.boot_id());
+            dev = dev.while_closed(|| {
+                nand::settle();
+                nand::ctl("logreset");
+                relay(mode == "cut");
+                if mode == "cut" {
+                    lab::outage();
+                    let partial = install::unmarked(&rig, &new, "HA interrupted");
+                    assert_eq!(partial.system, lab::Held::Torn);
+                } else {
+                    install::ordered(Slot::B, false);
+                    assert_eq!(rig.check(&new).name(), "New/New/bootable");
+                }
+                let record = lab::records()[0];
+                assert_eq!(lab::records(), [record; 2]);
+                assert_eq!(record.seq, 3 + transfers as u32);
+            });
+            transfers += 1;
+            continue;
+        }
+        let data = input.strip_prefix("control ").unwrap();
+        assert!(data.len().is_multiple_of(2));
+        let request: Vec<_> = data
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| unhex::<1>(std::str::from_utf8(p).unwrap()).unwrap()[0])
+            .collect();
+        let cmd = std::str::from_utf8(&request)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert!(!cmd.contains('\n'));
+        let kind = cmd.split(' ').next().unwrap();
+        assert!(matches!(
+            kind,
+            "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
+        ));
+        let reply = crate::server::control(&mut dev, &listener, &rig.dir, &request);
+        if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
+            steps.push(kind.to_owned());
+            if kind == "confirm" {
+                let current = dev.running().unwrap();
+                let (slot, package) = if steps.len() == 2 {
+                    (Slot::B, new)
+                } else {
+                    (Slot::A, active)
+                };
+                assert_eq!(current.boot().slot, slot);
+                assert_eq!(current.build(), &package.identity);
+            }
+        }
+        println!("ODSSH answer {}", hex(&reply));
+    }
+    assert_eq!(transfers, 2);
+    assert_eq!(steps, ["try", "confirm", "try-retained", "confirm"]);
+    let trials = fs::read_to_string(rig.dir.join("trials")).unwrap();
+    assert_eq!(trials.lines().count(), 2);
+    assert!(
+        trials
+            .lines()
+            .all(|trial| trial.ends_with(" committed yes"))
+    );
+    drop(dev);
+    assert_eq!(
+        unsafe { libc::umount(c"/proc/sys/kernel/random/boot_id".as_ptr()) },
+        0
+    );
+    assert_eq!(unsafe { libc::umount(chosen.as_ptr()) }, 0);
+    cleanup();
+    lab::outage();
+    let record = lab::records()[0];
+    assert_eq!(lab::records(), [record; 2]);
+    assert_eq!(record.seq, 6);
+    assert_eq!(record.active, Slot::A);
+    assert_eq!(rig.check(&new).name(), "New/New/bootable");
+    rig.finish();
+    let current = rig.power_on().running().unwrap();
+    assert_eq!(current.boot().slot, Slot::A);
+    assert_eq!(current.build(), &active.identity);
+    "interrupted=1 installs=1 rollbacks=1 seq=6".into()
 }

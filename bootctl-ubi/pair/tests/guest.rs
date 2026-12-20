@@ -3,9 +3,18 @@ mod common;
 #[path = "../../../out/ubi-lab/transfer/conditions.rs"]
 #[allow(dead_code, unused_imports)]
 mod conditions;
-#[path = "../../../out/ubi-lab/transfer/device.rs"]
 #[allow(dead_code)]
-mod device;
+mod device {
+    include!("../../../out/ubi-lab/transfer/device.rs");
+    impl Device {
+        pub(super) fn while_closed(mut self, action: impl FnOnce()) -> Self {
+            drop(self.store);
+            action();
+            self.store = FileStore::open(&self.dir.join("cache")).unwrap();
+            self
+        }
+    }
+}
 #[path = "../../../out/ubi-lab/transfer/faults.rs"]
 #[allow(dead_code)]
 mod faults;
@@ -24,9 +33,25 @@ mod nand;
 mod net;
 #[path = "guest/resets.rs"]
 mod resets;
-#[path = "../../../out/ubi-lab/transfer/server.rs"]
 #[allow(dead_code)]
-mod server;
+mod server {
+    include!("../../../out/ubi-lab/transfer/server.rs");
+    pub(super) fn control(
+        device: &mut Device,
+        listener: &UnixListener,
+        dir: &Path,
+        request: &[u8],
+    ) -> Vec<u8> {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        client.write_all(request).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        device.tick().unwrap();
+        answer(device, listener, &dir.join("fault"), stream).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        reply
+    }
+}
 #[path = "guest/spec.rs"]
 mod spec;
 #[path = "guest/ssh_install.rs"]
@@ -118,9 +143,10 @@ fn wanted() -> Option<Vec<String>> {
     }
     assert!(
         selected.len() == 1
-            || !selected
-                .iter()
-                .any(|name| matches!(name.as_str(), "haupdate" | "refusal" | "sshinstall"))
+            || !selected.iter().any(|name| matches!(
+                name.as_str(),
+                "haupdate" | "refusal" | "sshinstall" | "hassh"
+            ))
     );
     Some(selected)
 }

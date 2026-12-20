@@ -591,9 +591,12 @@ pub(super) fn with_identity(test: impl Fn(Slot)) {
 }
 
 pub(super) fn identity(rig: &Rig) -> RunningSystem {
+    publish(&rig.power_on().running().unwrap())
+}
+
+pub(super) fn publish(simulated: &RunningSystem) -> RunningSystem {
     use bootctl::identity::{BOOT_ID_FILE, CHOSEN_DIR, RUNNING_SYSTEM_FILE, hex};
-    let active = rig.active;
-    let simulated = rig.power_on().running().unwrap();
+    let active = simulated.build();
     let boot = simulated.boot();
     let chosen = Path::new(CHOSEN_DIR);
     let write = |field: &str, data: &[u8]| {
@@ -607,9 +610,9 @@ pub(super) fn identity(rig: &Rig) -> RunningSystem {
     write("trial", &u32::from(boot.trial).to_be_bytes());
     write("fail-count", &boot.fail_count.to_be_bytes());
     write("record-seq", &boot.record_seq.to_be_bytes());
-    write("fit-sha256", &active.identity.fit_sha256);
+    write("fit-sha256", &active.fit_sha256);
     let id = fs::read_to_string(BOOT_ID_FILE).unwrap();
-    let system = active.identity.system;
+    let system = active.system;
     fs::write(
         RUNNING_SYSTEM_FILE,
         format!(

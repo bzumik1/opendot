@@ -1,8 +1,17 @@
 #!/bin/sh
 set -eu
 . "$(dirname "$0")/net-out.sh"
-[ "$#" = 1 ] || { echo "usage: $0 CONTROLLER" >&2; exit 2; }
+group=sshinstall
+limit=300
+if [ "$#" = 2 ] && [ "$2" = --core ]; then
+    group=hassh
+    limit=1200
+elif [ "$#" != 1 ]; then
+    echo "usage: $0 CONTROLLER [--core]" >&2
+    exit 2
+fi
 controller=$(realpath "$1")
+shift
 root=$work/root-ssh-install
 kernel=${LAB_NET_IMAGE:-$work/kernel/out/arch/arm64/boot/Image}
 config=${LAB_NET_CONFIG:-$(dirname "$kernel")/../../../.config}
@@ -18,13 +27,13 @@ cleanup() {
 trap cleanup EXIT
 guest=$(docker create -i --pull=never --network=none --cpus 1 --memory 1800m \
     --read-only --tmpfs /run:size=128m --cap-drop ALL --security-opt no-new-privileges --user 0 \
-    -v "$root:/root-ro:ro" -v "$kernel:/Image:ro" \
+    -e LIMIT="$limit" -e GROUP="$group" -v "$root:/root-ro:ro" -v "$kernel:/Image:ro" \
     --entrypoint nice "$image" -n 19 sh -euc '
     (cd /root-ro && find . | LC_ALL=C sort | cpio -o -H newc --quiet --reproducible -R 0:0 > /run/initrd)
-    exec timeout -k 10 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 1088M \
+    exec timeout -k 10 "$LIMIT" qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 1088M \
         -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
         -kernel /Image -initrd /run/initrd \
-        -append "console=ttyAMA0 loglevel=0 panic=0 mem=256M synthnand.phys=0x60000000 OPENDOT_ORACLE=/oracle lab.groups=sshinstall"
+        -append "console=ttyAMA0 loglevel=0 panic=0 mem=256M synthnand.phys=0x60000000 OPENDOT_ORACLE=/oracle lab.groups=$GROUP"
 ')
-timeout -k 10 330 python3 -IB "$repo/bootctl-ubi/lab/ssh-install.py" "$controller" "$guest"
+timeout -k 10 "$((limit + 30))" python3 -IB "$repo/bootctl-ubi/lab/ssh-install.py" "$controller" "$guest" "$@"
 [ "$(docker wait "$guest")" = 0 ]

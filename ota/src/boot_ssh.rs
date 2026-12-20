@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[derive(Debug)]
 pub struct Endpoint {
     dir: PathBuf,
     user: String,
@@ -216,7 +217,11 @@ impl Endpoint {
         })
     }
 
-    pub fn install(&self, prepared: otactl::install_stream::Prepared) -> io::Result<u32> {
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.host == Ipv4Addr::LOCALHOST
+    }
+
+    pub fn install(&self, prepared: crate::install_stream::Prepared) -> io::Result<u32> {
         self.session(
             "/usr/bin/opendot-ubi-install --receive",
             Instant::now() + Duration::from_secs(600),

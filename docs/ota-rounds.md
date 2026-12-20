@@ -124,6 +124,21 @@ For each target the guest starts from a known good pair and signs a list includi
 
 The installation uses real SSH and Linux UBI. Trial and rollback use the in-guest simulator after the SSH sessions end. No transferred kernel boots, physical power is never cut, and Home Assistant does not drive this test.
 
+### Home Assistant recovery over SSH in the lab
+
+Use the same guest and controller as above. The additional run uses the pinned Home Assistant Core container with networking disabled. Core talks to the controller through a Unix socket and has no access to the SSH key directory.
+
+```sh
+docker pull "$(sh tools/ha-ota-check.sh --print-image)"
+sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --core
+```
+
+The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE`. This mode supports exactly one simulated device. The controller checks that the signed list has the pinned sequence and covers both the running identity and the requested package. It measures the files before recording departure in the job journal. The receiver independently checks its local approval and running identity.
+
+Core requests 1.1 from 1.0 on A. The guest cuts the SSH connection during the system write and reattaches UBI. Both records must exclude B. Core must report `transfer_unknown` and still offer the update. The explicit retry uses sequence 3 from a fresh signed observation even though the same boot started at sequence 2. A complete upload marks B bootable at sequence 4. Core waits for confirmation on B, then requests rollback to A. Both records must agree at sequence 6 after another UBI reattach. The guest checks both trial confirmations and measures both slots.
+
+Only the upload uses SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
+
 ## Final check before setting trial state
 
 In the independent comparison the guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.
