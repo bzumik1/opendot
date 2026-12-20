@@ -26,6 +26,22 @@ After an orderly simulated reboot the boot ID must change, the boot reason must 
 
 The comparison requires the controller result for every trial in order, including the install immediately before each rollback. Each line identifies the slot, the sequence ordered before the trial and the previous number of ledger entries. Earlier guest logs containing only round endpoints cannot pass this comparison.
 
+## Record rechecks on 20 December 2026
+
+The controller and simulated device used `92546c7`. The two systems matched the table above. This fixture used different signatures, with FIT hashes `e76f0862a8fba755ff1a143691f3b3b36f237e8bf17b2fdfba074bb25c58fbdb` for 1.0 and `0ad775e1556b3894c9d2ea8e9be25d183f1a29a7cecc786e1a4c07b7a6884ee1` for 1.1.
+
+Home Assistant passed the 177 series checks in 59 seconds and all 338 separate fault checks. The active pair survived 20 interrupted transfers. The ARM64 guest used the same updater sources with Linux 6.12.120 and synthetic NAND. Its series took 394 seconds. All 75 trial slots and 50 round endpoints matched the Home Assistant run. Both finished on 1.1 in B at sequence 177. The guest reported 49 identical rewrites and zero bad blocks. The 56 emulated interruptions left all 16 torn systems and 18 torn FITs unbootable. Four cases required record repair.
+
+The separate [lease group](bootctl-ubi-lab.md#unreadable-records-during-a-transfer) refused 16 transfers and completed 16 explicit retries. It uses generated payloads and injects read errors without cutting power. The guest at `bf73ef7` also checked that a second record writer received `Busy` during the transfer and after refusal until the device handle closed. In three separate scratch builds, omitting a recheck allowed one extra change. The guest detected the unexpected empty FIT, rewritten system and rewritten FIT respectively.
+
+The [agent health guest](bootctl.md#device-health-before-a-write) ran separately with the default ARM64 agent. Ten trial scenarios and five recovery scenarios passed. The recovery cases covered fallback and both-failing on each slot, plus recreation on A from two invalid records. These runs used a simulated watchdog and synthetic boot handoffs.
+
+| ARM64 run | SHA-256 of the test executable |
+| --- | --- |
+| Full series and interruptions, `/init` | `f2cb734eea8398bc7f9ca06afc321130435d53840af129b88c1db87239e38623` |
+| Lease checks, `/init` | `99621153093af0a7c4436126b12d0bfb80178d0c9a0d98ef1c2b15fbaa0fcf49` |
+| Agent health, `/test-device` | `53d584d53e56d7af53b576bf05f27da8cbe2da1e64f08022aea7fbf9388c21c7` |
+
 ## Version 2 replay on 19 December 2026
 
 The two paths used the four payloads listed above. Home Assistant Core passed 177 checks in the series and 338 in the separate fault suite. The series took 58 seconds including process restarts. The fault suite preserved the active pair across 20 interrupted transfers, detected four changed bytes in separate transfers and fell back in both trials without confirmation.
@@ -65,11 +81,12 @@ cp -R "$LAB/pairs" out/ubi-lab/pairs
 sh bootctl-ubi/lab/build-pair-guest.sh
 LAB_LOG=series.log sh bootctl-ubi/lab/run-net.sh rounds
 LAB_LOG=points.log sh bootctl-ubi/lab/run-net.sh points
+LAB_LOG=lease.log sh bootctl-ubi/lab/run-net.sh lease
 sh bootctl-ubi/lab/test-run-net.sh
 work=${LAB_NET_OUT:-out/ubi-lab-net}
 python3 -I tools/compare-ota-rounds.py "$LAB/approvals/second" "$work/root-pair/inputs" "$LAB/ha.log" "$work/series.log"
 ```
 
-Specify `rounds` explicitly. The default group set keeps its previous duration. An older guest printed success for an unknown group without running it. The guest now rejects unknown, empty and duplicate names. The runner requires one success line per requested group and a successful container exit. Tests cover a stale guest, missing or repeated results, panic and timeout after a printed success.
+Specify `rounds` explicitly. The default group set includes the small lease cases and skips the full series. An older guest printed success for an unknown group without running it. The guest now rejects unknown, empty and duplicate names. The runner requires one success line per requested group and a successful container exit. Tests cover a stale guest, missing or repeated results, panic and timeout after a printed success.
 
 The comparison needs Python 3.11 or later. It checks both input directories and the two logs separately. It cannot authenticate logs or tie a log to a particular signing key. Keep the directories unchanged from preparation through comparison and check both runner exit codes first. The comparison rejected nine altered inputs, including a different slot, version or sequence, repeated logs, a missing success line, a panic, a different check count and a bad block.
