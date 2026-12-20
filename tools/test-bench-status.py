@@ -407,6 +407,27 @@ class Status(unittest.TestCase):
         self.assertNotIn(str(self.directory), output.getvalue())
         self.assertNotIn(self.address, output.getvalue())
 
+    def test_bootloaders_match_both_full_volume_readbacks(self):
+        line = b"0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9  -\n"
+        output = io.StringIO()
+        with patch.object(bench, "exchange", return_value=reply() + line * 2) as call, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(bench.main(["--bootloaders", *self.args]), 0)
+        call.assert_called_once()
+        self.assertEqual(call.call_args.args[0][-1], bench.UBOOT_REQUEST)
+        self.assertEqual(call.call_args.kwargs, {"timeout": 120, "limit": 392})
+        self.assertEqual(output.getvalue(), bench.report(reply()) + " uboot_a=match uboot_b=match\n")
+
+    def test_bootloaders_refuse_wrong_volume_or_boot(self):
+        line = bench.UBOOT.encode() + b"  -\n"
+        wrong = bench.SYSTEM_A.encode() + b"  -\n"
+        for data in (reply() + wrong + line, reply() + line + wrong, reply() + wrong * 2,
+                     reply() + line, reply() + line * 3, reply() + line * 2 + b" ",
+                     reply(seq=8) + line * 2, reply(b"b") + line * 2, reply(fails=1) + line * 2):
+            with self.subTest(data=data), patch.object(bench, "exchange", return_value=data), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(bench.main(["--bootloaders", *self.args]), 1)
+
     def test_systems_one_request_and_full_report(self):
         saved = []
 

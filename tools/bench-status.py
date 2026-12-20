@@ -44,32 +44,52 @@ busybox head -c {FIT_SIZE} /dev/ubi0_8
 check"""
 SYSTEM_A = "f6374f5967cae6e84b1009fcdd00231a603bd91a9f85dc4f08e3c6ad0c0b6a3d"
 SYSTEM_B = "a1982ab67e4f6015ad0e6727aeb0ca2f57986ac323fa991f84df153f27ddcffa"
-SYSTEM_REQUEST = f"""set -eu
+UBOOT = "0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9"
+
+
+def image_request(name, first, lebs, size):
+    return f"""set -eu
 set -o pipefail
 ubi=/sys/class/ubi/ubi0
 volume() {{
     v=${{ubi}}_$1
     [ "$(cat "$v/name")" = "$2" ]
     [ "$(cat "$v/type")" = dynamic ]
-    [ "$(cat "$v/reserved_ebs")" = 508 ]
+    [ "$(cat "$v/reserved_ebs")" = {lebs} ]
+    [ "$(cat "$v/data_bytes")" = {lebs * 258048} ]
+    minor=$((1 + $1))
+    [ "$(cat "$v/dev")" = "$major:$minor" ]
     [ "$(cat "$v/usable_eb_size")" = 258048 ]
     [ "$(cat "$v/upd_marker")" = 0 ]
     [ "$(cat "$v/corrupted")" = 0 ]
     [ ! -L "/dev/ubi0_$1" ]
     [ -c "/dev/ubi0_$1" ]
+    device=$(busybox ls -ln "/dev/ubi0_$1")
+    set -f
+    set -- $device
+    [ "$5" = "$major," ]
+    [ "$6" = "$minor" ]
 }}
 check() {{
     [ "$(cat "$ubi/mtd_num")" = 7 ]
     [ "$(cat "$ubi/ro_mode")" = 1 ]
     [ "$(cat /sys/class/mtd/mtd7/ecc_failures)" = 0 ]
-    volume 9 system_a
-    volume 10 system_b
+    dev=$(cat "$ubi/dev")
+    major=${{dev%:0}}
+    case "$major" in ''|0*|*[!0-9]*) exit 1 ;; esac
+    [ "$dev" = "$major:0" ]
+    volume {first} {name}_a
+    volume {first + 1} {name}_b
 }}
 check
 ({REQUEST}) || exit 1
-busybox head -c 6512640 /dev/ubi0_9 | busybox sha256sum
-busybox head -c 6512640 /dev/ubi0_10 | busybox sha256sum
+busybox head -c {size} /dev/ubi0_{first} | busybox sha256sum
+busybox head -c {size} /dev/ubi0_{first + 1} | busybox sha256sum
 check"""
+
+
+SYSTEM_REQUEST = image_request("system", 9, 508, 6512640)
+UBOOT_REQUEST = image_request("uboot", 0, 4, 1032192)
 RECORD_REQUEST = f"""set -eu
 ubi=/sys/class/ubi/ubi0
 volume=${{ubi}}_11
@@ -102,7 +122,7 @@ BUTTON_REQUEST = (
     "/proc/interrupts && " + REQUEST
 )
 REQUESTS = {"": REQUEST, "--audio-preflight": AUDIO_REQUEST, "--records": RECORD_REQUEST,
-            "--button-irqs": BUTTON_REQUEST, "--systems": SYSTEM_REQUEST}
+            "--button-irqs": BUTTON_REQUEST, "--systems": SYSTEM_REQUEST, "--bootloaders": UBOOT_REQUEST}
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
     "fallback-load-failed", "manual", "both-failing", "no-record",
@@ -209,11 +229,13 @@ def audio_report(data):
     return status + " boot_a=match boot_b=match"
 
 
-def system_report(data):
-    expected = f"{SYSTEM_A}  -\n{SYSTEM_B}  -\n".encode()
+def image_report(data, mode):
+    name, a, b = {"--systems": ("system", SYSTEM_A, SYSTEM_B),
+                  "--bootloaders": ("uboot", UBOOT, UBOOT)}[mode]
+    expected = f"{a}  -\n{b}  -\n".encode()
     if not data.endswith(expected):
         raise ValueError
-    return report(data[:-len(expected)], baseline=True) + " system_a=match system_b=match"
+    return report(data[:-len(expected)], baseline=True) + f" {name}_a=match {name}_b=match"
 
 
 def record_report(data):
@@ -259,7 +281,7 @@ def main(argv):
     if mode:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs|--systems] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs|--systems|--bootloaders] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
@@ -273,8 +295,8 @@ def main(argv):
             Path(directory, "pin").write_bytes(pin)
             if mode == "--audio-preflight":
                 result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
-            elif mode == "--systems":
-                result = system_report(exchange(args, directory, timeout=120, limit=392))
+            elif mode in ("--systems", "--bootloaders"):
+                result = image_report(exchange(args, directory, timeout=120, limit=392), mode)
             elif mode == "--records":
                 result = record_report(exchange(args, directory, limit=384))
             elif mode == "--button-irqs":

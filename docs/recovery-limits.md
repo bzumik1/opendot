@@ -41,6 +41,14 @@ python3 -I -B tools/bench-status.py --systems "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS"
 
 Use this only for the recorded bench layout. It reads each image once and hashes it on the device. Before and after reading, the shell requires read-only UBI on MTD 7, zero ECC failures, and two dynamic volumes with the expected names, device nodes, geometry and clear update and corruption flags. The client requires the recorded boot handoff and exactly two matching digests in slot order within 120 seconds. No system files are copied over SSH. This checks the image bytes reported by the running kernel, excluding volume padding. It cannot prove a successful start, network access on B, release signature enforcement or automatic fallback. Avoid repeated checks on NAND.
 
+The [bootloader check on 20 December](https://github.com/bzumik1/opendot/issues/1#issuecomment-7890418916) matched both complete U-Boot volumes to the [18 December readback](https://github.com/bzumik1/opendot/issues/1#issuecomment-7848125051). Each volume contains 1,032,192 bytes including padding, with SHA-256 `0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9`. This is the development U-Boot v2026.10 recorded in [the boot log](mainline-uboot.md). It does not establish that BL2 will select the backup loader, that production keys are enforced, or that updating either loader is safe.
+
+```sh
+python3 -I -B tools/bench-status.py --bootloaders "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+The two loader digests are intentionally identical. To distinguish the copies, both image checks now compare the device number in each volume's sysfs entry and the character device listing against the UBI major and expected minor before and after the reads. The first loader preflight stopped before reading images because the installed BusyBox lacked `stat`. The successful check used `busybox ls -ln`. It read only volumes 0 and 1, each four logical eraseblocks. The earlier system comparison preceded this device-number check. Neither command changes the slot record, requests a restart or repairs a volume.
+
 For the [Session A](audio.md#preconditions-for-session-a) preflight only, use the same pinned bench connection with the following option.
 
 ```sh
