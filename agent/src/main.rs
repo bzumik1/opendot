@@ -46,6 +46,8 @@ mod voice_input;
 mod wake;
 #[cfg(feature = "announce")]
 mod wav;
+#[cfg(feature = "weekly-lab")]
+mod weekly;
 
 #[cfg(feature = "simulated-peripherals")]
 use opendot_peripherals::health::Health;
@@ -69,6 +71,11 @@ const OPTIONS: &[(&str, &str)] = &[
     (
         "--listen ADDR",
         "API address, default 127.0.0.1:6053. A non-loopback address needs --encryption-key-file.",
+    ),
+    #[cfg(feature = "weekly-lab")]
+    (
+        "--weekly-lab DIR",
+        "Synthetic NAND guest only. Needs --encryption-key-file and loopback.",
     ),
     (
         "--name NAME",
@@ -368,6 +375,8 @@ fn ignore(input: &mut dyn BufRead) {
 
 fn serve(args: &[OsString]) -> Result<(), String> {
     let signals = stop::Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
+    #[cfg(feature = "weekly-lab")]
+    let mut weekly_root = None;
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
     let mut interface = None;
@@ -399,6 +408,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             .ok_or(format!("{flag} needs a UTF-8 value"))?
             .to_string();
         match flag {
+            #[cfg(feature = "weekly-lab")]
+            "--weekly-lab" => {
+                if weekly_root.replace(PathBuf::from(value)).is_some() {
+                    return Err("--weekly-lab can be given once".into());
+                }
+            }
             "--listen" => listen = value,
             "--name" => name = Some(value),
             "--interface" => interface = Some(value),
@@ -553,11 +568,24 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     } else {
         "plaintext"
     };
+    #[cfg(feature = "weekly-lab")]
+    let weekly = if let Some(root) = weekly_root {
+        if config.encryption.is_none() || !listen.ip().is_loopback() || announcing.is_some() {
+            return Err("--weekly-lab requires encrypted loopback without announcements".into());
+        }
+        let worker = weekly::Worker::start(&root)?;
+        config.weekly = Some(Arc::clone(&worker));
+        Some(worker)
+    } else {
+        None
+    };
     let server = api::Server::bind(listen, config)?;
     #[cfg(feature = "announce")]
     let closing = announcing.map(|player| player as Arc<dyn stop::Closing>);
     #[cfg(not(feature = "announce"))]
     let closing: Option<Arc<dyn stop::Closing>> = None;
+    #[cfg(feature = "weekly-lab")]
+    let closing = closing.or_else(|| weekly.map(|worker| worker as Arc<dyn stop::Closing>));
     signals
         .watch(stopping, closing)
         .map_err(|e| format!("cannot wait for signals: {e}"))?;
@@ -731,6 +759,7 @@ mod tests {
         let peripherals = cfg!(feature = "simulated-peripherals");
         let options = [
             ("--listen", true),
+            ("--weekly-lab", cfg!(feature = "weekly-lab")),
             ("--name", true),
             ("--interface", true),
             ("--mac", true),

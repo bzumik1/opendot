@@ -117,6 +117,11 @@ fn agent_scan(rig: &Rig, current: &bootctl::RunningSystem, before: &Flash) {
             1
         );
     };
+    fs::create_dir(root.join("service")).unwrap();
+    fs::write(root.join("approver"), hex(&keys().1.to_bytes())).unwrap();
+    fs::copy(rig.dir.join("approved"), root.join("approved")).unwrap();
+    run("service");
+    assert!(checkpoint(&root.join("service")).is_some());
     let schedule = root.join("schedule");
     run("initial");
     let success = checkpoint(&schedule).unwrap();
@@ -218,5 +223,5 @@ pub(super) fn run() -> String {
         untouched(&before, "clock checks changed the flash");
         rig.finish();
     }
-    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=6 agent_list_refusals=6 agent_read_errors=2 agent_retry_skips=2 agent_retries=2".into()
+    "slots=2 verified_pairs=4 jumps=2 disconnects=2 invalid=2 stale=1 reboot_checkpoints=1 reboot_jumps=1 agent_scans=6 agent_list_refusals=6 agent_read_errors=2 agent_retry_skips=2 agent_retries=2 service_scans=2 service_skips=2 service_stops=2".into()
 }

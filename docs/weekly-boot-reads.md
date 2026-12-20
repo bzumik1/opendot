@@ -2,13 +2,23 @@
 
 The ARM64 lab at `fcbce3c` exercises both FIT volumes on Linux UBI. The shipped read-only image cannot relocate weak blocks. No service is enabled on an Echo. This leaves the weekly maintenance requirement in [issue 21](https://github.com/bzumik1/opendot/issues/21) open.
 
+## Standalone service in the ARM64 lab
+
+The optional `weekly-lab` feature builds a separate agent binary with `serve --weekly-lab DIR`. The [guest builder](../bootctl-ubi/lab/build-clock-guest.sh) installs it as `/weekly` in the synthetic guest. The usual default and HTTPS builds omit the option and the UBI dependency. Startup requires an encrypted loopback listener without an announcement player. It opens and immediately releases the synthetic UBI reservation to check the machine and target before reading the fixture. The lab directory supplies `chosen/`, `uuid`, `stage1`, the hexadecimal public key `approver`, a copy of the signed `approved` list and an existing private `service/` schedule directory.
+
+On the first state subscription of each encrypted session the worker requests time. A single worker handles the latest live subscription and checks again every 15 minutes after each poll. Concurrent subscriptions coalesce. A closed session is skipped when choosing the next clock. The timer can resume an older live subscription. UTC comes from the client and elapsed seconds from guest uptime. The ordinary weekly and retry deadlines still govern FIT reads. Stopping wakes the worker and cancels outstanding time requests. A scan already in progress shares the agent’s shutdown deadline.
+
+On each slot the guest launches this executable, subscribes with a Rust Noise client and requires a successful scan. A fresh connection with a much later UTC must skip the scan and leave the checkpoint unchanged. With a third time request unanswered the guest sends TERM, requires a clean exit and checks the checkpoint again. Host tests use a short interval to exercise the timer and a subscription arriving during a poll.
+
+The lab uses disposable credentials, simulated boot identity and tmpfs. The guest has only loopback. A production service still needs a trusted time source, durable schedule storage, a provisioned approver, board-specific access controls and verification of real UBI relocation. The lab binary must stay out of device images.
+
 ## Automated maintenance checks
 
 The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in the ARM64 job. It uses the two generated full-size pairs. The clock test uses a Rust Noise client inside the guest to simulate the Home Assistant time response. The separate API workflow tests the Python client. No week of wall time passes.
 
 The guest checks damage to the schedule after the reader process dies and again after the first early poll of a new boot. The first file is the 72-byte attempt record. The second is the 80-byte time reference. For each file on each slot, the guest changes one checksum bit and then truncates the file. At the deadline the scheduler must return invalid data, open neither FIT and leave the inode and damaged bytes intact without staging a replacement. Only the test harness restores the saved bytes. The retry and weekly checks must then finish on schedule.
 
-The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, 24 approval refusals, two list changes, all equal-payload controls, six successful agent scans including two retries, six agent list refusals, two agent read errors, two early retry skips, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
+The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, 24 approval refusals, two list changes, all equal-payload controls, six successful agent scans including two retries, six agent list refusals, two agent read errors, two early retry skips, two standalone service scans, skips and clean stops, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
 
 On the HP host both the generated pairs and the [Buildroot pairs used at 92546c7](ota-rounds.md) passed in separate ARM64 QEMU boots. Each run verified 176 block relocations, two uncorrectable reads, two interrupted scans and four time-triggered pair verifications. The checker rejected eight altered reports, the earlier report without damage tests and a failed run. These results cover simulated ECC and temporary schedule storage only.
 

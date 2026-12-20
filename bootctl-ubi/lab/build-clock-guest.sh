@@ -11,3 +11,8 @@ binary=$(jq -ser '[.[] | select(.target.name? == "opendot-agent" and .profile.te
 aarch64-linux-gnu-strip -o "$work/root-pair/clock" "$binary"
 touch -d @0 "$work/root-pair/clock" "$work/root-pair"
 sha256sum "$work/root-pair/clock"
+nice -n 19 cargo build --frozen --target aarch64-unknown-linux-musl \
+    -p opendot-agent --bin opendot-agent --features weekly-lab
+aarch64-linux-gnu-strip -o "$work/root-pair/weekly" "$work/target-clock/aarch64-unknown-linux-musl/debug/opendot-agent"
+touch -d @0 "$work/root-pair/weekly" "$work/root-pair"
+sha256sum "$work/root-pair/weekly"

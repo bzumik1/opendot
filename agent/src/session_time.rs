@@ -138,15 +138,15 @@ impl Clock {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "weekly-lab"))]
     pub fn maintenance_sample(
         &self,
         boot_id: [u8; 16],
-        uptime: impl FnOnce() -> Duration,
+        uptime: impl FnOnce() -> Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<bootctl_ubi::maintenance::TimeSample, Missing> {
         let sample = self.sample(cancel)?;
-        let uptime = uptime();
+        let uptime = uptime().ok_or(Missing::Invalid)?;
         let epoch_seconds = sample
             .now()
             .as_secs()
@@ -165,13 +165,13 @@ impl Clock {
         })
     }
 
-    #[cfg(all(test, opendot_maintenance))]
+    #[cfg(any(all(test, opendot_maintenance), feature = "weekly-lab"))]
     pub fn maintain(
         &self,
         running: &bootctl::RunningSystem,
         approvals: bootctl_ubi::maintenance::Approvals<'_>,
         dir: &std::path::Path,
-        uptime: impl Fn() -> Duration,
+        uptime: impl Fn() -> Option<Duration>,
         cancel: &AtomicBool,
     ) -> io::Result<bool> {
         let sample = self
@@ -183,7 +183,7 @@ impl Clock {
                     Missing::Unanswered => io::ErrorKind::NotConnected,
                 })
             })?;
-        let now = uptime();
+        let now = uptime().ok_or(io::ErrorKind::InvalidData)?;
         if cancel.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -213,6 +213,11 @@ impl Clock {
             state.answer = Some((state.round, Sample::parse(payload, taken)));
         }
         self.changed.notify_all();
+    }
+
+    #[cfg(feature = "weekly-lab")]
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     pub fn close(&self) {

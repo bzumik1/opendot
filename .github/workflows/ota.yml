@@ -95,6 +95,7 @@ jobs:
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
         run: |
+          cargo test --locked -p opendot-agent --features weekly-lab weekly
           sh bootctl-ubi/lab/build-clock-guest.sh
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=weekly.log LAB_TIMEOUT=420 sh bootctl-ubi/lab/run-net.sh clock,scrub
           log=out/ubi-lab-net/weekly.log

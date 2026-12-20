@@ -142,6 +142,8 @@ pub struct Config {
     pub write_timeout: Duration,
     #[cfg(all(test, feature = "announce-https"))]
     maintenance: Option<std::sync::mpsc::SyncSender<Arc<Clock>>>,
+    #[cfg(feature = "weekly-lab")]
+    pub weekly: Option<Arc<crate::weekly::Worker>>,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
@@ -166,6 +168,8 @@ impl Config {
             write_timeout: Duration::from_secs(10),
             #[cfg(all(test, feature = "announce-https"))]
             maintenance: None,
+            #[cfg(feature = "weekly-lab")]
+            weekly: None,
             encryption: None,
             voice: None,
             sensors: None,
@@ -277,6 +281,8 @@ impl Drop for ClientSlot {
 
 #[cfg(feature = "announce-https")]
 struct Timekeeper {
+    #[cfg(feature = "weekly-lab")]
+    weekly: Option<Arc<crate::weekly::Worker>>,
     #[cfg(test)]
     maintenance: Option<std::sync::mpsc::SyncSender<Arc<Clock>>>,
     clock: Arc<Clock>,
@@ -533,6 +539,8 @@ impl<'a> Connection<'a> {
     #[cfg(feature = "announce-https")]
     fn keep_time(&mut self) -> io::Result<()> {
         let needed = self.config.player.is_some();
+        #[cfg(feature = "weekly-lab")]
+        let needed = needed || self.config.weekly.is_some();
         #[cfg(test)]
         let needed = needed || self.config.maintenance.is_some();
         if self.noise.is_none() || !needed {
@@ -547,6 +555,8 @@ impl<'a> Connection<'a> {
             link.clock = Some(Arc::clone(&clock));
         }
         self.time = Some(Timekeeper {
+            #[cfg(feature = "weekly-lab")]
+            weekly: self.config.weekly.clone(),
             clock,
             wake,
             #[cfg(test)]
@@ -737,6 +747,12 @@ impl<'a> Connection<'a> {
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => {
+                #[cfg(feature = "weekly-lab")]
+                if let Some(time) = &mut self.time
+                    && let Some(worker) = time.weekly.take()
+                {
+                    worker.subscribe(&time.clock);
+                }
                 #[cfg(all(test, feature = "announce-https"))]
                 if let Some(time) = &mut self.time
                     && let Some(sender) = time.maintenance.take()
@@ -1452,7 +1468,7 @@ pub(crate) mod tests {
             )
         };
         let sample = clock
-            .maintenance_sample(boot, uptime, &AtomicBool::new(false))
+            .maintenance_sample(boot, || Some(uptime()), &AtomicBool::new(false))
             .unwrap();
         let now = bootctl_ubi::maintenance::project_time(Some(sample), &boot, uptime()).unwrap();
         let dir = maintenance_dir();
@@ -1463,6 +1479,86 @@ pub(crate) mod tests {
         println!("LAB time epoch={}", now.as_secs());
         io::stdout().flush().unwrap();
         wait_for_free_slots(&slots);
+    }
+
+    #[cfg(all(feature = "announce-https", opendot_maintenance))]
+    fn weekly_service(root: &std::path::Path) {
+        use std::{
+            fs,
+            io::{BufRead, BufReader, Write},
+            os::unix::fs::OpenOptionsExt,
+            process::{Command, Stdio},
+        };
+        let mac = identity().mac.to_string();
+        let key = root.join("noise");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap();
+        writeln!(file, "{mac} {KEY}").unwrap();
+        drop(file);
+        let mut child = Command::new("/weekly")
+            .args([
+                "serve",
+                "--listen",
+                &SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).to_string(),
+                "--mac",
+                &mac,
+                "--encryption-key-file",
+            ])
+            .arg(key)
+            .arg("--weekly-lab")
+            .arg(root)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(Result::unwrap);
+        let banner = lines.next().unwrap();
+        let addr: SocketAddr = banner
+            .split_once(" on ")
+            .unwrap_or_else(|| panic!("{banner}"))
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        let subscribe = || {
+            let mut client = NoiseClient::connect(addr);
+            client.handshake(KEY).unwrap();
+            client.send(HELLO_REQUEST as u16, &[]);
+            client.expect(HELLO_RESPONSE);
+            client.send(SUBSCRIBE_STATES_REQUEST as u16, &[]);
+            client.expect(SENSOR_STATE_RESPONSE);
+            client.expect(session_time::REQUEST);
+            client
+        };
+        let checkpoint = root.join("service/weekly");
+        let mut report = |epoch, expected| {
+            let mut client = subscribe();
+            client.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(epoch),
+            );
+            let result = lines.find(|line| line.starts_with("weekly:")).unwrap();
+            assert_eq!(result, expected);
+        };
+        report(1_800_000_000, "weekly: verified both boot volumes");
+        let saved = fs::read(&checkpoint).unwrap();
+        report(1_900_000_000, "weekly: not due");
+        assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+        let pending = subscribe();
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "{status} {:?}", lines.collect::<Vec<_>>());
+        drop(pending);
+        assert!(lines.any(|line| line == "stopped"));
+        assert_eq!(fs::read(&checkpoint).unwrap(), saved);
     }
 
     #[cfg(all(feature = "announce-https", opendot_maintenance))]
@@ -1479,6 +1575,11 @@ pub(crate) mod tests {
             &root.join("stage1"),
         )
         .unwrap();
+        if std::env::var("OPENDOT_SCAN_PHASE").unwrap() == "service" {
+            weekly_service(&root);
+            println!("LAB scan {:?} service", running.boot().slot);
+            return;
+        }
         let key =
             VerifyingKey::from_bytes(&unhex(&std::env::var("OPENDOT_APPROVER").unwrap()).unwrap())
                 .unwrap();
@@ -1508,7 +1609,7 @@ pub(crate) mod tests {
                     list,
                 },
                 &dir,
-                || Duration::from_secs(seconds),
+                || Some(Duration::from_secs(seconds)),
                 &cancel,
             )
         };
@@ -1612,7 +1713,7 @@ pub(crate) mod tests {
         client.session();
         let clock = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let pending = thread::spawn(move || {
-            clock.maintenance_sample(boot, || uptime, &AtomicBool::new(false))
+            clock.maintenance_sample(boot, || Some(uptime), &AtomicBool::new(false))
         });
         client.expect(session_time::REQUEST);
         let result = if let Some(epoch) = epoch {
@@ -1690,7 +1791,7 @@ pub(crate) mod tests {
             thread::spawn(move || {
                 clock.maintenance_sample(
                     [boot; 16],
-                    || Duration::from_secs(10),
+                    || Some(Duration::from_secs(10)),
                     &AtomicBool::new(false),
                 )
             })

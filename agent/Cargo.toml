@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+weekly-lab = ["announce-https", "dep:opendot-bootctl", "dep:opendot-bootctl-ubi"]
 simulated-voice-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
 simulated-output = []
 announce = ["simulated-output"]
@@ -12,6 +13,8 @@ announce-https = ["announce", "dep:rustls"]
 simulated-peripherals = ["simulated-output"]
 
 [dependencies]
+opendot-bootctl = { path = "../bootctl", optional = true }
+opendot-bootctl-ubi = { path = "../bootctl-ubi", optional = true }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 libc = { version = "0.2.191", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"], optional = true }
