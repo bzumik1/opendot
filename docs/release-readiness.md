@@ -1,0 +1,140 @@
+# Release evidence checklist
+
+This page tracks the evidence behind the 21 open items of the [production checklist (#21)](https://github.com/bzumik1/opendot/issues/21) as of 20 December 2026. It does not declare readiness. **No supported installation exists** ([recovery limits](recovery-limits.md)), and no item below is complete.
+
+## Reading this page
+
+| Status | Meaning |
+| --- | --- |
+| Physical | Observed on an Echo. Most runs were on the former USB bench with a development bootloader. |
+| Simulated | Run in QEMU, on synthetic NAND, in containers with Home Assistant Core or on a virtual sound device. No Echo is involved. |
+| Offline | Host tests, models, builds and source reading. |
+| Unverified | No evidence in this repository. |
+
+- **Lab version labels are not releases.** Labels such as 1.0, 1.1 and 1.2 and the "Version 2 replay" in [ota-rounds.md](ota-rounds.md#inputs) name test fixtures and replays. Build numbers such as #14 and #20 in [recovery limits](recovery-limits.md#current-bench-access) name CI builds. No release exists, and the [FIT signatures page](fit-signatures.md#4-keys) records no release key.
+- Simulated and offline results never count toward a hardware gate unless the item says so.
+- The bench has had no USB since 19 December 2026 and has no recovery path ([current access](recovery-limits.md#current-bench-access)). The bench rehearsal and the power-cut campaign are on hold ([before any migration](recovery-limits.md#before-any-migration)). Items that need a restored recovery path say so.
+- Some of these records, such as the comments on issue #1, are linked from other pages and are not repeated here.
+
+## Open results that affect several items
+
+- **ALSA suite, 4 of 10.** The 27-case agent suite passed four of ten runs on the shared diagnostic kernel. Six failed with `Xrun` (five times) or `Clock(StaleStatus)` (once). No cause is identified ([record](voice-input.md#repeated-runs-on-the-shared-diagnostic-kernel), [mixer note](player-loop.md#shared-diagnostic-kernel)). The runs were simulated. A single pass is not evidence of stability.
+- **GATT result unresolved.** One of 42 enabled mock-readiness runs failed after `IMPROV-BTVIRT`, and its log is unavailable. One of three earlier prototype runs received `PROVISIONED` without `RESULT`. The cause of both remains open ([Improv BLE](improv-ble.md#linux-advertising)). The shipping image does not include the service, and the combined build has not booted on the bench.
+- **Receiver diagnostic, separate from the counts above.** On 20 December 2026 a patched receiver in the two-controller probe ran a loop that stopped at its first miss. The first 11 trials received both final notifications. Trial 12 received `PROVISIONED` and then no `RESULT`: the receiver read `EAGAIN` 132 times up to about 300 ms and got no late data. The 12 trials ran on mixed source snapshots, and stopping at the first miss means no rate can be estimated. The cause is not determined ([details](improv-ble.md#linux-advertising)). Simulated only, and these trials are not added to the 1 of 42 or 1 of 3 counts.
+- **No bench USB.** See above. [Audio Session A](audio.md#ram-only-checks-on-the-usb-bench-unit-no-pcm-no-nand-write) and the [peripheral measurements](peripherals.md#measurements-still-needed) assume a USB way back.
+
+## Checklist
+
+### 1. Remote trial confirmation, no loops on router loss
+
+- **Evidence.** Physical, historical, from the [trial gate run](mainline-uboot.md#316-trial-reachability-gate-and-genuine-watchdog-fallback-2026-12-18-p) on the former USB bench. That run used the development bootloader and an older development build, the PR #22 kernel at `a9b18fe`. It did not use the latest signed images, and no signed U-Boot or FIT has run on an Echo ([FIT signatures](fit-signatures.md#6-verified-and-not)).
+  - **R1, remotely reachable.** After `reboot try-a`, an SSH login from another machine created `/run/opendot/reachable`. The supervisor logged `confirmed at 26 s` and the unit stayed on slot A to 435 s of uptime. This shows that the unit was remotely reachable and the trial was confirmed for that boot. It is not persistent confirmation: the marker is in RAM, Linux cannot commit the slot record, and the next `reboot` booted slot B normally. The commit of slot A was written later by the USB flasher.
+  - **R2 ×3, no confirmation.** After `reboot try-a` with no confirmation (in run 3 only a key the board rejects, refused 6 times), the supervisor logged `trial not confirmed by 300 s, not feeding` each time, and the unit fell back to slot B (`b trial-failed trial=0 fc=0 seq=4`). 3 of 3.
+  - **Network loss.** A simulated outage (the network pointed at a missing SSID for 900 s) left Wi-Fi scanning without recovering. After 3600 s of loss the supervisor made one orderly restart, and SSH worked on the next boot ([record](wifi-recovery.md#netlost-the-watchdogs-last-resort)). A real access-point outage was not tested, and the failure of Wi-Fi to return is unexplained.
+  - Offline: [recovery supervisor tests](wifi-recovery.md#verification).
+- **Missing.** A hardware record of remote confirmation in the shipped image, and of repeated router loss without a restart loop. A persistent confirmation: the current supervisor also needs a commit acknowledgement by the 900-second boot deadline, and the commit transaction was tested only on synthetic NAND with simulated reset state, with no updater installed on the read-only image ([how a boot can fail](recovery-limits.md#how-a-boot-can-fail), points 4 and 5). The reviewed bench trial that [wifi-recovery.md](wifi-recovery.md#verification) describes has no recorded result. None of this ran on `echo1`.
+
+### 2. Real watchdog fallback
+
+- **Evidence.** Physical, historical, on the former USB bench with the development bootloader and the same older development build as item 1, not the latest signed images ([which system was tested](recovery-limits.md#which-system-was-tested)). Those slots had no TECHO5 fallback.
+  - **R2 ×3, unconfirmed trial.** The unit reset at about 320 s of uptime with no `reboot` or `sysrq` line in the pstore console, then came back on slot B as `trial-failed`. 3 of 3.
+  - **R3, supervisor stopped.** After a confirmed trial, `kill -STOP` of the supervisor ended in a reset about 30 s after its last watchdog feed (`NOWAYOUT`), and slot B came back as `trial-failed`.
+  - **H1 ×3, hang before the kernel.** `reboot try-b` onto an image whose kernel spins at its first instruction ended by U-Boot's own 15 s watchdog. The unit reached the USB gadget 37 s after the command each time (reference 11–12 s) and slot A came back as `trial-failed`. 3 of 3. This shows only OpenDot U-Boot's watchdog, not anything that arms a watchdog under the stock loader.
+  - **Bad hash.** A boot image with one flipped byte failed its hash and the other slot loaded ([3.13](mainline-uboot.md#313-phase-5a-design-a-rollback-and-fault-injection-matrix-2026-12-18-p)).
+  - Simulated: [watchdog state during restart](watchdog-restart.md) in isolated guests that are not Echo images.
+- **Missing.** The [remaining hardware gates](watchdog-restart.md#remaining-hardware-gates), including actual shutdown timing on the board. A fallback with the current image and signed slots. The trial gate run was never made on `echo1`. Whether the vendor loader returns to TECHO5 after a failed OpenDot trial is unproven, but that is a question for migration (item 20), not a requirement of this item.
+
+### 3. Read-only inventory of echo1
+
+- **Evidence.** Physical, read-only: an [inventory note](mic.md#what-is-known-and-how) records that echo1 has the same ADC, amplifier and LED SKU as the bench. Its detail lives in the issue #1 note, not in this repository.
+- **Missing.** A complete, current inventory of each unit in scope ([before any migration](recovery-limits.md#before-any-migration)). Recovery limits records that the owner no longer has echo1, so this item cannot be satisfied as written without a decision on its scope.
+
+### 4. Risk-reviewed no-USB rehearsal on the bench
+
+- **Evidence.** None. The rehearsal is [on hold](recovery-limits.md#before-any-migration) while the bench lacks tested recovery.
+- **Missing.** A recorded independent risk review, a tested way back that does not use USB (or a restored and tested USB path), and a full rehearsal record of migration and restoration.
+
+### 5. Owner's written risk acceptance before backup, install or attended boot
+
+- **Evidence.** None recorded. [Recovery limits](recovery-limits.md#before-any-migration) and the [rules for the Echos](../CLAUDE.md#the-echos) require explicit written acceptance of the risk of loss and approval for the specific operation.
+- **Missing.** The owner's written risk acceptance for each target unit, linked here and dated before any backup, install or attended boot. Separately, the approvals the rules require for each actual operation: the owner's approval for that operation, the Echo lock, an independent review, and the risk review and explicit owner approval where the rules call for them.
+
+### 6. FIT required `conf` and private key handling
+
+- **Evidence.** Offline only: the build, signing tool and tests with throwaway keys ([verified, and not](fit-signatures.md#6-verified-and-not)). No Echo has run a signed U-Boot or FIT. The register lists no release key fingerprint ([keys](fit-signatures.md#4-keys)).
+- **Missing.** A signed chain on hardware, including the case where neither slot verifies. A real release key with custody evidence. A reviewed design for loss, compromise and rotation ([deployment is out of scope](fit-signatures.md#5-deployment-is-out-of-scope)).
+
+### 7. Home Assistant OTA: inactive-slot confirmation and rollback
+
+- **Evidence.** Simulated: the controller [requires `--simulation`](ota-home-assistant.md) and cannot install on an Echo. Home Assistant Core drove synthetic NAND in QEMU ([ota-rounds.md](ota-rounds.md#home-assistant-controlling-the-ubi-guest)).
+- **Missing.** An update into the inactive slot of a real unit, confirmed and rolled back from Home Assistant. U-Boot's FIT hash property is merged but not deployed on any device, so no real trial can be confirmed ([limitations](ota-home-assistant.md#remaining-limitations)).
+
+### 8. Safe U-Boot updates
+
+- **Evidence.** Offline: an interruption model that finds counterexamples in both write orders, gated or not ([loader update interruptions](recovery-limits.md#loader-update-interruptions)). Physical, read-only: both loader volumes matched the earlier readback.
+- **Missing.** Resolution of how BL2 chooses between the two loader copies (Q5 in [open questions](mainline-uboot.md#8-open-questions)), a reviewed update design and hardware evidence with recovery. No loader updater is installed, and nothing here authorizes a loader write.
+
+### 9. MAX98396 volume
+
+- **Evidence.** Physical, read-only: the bench reported revision 0x41. Offline and simulated: the [amplifier patch tests](amp-probe.md). Speaker playback is disabled, and the new patches have not run on the Echo ([audio](audio.md)).
+- **Missing.** All [conditions for enabling playback](audio.md#conditions-for-enabling-speaker-playback), including cited speaker data, the measured supply, derived caps, silence on every stop path and independent silencing. Volume limits have no hardware evidence. Session A is "not cleared for hardware".
+
+### 10. AK5704 and TLV320ADC5140
+
+- **Evidence.** Physical: the TLV320ADC5140 probe on the bench. Offline: [capture analysis on synthetic data](mic.md#limits). Channel roles on mainline are assumptions carried over from TECHO5.
+- **Missing.** Real captures checked on each board. No AK5704 unit has been seen ([limits](mic.md#limits)).
+
+### 11. IS31FL3246 and LP5036
+
+- **Evidence.** Physical, read-only: a passive listing on the bench shows the LP5036. Simulated and offline: observer and driver tests ([peripherals](peripherals.md)). The IS31FL3246 side comes from driver source only.
+- **Missing.** [Measurements 1, 5 and 6](peripherals.md#measurements-still-needed): an inventory of each controller on real boards, a physical current ceiling and a tested ring writer. Neither controller has a verified ceiling.
+
+### 12. Buttons, light sensor and thermal
+
+- **Evidence.** Physical, partial: [two Mute presses](peripherals.md#two-physical-mute-presses), and one temporary read of CPU temperature and both light channels ([bench readings](home-assistant.md#live-readings-on-the-former-usb-bench)).
+- **Missing.** Other buttons and repeat behaviour, mute polarity proved by silent microphones, the cause of the mute light, light readings against a reference meter in several conditions, and thermal behaviour under load ([measurements still needed](peripherals.md#measurements-still-needed)).
+
+### 13. ESPHome native API
+
+- **Evidence.** Simulated and offline: containerized Core and QEMU runs ([verification](home-assistant.md#verification)). Physical, temporary: a RAM-run agent on the bench was accepted by an isolated Core ([readings](home-assistant.md#live-readings-on-the-former-usb-bench)).
+- **Missing.** The installed service on a unit with a provisioned key, discovered in the owner's Home Assistant, and its reconnect after a restart and a network change ([checking against Home Assistant](home-assistant.md#checking-against-home-assistant), marked "not done yet").
+
+### 14. On-device wake word, Assist, TTS and media
+
+- **Evidence.** Simulated: generated frames, a software output and virtual loopback ([voice satellite](voice-satellite.md#limits), [voice input](voice-input.md), [player loop](player-loop.md), [announcements](announcements.md)). No test opens an Echo microphone or speaker. The ALSA 4 of 10 result above applies.
+- **Missing.** Live microphone, wake, Assist round trip, spoken answer and media on a device with acoustic evidence, and a cause or fix for the intermittent `Xrun`. The microphone input refuses startup pending mute evidence.
+
+### 15. LEDs, mute, volume and reconnect
+
+- **Evidence.** Simulated: [simulated peripherals and output](voice-peripherals.md). Physical: only the two Mute presses above.
+- **Missing.** Everything in [what real wiring still needs](voice-peripherals.md#what-real-wiring-still-needs), and reconnect on the device.
+
+### 16. 20 consecutive cold boots
+
+- **Evidence.** Physical, historical: five cold power cycles in one development run ([3.13](mainline-uboot.md#313-phase-5a-design-a-rollback-and-fault-injection-matrix-2026-12-18-p)). The [phase gates](mainline-uboot.md#72-phase-gates) list 20 as open.
+- **Missing.** A record of 20 consecutive cold boots.
+
+### 17. 200 interrupted commits with no unbootable result
+
+- **Evidence.** Physical: none. Simulated cuts [count toward none of the 200](bootctl.md#simulation-is-not-a-power-cut-test), including the [resets during signed commits](ota-rounds.md#resets-during-signed-commits).
+- **Missing.** 200 physical power cuts during commit with zero unbootable outcomes. On hold without recovery.
+
+### 18. 50 alternating updates with Home Assistant rollback
+
+- **Evidence.** Simulated: 50 installs and 25 rollbacks on each simulated path ([fifty uploads](ota-rounds.md#fifty-changing-uploads-from-home-assistant)). These [do not count toward the hardware tests](ota-home-assistant.md#results).
+- **Missing.** 50 alternating updates with rollback from Home Assistant on hardware.
+
+### 19. Weekly read-disturb scrub
+
+- **Evidence.** Simulated: the [ARM64 lab](weekly-boot-reads.md) on synthetic NAND. The shipped read-only image cannot relocate weak blocks, and no service is enabled on an Echo. Physical, passive: [sysfs storage counters](recovery-limits.md#current-bench-access) only.
+- **Missing.** The service on a unit, a trustworthy time source across boots, and evidence that the scan relocates weak blocks on real NAND.
+
+### 20. Migration of two TECHO5 units
+
+- **Evidence.** None. The [stock-loader proposal](buildroot.md#proposed-stock-loader-trial-on-the-no-usb-unit) is unverified on a no-USB unit.
+- **Missing.** Per-unit backups and inventory (item 3), a rehearsal (item 4), written acceptance (item 5), two migrations with a verified way back to TECHO5, and the hardware gates above.
+
+### 21. Install guide, README and applicable upstream work
+
+- **Evidence.** The [README](../README.md) states that no supported installation is available, and no install guide exists. [Upstream register](upstream.md): its "Sent upstream" column marks several entries as not sent and needing the owner.
+- **Missing.** An install guide and README that match the evidence above, and the owner's decision on each applicable upstream change.
