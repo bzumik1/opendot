@@ -123,6 +123,41 @@ run fail mixed 0 "LAB health ok trials=10\n$ok$pass" health,rounds
 run fail wrongroot 0 "$pass" health
 run fail commitmixed 0 "LAB commitreset ok resets=16\n$ok$pass" commitreset,rounds
 run fail commitempty 0 "LAB commitreset ok resets=16\n$pass" commitreset
+installreset=
+n=0
+for target in a b; do
+    active=a
+    [ "$target" = a ] && active=b
+    for stage in disable1 disable2 system fit mark1 mark2; do
+        installmiss=$installreset
+        n=$((n + 1))
+        retry=yes
+        [ "$stage" = mark2 ] && retry=no
+        installreset="${installreset}LAB installreset cut=$n target=$target stage=$stage\n"
+        installreset="${installreset}LAB installreset recovered=$n target=$target stage=$stage active=$active stale=refused retry=$retry\n"
+    done
+done
+installok='LAB installreset ok resets=12 stale=12 retries=10\n'
+installend="LAB physical power cuts: 0\n${pass}reboot: Power down\n"
+run pass installreset 0 "$installreset$installok$installend" installreset
+grep -qx 'LAB installreset ok resets=12 stale=12 retries=10' "$dir/installreset.log"
+run fail installmixed 0 "$installreset$installok$ok$installend" installreset,rounds
+run fail installempty 0 "$installok$installend" installreset
+run fail installmissing 0 "$installmiss$installok$installend" installreset
+run fail installduplicate 0 "$installreset$installreset$installok$installend" installreset
+wrong=$(printf '%s' "$installreset" | sed 's/active=b/active=a/')
+run fail installwrongactive 0 "$wrong$installok$installend" installreset
+wrong=$(printf '%s' "$installreset" | sed 's/stale=refused/stale=accepted/')
+run fail installwrongstale 0 "$wrong$installok$installend" installreset
+wrong=$(printf '%s' "$installreset" | sed 's/retry=no/retry=yes/')
+run fail installwrongretry 0 "$wrong$installok$installend" installreset
+wrong=$(printf '%s' "$installreset" | sed 's/stage=system/stage=fit/')
+run fail installwrongstage 0 "$wrong$installok$installend" installreset
+run fail installearlypass 0 "$installreset$pass$installok$installend" installreset
+run fail installnoend 0 "$installreset$installok$pass" installreset
+run fail installnoshutdown 0 "$installreset${installok}LAB physical power cuts: 0\n$pass" installreset
+run fail installwrongcuts 0 "$installreset${installok}LAB physical power cuts: 12\n${pass}reboot: Power down\n" installreset
+run fail installwarning 0 "$installreset${installok}WARNING: unexpected event\n$installend" installreset
 run fail writemixed 0 "LAB weeklywrite ok resets=24\n$ok$pass" weeklywrite,rounds
 run fail writeempty 0 "LAB weeklywrite ok resets=24\n$pass" weeklywrite
 run fail resetmixed 0 "LAB weeklyreset ok resets=4\n$ok$pass" weeklyreset,rounds

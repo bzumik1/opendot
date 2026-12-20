@@ -22,6 +22,8 @@ groups=${1:+lab.groups=$1}
 case ",${1-}," in
 ,commitreset,) ;;
 *,commitreset,*) echo "run commitreset separately" >&2; exit 2 ;;
+,installreset,) ;;
+*,installreset,*) echo "run installreset separately" >&2; exit 2 ;;
 ,weeklyreset,|,weeklywrite,) LAB_LOGLEVEL=7 ;;
 *,weeklywrite,*) echo "run weeklywrite separately" >&2; exit 2 ;;
 *,weeklyreset,*) echo "run weeklyreset separately" >&2; exit 2 ;;
@@ -55,6 +57,9 @@ if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
 fi
 if [ "${1-}" = commitreset ]; then
     sh "$(dirname "$0")/check-commit-reset.sh" "$log"
+fi
+if [ "${1-}" = installreset ]; then
+    sh "$(dirname "$0")/check-install-reset.sh" "$log"
 fi
 if [ "${1-}" = weeklywrite ]; then
     sh "$(dirname "$0")/check-weekly-write.sh" "$log"

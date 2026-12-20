@@ -93,6 +93,8 @@ With the pair guest and the two release fixtures built, run the group on its own
 LAB_LOG=install-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh installreset
 ```
 
+The runner checks each cut and recovery in order, followed by the totals, zero physical power cuts, the guest pass marker and kernel power-down. To check a saved serial log independently, run `sh bootctl-ubi/lab/check-install-reset.sh out/ubi-lab-net/install-reset.log`.
+
 The guest runs `opendot-ubi-install --receive` as a child with pipes. The controller stream sends the new release while the old release is active. The inactive slot initially holds a third, synthetic pair. The NAND driver calls `emergency_restart()` during a selected page program. QEMU boots the lab kernel again with the synthetic flash and a small test progress record preserved in reserved memory. Each case starts with a fresh layout. Both slots take each role.
 
 | Interrupted write | Expected target after UBI reattach | Action after recovery |
