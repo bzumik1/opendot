@@ -410,6 +410,17 @@ The Rust tests repeat the interruptions with small files and add a client that s
 
 The Rust tests of the simulator (`ota-sim/tests/control/`, 39 tests, 4 minutes) go through the same controller and device processes without Home Assistant. `unclear.rs` cuts the power at nine points of the commit, with a restart of the controller each time, and adds failed, damaged and unreadable copies in the commit, the repair, U-Boot's reading, the statement and around the transfer. It also cuts the power at nine points each of `begin_update` and `mark_installed`, restarts controller and device, and checks that the copies agree, that neither slot changed, that nothing was sent or tried, and that a new request succeeds. `health.rs` changes each input of the supervisor and checks both sides of its limits: a consent at 840 s commits, at 841 s it is refused. `settle.rs` loses requests and answers of both messages, lets unclear commits be repaired and settled in the same boot, cuts the power before the supervisor was told, and checks that two devices use two sockets. They also repeat the interruptions with small files and add a client that sends wrong data itself: changed, short, long, swapped, of another approved build, or of a build that is not approved. Two deliberate defects, sending again after a restart and recording without the readback, each made a test fail.
 
+A later full run (`all`) on 20 December 2026 used `tools/ha-ota-check.py` and `tools/ha-ota-check.sh` at `f2e31cb` (the files matched that commit) with the pinned Core image, simulated devices over files and no network besides loopback. By its run markers it took 9 min 16 s, exited with status 0 and logged no failure. In this version `all` runs `boot` and `fallback` as two separate processes before the main scenario, and the restart of Home Assistant in the main scenario starts a further process. Each process counts its own checks:
+
+| Process | Checks |
+| --- | --- |
+| `boot` | 66 |
+| `fallback` | 56 |
+| Main scenario | 321 |
+| After the restart of Home Assistant | 20 |
+
+The 20 checks after the restart include 50 updates and 25 rollbacks called in Home Assistant, which gave 75 trials, all committed, with the slots alternating. They are not part of the 321. This run is separate from the run on 2026-12-19, whose counts (317 before the restart and 19 after it) came from an earlier commit and stay as recorded. It is not a `real` run and moves only small synthetic files, so it is not a hardware test of #21.
+
 The 50 rounds move small files between simulated slots, and `real` moves real ones between regular files. They say nothing about NAND, U-Boot, Wi-Fi or power cuts, and **do not count towards the hardware tests of #21**.
 
 Home Assistant takes back a new HTTP configuration and restarts after 5 minutes unless an administrator confirms it. The script confirms its own (`http/config/promote`), because a run now takes longer than that.
