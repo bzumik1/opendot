@@ -40,8 +40,6 @@ HOME_SECONDS = 900
 ANSWER_SECONDS = 25
 STATUS_SECONDS = 2
 STATUS_PERIOD = 0.5
-CONTROL_LIMIT = 1024
-CONTROL_COMMANDS = ("statement", "try", "confirm", "reboot", "try-retained", "retained")
 TEST_CONTROLLER_KEY = b"c0" * 32 + b"\n"
 REGISTRY_HEADER = "opendot-ota-registry 2"
 DEVICE_KEY = re.compile(r"[0-9a-f]{64}")
@@ -131,7 +129,7 @@ class Guest:
                 self.ended = True
 
     def lab(self, line):
-        check(not line.startswith(("io ", "client ")), "the serial console echoed a test frame")
+        check(not line.startswith(("io ", "client ", "control-key ")), "the serial console echoed a test frame")
         print(line, flush=True)
         check("panic" not in line.lower() and "FAIL" not in line, f"the guest reported: {line}")
         self.reports.append(line)
@@ -237,10 +235,15 @@ def kill_controller(process):
     check(process.wait(10) == -signal.SIGKILL, "the controller was not killed")
 
 
-def relay(guest, connection, deadline, crash=None):
+def relay(guest, connection, deadline, crash=None, on_switch=None):
     ended = False
     while True:
         fields = guest.odssh(deadline)
+        if len(fields) == 2 and fields[0] == "switch":
+            check(on_switch is not None, "unexpected switch during upload")
+            on_switch(fields[1])
+            on_switch = None
+            continue
         if fields == ["held"]:
             check(crash is not None, "unexpected withheld receipt")
             kill_controller(crash)
@@ -384,39 +387,48 @@ def initial_ready(socket_path):
     return devices[0].get("reachable") is True and isinstance(running, dict) and running.get("version") == "1.0"
 
 
+def check_pin_change(control_socket, control_dir, duplicate, commands, ssh):
+    limit = time.monotonic() + 3
+    while not initial_ready(control_socket):
+        check(time.monotonic() < limit, "first signed observation was not accepted")
+        time.sleep(0.01)
+    pin = control_dir / "known_hosts"
+    original_pin = pin.read_bytes()
+    pin.write_bytes((duplicate / "known_hosts").read_bytes())
+    try:
+        limit = time.monotonic() + 5
+        while True:
+            status = api(control_socket, "status")
+            check(status and status["ok"], "controller status unavailable during pin test")
+            if not status["devices"][0]["reachable"]:
+                break
+            check(time.monotonic() < limit, "changed control pin did not stop observation")
+            ready, _, _ = select.select([commands, ssh], [], [], 0.05)
+            check(not ready, "a changed control pin allowed a connection")
+    finally:
+        pin.write_bytes(original_pin)
+
+
 def control(guest, connection, process, switches):
+    killed = False
+
+    def before_reply(command):
+        nonlocal killed
+        expected = ("try", "confirm", "try-retained", "confirm")
+        check(len(switches) < len(expected) and command == expected[len(switches)],
+              "repeated or out-of-order trial or confirmation")
+        switches.append(command)
+        if len(switches) in (1, 4):
+            kill_controller(process)
+            killed = True
+            print(f"ok: killed controller before delivering the {command} reply", flush=True)
+        guest.send("killed\n" if killed else "release\n")
+
     with connection:
         connection.settimeout(WRITE_SECONDS)
-        request = b""
-        while True:
-            chunk = connection.recv(CONTROL_LIMIT + 1 - len(request))
-            if not chunk:
-                break
-            request += chunk
-            check(len(request) <= CONTROL_LIMIT, "the controller sent a request that is too long")
-        check(request.endswith(b"\n") and request.count(b"\n") == 1 and request.isascii(),
-              "the controller sent a malformed request")
-        check(request[:-1].decode("ascii").split(" ")[0] in CONTROL_COMMANDS,
-              "the controller sent a request that this lab does not relay")
-        guest.send(f"control {request.hex()}\n")
-        fields = guest.odssh(time.monotonic() + ANSWER_SECONDS)
-        check(len(fields) == 2 and fields[0] == "answer", "the guest did not send an answer")
-        check(len(fields[1]) <= 2 * CONTROL_LIMIT and HEX.fullmatch(fields[1]) is not None,
-              "the guest sent a malformed answer")
-        answer = bytes.fromhex(fields[1])
-        check(answer.endswith(b"\n") and answer.count(b"\n") == 1, "the guest sent a malformed answer")
-        command = request.split(b" ", 1)[0].decode("ascii")
-        if answer == b"ok \n" and command in ("try", "try-retained", "confirm"):
-            expected = ("try", "confirm", "try-retained", "confirm")
-            check(len(switches) < len(expected) and command == expected[len(switches)],
-                  "repeated or out-of-order trial or confirmation")
-            switches.append(command)
-            if len(switches) in (1, 4):
-                kill_controller(process)
-                print(f"ok: killed controller before delivering the {command} reply", flush=True)
-                return True
-        connection.sendall(answer)
-        return False
+        guest.send("control\n")
+        relay(guest, connection, time.monotonic() + ANSWER_SECONDS, on_switch=before_reply)
+    return killed
 
 
 def accept_local(listener):
@@ -440,10 +452,13 @@ def core(guest, controller, root, private, state, package):
     prepare_state(controller, state, device, approved, package, device_socket)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("SSH_")}
     repo = Path(__file__).resolve().parents[2]
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix, socket.socket() as ssh:
-        unix.bind(str(device_socket))
-        unix.listen(4)
-        unix.setblocking(False)
+    with socket.socket() as commands, socket.socket() as ssh:
+        commands.bind(("127.0.0.1", 0))
+        commands.listen(2)
+        commands.setblocking(False)
+        command_port = str(commands.getsockname()[1])
+        control_dir = root / "control-key"
+        control_args = ["--lab-control-ssh", control_dir, command_port]
         ssh.bind(("127.0.0.1", 0))
         ssh.listen(2)
         ssh.setblocking(False)
@@ -466,11 +481,25 @@ def core(guest, controller, root, private, state, package):
         registry.write_bytes(original + f"device two {approver} simulation:{root}/two.sock 1.1 1.0,1.1\n".encode())
         refused(["--simulation", *lab], b"one simulated device")
         registry.write_bytes(original)
-        print("ok: seven invalid lab configurations refused", flush=True)
+        refused(["--simulation", *control_args], b"requires lab install")
+        refused(["--simulation", *lab, *control_args, *control_args], b"usage:")
+        refused(["--simulation", *lab, *control_args[:-1], str(port)], b"separate identity")
+        refused(["--simulation", *lab, "--lab-control-ssh", private, command_port], b"separate identity")
+        refused(["--simulation", *lab, *control_args[:-1], "0"], b"usage:")
+        duplicate = root / "duplicate"
+        duplicate.mkdir(mode=0o700)
+        private_file(duplicate / "identity", (private / "identity").read_bytes())
+        private_file(duplicate / "known_hosts", (private / "known_hosts").read_bytes())
+        refused(["--simulation", *lab, "--lab-control-ssh", duplicate, command_port], b"separate identity")
+        (duplicate / "identity").write_bytes((control_dir / "identity").read_bytes())
+        other = (root / "client.pub").read_text().split()[1]
+        (duplicate / "known_hosts").write_text(f"opendot ssh-ed25519 {other}\n")
+        refused(["--simulation", *lab, "--lab-control-ssh", duplicate, command_port], b"same host pin")
+        print("ok: fourteen invalid lab configurations refused", flush=True)
 
         def start():
             return subprocess.Popen(
-                base + ["--simulation", "--idle-ms", "500", "--step-ms", "100", "--link-timeout-ms", "30000", *lab],
+                base + ["--simulation", "--idle-ms", "500", "--step-ms", "100", "--link-timeout-ms", "30000", *lab, *control_args],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=environment, cwd=root,
             )
 
@@ -482,6 +511,8 @@ def core(guest, controller, root, private, state, package):
         home = None
         try:
             switches = []
+            command_sessions = 0
+            startup_deadline = time.monotonic() + REQUEST_SECONDS
             submitted = False
             requests = []
             checked = 0.0
@@ -490,10 +521,13 @@ def core(guest, controller, root, private, state, package):
                 check(process.poll() is None, f"the controller exited with status {process.returncode}")
                 now = time.monotonic()
                 check(now < guest.deadline, "the Core exercise did not finish in time")
+                if not submitted:
+                    check(now < startup_deadline, "initial signed observation over SSH was unavailable")
                 if home is None and now - checked >= STATUS_PERIOD:
                     checked = now
                     if initial_ready(control_socket):
                         if not submitted:
+                            print("ok: signed observation recovered after restoring the control host pin", flush=True)
                             check(api(control_socket, upload) == {"ok": True}, "initial upload was refused")
                             submitted = True
                             continue
@@ -523,11 +557,15 @@ def core(guest, controller, root, private, state, package):
                         break
                     check(now < home_deadline, "the Home Assistant check did not finish in time")
                 guest.drain()
-                ready, _, _ = select.select([unix, ssh, guest.output], [], [], 0.1)
-                if unix in ready:
-                    connection = accept_local(unix)
-                    if connection is not None and control(guest, connection, process, switches):
-                        process = start()
+                ready, _, _ = select.select([commands, ssh, guest.output], [], [], 0.1)
+                if commands in ready:
+                    connection = accept_local(commands)
+                    if connection is not None:
+                        command_sessions += 1
+                        if control(guest, connection, process, switches):
+                            process = start()
+                        if command_sessions == 1:
+                            check_pin_change(control_socket, control_dir, duplicate, commands, ssh)
                 if ssh in ready:
                     connection = accept_local(ssh)
                     if connection is not None:
@@ -549,6 +587,7 @@ def core(guest, controller, root, private, state, package):
                             process = start()
                         print(f"ok: SSH transfer {mode}", flush=True)
             check(len(switches) == 4, "missing trial or confirmation")
+            print(f"ok: {command_sessions} SSH control sessions, switches={switches}", flush=True)
             check(len(requests) == 3, "missing SSH transfer")
             done = {"ok": True, "state": "done", "error": None}
             for identifier, expected in zip(requests, (lost, lost, done), strict=True):
@@ -572,10 +611,14 @@ def exercise(controller, name, root, with_core):
     builds = state / "builds" if with_core else root / "builds"
     for directory in (private, state, builds) if with_core else (private, builds):
         directory.mkdir(mode=0o700)
-    run(keygen, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", root / "client")
-    private_file(private / "identity", (root / "client").read_bytes())
-    kind, client = (root / "client.pub").read_text().split()[:2]
-    check(kind == "ssh-ed25519", "the client key is not ed25519")
+    def identity(name, directory):
+        run(keygen, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", root / name)
+        private_file(directory / "identity", (root / name).read_bytes())
+        kind, public = (root / f"{name}.pub").read_text().split()[:2]
+        check(kind == "ssh-ed25519", "the client key is not ed25519")
+        return public
+
+    client = identity("client", private)
     private_file(builds / f"{sha256(SYSTEM)}.sqfs", SYSTEM)
     private_file(builds / f"{sha256(FIT)}.itb", FIT)
     package = f"{len(FIT)} {sha256(FIT)} {len(SYSTEM)} {sha256(SYSTEM)}"
@@ -585,6 +628,12 @@ def exercise(controller, name, root, with_core):
         private_file(private / "known_hosts", f"opendot ssh-ed25519 {host_key(guest)}\n".encode())
         guest.send(f"client {client}\n")
         if with_core:
+            control_dir = root / "control-key"
+            control_dir.mkdir(mode=0o700)
+            control_key = identity("command", control_dir)
+            private_file(control_dir / "known_hosts", (private / "known_hosts").read_bytes())
+            check(client != control_key, "duplicate control key")
+            guest.send(f"control-key {control_key}\n")
             core(guest, controller, root, private, state, package)
             return
         for index, (mode, slot) in enumerate(PLAN):

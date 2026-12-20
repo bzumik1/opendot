@@ -127,7 +127,7 @@ The installation uses real SSH and Linux UBI. Trial and rollback use the in-gues
 
 ### Home Assistant recovery over SSH in the lab
 
-Use the same guest and controller as above. The additional run uses the pinned Home Assistant Core container with networking disabled. Core sees a read-only mount of a dedicated directory containing only the Unix socket. Mounting the directory lets Core reconnect when a restarted controller replaces the socket. The SSH key directory stays outside this mount.
+Use the same guest and controller as above. The additional run uses the pinned Home Assistant Core container with networking disabled. Core sees a read-only mount of a dedicated directory containing only the Unix socket. Mounting the directory lets Core reconnect when a restarted controller replaces the socket. Both SSH key directories stay outside this mount.
 
 ```sh
 docker pull "$(sh tools/ha-ota-check.sh --print-image)"
@@ -136,6 +136,12 @@ sh bootctl-ubi/lab/run-ssh-install.sh target/release/opendot-ota-controller --co
 
 The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE`. This mode supports exactly one simulated device. The controller checks that the signed list has the pinned sequence and covers both the running identity and the requested package. It measures the files before recording departure in the job journal. The receiver independently checks its local approval and running identity.
 
+The Core runner also supplies `--lab-control-ssh PRIVATE_DIR PORT`. This option requires the SSH installer and connects only to root on loopback. The runner generates a second client key for control and pins the same guest host key in both directories. Startup rejects the same port, directory, byte-identical identity files or different host pins. The registry still labels the device simulated. There is no listener at its simulation socket and the controller cannot fall back to it.
+
+Each control request gets a fresh SSH session with the fixed command `/usr/bin/opendot-lab-control --stdio`. The client sends one line followed by EOF and requires a single bounded reply with the expected format, EOF and successful SSH exit within the link timeout. The controller checks signed statements against the device key and its fresh nonce as before. The guest admits only the control key during a control session and restores the installer key afterwards. A temporary forced command checks the requested command and passes the line to the simulator inside the VM. The console carries encrypted SSH traffic and test synchronization messages, including the point at which to kill the controller. No control program is installed in either Echo image.
+
+After the first signed observation the runner temporarily replaces the control host pin. The controller must mark the device unreachable without opening another connection and recover after the runner restores the original file.
+
 The test starts on A at version 1.0 and record sequence 2. It exercises two transfer failures and two further controller crashes during the same Core session.
 
 1. Before starting Core, the runner requests 1.1. A temporary forced command forwards the receiver’s readiness line and holds its final receipt inside the guest. The guest verifies the exact receipt and both records at sequence 4 with B bootable and A still active. The runner kills the controller with SIGKILL before the receipt reaches it. The guest restores the original forced command, reattaches UBI and checks both images. The restarted controller must report `transfer_unknown` even when the runner repeats the same request ID. It must leave the transfer and trial stopped. Core must show the failed install and keep offering 1.1.
@@ -143,7 +149,7 @@ The test starts on A at version 1.0 and record sequence 2. It exercises two tran
 
 During the successful retry the runner kills the controller after the simulator starts the trial on B and before it returns the reply to the controller. During rollback the runner kills the controller again after the simulator accepts the confirmation on A and before the reply reaches the controller. Both Home Assistant calls must finish successfully without restarting Core. The runner requires exactly one accepted trial and confirmation per switch and rejects additional uploads.
 
-Only the upload uses SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
+Both uploads and control requests use SSH. The guest runs the simulator for observations, trial selection, restarts and confirmation. It supplies matching synthetic chosen properties, stage-1 identity and boot ID to the receiver in the disposable VM. The simulator closes its UBI writer during each transfer. The controller reports simulated evidence throughout. This exercises an interrupted connection on synthetic NAND without booting the uploaded kernel or cutting power.
 
 ## Final check before setting trial state
 

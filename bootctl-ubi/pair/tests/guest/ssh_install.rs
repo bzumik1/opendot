@@ -32,7 +32,7 @@ fn line() -> String {
     line
 }
 
-fn setup() {
+fn setup(control: bool) {
     for args in [&["stty", "-echo"][..], &["ifconfig", "lo", "up"]] {
         assert!(
             Command::new("/bin/busybox")
@@ -51,13 +51,21 @@ fn setup() {
     let mut fields = public.split_whitespace();
     assert_eq!(fields.next(), Some("ssh-ed25519"));
     println!("ODSSH host {}", fields.next().unwrap());
+    let valid = |blob: &str| {
+        blob.len() == 68
+            && blob
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+    };
     let client = line();
     let blob = client.strip_prefix("client ").unwrap();
-    assert_eq!(blob.len(), 68);
-    assert!(
-        blob.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
-    );
+    assert!(valid(blob));
+    let control_blob = control.then(|| {
+        let line = line();
+        let blob = line.strip_prefix("control-key ").unwrap().to_owned();
+        assert!(valid(&blob));
+        blob
+    });
     let mut keys = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -69,10 +77,39 @@ fn setup() {
         "restrict,command=\"/usr/bin/opendot-ubi-install --receive\" ssh-ed25519 {blob}"
     )
     .unwrap();
+    if let Some(blob) = control_blob {
+        fs::write(
+            "/run/control-auth",
+            format!("restrict,command=\"/bin/sh /run/control\" ssh-ed25519 {blob}\n"),
+        )
+        .unwrap();
+        fs::write(
+            "/run/control",
+            r#"set -eu
+test "$SSH_ORIGINAL_COMMAND" = "/usr/bin/opendot-lab-control --stdio"
+/bin/busybox head -c 1025 >/run/request
+: >/run/control-ready
+n=0
+while [ ! -f /run/control-answer ]; do
+    n=$((n + 1))
+    [ "$n" -le 400 ] || exit 1
+    /bin/busybox sleep 0.05
+done
+/bin/busybox cat /run/control-answer
+"#,
+        )
+        .unwrap();
+    }
 }
 
-fn relay(cut: bool, held: Option<&str>) {
+type Control<'a> = dyn FnMut(&[u8]) -> Option<Vec<u8>> + 'a;
+
+fn relay(cut: bool, held: Option<&str>, mut control: Option<&mut Control<'_>>) {
     let original = fs::read_to_string(AUTH).unwrap();
+    if control.is_some() {
+        assert!(!cut && held.is_none());
+        fs::write(AUTH, fs::read("/run/control-auth").unwrap()).unwrap();
+    }
     if held.is_some() {
         fs::write(
             "/run/hold",
@@ -135,6 +172,16 @@ fn relay(cut: bool, held: Option<&str>) {
             fs::write("/run/release", []).unwrap();
             break;
         }
+        if let Some(handle) = &mut control
+            && std::path::Path::new("/run/control-ready").exists()
+        {
+            fs::remove_file("/run/control-ready").unwrap();
+            let request = fs::read("/run/request").unwrap();
+            assert!(request.len() <= 1024 && request.is_ascii());
+            let answer = handle(&request).unwrap_or_default();
+            fs::write("/run/control-pending", answer).unwrap();
+            fs::rename("/run/control-pending", "/run/control-answer").unwrap();
+        }
         match local.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => println!("ODSSH io {}", hex(&buf[..n])),
@@ -184,13 +231,19 @@ fn relay(cut: bool, held: Option<&str>) {
         panic!("Dropbear did not authenticate the test client");
     }
     if held.is_some() {
-        fs::write(AUTH, original).unwrap();
+        fs::write(AUTH, &original).unwrap();
         for path in ["/run/hold", "/run/held", "/run/receipt", "/run/release"] {
             fs::remove_file(path).unwrap();
         }
     }
     if cut {
         assert!(count >= 96 * 1024);
+    }
+    if control.is_some() {
+        fs::write(AUTH, original).unwrap();
+        for path in ["/run/request", "/run/control-answer"] {
+            fs::remove_file(path).unwrap();
+        }
     }
     nand::settle();
 }
@@ -303,7 +356,7 @@ fn check(target: Slot) {
             hex(running.boot_id()),
             hex(&list)
         );
-        relay(mode == "cut", None);
+        relay(mode == "cut", None, None);
     };
     let before = lab::records()[0].seq;
     transfer("cut", before);
@@ -354,7 +407,7 @@ fn check(target: Slot) {
 }
 
 pub fn run() -> String {
-    setup();
+    setup(false);
     install::with_identity(check);
     cleanup();
     "installs=2 interrupted=2 eof_timeouts=2 busy=2 replays=2 replay_writes=0 confirmations=2 rollbacks=2"
@@ -399,7 +452,7 @@ fn publish(simulated: &bootctl::RunningSystem) {
 }
 
 pub fn core() -> String {
-    setup();
+    setup(true);
     let chosen = c"/sys/firmware/devicetree/base/chosen";
     crate::mount(c"tmpfs", chosen);
     fs::create_dir_all("/etc/opendot").unwrap();
@@ -438,7 +491,11 @@ pub fn core() -> String {
             dev = dev.while_closed(|| {
                 nand::settle();
                 nand::ctl("logreset");
-                relay(mode == "cut", (mode == "lost").then_some(receipt.as_str()));
+                relay(
+                    mode == "cut",
+                    (mode == "lost").then_some(receipt.as_str()),
+                    None,
+                );
                 if mode == "cut" {
                     lab::outage();
                     let partial = install::unmarked(&rig, &new, "HA interrupted");
@@ -457,46 +514,50 @@ pub fn core() -> String {
             transfers += 1;
             continue;
         }
-        let data = input.strip_prefix("control ").unwrap();
-        assert!(data.len().is_multiple_of(2));
-        let request: Vec<_> = data
-            .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| unhex::<1>(std::str::from_utf8(p).unwrap()).unwrap()[0])
-            .collect();
-        let cmd = std::str::from_utf8(&request)
-            .unwrap()
-            .strip_suffix('\n')
-            .unwrap();
-        assert!(!cmd.contains('\n'));
-        let kind = cmd.split(' ').next().unwrap();
-        assert!(matches!(
-            kind,
-            "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
-        ));
-        if transfers < 3 {
-            assert_eq!(kind, "statement");
-        }
-        let reply = crate::server::control(&mut dev, &listener, &rig.dir, &request);
-        if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
-            steps.push(kind.to_owned());
-            if kind == "confirm" {
-                let current = dev.running().unwrap();
-                let (slot, package) = if steps.len() == 2 {
-                    (Slot::B, new)
-                } else {
-                    (Slot::A, active)
-                };
-                assert_eq!(current.boot().slot, slot);
-                assert_eq!(current.build(), &package.identity);
+        assert_eq!(input, "control");
+        let mut handle = |request: &[u8]| {
+            let cmd = std::str::from_utf8(request)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            assert!(!cmd.contains('\n'));
+            let kind = cmd.split(' ').next().unwrap();
+            assert!(matches!(
+                kind,
+                "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
+            ));
+            if transfers < 3 {
+                assert_eq!(kind, "statement");
             }
-        }
-        println!("ODSSH answer {}", hex(&reply));
+            let reply = crate::server::control(&mut dev, &listener, &rig.dir, request);
+            if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
+                steps.push(kind.to_owned());
+                if kind == "confirm" {
+                    let current = dev.running().unwrap();
+                    let (slot, package) = if steps.len() == 2 {
+                        (Slot::B, new)
+                    } else {
+                        (Slot::A, active)
+                    };
+                    assert_eq!(current.boot().slot, slot);
+                    assert_eq!(current.build(), &package.identity);
+                }
+                println!("ODSSH switch {kind}");
+                match line().as_str() {
+                    "release" => Some(reply),
+                    "killed" => None,
+                    other => panic!("unexpected switch outcome {other:?}"),
+                }
+            } else {
+                Some(reply)
+            }
+        };
+        relay(false, None, Some(&mut handle));
     }
     assert_eq!(transfers, 3);
     assert_eq!(steps, ["try", "confirm", "try-retained", "confirm"]);
+    fs::remove_file("/run/control").unwrap();
+    fs::remove_file("/run/control-auth").unwrap();
     let trials = fs::read_to_string(rig.dir.join("trials")).unwrap();
     assert_eq!(trials.lines().count(), 2);
     assert!(
