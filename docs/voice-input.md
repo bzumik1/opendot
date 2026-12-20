@@ -520,6 +520,22 @@ export OPENDOT_WAKE_WORD_COMMAND=/command.pcm
 
 The test helper is excluded from normal binaries. It provides no evidence about physical microphone wiring, sampling time, mute latency or the hardware's overrun behaviour.
 
+### Repeated runs on the shared diagnostic kernel
+
+On 20 December 2026 the 27-case suite started ten times in the isolated guest on the shared diagnostic kernel with `dummy.numdummies=0`. Four runs passed. Each ran all 27 cases, closed both ALSA substreams after every case, reached the final marker and power down, and had the host checker reject all sixteen altered reports.
+
+Six runs failed. Each stopped at the failing case with an unwrapped capture error: five times `Xrun` and once `Clock(StaleStatus)`.
+
+| Case | Failed runs | Error |
+|---|---:|---|
+| `voice_input::tests::encrypted_ul9_timed_gate` | 1 | `Xrun` |
+| `voice_input::tests::ring_wake::ul9_timed_ring_wake` | 3 | `Xrun` twice, `Clock(StaleStatus)` once |
+| `voice_input::tests::ring_interrupt::ul9_timed_ring_failure` | 2 | `Xrun` |
+
+The earlier diagnostic kernel served as a control in four runs. Two passed all 27 cases. The other two failed with `Xrun` in `encrypted_loop::ul9::six_channel_order` and `voice_input::tests::encrypted_ul9_timed_gate`, the same failure family.
+
+Other QEMU guests were present on the host during most recorded trials. Passes and failures occurred with and without them, and the sample is too small to relate them. The results identify no cause. They do not show that the shared kernel or `dummy.numdummies=0` changed or resolved the intermittent `Xrun`. The earlier single-run results above remain valid records of those runs. A single pass is not evidence of stability on this host. The [mixer check](player-loop.md#shared-diagnostic-kernel) passed once on the same kernel.
+
 ## Limits
 
 - The switch and its latency are simulated. Only the four timed checks use ALSA timestamps at the input. The real latency has to be measured before any hardware source is considered.

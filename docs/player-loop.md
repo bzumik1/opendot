@@ -12,7 +12,7 @@ A failed output tells the HTTP client to abandon the fetch. This signal is disti
 
 ## Running the separate lab
 
-Use a disposable ARM64 QEMU virt guest with a trusted root, stock ALSA configuration, no physical devices, `-nic none`, IPv4 loopback up, Unix sockets, procfs, sysfs and one built-in `snd-aloop` card. The command line must contain exactly one `opendot.player_loop=1`. The lab checks the virtual device tree, the single network interface and [the sound card identity](dl2-loop.md) before opening playback. No command-line option selects a card or server. The marker records explicit opt-in. It cannot authenticate the guest.
+Use a disposable ARM64 QEMU virt guest with a trusted root, stock ALSA configuration, no physical devices, `-nic none`, IPv4 loopback up, Unix sockets, procfs, sysfs and one built-in `snd-aloop` card. The command line must contain exactly one `opendot.player_loop=1`. On a kernel built with `CONFIG_DUMMY=y`, add `dummy.numdummies=0` so that `lo` is the only network interface. The lab checks the virtual device tree, the single network interface and [the sound card identity](dl2-loop.md) before opening playback. No command-line option selects a card or server. The marker records explicit opt-in. It cannot authenticate the guest.
 
 Set `HOST` and `SYSROOT` as in the [raw PCM lab](dl2-loop.md). Use a fresh target directory for each source tree so that an older binary cannot be reused when alternating between revisions.
 
@@ -195,3 +195,9 @@ The `agent_cli_voice_reconnect` case drops the first encrypted connection during
 The API can accept a new subscription while input is still rearming after capture. In an initial run a manual start during that interval was refused. The test synchronizes on the input opening again. These disconnects close TCP sockets on loopback. A Wi-Fi outage without a socket close and recovery after an access point restart need separate checks.
 
 This covers the executable and virtual PCM. Physical mixer routing, amplifier limits and acoustic output still require separate work. The workflow never opens a physical audio device.
+
+## Shared diagnostic kernel
+
+On 20 December 2026 the mixer guest check passed once on the shared diagnostic kernel with `dummy.numdummies=0`. The guest saw the `linux,dummy-virt` machine and the Loopback card. It printed eleven case lines (two accepted, nine refused) and `MIXER-PASS`, and every PCM substream was closed. The output matched the expected record. This is one boot of a virtual mixer and says nothing about the board.
+
+The 27-case agent suite on the same kernel passed four of ten runs. The failures, the control with the earlier kernel and the limits of this sample are in [the voice input record](voice-input.md#repeated-runs-on-the-shared-diagnostic-kernel).
