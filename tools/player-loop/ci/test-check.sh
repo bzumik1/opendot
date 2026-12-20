@@ -11,6 +11,7 @@ for change in \
     '/^ALOOP-CLOSED .*timed_gate$/d' \
     '/^ALOOP-CLOSED .*agent_cli_voice_handoff$/d' \
     '/^ALOOP-CLOSED .*agent_cli_voice_answer$/d' \
+    '/^ALOOP-CLOSED .*agent_cli_voice_reconnect$/d' \
     '/^ALOOP-CLOSED .*timed_mute$/p' \
     's/six_channel_order/other/' \
     '/^ALOOP-PASS$/d' \
@@ -24,4 +25,4 @@ do
         exit 1
     fi
 done
-echo "Rejected twelve altered ALSA reports"
+echo "Rejected thirteen altered ALSA reports"
