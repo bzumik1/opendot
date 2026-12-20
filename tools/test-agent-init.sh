@@ -200,6 +200,26 @@ OPENDOT_SUPERVISE=$WORK/missing service start
 status=$?
 check '[ "$status" -eq 1 ] && grep -q FAIL "$WORK/out"' "start fails when the supervisor cannot run"
 
+mkdir "$WORK/sleepbin"
+printf '#!/bin/sh\necho "$*" >> "$FAKE_DIR/sleeps"\n' > "$WORK/sleepbin/sleep"
+printf '#!/bin/sh\necho "$*" >> "$FAKE_DIR/supervise.calls"\n' > "$WORK/supervise-log"
+chmod 755 "$WORK/sleepbin/sleep" "$WORK/supervise-log"
+: > "$WORK/sleeps"
+: > "$WORK/supervise.calls"
+exec 8> "$WORK/contended.lock"
+check 'flock -n 8' "the harness holds the lock"
+OPENDOT_SUPERVISE=$WORK/supervise-log OPENDOT_LOCKFILE=$WORK/contended.lock PATH=$WORK/sleepbin:$PATH timeout -k 2 20 "$SHELL_UNDER_TEST" "$INIT" stop > "$WORK/out" 2>&1
+status=$?
+exec 8>&-
+check '[ "$status" -lt 124 ]' "stop on a held lock ends in bounded time"
+check '[ "$status" -eq 1 ] && [ "$(cat "$WORK/out")" = "opendot-agent: another start or stop holds $WORK/contended.lock" ]' "stop on a held lock fails with the lock diagnostic ($status)"
+check '[ "$(wc -l < "$WORK/sleeps")" -eq 299 ] && [ "$(sort -u "$WORK/sleeps")" = 0.1 ]' "stop on a held lock waits 299 times 0.1 s"
+check '[ ! -s "$WORK/supervise.calls" ]' "stop on a held lock does not call the supervisor"
+OPENDOT_SUPERVISE=$WORK/supervise-log OPENDOT_LOCKFILE=$WORK/contended.lock "$SHELL_UNDER_TEST" "$INIT" stop > "$WORK/out" 2>&1
+status=$?
+check '[ "$status" -eq 0 ] && [ "$(cat "$WORK/out")" = "Stopping opendot-agent: OK" ]' "stop succeeds once the lock is released"
+check '[ "$(cat "$WORK/supervise.calls")" = stop ]' "the released stop calls the supervisor once"
+
 fresh
 check '[ "$(living)" = 0 ] && [ "$(supervisors)" = 0 ]' "no agent and no supervisor is left"
 
