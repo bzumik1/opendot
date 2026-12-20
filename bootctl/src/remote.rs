@@ -131,8 +131,7 @@ pub fn observe(
 ) -> Result<Seen, Error> {
     let mut channel = Channel::new(socket);
     let seen = channel.query(control, device, Controller::observe)?;
-    channel.send(&[STOP])?;
-    channel.finish()?;
+    channel.stop()?;
     Ok(seen)
 }
 
@@ -143,15 +142,45 @@ pub fn decide(
 ) -> Result<Reply, Error> {
     let mut channel = Channel::new(socket);
     let reply = channel.query(control, device, Controller::receive)?;
-    match &reply {
-        Reply::Confirm(signature) => {
-            channel.send(&[CONFIRM])?;
-            channel.send(signature)?;
-        }
-        _ => channel.send(&[STOP])?,
-    }
-    channel.finish()?;
+    channel.deliver(&reply)?;
     Ok(reply)
+}
+
+pub fn decide_with_reach(
+    socket: TcpStream,
+    control: &mut Controller,
+    device: &DeviceKey,
+    reach: impl FnOnce(&crate::identity::BootId) -> io::Result<()>,
+) -> Result<Reply, Error> {
+    let mut channel = Channel::new(socket);
+    let (reply, boot_id) = channel.query(control, device, Controller::receive_with_boot)?;
+    if matches!(reply, Reply::Confirm(_))
+        && let Err(error) = reach(&boot_id)
+    {
+        channel.stop()?;
+        return Err(error.into());
+    }
+    channel.deliver(&reply)?;
+    Ok(reply)
+}
+
+impl Channel {
+    fn stop(&mut self) -> Result<(), Error> {
+        self.send(&[STOP])?;
+        self.finish()?;
+        Ok(())
+    }
+
+    fn deliver(&mut self, reply: &Reply) -> Result<(), Error> {
+        if let Reply::Confirm(signature) = reply {
+            self.send(&[CONFIRM])?;
+            self.send(signature)?;
+            self.finish()?;
+            Ok(())
+        } else {
+            self.stop()
+        }
+    }
 }
 
 pub fn answer(

@@ -84,7 +84,7 @@ if [ "${1-}" = health ]; then
     transport=pipe
     if [ "${LAB_ROOT:-}" = root-dropbear ]; then transport=dropbear; fi
     for slot in a b; do
-        result="LAB controller reach slot=$slot transport=$transport stale=refused latched=yes missing=refused writes=0"
+        result="LAB controller reach slot=$slot transport=$transport stale=refused signed=yes lost=withheld retry=confirmed latched=yes missing=refused precommit_writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1

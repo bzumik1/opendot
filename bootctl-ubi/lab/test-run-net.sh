@@ -48,7 +48,7 @@ board=
 unconfirmed=
 stalls=
 for slot in a b; do
-    board="${board}LAB controller reach slot=$slot transport=pipe stale=refused latched=yes missing=refused writes=0\n"
+    board="${board}LAB controller reach slot=$slot transport=pipe stale=refused signed=yes lost=withheld retry=confirmed latched=yes missing=refused precommit_writes=0\n"
     board="${board}LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0\n"
     board="${board}LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0\n"
     board="${board}LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0\n"
@@ -141,6 +141,12 @@ wrong=$(printf '%s' "$summary" | sed 's/reach slot=a/reach slot=b/')
 run fail healthduplicatereach 0 "$writers$reads$wrong" health
 wrong=$(printf '%s' "$summary" | sed 's/missing=refused/missing=created/')
 run fail healthrecreated 0 "$writers$reads$wrong" health
+wrong=$(printf '%s' "$summary" | sed 's/lost=withheld/lost=confirmed/')
+run fail healthlostsignature 0 "$writers$reads$wrong" health
+wrong=$(printf '%s' "$summary" | sed 's/retry=confirmed/retry=refused/')
+run fail healthretryrefused 0 "$writers$reads$wrong" health
+wrong=$(printf '%s' "$summary" | sed 's/precommit_writes=0/precommit_writes=1/')
+run fail healthprematurewrite 0 "$writers$reads$wrong" health
 (
     export LAB_ROOT=root-dropbear
     a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes slot_checks=2 streamed=2 wrong_pair=refused writes=0\n'

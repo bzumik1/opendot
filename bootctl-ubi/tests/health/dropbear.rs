@@ -389,62 +389,46 @@ pub(super) fn check(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
     assert_flash_changes(0);
 }
 
-pub(super) fn reach(running: &bootctl::RunningSystem, mut tick: impl FnMut()) {
-    use std::os::unix::fs::MetadataExt;
+pub(super) struct Reach(Running, Files);
 
-    let marker = Path::new("/run/opendot/reachable");
-    for path in [KNOWN, AUTHORIZED, DIR] {
-        assert!(!Path::new(path).exists(), "{path} already exists");
+impl Reach {
+    pub(super) fn start(running: &bootctl::RunningSystem) -> Self {
+        let marker = Path::new("/run/opendot/reachable");
+        for path in [KNOWN, AUTHORIZED, DIR] {
+            assert!(!Path::new(path).exists(), "{path} already exists");
+        }
+        assert!(!marker.exists(), "the marker already exists");
+        let files = Files;
+        fs::DirBuilder::new().mode(0o700).create(DIR).unwrap();
+        let host = generate(HOST);
+        let client = generate(CLIENT);
+        assert!(host != client, "dropbearkey repeated a key");
+        create(KNOWN, &format!("127.0.0.1 ssh-ed25519 {host}\n"));
+        create(
+            AUTHORIZED,
+            &format!("restrict,command=\"/reach --stdio\" ssh-ed25519 {client}\n"),
+        );
+        let server = start();
+
+        let mut other = *running.boot_id();
+        other[0] ^= 1;
+        let stale = exchange(CLIENT, format!("reach {}\n", hex(&other)).as_bytes());
+        assert!(!stale.status.success(), "{}", redacted(&stale.stderr));
+        assert!(stale.stdout.is_empty());
+        assert!(!marker.exists(), "a stale request created the marker");
+
+        Self(server, files)
     }
-    assert!(!marker.exists(), "the marker already exists");
-    let files = Files;
-    fs::DirBuilder::new().mode(0o700).create(DIR).unwrap();
-    let host = generate(HOST);
-    let client = generate(CLIENT);
-    assert!(host != client, "dropbearkey repeated a key");
-    create(KNOWN, &format!("127.0.0.1 ssh-ed25519 {host}\n"));
-    create(
-        AUTHORIZED,
-        &format!("restrict,command=\"/reach --stdio\" ssh-ed25519 {client}\n"),
-    );
-    let server = start();
 
-    let id = hex(running.boot_id());
-    let request = format!("reach {id}\n");
-    let mut other = *running.boot_id();
-    other[0] ^= 1;
-    let stale = exchange(CLIENT, format!("reach {}\n", hex(&other)).as_bytes());
-    assert!(!stale.status.success(), "{}", redacted(&stale.stderr));
-    assert!(stale.stdout.is_empty());
-    assert!(!marker.exists(), "a stale request created the marker");
-
-    tick();
-    let first = exchange(CLIENT, request.as_bytes());
-    assert!(
-        first.status.success() && first.stderr.is_empty(),
-        "{}",
-        redacted(&first.stderr)
-    );
-    assert_eq!(first.stdout, format!("ok {id}\n").as_bytes());
-    let created = marker.symlink_metadata().unwrap();
-    assert!(created.file_type().is_file() && created.len() == 0 && created.nlink() == 1);
-
-    tick();
-    let second = exchange(CLIENT, request.as_bytes());
-    assert!(
-        second.status.success() && second.stderr.is_empty(),
-        "{}",
-        redacted(&second.stderr)
-    );
-    assert_eq!(second.stdout, format!("ok {id}\n").as_bytes());
-    let retried = marker.symlink_metadata().unwrap();
-    assert!(retried.file_type().is_file() && retried.len() == 0 && retried.nlink() == 1);
-    assert_eq!(retried.ino(), created.ino(), "the marker inode changed");
-
-    stop(server);
-    drop(files);
-    for path in [KNOWN, AUTHORIZED, DIR] {
-        assert!(!Path::new(path).exists(), "{path} was left behind");
+    pub(super) fn send(&self, request: &str) -> Output {
+        exchange(CLIENT, request.as_bytes())
     }
-    assert!(marker.is_file(), "the marker was not left intact");
+
+    pub(super) fn finish(self) {
+        stop(self.0);
+        drop(self.1);
+        for path in [KNOWN, AUTHORIZED, DIR] {
+            assert!(!Path::new(path).exists(), "{path} was left behind");
+        }
+    }
 }

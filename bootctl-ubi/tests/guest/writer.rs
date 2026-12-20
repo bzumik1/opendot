@@ -104,9 +104,38 @@ fn interrupted_writer() {
         verified: false,
     };
     let mut link = DeviceLink::default();
+    let remote = if expected == "split" && !crate::ha_bridge() {
+        use std::net::{Ipv4Addr, TcpStream};
+        let port = std::env::var("LAB_TRIAL_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut answer = || {
+            let socket = TcpStream::connect_timeout(
+                &(Ipv4Addr::LOCALHOST, port).into(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            bootctl::remote::answer(
+                socket,
+                &crate::common::device_key(1),
+                &crate::common::controller_key().verifying_key(),
+                &running,
+                &mut store,
+            )
+            .unwrap()
+        };
+        assert!(
+            answer().is_none(),
+            "signature delivered despite lost reach reply"
+        );
+        answer().expect("signed retry")
+    } else {
+        crate::health::remote::confirm(&running, &mut store)
+    };
     let proof = Proof {
         health: link.health(&running).unwrap(),
-        remote: crate::health::remote::confirm(&running, &mut store),
+        remote,
     };
     let outcome = commit_trial(&mut store, &running, &proof, &mut WriterLink(link), 0);
     panic!("the writer was not interrupted: {outcome:?}");

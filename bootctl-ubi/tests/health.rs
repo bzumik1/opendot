@@ -125,7 +125,7 @@ fn finish_with_scrubs(mut store: Volume, scrubs: u64) {
     }
 }
 
-fn interrupt(link: &mut health::Watched) {
+fn interrupt(link: &mut health::Watched, gate: Option<TrialGate<'_>>) {
     use bootctl_ubi::{UbiError, UbiStore};
     use std::os::unix::process::ExitStatusExt;
     use std::time::{Duration, Instant};
@@ -135,7 +135,14 @@ fn interrupt(link: &mut health::Watched) {
     let sent = Path::new(writer::REQUEST_SENT);
     assert!(!sent.exists());
     let mut answered = false;
-    let mut child = std::process::Command::new("/proc/self/exe")
+    let mut cmd = std::process::Command::new("/proc/self/exe");
+    if let Some(gate) = &gate {
+        cmd.env(
+            "LAB_TRIAL_PORT",
+            gate.listener.local_addr().unwrap().port().to_string(),
+        );
+    }
+    let mut child = cmd
         .args([
             "--ignored",
             "--exact",
@@ -144,6 +151,9 @@ fn interrupt(link: &mut health::Watched) {
         ])
         .spawn()
         .unwrap();
+    if let Some(gate) = gate {
+        gate.authorize(link);
+    }
     let deadline = Instant::now() + Duration::from_secs(15);
     while !marker.is_file() {
         assert_eq!(
@@ -853,11 +863,111 @@ fn observation_ecc() {
     finish_with_scrubs(store, scrubs);
 }
 
-fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
-    use bootctl::{DeviceLink, SupervisorReport, identity::hex};
+struct TrialGate<'a> {
+    listener: std::net::TcpListener,
+    running: &'a bootctl::RunningSystem,
+    server: Option<dropbear::Reach>,
+}
+
+fn pipe_reach(request: &str) -> std::process::Output {
     use std::io::Write;
-    use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};
+    let mut child = Command::new("/reach")
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+impl TrialGate<'_> {
+    fn authorize(self, link: &mut health::Watched) {
+        use bootctl::{Controller, Ledger, Reply, SupervisorReport, identity::hex, remote};
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+        let device = common::device_key(1).verifying_key().to_bytes();
+        let mut controller = Controller::new(
+            common::controller_key(),
+            Ledger::open(Path::new("/tmp/board/controller")).unwrap(),
+        );
+        self.listener.set_nonblocking(true).unwrap();
+        let marker = Path::new("/run/opendot/reachable");
+        let before = raw_copies();
+        let mut inode = None;
+        for lost in [true, false] {
+            let mut socket = None;
+            common::board::eventually("writer connects for confirmation", || {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        socket = Some(stream);
+                        true
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                    Err(e) => panic!("accept: {e}"),
+                }
+            });
+            link.round_now().unwrap();
+            let result =
+                remote::decide_with_reach(socket.unwrap(), &mut controller, &device, |id| {
+                    assert_eq!(id, self.running.boot_id());
+                    let id = hex(id);
+                    let request = format!("reach {id}\n");
+                    let output = match &self.server {
+                        Some(server) => server.send(&request),
+                        None => pipe_reach(&request),
+                    };
+                    assert!(
+                        output.status.success() && output.stderr.is_empty(),
+                        "reach failed: {}",
+                        output.status
+                    );
+                    assert_eq!(output.stdout, format!("ok {id}\n").as_bytes());
+                    let meta = marker.symlink_metadata().unwrap();
+                    assert!(meta.is_file() && meta.len() == 0 && meta.nlink() == 1);
+                    assert_eq!(*inode.get_or_insert(meta.ino()), meta.ino());
+                    assert_eq!(raw_copies(), before);
+                    assert_flash_changes(0);
+                    if lost {
+                        return Err(ErrorKind::ConnectionReset.into());
+                    }
+                    Ok(())
+                });
+            if lost {
+                assert!(
+                    matches!(result,Err(remote::Error::Transport(ref e)) if e.kind()==ErrorKind::ConnectionReset),
+                    "{result:?}"
+                );
+                link.round_now().unwrap();
+                common::board::eventually("watchdog sees the remote marker", || {
+                    SupervisorReport::read().is_ok_and(|r| {
+                        r.confirmed().is_some() && r.feed() && r.committed().is_none()
+                    })
+                });
+            } else {
+                assert!(
+                    matches!(result, Ok(Reply::Confirm(_))),
+                    "no confirmation after retry"
+                );
+            }
+        }
+        if let Some(server) = self.server {
+            server.finish();
+        }
+    }
+}
+
+fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
+    use bootctl::{DeviceLink, identity::hex};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
 
     let mut link = health::Watched::launch(running, DeviceLink::default(), false);
     let state = Path::new("/run/opendot");
@@ -865,20 +975,7 @@ fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
     let before = raw_copies();
     let id = hex(running.boot_id());
     let ask = |request: &str, accept: bool| {
-        let mut child = Command::new("/reach")
-            .arg("--stdio")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.as_bytes())
-            .unwrap();
-        let reply = child.wait_with_output().unwrap();
+        let reply = pipe_reach(request);
         assert_eq!(reply.status.success(), accept, "{reply:?}");
         if accept {
             assert_eq!(reply.stdout, format!("ok {id}\n").as_bytes());
@@ -917,23 +1014,22 @@ fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
         .unwrap()
         .split_whitespace()
         .any(|arg| arg == "lab.dropbear=1");
-    if ssh {
-        dropbear::reach(running, || link.round_now().unwrap());
-    } else {
-        ask(&request, true);
-        ask(&request, true);
-    }
-    link.round_now().unwrap();
-    common::board::eventually("watchdog sees the remote marker", || {
-        SupervisorReport::read()
-            .is_ok_and(|r| r.confirmed().is_some() && r.feed() && r.committed().is_none())
-    });
+    health::remote::begin(running);
+    let gate = TrialGate {
+        listener: std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        running,
+        server: ssh.then(|| dropbear::Reach::start(running)),
+    };
+    assert_eq!(raw_copies(), before);
+    assert_flash_changes(0);
+    interrupt(&mut link, Some(gate));
+    let interrupted = raw_copies();
     ask(&request, true);
     fs::remove_file(&marker).unwrap();
     ask(&request, false);
     assert!(!marker.exists());
-    assert_eq!(raw_copies(), before);
-    assert_flash_changes(0);
+    assert_eq!(raw_copies(), interrupted);
+    assert_flash_changes(1);
     assert!(
         Command::new("/bin/busybox")
             .arg("umount")
@@ -945,7 +1041,7 @@ fn reach_trial(running: &bootctl::RunningSystem) -> health::Watched {
     fs::remove_dir(state).unwrap();
     symlink(original, state).unwrap();
     println!(
-        "\nLAB controller reach slot={} transport={} stale=refused latched=yes missing=refused writes=0",
+        "\nLAB controller reach slot={} transport={} stale=refused signed=yes lost=withheld retry=confirmed latched=yes missing=refused precommit_writes=0",
         running.boot().slot,
         if ssh { "dropbear" } else { "pipe" }
     );
@@ -999,10 +1095,11 @@ fn interrupted_trial() {
     let mut link = if scenario == "split" && !bridge {
         reach_trial(&running)
     } else {
-        health::Watched::start(&running, DeviceLink::default())
+        let mut link = health::Watched::start(&running, DeviceLink::default());
+        health::remote::begin(&running);
+        interrupt(&mut link, None);
+        link
     };
-    health::remote::begin(&running);
-    interrupt(&mut link);
     nand::wait_for("the first copy's old block", || nand::status("log") >= 4);
     assert_flash_changes(1);
     observe_boot(&running, 1, "undecided", "null", relay);

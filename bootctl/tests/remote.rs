@@ -335,3 +335,107 @@ fn the_diagnostic_source_is_only_read_after_an_exact_query() {
         }
     }
 }
+
+fn gated_exchange(
+    controller: &mut Controller,
+    order: &Order,
+    system: &RunningSystem,
+    store: &mut MemStore,
+    reach: impl FnOnce(&bootctl::identity::BootId) -> std::io::Result<()>,
+) -> (Result<Reply, Error>, Option<bootctl::RemoteConfirmation>) {
+    let (client, server) = sockets();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            remote::answer(
+                server,
+                &device_key(1),
+                &controller_key().verifying_key(),
+                system,
+                store,
+            )
+        });
+        let reply = remote::decide_with_reach(client, controller, &order.device, reach);
+        let proof = worker.join().unwrap().unwrap();
+        assert_eq!(controller.ledger().attempts()[0].outcome, Outcome::Started);
+        (reply, proof)
+    })
+}
+
+#[test]
+fn a_reached_confirmation_carries_the_signed_trial_boot_id() {
+    let (mut controller, order, system, mut store) = setup("reach-id");
+    let mut reached = None;
+    let (reply, proof) = gated_exchange(&mut controller, &order, &system, &mut store, |boot| {
+        reached = Some(*boot);
+        Ok(())
+    });
+    assert!(matches!(reply, Ok(Reply::Confirm(_))));
+    assert_eq!(reached, Some(boot_id(2)));
+    assert!(proof.is_some());
+}
+
+#[test]
+fn a_failed_reach_withholds_the_proof_but_leaves_the_trial_open_to_retry() {
+    let (mut controller, order, system, mut store) = setup("reach-retry");
+    let (reply, proof) = gated_exchange(&mut controller, &order, &system, &mut store, |_| {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    });
+    assert!(
+        matches!(reply, Err(Error::Transport(e)) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+    assert!(proof.is_none());
+    let (reply, proof) = gated_exchange(&mut controller, &order, &system, &mut store, |_| Ok(()));
+    assert!(matches!(reply, Ok(Reply::Confirm(_))));
+    assert!(proof.is_some());
+}
+
+#[test]
+fn a_not_yet_reply_skips_the_reach_check() {
+    let (mut controller, order, _, mut store) = setup("reach-skip");
+    let system = running(&info(Slot::A, BootReason::Trial, 7), &boot_id(1), build(1));
+    let (reply, proof) = gated_exchange(&mut controller, &order, &system, &mut store, |_| {
+        panic!("unexpected reach")
+    });
+    assert_eq!(reply.unwrap(), Reply::NotYet);
+    assert!(proof.is_none());
+}
+
+#[test]
+fn an_unverifiable_statement_is_rejected_before_any_reach() {
+    let (mut controller, order, system, mut store) = setup("reach-invalid");
+    let (client, mut server) = sockets();
+    let snapshot = Snapshot::load(&mut store);
+    let worker = thread::spawn(move || {
+        let mut query = [0; 40];
+        server.read_exact(&mut query).unwrap();
+        let mut signer = Confirmer::new(device_key(1), controller_key().verifying_key());
+        let signed = signer
+            .statement(
+                &system,
+                &snapshot,
+                query[8..].try_into().unwrap(),
+                Instant::now(),
+            )
+            .unwrap();
+        let mut data = signed.to_vec();
+        data[SIGNED_STATEMENT_BYTES - 1] ^= 1;
+        server.write_all(&data).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        server.read_to_end(&mut answer).unwrap();
+        answer
+    });
+    let mut reached = false;
+    let result = remote::decide_with_reach(client, &mut controller, &order.device, |_| {
+        reached = true;
+        Ok(())
+    });
+    let answer = worker.join().unwrap();
+    assert!(!reached);
+    assert!(matches!(
+        result,
+        Err(Error::Control(ControlError::BadStatement))
+    ));
+    assert!(answer.is_empty());
+    assert_eq!(controller.ledger().attempts()[0].outcome, Outcome::Started);
+}
