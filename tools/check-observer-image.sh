@@ -7,8 +7,9 @@ fail() {
 	exit 1
 }
 
-if [ "$#" != 2 ] || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-	echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1" >&2
+improv=${3-0}
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+	echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1]" >&2
 	exit 2
 fi
 build=$1
@@ -34,6 +35,26 @@ if grep -rF opendot-boot-observe "$root/etc/init.d"; then
 	exit 1
 else
 	[ "$?" = 1 ]
+fi
+for f in usr/bin/opendot-improv etc/init.d/S43opendot-improv usr/share/licenses/opendot-agent/improv-crates.txt; do
+	if [ "$improv" = 0 ]; then
+		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f"
+		continue
+	fi
+	mode=755
+	case "$f" in
+		usr/bin/*) src=$build/build/opendot-agent/aarch64-unknown-linux-musl/release/opendot-improv ;;
+		etc/*) src=buildroot/board/cannoli/S43opendot-improv ;;
+		*) src=$build/build/opendot-agent/improv-crates.txt; mode=644 ;;
+	esac
+	[ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ "$(stat -c %a "$root/$f")" = "$mode" ] || fail "wrong type or mode for $f"
+	cmp "$src" "$root/$f"
+done
+if [ "$improv" = 1 ]; then
+	grep -Fxq 'OpenDot Improv third-party notices, profile improv' "$root/usr/share/licenses/opendot-agent/improv-crates.txt" || fail "wrong Improv notices"
+	status=0
+	qemu-aarch64 "$root/usr/bin/opendot-improv" --invalid || status=$?
+	[ "$status" = 2 ] || fail "invalid Improv argument returned $status"
 fi
 if [ "$2" = 0 ]; then
 	for f in "$bin" "$notice"; do

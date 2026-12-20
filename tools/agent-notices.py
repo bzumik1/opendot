@@ -12,6 +12,8 @@ import urllib.parse
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
 OBSERVER_LOCAL = {"opendot-bootctl": "bootctl", "opendot-bootctl-ubi": "bootctl-ubi"}
+IMPROV_LOCAL = {"opendot-peripherals": "peripherals"}
+RUST_TARGET = "aarch64-unknown-linux-musl"
 SPDX = re.compile(r"^[A-Za-z0-9.+() -]+$")
 NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|unlicense|patents|copyright|acknowledge?ments?|authors|credits|attribution)", re.IGNORECASE)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -95,7 +97,25 @@ OBSERVER = {
     "subtle 2.6.1": ("LICENSE",),
     "typenum 1.20.1": ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"),
 }
-PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER}
+IMPROV_PACKAGES = (
+    "block-buffer 0.12.3",
+    "cc 1.15.0",
+    "cfg-if 1.0.5",
+    "cpufeatures 0.3.2",
+    "crypto-common 0.2.2",
+    "digest 0.11.3",
+    "find-msvc-tools 0.1.18",
+    "getrandom 0.2.17",
+    "hybrid-array 0.4.16",
+    "libc 0.2.191",
+    "ring 0.17.14",
+    "sha2 0.11.3",
+    "shlex 2.0.1",
+    "typenum 1.20.1",
+    "untrusted 0.9.0",
+)
+IMPROV = {key: {**BASE, **HTTPS}[key] for key in IMPROV_PACKAGES}
+PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER, "improv": IMPROV}
 AGENT_BUILD = {
     "title": "OpenDot agent",
     "lock": "Cargo.lock",
@@ -109,9 +129,19 @@ OBSERVER_BUILD = {
     "package": "opendot-bootctl-ubi",
     "binary": "opendot-boot-observe",
     "local": OBSERVER_LOCAL,
+    "features": ["cannoli-read-only"],
+    "target": None,
 }
-BUILDS = {"0": AGENT_BUILD, "1": AGENT_BUILD, "observer": OBSERVER_BUILD}
-OBSERVER_FEATURES = ["cannoli-read-only"]
+IMPROV_BUILD = {
+    "title": "OpenDot Improv",
+    "lock": "Cargo.lock",
+    "package": "opendot-peripherals",
+    "binary": "opendot-improv",
+    "local": IMPROV_LOCAL,
+    "features": ["improv-read", "improv-store"],
+    "target": RUST_TARGET,
+}
+BUILDS = {"0": AGENT_BUILD, "1": AGENT_BUILD, "observer": OBSERVER_BUILD, "improv": IMPROV_BUILD}
 SOURCES = {
     "ring 0.17.14": {
         "lines": (
@@ -229,11 +259,14 @@ def collect(messages, profile):
     features = binary.get("features")
     if not isinstance(features, list):
         fail(f"the {package} artifact lists no features")
-    if profile == "observer":
+    if "features" in build:
         if binary["target"].get("name") != expected:
             fail(f"the {package} binary target is not {expected}")
-        if features != OBSERVER_FEATURES:
-            fail(f"the {expected} features {features} are not {OBSERVER_FEATURES}")
+        if features != build["features"]:
+            fail(f"the {expected} features {features} are not {build['features']}")
+        target = build["target"]
+        if target and pathlib.PurePosixPath(executable).parts[-3:-1] != (target, "release"):
+            fail(f"the {expected} executable is not a {target} release build")
     elif ("announce-https" in features) != (profile == "1"):
         fail(f"the opendot-agent features {sorted(features)} do not match profile {profile}")
     return seen
@@ -248,7 +281,7 @@ def classify(seen, lock, profile, root):
         if source == CRATES_IO:
             registry[(name, version)] = manifest
         elif source.startswith("path+file://"):
-            if profile == "observer":
+            if "features" in BUILDS[profile]:
                 if name in local:
                     fail(f"local package {name} is built twice")
                 directory = root / expected.get(name, name)
@@ -448,7 +481,7 @@ def package_section(name, version, manifest, checksum, notices):
 
 def generate(profile, log_path, root):
     if profile not in PROFILES:
-        fail(f"profile must be 0 or 1 or observer, not {profile}")
+        fail(f"profile must be 0 or 1 or observer or improv, not {profile}")
     root = pathlib.Path(root)
     build = BUILDS[profile]
     lock = load_lock(root, build["lock"])

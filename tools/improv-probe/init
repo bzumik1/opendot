@@ -37,6 +37,8 @@ if empty_config 2>/dev/null; then exit 1; fi
 test ! -e "$empty"
 busybox umount /data
 busybox mount -t ubifs -o ro,nodev,nosuid,noexec ubi0:userdata /data
+/service start
+test ! -e /run/opendot-improv/pid
 if /usr/bin/opendot-improv 2>/run/refused; then exit 1; fi
 grep -qi 'read-only' /run/refused
 echo 'IMPROV-EMPTY prepared=1 duplicate=refused saved=refused readonly=refused'

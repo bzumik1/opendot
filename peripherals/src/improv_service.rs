@@ -26,7 +26,7 @@ mod service {
         STOP.load(Ordering::Acquire)
     }
 
-    pub fn run() -> io::Result<()> {
+    pub fn run(managed: bool) -> io::Result<()> {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) }
                 == libc::SIG_ERR
@@ -38,12 +38,24 @@ mod service {
         let info = input::discover(&Tree::new("/sys")).map_err(io::Error::other)?;
         let path = Path::new("/dev/input").join(&info.event);
         let mut buttons = Buttons::open(&path, &info, Polarity::Unverified)?;
-        while !stopping() {
-            if buttons.poll(Duration::from_millis(100))? != Decision::Window || stopping() {
+        if managed {
+            use std::io::Write;
+            let mut ready = std::fs::File::create_new("/run/opendot-improv/ready")?;
+            writeln!(ready, "{}", std::process::id())?;
+        }
+        let stopped = || {
+            stopping()
+                || (managed
+                    && Path::new("/run/opendot-improv/stop")
+                        .try_exists()
+                        .unwrap_or(true))
+        };
+        while !stopped() {
+            if buttons.poll(Duration::from_millis(100))? != Decision::Window || stopped() {
                 continue;
             }
             if let Ok([index]) = controllers().as_deref() {
-                if let Err(e) = buttons.serve_window(*index, stopping) {
+                if let Err(e) = buttons.serve_window(*index, stopped) {
                     eprintln!("Improv window ended, {}", e.kind());
                 }
             } else {
@@ -60,7 +72,11 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
-        [] => service::run(),
+        [] => service::run(false),
+        [arg] if arg == "--managed" => service::run(true),
+        [arg] if arg == "--check-store" => {
+            opendot_peripherals::improv::store::Store::check_writable()
+        }
         [arg] if arg == "--prepare-empty" => {
             opendot_peripherals::improv::store::Store::prepare_empty()
         }

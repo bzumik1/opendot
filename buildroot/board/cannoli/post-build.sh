@@ -11,6 +11,21 @@ CRATES_TXT=$AGENT_BUILD/crates.txt
 NOTICES=$TARGET/usr/share/licenses/opendot-agent
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
+IMPROV=${OPENDOT_IMPROV-0}
+case "$IMPROV" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_IMPROV must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$IMPROV" = 1 ]; then
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_IMPROV requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+fi
 case "$AGENT_HTTPS" in
 0 | 1) ;;
 *)
@@ -46,11 +61,11 @@ set -- HOME="$HOME" PATH="$PATH" \
 	RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
 	CARGO_TARGET_DIR="$AGENT_BUILD" SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}" \
 	RUSTFLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-if [ "$AGENT_HTTPS" = 1 ]; then
+if [ "$AGENT_HTTPS" = 1 ] || [ "$IMPROV" = 1 ]; then
 	for tool in aarch64-linux-gcc aarch64-linux-ar; do
-		[ -x "${HOST_DIR:-}/bin/$tool" ] || { echo "post-build: ${HOST_DIR:-HOST_DIR}/bin/$tool is missing; the HTTPS agent needs it for ring" >&2; exit 1; }
+		[ -x "${HOST_DIR:-}/bin/$tool" ] || { echo "post-build: ${HOST_DIR:-HOST_DIR}/bin/$tool is missing; the selected build needs it for ring" >&2; exit 1; }
 	done
-	[ -n "${STAGING_DIR:-}" ] || { echo "post-build: STAGING_DIR is not set; the HTTPS agent needs it for ring" >&2; exit 1; }
+	[ -n "${STAGING_DIR:-}" ] || { echo "post-build: STAGING_DIR is not set; the selected build needs it for ring" >&2; exit 1; }
 	set -- "$@" \
 		CC_aarch64_unknown_linux_musl="$HOST_DIR/bin/aarch64-linux-gcc" \
 		AR_aarch64_unknown_linux_musl="$HOST_DIR/bin/aarch64-linux-ar" \
@@ -63,7 +78,12 @@ cd - > /dev/null
 OBSERVER_BIN=$TARGET/usr/bin/opendot-boot-observe
 OBSERVER_LOG=$AGENT_BUILD/observer-cargo.json
 OBSERVER_TXT=$AGENT_BUILD/observer-crates.txt
+IMPROV_BIN=$TARGET/usr/bin/opendot-improv
+IMPROV_INIT=$TARGET/etc/init.d/S43opendot-improv
+IMPROV_LOG=$AGENT_BUILD/improv-cargo.json
+IMPROV_TXT=$AGENT_BUILD/improv-crates.txt
 install -d "$AGENT_BUILD"
+rm -f "$IMPROV_BIN" "$IMPROV_INIT" "$IMPROV_LOG" "$IMPROV_TXT"
 rm -f "$OBSERVER_BIN" "$OBSERVER_LOG" "$OBSERVER_TXT"
 if [ "$BOOT_OBSERVER" = 1 ]; then
 	(
@@ -72,6 +92,15 @@ if [ "$BOOT_OBSERVER" = 1 ]; then
 			--manifest-path bootctl-ubi/Cargo.toml --features cannoli-read-only \
 			--bin opendot-boot-observe --message-format=json-render-diagnostics > "$OBSERVER_LOG"
 		python3 -I tools/agent-notices.py observer "$OBSERVER_LOG" "$OBSERVER_TXT"
+	)
+fi
+if [ "$IMPROV" = 1 ]; then
+	(
+		cd "$OPENDOT"
+		env -i "$@" cargo build --release --locked --target "$RUST_TARGET" \
+			--manifest-path peripherals/Cargo.toml --features improv-store \
+			--bin opendot-improv --message-format=json-render-diagnostics > "$IMPROV_LOG"
+		python3 -I tools/agent-notices.py improv "$IMPROV_LOG" "$IMPROV_TXT"
 	)
 fi
 set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent --message-format=json-render-diagnostics
@@ -121,6 +150,13 @@ if [ "$BOOT_OBSERVER" = 1 ]; then
 	notice_input "$OBSERVER_TXT"
 	install -T -m 0644 "$OBSERVER_TXT" "$NOTICES/observer-crates.txt"
 	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-boot-observe" "$OBSERVER_BIN"
+fi
+if [ "$IMPROV" = 1 ]; then
+	notice_input "$IMPROV_TXT"
+	notice_input "$OPENDOT/buildroot/board/cannoli/S43opendot-improv"
+	install -T -m 0644 "$IMPROV_TXT" "$NOTICES/improv-crates.txt"
+	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-improv" "$IMPROV_BIN"
+	install -T -m 0755 "$OPENDOT/buildroot/board/cannoli/S43opendot-improv" "$IMPROV_INIT"
 fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"

@@ -25,6 +25,7 @@ on:
       - "tools/input-probe/**"
       - "tools/improv-probe/**"
       - "buildroot/board/cannoli/stage1/init"
+      - "buildroot/board/cannoli/S43opendot-improv"
       - "buildroot/board/cannoli/rootfs-overlay/etc/init.d/S41wifi"
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover"
       - "buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv"

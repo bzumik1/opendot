@@ -12,7 +12,20 @@ local_dir=${OPENDOT_LOCAL_DIR:-$repo/local}
 stock_loader=${OPENDOT_STOCK_LOADER:-0}
 agent_https=${OPENDOT_AGENT_HTTPS-0}
 boot_observer=${OPENDOT_BOOT_OBSERVER-0}
+improv=${OPENDOT_IMPROV-0}
 targets=${*:-all}
+
+case "$improv" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_IMPROV must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$improv" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_IMPROV requires OpenDot U-Boot, incompatible with the stock loader" >&2
+	exit 1
+fi
 
 case "$agent_https" in
 0 | 1) ;;
@@ -55,6 +68,7 @@ docker run --rm \
 	-e STOCK_LOADER="$stock_loader" \
 	-e OPENDOT_AGENT_HTTPS="$agent_https" \
 	-e OPENDOT_BOOT_OBSERVER="$boot_observer" \
+	-e OPENDOT_IMPROV="$improv" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then

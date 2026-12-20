@@ -26,6 +26,8 @@ LOCAL_MANIFESTS = {
     "opendot-peripherals": "/src/peripherals/Cargo.toml",
 }
 HTTPS_FEATURES = ["announce", "announce-https", "simulated-output"]
+IMPROV_FEATURES = ["improv-read", "improv-store"]
+IMPROV_EXECUTABLE = "/out/aarch64-unknown-linux-musl/release/opendot-improv"
 MIT_TERMS = """Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
@@ -224,6 +226,29 @@ class ObserverFixture(Fixture):
         ]
 
 
+class ImprovFixture(ObserverFixture):
+    lock_name = "Cargo.lock"
+    local_names = ("opendot-peripherals",)
+
+    def default_entries(self):
+        binary = self.local_artifact(
+            "peripherals",
+            "opendot-peripherals",
+            kind=["bin"],
+            executable=IMPROV_EXECUTABLE,
+            features=IMPROV_FEATURES,
+        )
+        binary["target"]["name"] = "opendot-improv"
+        return self.registry_entries() + [
+            self.local_artifact("peripherals", "opendot-peripherals", features=IMPROV_FEATURES),
+            binary,
+            {"reason": "build-finished", "success": True},
+        ]
+
+
+FIXTURES = {"observer": ObserverFixture, "improv": ImprovFixture}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -234,7 +259,7 @@ class Base(unittest.TestCase):
         self.count = getattr(self, "count", 0) + 1
         directory = self.base / (name or f"f{self.count}")
         directory.mkdir()
-        return (ObserverFixture if profile == "observer" else Fixture)(directory, profile)
+        return FIXTURES.get(profile, Fixture)(directory, profile)
 
     def refuse(self, fixture, pattern, profile=None):
         with self.assertRaisesRegex(notices.Failure, pattern):
@@ -952,6 +977,134 @@ class Observer(Base):
             self.refuse(fixture, f"{name} {version} notice files")
 
 
+class Improv(Base):
+    def test_every_reviewed_notice_is_rendered(self):
+        text = self.fixture("improv").generate()
+        self.assertTrue(text.startswith("OpenDot Improv third-party notices, profile improv\n15 crates.io packages\n"))
+        for key, files in notices.IMPROV.items():
+            name, version = split(key)
+            body = section(text, name)
+            self.assertIn(f"Version: {version}\n", body)
+            self.assertIn(f"Checksum: {checksum_of(name, version)}", body)
+            for relative in files:
+                self.assertIn(f"Notice of {name} {version} from {relative}", body)
+        self.assertEqual(text.count("\nFile: "), sum(len(files) for files in notices.IMPROV.values()))
+        self.assertNotIn(str(self.base), text)
+
+    def test_the_reviewed_notices_match_the_agent_profiles(self):
+        reviewed = {**notices.BASE, **notices.HTTPS}
+        for key, files in notices.IMPROV.items():
+            self.assertEqual(files, reviewed[key])
+
+    def test_ring_and_untrusted_source_attribution_is_carried(self):
+        text = self.fixture("improv").generate()
+        self.assertEqual(text.count("Source copyright lines"), 2)
+        for key in ("ring 0.17.14", "untrusted 0.9.0"):
+            lines = attribution(text, key.split(" ")[0])
+            for line in notices.SOURCES[key]["lines"]:
+                self.assertIn(line, lines)
+        self.assertIn("Source terms: src/polyfill/slice.rs", section(text, "ring"))
+
+    def test_logs_of_other_profiles_are_not_interchangeable(self):
+        for profile in ("0", "1", "observer"):
+            self.refuse(self.fixture("improv"), "exactly one|cannot read", profile)
+            other = self.fixture(profile)
+            with self.assertRaisesRegex(notices.Failure, "exactly one opendot-improv executable"):
+                notices.collect(other.entries, "improv")
+
+    def test_only_the_workspace_lock_is_used(self):
+        fixture = self.fixture("improv")
+        del fixture.lock_entries[("ring", "0.17.14")]
+        self.refuse(fixture, "ring 0.17.14 has no checksum")
+        fixture = self.fixture("improv")
+        fixture.write_lock()
+        fixture.lock_path.unlink()
+        with self.assertRaisesRegex(notices.Failure, "cannot read Cargo.lock"):
+            notices.generate("improv", fixture.log(), fixture.root)
+
+    def test_the_features_must_be_exact(self):
+        for features in ([], ["improv-read"], ["improv-store"], ["improv-store", "improv-read"], IMPROV_FEATURES + ["default"], None):
+            fixture = self.fixture("improv")
+            fixture.bin_entry()["features"] = features
+            self.refuse(fixture, "features")
+
+    def test_the_binary_must_be_exact(self):
+        fixture = self.fixture("improv")
+        fixture.bin_entry()["target"]["name"] = "opendot-peripherals"
+        self.refuse(fixture, "binary target is not opendot-improv")
+        for executable in (None, "/out/aarch64-unknown-linux-musl/release/opendot-peripherals"):
+            fixture = self.fixture("improv")
+            next(e for e in fixture.entries if e.get("target", {}).get("kind") == ["bin"])["executable"] = executable
+            self.refuse(fixture, "no opendot-improv executable")
+
+    def test_the_target_and_release_profile_must_be_exact(self):
+        for executable in (
+            "/out/x86_64-unknown-linux-gnu/release/opendot-improv",
+            "/out/aarch64-unknown-linux-gnu/release/opendot-improv",
+            "/out/aarch64-unknown-linux-musl/debug/opendot-improv",
+            "/out/release/opendot-improv",
+            "opendot-improv",
+        ):
+            fixture = self.fixture("improv")
+            fixture.bin_entry()["executable"] = executable
+            self.refuse(fixture, "not a aarch64-unknown-linux-musl release build")
+
+    def test_exactly_one_binary_is_required(self):
+        fixture = self.fixture("improv")
+        fixture.entries.insert(0, dict(fixture.bin_entry()))
+        self.refuse(fixture, "exactly one opendot-improv executable")
+        fixture = self.fixture("improv")
+        fixture.entries.remove(fixture.bin_entry())
+        self.refuse(fixture, "exactly one opendot-improv executable")
+
+    def test_the_peripherals_package_must_come_from_this_repository(self):
+        for field in ("package_id", "manifest_path"):
+            fixture = self.fixture("improv")
+            for entry in fixture.entries:
+                if "#opendot-peripherals@" in entry.get("package_id", ""):
+                    entry[field] = entry[field].replace(str(fixture.root), "/elsewhere")
+            self.refuse(fixture, "local package opendot-peripherals is not built from .*/peripherals$")
+
+    def test_the_local_package_set_must_be_exact(self):
+        fixture = self.fixture("improv")
+        fixture.entries.insert(0, fixture.local_artifact("agent", "opendot-agent"))
+        self.refuse(fixture, "local package opendot-agent")
+        fixture = self.fixture("improv")
+        duplicate = fixture.local_artifact("peripherals", "opendot-peripherals")
+        duplicate["package_id"] = duplicate["package_id"].replace("@0.1.0", "@0.2.0")
+        fixture.entries.insert(0, duplicate)
+        self.refuse(fixture, "built twice")
+
+    def test_a_local_version_outside_the_lock_is_refused(self):
+        fixture = self.fixture("improv")
+        for entry in fixture.entries:
+            if "#opendot-peripherals@" in entry.get("package_id", ""):
+                entry["package_id"] = entry["package_id"].replace("@0.1.0", "@0.2.0")
+        self.refuse(fixture, "not a local package of Cargo.lock")
+
+    def test_the_third_party_set_must_be_exact(self):
+        for key in notices.IMPROV:
+            fixture = self.fixture("improv")
+            fixture.drop(key)
+            self.refuse(fixture, "differs from profile improv: missing")
+        for name, version in (("rustls", "0.23.49"), ("libc", "0.2.192")):
+            fixture = self.fixture("improv")
+            fixture.make_crate(name, version, notices.DUAL)
+            fixture.lock_entries[(name, version)] = checksum_of(name, version)
+            fixture.entries.insert(0, fixture.artifact(f"{REGISTRY}#{name}@{version}", str(fixture.crate(name, version) / "Cargo.toml")))
+            self.refuse(fixture, rf"extra \[\('{name}', '{version}'\)\]")
+
+    def test_the_notice_files_must_be_exact(self):
+        for key, files in notices.IMPROV.items():
+            name, version = split(key)
+            fixture = self.fixture("improv")
+            (fixture.crate(name, version) / files[0]).unlink()
+            self.refuse(fixture, f"{name} {version} notice files")
+            fixture = self.fixture("improv")
+            (fixture.crate(name, version) / "NOTICE").write_text("x\n")
+            self.refuse(fixture, f"{name} {version} notice files")
+
+
 class Command(Base):
     def run_cli(self, fixture, *arguments):
         tools = fixture.root / "tools"
@@ -979,6 +1132,13 @@ class Command(Base):
         fixture = self.fixture("observer")
         output = fixture.base / "NOTICES.txt"
         result = self.run_cli(fixture, "observer", str(fixture.log()), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
+
+    def test_the_command_supports_improv(self):
+        fixture = self.fixture("improv")
+        output = fixture.base / "NOTICES.txt"
+        result = self.run_cli(fixture, "improv", str(fixture.log()), str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
 

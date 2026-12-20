@@ -61,6 +61,7 @@ kind=cargo
 binary=opendot-agent
 for arg in "$@"; do
 	[ "$arg" != opendot-boot-observe ] || { kind=observer; binary=opendot-boot-observe; }
+	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
 done
 echo "$kind" >> "@WORK@/cargo.order"
 pwd > "@WORK@/$kind.cwd"
@@ -68,7 +69,7 @@ env > "@WORK@/$kind.env"
 printf '%s\n' "$@" > "@WORK@/$kind.args"
 mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
 echo "$binary" > "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/$binary"
-[ "$kind" = cargo ] || echo '{"reason":"compiler-artifact","stub":"observer"}'
+[ "$kind" = cargo ] || echo "{\"reason\":\"compiler-artifact\",\"stub\":\"$kind\"}"
 echo '{"reason":"compiler-artifact","stub":true}'
 echo "cargo stub diagnostic" >&2
 if [ -e "@WORK@/$kind.fail" ]; then
@@ -97,7 +98,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -134,6 +135,8 @@ STOCK_LOADER=${4:-0}
 OPENDOT_AGENT_HTTPS=$2
 -e
 OPENDOT_BOOT_OBSERVER=${3:-0}
+-e
+OPENDOT_IMPROV=${5:-0}
 opendot-buildroot
 sh
 -euc
@@ -151,7 +154,7 @@ expected_run all 0 > "$WORK/expected"
 run_logged > "$WORK/actual"
 check 'status_zero' "build-image without the variable succeeds"
 check 'grep -qx -e "-- build" "$WORK/docker.log"' "build-image builds the container image first"
-check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the variable passes OPENDOT_AGENT_HTTPS=0 and OPENDOT_BOOT_OBSERVER=0 and nothing else new"
+check 'cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the variable passes OPENDOT_AGENT_HTTPS=0, OPENDOT_BOOT_OBSERVER=0 and OPENDOT_IMPROV=0 and nothing else new"
 
 build_image 0 all
 status=$?
@@ -204,6 +207,42 @@ run_logged > "$WORK/actual"
 expected_run all 0 0 1 > "$WORK/expected"
 check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the observer still accepts the stock loader"
 
+for https in 0 1; do
+	for observer in 0 1; do
+		for improv in 0 1; do
+			run_build_image env OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+			status=$?
+			run_logged > "$WORK/actual"
+			expected_run all "$https" "$observer" 0 "$improv" > "$WORK/expected"
+			check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_IMPROV=$improv right after OPENDOT_BOOT_OBSERVER=$observer with OPENDOT_AGENT_HTTPS=$https"
+		done
+	done
+done
+
+run_build_image env OPENDOT_AGENT_HTTPS=1 OPENDOT_IMPROV=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" linux-rebuild all
+status=$?
+run_logged > "$WORK/actual"
+expected_run "linux-rebuild all" 1 0 0 1 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image with improv keeps the target arguments"
+
+for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
+	run_build_image env OPENDOT_IMPROV="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_IMPROV must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_IMPROV='$value' before any docker call"
+done
+
+for observer in 0 1; do
+	run_build_image env OPENDOT_IMPROV=1 OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -qi "stock.loader" "$WORK/image.out"' "build-image refuses improv with the stock loader and OPENDOT_BOOT_OBSERVER=$observer before any docker call"
+done
+
+run_build_image env OPENDOT_IMPROV=0 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+run_logged > "$WORK/actual"
+expected_run all 0 0 1 0 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without improv still accepts the stock loader"
+
 mkdir -p "$WORK/host/bin" "$WORK/staging" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 for tool in aarch64-linux-gcc aarch64-linux-ar; do
 	printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/$tool"
@@ -219,7 +258,7 @@ import os
 import sys
 
 work = "@WORK@"
-prefix = "/observer-gen" if sys.argv[1] == "observer" else "/gen"
+prefix = {"observer": "/observer-gen", "improv": "/improv-gen"}.get(sys.argv[1], "/gen")
 with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
 with open(work + prefix + ".state", "w") as handle:
@@ -238,6 +277,10 @@ with open(sys.argv[3], "w") as handle:
 STUB
 sed -i "s#@WORK@#$WORK#g" "$WORK/opendot/tools/agent-notices.py"
 echo "musl stub copyright" > "$WORK/opendot/agent/licenses/musl-COPYRIGHT"
+IMPROV_INIT_SRC=$WORK/opendot/buildroot/board/cannoli/S43opendot-improv
+mkdir -p "$WORK/opendot/buildroot/board/cannoli"
+printf '#!/bin/sh\necho improv init stub\n' > "$IMPROV_INIT_SRC"
+chmod 755 "$IMPROV_INIT_SRC"
 mkdir -p "$WORK/sysroot/share/doc/rust/licenses"
 echo "rust stub copyright" > "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html"
 for name in $LICENSE_NAMES; do
@@ -250,7 +293,8 @@ KEEP_TARGET=
 
 prepare_target() {
 	rm -f "$WORK/cargo.order" "$WORK/observer.env" "$WORK/observer.args" "$WORK/observer.cwd" \
-		"$WORK/observer-gen.args" "$WORK/observer-gen.state"
+		"$WORK/observer-gen.args" "$WORK/observer-gen.state" "$WORK/improv.env" "$WORK/improv.args" "$WORK/improv.cwd" \
+		"$WORK/improv-gen.args" "$WORK/improv-gen.state"
 	if [ -n "$KEEP_TARGET" ]; then
 		rm -f "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" "$WORK/gen.args" "$WORK/gen.state"
 		return 0
@@ -719,6 +763,252 @@ rm -f "$WORK/observer-gen.empty"
 post_observer 1 0
 status=$?
 check 'status_zero && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ -s "$WORK/target/$OBSERVER_TXT" ]' "observer: the build passes again after the failures"
+
+IMPROV_BIN=usr/bin/opendot-improv
+IMPROV_INIT=etc/init.d/S43opendot-improv
+IMPROV_TXT=$NOTICE_DIR/improv-crates.txt
+
+post_improv() {
+	improv=$1
+	observer=$2
+	https=$3
+	shift 3
+	run_post_build OPENDOT_IMPROV="$improv" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_AGENT_HTTPS="$https" "$@" \
+		"$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+post_improv_toolchain() {
+	post_improv "$@" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+}
+
+improv_args() {
+	cat <<ARGS
+build
+--release
+--locked
+--target
+aarch64-unknown-linux-musl
+--manifest-path
+peripherals/Cargo.toml
+--features
+improv-store
+--bin
+opendot-improv
+--message-format=json-render-diagnostics
+ARGS
+}
+
+improv_not_run() {
+	! grep -qx improv "$WORK/cargo.order" && [ ! -e "$WORK/improv.args" ] && [ ! -e "$WORK/improv-gen.args" ]
+}
+
+improv_not_installed() {
+	for f in "$IMPROV_BIN" "$IMPROV_INIT" "$IMPROV_TXT"; do
+		if [ -e "$WORK/target/$f" ] || [ -L "$WORK/target/$f" ]; then
+			return 1
+		fi
+	done
+}
+
+improv_env() {
+	sed -n "s/^$1=//p" "$WORK/improv.env"
+}
+
+expected_order() {
+	[ "$1" = 0 ] || echo observer
+	[ "$2" = 0 ] || echo improv
+	echo cargo
+}
+
+notice_count() {
+	find "$WORK/target/$NOTICE_DIR" -type f | wc -l
+}
+
+post_default
+status=$?
+check 'status_zero && improv_not_run && improv_not_installed' "improv: the default neither builds nor installs it"
+
+post_improv 0 0 0
+status=$?
+check 'status_zero && improv_not_run && improv_not_installed && [ "$(cat "$WORK/cargo.order")" = cargo ]' "improv: explicit 0 neither builds nor installs it"
+
+post_improv 0 0 0 HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+status=$?
+check 'status_zero && improv_not_run && ! env_has CC_aarch64_unknown_linux_musl && ! env_has CFLAGS_aarch64_unknown_linux_musl' "improv: explicit 0 adds no cross compiler variables even with a toolchain present"
+
+for observer in 0 1; do
+	for https in 0 1; do
+		label="observer=$observer HTTPS=$https"
+		extra=$((observer + 16))
+		post_improv_toolchain 1 "$observer" "$https"
+		status=$?
+		check 'status_zero' "improv: post-build with improv and $label succeeds"
+		improv_args > "$WORK/expected"
+		check 'cmp -s "$WORK/expected" "$WORK/improv.args"' "improv: $label uses the exact improv cargo command"
+		{
+			base_args
+			[ "$https" = 0 ] || printf '%s\n' --features announce-https
+		} > "$WORK/expected"
+		check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "improv: $label leaves the agent cargo command unchanged"
+		expected_order "$observer" 1 > "$WORK/expected"
+		check '[ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ]' "improv: $label builds the observer, then improv once, then the agent"
+		if [ "$observer" = 1 ]; then
+			observer_args > "$WORK/expected"
+			check 'cmp -s "$WORK/expected" "$WORK/observer.args" && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ -s "$WORK/target/$OBSERVER_TXT" ]' "improv: $label still builds and installs the observer"
+		else
+			check 'observer_not_installed && [ ! -e "$WORK/observer.args" ]' "improv: $label does not build the observer"
+		fi
+		check '[ "$(improv_env CC_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-gcc" ] && [ "$(improv_env AR_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-ar" ] && [ "$(improv_env CFLAGS_aarch64_unknown_linux_musl)" = "--sysroot=$WORK/staging" ]' "improv: $label uses the Buildroot cross compiler, archiver and sysroot"
+		check '[ "$(improv_env CARGO_TARGET_DIR)" = "$WORK/cargo-build/opendot-agent" ] && [ "$(cat "$WORK/improv.cwd")" = "$WORK/opendot" ]' "improv: $label shares the target directory and runs in the repository"
+		check '[ "$(improv_env SOURCE_DATE_EPOCH)" = 0 ] && [ "$(improv_env RUSTFLAGS)" = "$(env_value RUSTFLAGS)" ] && [ "$(improv_env HOME)" = "$WORK/home" ] && ! grep -q "^CC=\|^AR=\|^CFLAGS=\|^CARGO_BUILD_TARGET=\|^OPENDOT_\|^HOST_DIR=\|^STAGING_DIR=" "$WORK/improv.env" && ! env_has OPENDOT_IMPROV' "improv: $label keeps the improv cargo environment isolated"
+		check '[ "$(cat "$WORK/improv-gen.args")" = "$(printf "improv\n%s\n%s" "$WORK/cargo-build/opendot-agent/improv-cargo.json" "$WORK/cargo-build/opendot-agent/improv-crates.txt")" ] && grep -qx "isolated=1 cwd=$WORK/opendot" "$WORK/improv-gen.state"' "improv: $label generates its notices with the improv profile, log and output under python3 -I"
+		check '[ "$(cat "$WORK/gen.args")" = "$(printf "%s\n%s\n%s" "$https" "$WORK/cargo-build/opendot-agent/cargo-messages.json" "$WORK/cargo-build/opendot-agent/crates.txt")" ]' "improv: $label keeps the agent profile, log and output"
+		check 'grep -q "\"stub\":\"improv\"" "$WORK/cargo-build/opendot-agent/improv-cargo.json" && ! grep -q "\"stub\":\"improv\"" "$WORK/cargo-build/opendot-agent/cargo-messages.json" && ! grep -qs "\"stub\":\"improv\"" "$WORK/cargo-build/opendot-agent/observer-cargo.json" && ! grep -q "compiler-artifact" "$WORK/post.out"' "improv: $label keeps the cargo logs apart"
+		check '[ "$(cat "$WORK/target/$IMPROV_BIN")" = opendot-improv ] && [ "$(stat -c %a "$WORK/target/$IMPROV_BIN")" = 755 ] && [ "$(cat "$WORK/target/usr/bin/opendot-agent")" = opendot-agent ]' "improv: $label installs the improv binary next to the agent"
+		check 'cmp -s "$IMPROV_INIT_SRC" "$WORK/target/$IMPROV_INIT" && [ "$(stat -c %a "$WORK/target/$IMPROV_INIT")" = 755 ] && [ ! -L "$WORK/target/$IMPROV_INIT" ]' "improv: $label installs S43opendot-improv from the board directory as 0755"
+		check 'grep -qx "stub notices profile improv, 3 log lines" "$WORK/target/$IMPROV_TXT" && [ "$(stat -c %a "$WORK/target/$IMPROV_TXT")" = 644 ] && grep -qx "stub notices profile $https, 2 log lines" "$WORK/target/$NOTICE_DIR/crates.txt"' "improv: $label installs the improv and agent notices"
+		check '[ "$(notice_count)" -eq $((extra + 1)) ]' "improv: $label adds exactly one notice file"
+		check '[ "$(find "$WORK/target" -name "*improv*" | wc -l)" -eq 3 ]' "improv: $label adds exactly the binary, the start script and the notice"
+
+		KEEP_TARGET=1
+		post_improv_toolchain 0 "$observer" "$https"
+		status=$?
+		KEEP_TARGET=
+		check 'status_zero && improv_not_run && improv_not_installed' "improv: $label reuse with 0 removes the binary, the start script and the notice"
+		check '[ -f "$WORK/target/usr/bin/opendot-agent" ] && [ "$(notice_count)" -eq "$extra" ]' "improv: $label reuse with 0 keeps the agent and the other notices"
+	done
+done
+
+KEEP_TARGET=1
+post_improv_toolchain 1 1 0
+first_status=$?
+post_improv_toolchain 1 0 0
+status=$?
+KEEP_TARGET=
+check '[ "$first_status" -eq 0 ] && status_zero && observer_not_installed && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ "$(notice_count)" -eq 17 ]' "improv: reuse dropping only the observer keeps improv and removes the observer"
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR"
+echo stale > "$WORK/target/$IMPROV_BIN"
+echo stale > "$WORK/target/$IMPROV_INIT"
+chmod 755 "$WORK/target/$IMPROV_INIT"
+echo stale > "$WORK/target/$IMPROV_TXT"
+mkdir -p "$WORK/cargo-build/opendot-agent"
+echo stale > "$WORK/cargo-build/opendot-agent/improv-cargo.json"
+echo stale > "$WORK/cargo-build/opendot-agent/improv-crates.txt"
+KEEP_TARGET=1
+post_improv 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && improv_not_installed && [ ! -e "$WORK/cargo-build/opendot-agent/improv-cargo.json" ] && [ ! -e "$WORK/cargo-build/opendot-agent/improv-crates.txt" ]' "improv: a stale binary, start script, notice and build log are removed when disabled"
+
+prepare_target
+ln -s /nonexistent "$WORK/target/$IMPROV_BIN"
+ln -s /nonexistent "$WORK/target/$IMPROV_INIT"
+KEEP_TARGET=1
+post_improv 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && improv_not_installed' "improv: stale symlinks are removed when disabled"
+
+prepare_target
+ln -s "$WORK/outside-bin" "$WORK/target/$IMPROV_BIN"
+ln -s "$WORK/outside-init" "$WORK/target/$IMPROV_INIT"
+KEEP_TARGET=1
+post_improv_toolchain 1 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$WORK/outside-bin" ] && [ ! -e "$WORK/outside-init" ] && [ ! -L "$WORK/target/$IMPROV_BIN" ] && [ ! -L "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ]' "improv: stale symlinks are replaced by regular files, nothing is written behind them"
+rm -f "$WORK/outside-bin" "$WORK/outside-init"
+
+check '[ -z "$(find "$ROOT"/buildroot/board/cannoli/rootfs* \( -name opendot-improv -o -name S43opendot-improv \) -print)" ] && ! grep -rq -- "--managed" "$ROOT"/buildroot/board/cannoli/rootfs*' "improv: no overlay file starts or ships it"
+
+for value in "" 2 yes true " 1" 01 "1;0"; do
+	post_improv_toolchain "$value" 0 0
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed && grep -q "OPENDOT_IMPROV must be 0 or 1" "$WORK/post.out"' "post-build refuses OPENDOT_IMPROV='$value' before cargo"
+done
+
+post_improv 1 0 0 STAGING_DIR="$WORK/staging"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed && grep -q "aarch64-linux-gcc is missing" "$WORK/post.out"' "improv: without HOST_DIR it stops before cargo"
+
+rm "$WORK/host/bin/aarch64-linux-ar"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed && grep -q "aarch64-linux-ar is missing" "$WORK/post.out"' "improv: without the archiver it stops before cargo"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/host/bin/aarch64-linux-ar"
+chmod 755 "$WORK/host/bin/aarch64-linux-ar"
+
+post_improv 1 0 0 HOST_DIR="$WORK/host"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed && grep -q "STAGING_DIR is not set" "$WORK/post.out"' "improv: without STAGING_DIR it stops before cargo"
+
+post_improv 1 0 0 HOST_DIR="$WORK/host" STAGING_DIR=
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed' "improv: with an empty STAGING_DIR it stops before cargo"
+
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
+for observer in 0 1; do
+	post_improv_toolchain 1 "$observer" 0
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && improv_not_installed && observer_not_installed && grep -qi "stock.loader" "$WORK/post.out"' "improv: the stock loader configuration is refused before cargo with observer=$observer"
+done
+post_improv_toolchain 0 0 0
+status=$?
+check 'status_zero && improv_not_run && improv_not_installed' "improv: the stock loader configuration still builds without it"
+cp "$WORK/br2-config.keep" "$WORK/br2-config"
+echo "# BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER is not set" >> "$WORK/br2-config"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_zero && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ]' "improv: a disabled stock loader option is accepted"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+
+for observer in 0 1; do
+	touch "$WORK/improv.fail"
+	post_improv_toolchain 1 "$observer" 0
+	status=$?
+	expected_order "$observer" 1 | sed '$d' > "$WORK/expected"
+	check 'status_nonzero && [ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ] && [ ! -e "$WORK/improv-gen.args" ] && improv_not_installed && [ ! -e "$WORK/target/usr/bin/opendot-agent" ]' "improv: a failing improv cargo with observer=$observer stops before the agent cargo and installs nothing"
+	check 'grep -q "\"success\":false" "$WORK/cargo-build/opendot-agent/improv-cargo.json" && grep -q "cargo stub diagnostic" "$WORK/post.out"' "improv: a failing improv cargo with observer=$observer keeps its log and stderr"
+	rm -f "$WORK/improv.fail"
+done
+
+touch "$WORK/improv-gen.fail"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && grep -q "agent-notices stub failure" "$WORK/post.out" && [ -e "$WORK/improv-gen.args" ] && [ ! -e "$WORK/cargo.args" ] && improv_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "improv: a failing improv generator stops before the agent cargo and installs nothing"
+rm -f "$WORK/improv-gen.fail"
+
+touch "$WORK/improv-gen.empty"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && grep -q "improv-crates.txt is missing or empty" "$WORK/post.out" && improv_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "improv: an empty improv generator output prevents the installation"
+rm -f "$WORK/improv-gen.empty"
+
+mv "$IMPROV_INIT_SRC" "$WORK/improv-init.keep"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && grep -q "S43opendot-improv is missing or empty" "$WORK/post.out" && improv_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "improv: a missing S43opendot-improv source prevents the installation"
+post_improv 0 0 0
+status=$?
+check 'status_zero && improv_not_installed' "improv: a missing S43opendot-improv source does not matter when disabled"
+: > "$IMPROV_INIT_SRC"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && grep -q "S43opendot-improv is missing or empty" "$WORK/post.out" && improv_not_installed' "improv: an empty S43opendot-improv source prevents the installation"
+rm "$IMPROV_INIT_SRC"
+ln -s "$WORK/improv-init.keep" "$IMPROV_INIT_SRC"
+post_improv_toolchain 1 0 0
+status=$?
+check 'status_nonzero && grep -q "S43opendot-improv is a symlink" "$WORK/post.out" && improv_not_installed' "improv: a symlinked S43opendot-improv source prevents the installation"
+rm "$IMPROV_INIT_SRC"
+mv "$WORK/improv-init.keep" "$IMPROV_INIT_SRC"
+
+post_improv_toolchain 1 1 1
+status=$?
+check 'status_zero && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -s "$WORK/target/$IMPROV_TXT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 18 ]' "improv: the build passes again after the failures with every option enabled"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]

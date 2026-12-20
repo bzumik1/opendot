@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+mkdir /run/chosen
+cd /run/chosen
+dir=/run/opendot-improv
+skip() {
+	/service start
+	if /service status; then exit 1; fi
+	test ! -e "$dir/pid"
+}
+skip
+printf 'a\000' > opendot,slot
+printf 'normal\000' > opendot,boot-reason
+printf '\000\000\000\001' > opendot,trial
+skip
+printf '\000\000\000\000' > opendot,trial
+for reason in trial fallback manual normalx; do
+	printf '%s\000' "$reason" > opendot,boot-reason
+	skip
+done
+printf 'normal\000' > opendot,boot-reason
+printf 'a\000b' > opendot,slot
+skip
+echo 1 > "$dir/pid"
+echo 1 > "$dir/ready"
+for slot in a b; do
+	printf '%s\000' "$slot" > opendot,slot
+	/service start
+	/service status
+	pid=$(cat "$dir/pid")
+	test "$pid" != 1
+	/service start
+	test "$pid" = "$(cat "$dir/pid")"
+	/service restart
+	/service status
+	test "$pid" != "$(cat "$dir/pid")"
+	/service stop
+	/service stop
+	if /service status; then exit 1; fi
+done
+echo 'IMPROV-MANAGED slots=2 skipped=7 duplicate=1 restart=1 stop=1'

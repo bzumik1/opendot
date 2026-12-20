@@ -81,6 +81,7 @@ int main(void)
     };
     check(!ioctl(fd, UI_DEV_SETUP, &setup));
     check(!ioctl(fd, UI_DEV_CREATE));
+    check(system("/managed") == 0);
     pid_t pid = start();
     ready(pid);
     ended(start(), 1);
