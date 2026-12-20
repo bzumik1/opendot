@@ -444,9 +444,14 @@ mod tests {
         let boot = Path::new(BOOT);
         let run = Path::new(RUN);
         let stop = std::env::var("POINT").unwrap().parse::<usize>().unwrap();
-        store.save(first()).unwrap();
-        store.install(boot).unwrap();
-        store.install(run).unwrap();
+        if std::env::var("EMPTY_PUBLICATION").as_deref() == Ok("1") {
+            assert!(store.selected().unwrap().is_none());
+            store.empty_runtime(boot, run).unwrap();
+        } else {
+            store.save(first()).unwrap();
+            store.install(boot).unwrap();
+            store.install(run).unwrap();
+        }
         arm(run);
         if stop == 0 {
             store.save_wifi(second()).unwrap();

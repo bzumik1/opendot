@@ -139,44 +139,74 @@ done
 mkdir -m 700 /run/wifi /data/opendot
 chmod 755 /etc/wpa_supplicant
 export OPENDOT_WIFI_RUN=/run/wifi OPENDOT_WIFI_CTRL=/run/wpa_supplicant
-cp /run/client/*.pid /run/wifi/
-for POINT in 1 2 3 4 0; do
-    status=0
-    /test --ignored --exact improv::store::publication::tests::interruption >/run/publog || status=$?
-    if [ "$POINT" = 0 ]; then
-        test "$status" = 0
-        grep -q "^test result: ok. 1 passed;" /run/publog
-        test -f /run/wifi/improv-restore
-    else
-        test "$status" = 76
-        test -f /run/wifi/improv-publish
-    fi
-    boot=/etc/wpa_supplicant/wpa_supplicant.conf
-    runtime=/run/wifi/wpa_supplicant.conf
-    saved=/data/opendot/wpa_supplicant.conf
-    if [ "$POINT" = 3 ]; then
-        cmp -s "$boot" "$saved"
-        if cmp -s "$runtime" "$saved"; then exit 1; fi
-    fi
-    /wpa -i lo -D none -c "$runtime" >/run/profile-log 2>&1 &
-    pid=$!
-    for i in $(seq 1 100); do
-        [ ! -S /run/wpa_supplicant/lo ] || break
-        sleep 0.05
+boot=/etc/wpa_supplicant/wpa_supplicant.conf
+runtime=/run/wifi/wpa_supplicant.conf
+saved=/data/opendot/wpa_supplicant.conf
+printf "%s\n" ctrl_interface=DIR=/run/wpa_supplicant update_config=0 >/run/publication-empty
+for EMPTY_PUBLICATION in 0 1; do
+    export EMPTY_PUBLICATION
+    for POINT in 1 2 3 4 0; do
+        if [ "$EMPTY_PUBLICATION" = 1 ]; then
+            rm -f "$boot" "$runtime" "$saved" "$saved.prev" /run/wifi/*.pid
+        fi
+        status=0
+        /test --ignored --exact improv::store::publication::tests::interruption >/run/publog || status=$?
+        if [ "$POINT" = 0 ]; then
+            test "$status" = 0
+            grep -q "^test result: ok. 1 passed;" /run/publog
+            marker=/run/wifi/improv-restore
+            test ! -e /run/wifi/improv-publish
+        else
+            test "$status" = 76
+            marker=/run/wifi/improv-publish
+            test ! -e /run/wifi/improv-restore
+        fi
+        test -f "$marker"
+        test ! -s "$marker"
+        test ! -e /run/wifi/improv-renew
+        if [ "$EMPTY_PUBLICATION" = 1 ]; then
+            case "$POINT" in
+                1) test ! -e "$saved"; test ! -e "$boot"; cmp -s "$runtime" /run/publication-empty ;;
+                2) test -f "$saved"; test ! -e "$boot"; cmp -s "$runtime" /run/publication-empty ;;
+                3) cmp -s "$boot" "$saved"; cmp -s "$runtime" /run/publication-empty ;;
+                4|0) cmp -s "$boot" "$saved"; cmp -s "$runtime" "$saved" ;;
+            esac
+        elif [ "$POINT" = 3 ]; then
+            cmp -s "$boot" "$saved"
+            if cmp -s "$runtime" "$saved"; then exit 1; fi
+        fi
+        cp /run/client/*.pid /run/wifi/
+        /wpa -i lo -D none -c "$runtime" >/run/profile-log 2>&1 &
+        pid=$!
+        for i in $(seq 1 100); do
+            [ ! -S /run/wpa_supplicant/lo ] || break
+            sleep 0.05
+        done
+        sh /recover step >/run/publication-recovery 2>&1 || { cat /run/publication-recovery; exit 1; }
+        test ! -e /run/wifi/improv-publish
+        test ! -e /run/wifi/improv-restore
+        test -f /run/wifi/improv-renew
+        test ! -s /run/wifi/improv-renew
+        wpa_cli -p /run/wpa_supplicant -i lo list_networks >/run/list
+        grep -q "^network id" /run/list
+        if [ "$EMPTY_PUBLICATION" = 1 ] && [ "$POINT" = 1 ]; then
+            test ! -e "$saved"
+            test ! -e "$boot"
+            cmp -s "$runtime" /run/publication-empty
+            test "$(wc -l </run/list)" = 1
+        else
+            cmp -s "$runtime" "$saved"
+            cmp -s "$boot" "$saved"
+            expected=after
+            if [ "$POINT" = 1 ]; then expected=before; fi
+            test "$(wc -l </run/list)" = 2
+            test "$(tail -1 /run/list | cut -f2)" = "$expected"
+            if grep -Eq "abcdefgh|ijklmnop" "$saved"; then exit 1; fi
+        fi
+        wpa_cli -p /run/wpa_supplicant -i lo terminate >/dev/null
+        wait "$pid"
+        if grep -Eq "abcdefgh|ijklmnop|psk=|ssid=" /run/publog /run/profile-log /run/publication-recovery; then exit 1; fi
+        rm /run/wifi/improv-renew
+        echo "Publication point $POINT (empty runtime start: $EMPTY_PUBLICATION) passed"
     done
-    sh /recover step
-    test ! -e /run/wifi/improv-publish
-    test ! -e /run/wifi/improv-restore
-    test -f /run/wifi/improv-renew
-    cmp -s "$runtime" "$saved"
-    cmp -s "$boot" "$saved"
-    expected=after
-    if [ "$POINT" = 1 ]; then expected=before; fi
-    wpa_cli -p /run/wpa_supplicant -i lo list_networks >/run/list
-    test "$(wc -l </run/list)" = 2
-    test "$(tail -1 /run/list | cut -f2)" = "$expected"
-    wpa_cli -p /run/wpa_supplicant -i lo terminate >/dev/null
-    wait "$pid"
-    rm /run/wifi/improv-renew
-    echo "Publication point $POINT passed"
 done'

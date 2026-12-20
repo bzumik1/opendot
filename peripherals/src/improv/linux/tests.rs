@@ -146,9 +146,35 @@ fn success_preserves_message_boundaries_and_closes() {
     assert!(server.step(|| at(9), &[], |_| panic!()).unwrap().is_none());
     expect(&fd, &[27, 7, 0, 4]);
     expect(&fd, &[27, 15, 0, 1, 0, 1]);
+    let error = receive(&fd, &mut [0; MTU + 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(log.persisted.get(), 1);
     assert_eq!(log.restored.get(), 0);
     assert_eq!(s.poll(at(9)), None);
+}
+
+#[test]
+fn duplicate_command_preserves_pending_trial() {
+    let mut s = Session::default();
+    let (server, fd, log) = pending(&mut s);
+
+    write(&fd, WRITE);
+    let server = step(server, 9, &[], &log);
+    expect(&fd, &[19]);
+    expect(&fd, &[27, 10, 0, 4]);
+    assert!(receive(&fd, &mut [0; MTU + 1]).unwrap().is_none());
+    assert_eq!(log.starts.get(), 1);
+    assert_eq!(log.persisted.get(), 0);
+    assert_eq!(log.restored.get(), 0);
+
+    log.ready.set(true);
+    assert!(server.step(|| at(10), &[], |_| panic!()).unwrap().is_none());
+    expect(&fd, &[27, 7, 0, 4]);
+    expect(&fd, &[27, 15, 0, 1, 0, 1]);
+    let error = receive(&fd, &mut [0; MTU + 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(log.persisted.get(), 1);
+    assert_eq!(log.restored.get(), 0);
 }
 
 #[test]
