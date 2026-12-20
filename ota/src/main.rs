@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod boot_ssh;
+
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -27,7 +29,8 @@ const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
               [--link-timeout-ms N] [--prepare-limit-ms N]
        opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
-       opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT";
+       opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
+       opendot-ota-controller serve-boot-ssh SOCKET PUBLIC_KEY_HEX PRIVATE_DIR USER IPV4 PORT";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -165,7 +168,16 @@ fn observe_boot(key: &str, port: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn serve_sample(stream: &mut UnixStream, device: &DeviceKey, port: u16) -> io::Result<()> {
+enum Transport {
+    Local(u16),
+    Ssh(boot_ssh::Endpoint),
+}
+
+fn serve_sample(
+    stream: &mut UnixStream,
+    device: &DeviceKey,
+    transport: &Transport,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut request = [0; 8];
@@ -173,22 +185,43 @@ fn serve_sample(stream: &mut UnixStream, device: &DeviceKey, port: u16) -> io::R
     if &request != b"observe\n" {
         return stream.write_all(b"{\"ok\":false,\"error\":\"malformed\"}\n");
     }
-    match probe(device, port) {
-        Ok(sample) => writeln!(
+    let result = match transport {
+        Transport::Local(port) => probe(device, *port).ok(),
+        Transport::Ssh(ssh) => remote::probe_via(device, |query| ssh.exchange(device, query))
+            .ok()
+            .map(|sample| observation_json(&sample)),
+    };
+    match result {
+        Some(sample) => writeln!(
             stream,
             "{{\"ok\":true,\"device\":\"{}\",\"observation\":{sample}}}",
             hex(device)
         ),
-        Err(_) => stream.write_all(b"{\"ok\":false,\"error\":\"unavailable\"}\n"),
+        None => stream.write_all(b"{\"ok\":false,\"error\":\"unavailable\"}\n"),
     }
 }
 
-fn serve_boot(path: &Path, key: &str, port: &str) -> Result<(), Box<dyn Error>> {
+fn serve_boot(
+    path: &Path,
+    key: &str,
+    port: &str,
+    ssh: Option<(&str, &str, &str)>,
+) -> Result<(), Box<dyn Error>> {
     let (device, port) = endpoint(key, port)?;
+    let transport = match ssh {
+        Some((dir, user, host)) => Transport::Ssh(boot_ssh::Endpoint::new(
+            dir.into(),
+            user,
+            host,
+            port,
+            &device,
+        )?),
+        None => Transport::Local(port),
+    };
     let listener = api::bind(path)?;
     writeln!(io::stdout(), "ready")?;
     io::stdout().flush()?;
-    let active = Arc::new(());
+    let active = Arc::new(transport);
     for stream in listener.incoming() {
         let mut stream = stream?;
         if Arc::strong_count(&active) > 1 {
@@ -196,7 +229,7 @@ fn serve_boot(path: &Path, key: &str, port: &str) -> Result<(), Box<dyn Error>> 
         }
         let busy = Arc::clone(&active);
         std::thread::Builder::new().spawn(move || {
-            let _ = serve_sample(&mut stream, &device, port);
+            let _ = serve_sample(&mut stream, &device, &busy);
             drop(busy);
             drop(stream);
         })?;
@@ -213,7 +246,10 @@ fn main() -> ExitCode {
         ["serve", state, socket, ..] => {
             serve(&PathBuf::from(state), &PathBuf::from(socket), &args[3..])
         }
-        ["serve-boot", socket, key, port] => serve_boot(Path::new(socket), key, port),
+        ["serve-boot", socket, key, port] => serve_boot(Path::new(socket), key, port, None),
+        ["serve-boot-ssh", socket, key, dir, user, host, port] => {
+            serve_boot(Path::new(socket), key, port, Some((dir, user, host)))
+        }
         ["observe-boot", key, port] => observe_boot(key, port),
         _ => Err(USAGE.into()),
     };

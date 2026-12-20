@@ -69,6 +69,8 @@ for slot in a b; do
     [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
     result="LAB controller enrollment slot=$slot pin=verified short=refused long=refused mismatch=refused regular=refused writes=0"
     [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
+    result="LAB controller stdio slot=$slot signed=2 invalid=refused writable=refused writes=0"
+    [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
     result="LAB trial scenario=split writer=killed copies=2,3 early_settlement=refused watchdog_slot=$slot"
     [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
 done

@@ -41,7 +41,8 @@ fn usage() -> io::Error {
     let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]";
     #[cfg(feature = "cannoli-read-only")]
     let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]
-       opendot-boot-observe --cannoli-read-only (SEED_FILE | --seed-stdin PUBLIC_KEY_HEX) [--samples COUNT | --listen-loopback PORT]";
+       opendot-boot-observe --cannoli-read-only (SEED_FILE | --seed-stdin PUBLIC_KEY_HEX) [--samples COUNT | --listen-loopback PORT]
+       opendot-boot-observe --cannoli-read-only --query-stdin PUBLIC_KEY_HEX";
     io::Error::other(text)
 }
 
@@ -67,13 +68,37 @@ fn arguments(args: &[std::ffi::OsString]) -> io::Result<(&Path, u8)> {
 }
 
 #[cfg(feature = "cannoli-read-only")]
-fn pipe_key(timeout: Duration) -> io::Result<SigningKey> {
+fn pipe_input<const N: usize>(expected: [u8; 32]) -> io::Result<(SigningKey, [u8; N])> {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = std::fs::metadata("/proc/self/fd/0")?.file_type();
+    if !kind.is_fifo() && !kind.is_socket() {
+        return Err(io::Error::other("expected a pipe or socket on stdin"));
+    }
     use std::sync::mpsc::{self, RecvTimeoutError};
     let (writer, reader) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
-        let _ = writer.send(read_seed(io::stdin().lock()));
+        let read = || -> io::Result<_> {
+            let mut input = io::stdin().lock();
+            let mut seed = [0; 32];
+            let mut query = [0; N];
+            input.read_exact(&mut seed)?;
+            input.read_exact(&mut query)?;
+            if input.read(&mut [0])? != 0 {
+                return Err(io::Error::other(
+                    "expected exactly 32 seed bytes and the requested payload",
+                ));
+            }
+            let device = SigningKey::from_bytes(&seed);
+            if device.verifying_key().to_bytes() != expected {
+                return Err(io::Error::other(
+                    "seed does not match the pinned public key",
+                ));
+            }
+            Ok((device, query))
+        };
+        let _ = writer.send(read());
     })?;
-    match reader.recv_timeout(timeout) {
+    match reader.recv_timeout(Duration::from_secs(10)) {
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -108,22 +133,9 @@ impl<'a> Source<'a> {
     }
 
     fn load(self) -> io::Result<SigningKey> {
-        use std::os::unix::fs::FileTypeExt;
         match self {
             Self::File(path) => key(path),
-            Self::Pipe(expected) => {
-                let kind = std::fs::metadata("/proc/self/fd/0")?.file_type();
-                if !kind.is_fifo() && !kind.is_socket() {
-                    return Err(io::Error::other("expected a pipe or socket on stdin"));
-                }
-                let device = pipe_key(Duration::from_secs(10))?;
-                if device.verifying_key().to_bytes() != expected {
-                    return Err(io::Error::other(
-                        "seed does not match the pinned public key",
-                    ));
-                }
-                Ok(device)
-            }
+            Self::Pipe(expected) => Ok(pipe_input::<0>(expected)?.0),
         }
     }
 }
@@ -162,14 +174,18 @@ fn report(
     device: &SigningKey,
     observe: impl FnOnce(&RunningSystem) -> io::Result<bootctl::Snapshot>,
 ) -> Result<(), remote::Error> {
-    remote::report_with(socket, device, || {
-        let running = RunningSystem::read().map_err(io::Error::other)?;
-        let snapshot = observe(&running)?;
-        if RunningSystem::read().map_err(io::Error::other)? != running {
-            return Err(io::Error::other("running identity changed"));
-        }
-        Ok((running, snapshot))
-    })
+    remote::report_with(socket, device, || sample(observe))
+}
+
+fn sample(
+    observe: impl FnOnce(&RunningSystem) -> io::Result<bootctl::Snapshot>,
+) -> io::Result<(RunningSystem, bootctl::Snapshot)> {
+    let running = RunningSystem::read().map_err(io::Error::other)?;
+    let snapshot = observe(&running)?;
+    if RunningSystem::read().map_err(io::Error::other)? != running {
+        return Err(io::Error::other("running identity changed"));
+    }
+    Ok((running, snapshot))
 }
 
 #[cfg(feature = "cannoli-read-only")]
@@ -218,10 +234,20 @@ fn main() -> io::Result<()> {
             Continuous(u16),
             Bounded(u8),
         }
-        let (source, options) = Source::parse(rest)?;
-        let mode = match options {
-            [flag, raw] if flag == "--listen-loopback" => Mode::Continuous(listen_port(raw)?),
-            _ => Mode::Bounded(samples(options)?),
+        let query = matches!(rest, [flag, _] if flag == "--query-stdin");
+        let (source, mode) = if query {
+            let pin = rest[1]
+                .to_str()
+                .and_then(bootctl::identity::unhex)
+                .ok_or_else(usage)?;
+            (Source::Pipe(pin), None)
+        } else {
+            let (source, options) = Source::parse(rest)?;
+            let mode = match options {
+                [flag, raw] if flag == "--listen-loopback" => Mode::Continuous(listen_port(raw)?),
+                _ => Mode::Bounded(samples(options)?),
+            };
+            (source, Some(mode))
         };
         let observer = bootctl_ubi::CannoliObserver::new().map_err(io::Error::other)?;
         let pinned = RunningSystem::read().map_err(io::Error::other)?;
@@ -231,10 +257,16 @@ fn main() -> io::Result<()> {
             }
             observer.observe().map_err(io::Error::other)
         };
-        let device = source.load()?;
-        return match mode {
-            Mode::Continuous(port) => listen(device, port, observe),
-            Mode::Bounded(samples) => serve(device, samples, observe),
+        return match (source, mode) {
+            (Source::Pipe(pin), None) => {
+                let (device, query) = pipe_input(pin)?;
+                let signed = remote::report_query(&device, query, || sample(observe))
+                    .map_err(|_| io::Error::other("boot observation refused"))?;
+                io::stdout().write_all(&signed)
+            }
+            (source, Some(Mode::Continuous(port))) => listen(source.load()?, port, observe),
+            (source, Some(Mode::Bounded(samples))) => serve(source.load()?, samples, observe),
+            _ => Err(usage()),
         };
     }
     let (path, samples) = arguments(&args)?;

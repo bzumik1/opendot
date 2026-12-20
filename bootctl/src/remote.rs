@@ -199,14 +199,33 @@ pub struct Observation {
 
 pub fn probe(socket: TcpStream, device: &DeviceKey) -> Result<Observation, Error> {
     let mut channel = Channel::new(socket);
+    exchange_observation(device, |query| {
+        channel.send(&query)?;
+        channel.finish()?;
+        let signed = channel.take()?;
+        channel.end()?;
+        Ok(signed)
+    })
+}
+
+pub fn probe_via(
+    device: &DeviceKey,
+    exchange: impl FnOnce([u8; 40]) -> io::Result<[u8; SIGNED_STATEMENT_BYTES]>,
+) -> Result<Observation, Error> {
+    exchange_observation(device, |query| Ok(exchange(query)?))
+}
+
+fn exchange_observation(
+    device: &DeviceKey,
+    exchange: impl FnOnce([u8; 40]) -> Result<[u8; SIGNED_STATEMENT_BYTES], Error>,
+) -> Result<Observation, Error> {
     let key =
         VerifyingKey::from_bytes(device).map_err(|_| Error::Control(ControlError::BadStatement))?;
     let nonce = fresh_nonce().map_err(Error::Confirmation)?;
-    channel.send(OBSERVE_HEADER)?;
-    channel.send(&nonce)?;
-    channel.finish()?;
-    let signed = channel.take::<SIGNED_STATEMENT_BYTES>()?;
-    channel.end()?;
+    let mut query = [0; 40];
+    query[..8].copy_from_slice(OBSERVE_HEADER);
+    query[8..].copy_from_slice(&nonce);
+    let signed = exchange(query)?;
     let statement = Statement::open_in(&key, &signed, OBSERVE_CONTEXT)
         .ok_or(Error::Control(ControlError::BadStatement))?;
     if statement.controller_nonce != nonce {
@@ -238,10 +257,32 @@ pub fn report_with(
     }
     let nonce = channel.take()?;
     channel.end()?;
-    let (running, snapshot) = sample().map_err(Error::Source)?;
-    let (_, signed) = Statement::issue(device, &running, &snapshot, nonce, OBSERVE_CONTEXT)
-        .map_err(Error::Confirmation)?;
+    let signed = observation_reply(device, nonce, sample)?;
     channel.send(&signed)?;
     channel.finish()?;
     Ok(())
+}
+
+pub fn report_query(
+    device: &SigningKey,
+    query: [u8; 40],
+    sample: impl FnOnce() -> io::Result<(RunningSystem, Snapshot)>,
+) -> Result<[u8; SIGNED_STATEMENT_BYTES], Error> {
+    if query[..8] != *OBSERVE_HEADER {
+        return Err(Error::Protocol);
+    }
+    let mut nonce = [0; 32];
+    nonce.copy_from_slice(&query[8..]);
+    observation_reply(device, nonce, sample)
+}
+
+fn observation_reply(
+    device: &SigningKey,
+    nonce: [u8; 32],
+    sample: impl FnOnce() -> io::Result<(RunningSystem, Snapshot)>,
+) -> Result<[u8; SIGNED_STATEMENT_BYTES], Error> {
+    let (running, snapshot) = sample().map_err(Error::Source)?;
+    let (_, signed) = Statement::issue(device, &running, &snapshot, nonce, OBSERVE_CONTEXT)
+        .map_err(Error::Confirmation)?;
+    Ok(signed)
 }

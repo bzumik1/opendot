@@ -316,6 +316,22 @@ The host suite exercises concurrent creation and preservation of existing files.
 
 On 20 December 2026 the observer built with stdin support had SHA-256 `67195ce9fcab86f87425bb3e8c8fc39f08e1363f5699793b64bfc21764ddca05`. Extracted from the 7,135,232-byte observer-only SquashFS, it passed all 80 Core checks in the ARM64 lab. Both slot fixtures recorded zero NAND writes during enrollment and sampling. Rebuilding with the observer disabled reproduced all four default image checksums.
 
+### One observation per SSH connection
+
+The Linux lab adapter can serve the same Unix socket using a fresh OpenSSH process per request. This requires the optional U-Boot image with the observer installed, a trusted SSH server with a stable independently verified Ed25519 host key, and an account restricted to the observer command. Use a disposable setup until the server and account restrictions have been verified on the target. Nothing here provisions SSH access on a board.
+
+Use the absolute path of the dedicated directory from `init-boot-key` for PRIVATE_DIR. Add a dedicated non-interactive SSH client key as `identity` and exactly one line `opendot ssh-ed25519 BASE64` with a final newline as `known_hosts`. BASE64 is the verified host public key blob. All four files must be regular files with one link, mode 0600 and the same owner as the 0700 directory. Protect the entire path from concurrent changes, including while OpenSSH reopens the files. Keep this directory outside Core. Share only the private socket directory. Stop the adapter before changing the SSH pin or replacing credentials.
+
+```sh
+opendot-ota-controller serve-boot-ssh SOCKET PUBLIC_KEY_HEX PRIVATE_DIR USER IPV4 PORT
+```
+
+The adapter pins the host under the alias `opendot`, ignores external SSH configuration and agents, and requests no terminal or forwarding. The only remote command is `/usr/bin/opendot-boot-observe --cannoli-read-only --query-stdin PUBLIC_KEY_HEX`. After SSH authentication the remote command receives the observation seed and a fresh 40-byte query on stdin followed by EOF. The observer accepts exactly 72 bytes on a pipe or socket within ten seconds. It checks the public pin and query header, samples once and emits one signed 320-byte response. This design trusts both endpoints with the observation key. It cannot prove the integrity of a compromised host or recipient. Never reuse a confirmation or release key.
+
+The adapter requires a successful exit, exact framing, a matching challenge and a valid signature. It allows five seconds for connection and fourteen seconds overall for the exchange. On failure it returns `unavailable` without retrying or serving a previous response. The next refresh starts independently. Killing the local client does not guarantee a stuck remote command has stopped. One adapter allows 16 attempts per rolling 300 seconds, including failures. Restarting it resets that in-memory limit. Run one adapter per device.
+
+The OTA workflow runs `python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER` with temporary keys, a loopback OpenSSH server and a synthetic signing peer. The ARM64 health and Core guests separately require two valid stdio responses per slot, rejection of malformed input and writable storage, and zero recorded writes. On 20 December 2026 the observer extracted from the optional SquashFS (binary SHA-256 `44f609d35e0ec99f6ebbe8b59612e3b87e938db4429d893bae88ebe99b12aaae`) passed these guest checks and the Core relay passed 80 checks. Rebuilding without the option reproduced the four default checksums. The Core relay used the existing loopback protocol. These tests do not exercise Dropbear or an SSH connection to an Echo.
+
 ### Home Assistant boot sensor
 
 Use the independent `opendot_boot` integration for read-only lab observations. It creates one diagnostic sensor per device and has no update entity, install action, controller signing key or ledger. The [OTA integration](ota-home-assistant.md) is separate. This interface is for supervised testing with synthetic NAND. It is absent from the Echo image.

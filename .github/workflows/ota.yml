@@ -17,6 +17,7 @@ on:
       - "custom_components/opendot_ota/**"
       - "custom_components/opendot_boot/**"
       - "tools/ha_boot_check.py"
+      - "tools/test-boot-ssh.py"
       - "tools/ha_nand_check.py"
       - "tools/ha_ubi_update.py"
       - "tools/ha-ota-check.*"
@@ -53,6 +54,12 @@ jobs:
           bin=$PWD/target/x86_64-unknown-linux-gnu/release
           tools/build-ota-sim-supervisor.sh "$bin/ota-sim-supervisor" -static
           echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Verify signed boot queries over isolated loopback SSH
+        if: matrix.mode == 'all'
+        timeout-minutes: 5
+        run: |
+          test -x /usr/sbin/sshd
+          python3 -IB tools/test-boot-ssh.py "$BIN/opendot-ota-controller"
       - name: Generate signed lists and synthetic payloads at the two image sizes
         if: matrix.mode != 'all'
         run: cargo run --locked -p opendot-ota-sim --example ci_pairs -- target/ci-fixture

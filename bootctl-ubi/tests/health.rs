@@ -297,6 +297,99 @@ fn check_enrollment(running: &bootctl::RunningSystem) {
         "\nLAB controller enrollment slot={} pin=verified short=refused long=refused mismatch=refused regular=refused writes=0",
         running.boot().slot
     );
+    check_stdio(running, pin, &seed);
+}
+
+fn ask_stdio(pin: &str, seed: &[u8], query: &[u8]) -> std::process::Output {
+    use std::io::{ErrorKind, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/observe-cannoli")
+        .args(["--cannoli-read-only", "--query-stdin", pin])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&[seed, query].concat());
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn check_stdio(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
+    use bootctl::identity::{hex, unhex};
+    let before = raw_copies();
+    let current = bootctl::record::parse(&selection::initial(running)).unwrap();
+    let device = unhex::<32>(pin).unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let observation = bootctl::remote::probe_via(&device, |query| {
+            let output = ask_stdio(pin, seed, &query);
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            let signed: [u8; 320] = output
+                .stdout
+                .try_into()
+                .map_err(|_| std::io::Error::other("expected exactly 320 signed bytes"))?;
+            answers.push(signed);
+            Ok(signed)
+        })
+        .unwrap();
+        assert_eq!(observation.seen.running, *running);
+        assert!(!observation.seen.committed && !observation.seen.undecided);
+        assert_eq!(observation.current, Some(current));
+    }
+    assert!(answers[0] != answers[1]);
+
+    let refuse = |seed: &[u8], query: &[u8], reason: &str| {
+        let output = ask_stdio(pin, seed, query);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        for secret in [seed, hex(seed).as_bytes()] {
+            assert!(!output.stderr.windows(secret.len()).any(|w| w == secret));
+        }
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "the refusal did not report: {reason}"
+        );
+    };
+    let mut query = [7; 40];
+    query[..8].copy_from_slice(b"ODREAD2\n");
+    let mut header = query;
+    header[..8].copy_from_slice(b"ODBOOT2\n");
+    let mut long = query.to_vec();
+    long.push(0);
+    let mut wrong = seed.to_vec();
+    wrong[0] ^= 1;
+    refuse(seed, &header, "boot observation refused");
+    refuse(&wrong, &query, "seed does not match the pinned public key");
+    refuse(seed, &[], "failed to fill whole buffer");
+    refuse(seed, &query[..39], "failed to fill whole buffer");
+    refuse(seed, &long, "expected exactly 32 seed bytes");
+    assert!(before == raw_copies());
+    assert_flash_changes(0);
+
+    nand::detach();
+    nand::ctl("reg ubi0 2027 0");
+    nand::attach();
+    nand::settle();
+    nand::ctl("logreset");
+    refuse(seed, &query, "/sys/class/mtd/mtd7/flags");
+    assert!(before == raw_copies());
+    assert_flash_changes(0);
+    nand::detach();
+    attach_read_only();
+    assert!(before == raw_copies());
+    assert_flash_changes(0);
+    println!(
+        "\nLAB controller stdio slot={} signed=2 invalid=refused writable=refused writes=0",
+        running.boot().slot
+    );
 }
 
 fn launch_observer(cannoli: bool, options: &[&str]) -> Observer {
