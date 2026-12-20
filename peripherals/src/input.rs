@@ -361,6 +361,9 @@ impl<D: EventDevice> Inputs<D> {
                 record[2 * WORD + 7],
             ]);
             match (kind, code) {
+                (EV_SW, SW_MUTE_DEVICE) if !matches!(value, 0 | 1) => {
+                    return Err(Error::invalid(WHAT, "invalid mute switch value"));
+                }
                 (EV_SYN, SYN_DROPPED) => {
                     self.drop_packet(&mut events);
                     resync = false;

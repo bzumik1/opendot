@@ -85,7 +85,7 @@ The first matching row wins.
 ### Inputs
 
 - Events are passed on at `SYN_REPORT`. After `SYN_DROPPED` the mute state is `Unknown` until the key and switch states have been read again; the differences then come as events after `Lost`. The last loss in the read must have a following report. Only then does the reader query the kernel at the end of the read. The snapshot supersedes the tail of the buffer, so old button and switch records cannot overwrite the fresh state. The key and switch queries are separate. Linux evdev and the simulator each flush queued events of the queried type. A short press between samples can still disappear.
-- The mute button does not change the mute state; only the switch does.
+- Only the switch reports the mute state. A mute key event alone leaves that state unchanged. A switch value outside 0 and 1 closes the reader, clears held keys and makes mute unknown. The reader rejects the entire read, including earlier button reports in that buffer, even if the invalid switch event has no following sync. This check covers malformed input. It cannot detect a missing hardware event.
 - The polarity of the switch is not measured ([mic.md](mic.md)), so the default polarity is `Unverified` and the mute state stays `Unknown`. The raw switch value is available.
 
 ### Light

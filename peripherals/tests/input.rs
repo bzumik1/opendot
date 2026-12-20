@@ -256,6 +256,32 @@ fn reports_presses_repeats_and_releases() {
 }
 
 #[test]
+fn an_invalid_switch_value_never_unmutes_or_delivers_a_button() {
+    for polarity in [
+        Polarity::SetIsMuted,
+        Polarity::SetIsUnmuted,
+        Polarity::Unverified,
+    ] {
+        for (value, complete) in [(-1, false), (2, true), (i32::MAX, true)] {
+            let mut device = Synthetic::new();
+            device.set = polarity == Polarity::SetIsMuted;
+            let mut inputs = open(device, polarity);
+            assert_ne!(inputs.mute(), Mute::Off);
+            let mut events = vec![(KEY, 138, 1), REPORT, (SW, SW_MUTE_DEVICE, value)];
+            if complete {
+                events.push(REPORT);
+            }
+            inputs.device_mut().send(&events);
+            assert!(matches!(inputs.read(), Err(Error::Invalid(..))));
+            assert_eq!(inputs.switch(), None);
+            assert_eq!(inputs.mute(), Mute::Unknown);
+            assert!(!inputs.held(Button::Action));
+            assert!(matches!(inputs.read(), Err(Error::Closed)));
+        }
+    }
+}
+
+#[test]
 fn mute_needs_a_measured_polarity() {
     for (polarity, clear, set) in [
         (Polarity::Unverified, Mute::Unknown, Mute::Unknown),
