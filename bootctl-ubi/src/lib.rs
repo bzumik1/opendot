@@ -4,6 +4,7 @@ pub mod maintenance;
 pub mod scrub;
 mod sys;
 mod target;
+mod trial;
 mod verify;
 
 use core::fmt;

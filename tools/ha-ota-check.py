@@ -1285,7 +1285,17 @@ async def real_files(home):
         finally:
             await lab.flip_running_byte(active, part)
         check(await lab.pair(active) == pairs["1.1"], f"the lab restored the original {label}")
-    await step("rollback", "1.0")
+    await lab.flip_running_byte(active, 1)
+    try:
+        check(await lab.pair(active) != pairs["1.1"], "the running FIT is still damaged at rollback")
+        await lab.fault("one", "lose-request try-retained 1")
+        await step("rollback", "1.0")
+        check(len(await lab.attempts()) == len(attempts) + 1,
+              "one rollback leaves a damaged running FIT after a lost trial request")
+    finally:
+        await lab.heal("one")
+        await lab.flip_running_byte(active, 1)
+    check(await lab.pair(active) == pairs["1.1"], "the lab restored the retained FIT")
     await step("rollback", "1.1")
     await step("install", "1.0", version="1.0")
     for running, target in (("1.0", "1.1"), ("1.1", "1.0")):

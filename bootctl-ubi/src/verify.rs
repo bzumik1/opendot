@@ -8,7 +8,7 @@ use crate::maintenance::Approvals;
 use crate::target::SlotVolume;
 use crate::{UbiStore, current_target};
 
-fn invalid(reason: &'static str) -> io::Error {
+pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
@@ -37,7 +37,47 @@ fn verify(fit: impl Read, system: impl Read, package: &Package) -> io::Result<()
     Ok(())
 }
 
+pub(crate) struct SlotFiles {
+    fit: SlotVolume,
+    system: SlotVolume,
+    files: [std::fs::File; 2],
+}
+
+fn check(store: &UbiStore, fit: SlotVolume, system: SlotVolume) -> io::Result<()> {
+    if store.failed
+        || store.volume.is_none()
+        || current_target().map_err(io::Error::other)? != store.target
+    {
+        return Err(invalid("slot storage unavailable or changed"));
+    }
+    fit.check()?;
+    system.check()
+}
+
+impl SlotFiles {
+    pub(crate) fn check(&self, store: &UbiStore) -> io::Result<()> {
+        check(store, self.fit, self.system)
+    }
+
+    pub(crate) fn verify(&self, package: &Package) -> io::Result<()> {
+        verify(&self.files[0], &self.files[1], package)
+    }
+}
+
 impl UbiStore {
+    pub(crate) fn open_slot(&self, slot: Slot) -> io::Result<SlotFiles> {
+        let fit = SlotVolume::boot(slot, self.target.major);
+        let system = SlotVolume::system(slot, self.target.major);
+        check(self, fit, system)?;
+        let files = SlotFiles {
+            fit,
+            system,
+            files: [fit.open()?, system.open()?],
+        };
+        files.check(self)?;
+        Ok(files)
+    }
+
     pub fn verify_slot(
         &self,
         slot: Slot,
@@ -48,24 +88,9 @@ impl UbiStore {
         if !approved.builds.holds(package) {
             return Err(invalid("unapproved slot package"));
         }
-        let major = self.target.major;
-        let fit = SlotVolume::boot(slot, major);
-        let system = SlotVolume::system(slot, major);
-        let check = || {
-            if self.failed
-                || self.volume.is_none()
-                || current_target().map_err(io::Error::other)? != self.target
-            {
-                return Err(invalid("slot storage unavailable or changed"));
-            }
-            fit.check()?;
-            system.check()
-        };
-        check()?;
-        let files = (fit.open()?, system.open()?);
-        check()?;
-        verify(&files.0, &files.1, package)?;
-        check()?;
+        let files = self.open_slot(slot)?;
+        files.verify(package)?;
+        files.check(self)?;
         if approvals.read_list()? != bytes {
             return Err(invalid("slot approval changed"));
         }

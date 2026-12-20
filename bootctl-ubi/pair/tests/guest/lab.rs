@@ -611,7 +611,7 @@ fn trial_with(
     control.begin(&order).unwrap();
     assert_eq!(ask(&mut control, dev), Reply::NotYet);
     drop(control);
-    dev.try_slot(&from, slot, seq, &package.identity).unwrap();
+    dev.try_order(&order).unwrap();
     let now = dev.running().unwrap();
     assert_ne!(now.boot_id(), &from);
     assert!(now.boot().trial && now.boot().slot == slot);

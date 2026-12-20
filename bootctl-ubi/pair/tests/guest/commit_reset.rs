@@ -50,6 +50,66 @@ fn cut(index: usize, old: Package, new: Package) -> ! {
     assert_eq!(before.active, slot.other());
     assert_eq!(before.seq, seq);
     assert!(before.is_bootable(slot));
+    if index.is_multiple_of(2 * TORN.len()) {
+        let path = rig.dir.join("approved");
+        let original = fs::read(&path).unwrap();
+        let order = Order {
+            device: unhex(&fs::read_to_string(rig.dir.join("device.pub")).unwrap()).unwrap(),
+            from_boot: from,
+            slot,
+            seq,
+            build: new.identity,
+        };
+        let mut foreign = order;
+        foreign.device[0] ^= 1;
+        let mut stale = order;
+        stale.from_boot[0] ^= 1;
+        for bad in [
+            foreign,
+            stale,
+            Order {
+                seq: bootctl::seq::next(seq),
+                ..order
+            },
+            Order {
+                slot: slot.other(),
+                build: old.identity,
+                ..order
+            },
+        ] {
+            assert!(dev.try_order(&bad).is_err());
+        }
+        for incomplete in [old, new] {
+            fs::write(&path, signed(&[incomplete])).unwrap();
+            assert_eq!(
+                dev.try_order(&order).unwrap_err().to_string(),
+                "unapproved trial pair"
+            );
+        }
+        for fit in [true, false] {
+            let mut other = new;
+            let reason = if fit {
+                other.identity.fit_sha256[31] ^= 1;
+                "FIT digest mismatch"
+            } else {
+                other.identity.system.sha256[31] ^= 1;
+                "system digest mismatch"
+            };
+            assert_eq!(
+                other.identity.system.build_id(),
+                new.identity.system.build_id()
+            );
+            fs::write(&path, signed(&[old, other])).unwrap();
+            let bad = Order {
+                build: other.identity,
+                ..order
+            };
+            assert_eq!(dev.try_order(&bad).unwrap_err().to_string(), reason);
+        }
+        fs::write(&path, original).unwrap();
+        assert_eq!(cache_copies(), copies);
+        assert_eq!(dev.boot_id(), from);
+    }
     let kernel = fs::read_to_string(KERNEL_BOOT).unwrap();
     let digest = protected();
     trial_with(&rig, &mut dev, slot, seq, &new, || {

@@ -402,6 +402,9 @@ fn ubi_ro() -> bool {
 fn active_pair() -> String {
     let [active, old, new] = smalls();
     let mut refused = 0;
+    let mut trial_refusals = 0;
+    let mut rollback_refusals = 0;
+    let mut rollback_allowed = 0;
     for target in Slot::ALL {
         let mut rig = Rig::new(active, old, target);
         for part in Part::ALL {
@@ -436,10 +439,96 @@ fn active_pair() -> String {
             refused += 1;
         }
         watched(&mut rig, new);
+        let mut dev = rig.power_on();
+        let boot = dev.boot_id();
+        let seq = records()[0].seq;
+        let before = cache_copies();
+        for (slot, package) in [(target, new), (target.other(), active)] {
+            for part in Part::ALL {
+                let bytes = part.bytes(&package);
+                let peb = flash_peb(part.id(slot), 0) + 13;
+                nand::settle();
+                nand::ctl("logreset");
+                nand::ctl(&format!("mark {peb} 1 127"));
+                let error = dev.try_slot(&boot, target, seq, &new.identity).unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(|e| e.raw_os_error()),
+                    Some(libc::EBADMSG),
+                    "{slot} {part:?}: {error}"
+                );
+                assert_eq!(
+                    measure(slot, part, &[bytes]).unwrap_err().raw_os_error(),
+                    Some(libc::EBADMSG)
+                );
+                nand::ctl(&format!("mark {peb} 1 0"));
+                nand::settle();
+                assert_eq!(dev.boot_id(), boot);
+                assert_eq!(cache_copies(), before);
+                assert!(nand::log().iter().all(|op| op.class == "read"));
+                trial_refusals += 1;
+            }
+        }
+        let running = dev.running().unwrap();
+        drop(dev);
+        let mut store = UbiStore::open().unwrap();
+        let device =
+            bootctl::identity::unhex(&fs::read_to_string(rig.dir.join("device.pub")).unwrap())
+                .unwrap();
+        let order = bootctl::Order {
+            device,
+            from_boot: boot,
+            slot: target,
+            seq,
+            build: new.identity,
+        };
+        let approvals = bootctl_ubi::maintenance::Approvals {
+            approver: &keys().1,
+            list: &rig.dir.join("approved"),
+        };
+        for slot in Slot::ALL {
+            for part in Part::ALL {
+                let peb = flash_peb(part.id(slot), 0) + 13;
+                nand::settle();
+                nand::ctl("logreset");
+                nand::ctl(&format!("mark {peb} 1 127"));
+                assert_eq!(
+                    store
+                        .authorize_trial(&device, &running, &order, approvals)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EBADMSG)
+                );
+                let rollback = store.authorize_rollback(&device, &running, &order, approvals);
+                if slot == target {
+                    assert_eq!(rollback.unwrap_err().raw_os_error(), Some(libc::EBADMSG));
+                    rollback_refusals += 1;
+                } else {
+                    let request = rollback.unwrap();
+                    rollback_allowed += 1;
+                    assert_eq!(
+                        (request.slot(), request.seq(), request.build()),
+                        (target, seq, &new.identity)
+                    );
+                }
+                nand::ctl(&format!("mark {peb} 1 0"));
+                nand::settle();
+                assert_eq!(cache_copies(), before);
+                assert!(nand::log().iter().all(|op| op.class == "read"));
+            }
+        }
+        drop(store);
         rig.finish();
     }
     assert_eq!(refused, 4);
-    format!("refused={refused} writes=0 retries=2")
+    assert_eq!(
+        (trial_refusals, rollback_refusals, rollback_allowed),
+        (8, 4, 4)
+    );
+    format!(
+        "refused={refused} trial_refusals={trial_refusals} rollback_refusals={rollback_refusals} rollback_allowed={rollback_allowed} writes=0 retries=2"
+    )
 }
 
 fn lease() -> String {

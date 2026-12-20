@@ -40,6 +40,16 @@ After an orderly simulated reboot the boot ID must change, the boot reason must 
 
 The comparison requires the controller result for every trial in order, including the install immediately before each rollback. Each line identifies the slot, the sequence ordered before the trial and the previous number of ledger entries. Earlier guest logs containing only round endpoints cannot pass this comparison.
 
+## Final check before setting trial state
+
+The guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.
+
+The library opens all four volumes read-only and measures both FIT and system pairs against one signed approval list. It keeps the handles through the final record comparison. A same-sequence change to both copies still invalidates the request. The caller needs exclusive cooperation from all writers until restart. This is a local check and does not authenticate a network request.
+
+The `active` group injects uncorrectable reads before an update and immediately before setting trial state. For each target it faults each of the four volumes separately. An install trial must refuse all eight cases without a write or restart. The group also calls `authorize_rollback` directly. This checks both records and the approved target but can leave unreadable running files behind. It must refuse all four target faults and return the correct request for all four running faults. This check issues no reboot.
+
+The guest uses the stricter four-volume check for every healthy transition in the 75-trial comparison, including retained images. The file-backed Home Assistant path distinguishes explicit rollback using [the journal operation](ota-home-assistant.md). Its `real` test damages the running FIT, loses the first rollback request and verifies one successful move to the retained image. Neither path tests an authenticated physical reboot.
+
 ## Resets during signed commits
 
 After building the pair guest with both releases, run `LAB_LOG=commit-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh commitreset` with a fresh log name. The guest orders a trial before booting the candidate. Once the controller signs the confirmation, the synthetic NAND driver resets the ARM64 guest during the first or second record write. Each target slot exercises four page states per write (`none`, `part`, `parity`, `full`). State outside NAND preserves the open order and reference data across guest resets to model a separate controller.

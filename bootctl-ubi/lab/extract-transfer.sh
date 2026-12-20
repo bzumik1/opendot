@@ -2,7 +2,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY [--head]}
-commit=93059a1ef6e6697e2d2f89f343e76d780b1a56db
+commit=c2a37bd0acb49c8de59e799726edd5a736d203cf
 case $# in
 1) ;;
 2) [ "$2" = --head ] || exit 2
@@ -22,10 +22,10 @@ while read -r blob path; do
 	echo "$blob $path"
 done <<'FILES'
 942bea6c0e80b85ed6297637f9cd0ded3c1ca5d2 ota-sim/src/conditions.rs
-90dfa262ceaeb32dc7dcc3c68ca438e6fe1a9478 ota-sim/src/device.rs
+884e4747903e3dc5a552ee45ab4671f63805c41a ota-sim/src/device.rs
 49d44a1939f7920bd3bbce8f9f3bd469efd56d2d ota-sim/src/faults.rs
 81533d80e25f96a5188586bdadb4c799e348ff49 ota-sim/src/supervision.rs
-93fc1cfd8b2ac97aa18477351ad9437b876a2af2 ota-sim/src/volumes.rs
+15a1bd13c09be892119bce53d6aa8bdffee180e7 ota-sim/src/volumes.rs
 2eab6042c88048f2e96f51048fe398ba806a01d7 ota/src/approved.rs
 763bcc518977b95f059725e9cfefbe7d9b302f85 ota/src/files.rs
 e219696166514ed1981cbf8082bdb84360ec5973 ota/src/measure.rs

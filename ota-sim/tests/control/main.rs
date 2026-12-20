@@ -1455,8 +1455,16 @@ fn explicit_rollback_can_leave_a_damaged_running_pair() {
     let mut broken = fs::read(&path).unwrap();
     broken[0] ^= 1;
     fs::write(&path, broken).unwrap();
+    let request = id();
+    b.fault("one", "lose-request try-retained 100000");
+    b.service().rollback(&request, "one").unwrap();
+    b.lost("one", "try-retained");
+    b.stop();
+    assert_eq!(b.outcomes(), [Outcome::Committed, Outcome::Started]);
     b.fault("one", "lose-request try-retained 1");
-    assert_eq!(b.rollback("one"), None);
+    b.start();
+    assert_eq!(b.finish(&request), None);
+    assert_eq!(b.outcomes(), [Outcome::Committed, Outcome::Committed]);
     assert_eq!(
         fs::read_to_string(b.dir.join("one/fault")).unwrap(),
         "lose-request try-retained 0"

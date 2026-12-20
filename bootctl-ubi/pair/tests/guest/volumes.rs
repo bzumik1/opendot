@@ -198,6 +198,26 @@ pub fn tail_is_blank(slot: Slot, part: Part, bytes: u32) -> io::Result<bool> {
 }
 
 impl Volumes {
+    pub fn authorize_trial(
+        &self,
+        store: &mut bootctl::file::FileStore,
+        device: &bootctl::confirm::DeviceKey,
+        running: &bootctl::RunningSystem,
+        order: &bootctl::Order,
+        approver: &bootctl::confirm::VerifyingKey,
+        list: &Path,
+    ) -> io::Result<bootctl::TrialRequest> {
+        if self.approved != list {
+            return Err(io::Error::other("wrong approval path"));
+        }
+        store.ubi().authorize_trial(
+            device,
+            running,
+            order,
+            bootctl_ubi::maintenance::Approvals { approver, list },
+        )
+    }
+
     pub fn create(dir: &Path) -> io::Result<Volumes> {
         fs::create_dir(dir)?;
         Volumes::open(dir)

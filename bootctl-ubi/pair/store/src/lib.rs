@@ -50,6 +50,10 @@ pub mod file {
     }
 
     impl FileStore {
+        pub fn ubi(&mut self) -> &mut UbiStore {
+            &mut self.store
+        }
+
         pub fn ops(&self) -> u64 {
             self.ops
         }
