@@ -108,10 +108,39 @@ fn recover(step: usize, header: &str, ledger: &str, old: Package, new: Package) 
     let package = if committed { new } else { old };
     let rig = Rig::resumed([old, new, old], slot, "/recovered");
     let volumes = crate::volumes::Volumes::open(&rig.dir.join("volumes")).unwrap();
+    let store = bootctl_ubi::UbiStore::open().unwrap();
+    let approvals = bootctl_ubi::maintenance::Approvals {
+        approver: &crate::trust::approver_key().verifying_key(),
+        list: &rig.dir.join("approved"),
+    };
     let loads = Slot::ALL.map(|s| {
         let expected = if s == slot { new } else { old };
+        store.verify_slot(s, &expected, approvals).unwrap();
+        if step == 1 {
+            let other = if s == slot { old } else { new };
+            let mut mixed = expected;
+            mixed.identity.system = other.identity.system;
+            for (bad, message) in [
+                (other, "FIT digest mismatch"),
+                (mixed, "unapproved slot package"),
+            ] {
+                assert_eq!(
+                    store
+                        .verify_slot(s, &bad, approvals)
+                        .unwrap_err()
+                        .to_string(),
+                    message
+                );
+            }
+            let wrong = bootctl_ubi::maintenance::Approvals {
+                approver: &controller_key().verifying_key(),
+                ..approvals
+            };
+            assert!(store.verify_slot(s, &expected, wrong).is_err());
+        }
         volumes.read_back(s).unwrap() == expected
     });
+    drop(store);
     assert_eq!(loads, [true; 2]);
     let c = c_boot(
         0,

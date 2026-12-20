@@ -1,0 +1,121 @@
+use std::io::{self, Read};
+
+use bootctl::Slot;
+use bootctl::approved::Package;
+use sha2::{Digest, Sha256};
+
+use crate::maintenance::Approvals;
+use crate::target::SlotVolume;
+use crate::{UbiStore, current_target};
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn digest(reader: impl Read, len: u32) -> io::Result<[u8; 32]> {
+    let mut sha = Sha256::new();
+    let mut input = reader.take(u64::from(len));
+    let mut buf = vec![0; 65536];
+    while input.limit() != 0 {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(sha.finalize().into())
+}
+
+fn verify(fit: impl Read, system: impl Read, package: &Package) -> io::Result<()> {
+    let build = &package.identity;
+    if digest(fit, package.fit_bytes)? != build.fit_sha256 {
+        return Err(invalid("FIT digest mismatch"));
+    }
+    if digest(system, build.system.bytes)? != build.system.sha256 {
+        return Err(invalid("system digest mismatch"));
+    }
+    Ok(())
+}
+
+impl UbiStore {
+    pub fn verify_slot(
+        &self,
+        slot: Slot,
+        package: &Package,
+        approvals: Approvals<'_>,
+    ) -> io::Result<()> {
+        let (bytes, approved) = approvals.authorize()?;
+        if !approved.builds.holds(package) {
+            return Err(invalid("unapproved slot package"));
+        }
+        let major = self.target.major;
+        let fit = SlotVolume::boot(slot, major);
+        let system = SlotVolume::system(slot, major);
+        let check = || {
+            if self.failed
+                || self.volume.is_none()
+                || current_target().map_err(io::Error::other)? != self.target
+            {
+                return Err(invalid("slot storage unavailable or changed"));
+            }
+            fit.check()?;
+            system.check()
+        };
+        check()?;
+        let files = (fit.open()?, system.open()?);
+        check()?;
+        verify(&files.0, &files.1, package)?;
+        check()?;
+        if approvals.read_list()? != bytes {
+            return Err(invalid("slot approval changed"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bootctl::identity::{BuildIdentity, SystemId};
+
+    #[test]
+    fn exact_signed_lengths_exclude_padding_but_require_every_payload_byte() {
+        let mut fit = vec![3; 65538];
+        let mut system = vec![7; 131074];
+        let package = Package {
+            fit_bytes: 65537,
+            identity: BuildIdentity {
+                fit_sha256: Sha256::digest(&fit[..65537]).into(),
+                system: SystemId {
+                    bytes: 131073,
+                    sha256: Sha256::digest(&system[..131073]).into(),
+                },
+            },
+        };
+        fit[65537] = 0xff;
+        system[131073] = 0xff;
+        verify(&fit[..], &system[..], &package).unwrap();
+        for (f, s) in [(&fit[..65536], &system[..]), (&fit[..], &system[..131072])] {
+            assert_eq!(
+                verify(f, s, &package).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        for index in [0, 65536] {
+            fit[index] ^= 1;
+            assert_eq!(
+                verify(&fit[..], &system[..], &package).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            fit[index] ^= 1;
+        }
+        for index in [0, 131072] {
+            system[index] ^= 1;
+            assert_eq!(
+                verify(&fit[..], &system[..], &package).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            system[index] ^= 1;
+        }
+    }
+}

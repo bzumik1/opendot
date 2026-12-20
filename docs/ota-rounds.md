@@ -46,6 +46,10 @@ After building the pair guest with both releases, run `LAB_LOG=commit-reset.log 
 
 After each reset the guest checks the kernel boot ID, both raw copies, both pairs of payloads and the C boot selector before repair. An incomplete first write leaves the old slot selected. A complete first write or any interruption of the second write selects the new slot. After repair both copies must agree. The controller checks a signed statement twice, once after recovery and again after UBI reattachment and another simulated boot. The host checks all 16 cases in order, including ten committed orders and six failed orders with the old slot running.
 
+The guest also calls `UbiStore::verify_slot` on both slots before repair. With the cache writer held, the library verifies the installed approval list and requires one entry matching the entire expected package. It opens the corresponding dynamic boot and system volumes read-only, checks the node identities, geometry and update and corruption markers, and hashes precisely the signed lengths. Both handles stay open for both reads. It rechecks the storage and the approval bytes before returning success. The separate guest reader must agree. On the first restart the guest also tries the other approved package, a mixed pair and a different approval key on each slot. All must fail.
+
+Verification covers the signed payloads only. It does not check unused volume tails, establish the freshness of the approval list, or authorize a write. The caller still needs to establish the running slot and the boot record state. The cache writer serializes cooperating clients only. The synthetic NAND guard on `UbiStore::open` remains in effect.
+
 This exercises Linux UBI and the selection code. The guest never executes the selected FIT. The saved order does not test the durability of a controller filesystem. Guest resets do not count towards physical power cuts.
 
 ## Record rechecks on 20 December 2026

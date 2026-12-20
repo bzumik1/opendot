@@ -42,27 +42,49 @@ fn expect(dir: &Path, name: &str, want: &str) -> Result<(), UbiError> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct BootVolume {
+pub(crate) struct SlotVolume {
+    system: bool,
     slot: Slot,
     major: u32,
 }
 
-impl BootVolume {
-    pub fn new(slot: Slot, major: u32) -> Self {
-        Self { slot, major }
+impl SlotVolume {
+    pub fn boot(slot: Slot, major: u32) -> Self {
+        Self {
+            slot,
+            major,
+            system: false,
+        }
+    }
+
+    pub fn system(slot: Slot, major: u32) -> Self {
+        Self {
+            slot,
+            major,
+            system: true,
+        }
     }
 
     fn id(self) -> u32 {
-        7 + u32::from(self.slot.index())
+        (if self.system { 9 } else { 7 }) + u32::from(self.slot.index())
     }
 
     fn check_attributes(self, class: &Path) -> Result<(), UbiError> {
         let volume = class.join(format!("ubi0_{}", self.id()));
-        expect(&volume, "name", &format!("boot_{}", self.slot))?;
+        let (prefix, lebs) = if self.system {
+            ("system", 508)
+        } else {
+            ("boot", 53)
+        };
+        expect(&volume, "name", &format!("{prefix}_{}", self.slot))?;
         expect(&volume, "type", "dynamic")?;
-        expect(&volume, "reserved_ebs", "53")?;
+        expect(&volume, "reserved_ebs", &lebs.to_string())?;
         expect(&volume, "usable_eb_size", &VOLUME_LEB_BYTES.to_string())?;
-        expect(&volume, "data_bytes", &crate::scrub::BOOT_BYTES.to_string())?;
+        expect(
+            &volume,
+            "data_bytes",
+            &(lebs * VOLUME_LEB_BYTES).to_string(),
+        )?;
         expect(&volume, "alignment", "1")?;
         expect(&volume, "upd_marker", "0")?;
         expect(&volume, "corrupted", "0")?;
@@ -80,7 +102,7 @@ impl BootVolume {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "wrong boot volume node",
+                "wrong slot volume node",
             ));
         }
         Ok(())
@@ -208,22 +230,29 @@ mod tests {
     }
 
     #[test]
-    fn both_boot_volumes_require_the_exact_slot_geometry_and_health() {
+    fn all_slot_volumes_require_the_exact_slot_geometry_and_health() {
         let root = tree("boot");
         let class = root.join("ubi");
-        for (slot, id, label, dev) in [
-            (Slot::A, 7, "boot_a", "245:8"),
-            (Slot::B, 8, "boot_b", "245:9"),
+        for (slot, id, label, dev, lebs, bytes) in [
+            (Slot::A, 7, "boot_a", "245:8", "53", "13676544"),
+            (Slot::B, 8, "boot_b", "245:9", "53", "13676544"),
+            (Slot::A, 9, "system_a", "245:10", "508", "131088384"),
+            (Slot::B, 10, "system_b", "245:11", "508", "131088384"),
         ] {
-            let boot = BootVolume::new(slot, 245);
+            let volume = if id < 9 {
+                SlotVolume::boot
+            } else {
+                SlotVolume::system
+            };
+            let boot = volume(slot, 245);
             let dir = class.join(format!("ubi0_{id}"));
-            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(&dir).unwrap();
             let fields = [
                 ("name", label, "uboot_a"),
                 ("type", "dynamic", "static"),
-                ("reserved_ebs", "53", "52"),
+                ("reserved_ebs", lebs, "52"),
                 ("usable_eb_size", "258048", "262144"),
-                ("data_bytes", "13676544", "13676543"),
+                ("data_bytes", bytes, "13676543"),
                 ("alignment", "1", "2"),
                 ("upd_marker", "0", "1"),
                 ("corrupted", "0", "1"),
@@ -233,7 +262,7 @@ mod tests {
                 fs::write(dir.join(field), format!("{value}\n")).unwrap();
             }
             boot.check_attributes(&class).unwrap();
-            assert!(BootVolume::new(slot, 246).check_attributes(&class).is_err());
+            assert!(volume(slot, 246).check_attributes(&class).is_err());
             for (field, value, wrong) in fields {
                 let path = dir.join(field);
                 fs::remove_file(&path).unwrap();

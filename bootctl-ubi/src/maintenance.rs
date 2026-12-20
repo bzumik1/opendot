@@ -13,7 +13,7 @@ use bootctl::{BootInfo, BootReason, BuildIdentity, RunningSystem};
 use sha2::{Digest, Sha256};
 
 use crate::scrub::{BOOT_BYTES, poll_prepared, read_pair};
-use crate::target::BootVolume;
+use crate::target::SlotVolume;
 use crate::{UbiError, UbiStore, current_target};
 
 const EARLIEST: u32 = 1_796_083_200;
@@ -68,7 +68,7 @@ impl Approvals<'_> {
         poll_inner(dir, Some(sample), uptime, running, self, None, || Ok(()))
     }
 
-    fn read_list(&self) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_list(&self) -> io::Result<Vec<u8>> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -96,7 +96,7 @@ impl Approvals<'_> {
         Ok(bytes)
     }
 
-    fn authorize(&self) -> io::Result<(Vec<u8>, Approved)> {
+    pub(crate) fn authorize(&self) -> io::Result<(Vec<u8>, Approved)> {
         let bytes = self.read_list()?;
         let approved = Approved::open(self.approver, &bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -242,8 +242,8 @@ fn poll_inner(
                 "boot records do not authorize maintenance",
             ));
         }
-        let volumes = Slot::ALL.map(|slot| BootVolume::new(slot, held.target.major));
-        let check = move || volumes.into_iter().try_for_each(BootVolume::check);
+        let volumes = Slot::ALL.map(|slot| SlotVolume::boot(slot, held.target.major));
+        let check = move || volumes.into_iter().try_for_each(SlotVolume::check);
         check()?;
         Ok(move || {
             let [a, b] = volumes;
