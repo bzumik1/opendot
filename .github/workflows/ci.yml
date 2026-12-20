@@ -153,6 +153,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
           qemu-${{ matrix.arch }} target/${{ matrix.target }}/release/opendot-agent status |
             jq -e '.os == "linux" and .arch == "${{ matrix.arch }}" and (.mem_total_kib > 0) and (.uptime_s >= 0)'
+      - name: Check supervisor recovery during router outages under ARM64 QEMU
+        if: matrix.arch == 'aarch64'
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sh tools/test-supervisor-arm64.sh
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"

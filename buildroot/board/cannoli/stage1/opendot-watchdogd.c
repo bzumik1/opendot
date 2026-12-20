@@ -600,7 +600,8 @@ int main(void)
 {
 	int wdt, proc, sys, reports = -1, requests = -1;
 	const char *last = "";
-	long last_alive = 0, net_since = -1, net_lost_since = -1;
+	long last_alive = 0, net_since = -1;
+	long long net_lost_since = -1;
 	uint32_t fail_count = 0, trial_cell;
 	struct report report = { .fed = -1, .confirmed = -1, .committed = -1 };
 	struct boot boot = { 0 };
@@ -717,7 +718,7 @@ int main(void)
 				say("network lost");
 			net_since = -1;
 			if (net_seen && net_lost_since < 0)
-				net_lost_since = now;
+				net_lost_since = checked;
 		}
 		if (clear_pending && net && now - net_since >= CLEAR_AFTER_SECONDS && (!trial || report.confirmed >= 0)) {
 			if (clear_fail_count(sys)) {
@@ -765,10 +766,12 @@ int main(void)
 		}
 		if (request.found)
 			answer(requests, &request, &boot, &report);
-		if (feed && net_lost_since >= 0 && now - net_lost_since >= NET_LOST_SECONDS) {
+		if (feed && net_lost_since >= 0 && checked - net_lost_since >= NET_LOST_SECONDS * 100LL) {
 			say("network lost for %d s, rebooting once", NET_LOST_SECONDS);
 			sync();
-			reboot(RB_AUTOBOOT);
+			if (reboot(RB_AUTOBOOT) < 0)
+				say("network recovery reboot failed (errno %d), waiting another %d s", errno, NET_LOST_SECONDS);
+			net_lost_since = uptime_centis();
 		}
 		sleep(CHECK_SECONDS);
 	}

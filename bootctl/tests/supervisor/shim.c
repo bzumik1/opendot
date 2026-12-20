@@ -29,7 +29,7 @@ static struct {
 	const char *name;
 	int calls;
 } counted[] = { { "null", 0 }, { "root", 0 }, { "dup2", 0 }, { "fork", 0 }, { "pipe", 0 }, { "setfl", 0 },
-	       { "fdopen", 0 }, { "read", 0 }, { "settimeout", 0 }, { "gettimeout", 0 }, { "nofile", 0 } };
+	       { "fdopen", 0 }, { "read", 0 }, { "settimeout", 0 }, { "gettimeout", 0 }, { "nofile", 0 }, { "reboot", 0 } };
 
 int __real_open(const char *path, int flags, ...);
 int __real_ioctl(int fd, unsigned long request, ...);
@@ -274,5 +274,5 @@ void __wrap_sync(void)
 int __wrap_reboot(int how)
 {
 	dprintf(events, "reboot %lld %#x\n", clock_cs, (unsigned int)how);
-	return 0;
+	return refused("reboot") ? -1 : 0;
 }

@@ -558,6 +558,65 @@ fn a_router_outage_still_ends_in_one_orderly_reboot_after_an_hour() {
 }
 
 #[test]
+fn refused_reboot_waits_another_hour_while_the_watchdog_keeps_feeding() {
+    let boot = info(Slot::A, BootReason::Normal, SEQ);
+    let mut board = Board::start(&shm("reboot-refused"), &boot, &boot_id(1), Round::at(1000));
+    let down = |at| Round {
+        address: false,
+        faults: "reboot=1",
+        ..Round::at(at)
+    };
+    for at in [1550, 361_549, 361_550, 362_050, 721_549] {
+        board.round(down(at));
+        let report = report_of(&board, at);
+        assert!(report.alive() && report.feed() && !report.network());
+        assert_eq!(report.keepalive(), Keepalive::Accepted);
+    }
+    let attempts = |board: &Board| {
+        board
+            .events()
+            .into_iter()
+            .filter(|e| e == "sync" || e.starts_with("reboot "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(attempts(&board), ["sync", "reboot 361550 0x1234567"]);
+    assert_eq!(
+        board
+            .log()
+            .matches("network recovery reboot failed (errno 1)")
+            .count(),
+        1
+    );
+    board.round(down(721_550));
+    board.round(down(722_050));
+    assert_eq!(attempts(&board).len(), 4);
+    board.round(Round::at(722_550));
+    board.round(down(723_050));
+    board.round(down(1_083_049));
+    assert_eq!(attempts(&board).len(), 4);
+    board.round(down(1_083_050));
+    board.round(down(1_083_550));
+    assert_eq!(
+        attempts(&board),
+        [
+            "sync",
+            "reboot 361550 0x1234567",
+            "sync",
+            "reboot 721550 0x1234567",
+            "sync",
+            "reboot 1083050 0x1234567"
+        ]
+    );
+    assert_eq!(
+        board
+            .log()
+            .matches("network recovery reboot failed (errno 1)")
+            .count(),
+        3
+    );
+}
+
+#[test]
 fn a_committed_boot_reports_health_but_never_a_confirmation() {
     let fallback = info(Slot::B, BootReason::Fallback, SEQ);
     let mut board = Board::start(&shm("fallback"), &fallback, &boot_id(1), Round::at(1000));
