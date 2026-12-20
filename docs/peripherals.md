@@ -75,6 +75,8 @@ The scans are sequential. They can miss brief changes or a lost hardware edge. T
 
 On 20 December 2026 the owner reported seeing no red light during the earlier two taps. Linux recorded switch values 1 then 0 during that check. In a separate attended run from RAM, the LP5036 baseline showed `switch=0 sysfs_nonzero=0 sysfs_red_only=0`. The 60 second window expired without a recorded tap. The supervisor reaped the observer with exit 1. No comparison was possible. The tracked interrupts, kernel log, boot and service PIDs were unchanged, all twelve PCM substreams were closed before and after, and the temporary files and lock were removed. The baseline cannot be paired with the earlier taps.
 
+In a [second attended RAM check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7891327354), the owner pressed Action. The Action interrupt count increased by two and both Mute counters stayed unchanged. The observer rejected the unexpected input sequence and the supervisor reported exit 1. This verifies refusal of Action on the board. It provides no evidence about Mute polarity or the ring response to Mute.
+
 ### ARM64 checks of the Mute observer
 
 The [Mute and ring test](../tools/input-probe/mute_ring.rs) runs the supervised CLI against Linux evdev and twelve LED class devices. Two separate QEMU boots expose one synthetic platform driver each. This exercises the same discovery checks as the CLI on the board, including the driver name and each module's channel order.
