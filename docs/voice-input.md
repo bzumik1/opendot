@@ -294,7 +294,9 @@ Any error clears the whole destination before requesting a halt. A timeout, shor
 
 The agent's capture handler maps an overrun to `Input::xrun` and all other capture failures to `Input::fault`. Both clear the wake listener and invalidate the switch state. The streaming and wake listener tests above also exercise all eight fault variants. The simulated console advances its own frame count on an injected xrun. A PCM fault does not advance that simulated clock.
 
-The library reader has no device opener or ALSA link dependency. Only the guest test supplies an ALSA implementation of `CapturePcm`. The shipped agent still has no physical microphone input. The test backend checks the Loopback card and asserts its parameters in the guest. Production device identity, negotiation, mute evidence and board measurements remain open.
+The default reader uses no ALSA symbols. Two mutually exclusive Rust cfgs link libasound on 64-bit Linux (aarch64 or x86_64). Only `opendot_aloop` exposes the Loopback opener for generated data. The crate-private `opendot_ul9` opener would start physical microphone capture. It has no caller and cannot be built with the `simulation` feature. Image builds must set neither cfg. The CI lab compiles both backends and tests their checks without opening devices.
+
+The backend verifies the card and PCM identity before opening and again before starting. It refuses software conversion and checks the installed hardware parameters, monotonic timestamps and readiness threshold. The UL9 identifiers come from driver source. Hardware identity, timing and physical mute evidence still need measurement before enabling any caller.
 
 ## Six-channel capture and encrypted voice in ARM64 QEMU
 

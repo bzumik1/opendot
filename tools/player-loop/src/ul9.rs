@@ -1,108 +1,23 @@
-#[path = "ul9_status.rs"]
-mod status;
-
 use super::require_guest;
 use std::{
-    ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
     fs,
     io::Write,
     process::{Command, Stdio},
-    ptr, thread,
+    thread,
     time::Duration,
 };
 use voice_input::{
-    capture::{self, CapturePcm, Fault},
-    pointer::Observation,
+    FRAME_BYTES as FRAME,
+    alsa::{self, PERIOD, Stream},
+    capture::Fault,
 };
 
-const PERIOD: usize = 1920;
-const FRAME: usize = 24;
 const BYTES: usize = FRAME * PERIOD;
-const CAPTURE: c_int = 1;
-const NONBLOCK: c_int = 1;
-const S32_LE: c_int = 10;
-const INTERLEAVED: c_int = 3;
-
-#[link(name = "asound")]
-unsafe extern "C" {
-    fn snd_pcm_open(
-        pcm: *mut *mut c_void,
-        name: *const c_char,
-        stream: c_int,
-        mode: c_int,
-    ) -> c_int;
-    fn snd_pcm_close(pcm: *mut c_void) -> c_int;
-    fn snd_pcm_type(pcm: *mut c_void) -> c_int;
-    fn snd_pcm_set_params(
-        pcm: *mut c_void,
-        format: c_int,
-        access: c_int,
-        channels: c_uint,
-        rate: c_uint,
-        resample: c_int,
-        latency: c_uint,
-    ) -> c_int;
-    fn snd_pcm_start(pcm: *mut c_void) -> c_int;
-    fn snd_pcm_wait(pcm: *mut c_void, ms: c_int) -> c_int;
-    fn snd_pcm_readi(pcm: *mut c_void, data: *mut c_void, frames: c_ulong) -> c_long;
-    fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
-}
-
-fn pcm_error(code: i32) -> Fault {
-    if code == -libc::EPIPE {
-        Fault::Xrun
-    } else {
-        Fault::Errno(code)
-    }
-}
-
-struct Backend {
-    pcm: *mut c_void,
-    monitor: status::Monitor,
-}
-
-impl CapturePcm for Backend {
-    fn wait(&mut self, limit: Duration) -> Result<bool, Fault> {
-        match unsafe { snd_pcm_wait(self.pcm, limit.as_millis() as c_int) } {
-            0 => Ok(false),
-            1 => Ok(true),
-            n if n < 0 => Err(pcm_error(n)),
-            _ => Err(Fault::State),
-        }
-    }
-
-    fn status(&mut self) -> Result<Observation, Fault> {
-        self.monitor.status(self.pcm)
-    }
-
-    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, Fault> {
-        let frames = bytes.len() / FRAME;
-        let rc = unsafe { snd_pcm_readi(self.pcm, bytes.as_mut_ptr().cast(), frames as c_ulong) };
-        usize::try_from(rc).map_err(|_| pcm_error(rc as i32))
-    }
-
-    fn halt(&mut self) -> Result<(), Fault> {
-        match unsafe { snd_pcm_drop(self.pcm) } {
-            0 => Ok(()),
-            rc => Err(pcm_error(rc)),
-        }
-    }
-}
 
 struct Reader {
-    pcm: *mut c_void,
-    inner: capture::Reader<Backend>,
+    inner: Stream,
     count: u64,
     max_error: u64,
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        let _ = self.inner.halt();
-        if !self.pcm.is_null() {
-            unsafe { snd_pcm_close(self.pcm) };
-        }
-    }
 }
 
 impl Reader {
@@ -118,31 +33,8 @@ impl Reader {
             let path = format!("/proc/asound/card0/{sub}/sub0/status");
             assert_eq!(fs::read_to_string(path).unwrap().trim(), "closed");
         }
-        let monitor = status::Monitor::new();
-        let mut handle = ptr::null_mut();
-        assert_eq!(
-            unsafe { snd_pcm_open(&raw mut handle, c"hw:0,1,0".as_ptr(), CAPTURE, NONBLOCK) },
-            0
-        );
-        let reader = Self {
-            pcm: handle,
-            inner: capture::Reader::new(
-                Backend {
-                    pcm: handle,
-                    monitor,
-                },
-                PERIOD,
-                4 * PERIOD,
-            )
-            .unwrap(),
-            count: 0,
-            max_error: 0,
-        };
-        assert_eq!(unsafe { snd_pcm_type(handle) }, 0);
-        assert_eq!(
-            unsafe { snd_pcm_set_params(handle, S32_LE, INTERLEAVED, 6, 96000, 0, 80000) },
-            0
-        );
+        assert_eq!(alsa::verify_ul9_control(), Err(alsa::OpenError::Card));
+        let inner = Stream::open_loopback().unwrap();
         let params = fs::read_to_string("/proc/asound/card0/pcm1c/sub0/hw_params").unwrap();
         for field in [
             "access: RW_INTERLEAVED",
@@ -154,9 +46,11 @@ impl Reader {
         ] {
             assert!(params.lines().any(|line| line == field), "{params}");
         }
-        status::configure(handle);
-        assert_eq!(unsafe { snd_pcm_start(handle) }, 0);
-        reader
+        Self {
+            inner,
+            count: 0,
+            max_error: 0,
+        }
     }
 
     fn period(&mut self, bytes: &mut [u8]) -> Result<voice_input::Captured, Fault> {
@@ -166,16 +60,12 @@ impl Reader {
         Ok(timing.end)
     }
 
-    fn close(mut self) {
-        let stopped = self.inner.halt();
-        let handle = std::mem::replace(&mut self.pcm, ptr::null_mut());
-        let closed = unsafe { snd_pcm_close(handle) };
-        assert_eq!((stopped, closed), (Ok(()), 0));
+    fn close(self) {
+        let peak = self.inner.peak_avail();
+        self.inner.close().unwrap();
         println!(
             "UL9 clock checked={} peak_avail={} max_abs_ns={}",
-            self.count,
-            self.inner.peak_avail(),
-            self.max_error
+            self.count, peak, self.max_error
         );
     }
 }
@@ -184,15 +74,6 @@ pub(crate) fn roundtrip(source: &[u8]) -> Vec<u8> {
     let mut clip = Vec::with_capacity(source.len());
     stream(source, None, |part| clip.extend_from_slice(part.unwrap())).unwrap();
     clip
-}
-
-fn skip_period(reader: &Reader, bytes: &mut [u8]) {
-    assert_eq!(bytes.len(), BYTES);
-    assert_eq!(unsafe { snd_pcm_wait(reader.pcm, 500) }, 1);
-    assert_eq!(
-        unsafe { snd_pcm_readi(reader.pcm, bytes.as_mut_ptr().cast(), PERIOD as c_ulong) },
-        PERIOD as c_long
-    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -286,7 +167,7 @@ pub(crate) fn stream(
         let result = if let Some(action) = interruption {
             match action {
                 Interruption::Overrun => thread::sleep(Duration::from_millis(160)),
-                Interruption::Missed => skip_period(&reader, &mut buffer),
+                Interruption::Missed => reader.inner.skip_loopback_period(&mut buffer).unwrap(),
             }
             buffer.fill(0x55);
             let result = reader
@@ -365,7 +246,7 @@ fn missed_period() {
     let mut reader = Reader::open();
     let mut bytes = vec![0; BYTES];
     reader.period(&mut bytes).unwrap();
-    skip_period(&reader, &mut bytes);
+    reader.inner.skip_loopback_period(&mut bytes).unwrap();
     for _ in 0..2 {
         bytes.fill(0x55);
         assert!(matches!(reader.period(&mut bytes), Err(Fault::Clock(_))));
@@ -377,17 +258,7 @@ fn missed_period() {
 
 pub(crate) fn monotonic() -> voice_input::Clock {
     use std::sync::Arc;
-    Arc::new(|| {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) },
-            0
-        );
-        status::nanos(now).unwrap()
-    })
+    Arc::new(|| alsa::monotonic_ns().unwrap())
 }
 
 pub(crate) fn timed_stream<T>(

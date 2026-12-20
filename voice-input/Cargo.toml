@@ -8,8 +8,12 @@ publish = false
 simulation = []
 
 [dependencies]
+libc = { version = "0.2.191", default-features = false }
 micprobe = { path = "../tools/micprobe" }
 
 [[test]]
 name = "input"
 required-features = ["simulation"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)'] }

@@ -135,3 +135,15 @@ jobs:
           sh tools/player-loop/test-live-load.sh
           cargo test --locked --manifest-path tools/player-loop/Cargo.toml
           cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bins --test lab -- -D warnings
+      - name: Check both ALSA capture backends without opening a device
+        run: |
+          for backend in opendot_aloop opendot_ul9; do
+            export RUSTFLAGS="--cfg $backend"
+            export CARGO_TARGET_DIR="target/$backend"
+            cargo clippy --locked -p voice-input --all-targets -- -D warnings
+            cargo test --locked -p voice-input
+          done
+          if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p voice-input --features simulation 2>guard.log; then
+            exit 1
+          fi
+          grep -F 'UL9 requires a physical mute source' guard.log
