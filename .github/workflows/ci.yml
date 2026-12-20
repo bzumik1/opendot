@@ -30,6 +30,7 @@ jobs:
           cargo test --locked --features lab-install --lib --bin opendot-ubi-install
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
+          sh lab/test-check-weekly.sh
           python3 -IB lab/test-ssh-deadlines.py
       - name: Compile the paired UBI guest and check its network fixtures
         working-directory: bootctl-ubi/pair
