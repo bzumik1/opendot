@@ -1,5 +1,6 @@
 alsa::tests::missing_mute_evidence_never_opens_alsa
 alsa::live::tests::faults_discard_audio_and_end_capture_for_both_layouts
+alsa::live::tests::resume_requires_stable_unmute_and_fresh_audio
 capture::capture_revokes_before_waiting_for_halt
 voice_input::tests::encrypted_ul9_timed_mute
 voice_input::tests::encrypted_ul9_timed_gate

@@ -363,7 +363,7 @@ fn missing_mute_evidence_never_opens_alsa() {
 }
 
 #[cfg(opendot_ul9)]
-pub(super) fn with_ul9(xrun: bool, run: impl FnOnce(Stream)) {
+pub(super) fn with_ul9(xrun: bool, resumed: bool, run: impl FnOnce(Stream)) {
     let faults = if xrun {
         vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]
     } else {
@@ -371,7 +371,12 @@ pub(super) fn with_ul9(xrun: bool, run: impl FnOnce(Stream)) {
     };
     run(opened(&TARGETS[0], &faults));
     let record = finished(&faults);
-    assert_eq!(count(&record, "snd_pcm_drop"), 1);
-    assert_eq!(count(&record, "snd_pcm_close"), 1);
-    assert_eq!(count(&record, "snd_pcm_wait"), 61);
+    let streams = if resumed { 2 } else { 1 };
+    for call in ["snd_pcm_start", "snd_pcm_drop", "snd_pcm_close"] {
+        assert_eq!(count(&record, call), streams);
+    }
+    assert_eq!(
+        count(&record, "snd_pcm_wait"),
+        if resumed { 121 } else { 61 }
+    );
 }

@@ -37,6 +37,10 @@ pub struct Observation {
 }
 
 impl HardwareSwitch {
+    pub fn failed(&self) -> bool {
+        self.guard.failed()
+    }
+
     pub fn new(input: &Path, cpld: &Path) -> io::Result<Self> {
         let mut opener = SysfsOpener {
             sys: "/sys".into(),

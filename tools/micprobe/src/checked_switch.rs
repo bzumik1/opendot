@@ -31,6 +31,10 @@ pub struct SwitchGuard {
 }
 
 impl SwitchGuard {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.failed = true;
     }

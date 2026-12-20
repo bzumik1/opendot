@@ -140,6 +140,9 @@ fn run(voice: &Voice, listener: &mut Listener, capture: &mut Ul9) -> Result<(), 
         }
         tap_voice::update(voice, Some(listener), last, state);
         last = state;
+        if capture.suspended() {
+            continue;
+        }
         match state {
             State::Open
             | State::Rearming

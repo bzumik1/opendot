@@ -493,7 +493,8 @@ unsafe extern "C" fn snd_pcm_readi(pcm: *mut c_void, buf: *mut c_void, frames: c
         let valid = frames as usize == PERIOD && !buf.is_null();
         f.require(valid, "read buffer");
         if valid {
-            unsafe { ptr::write_bytes(buf.cast::<u8>(), 0x71, PERIOD * FRAME_BYTES) };
+            let value = if restarted(f) { 0x91 } else { 0x71 };
+            unsafe { ptr::write_bytes(buf.cast::<u8>(), value, PERIOD * FRAME_BYTES) };
         }
         match f.fallible("snd_pcm_readi") {
             Some(How::Code(code)) => c_long::from(code),
@@ -510,8 +511,24 @@ fn stamp(periods: usize) -> timespec {
     }
 }
 
+fn restarted(f: &Fake) -> bool {
+    f.calls.iter().filter(|n| **n == "snd_pcm_start").count() > 1
+}
+
+fn trigger(f: &Fake) -> usize {
+    if restarted(f) { 100 } else { 0 }
+}
+
 fn current(f: &Fake) -> timespec {
-    stamp(f.calls.iter().filter(|n| **n == "snd_pcm_status").count())
+    stamp(
+        trigger(f)
+            + f.calls
+                .iter()
+                .rev()
+                .take_while(|n| **n != "snd_pcm_start")
+                .filter(|n| **n == "snd_pcm_status")
+                .count(),
+    )
 }
 
 pub(in crate::alsa) unsafe fn clock_gettime(id: libc::clockid_t, time: *mut timespec) -> c_int {
@@ -537,6 +554,6 @@ unsafe extern "C" fn snd_pcm_status_get_trigger_htstamp(
 ) {
     with(|f| {
         f.holds("snd_pcm_status_get_trigger_htstamp", status, "status");
-        unsafe { time.write(stamp(0)) };
+        unsafe { time.write(stamp(trigger(f))) };
     });
 }

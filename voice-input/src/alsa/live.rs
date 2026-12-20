@@ -8,7 +8,7 @@ use micprobe::{
     evdev::{Syscalls, linux::Kernel},
     frame::Layout,
     hardware::HardwareSwitch,
-    mute::Closed,
+    mute::{Closed, MuteReading},
     mute_sensor::Status,
     split::Pipeline,
 };
@@ -54,11 +54,27 @@ impl Ul9 {
         ))
     }
 
+    pub fn suspended(&self) -> bool {
+        self.pump.resume.is_some()
+    }
+
     pub fn period(&mut self) -> Result<State, Fault> {
         self.period_with(|_, _| {})
     }
 
     pub fn period_with(&mut self, released: impl FnOnce(&[f32], u64)) -> Result<State, Fault> {
+        if self.suspended() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let reading = self
+                .switch
+                .diagnostic()
+                .map_err(|_| Fault::State)?
+                .checked
+                .reading();
+            return self
+                .pump
+                .resume_after(reading.reading, self.switch.failed());
+        }
         self.pump.period_with(released, |pipeline, clock, shared| {
             let start = clock();
             if start == 0 {
@@ -67,6 +83,9 @@ impl Ul9 {
             self.switch
                 .poll_into(pipeline, || shared.close())
                 .map_err(|_| Reason::Clock)?;
+            if self.switch.failed() {
+                return Err(Reason::Gate(Closed::Fault));
+            }
             Ok((Status::Ok, Some(start)))
         })
     }
@@ -92,10 +111,17 @@ impl Drop for Scratch {
     }
 }
 
+#[derive(PartialEq)]
+enum Resume {
+    Waiting,
+    Confirming,
+}
+
 struct Pump {
     core: Core,
     stream: Option<Stream>,
     scratch: Scratch,
+    resume: Option<Resume>,
 }
 
 impl Pump {
@@ -103,8 +129,35 @@ impl Pump {
         Self {
             core,
             stream: Some(stream),
+            resume: None,
             scratch: Scratch(vec![0; PERIOD * FRAME_BYTES]),
         }
+    }
+
+    fn resume_after(&mut self, level: MuteReading, failed: bool) -> Result<State, Fault> {
+        let previous = self.resume.take().ok_or(Fault::State)?;
+        if failed {
+            return Err(Fault::State);
+        }
+        let reason = match level {
+            MuteReading::Unmuted if previous == Resume::Confirming => {
+                self.stream = Some(Stream::start(&identity::UL9).map_err(|_| Fault::State)?);
+                Closed::Settling
+            }
+            MuteReading::Unmuted => {
+                self.resume = Some(Resume::Confirming);
+                Closed::HardwareUnconfirmed
+            }
+            MuteReading::Muted | MuteReading::Unknown => {
+                self.resume = Some(Resume::Waiting);
+                if level == MuteReading::Muted {
+                    Closed::Muted
+                } else {
+                    Closed::HardwareUnconfirmed
+                }
+            }
+        };
+        Ok(State::Closed(Reason::Gate(reason)))
     }
 
     fn stop(&mut self) -> Result<(), Fault> {
@@ -142,7 +195,17 @@ impl Pump {
                 | State::Rearming
                 | State::Closed(Reason::Gate(Closed::Settling | Closed::RateUnqualified))
         ) {
-            self.stop()?;
+            if let State::Closed(
+                reason
+                @ Reason::Gate(Closed::Muted | Closed::HardwareUnconfirmed | Closed::Unknown),
+            ) = state
+            {
+                self.core.doubt(reason);
+                self.stop()?;
+                self.resume = Some(Resume::Waiting);
+            } else {
+                self.stop()?;
+            }
         }
         Ok(state)
     }
@@ -156,10 +219,78 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn resume_requires_stable_unmute_and_fresh_audio() {
+        use MuteReading::{Muted, Unknown, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            for failed in [false, true] {
+                super::super::tests::with_ul9(false, !failed, |stream| {
+                    let ns = Arc::new(AtomicU64::new(1_000_000_000));
+                    let clock: Clock = Arc::new({
+                        let ns = ns.clone();
+                        move || ns.load(Ordering::SeqCst)
+                    });
+                    let (core, tap) =
+                        Core::new(Layout::ul9(sku), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
+                    let mut pump = Pump::new(core, stream);
+                    let block = |pump: &mut Pump, reading, allow: bool| {
+                        ns.fetch_add(20_000_000, Ordering::SeqCst);
+                        pump.period_with(
+                            |_, _| assert!(allow),
+                            |pipeline, clock, _| {
+                                let taken_ns = clock();
+                                pipeline.observe(TimedReading { reading, taken_ns });
+                                Ok((Status::Ok, Some(taken_ns)))
+                            },
+                        )
+                        .unwrap()
+                    };
+                    let session = |pump: &mut Pump| {
+                        for i in 0..30 {
+                            block(pump, Unmuted, i >= 5);
+                        }
+                        let session = tap.start(16000).unwrap();
+                        for _ in 0..30 {
+                            assert_eq!(block(pump, Unmuted, true), State::Open);
+                        }
+                        session
+                    };
+                    let mut old = session(&mut pump);
+                    let mut data = [0; 160];
+                    assert_eq!(old.read(&mut data), Read::Samples);
+                    assert!(data.iter().all(|v| *v > 0));
+                    assert_eq!(
+                        block(&mut pump, Muted, false),
+                        State::Closed(Reason::Gate(Closed::Muted))
+                    );
+                    for level in [Muted, Muted, Unmuted, Unknown, Unmuted, Muted, Unmuted] {
+                        pump.resume_after(level, false).unwrap();
+                        assert!(pump.stream.is_none());
+                        assert!(tap.start(160).is_none());
+                    }
+                    assert_eq!(old.read(&mut data), Read::Lost);
+                    let result = pump.resume_after(Unmuted, failed);
+                    if failed {
+                        assert_eq!(result, Err(Fault::State));
+                        assert_eq!(pump.resume_after(Unmuted, false), Err(Fault::State));
+                        return;
+                    }
+                    assert_eq!(result, Ok(State::Closed(Reason::Gate(Closed::Settling))));
+                    ns.store(3_000_000_000, Ordering::SeqCst);
+                    let mut fresh = session(&mut pump);
+                    assert_eq!(old.read(&mut data), Read::Lost);
+                    assert_eq!(fresh.read(&mut data), Read::Samples);
+                    assert!(data.iter().all(|v| *v < 0));
+                    pump.stop().unwrap();
+                });
+            }
+        }
+    }
+
+    #[test]
     fn faults_discard_audio_and_end_capture_for_both_layouts() {
         for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
             for reason in [Closed::Xrun, Closed::Muted, Closed::Unknown, Closed::Fault] {
-                super::super::tests::with_ul9(reason == Closed::Xrun, |stream| {
+                super::super::tests::with_ul9(reason == Closed::Xrun, false, |stream| {
                     let ns = Arc::new(AtomicU64::new(1_000_000_000));
                     let clock: Clock = Arc::new({
                         let ns = ns.clone();
