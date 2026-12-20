@@ -39,9 +39,14 @@ pass='LAB PASSED\r\n'
 ok='LAB rounds ok installs=50\r\n'
 writers=
 observations=
+ecc=
 recoveries=
 reads=
 for slot in a b; do
+    for copy in 0 1; do
+        ecc="${ecc}LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged\n"
+    done
+    ecc="${ecc}LAB nand record_changes=0 scrubs=2 other_data_pages=1 detached=yes\n"
     for reason in fallback both-failing no-record; do
         seq=3
         if [ "$reason" = no-record ]; then
@@ -62,6 +67,12 @@ for slot in a b; do
     done
 done
 end="LAB health ok trials=10 recoveries=5\n$pass"
+run fail healthnoecc 0 "$writers$reads$observations$recoveries$end" health
+wrong=$(printf '%s' "$ecc" | sed 's/copy=1/copy=0/g')
+run fail healthduplicateecc 0 "$writers$reads$observations$wrong$recoveries$end" health
+wrong=$(printf '%s' "$ecc" | sed 's/scrubs=2/scrubs=1/g')
+run fail healthmissingscrub 0 "$writers$reads$observations$wrong$recoveries$end" health
+end="$ecc$end"
 summary="$recoveries$end"
 run fail healthnoobservations 0 "$writers$reads$summary" health
 run fail healthduplicateobservations 0 "$observations$observations$writers$reads$summary" health

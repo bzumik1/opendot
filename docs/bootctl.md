@@ -233,6 +233,8 @@ The output includes `boot_id`, `slot`, `reason`, `fail_count`, `boot_seq`, `curr
 
 The guest checks both slots before interruption, with a split record and after repair. It checks unchanged record bytes and NAND operation counts at every observation on clean media. The observer opens the volume read-only and issues no writes. On writable UBI, a read reporting corrected bitflips can still cause the kernel to schedule scrubbing and relocate a physical eraseblock. Do not assume zero physical writes on real NAND. The lab uses no router, real NAND or power cuts. Production still needs device enrollment and a trusted path to the device.
 
+The health guest injects both kinds of ECC fault on each record copy while running each slot. An uncorrectable read must yield no JSON, a failed observer and a failed controller. A second read independently checks for `EBADMSG`. With correctable bitflips the observer must return the expected signed sequence, only the affected physical block may move, and both records must remain byte-identical across UBI detach and reattach. The two relocations per slot are logged as `scrubs=2` alongside `record_changes=0`. These synthetic tests do not count as hardware trials.
+
 ## The controller and failed builds
 
 `Controller` runs on the remote side. An `Order` says what is expected before the device reboots: device key, the `boot_id` it starts from, slot, `seq` and `BuildIdentity`. The build must come from the release manifest, not from the device.

@@ -66,7 +66,13 @@ if [ "${1-}" = health ]; then
     grep -qx 'LAB health ok trials=10 recoveries=5' "$log"
     [ "$(grep -c 'LAB recovery read_errors=4 extra_writes=0 copies=2,3$' "$log")" -eq 4 ] || { echo "incomplete trial read fault checks" >&2; exit 1; }
     [ "$(grep -c '^LAB recovery reason=' "$log")" -eq 5 ] || exit 1
+    [ "$(grep -c 'LAB controller ecc ' "$log")" -eq 4 ] || exit 1
+    [ "$(grep -Ec 'LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ] || exit 1
     for slot in a b; do
+        for copy in 0 1; do
+            result="LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged"
+            [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated ECC check for $slot copy $copy" >&2; exit 1; }
+        done
         for reason in fallback both-failing no-record; do
             seq=3
             if [ "$reason" = no-record ]; then

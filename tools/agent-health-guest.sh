@@ -45,6 +45,7 @@ check() {
     echo "LAB case $1"
     case "$2" in
         fallback|both-failing|no-record) test_name=recovery::manual ;;
+        ecc) test_name=observation_ecc ;;
         split|unsettled) test_name=interrupted_trial ;;
         *) test_name=health::local_agent_health ;;
     esac
@@ -53,6 +54,9 @@ check() {
     grep -q '1 passed' /tmp/test
     if [ "$ubi" = 1 ]; then
         case "$2" in
+            ecc)
+                grep -E "LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$" /tmp/test
+                return 0 ;;
             expired) changes=0 ;;
             unsettled) changes=1 ;;
             trial|lost|split|fallback|both-failing|no-record) changes=2 ;;
@@ -118,6 +122,7 @@ for slot in a b; do
     printf '%s\000' "$slot" >/proc/device-tree/chosen/opendot,slot
     printf 'format 1\nboot-id %s\nslot %s\nslot-policy uboot\nbytes 4096\nsha256 1%063d\n' "$id" "$slot" 1 >/etc/opendot/running-system
     if [ "$ubi" = 1 ]; then
+        check "observer-$slot-ecc" ecc
         check "writer-$slot-split" split
         check "writer-$slot-unsettled" unsettled
         chosen=/proc/device-tree/chosen

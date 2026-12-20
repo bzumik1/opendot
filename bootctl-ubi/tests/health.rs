@@ -100,7 +100,11 @@ pub(crate) fn checkpoint(store: &mut Volume, expected_changes: u64) -> [Vec<u8>;
     saved
 }
 
-pub(crate) fn finish(mut store: Volume) {
+pub(crate) fn finish(store: Volume) {
+    finish_with_scrubs(store, 0);
+}
+
+fn finish_with_scrubs(mut store: Volume, scrubs: u64) {
     let changes = store.changes;
     checkpoint(&mut store, changes);
     let pages = nand::verify_other_data(true);
@@ -108,7 +112,13 @@ pub(crate) fn finish(mut store: Volume) {
     store.finish();
     nand::detach();
     assert!(!Path::new("/sys/class/ubi/ubi0").exists());
-    println!("LAB nand changes={changes} other_data_pages={pages} detached=yes");
+    if scrubs == 0 {
+        println!("LAB nand changes={changes} other_data_pages={pages} detached=yes");
+    } else {
+        println!(
+            "LAB nand record_changes={changes} scrubs={scrubs} other_data_pages={pages} detached=yes"
+        );
+    }
 }
 
 fn interrupt(link: &mut health::Watched) {
@@ -162,12 +172,11 @@ fn interrupt(link: &mut health::Watched) {
     );
 }
 
-fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, seq: &str) {
+fn query_boot() -> (std::process::ExitStatus, std::process::Output) {
     use bootctl::identity::hex;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
-    let before = raw_copies();
     let device = common::device_key(7);
     let path = "/run/observe.key";
     let mut file = fs::OpenOptions::new()
@@ -196,12 +205,18 @@ fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, 
         ])
         .output()
         .unwrap();
+    (server.wait().unwrap(), output)
+}
+
+fn check_observation(running: &bootctl::RunningSystem, standing: &str, seq: &str) {
+    use bootctl::identity::hex;
+    let (status, output) = query_boot();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(server.wait().unwrap().success());
+    assert!(status.success());
     let json = String::from_utf8(output.stdout).unwrap();
     assert!(
         json.contains(&format!(r#""boot_id":"{}""#, hex(running.boot_id()))),
@@ -213,9 +228,61 @@ fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, 
         )),
         "{json}"
     );
+}
+
+fn observe_boot(running: &bootctl::RunningSystem, changes: u64, standing: &str, seq: &str) {
+    let before = raw_copies();
+    check_observation(running, standing, seq);
     assert_eq!(before, raw_copies());
     assert_flash_changes(changes);
     println!("LAB controller observation={standing} current_seq={seq} extra_writes=0");
+}
+
+#[test]
+#[ignore = "requires the isolated ARM64 health guest"]
+fn observation_ecc() {
+    require_synthetic_guest();
+    let running = bootctl::RunningSystem::read().unwrap();
+    let initial = selection::initial(&running);
+    let mut store = prepare(&initial);
+    store.close();
+    let expected = [initial.clone(), initial];
+    let mut scrubs = 0;
+    for copy in 0..2 {
+        let peb = nand::peb_of(copy);
+        let other = nand::peb_of(1 - copy);
+        nand::ctl(&format!("mark {} 1 127", peb + 13));
+        let (status, output) = query_boot();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("UnexpectedEof"));
+        assert!(volume::try_copy(copy as usize).is_none());
+        nand::ctl(&format!("mark {} 1 0", peb + 13));
+        assert_flash_changes(0);
+        assert_eq!(nand::peb_of(copy), peb);
+        assert_eq!(raw_copies(), expected);
+        nand::ctl(&format!("mark {} 1 20", peb + 13));
+        check_observation(&running, "other-slot", "2");
+        nand::wait_for("observation scrub", || nand::peb_of(copy) != peb);
+        nand::settle();
+        assert_eq!(nand::peb_of(1 - copy), other);
+        assert_flash_changes(1);
+        for op in nand::log().iter().filter(|op| op.class == "data") {
+            assert_eq!(op.lnum, i64::from(copy));
+        }
+        scrubs += 1;
+        store.audit();
+        store.reattach();
+        assert_eq!(raw_copies(), expected);
+        store.close();
+        assert_flash_changes(0);
+        println!(
+            "LAB controller ecc slot={} copy={copy} unreadable=refused corrected=relocated records=unchanged",
+            running.boot().slot
+        );
+    }
+    finish_with_scrubs(store, scrubs);
 }
 
 #[test]
