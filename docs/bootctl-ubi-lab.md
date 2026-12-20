@@ -4,7 +4,7 @@ The [subsequent QEMU run](ubi-current-results.md) covers the supervised pair pro
 
 `bootctl-ubi/` holds the lab that runs the A/B record code on real UBI in a QEMU guest with a synthetic NAND (`lab/synthnand.c`), plus the pair guest that drives the updater of `ota-sim` over that UBI. It was imported unchanged from `t3-hp/require-bootable-trials` (632db5c) in its own commit. The second commit adapts only the transfer extraction and the pair guest to the integrated updater of `t3-hp/cannoli-integration-evidence` (09126f0). Nothing under `bootctl/`, `ota/` or `ota-sim/` is changed.
 
-Current builds extract the eight transfer sources at `38ac3a1`. Its device code uses `repair_trial` during an update trial. The earlier revisions below identify historical runs.
+Current builds extract the eight transfer sources at `92546c7`. Its device code uses `repair_trial` during a trial and rechecks the disabled record before each volume update. The earlier revisions below identify historical runs.
 
 ## What was adapted
 
@@ -63,6 +63,19 @@ sh bootctl-ubi/lab/run-net.sh [groups]
 - `build-kernel-net.sh` mounts the source tree read-only (default `out/ubi-lab/kernel/tree`, which `build-kernel.sh` prepares), builds into `out/ubi-lab-net/kernel/out`, runs `check-net-config.sh` on the resolved config before it compiles, requires the tree to carry the current `synthnand.c` and its Makefile line instead of patching it, and refuses to run when that directory already holds an `Image`. `LAB_NET_CONFIG_ONLY=1` stops after the check. The container has `--network=none`.
 - `build-pair-guest.sh` now writes `init`, `oracle` and `supervisor` to `out/ubi-lab-net/root-pair` with its own cargo target directory. `out/ubi-lab/root-pair`, `target-pair` and `build-pair.json` from earlier runs are not touched and are stale.
 - `run-net.sh` takes the `Image` from `out/ubi-lab-net` (or `LAB_NET_IMAGE`), runs `check-net-config.sh` on the `.config` beside it (or `LAB_NET_CONFIG`) and stops if it fails, refuses to overwrite an existing log, and starts QEMU with `--network=none` and `-nic none`, otherwise like `run.sh`. The check proves the config, not that the `Image` was built from it; the guest check below is the run-time backstop.
+
+### Unreadable records during a transfer
+
+Run `LAB_LOG=lease.log sh bootctl-ubi/lab/run-net.sh lease` with the pair guest. The group uses small generated payloads. For each target slot and each of the two record copies, it injects an uncorrectable read error in the first data page of that copy. Both copies must already agree that the target is disabled. The transfer must report `Unreadable` and leave the following contents on the target after UBI reattachment.
+
+| Injection point | System | FIT |
+| --- | --- | --- |
+| Transfer ready, before clearing the FIT | Previous | Previous |
+| Empty FIT synced, before starting the system | Previous | Empty |
+| System transfer started, before its first chunk | New | Empty |
+| Both payloads written, before readback | New | New |
+
+The third case deliberately allows the ongoing system write to finish. The lease is checked at update boundaries. It does not monitor individual chunks. The test verifies the read fault before removing it, checks that both records still disable the target and that the active pair survived, then explicitly retries. Each retry must produce two matching records and a bootable new pair. A second record writer must get `Busy` at the probe and again after refusal. It must be able to open the store after the device handle closes and the fault is removed. This does not establish exclusion against an independent writer on a production device.
 
 ### What the pair guest requires
 

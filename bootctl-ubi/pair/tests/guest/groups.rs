@@ -30,11 +30,12 @@ use bootctl_ubi::{UbiError, UbiStore};
 
 type Group = (&'static str, fn() -> String);
 
-pub const GROUPS: [Group; 11] = [
+pub const GROUPS: [Group; 12] = [
     ("watch", watch),
     ("compare", compare),
     ("bounds", bounds),
     ("errors", errors),
+    ("lease", lease),
     ("kill", kill),
     ("cuts", cuts),
     ("real", both_ways),
@@ -394,6 +395,60 @@ fn flash_peb(volume: u32, lnum: u32) -> usize {
 
 fn ubi_ro() -> bool {
     fs::read_to_string("/sys/class/ubi/ubi0/ro_mode").unwrap() == "1\n"
+}
+
+fn lease() -> String {
+    let [active, old, next] = smalls();
+    let mut refused = 0;
+    for target in Slot::ALL {
+        let mut rig = Rig::new(active, old, target);
+        let mut new = next;
+        for copy in 0..2 {
+            for (at, after_clear, system, fit) in [
+                (Stage::Ready, false, Held::Old, Held::Old),
+                (Stage::Ready, true, Held::Old, Held::Empty),
+                (Stage::At("system", 0), false, Held::New, Held::Empty),
+                (Stage::Written, false, Held::New, Held::New),
+            ] {
+                let mut dev = rig.power_on();
+                let mut marked = None;
+                let error = rig
+                    .install_with(&mut dev, &new, Fault::None, &mut |stage| {
+                        if stage == at {
+                            assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
+                            unmarked_target(target);
+                            let peb = flash_peb(nand::CACHE, copy) + 13;
+                            assert!(marked.replace(peb).is_none());
+                            if after_clear {
+                                crate::volumes::fail_read_after_clear(peb);
+                            } else {
+                                nand::ctl(&format!("mark {peb} 1 127"));
+                            }
+                        }
+                    })
+                    .unwrap_err();
+                assert!(error.contains("Unreadable"), "{at:?}: {error}");
+                assert!(matches!(UbiStore::open(), Err(UbiError::Busy)));
+                drop(dev);
+                let peb = marked.unwrap();
+                assert!(cache_copies()[copy as usize].is_none());
+                nand::ctl(&format!("mark {peb} 1 0"));
+                unmarked_target(target);
+                drop(UbiStore::open().unwrap());
+                outage();
+                let outcome = rig.check(&new);
+                assert_eq!((outcome.system, outcome.fit), (system, fit));
+                assert!(!outcome.marked && !outcome.diverged);
+                let last = rig.old;
+                rig.recover(&outcome, new);
+                new = last;
+                refused += 1;
+            }
+        }
+        rig.finish();
+    }
+    assert_eq!(refused, 16);
+    format!("refused={refused} retries={refused}")
 }
 
 fn errors() -> String {

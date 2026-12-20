@@ -75,6 +75,7 @@ impl Part {
 struct Plan {
     package: Package,
     fit_is_emptied_first: bool,
+    after_clear: Option<usize>,
 }
 
 static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
@@ -83,7 +84,14 @@ pub fn announce(package: &Package, fit_is_emptied_first: bool) {
     *PLAN.lock().unwrap() = Some(Plan {
         package: *package,
         fit_is_emptied_first,
+        after_clear: None,
     });
+}
+
+pub fn fail_read_after_clear(peb: usize) {
+    let mut plan = PLAN.lock().unwrap();
+    let plan = plan.as_mut().unwrap();
+    assert!(plan.fit_is_emptied_first && plan.after_clear.replace(peb).is_none());
 }
 
 #[derive(Debug)]
@@ -276,6 +284,12 @@ impl Update {
         if self.at != self.bytes {
             return Err(io::Error::other("less than was announced"));
         }
-        self.file.sync_all()
+        self.file.sync_all()?;
+        if self.bytes == 0
+            && let Some(peb) = PLAN.lock().unwrap().as_mut().unwrap().after_clear.take()
+        {
+            crate::nand::ctl(&format!("mark {peb} 1 127"));
+        }
+        Ok(())
     }
 }
