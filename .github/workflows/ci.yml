@@ -47,6 +47,8 @@ jobs:
           python3 -I -B tools/test-bench-systems.py
       - name: Check approval inputs before loading the pinned handover tools
         run: sh tools/test-approval-inputs.sh
+      - name: Stage 1 lab harness self-test
+        run: python3 -IB tools/stage1-qemu/lab_test.py
   bench-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

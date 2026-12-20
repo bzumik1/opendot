@@ -1,0 +1,11 @@
+name	flash	snapshot	slot	trial	suffix	ubi	expect
+t1-flashA-default-a	flashA	default	a	0	_a	ro	boot
+t2-flashA-observer-b-trial	flashA	observer	b	1	_b	ro	boot
+t3-flashA-default-b-wrong-system	flashA	default	b	0	_b	ro	reject:system_b does not match the system manifest
+t4-flashA-observer-a-wrong-system	flashA	observer	a	0	_a	ro	reject:system_a does not match the system manifest
+t5-flashB-default-b	flashB	default	b	0	_b	ro	boot
+t6-flashB-observer-a-trial	flashB	observer	a	1	_a	ro	boot
+t7-flashC-bitflip-system_a	flashC-bitflip-system_a	default	a	0	_a	ro	reject:system_a does not match the system manifest
+t8-slot-suffix-disagree	flashA	default	a	0	_b	ro	reject:/chosen/opendot,slot and androidboot.slot_suffix disagree
+t9-no-chosen-slot	flashA	default	none	0	none	ro	reject:no /chosen/opendot,slot
+t10-ubi0-partition-writable	flashA	default	a	0	_a	rw	reject:mtd1 is writable, refusing to attach UBI
