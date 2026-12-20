@@ -430,6 +430,7 @@ pub fn run() -> String {
     let mut sums = [0; 5];
     for target in Slot::ALL {
         let counts = run_into(target, packages);
+        stream(target, packages);
         for (sum, n) in sums.iter_mut().zip(counts) {
             *sum += n;
         }
@@ -437,6 +438,142 @@ pub fn run() -> String {
     assert_eq!(sums, [12, 6, 8, 2, 8]);
     let [refusals, interrupted, damaged, approval_changes, installs] = sums;
     format!(
-        "refusals={refusals} interrupted={interrupted} damaged={damaged} approval_changes={approval_changes} installs={installs}"
+        "refusals={refusals} interrupted={interrupted} damaged={damaged} approval_changes={approval_changes} installs={installs} streamed=6 disconnects=6 lost_receipts=2 replays=6"
     )
+}
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Normal,
+    Disconnect(usize),
+    LostReceipt,
+}
+
+fn exchange(
+    rig: &Rig,
+    running: &RunningSystem,
+    request: Install,
+    channel: Channel,
+) -> (io::Result<u32>, io::Result<Record>) {
+    use std::io::{BufReader, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair().unwrap();
+    for socket in [&client, &server] {
+        let timeout = Some(Duration::from_secs(30));
+        socket.set_read_timeout(timeout).unwrap();
+        socket.set_write_timeout(timeout).unwrap();
+    }
+    let sender = std::thread::spawn(move || {
+        if let Channel::Disconnect(n) = channel {
+            let mut socket = &client;
+            socket.write_all(request.header().as_bytes())?;
+            let mut ready = [0; 6];
+            socket.read_exact(&mut ready)?;
+            assert_eq!(&ready, b"ready\n");
+            let feed = Feed::new(request.slot, &request.package);
+            socket.write_all(&feed.data[..n])?;
+            client.shutdown(Shutdown::Write)?;
+            assert_eq!(socket.read(&mut [0])?, 0);
+            return Err(io::Error::other("disconnected"));
+        }
+        otactl::install_stream::send(&request, Path::new(BUILDS), &client, &client, || {
+            client.shutdown(Shutdown::Write)
+        })
+    });
+    let list = rig.dir.join("approved");
+    let keys = keys();
+    let approvals = Approvals {
+        approver: &keys.1,
+        list: &list,
+    };
+    nand::settle();
+    nand::ctl("logreset");
+    struct Replies<'a> {
+        socket: &'a UnixStream,
+        channel: Channel,
+    }
+    impl Write for Replies<'_> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if matches!(self.channel, Channel::LostReceipt) && data.starts_with(b"installed ") {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.socket.write(data)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.socket.flush()
+        }
+    }
+    let result = UbiStore::open().unwrap().receive_install(
+        running,
+        approvals,
+        BufReader::new(&server),
+        Replies {
+            socket: &server,
+            channel,
+        },
+    );
+    drop(server);
+    let response = sender.join().unwrap();
+    nand::settle();
+    (response, result)
+}
+
+fn stream(target: Slot, [active, old, new]: [Package; 3]) {
+    let mut rig = Rig::new(active, old, target);
+    let running = rig.power_on().running().unwrap();
+    approve(&rig, 1, &[active, old, new]);
+    let first = request(&running, target, new, 1);
+    let before = cache_copies();
+    for n in [0, 4095] {
+        let (sent, received) = exchange(&rig, &running, first, Channel::Disconnect(n));
+        assert_eq!(sent.unwrap_err().to_string(), "disconnected");
+        assert_eq!(received.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(nand::log().iter().all(|op| op.class == "read"));
+        assert!(cache_copies() == before);
+    }
+    assert_eq!(rig.check(&new).name(), "Old/Old/bootable");
+    let (sent, received) = exchange(&rig, &running, first, Channel::Disconnect(65537));
+    assert_eq!(sent.unwrap_err().to_string(), "disconnected");
+    assert_eq!(received.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    outage();
+    unmarked(&rig, &new, "socket closed during system");
+    for (package, w1, channel) in [
+        (new, false, Channel::Normal),
+        (old, true, Channel::LostReceipt),
+        (new, true, Channel::Normal),
+    ] {
+        let current = rig.power_on().running().unwrap();
+        let order = request(&current, target, package, 1);
+        let (sent, received) = exchange(&rig, &current, order, channel);
+        ordered(target, w1);
+        let record = if matches!(channel, Channel::LostReceipt) {
+            assert!(sent.is_err());
+            assert_eq!(received.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            outage();
+            let recovered = newest();
+            assert_eq!(
+                recovered.seq,
+                bootctl::seq::next(bootctl::seq::next(order.seq))
+            );
+            recovered
+        } else {
+            let committed = received.unwrap();
+            assert_eq!(sent.unwrap(), committed.seq);
+            committed
+        };
+        assert_eq!(records(), [record; 2]);
+        assert_eq!(record.active, target.other());
+        assert_eq!(rig.check(&package).name(), "New/New/bootable");
+        rig.old = package;
+        let before = cache_copies();
+        let (sent, received) = exchange(&rig, &current, order, Channel::Normal);
+        assert!(sent.is_err());
+        assert_eq!(received.unwrap_err().to_string(), "install record mismatch");
+        assert!(nand::log().iter().all(|op| op.class == "read"));
+        assert!(cache_copies() == before);
+    }
+    rig.finish();
 }

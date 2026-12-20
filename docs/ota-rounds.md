@@ -69,6 +69,22 @@ The input contains the system followed by the FIT, each at its signed length. Th
 
 After an interrupted volume update, a fresh request must use the current record sequence. Only an inactive slot already marked unbootable in both records can accept an outstanding UBI update marker. A retry rewrites the pair from the beginning. An inconsistent record pair requires separate recovery.
 
+### Controller stream and lost replies
+
+The same group connects `otactl::install_stream::send` to `UbiStore::receive_install` over a Unix socket pair. The caller must supply a trusted, authenticated channel, enforce deadlines and check the transport exit status. This library exchange does not authenticate the sender. The lab uses a local socket with timeouts. Neither a network listener nor a physical writer is installed.
+
+The controller measures both files before sending a single LF-terminated line of at most 256 bytes.
+
+```text
+ODINSTALL1 BOOT_ID SLOT RECORD_SEQUENCE APPROVAL_SEQUENCE FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256
+```
+
+The boot ID and digests use lowercase hex. The slot is `a` or `b`, and the four decimal numbers have no sign or leading zeros. The receiver checks the header against its local signed approval list and running state. It sends `ready` with LF to request data. This only permits streaming. It reads the first 4096 system bytes and rechecks the records and approval before attempting to disable the slot. The controller sends the exact system and FIT and closes its write side.
+
+After marking the slot bootable the receiver sends `installed NEW_SEQUENCE ` followed by the original header including LF, then closes the reply stream. The controller checks every byte through EOF. The sequence advances twice for a bootable target and once for an already disabled target, with boot record wraparound. Only a fresh observation can establish the actual slot state after a missing or invalid receipt. Never infer that a failed exchange left the old contents intact.
+
+For each slot, the ARM64 test closes the socket after zero bytes, 4095 bytes and 65537 bytes of payload. It checks zero flash changes for the first two, reattaches UBI after the third and retries using the updated record. It also fails the receipt write after an installation, reattaches, verifies both records and both target files, and checks that replaying a completed request causes no writes.
+
 ## Final check before setting trial state
 
 In the independent comparison the guest gives the full controller order to the device after the ledger has recorded it. The device checks its key and current boot ID and obtains a trial request through `UbiStore::authorize_trial`. Both 4096-byte copies must agree, the target must be bootable, the sequence must match the order, and the recorded system IDs must match the running and ordered builds. The boot sequence can precede the order after an install in the same boot.

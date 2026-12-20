@@ -9,6 +9,7 @@ pub mod crc;
 pub mod device;
 pub mod file;
 pub mod identity;
+pub mod install;
 #[cfg(target_os = "linux")]
 pub mod link;
 pub mod mem;

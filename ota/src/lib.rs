@@ -3,6 +3,7 @@
 pub mod api;
 pub mod approved;
 pub mod files;
+pub mod install_stream;
 pub mod journal;
 pub mod link;
 pub mod measure;

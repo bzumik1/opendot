@@ -6,4 +6,4 @@ pub mod approved;
 pub mod files;
 #[path = "../../../../out/ubi-lab/transfer/measure.rs"]
 pub mod measure;
-pub use controller::{api, journal, link, registry, service};
+pub use controller::{api, install_stream, journal, link, registry, service};

@@ -1,22 +1,13 @@
 use std::io::{self, Read, Write};
 
-use bootctl::approved::Package;
-use bootctl::{ImageEvidence, Record, RunningSystem, Slot, Snapshot, TxnError, txn};
+pub use bootctl::install::Install;
+use bootctl::{ImageEvidence, Record, RunningSystem, Snapshot, TxnError, txn};
 use sha2::{Digest, Sha256};
 
 use crate::maintenance::Approvals;
 use crate::target::SlotVolume;
 use crate::verify::invalid;
 use crate::{UbiStore, current_target, require_lab, sys};
-
-#[derive(Clone, Copy, Debug)]
-pub struct Install {
-    pub boot_id: [u8; 16],
-    pub slot: Slot,
-    pub seq: u32,
-    pub approval_sequence: u64,
-    pub package: Package,
-}
 
 fn refused(error: TxnError) -> io::Error {
     io::Error::other(format!("install refused: {error:?}"))
@@ -62,7 +53,38 @@ impl UbiStore {
         running: &RunningSystem,
         request: &Install,
         approvals: Approvals<'_>,
-        mut input: impl Read,
+        input: impl Read,
+    ) -> io::Result<Record> {
+        self.install_after(running, request, approvals, input, |_| Ok(Vec::new()))
+    }
+
+    pub fn receive_install(
+        &mut self,
+        running: &RunningSystem,
+        approvals: Approvals<'_>,
+        mut input: impl std::io::BufRead,
+        mut output: impl Write,
+    ) -> io::Result<Record> {
+        let request = Install::read(&mut input)?;
+        let record = self.install_after(running, &request, approvals, input, |stream| {
+            output.write_all(bootctl::install::READY)?;
+            output.flush()?;
+            let mut first = vec![0; 4096];
+            stream.read_exact(&mut first)?;
+            Ok(first)
+        })?;
+        output.write_all(request.receipt(record.seq).as_bytes())?;
+        output.flush()?;
+        Ok(record)
+    }
+
+    fn install_after<R: Read>(
+        &mut self,
+        running: &RunningSystem,
+        request: &Install,
+        approvals: Approvals<'_>,
+        mut input: R,
+        start: impl FnOnce(&mut R) -> io::Result<Vec<u8>>,
     ) -> io::Result<Record> {
         require_lab().map_err(io::Error::other)?;
         let boot = running.boot();
@@ -107,10 +129,17 @@ impl UbiStore {
             }
             Ok(())
         };
-        stable(self)?;
-        if Snapshot::load(self) != before {
-            return Err(invalid("install record changed during preflight"));
-        }
+        let preflight = |store: &mut Self| {
+            stable(store)?;
+            if Snapshot::load(store) != before {
+                return Err(invalid("install record changed during preflight"));
+            }
+            Ok(())
+        };
+        preflight(self)?;
+        let prefix = start(&mut input)?;
+        let mut input = prefix.as_slice().chain(input);
+        preflight(self)?;
         let lease =
             txn::begin_verified_update(self, running, slot, &measured_active).map_err(refused)?;
         let check = |store: &mut Self| {
