@@ -279,3 +279,7 @@ pub fn weekly_reset() {
     }
     println!("LAB weeklyreset ok resets=4 successes=2 attempts=2 retries=2");
 }
+
+#[path = "weekly_write.rs"]
+mod weekly_write;
+pub use weekly_write::weekly_write;

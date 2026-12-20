@@ -69,6 +69,8 @@ run fail healthmissing 0 "$reads$summary" health
 run fail healthduplicate 0 "$writers$writers$reads$summary" health
 run fail mixed 0 "LAB health ok trials=10\n$ok$pass" health,rounds
 run fail wrongroot 0 "$pass" health
+run fail writemixed 0 "LAB weeklywrite ok resets=24\n$ok$pass" weeklywrite,rounds
+run fail writeempty 0 "LAB weeklywrite ok resets=24\n$pass" weeklywrite
 run fail resetmixed 0 "LAB weeklyreset ok resets=4\n$ok$pass" weeklyreset,rounds
 run fail resetempty 0 "LAB weeklyreset ok resets=4\n$pass" weeklyreset
 run pass single 0 "$ok$pass" rounds

@@ -32,6 +32,20 @@ Each boot checks that the Linux boot UUID changed and gives the simulated device
 
 QEMU retains the synthetic flash across kernel resets. Both resets follow completed checkpoint writes. These runs exercise unclean filesystem recovery and do not simulate torn writes inside UBIFS, a physical power cut during a boot record commit or the behaviour of the Echo’s NAND.
 
+## Interrupting UBIFS page writes
+
+The [weeklywrite group](../bootctl-ubi/pair/tests/guest/weekly_write.rs) calls the maintenance library with simulated time, a signed list, both FIT volumes and a dedicated UBIFS schedule volume. It runs separately from the service restart test. After building the pair or clock guest, run it with the loopback kernel.
+
+```sh
+LAB_LOG=weekly-write.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh weeklywrite
+```
+
+With a fresh filesystem and one previous successful scan, the next scan programs six 4 KiB data pages on volume 17. Three writes publish the attempt and three publish the result. The driver resets the guest kernel inside each of those six writes in four modes. The modes leave the page unwritten, program alternating bytes with an ECC error, program every byte with an ECC error, or program the complete page. The 24 combinations alternate the active slot within each group of four. Each combination starts from a newly prepared layout.
+
+The guest performs an uninterrupted reference scan on tmpfs with the same boot ID and simulated time. It keeps the three expected checkpoint byte strings outside the simulated NAND. On the next boot the test matches the recovered file byte for byte and confirms that the active slot and build, both cache records, both volume tables and the mappings outside the schedule volume survived. No reference file is copied back. A previous success from one week ago requires an immediate scan. A recovered attempt defers the next scan for an hour. A recovered new success defers it for a week. For both deferrals a forward jump in client time one nanosecond before the deadline must leave the checkpoint unchanged. All cases must finish a scan at the deadline, clear the staged file and retain the result across a further UBI detach and reattach.
+
+The [serial checker](../bootctl-ubi/lab/check-weekly-write.sh) requires ordered reset and recovery messages, the injected ECC errors during replay and a clean shutdown. With this kernel and fixture, ten cases retain the previous success, twelve retain the attempt and two retain the new success. A changed write sequence or recovery outcome requires a review of the test assumptions. This is a fixed synthetic page fault model. These cases do not count toward the physical power cuts during boot record commits in issue 21.
+
 ## Automated maintenance checks
 
 The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in the ARM64 job. It uses the two generated full-size pairs. The clock test uses a Rust Noise client inside the guest to simulate the Home Assistant time response. The separate API workflow tests the Python client. No week of wall time passes.

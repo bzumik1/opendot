@@ -104,6 +104,12 @@ jobs:
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=weekly-reset.log LAB_TIMEOUT=420 sh bootctl-ubi/lab/run-net.sh weeklyreset
           grep -E '^LAB weeklyreset|^UBIFS .*: recovery ' out/ubi-lab-net/weekly-reset.log
 
+      - name: Interrupt the weekly UBIFS checkpoint writes on synthetic NAND
+        if: matrix.mode == 'real-rounds'
+        run: |
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=weekly-write.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh weeklywrite
+          grep '^LAB weeklywrite' out/ubi-lab-net/weekly-write.log
+
       - name: Check agent health, interrupted commits and manual recovery under ARM64
         if: matrix.mode == 'real-rounds'
         run: |

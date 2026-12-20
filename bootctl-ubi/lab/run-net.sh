@@ -20,7 +20,8 @@ sh "$(dirname "$0")/check-net-config.sh" "$config"
 [ ! -e "$log" ] || { echo "$log exists; set LAB_LOG" >&2; exit 1; }
 groups=${1:+lab.groups=$1}
 case ",${1-}," in
-,weeklyreset,) LAB_LOGLEVEL=7 ;;
+,weeklyreset,|,weeklywrite,) LAB_LOGLEVEL=7 ;;
+*,weeklywrite,*) echo "run weeklywrite separately" >&2; exit 2 ;;
 *,weeklyreset,*) echo "run weeklyreset separately" >&2; exit 2 ;;
 ,health,) groups="$groups opendot.health=1" ;;
 *,health,*) echo "run health separately" >&2; exit 2 ;;
@@ -45,6 +46,9 @@ tail -n 3 "$log"
 grep -qx 'LAB PASSED' "$log"
 if grep -qE 'LAB FAILED|panicked|Kernel panic' "$log"; then
 	exit 1
+fi
+if [ "${1-}" = weeklywrite ]; then
+    sh "$(dirname "$0")/check-weekly-write.sh" "$log"
 fi
 if [ "${1-}" = weeklyreset ]; then
     sh "$(dirname "$0")/check-weekly-reset.sh" "$log"

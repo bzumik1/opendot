@@ -95,7 +95,7 @@ fn wanted() -> Option<Vec<String>> {
     let mut selected = Vec::new();
     for name in list.split(',') {
         assert!(
-            matches!(name, "reset" | "weeklyreset")
+            matches!(name, "reset" | "weeklyreset" | "weeklywrite")
                 || groups::GROUPS.iter().any(|(group, _)| *group == name),
             "unknown group {name:?}"
         );
@@ -113,10 +113,16 @@ fn run() {
     net::require_only_loopback(std::path::Path::new("/sys")).unwrap();
     let only = wanted();
     if let Some(selected) = &only
-        && selected.iter().any(|name| name == "weeklyreset")
+        && selected
+            .iter()
+            .any(|name| matches!(name.as_str(), "weeklyreset" | "weeklywrite"))
     {
         assert_eq!(selected.len(), 1);
-        groups::weekly_reset();
+        if selected[0] == "weeklywrite" {
+            groups::weekly_write();
+        } else {
+            groups::weekly_reset();
+        }
         println!("LAB physical power cuts: 0");
         println!("LAB PASSED");
         return;
