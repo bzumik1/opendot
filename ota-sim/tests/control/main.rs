@@ -1384,13 +1384,13 @@ fn trial_rechecks_both_pairs_after_install_before_reboot() {
     let boots = b.boots("one");
     let dir = fs::canonicalize(b.dir.join("one")).unwrap();
     let snapshot = b.snapshot("one");
-    let attempt = |op: &str, build: bootctl::BuildIdentity| {
+    let refused = |op: &str, seq: u32, build: bootctl::BuildIdentity, reason: &str| {
         let mut stream = UnixStream::connect(server::socket(&dir)).unwrap();
         writeln!(
             stream,
             "{op} {} b {} {} {} {}",
             hex(&boot),
-            record.seq,
+            seq,
             hex(&build.fit_sha256),
             build.system.bytes,
             hex(&build.system.sha256)
@@ -1399,16 +1399,25 @@ fn trial_rechecks_both_pairs_after_install_before_reboot() {
         stream.shutdown(Shutdown::Write).unwrap();
         assert_eq!(
             next_line(&mut BufReader::new(stream)).unwrap(),
-            if op == "try" {
-                "refused trial-pair-unverified"
-            } else {
-                "refused the-slot-holds-another-build"
-            }
+            format!("refused {reason}")
         );
         assert_eq!(b.boots("one"), boots);
         assert!(b.trials("one").is_empty());
         assert_eq!(b.snapshot("one"), snapshot);
     };
+    let attempt = |op: &str, build: bootctl::BuildIdentity| {
+        let reason = if op == "try" {
+            "trial-pair-unverified"
+        } else {
+            "the-slot-holds-another-build"
+        };
+        refused(op, record.seq, build, reason);
+    };
+    for op in ["try", "try-retained"] {
+        for seq in [record.seq - 1, record.seq + 1] {
+            refused(op, seq, package.identity, "another-seq");
+        }
+    }
     for slot in Slot::ALL {
         for part in Part::ALL {
             let path = dir.join("volumes").join(part.volume(slot));
@@ -1432,10 +1441,33 @@ fn trial_rechecks_both_pairs_after_install_before_reboot() {
     for kept in ["1.0", "1.1"] {
         fs::write(&list, b.list(2, &[kept])).unwrap();
         attempt("try", package.identity);
+        if kept == "1.0" {
+            attempt("try-retained", package.identity);
+        }
     }
     fs::write(&list, original).unwrap();
     assert_eq!(b.install("one", "1.1"), None);
     b.runs("one", "1.1");
+}
+
+#[test]
+fn a_rollback_needs_the_approval_of_its_target_only() {
+    let b = Bench::new(&["one"]);
+    assert_eq!(b.install("one", "1.1"), None);
+    let trials = b.trials("one");
+    let snapshot = b.snapshot("one");
+    let list = b.dir.join("one/approved");
+    fs::write(&list, b.list(2, &["1.1"])).unwrap();
+    assert_eq!(
+        b.rollback("one"),
+        some("device_refused:the-slot-holds-another-build")
+    );
+    b.runs("one", "1.1");
+    assert_eq!(b.trials("one"), trials);
+    assert_eq!(b.snapshot("one"), snapshot);
+    fs::write(&list, b.list(3, &["1.0"])).unwrap();
+    assert_eq!(b.rollback("one"), None);
+    b.runs("one", "1.0");
 }
 
 #[test]

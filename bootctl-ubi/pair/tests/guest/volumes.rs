@@ -207,15 +207,36 @@ impl Volumes {
         approver: &bootctl::confirm::VerifyingKey,
         list: &Path,
     ) -> io::Result<bootctl::TrialRequest> {
+        let approvals = self.approvals(approver, list)?;
+        store
+            .ubi()
+            .authorize_trial(device, running, order, approvals)
+    }
+
+    pub fn authorize_rollback(
+        &self,
+        store: &mut bootctl::file::FileStore,
+        device: &bootctl::confirm::DeviceKey,
+        running: &bootctl::RunningSystem,
+        order: &bootctl::Order,
+        approver: &bootctl::confirm::VerifyingKey,
+        list: &Path,
+    ) -> io::Result<bootctl::TrialRequest> {
+        let approvals = self.approvals(approver, list)?;
+        store
+            .ubi()
+            .authorize_rollback(device, running, order, approvals)
+    }
+
+    fn approvals<'a>(
+        &self,
+        approver: &'a bootctl::confirm::VerifyingKey,
+        list: &'a Path,
+    ) -> io::Result<bootctl_ubi::maintenance::Approvals<'a>> {
         if self.approved != list {
             return Err(io::Error::other("wrong approval path"));
         }
-        store.ubi().authorize_trial(
-            device,
-            running,
-            order,
-            bootctl_ubi::maintenance::Approvals { approver, list },
-        )
+        Ok(bootctl_ubi::maintenance::Approvals { approver, list })
     }
 
     pub fn create(dir: &Path) -> io::Result<Volumes> {

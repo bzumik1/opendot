@@ -2,10 +2,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use bootctl::file::VOLUME_LEB_BYTES;
+use bootctl::confirm::{DeviceKey, VerifyingKey};
+use bootctl::file::{FileStore, VOLUME_LEB_BYTES};
 use bootctl::identity::{BuildIdentity, SystemId};
 use bootctl::slot::Slot;
-use otactl::approved::{MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package};
+use bootctl::{Order, RunningSystem, Snapshot, TrialRequest, txn};
+use otactl::approved::{Approved, MAX_FIT_BYTES, MAX_SYSTEM_BYTES, Package, carried};
 use otactl::measure::{digest, open_regular, read_only};
 
 const DEVICE_TREES: [&str; 3] = ["/dev", "/sys", "/proc"];
@@ -62,50 +64,100 @@ pub struct Update {
     limit: u64,
 }
 
+fn with_record(
+    store: &mut FileStore,
+    device: &DeviceKey,
+    running: &RunningSystem,
+    order: &Order,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<TrialRequest> {
+    if device != &order.device || running.boot_id() != &order.from_boot {
+        return Err(io::Error::other("another-device-or-boot"));
+    }
+    let boot = running.boot();
+    let before = Snapshot::load(store);
+    let rec = before
+        .newest()
+        .ok_or_else(|| io::Error::other("no-record"))?;
+    if !before.consistent()
+        || rec.validate().is_err()
+        || rec.build_id[usize::from(boot.slot.index())] != running.build().system.build_id()
+    {
+        return Err(io::Error::other("trial-record-mismatch"));
+    }
+    let request = txn::authorize_trial(store, boot, order.slot, &order.build)
+        .map_err(|_| io::Error::other("trial-record-refused"))?;
+    if request.seq() != order.seq || rec.seq != order.seq {
+        return Err(io::Error::other("another-seq"));
+    }
+    verify()?;
+    if Snapshot::load(store) != before {
+        return Err(io::Error::other("trial-state-changed"));
+    }
+    Ok(request)
+}
+
+fn with_approvals(
+    approver: &VerifyingKey,
+    list: &Path,
+    verify: impl FnOnce(&Approved) -> io::Result<()>,
+) -> io::Result<()> {
+    let bytes = carried(list)?.ok_or_else(|| io::Error::other("missing-approval"))?;
+    let approved = Approved::open(approver, &bytes).map_err(io::Error::other)?;
+    verify(&approved)?;
+    if carried(list)? != Some(bytes) {
+        return Err(io::Error::other("trial-state-changed"));
+    }
+    Ok(())
+}
+
 impl Volumes {
     pub fn authorize_trial(
         &self,
-        store: &mut bootctl::file::FileStore,
-        device: &bootctl::confirm::DeviceKey,
-        running: &bootctl::RunningSystem,
-        order: &bootctl::Order,
-        approver: &bootctl::confirm::VerifyingKey,
+        store: &mut FileStore,
+        device: &DeviceKey,
+        running: &RunningSystem,
+        order: &Order,
+        approver: &VerifyingKey,
         list: &Path,
-    ) -> io::Result<bootctl::TrialRequest> {
-        use bootctl::{Snapshot, txn};
-        use otactl::approved::{Approved, carried};
+    ) -> io::Result<TrialRequest> {
+        with_record(store, device, running, order, || {
+            with_approvals(approver, list, |approved| {
+                for (slot, build) in [
+                    (running.boot().slot, running.build()),
+                    (order.slot, &order.build),
+                ] {
+                    if !self.holds(approved, slot, build)? {
+                        return Err(io::Error::other("trial-pair-unverified"));
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
 
-        if device != &order.device || running.boot_id() != &order.from_boot {
-            return Err(io::Error::other("another-device-or-boot"));
-        }
-        let boot = running.boot();
-        let before = Snapshot::load(store);
-        let rec = before
-            .newest()
-            .ok_or_else(|| io::Error::other("no-record"))?;
-        if !before.consistent()
-            || rec.validate().is_err()
-            || rec.build_id[usize::from(boot.slot.index())] != running.build().system.build_id()
-        {
-            return Err(io::Error::other("trial-record-mismatch"));
-        }
-        let request = txn::authorize_trial(store, boot, order.slot, &order.build)
-            .map_err(|_| io::Error::other("trial-record-refused"))?;
-        if request.seq() != order.seq || rec.seq != order.seq {
-            return Err(io::Error::other("another-seq"));
-        }
-        let bytes = carried(list)?.ok_or_else(|| io::Error::other("missing-approval"))?;
-        let approved = Approved::open(approver, &bytes).map_err(io::Error::other)?;
-        for (slot, expected) in [(boot.slot, running.build()), (order.slot, &order.build)] {
-            let actual = self.read_back(slot)?;
-            if actual.identity != *expected || !approved.builds.holds(&actual) {
-                return Err(io::Error::other("trial-pair-unverified"));
-            }
-        }
-        if carried(list)? != Some(bytes) || Snapshot::load(store) != before {
-            return Err(io::Error::other("trial-state-changed"));
-        }
-        Ok(request)
+    pub fn authorize_rollback(
+        &self,
+        store: &mut FileStore,
+        device: &DeviceKey,
+        running: &RunningSystem,
+        order: &Order,
+        approver: &VerifyingKey,
+        list: &Path,
+    ) -> io::Result<TrialRequest> {
+        with_record(store, device, running, order, || {
+            with_approvals(approver, list, |approved| {
+                if !self.holds(approved, order.slot, &order.build)? {
+                    return Err(io::Error::other("the-slot-holds-another-build"));
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn holds(&self, approved: &Approved, slot: Slot, build: &BuildIdentity) -> io::Result<bool> {
+        let held = self.read_back(slot)?;
+        Ok(held.identity == *build && approved.builds.holds(&held))
     }
 
     pub fn create(dir: &Path) -> io::Result<Volumes> {
@@ -185,6 +237,16 @@ impl Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bootctl::confirm::SigningKey;
+    use bootctl::identity::hex;
+    use otactl::approved::Builds;
+
+    fn builds() -> Builds {
+        let mut builds = Builds::default();
+        let sha = hex(&[2; 32]);
+        builds.add(&["v1", "4096", &sha, "4096", &sha]).unwrap();
+        builds
+    }
 
     #[test]
     fn the_model_has_the_measured_geometry() {
@@ -194,6 +256,25 @@ mod tests {
         assert_eq!(bytes(Part::System), u64::from(MAX_SYSTEM_BYTES));
         assert_eq!(bytes(Part::Fit), 13_676_544);
         assert!(bytes(Part::Fit) >= u64::from(MAX_FIT_BYTES));
+    }
+
+    #[test]
+    fn approvals_replaced_during_verification_are_refused() {
+        let dir = std::env::temp_dir().join(format!("approvals-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let list = dir.join("approved");
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let signed = |sequence| crate::lab::sign(&key, sequence, &builds());
+        fs::write(&list, signed(1)).unwrap();
+        let attempt = |replacement: Option<Vec<u8>>| {
+            with_approvals(&key.verifying_key(), &list, |_| {
+                replacement.map_or(Ok(()), |bytes| fs::write(&list, bytes))
+            })
+        };
+        let error = attempt(Some(signed(2))).unwrap_err();
+        assert_eq!(error.to_string(), "trial-state-changed");
+        attempt(None).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

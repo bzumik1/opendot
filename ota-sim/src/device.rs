@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bootctl::chosen::BootInfo;
-use bootctl::confirm::{Confirmer, SigningKey, VerifyingKey};
+use bootctl::confirm::{Confirmer, DeviceKey, SigningKey, VerifyingKey};
 use bootctl::file::FileStore;
 use bootctl::identity::{BootId, BuildIdentity, RunningSystem, hex, unhex};
 use bootctl::record::{self, FLAG_FALLBACK_ALLOWED, Record};
@@ -15,6 +15,7 @@ use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
 use bootctl::txn::{self, ImageEvidence, LocalHealth, Proof, TxnError};
 use bootctl::uboot::{self, Inputs, Key, RawRecord};
+use bootctl::{Order, TrialRequest};
 use otactl::approved::{Approved, Package, carried};
 use otactl::files;
 use otactl::measure::{CHUNK, fit_path, read_only, system_path};
@@ -26,6 +27,16 @@ use crate::supervision::{Handover, Supervision};
 use crate::volumes::{Part, Update, Volumes};
 
 pub type Failure = Box<dyn Error>;
+
+type Authorize = fn(
+    &Volumes,
+    &mut FileStore,
+    &DeviceKey,
+    &RunningSystem,
+    &Order,
+    &VerifyingKey,
+    &Path,
+) -> io::Result<TrialRequest>;
 
 #[derive(Debug)]
 pub struct PowerLost;
@@ -802,27 +813,8 @@ impl Device {
         seq: u32,
         build: &BuildIdentity,
     ) -> Result<(), Failure> {
-        self.same_boot(from)?;
-        self.settle()?;
-        let before = Snapshot::load(&mut self.store);
-        let record = before.newest().ok_or("no-record")?;
-        if !before.consistent()
-            || record.validate().is_err()
-            || record.seq != seq
-            || record.build_id[usize::from(self.boot.slot.index())] != self.build.system.build_id()
-        {
-            return Err("trial-record-mismatch".into());
-        }
-        let list = stored(&self.dir)?;
-        if self.retained(from, slot, build)? != seq {
-            return Err("another-seq".into());
-        }
-        if stored(&self.dir)? != list || Snapshot::load(&mut self.store) != before {
-            return Err("trial-state-changed".into());
-        }
-        self.set_state(uboot::state(slot, uboot::Kind::TrialRequest));
-        self.restart()
-            .map_err(|e| Uncertain(plain(&e.to_string())).into())
+        let order = self.order(from, slot, seq, build);
+        self.start_trial(&order, Volumes::authorize_rollback)
     }
 
     pub fn try_slot(
@@ -832,16 +824,24 @@ impl Device {
         seq: u32,
         build: &BuildIdentity,
     ) -> Result<(), Failure> {
-        self.try_order(&bootctl::Order {
+        self.try_order(&self.order(from, slot, seq, build))
+    }
+
+    pub fn try_order(&mut self, order: &Order) -> Result<(), Failure> {
+        self.start_trial(order, Volumes::authorize_trial)
+    }
+
+    fn order(&self, from: &BootId, slot: Slot, seq: u32, build: &BuildIdentity) -> Order {
+        Order {
             device: self.key.verifying_key().to_bytes(),
             from_boot: *from,
             slot,
             seq,
             build: *build,
-        })
+        }
     }
 
-    pub fn try_order(&mut self, order: &bootctl::Order) -> Result<(), Failure> {
+    fn start_trial(&mut self, order: &Order, authorize: Authorize) -> Result<(), Failure> {
         self.same_boot(&order.from_boot)?;
         let device = self.key.verifying_key().to_bytes();
         if order.device != device {
@@ -849,7 +849,8 @@ impl Device {
         }
         self.settle()?;
         let running = self.running()?;
-        let request = self.volumes.authorize_trial(
+        let request = authorize(
+            &self.volumes,
             &mut self.store,
             &device,
             &running,
