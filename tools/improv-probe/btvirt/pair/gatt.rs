@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{at, descriptors};
 use opendot_peripherals::{
-    improv::{Session, Settings, linux::Trial, radio::Radio, store::Store},
+    improv::{Session, Settings, linux::Trial, radio::Radio, store::Store, wifi::saved_trial},
     input::{Action, Button, Event},
 };
 use std::{
@@ -16,10 +16,15 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::Path,
+    process::Command,
     rc::Rc,
     thread::sleep,
     time::{Duration, Instant},
 };
+
+mod supplicant;
+
+use supplicant::Supplicant;
 
 const SOCK_SEQPACKET: c_int = 5;
 const BTPROTO_L2CAP: c_int = 0;
@@ -91,10 +96,23 @@ const NOT_AUTHORIZED: u8 = 4;
 const SSID: &[u8] = b"synthetic-lab";
 const PASSPHRASE: &[u8] = b"synthetic-secret-1";
 
-const DATA: &str = "/mnt/data";
-const STORE: &str = "/mnt/data/opendot";
+const DATA: &str = "/data";
+const STORE: &str = "/data/opendot";
+const BOOT: &str = "/etc/wpa_supplicant";
+const RUN: &str = "/run/wifi";
+const LEASE: &str = "/run/wifi/improv-wait/lease";
 const ACTIVE: &str = "wpa_supplicant.conf";
 const PREVIOUS: &str = "wpa_supplicant.conf.prev";
+const COUNTRY: &[u8] = b"country=CZ\n";
+const MARKERS: [&str; 4] = [
+    "improv-restore",
+    "improv-publish",
+    "improv-renew",
+    "improv-wait",
+];
+const PUBLISHED: [&str; 2] = [BOOT, RUN];
+const ADDRESS: &str = "192.0.2.7";
+const GATEWAY: &str = "192.0.2.1";
 
 #[repr(C)]
 struct SockaddrL2 {
@@ -255,33 +273,28 @@ struct Counts {
     saved: Cell<u32>,
     dropped: Cell<u32>,
     matched: Cell<bool>,
-    release: Cell<bool>,
 }
 
-struct Mock {
+struct Counted<T: Trial> {
     counts: Rc<Counts>,
-    ssid: Vec<u8>,
-    passphrase: Vec<u8>,
+    inner: Option<T>,
 }
 
-impl Trial for Mock {
+impl<T: Trial> Trial for Counted<T> {
     fn ready(&mut self) -> io::Result<bool> {
         self.counts.ready.set(self.counts.ready.get() + 1);
-        Ok(self.counts.release.get())
+        self.inner.as_mut().unwrap().ready()
     }
 
-    fn persist(self) -> io::Result<()> {
+    fn persist(mut self) -> io::Result<()> {
         self.counts.persisted.set(self.counts.persisted.get() + 1);
-        Store::open(Path::new(STORE))?.save(Settings {
-            ssid: &self.ssid,
-            passphrase: &self.passphrase,
-        })?;
+        self.inner.take().unwrap().persist()?;
         self.counts.saved.set(self.counts.saved.get() + 1);
         Ok(())
     }
 }
 
-impl Drop for Mock {
+impl<T: Trial> Drop for Counted<T> {
     fn drop(&mut self) {
         self.counts.dropped.set(self.counts.dropped.get() + 1);
     }
@@ -291,6 +304,8 @@ impl Drop for Mock {
 struct Snapshot {
     names: Vec<String>,
     active: Vec<u8>,
+    boot: Vec<u8>,
+    run: Vec<u8>,
 }
 
 fn snapshot() -> Snapshot {
@@ -302,7 +317,24 @@ fn snapshot() -> Snapshot {
     Snapshot {
         names,
         active: fs::read(Path::new(STORE).join(ACTIVE)).unwrap(),
+        boot: fs::read(Path::new(BOOT).join(ACTIVE)).unwrap(),
+        run: fs::read(Path::new(RUN).join(ACTIVE)).unwrap(),
     }
+}
+
+fn default_route() -> bool {
+    fs::read_to_string("/proc/net/route")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            fields.next() == Some("wlan0") && fields.next() == Some("00000000")
+        })
+}
+
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn writable_store() {
@@ -372,19 +404,21 @@ fn wifi_command() -> Vec<u8> {
     frame
 }
 
-struct Rig<'a> {
-    radio: Option<Radio<'a, Mock>>,
+struct Rig<'a, T: Trial> {
+    radio: Option<Radio<'a, Counted<T>>>,
+    start: fn(Settings<'_>) -> io::Result<T>,
     now: Duration,
     counts: Rc<Counts>,
     client: Client,
     store: Snapshot,
 }
 
-impl Rig<'_> {
+impl<T: Trial> Rig<'_, T> {
     fn step(&mut self, events: &[(Duration, Event)]) {
         let radio = self.radio.take().expect("radio already closed");
         let now = self.now;
         let counts = Rc::clone(&self.counts);
+        let start = self.start;
         self.radio = radio
             .step(
                 move || now,
@@ -394,10 +428,9 @@ impl Rig<'_> {
                     counts
                         .matched
                         .set(settings.ssid == SSID && settings.passphrase == PASSPHRASE);
-                    Ok(Mock {
+                    Ok(Counted {
+                        inner: Some(start(settings)?),
                         counts,
-                        ssid: settings.ssid.to_vec(),
-                        passphrase: settings.passphrase.to_vec(),
                     })
                 },
             )
@@ -438,13 +471,18 @@ impl Rig<'_> {
         self.collect(label, expected);
     }
 
+    fn idle(&mut self, label: &str) {
+        self.step(&[]);
+        assert!(self.radio.is_some(), "{label}: provisioning finished early");
+        let mut got = Vec::new();
+        assert!(!self.drain(&mut got), "{label}: peer closed early");
+        assert!(got.is_empty(), "{label}: unexpected PDUs {got:?}");
+    }
+
     fn quiet(&mut self, label: &str) {
         let deadline = Instant::now() + QUIET;
         while Instant::now() < deadline {
-            self.step(&[]);
-            let mut got = Vec::new();
-            assert!(!self.drain(&mut got), "{label}: peer closed early");
-            assert!(got.is_empty(), "{label}: unexpected PDUs {got:?}");
+            self.idle(label);
             sleep(TICK);
         }
     }
@@ -484,6 +522,21 @@ impl Rig<'_> {
                 .any(|window| window == line.as_slice()),
             "profile ssid"
         );
+        let published = [COUNTRY, now.active.as_slice()].concat();
+        assert!(now.boot == published, "boot publication");
+        assert!(now.run == published, "runtime publication");
+        assert!(self.store.boot != now.boot, "boot profile unchanged");
+        assert!(self.store.run != now.run, "runtime profile unchanged");
+        for location in PUBLISHED {
+            let dir = Path::new(location);
+            let meta = fs::metadata(dir.join(ACTIVE)).unwrap();
+            assert!(meta.is_file() && meta.nlink() == 1, "published file");
+            assert_eq!(meta.mode() & 0o7777, 0o600, "published mode");
+            assert!(absent(&dir.join(".opendot-wifi.new")), "publication stage");
+        }
+        for marker in MARKERS {
+            assert!(absent(&Path::new(RUN).join(marker)), "{marker} left behind");
+        }
     }
 }
 
@@ -494,7 +547,7 @@ fn hex(bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn discover(rig: &mut Rig) {
+fn discover<T: Trial>(rig: &mut Rig<'_, T>) {
     rig.exchange(
         "mtu",
         &att(&[&[MTU_REQUEST], &le(&[CLIENT_MTU])]),
@@ -589,7 +642,7 @@ fn discover(rig: &mut Rig) {
     );
 }
 
-fn subscribe(rig: &mut Rig) {
+fn subscribe<T: Trial>(rig: &mut Rig<'_, T>) {
     for handle in [
         STATE_CONFIGURATION,
         ERROR_CONFIGURATION,
@@ -602,7 +655,7 @@ fn subscribe(rig: &mut Rig) {
     rig.quiet("subscription");
 }
 
-fn refuse(rig: &mut Rig) {
+fn refuse<T: Trial>(rig: &mut Rig<'_, T>) {
     rig.exchange(
         "unauthorized command",
         &write(COMMAND, &wifi_command()),
@@ -616,7 +669,7 @@ fn refuse(rig: &mut Rig) {
     rig.quiet("refusal");
 }
 
-fn authorize(rig: &mut Rig) {
+fn authorize<T: Trial>(rig: &mut Rig<'_, T>) {
     rig.input(6, Event::Button(Button::Action, Action::Press));
     rig.input(7, Event::Button(Button::Action, Action::Release));
     rig.collect("authorization", &[&notification(STATE, &[AUTHORIZED])]);
@@ -624,7 +677,59 @@ fn authorize(rig: &mut Rig) {
     rig.quiet("authorization");
 }
 
-fn provision(rig: &mut Rig) {
+fn genuine_receipt(owner: &str, record: &str) -> bool {
+    let Some(line) = record.strip_suffix('\n') else {
+        return false;
+    };
+    let fields: Vec<_> = line.split(' ').collect();
+    matches!(
+        fields.as_slice(),
+        [pid, started, ip]
+            if *pid == owner.trim_end()
+                && started.parse::<u64>().is_ok_and(|ticks| ticks > 0)
+                && *ip == ADDRESS
+    )
+}
+
+fn leased<T: Trial>(rig: &mut Rig<'_, T>, supplicant: &Supplicant) {
+    let deadline = Instant::now() + WAIT;
+    while !Path::new(LEASE).exists() {
+        assert!(Instant::now() < deadline, "lease hook did not run");
+        rig.step(&[]);
+        sleep(TICK);
+    }
+    let owner = fs::read_to_string(Path::new(RUN).join("udhcpc.pid")).unwrap();
+    let record = fs::read_to_string(LEASE).unwrap();
+    assert!(genuine_receipt(&owner, &record), "lease receipt");
+    assert!(!default_route(), "default route before the lease check");
+    let checked = supplicant.completed_statuses() + 3;
+    let deadline = Instant::now() + WAIT;
+    while supplicant.completed_statuses() < checked {
+        assert!(Instant::now() < deadline, "supplicant was not polled again");
+        assert!(!default_route(), "default route appeared without a grant");
+        rig.idle("lease without a route");
+        sleep(TICK);
+    }
+    rig.quiet("lease without a route");
+    assert!(rig.radio.is_some(), "provisioning finished without a route");
+    assert!(rig.counts.ready.get() > 0, "readiness was never polled");
+    assert_eq!(rig.counts.persisted.get(), 0, "persisted without a route");
+    rig.untouched("lease without a route");
+    rig.exchange("state", &read(STATE), &[&value(&[PROVISIONING])]);
+}
+
+fn route() {
+    let added = Command::new("/bin/busybox")
+        .args([
+            "ip", "route", "add", "default", "via", GATEWAY, "dev", "wlan0",
+        ])
+        .status()
+        .unwrap();
+    assert!(added.success(), "route add failed");
+    assert!(default_route(), "default route missing");
+}
+
+fn provision<T: Trial>(rig: &mut Rig<'_, T>, supplicant: &Supplicant) {
     rig.exchange(
         "command",
         &write(COMMAND, &wifi_command()),
@@ -644,7 +749,9 @@ fn provision(rig: &mut Rig) {
     assert_eq!(rig.counts.persisted.get(), 0, "persisted before ready");
     rig.untouched("before ready");
 
-    rig.counts.release.set(true);
+    supplicant.associated();
+    leased(rig, supplicant);
+    route();
     let deadline = Instant::now() + WAIT;
     while rig.radio.is_some() {
         assert!(Instant::now() < deadline, "provisioning did not finish");
@@ -682,14 +789,21 @@ pub(super) fn run(
     let base = descriptors();
     writable_store();
     let store = snapshot();
+    let previous = [COUNTRY, store.active.as_slice()].concat();
+    assert!(
+        store.boot == previous && store.run == previous,
+        "previous publication"
+    );
+    let supplicant = Supplicant::start(SSID, PASSPHRASE);
     let client = Client::open(addresses[1]);
     let mut session = Session::default();
     session.input(at(0), Event::Button(Button::Action, Action::Press));
     session.input(at(5), Event::Button(Button::Action, Action::Release));
-    let radio = Radio::<Mock>::open(&mut session, opendot, || at(5)).unwrap();
+    let radio = Radio::open(&mut session, opendot, || at(5)).unwrap();
     advertising(control, opendot, &[1]);
     let mut rig = Rig {
         radio: Some(radio),
+        start: saved_trial,
         now: at(5),
         counts: Rc::default(),
         client,
@@ -708,7 +822,8 @@ pub(super) fn run(
     subscribe(&mut rig);
     refuse(&mut rig);
     authorize(&mut rig);
-    provision(&mut rig);
+    provision(&mut rig, &supplicant);
+    supplicant.finish();
     drop(rig);
     drop(session);
 

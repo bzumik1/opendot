@@ -19,7 +19,7 @@ static int matches(const char *path, const char *expected)
 int main(void)
 {
     if (getppid() != 1 || access("/improv-lab", F_OK) ||
-        !matches("/proc/cmdline", "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 mtdram.total_size=16384 ubi.mtd=0\n") ||
+        !matches("/proc/cmdline", "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 dummy.numdummies=0 mtdram.total_size=16384 ubi.mtd=0\n") ||
         !matches("/sys/class/mtd/mtd0/name", "mtdram test device\n") ||
         !matches("/sys/class/mtd/mtd0/size", "16777216\n") ||
         !matches("/sys/class/ubi/ubi0/mtd_num", "0\n") ||

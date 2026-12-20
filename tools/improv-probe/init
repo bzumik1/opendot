@@ -66,6 +66,50 @@ name=other
 if runtime_matches_file; then exit 1; fi
 echo 'IMPROV-BOOT saved=1 country=1 matched=1 changed=refused'
 /listen
+BOOT_CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+RUNTIME_CONF=/run/wifi/wpa_supplicant.conf
+wifi_up() {
+    grep -qw 'dummy.numdummies=0' /proc/cmdline
+    test ! -e /sys/class/net/dummy0
+    if [ -e /run/wpa_supplicant ]; then ctrl_existed=1; else ctrl_existed=0; fi
+    for previous in "$BOOT_CONF" "$RUNTIME_CONF"; do
+        test ! -e "$previous"
+        { echo 'country=CZ'; cat /data/opendot/wpa_supplicant.conf; } >"$previous"
+    done
+    for marker in improv-restore improv-publish improv-renew improv-wait; do
+        test ! -e "/run/wifi/$marker"
+    done
+    rm -f /run/deconfig /run/wifi/udhcpc.pid
+    busybox ip link add wlan0 type dummy
+    busybox ip addr add 192.0.2.7/24 dev wlan0
+    busybox ip link set wlan0 up
+    /udhcpc &
+    udhcpc_pid=$!
+    waited=0
+    while [ ! -s /run/wifi/udhcpc.pid ] && [ "$waited" -lt 100 ]; do
+        busybox usleep 100000
+        waited=$((waited + 1))
+    done
+    test "$(cat /run/wifi/udhcpc.pid)" = "$udhcpc_pid"
+}
+wifi_down() {
+    : >/run/deconfig
+    wait "$udhcpc_pid"
+    rm /run/deconfig /run/wifi/udhcpc.pid
+    for marker in improv-restore improv-publish improv-renew improv-wait; do
+        test ! -e "/run/wifi/$marker"
+    done
+    rm "$BOOT_CONF" "$RUNTIME_CONF"
+    test ! -e "$BOOT_CONF"
+    test ! -e "$RUNTIME_CONF"
+    if [ "$ctrl_existed" = 0 ]; then
+        busybox rmdir /run/wpa_supplicant
+        test ! -e /run/wpa_supplicant
+    fi
+    busybox ip link del wlan0
+    test ! -e /sys/class/net/wlan0
+    if grep -q '^wlan0[[:space:]]' /proc/net/route; then exit 1; fi
+}
 if [ -e /btvirt ]; then
     /btvirt -l1 -L >/run/btvirt.log 2>&1 &
     btvirt_pid=$!
@@ -94,18 +138,25 @@ if [ -e /btvirt ]; then
     btvirt_pid=$!
     phase=writable-store
     saved=$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf")
-    busybox mount -t ubifs -o remount,rw,nodev,nosuid,noexec ubi0:userdata "$DATA"
+    busybox umount "$DATA"
+    busybox mount -t ubifs -o nodev,nosuid,noexec ubi0:userdata /data
+    phase=wifi-up
+    wifi_up
     phase=pair-probe
     /listen --btvirt-pair
     phase=pair-shutdown
     stop_btvirt
+    phase=wifi-down
+    wifi_down
     phase=readonly-store
-    busybox mount -t ubifs -o remount,ro,nodev,nosuid,noexec ubi0:userdata "$DATA"
+    busybox umount /data
+    busybox mount -t ubifs -o ro,nodev,nosuid,noexec ubi0:userdata "$DATA"
     grep -q " $DATA ro,.* - ubifs ubi0:userdata ro" /proc/self/mountinfo
     if ( : >"$DATA/opendot/.write-probe" ) 2>/dev/null; then exit 1; fi
     test ! -e "$DATA/opendot/.write-probe"
     test "$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf.prev")" = "$saved"
     if [ "$(busybox sha256sum <"$DATA/opendot/wpa_supplicant.conf")" = "$saved" ]; then exit 1; fi
+    echo 'IMPROV-WIFI trial=1 lease=1 withheld=1 published=2 previous=1 markers=0 deconfig=1 iface=0 readonly=1'
     rm "$CONF" "$RUN_CONF"
     take_wifi
     build_conf

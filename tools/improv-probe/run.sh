@@ -81,7 +81,7 @@ docker run --rm --network=none --read-only --tmpfs /run:size=32m --cap-drop ALL 
     find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 > /run/root.cpio
     exec timeout -k 5 90 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 256M \
         -no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
-        -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 mtdram.total_size=16384 ubi.mtd=0"
+        -kernel /Image -initrd /run/root.cpio -append "console=ttyAMA0 loglevel=4 panic=-1 opendot.improv=1 dummy.numdummies=0 mtdram.total_size=16384 ubi.mtd=0"
 ' </dev/null >"$log.raw" || status=$?
 tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
@@ -98,6 +98,7 @@ if [ "${IMPROV_BTVIRT+x}" = x ]; then
     expected="${expected}IMPROV-BTVIRT controllers=1 instance=1 expired=1 lost=1 closed=1 restored=1 leaked=0
 IMPROV-INTEROP controllers=2 uuid=1 name=1 states=1,2,1 gone=1 restored=1 leaked=0
 IMPROV-GATT services=3 characteristics=5 read=1 subscribed=3 refused=1 authorized=1 provisioning=1 persisted=1 result=1 closed=1 restored=1 leaked=0
+IMPROV-WIFI trial=1 lease=1 withheld=1 published=2 previous=1 markers=0 deconfig=1 iface=0 readonly=1
 IMPROV-PERSIST once=1 early=0 previous=1 readonly=1 write_refused=1 ssid=1 mode=1 matched=1 changed=refused
 "
 fi
