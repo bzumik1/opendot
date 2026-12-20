@@ -209,4 +209,11 @@ impl Link {
     pub fn reboot(&self, from: &BootId) -> Result<(), LinkError> {
         self.call(&format!("reboot {}", hex(from))).map(drop)
     }
+
+    pub fn reach(&self, boot_id: &BootId) -> bool {
+        match &self.route {
+            Route::Local(_) => true,
+            Route::LabSsh(remote) => remote.reach(boot_id, self.timeout).is_ok(),
+        }
+    }
 }

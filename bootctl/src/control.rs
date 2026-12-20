@@ -501,15 +501,26 @@ impl Controller {
         signed: &[u8],
         now: Instant,
     ) -> Result<Reply, ControlError> {
+        self.receive_with_boot(device, signed, now)
+            .map(|(reply, _)| reply)
+    }
+
+    pub fn receive_with_boot(
+        &mut self,
+        device: &DeviceKey,
+        signed: &[u8],
+        now: Instant,
+    ) -> Result<(Reply, BootId), ControlError> {
         let index = self.ledger.last(device).ok_or(ControlError::NoAttempt)?;
         let statement = self.answer(device, signed, now)?;
         let Attempt { order, outcome, .. } = self.ledger.attempts[index];
-        match outcome {
+        let reply = match outcome {
             Outcome::Started => self.judge(index, &order, &statement),
             Outcome::Committed => self.review_commit(index, &statement),
             Outcome::Failed | Outcome::RetryAllowed => Ok(Reply::Failed),
             Outcome::NotStarted => Err(ControlError::NoAttempt),
-        }
+        }?;
+        Ok((reply, *statement.running.boot_id()))
     }
 
     fn review_commit(

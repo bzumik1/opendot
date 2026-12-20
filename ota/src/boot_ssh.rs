@@ -1,5 +1,5 @@
 use bootctl::confirm::{DeviceKey, SigningKey};
-use bootctl::identity::hex;
+use bootctl::identity::{BootId, hex};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -232,14 +232,26 @@ impl Endpoint {
     pub(crate) fn control(&self, request: &[u8], timeout: Duration) -> io::Result<String> {
         let line = request.strip_suffix(b"\n").ok_or_else(invalid)?;
         let verb = line.split(|b| *b == b' ').next().ok_or_else(invalid)?;
-        if !self.is_loopback()
-            || request.len() > crate::link::MAX_LINE as usize
+        if request.len() > crate::link::MAX_LINE as usize
             || !line.iter().all(|b| matches!(b, b' '..=b'~'))
             || !matches!(
                 verb,
                 b"statement" | b"try" | b"try-retained" | b"confirm" | b"reboot" | b"retained"
             )
         {
+            return Err(invalid());
+        }
+        control_reply(verb, &self.control_exchange(request, timeout)?)
+    }
+
+    pub(crate) fn reach(&self, boot_id: &BootId, timeout: Duration) -> io::Result<()> {
+        let id = hex(boot_id);
+        let request = format!("reach {id}\n");
+        reach_reply(&id, &self.control_exchange(request.as_bytes(), timeout)?)
+    }
+
+    fn control_exchange(&self, request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+        if !self.is_loopback() {
             return Err(invalid());
         }
         let deadline = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
@@ -253,7 +265,7 @@ impl Endpoint {
                 stream
                     .take(crate::link::MAX_LINE + 1)
                     .read_to_end(&mut answer)?;
-                control_reply(verb, &answer)
+                Ok(answer)
             },
         )
     }
@@ -360,9 +372,17 @@ fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
     valid.then(|| text.to_owned()).ok_or_else(invalid)
 }
 
+fn reach_reply(id: &str, answer: &[u8]) -> io::Result<()> {
+    if answer == format!("ok {id}\n").as_bytes() {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::control_reply;
+    use super::{control_reply, reach_reply};
     use bootctl::confirm::SIGNED_STATEMENT_BYTES;
 
     #[test]
@@ -391,6 +411,31 @@ mod tests {
         }
         let oversized = format!("refused {}\n", "a".repeat(crate::link::MAX_LINE as usize));
         assert!(control_reply(b"try", oversized.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn reach_requires_exact_lowercase_echo() {
+        let id = "ab".repeat(16);
+        let other = "cd".repeat(16);
+        assert!(reach_reply(&id, format!("ok {id}\n").as_bytes()).is_ok());
+        for bad in [
+            format!("ok {id}"),
+            format!("ok {id}\r\n"),
+            format!("ok {id} \n"),
+            format!("ok {id}\n\n"),
+            format!("ok {id}\nok {id}\n"),
+            format!("ok {}\n", id.to_uppercase()),
+            format!("ok {}\n", &id[2..]),
+            format!("ok {id}ef\n"),
+            format!("ok {other}\n"),
+            format!("okay {id}\n"),
+            format!("reach {id}\n"),
+            "ok \n".to_owned(),
+            "refused busy\n".to_owned(),
+            String::new(),
+        ] {
+            assert!(reach_reply(&id, bad.as_bytes()).is_err());
+        }
     }
 
     #[test]

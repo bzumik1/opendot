@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bootctl::chosen::BootReason;
 use bootctl::confirm::{SIGNED_STATEMENT_BYTES, SigningKey};
 use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome, Reply, Seen};
-use bootctl::identity::BuildIdentity;
+use bootctl::identity::{BootId, BuildIdentity};
 
 use crate::approved::{Approved, carried};
 use crate::boot_ssh::Endpoint;
@@ -647,7 +647,7 @@ impl Service {
         }
     }
 
-    fn receive(&self, device: &Device, link: &Link) -> Result<Option<Reply>, Fatal> {
+    fn receive(&self, device: &Device, link: &Link) -> Result<Option<(Reply, BootId)>, Fatal> {
         let signed = match self.statement(device, link)? {
             Ok(s) => s,
             Err(e) => {
@@ -658,7 +658,7 @@ impl Service {
         let reply = self
             .lock()
             .control
-            .receive(&device.key, &signed, Instant::now());
+            .receive_with_boot(&device.key, &signed, Instant::now());
         match reply {
             Ok(reply) => Ok(Some(reply)),
             Err(e) if storage(&e) => Err(e.into()),
@@ -961,13 +961,19 @@ impl Service {
     }
 
     fn follow(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<Step, Fatal> {
-        match self.receive(device, link)? {
-            None => Ok(Step::Again),
-            Some(Reply::NotYet) => {
+        let Some((reply, boot_id)) = self.receive(device, link)? else {
+            return Ok(Step::Again);
+        };
+        match reply {
+            Reply::NotYet => {
                 self.demand(device, link, order, op)?;
                 Ok(Step::Again)
             }
-            Some(Reply::Confirm(confirmation)) => {
+            Reply::Confirm(confirmation) => {
+                if !link.reach(&boot_id) {
+                    self.note(device, Some("commit_unreachable".to_owned()));
+                    return Ok(Step::Again);
+                }
                 let note = match link.confirm(&confirmation) {
                     Ok(()) => None,
                     Err(e) => Some(format!("commit_{}", describe(&e))),
@@ -975,17 +981,17 @@ impl Service {
                 self.note(device, note);
                 Ok(Step::Again)
             }
-            Some(Reply::Undecided) => {
+            Reply::Undecided => {
                 self.observe(device, link, false)?;
                 self.note(device, Some("commit_undecided".to_owned()));
                 Ok(Step::Again)
             }
-            Some(Reply::CommittedNotRunning) => {
+            Reply::CommittedNotRunning => {
                 self.start_committed(device, link)?;
                 Ok(Step::Again)
             }
-            Some(Reply::Committed) => Ok(Step::Finish(None)),
-            Some(Reply::Failed) => Ok(Step::Finish(Some("trial_failed".to_owned()))),
+            Reply::Committed => Ok(Step::Finish(None)),
+            Reply::Failed => Ok(Step::Finish(Some("trial_failed".to_owned()))),
         }
     }
 }

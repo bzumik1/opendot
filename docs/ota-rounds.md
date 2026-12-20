@@ -149,6 +149,7 @@ For each target the guest starts from a known good pair and signs a list includi
 3. Without reattaching UBI or restarting the guest, retry directly with the same sequence. Require SSH success and the exact installation receipt. Check both record copies, the write order, payload hashes, unused tails and unrelated volumes.
 4. Resend the successful request with its stale sequence. Require controller failure, empty stdout, unchanged records and zero NAND changes. Reattach and verify the installed pair again.
 5. Use the existing simulator in the guest to authorize the trial, confirm it with the controller and roll back through the retained-slot path. Require signed confirmations and normal simulated boots in both directions. Neither switch may change the block mapping outside the records.
+6. Start a further trial with the automatic reachability marker disabled and no controller connection. Withhold the marker until the supervisor expires the trial at 300 seconds of simulated uptime. A late request for that same boot must fail. After the simulated watchdog reset, require `trial-failed`, the original active build and unchanged record copies.
 
 The installation uses real SSH and Linux UBI. Trial and rollback use the in-guest simulator after the SSH sessions end. No transferred kernel boots, physical power is never cut, and Home Assistant does not drive this test.
 
@@ -166,6 +167,12 @@ The runner supplies `serve --simulation` with `--lab-install-ssh PRIVATE_DIR USE
 The Core runner also supplies `--lab-control-ssh PRIVATE_DIR PORT`. This option requires the SSH installer and connects only to root on loopback. The runner generates a second client key for control and pins the same guest host key in both directories. Startup rejects the same port, directory, byte-identical identity files or different host pins. The registry still labels the device simulated. There is no listener at its simulation socket and the controller cannot fall back to it.
 
 Each control request gets a fresh SSH session with the fixed command `/usr/bin/opendot-lab-control --stdio`. The client sends one line followed by EOF and requires a single bounded reply with the expected format, EOF and successful SSH exit within the link timeout. The controller checks signed statements against the device key and its fresh nonce as before. The guest admits only the control key during a control session and restores the installer key afterwards. A temporary forced command checks the requested command and passes the line to the simulator inside the VM. The console carries encrypted SSH traffic and test synchronization messages, including the point at which to kill the controller. No control program is installed in either Echo image.
+
+Both Core scenarios disable the simulator's timed reachability marker. When the controller accepts a signed statement for a trial and decides to confirm it, it first opens a separate control SSH session. It sends `reach BOOT_ID` with the 32 lowercase hex digits of the observed trial boot. It requires `ok BOOT_ID` with exactly that ID before sending the signed confirmation. Each line ends with LF. A missing or mismatched answer requires another signed observation.
+
+The guest checks the trial, current boot ID and supervisor report. It creates the empty marker in that simulated board's temporary directory. Repeated requests for the same boot leave the existing marker in place. The supervisor must still latch reachability before 300 seconds. A marker alone cannot commit the trial. The guest compares the record copies before and after each exchange.
+
+For the first trial the guest refuses one request, replies with the previous boot ID after creating the marker, then withholds the next reply. Each fault must prevent confirmation until a fresh exchange succeeds. Every trial also checks local rejection of the previous ID and a truncated request. These checks cover authenticated access to the forced lab command on loopback. They cannot establish that the physical Echo has Wi-Fi, that its recovery shell works, or that Home Assistant can reach its voice service.
 
 After the first signed observation the runner temporarily replaces the control host pin. The controller must mark the device unreachable without opening another connection and recover after the runner restores the original file.
 
@@ -192,10 +199,11 @@ Each of the three approved fixtures has a distinct 8192-byte system image and 40
 
 The guest checks that the two incoming digests differ from both slots before each upload. It checks write order, reads the installed bytes back, measures the active pair and compares both metadata copies. An early confirmation refused with `Supervisor::NotConfirmed` stays pending. Only accepted confirmations count. The guest checks 25 installs per slot and 75 committed trials, reattaches UBI and checks both slots again.
 
-The local ARM64 run passed 764 Core checks and 200 ordered events across uploads and control sessions. Its final report was:
+The local ARM64 run with the SSH reachability exchange passed 764 Core checks and 200 ordered events across uploads and control sessions. Its final report was:
 
 ```text
-LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=393
+LAB SSH reach trials=75 stale=75 refused=1 wrong_boot=1 lost=1
+LAB hasshrounds ok installs=50 rollbacks=25 confirmations=75 seq=177 seconds=367
 LAB physical power cuts: 0
 LAB PASSED
 ```

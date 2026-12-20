@@ -7,6 +7,21 @@ mod conditions;
 mod device {
     include!("../../../out/ubi-lab/transfer/device.rs");
     impl Device {
+        pub(super) fn trial_report(&self) -> bootctl::SupervisorReport {
+            self.supervision.as_ref().unwrap().read().unwrap()
+        }
+
+        pub(super) fn reach(&self, request: &[u8]) -> Option<bool> {
+            let id = self.boot_id();
+            if !self.boot.trial
+                || self.committed
+                || request != format!("reach {}\n", hex(&id)).as_bytes()
+            {
+                return None;
+            }
+            self.supervision.as_ref()?.mark_trial(&id)
+        }
+
         pub(super) fn while_closed(mut self, action: impl FnOnce()) -> Self {
             drop(self.store);
             action();
@@ -56,9 +71,36 @@ mod server {
 mod spec;
 #[path = "guest/ssh_install.rs"]
 mod ssh_install;
-#[path = "../../../out/ubi-lab/transfer/supervision.rs"]
 #[allow(dead_code)]
-mod supervision;
+mod supervision {
+    include!("../../../out/ubi-lab/transfer/supervision.rs");
+
+    impl Supervision {
+        pub(super) fn mark_trial(&self, id: &[u8; 16]) -> Option<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let report = self.read().ok()?;
+            if self.arranged.reachable.is_some()
+                || report.boot_id() != id
+                || report.expired()
+                || !report.alive()
+                || !report.network()
+                || self.moment().uptime >= bootctl::supervisor::TRIAL_DEADLINE
+                    && report.confirmed().is_none()
+            {
+                return None;
+            }
+            let marker = self.dir.join(STATE).join("reachable");
+            match fs::File::create_new(&marker) {
+                Ok(_) => Some(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = marker.symlink_metadata().ok()?;
+                    (meta.is_file() && meta.len() == 0 && meta.nlink() == 1).then_some(false)
+                }
+                Err(_) => None,
+            }
+        }
+    }
+}
 #[path = "guest/trust.rs"]
 mod trust;
 #[path = "guest/volumes.rs"]

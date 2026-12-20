@@ -439,6 +439,36 @@ fn a_network_that_comes_back_within_the_trial_is_enough() {
 }
 
 #[test]
+fn the_controller_returns_the_authenticated_trial_boot_for_reachability() {
+    for active in [Slot::A, Slot::B] {
+        let (_, mut unit, mut control, order) = trial(&format!("reach-{active}"), active);
+        let now = Instant::now();
+        let nonce = control.query(&order.device, now).unwrap();
+        let mut bad = unit.statement(nonce, now);
+        bad[SIGNED_STATEMENT_BYTES - 1] ^= 1;
+        assert!(control.receive_with_boot(&order.device, &bad, now).is_err());
+
+        let nonce = control.query(&order.device, now).unwrap();
+        let signed = unit.statement(nonce, now);
+        let (Reply::Confirm(signature), boot) = control
+            .receive_with_boot(&order.device, &signed, now)
+            .unwrap()
+        else {
+            panic!("expected confirmation for the running trial");
+        };
+        assert_ne!(boot, order.from_boot);
+        assert_eq!(&boot, unit.running().boot_id());
+        let proof = unit.confirmer.accept(&signature, now).unwrap();
+        assert_eq!(&boot, proof.seen().boot_id());
+        assert!(
+            control
+                .receive_with_boot(&order.device, &signed, now)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn a_confirmation_expires_before_and_after_it_is_accepted() {
     let (_, mut unit, mut control, _) = trial("expired", Slot::A);
     let before = unit.files();

@@ -630,6 +630,10 @@ def core(guest, controller, root, private, state, packages, rounds):
             stop_gently(process)
     guest.send("finish\n")
     guest.rest()
+    trials = 75 if rounds else 2
+    expected = f"LAB SSH reach trials={trials} stale={trials} refused=1 wrong_boot=1 lost=1"
+    check([line for line in guest.reports if line.startswith("LAB SSH reach ")] == [expected],
+          "missing or repeated SSH reachability check")
     check(sum(bool(re.fullmatch(ROUNDS_SUMMARY if rounds else CORE_SUMMARY, line)) for line in guest.reports) == 1, "wrong Core SSH totals")
     check(guest.reports.count("LAB PASSED") == 1, "the guest did not report LAB PASSED")
     status = guest.finish()
@@ -678,6 +682,8 @@ def exercise(controller, name, root, with_core, rounds):
             transfer(guest, controller, root, private, builds, index, mode, slot, packages[0])
         guest.rest()
         for slot, active in (("a", "b"), ("b", "a")):
+            timeout = f"LAB SSH timeout slot={slot} expired=300 late=refused active={active} records=unchanged"
+            check(guest.reports.count(timeout) == 1, f"missing or repeated timeout for slot {slot}")
             marker = (f"LAB SSH slot={slot} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 "
                       f"confirmed=yes rollback=yes active={active}")
             check(guest.reports.count(marker) == 1, f"missing or repeated result for slot {slot}")

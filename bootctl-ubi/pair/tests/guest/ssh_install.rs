@@ -400,6 +400,7 @@ fn check(target: Slot) {
     crate::groups::switch_using(&mut rig, lab::rollback);
     assert_eq!(rig.active, active);
     assert_eq!(rig.target, target);
+    reach::timeout(&rig);
     println!(
         "LAB SSH slot={target} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 confirmed=yes rollback=yes active={}",
         record.active
@@ -451,6 +452,9 @@ fn publish(simulated: &bootctl::RunningSystem) {
     assert_eq!(install::publish(simulated).boot_id(), simulated.boot_id());
 }
 
+#[path = "reach.rs"]
+mod reach;
+
 pub fn core() -> String {
     setup(true);
     let chosen = c"/sys/firmware/devicetree/base/chosen";
@@ -463,6 +467,7 @@ pub fn core() -> String {
     lab::configure(&rig.dir, &[active, old, new]);
     assert_eq!(fs::read(rig.dir.join("approved")).unwrap(), list);
     let mut dev = rig.power_on();
+    let mut reach = reach::Reach::start(&rig.dir, &dev);
     let running = dev.running().unwrap();
     assert_eq!(running.boot().slot, Slot::A);
     publish(&running);
@@ -524,12 +529,12 @@ pub fn core() -> String {
             let kind = cmd.split(' ').next().unwrap();
             assert!(matches!(
                 kind,
-                "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
+                "reach" | "statement" | "try" | "try-retained" | "confirm" | "retained" | "reboot"
             ));
             if transfers < 3 {
                 assert_eq!(kind, "statement");
             }
-            let reply = crate::server::control(&mut dev, &listener, &rig.dir, request);
+            let reply = reach.control(&mut dev, &listener, &rig.dir, request);
             if reply.starts_with(b"ok ") && matches!(kind, "try" | "try-retained" | "confirm") {
                 steps.push(kind.to_owned());
                 if kind == "confirm" {
@@ -554,6 +559,7 @@ pub fn core() -> String {
         };
         relay(false, None, Some(&mut handle));
     }
+    reach.finish(2);
     assert_eq!(transfers, 3);
     assert_eq!(steps, ["try", "confirm", "try-retained", "confirm"]);
     fs::remove_file("/run/control").unwrap();
@@ -610,6 +616,7 @@ pub fn rounds() -> String {
     fs::write("/run/opendot/approved", &list).unwrap();
     lab::configure(&rig.dir, &packages);
     let mut dev = rig.power_on();
+    let mut reach = reach::Reach::start(&rig.dir, &dev);
     let listener = std::os::unix::net::UnixListener::bind(crate::server::socket(&rig.dir)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let public = fs::read_to_string(rig.dir.join("device.pub")).unwrap();
@@ -666,7 +673,7 @@ pub fn rounds() -> String {
                 .unwrap();
             assert!(!cmd.contains('\n'));
             let kind = cmd.split(' ').next().unwrap();
-            let reply = crate::server::control(&mut dev, &listener, &rig.dir, request);
+            let reply = reach.control(&mut dev, &listener, &rig.dir, request);
             if matches!(kind, "try" | "try-retained" | "confirm") {
                 if kind == "confirm"
                     && expected == "confirm"
@@ -702,7 +709,10 @@ pub fn rounds() -> String {
                 println!("ODSSH switch {kind}");
                 assert_eq!(line(), "release");
             } else {
-                assert!(matches!(kind, "statement" | "retained" | "reboot"));
+                assert!(matches!(
+                    kind,
+                    "reach" | "statement" | "retained" | "reboot"
+                ));
             }
             Some(reply)
         };
@@ -711,6 +721,7 @@ pub fn rounds() -> String {
     drop(dev);
     assert_eq!(expected, "install");
     assert_eq!((installs, rollbacks, confirmations, seq), (50, 25, 75, 177));
+    reach.finish(75);
     assert_eq!(writes, [25, 25]);
     let trials = fs::read_to_string(rig.dir.join("trials")).unwrap();
     assert_eq!(trials.lines().count(), 75);
