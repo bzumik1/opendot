@@ -75,6 +75,8 @@ if [ "${1-}" = health ]; then
     [ "$(grep -Ec 'LAB nand record_changes=0 scrubs=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ] || exit 1
     [ "$(grep -c 'LAB controller cannoli ' "$log")" -eq 2 ] || exit 1
     for slot in a b; do
+        result="LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0"
+        [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0"
@@ -84,7 +86,7 @@ if [ "${1-}" = health ]; then
         result="LAB controller stdio slot=$slot signed=2 invalid=refused writable=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         if [ "${LAB_ROOT:-}" = root-dropbear ]; then
-            result="LAB controller dropbear slot=$slot signed=3 wrong_host=refused recovered=yes writes=0"
+            result="LAB controller dropbear slot=$slot signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         fi
         for copy in 0 1; do

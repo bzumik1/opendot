@@ -98,10 +98,118 @@ impl UbiStore {
     }
 }
 
+#[cfg(feature = "cannoli-read-only")]
+fn approved_slot(
+    approvals: Approvals<'_>,
+    sequence: u64,
+    version: &str,
+    measure: impl FnOnce(&Package) -> io::Result<()>,
+) -> io::Result<Package> {
+    let (bytes, approved) = approvals.authorize()?;
+    if approved.sequence != sequence {
+        return Err(invalid("unexpected approval sequence"));
+    }
+    let package = approved
+        .builds
+        .version(version)
+        .ok_or_else(|| invalid("version absent from approval"))?
+        .package;
+    measure(&package)?;
+    if approvals.read_list()? != bytes {
+        return Err(invalid("slot approval changed"));
+    }
+    Ok(package)
+}
+
+#[cfg(feature = "cannoli-read-only")]
+impl crate::CannoliObserver {
+    pub fn verify_slot(
+        &self,
+        slot: Slot,
+        approvals: Approvals<'_>,
+        sequence: u64,
+        version: &str,
+    ) -> io::Result<Package> {
+        let fit = SlotVolume::boot(slot, self.0.major);
+        let system = SlotVolume::system(slot, self.0.major);
+        let check = || {
+            if !self.0.read_only || Self::target().map_err(io::Error::other)? != self.0 {
+                return Err(invalid("read-only target changed"));
+            }
+            fit.check()?;
+            system.check()
+        };
+        let package = approved_slot(approvals, sequence, version, |package| {
+            check()?;
+            let fit_file = fit.open()?;
+            let system_file = system.open()?;
+            check()?;
+            verify(&fit_file, &system_file, package)?;
+            check()
+        })?;
+        check()?;
+        Ok(package)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bootctl::identity::{BuildIdentity, SystemId};
+
+    #[cfg(feature = "cannoli-read-only")]
+    #[test]
+    fn only_the_pinned_release_is_read_and_the_list_must_stay_unchanged() {
+        use bootctl::approved::{Builds, body, signed_message, with_signature};
+        use bootctl::identity::hex;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("slot-check-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let list = dir.join("approved");
+        let replacement = dir.join("replacement");
+        let key = SigningKey::from_bytes(&[6; 32]);
+        let approvals = Approvals {
+            approver: &key.verifying_key(),
+            list: &list,
+        };
+        let mut builds = Builds::default();
+        for (v, byte) in [("first", 1), ("second", 2)] {
+            builds
+                .add(&[v, "4096", &hex(&[byte; 32]), "8192", &hex(&[byte; 32])])
+                .unwrap();
+        }
+        let sign = |builds: &Builds| {
+            let text = body(7, builds);
+            with_signature(&text, &key.sign(&signed_message(&text)).to_bytes())
+        };
+        fs::write(&list, sign(&builds)).unwrap();
+        let pinned = builds.version("second").unwrap().package;
+        for (seq, version) in [(0, "second"), (6, "second"), (8, "second"), (7, "missing")] {
+            assert!(approved_slot(approvals, seq, version, |_| panic!("unexpected read")).is_err());
+        }
+        let wrong = Approvals {
+            approver: &SigningKey::from_bytes(&[8; 32]).verifying_key(),
+            list: &list,
+        };
+        assert!(approved_slot(wrong, 7, "second", |_| panic!("wrong approver")).is_err());
+        assert_eq!(
+            approved_slot(approvals, 7, "second", |_| Ok(())).unwrap(),
+            pinned
+        );
+        builds
+            .add(&["third", "4096", &hex(&[3; 32]), "8192", &hex(&[3; 32])])
+            .unwrap();
+        fs::write(&replacement, sign(&builds)).unwrap();
+        let error = approved_slot(approvals, 7, "second", |package| {
+            assert_eq!(package, &pinned);
+            fs::rename(&replacement, &list)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "slot approval changed");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn exact_signed_lengths_exclude_padding_but_require_every_payload_byte() {

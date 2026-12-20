@@ -56,4 +56,9 @@ qemu-aarch64 "$root/$bin" --cannoli-read-only /nonexistent --listen-loopback 0 >
 test "$status" = 1 || fail "invalid port returned status $status"
 test ! -s "$work/out" || fail "observer printed a port"
 grep -Fq 'expected a loopback port' "$work/error" || fail "missing port refusal"
+status=0
+qemu-aarch64 "$root/$bin" --cannoli-read-only --verify-slot > "$work/out" 2> "$work/error" || status=$?
+test "$status" = 1 || fail "incomplete slot check returned status $status"
+test ! -s "$work/out" || fail "incomplete slot check printed a result"
+grep -Fq -- '--verify-slot SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE' "$work/error" || fail "missing slot verification mode"
 sha256sum "$root/$bin" "$root/$notice"

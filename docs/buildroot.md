@@ -177,7 +177,7 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 | Audio | `alsa-utils`: `amixer`, `aplay`, `arecord` |
 | Flash | `mtd-utils` with the UBI tools; every partition is read-only under the trial DTB |
 | Agent | `opendot-agent` from `agent/`, built in `post-build.sh` with `cargo --locked` for `aarch64-unknown-linux-musl` (static); `S60opendot-agent` runs `opendot-agent-supervise`, which starts `serve` on loopback without a key and on the network with Noise and mDNS when `/etc/opendot/api.key` exists, and restarts it with a backoff (`docs/home-assistant.md`); [optional HTTPS build](agent-image-https.md) with `OPENDOT_AGENT_HTTPS=1`. Both variants carry [agent notices](agent-notices.md). |
-| Boot observer | Optional static `opendot-boot-observe` under `/usr/bin`, with [notices](agent-notices.md). It can report the signed boot state over loopback. It cannot order or confirm a trial. |
+| Boot observer | Optional static `opendot-boot-observe` under `/usr/bin`, with [notices](agent-notices.md). It can report the signed boot state over loopback and [verify a stored slot](bootctl.md#verify-a-stored-slot-against-a-signed-release) locally against a signed list. It cannot order or confirm a trial. |
 | Logs | BusyBox `syslogd` (`S01syslogd`) and `klogd` from Buildroot's default BusyBox configuration, into `/var/log/messages` on the tmpfs `/tmp`, rotated by size; checked in the `Image` artifact of `f127b31`. The agent logs through `logger`, and `post-build.sh` fails when `logger`, `syslogd` or its start script are missing |
 
 There is no NTP, Bluetooth stack, audio daemon or update tool yet.

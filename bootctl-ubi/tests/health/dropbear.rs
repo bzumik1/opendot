@@ -12,6 +12,7 @@ use super::{assert_flash_changes, raw_copies, selection};
 const PORT: u16 = 26176;
 const DIR: &str = "/run/boot-dropbear";
 const HOST: &str = "/run/boot-dropbear/host";
+const SLOT_CLIENT: &str = "/run/boot-dropbear/slot-client";
 const CLIENT: &str = "/run/boot-dropbear/client";
 const LOG: &str = "/run/boot-dropbear/log";
 const PID: &str = "/run/boot-dropbear/pid";
@@ -149,6 +150,19 @@ fn stop(mut server: Running) {
 }
 
 fn ask(seed: &[u8], query: &[u8]) -> Output {
+    let output = exchange(CLIENT, &[seed, query].concat());
+    for secret in [seed, hex(seed).as_bytes()] {
+        for text in [&output.stdout, &output.stderr] {
+            assert!(
+                !text.windows(secret.len()).any(|w| w == secret),
+                "dbclient returned the seed"
+            );
+        }
+    }
+    output
+}
+
+fn exchange(identity: &str, input: &[u8]) -> Output {
     let mut client = Running(
         Command::new("/usr/bin/dbclient")
             .env_clear()
@@ -159,7 +173,7 @@ fn ask(seed: &[u8], query: &[u8]) -> Output {
                 "-oStrictHostKeyChecking=yes",
                 "-oPasswordAuthentication=no",
                 "-i",
-                CLIENT,
+                identity,
                 "-l",
                 "root",
                 "-p",
@@ -173,12 +187,7 @@ fn ask(seed: &[u8], query: &[u8]) -> Output {
             .spawn()
             .unwrap(),
     );
-    let sent = client
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&[seed, query].concat());
+    let sent = client.0.stdin.take().unwrap().write_all(input);
     if let Err(error) = sent {
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
     }
@@ -199,14 +208,6 @@ fn ask(seed: &[u8], query: &[u8]) -> Output {
     );
     stdout.read_to_end(&mut output.stdout).unwrap();
     stderr.read_to_end(&mut output.stderr).unwrap();
-    for secret in [seed, hex(seed).as_bytes()] {
-        for text in [&output.stdout, &output.stderr] {
-            assert!(
-                !text.windows(secret.len()).any(|w| w == secret),
-                "dbclient returned the seed"
-            );
-        }
-    }
     output
 }
 
@@ -277,6 +278,15 @@ pub(super) fn check(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
             "restrict,command=\"/usr/bin/opendot-boot-observe --cannoli-read-only --query-stdin {pin}\" ssh-ed25519 {client}\n"
         ),
     );
+    let slot = running.boot().slot;
+    let (approver, approved) = super::slot_check::fixture(slot);
+    let list = format!("{DIR}/approved");
+    fs::write(&list, &approved).unwrap();
+    let slot_client = generate(SLOT_CLIENT);
+    assert!(slot_client != client && slot_client != host);
+    fs::OpenOptions::new().append(true).open(AUTHORIZED).unwrap().write_all(
+        format!("restrict,command=\"/usr/bin/opendot-boot-observe --cannoli-read-only --verify-slot {slot} {approver} 7 1.0 {list}\" ssh-ed25519 {slot_client}\n").as_bytes(),
+    ).unwrap();
     let server = start();
 
     let first = observe(running, &device, seed, current);
@@ -308,6 +318,27 @@ pub(super) fn check(running: &bootctl::RunningSystem, pin: &str, seed: &[u8]) {
     assert_eq!(logged("Exit before auth"), 1);
     assert!(fs::read_to_string(KNOWN).unwrap() == pinned);
 
+    let expected =
+        format!("verified slot={slot} approval=7 version=1.0 fit_bytes=4096 system_bytes=4096\n");
+    for chosen in [slot, slot.other(), slot] {
+        let (_, list_bytes) = super::slot_check::fixture(chosen);
+        fs::write(&list, list_bytes).unwrap();
+        let reply = exchange(SLOT_CLIENT, &[]);
+        if chosen == slot {
+            assert!(
+                reply.status.success() && reply.stderr.is_empty(),
+                "{}",
+                redacted(&reply.stderr)
+            );
+            assert_eq!(reply.stdout, expected.as_bytes());
+        } else {
+            assert_eq!(reply.status.code(), Some(1));
+            assert!(reply.stdout.is_empty());
+            assert!(redacted(&reply.stderr).contains("FIT digest mismatch"));
+        }
+    }
+    assert_eq!(logged(ACCEPTED), 6);
+    assert!(logged("Restrict option set") >= 6);
     stop(server);
     assert!(!log().contains(&hex(seed)), "dropbear logged the seed");
     drop(files);

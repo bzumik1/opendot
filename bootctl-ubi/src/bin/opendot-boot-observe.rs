@@ -42,7 +42,8 @@ fn usage() -> io::Error {
     #[cfg(feature = "cannoli-read-only")]
     let text = "usage: opendot-boot-observe SEED_FILE [--samples COUNT]
        opendot-boot-observe --cannoli-read-only (SEED_FILE | --seed-stdin PUBLIC_KEY_HEX) [--samples COUNT | --listen-loopback PORT]
-       opendot-boot-observe --cannoli-read-only --query-stdin PUBLIC_KEY_HEX";
+       opendot-boot-observe --cannoli-read-only --query-stdin PUBLIC_KEY_HEX
+       opendot-boot-observe --cannoli-read-only --verify-slot SLOT APPROVER_HEX SEQUENCE VERSION APPROVED_FILE";
     io::Error::other(text)
 }
 
@@ -224,12 +225,54 @@ fn listen(
     Ok(())
 }
 
+#[cfg(feature = "cannoli-read-only")]
+fn check_slot(args: &[std::ffi::OsString]) -> io::Result<()> {
+    use bootctl::{Slot, approved::is_name, confirm::VerifyingKey, identity::unhex};
+    use bootctl_ubi::{CannoliObserver, maintenance::Approvals};
+
+    let [slot, pin, seq, version, list] = args else {
+        return Err(usage());
+    };
+    let slot = slot
+        .to_str()
+        .and_then(Slot::from_letter)
+        .ok_or_else(usage)?;
+    let pin = pin.to_str().and_then(unhex).ok_or_else(usage)?;
+    let approver = VerifyingKey::from_bytes(&pin).map_err(|_| usage())?;
+    let sequence = seq
+        .to_str()
+        .and_then(|s| {
+            s.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == s)
+        })
+        .ok_or_else(usage)?;
+    let version = version.to_str().filter(|s| is_name(s)).ok_or_else(usage)?;
+    let approvals = Approvals {
+        approver: &approver,
+        list: Path::new(list),
+    };
+    let observer = CannoliObserver::new().map_err(io::Error::other)?;
+    let package = observer.verify_slot(slot, approvals, sequence, version)?;
+    writeln!(
+        io::stdout().lock(),
+        "verified slot={slot} approval={sequence} version={version} fit_bytes={} system_bytes={}",
+        package.fit_bytes,
+        package.identity.system.bytes
+    )
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "cannoli-read-only")]
     if let [mode, rest @ ..] = args.as_slice()
         && mode == "--cannoli-read-only"
     {
+        if let [flag, args @ ..] = rest
+            && flag == "--verify-slot"
+        {
+            return check_slot(args);
+        }
         enum Mode {
             Continuous(u16),
             Bounded(u8),

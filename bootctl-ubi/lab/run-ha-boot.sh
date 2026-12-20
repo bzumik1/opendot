@@ -63,6 +63,8 @@ fi
 grep -qx 'LAB bridge ok trials=2' "$log"
 [ "$(grep -Ec '^LAB nand changes=2 other_data_pages=[1-9][0-9]* detached=yes$' "$log")" -eq 2 ]
 for slot in a b; do
+    result="LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0"
+    [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
     result="LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0"
     [ "$(grep -Fxc "$result" "$log")" -eq 1 ]
     result="LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0"

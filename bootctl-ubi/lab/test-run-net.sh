@@ -47,6 +47,7 @@ reads=
 board=
 for slot in a b; do
     board="${board}LAB controller cannoli slot=$slot writable=refused signed=yes changed=refused writes=0\n"
+    board="${board}LAB controller slot-check slot=$slot signed=yes damaged=refused writable=refused writes=0\n"
     board="${board}LAB controller persistent slot=$slot short=tolerated header=tolerated writable=refused restarted=26174 limit=16 writes=0\n"
     board="${board}LAB controller enrollment slot=$slot pin=verified short=refused long=refused mismatch=refused regular=refused writes=0\n"
     board="${board}LAB controller stdio slot=$slot signed=2 invalid=refused writable=refused writes=0\n"
@@ -103,11 +104,13 @@ wrong=$(printf '%s' "$recoveries" | sed 's/cold=b/cold=a/g')
 run fail healthwrongslot 0 "$writers$reads$wrong$end" health
 wrong=$(printf '%s' "$writers$reads$summary" | sed 's/stdio slot=b/stdio slot=a/g')
 run fail healthmissingstdio 0 "$wrong" health
+wrong=$(printf '%s' "$writers$reads$summary" | sed 's/slot-check slot=b/slot-check slot=a/g')
+run fail healthmissingslot 0 "$wrong" health
 run pass health 0 "$writers$reads$summary" health
 (
     export LAB_ROOT=root-dropbear
-    a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes writes=0\n'
-    b='LAB controller dropbear slot=b signed=3 wrong_host=refused recovered=yes writes=0\n'
+    a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0\n'
+    b='LAB controller dropbear slot=b signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0\n'
     run pass healthdrop 0 "$a$b$writers$reads$summary" health
     run fail healthdropmissing 0 "$a$writers$reads$summary" health
     run fail healthdroprepeated 0 "$a$a$b$writers$reads$summary" health

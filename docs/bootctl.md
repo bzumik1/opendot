@@ -291,6 +291,22 @@ For each slot, the enabled observer must refuse the writable partition, then sig
 
 The local ARM64 run on 20 December 2026 passed both slots, including refusal after the change to writable storage. It also passed the ten trial and five recovery scenarios. The separate Core test with a loopback peer passed 66 checks including scheduled recovery.
 
+### Verify a stored slot against a signed release
+
+The optional Cannoli observer can check the contents of one slot independently of the boot records. This is useful after a refused install or rollback, when the running identity alone cannot tell whether the retained files are readable. The default observer rejects this command. No signing seed, listener or controller session is involved.
+
+```sh
+opendot-boot-observe --cannoli-read-only --verify-slot "$SLOT" "$APPROVER_HEX" "$SEQUENCE" "$VERSION" "$APPROVED_FILE"
+```
+
+Choose `a` or `b`. Obtain the Ed25519 approver public key (64 lowercase hex characters), positive decimal approval sequence and version independently from trusted release records. Use the signed approval list for that release as a regular file. Do not select the trusted inputs from the files under examination. The sequence must match exactly. The tool has no persistent sequence history, so a caller supplying an old sequence can check an old release. The result relies on the approver issuing one list per sequence and the local environment being trusted.
+
+After checking the board and read-only attachment, the command verifies the list signature and selects the named package. It checks the UBI volume names, sizes, device numbers and update and corruption flags. It opens both character devices read-only and hashes exactly the signed FIT and system lengths with a 64 KiB buffer. Bytes after the signed lengths are outside this check. It rechecks the volume identities and attachment and compares the approval file contents again. Changes that are undone between checks may escape detection.
+
+Exit status zero and a single line such as `verified slot=a approval=7 version=1.0 fit_bytes=4096 system_bytes=4096` indicate that both digests matched. A rejected input, unreadable page or mismatch fails with no success line. Check each slot against its own expected version. This result is local and unsigned. It does not determine the running slot, check the boot record, grant permission to boot, verify the bootloader's FIT policy or repair any data. Only the signed boot observation modes require the OpenDot U-Boot handoff described above.
+
+The ARM64 lab uses a disposable approver and signed 4096-byte samples from each volume. It checks the opposite slot, wrong key, altered signature and body, version and sequence mismatches, malformed arguments, signed length limits, incorrect digests and uncorrectable FIT and system reads. It also checks refusal on writable storage and successful verification after restoring the read-only attachment. The guest compares the raw records, block map and flash mutation log.
+
 ### Provisioning an observation key for one session
 
 A trusted Linux provisioning host can create a dedicated Ed25519 observation key for one device. Choose a new directory under a private, trusted parent outside the checkout, image inputs, controller state and Home Assistant configuration. Do not use shared writable paths. Keep the parent and its ancestors stable. The operator must trust the provisioning host because it retains a copy of the signing key.
@@ -345,7 +361,11 @@ LAB_ROOT=root-dropbear LAB_LOG=dropbear.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/r
 
 On each slot the guest starts Dropbear on loopback with password login and forwarding disabled. A temporary authorized key restricts the session to the one-shot observer with its pinned public key. The client asks to run `/bin/false`. A successful signed response therefore requires the forced command. After two fresh responses the client changes its host pin and must refuse before authentication. Restoring the pin must yield a third valid response. The test stops the server, removes the credentials, and checks both raw record copies and the synthetic NAND write log.
 
+A second disposable key forces the local slot verification command. The device fixes the slot, approver, approval sequence, version and list path in the command. No signing seed is sent. The SSH client again requests `/bin/false`. It must receive the exact success line, then a failure with empty standard output when the guest substitutes a valid list for the opposite slot, then success after restoring the list. The SSH session authenticates the endpoint. The printed verification result carries no independent device signature.
+
 The server is launched explicitly under the test init. This verifies the packaged programs with a disposable client and synthetic storage. It does not exercise the stage 1 key import, the production init script, a real wireless connection, or the host OpenSSH client talking directly to Dropbear. The observer remains opt-in and has no automatic startup.
+
+On 20 December 2026 the local offline Buildroot run produced an observer SquashFS with SHA-256 `2a81bd01793a1cb55ba4f5e1a4d4f45dc11d185e844093974b44b30cfa0c1f41`. The guest observer matched the extracted binary byte for byte (SHA-256 `25928fc7acdada2f1c1b1b180b3aa47ff1c265ccca2a44f8157aba693a60d178`). Both slots passed the direct and forced SSH checks with zero observed writes during verification. The health suite passed ten trials and five recoveries. A separate Home Assistant Core relay run passed 80 checks.
 
 ### Home Assistant boot sensor
 

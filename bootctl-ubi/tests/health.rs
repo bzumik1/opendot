@@ -13,6 +13,8 @@ mod nand;
 mod recovery;
 #[path = "../../bootctl/tests/device/selection.rs"]
 mod selection;
+#[path = "health/slot_check.rs"]
+mod slot_check;
 #[allow(dead_code)]
 #[path = "guest/volume.rs"]
 mod volume;
@@ -307,7 +309,7 @@ fn check_enrollment(running: &bootctl::RunningSystem) {
     {
         dropbear::check(running, pin, &seed);
         println!(
-            "\nLAB controller dropbear slot={} signed=3 wrong_host=refused recovered=yes writes=0",
+            "\nLAB controller dropbear slot={} signed=3 wrong_host=refused recovered=yes slot_checks=2 wrong_pair=refused writes=0",
             running.boot().slot
         );
     }
@@ -728,6 +730,7 @@ fn read_only_observer() {
         bootctl_ubi::UbiStore::open(),
         Err(bootctl_ubi::UbiError::NotTheLab)
     ));
+    slot_check::check(running.boot().slot);
     check_enrollment(&running);
     check_session_identity(&running);
     let (status, output) = query_boot(true);
