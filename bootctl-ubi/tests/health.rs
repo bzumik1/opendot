@@ -2,6 +2,8 @@
 
 #[path = "../../bootctl/tests/common/mod.rs"]
 mod common;
+#[path = "health/dropbear.rs"]
+mod dropbear;
 #[path = "../../bootctl/tests/device/health.rs"]
 mod health;
 #[allow(dead_code)]
@@ -298,6 +300,17 @@ fn check_enrollment(running: &bootctl::RunningSystem) {
         running.boot().slot
     );
     check_stdio(running, pin, &seed);
+    if fs::read_to_string("/proc/cmdline")
+        .unwrap()
+        .split_whitespace()
+        .any(|arg| arg == "lab.dropbear=1")
+    {
+        dropbear::check(running, pin, &seed);
+        println!(
+            "\nLAB controller dropbear slot={} signed=3 wrong_host=refused recovered=yes writes=0",
+            running.boot().slot
+        );
+    }
 }
 
 fn ask_stdio(pin: &str, seed: &[u8], query: &[u8]) -> std::process::Output {

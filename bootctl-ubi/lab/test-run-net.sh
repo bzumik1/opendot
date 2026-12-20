@@ -3,7 +3,8 @@ set -eu
 lab=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-mkdir "$dir/root-pair"
+mkdir "$dir/root-pair" "$dir/root-dropbear"
+printf "init\n" >"$dir/root-dropbear/init"
 printf 'init\n' >"$dir/root-pair/init"
 printf 'kernel\n' >"$dir/Image"
 grep -v '^CONFIG_LOCALVERSION=' "$lab/kernel.config" >"$dir/config"
@@ -13,6 +14,7 @@ export PATH="$dir:$PATH"
 cat >"$dir/docker" <<'STUB'
 #!/bin/sh
 case "$LAB_LOG" in
+healthdrop*.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1 lab.dropbear=1"*) ;; *) exit 2 ;; esac ;;
 health*.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1"*) ;; *) exit 2 ;; esac ;;
 *) case "$*" in *opendot.health*) exit 2 ;; esac ;;
 esac
@@ -102,6 +104,14 @@ run fail healthwrongslot 0 "$writers$reads$wrong$end" health
 wrong=$(printf '%s' "$writers$reads$summary" | sed 's/stdio slot=b/stdio slot=a/g')
 run fail healthmissingstdio 0 "$wrong" health
 run pass health 0 "$writers$reads$summary" health
+(
+    export LAB_ROOT=root-dropbear
+    a='LAB controller dropbear slot=a signed=3 wrong_host=refused recovered=yes writes=0\n'
+    b='LAB controller dropbear slot=b signed=3 wrong_host=refused recovered=yes writes=0\n'
+    run pass healthdrop 0 "$a$b$writers$reads$summary" health
+    run fail healthdropmissing 0 "$a$writers$reads$summary" health
+    run fail healthdroprepeated 0 "$a$a$b$writers$reads$summary" health
+)
 run fail healthnoreads 0 "$writers$summary" health
 run fail healthold 0 "LAB health ok trials=6\n$pass" health
 run fail healthmissing 0 "$reads$summary" health

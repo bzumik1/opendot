@@ -19,6 +19,12 @@ on:
       - peripherals/**
       - bootctl/**
       - bootctl-ubi/src/**
+      - bootctl-ubi/tests/**
+      - bootctl-ubi/lab/**
+      - tools/agent-health-guest.sh
+      - tools/build-ota-sim-supervisor.sh
+      - ota/**
+      - bootloader/u-boot/src/board/opendot/cannoli/**
       - bootctl-ubi/Cargo.*
       - tools/check-observer-image.sh
       - Cargo.toml
@@ -74,6 +80,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
           sh tools/check-observer-image.sh out/build "$BOOT_OBSERVER"
+          if [ "$BOOT_OBSERVER" = 1 ]; then
+            cp out/build/images/system-cannoli-base.sqfs "$RUNNER_TEMP/observer.sqfs"
+          fi
       - name: Enable the boot observer and reproduce the default image after removing it
         if: github.event_name == 'pull_request'
         run: |
@@ -85,8 +94,36 @@ jobs:
             }
             (cd out/build/images && sha256sum -c SHA256SUMS)
             sh tools/check-observer-image.sh out/build "$observer"
+            if [ "$observer" = 1 ]; then
+              cp out/build/images/system-cannoli-base.sqfs "$RUNNER_TEMP/observer.sqfs"
+            fi
           done
           (cd out/build/images && sha256sum -c "$RUNNER_TEMP/default-sums")
+      - name: Verify the packaged Dropbear and observer on both synthetic ARM64 slots
+        if: github.event_name == 'pull_request' || env.BOOT_OBSERVER == '1'
+        timeout-minutes: 45
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
+          rustup target add aarch64-unknown-linux-musl
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
+          mkdir -p target
+          docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          export LAB_NET_OUT="$PWD/target/image-lab"
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id)
+          export LAB_QEMU_IMAGE
+          sh bootctl-ubi/lab/prepare-kernel-net.sh out/dl/linux/linux-6.12.120.tar.xz
+          LAB_KERNEL_TREE="$LAB_NET_OUT/linux" LAB_KERNEL_IMAGE="$LAB_QEMU_IMAGE" sh bootctl-ubi/lab/build-kernel-net.sh
+          busybox=busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+          docker pull --platform=linux/arm64 "$busybox"
+          id=$(docker create --pull=never --platform=linux/arm64 --network=none "$busybox")
+          trap 'docker rm "$id" >/dev/null' EXIT
+          docker cp "$id:/bin/busybox" target/busybox
+          cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent
+          (cd bootctl-ubi && CARGO_TARGET_DIR=target sh lab/build-health-guest.sh --static-busybox ../target/busybox ../target/aarch64-unknown-linux-musl/release/opendot-agent)
+          sh bootctl-ubi/lab/prepare-dropbear.sh out/build "$RUNNER_TEMP/observer.sqfs"
+          LAB_ROOT=root-dropbear LAB_LOG=dropbear.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health
+          grep '^LAB controller dropbear ' "$LAB_NET_OUT/dropbear.log"
       - name: Summarize the build
         if: always()
         run: |

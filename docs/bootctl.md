@@ -332,6 +332,21 @@ The adapter requires a successful exit, exact framing, a matching challenge and 
 
 The OTA workflow runs `python3 -IB tools/test-boot-ssh.py PATH_TO_CONTROLLER` with temporary keys, a loopback OpenSSH server and a synthetic signing peer. The ARM64 health and Core guests separately require two valid stdio responses per slot, rejection of malformed input and writable storage, and zero recorded writes. On 20 December 2026 the observer extracted from the optional SquashFS (binary SHA-256 `44f609d35e0ec99f6ebbe8b59612e3b87e938db4429d893bae88ebe99b12aaae`) passed these guest checks and the Core relay passed 80 checks. Rebuilding without the option reproduced the four default checksums. The Core relay used the existing loopback protocol. A separate workflow step runs the same SSH test with `--core` using the three static executables in the same directory as the controller and the pinned Core image. Core runs without network access and receives only the adapter socket and public pin for this device. The adapter and disposable OpenSSH server run on the host. Six challenges cover setup, replay, a foreign signature and two recoveries. All 15 Core checks passed locally, including removal of stale attributes on both refusals. The SSH peer here is synthetic. These tests do not exercise Dropbear or an SSH connection to an Echo.
 
+### Packaged SSH server in the ARM64 lab
+
+The Image workflow keeps a temporary observer-enabled SquashFS during pull request builds and manual observer builds. It extracts the actual server, key generator, musl runtime, account information and observer into a copy of the isolated health guest. It builds a separate `dbclient` from the same configured Buildroot sources. The client and disposable keys stay out of the product image. The guest kernel has only loopback, the emulator has no network interface and Docker has networking disabled.
+
+To repeat after building the network lab kernel and static BusyBox health guest, set `LAB_QEMU_IMAGE` to the local lab image and use a fresh lab output directory containing `root-health`. Save the optional SquashFS before rebuilding the default image.
+
+```sh
+sh bootctl-ubi/lab/prepare-dropbear.sh out/build "$OBSERVER_SQUASHFS"
+LAB_ROOT=root-dropbear LAB_LOG=dropbear.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health
+```
+
+On each slot the guest starts Dropbear on loopback with password login and forwarding disabled. A temporary authorized key restricts the session to the one-shot observer with its pinned public key. The client asks to run `/bin/false`. A successful signed response therefore requires the forced command. After two fresh responses the client changes its host pin and must refuse before authentication. Restoring the pin must yield a third valid response. The test stops the server, removes the credentials, and checks both raw record copies and the synthetic NAND write log.
+
+The server is launched explicitly under the test init. This verifies the packaged programs with a disposable client and synthetic storage. It does not exercise the stage 1 key import, the production init script, a real wireless connection, or the host OpenSSH client talking directly to Dropbear. The observer remains opt-in and has no automatic startup.
+
 ### Home Assistant boot sensor
 
 Use the independent `opendot_boot` integration for read-only lab observations. It creates one diagnostic sensor per device and has no update entity, install action, controller signing key or ledger. The [OTA integration](ota-home-assistant.md) is separate. This interface is for supervised testing with synthetic NAND. It is absent from the Echo image.

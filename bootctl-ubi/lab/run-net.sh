@@ -28,6 +28,10 @@ case ",${1-}," in
 ,health,) groups="$groups opendot.health=1" ;;
 *,health,*) echo "run health separately" >&2; exit 2 ;;
 esac
+if [ "${LAB_ROOT:-}" = root-dropbear ]; then
+    [ "${1-}" = health ] || exit 2
+    groups="$groups lab.dropbear=1"
+fi
 raw=$(mktemp "$work/.serial.XXXXXXXX")
 trap 'rm -f "$raw"' EXIT
 result=0
@@ -79,6 +83,10 @@ if [ "${1-}" = health ]; then
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
         result="LAB controller stdio slot=$slot signed=2 invalid=refused writable=refused writes=0"
         [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
+        if [ "${LAB_ROOT:-}" = root-dropbear ]; then
+            result="LAB controller dropbear slot=$slot signed=3 wrong_host=refused recovered=yes writes=0"
+            [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || exit 1
+        fi
         for copy in 0 1; do
             result="LAB controller ecc slot=$slot copy=$copy unreadable=refused corrected=relocated records=unchanged"
             [ "$(grep -Fxc "$result" "$log")" -eq 1 ] || { echo "missing or repeated ECC check for $slot copy $copy" >&2; exit 1; }
