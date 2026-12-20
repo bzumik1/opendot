@@ -177,6 +177,8 @@ Audio captured **before** the press is another matter:
 
 Each press checks that audio had reached the client before it, that nothing captured after it arrives, that the release alone sends nothing, and that a new `start` sends only audio captured after that start. 400 and 600 ms are the positive controls: there the leak **must** be found, so a check that cannot see one fails.
 
+The stepped input check disconnects the client after ten frames. It covers both orderly and abrupt loss with an immediate replacement and with a 600 ms delay. In the delayed cases the client accepts audio without sending `RUN_START` or `STT_START`. In each pair the replacement either delivers the old `RUN_END` or lets the [reconnect wait](voice-satellite.md#connection-loss) expire. During the wait a start must be refused. After it ends the client must receive no replay, and the next explicit request must contain only fresh samples. The input's 250 ms hold and the agent's reconnect wait are checked independently.
+
 ### Simulated time and real time
 
 The check has two parts, and a run without `--part` does both.

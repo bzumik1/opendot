@@ -347,6 +347,9 @@ async def drift(agent, assist, microphones):
 
 async def disconnection(agent, assist, microphones, port, key, force, wait):
     say(f"-- the client {'drops the connection' if force else 'disconnects'}, the next one comes {wait} s later")
+    assist.report_start = not wait
+    if not assist.report_start:
+        say("  accepting audio without reporting run-start or stt-start")
     await begin(agent, assist, 900, 10)
     since = len(LOG)
     await assist.client.disconnect(force=force)
@@ -354,6 +357,8 @@ async def disconnection(agent, assist, microphones, port, key, force, wait):
     check("refused" in await agent.command("start 5"), "start refused without a client")
     await asyncio.sleep(wait)
     assist = voice.Assist(await voice.connect(port, key))
+    await assist.client.device_info()
+    await voice.previous_pipeline(agent, assist, deliver_end=force)
     opened = await reopened(agent, assist, since, rearming - LONGEST_BLOCK, 0)
     check(assist.request is None and not assist.stops, "the new client is not asked to go on with the old run")
     await whole_run(agent, assist, microphones, opened)

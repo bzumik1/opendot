@@ -43,6 +43,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             answer == "voice: refused, waiting for the previous pipeline",
             f"{label}: a start right after the replacement subscription is refused",
         )
+        await base.notice(hass, base.CANCELLED, f"{label}, after refused start")
         await asyncio.sleep(0.5)
         check(
             len(lab.calls) == count and len(call.audio) == size,
@@ -62,10 +63,12 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         executed = any("intent-start" in names for names in stages)
         say(
             f"note: {label}: the old STT call ended as '{call.outcome}'; "
-            f"stock Home Assistant carried out the cut sentence: {executed}"
+            f"stock Home Assistant started intent processing: {executed}"
         )
 
+        await lab.reconnect_idle("second loss after the old run ended", base.CANCELLED)
         await lab.full_run("run after the reconnect")
+        await lab.reconnect_idle("idle loss after success", "none")
         await lab.lose_stop(patched=False)
     finally:
         proxy.flowing.set()

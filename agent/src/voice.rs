@@ -1272,8 +1272,7 @@ impl Voice {
         if !inner.owned_by(id) {
             return true;
         }
-        if inner.started
-            && !inner.ended
+        if !inner.ended
             && inner.sent > 0
             && matches!(
                 inner.phase,
@@ -2160,6 +2159,21 @@ pub(crate) mod tests {
         client
     }
 
+    fn finish_lost_run(voice: &Voice, client: &mut NoiseClient) {
+        assert_eq!(voice.start(1), Err(Refused::Reconnecting));
+        assert!(voice.listening().is_none());
+        event(client, EVENT_RUN_END);
+        sync(client);
+        assert!(!voice.status().reconnecting);
+    }
+
+    fn await_reconnect_timeout(voice: &Voice) {
+        let until = voice.lock().previous_until.unwrap();
+        assert!(until <= Instant::now() + voice.timing.drain);
+        thread::sleep(until.saturating_duration_since(Instant::now()));
+        assert!(!voice.status().reconnecting);
+    }
+
     fn wait_full(voice: &Voice) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut sent = 0;
@@ -2305,6 +2319,7 @@ pub(crate) mod tests {
         drop(stalled);
         let mut client = connect(addr);
         subscribe(&mut client, 4);
+        finish_lost_run(&voice, &mut client);
         full_run(&voice, &mut client, 2);
     }
 
@@ -2313,10 +2328,12 @@ pub(crate) mod tests {
         let mut quick = timing();
         quick.frame = Duration::from_micros(100);
         quick.lag = Duration::from_millis(200);
+        quick.drain = Duration::from_millis(100);
         quick.silence = Duration::from_secs(60);
         let (voice, addr, clients) = stalling(Duration::from_secs(60), quick);
         for cut_first in [false, true] {
-            let client = stall(&voice, addr);
+            let mut client = stall(&voice, addr);
+            client.expect(AUDIO);
             if cut_first {
                 check_cut(&voice);
             }
@@ -2324,6 +2341,7 @@ pub(crate) mod tests {
             wait_for_free_slots(&clients);
             assert!(!voice.status().subscribed);
             assert_eq!(voice.status().phase, "idle");
+            await_reconnect_timeout(&voice);
         }
         let mut client = connect(addr);
         subscribe(&mut client, 4);
@@ -2593,6 +2611,9 @@ pub(crate) mod tests {
             assert_eq!(voice.start(1), Err(Refused::NoClient));
             let mut next = connect(addr);
             subscribe(&mut next, 4);
+            if !before_response {
+                await_reconnect_timeout(&voice);
+            }
             full_run(&voice, &mut next, 5);
         }
     }
@@ -2818,6 +2839,7 @@ pub(crate) mod tests {
         let (voice, addr, mut client) = ready(timing());
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
+        client.expect(AUDIO);
         event(&mut client, EVENT_TTS_START);
         wait_phase(&voice, "awaiting the end");
         drop(client);
@@ -2825,6 +2847,7 @@ pub(crate) mod tests {
         let mut client = connect(addr);
         subscribe(&mut client, 4);
         expect_silence(&mut client);
+        finish_lost_run(&voice, &mut client);
         full_run(&voice, &mut client, 2);
     }
 
@@ -2891,6 +2914,7 @@ pub(crate) mod tests {
         assert!(!voice.status().subscribed);
         let mut client = connect(addr);
         subscribe(&mut client, 4);
+        await_reconnect_timeout(&voice);
         full_run(&voice, &mut client, 5);
     }
 
@@ -2907,6 +2931,7 @@ pub(crate) mod tests {
         let mut client = connect(addr);
         subscribe(&mut client, 4);
         expect_silence(&mut client);
+        finish_lost_run(&voice, &mut client);
         full_run(&voice, &mut client, 5);
 
         voice.start(MAX_FRAMES).unwrap();
@@ -3095,6 +3120,7 @@ pub(crate) mod tests {
         expect_silence(&mut second);
         subscribe(&mut second, 4);
         expect_silence(&mut second);
+        finish_lost_run(&voice, &mut second);
         full_run(&voice, &mut second, 2);
     }
 
@@ -3113,6 +3139,7 @@ pub(crate) mod tests {
         wait_phase(&voice, "idle");
         assert!(voice.status().subscribed);
         expect_silence(&mut new);
+        finish_lost_run(&voice, &mut new);
         full_run(&voice, &mut new, 5);
     }
 
@@ -3136,6 +3163,7 @@ pub(crate) mod tests {
         wait_phase(&voice, "idle");
         assert!(voice.status().subscribed);
         expect_silence(&mut client);
+        finish_lost_run(&voice, &mut client);
         full_run(&voice, &mut client, 2);
         drop(dead);
     }
@@ -3915,6 +3943,7 @@ pub(crate) mod tests {
             assert!(elapsed >= Duration::from_secs(10));
             wait_phase(&voice, "idle");
             expect_silence(&mut next);
+            super::finish_lost_run(&voice, &mut next);
             full_run(&voice, &mut next, 3);
             eprintln!("handover after {elapsed:?}, old frames={frames}");
         }

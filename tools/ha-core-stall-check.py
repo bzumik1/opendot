@@ -88,6 +88,25 @@ class Lab:
     async def full_run(self, label):
         self.recognition(0)
         await base.full_run(self.hass, self.agent, self.satellite, FRAMES, label)
+        await base.notice(self.hass, "none", label)
+
+    async def reconnect_idle(self, label, expected):
+        await until(lambda: self.satellite.state == "idle", f"{label}: idle before disconnect")
+        await base.notice(self.hass, expected, f"{label}, before disconnect")
+        mark = self.agent.mark()
+        count, runs = len(self.calls), base.pipeline_runs(self.hass)
+        self.proxy.accepting = False
+        try:
+            self.proxy.cut()
+            await self.agent.wait_for(mark, "voice: client gone")
+            await base.notice(self.hass, "unavailable", f"{label}, offline")
+        finally:
+            self.proxy.accepting = True
+        await self.agent.wait_for(mark, "client subscribed", 90)
+        await until(lambda: self.satellite.state == "idle", f"{label}: idle after reconnect")
+        await base.notice(self.hass, expected, f"{label}, new subscription")
+        check(len(self.calls) == count and not base.new_runs(self.hass, runs)
+              and not self.agent.since(mark, "requested"), f"{label}: reconnect started no speech")
 
     async def speak(self, label, frames=FRAMES):
         self.recognition(RECOGNITION_SECONDS)
@@ -119,6 +138,7 @@ class Lab:
             f"{label}: no command is carried out ({stages[0][-1]})",
         )
         check(self.proxy.accepted == self.accepted, f"{label}: the connection stays open")
+        await base.notice(self.hass, base.CANCELLED, label)
         check(not self.agent.since(self.mark, "client gone"), f"{label}: the subscription stays")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle")
 
@@ -180,6 +200,7 @@ class Lab:
             self.proxy.flowing.set()
         await self.agent.wait_for(mark, "voice: client gone")
         await self.agent.wait_for(mark, "client subscribed", 90)
+        await base.notice(self.hass, base.CANCELLED, f"{label}, still muted")
         check("voice: mute on" in await self.agent.command("status"), f"{label}: mute survives reconnection")
         await until(lambda: call.outcome != "listening", f"{label}: recognition ends")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle")
@@ -207,7 +228,6 @@ class Lab:
         await base.notice(self.hass, base.CANCELLED, f"{label}, reconnected and unmuted")
         await base.quiet(self.hass, self.agent, f"{label}, unmuted")
         await self.full_run("new command after a lost stop")
-        await base.notice(self.hass, "none", "new command after a lost stop")
 
     async def lose(self, label, offline):
         call = await self.speak(label)
@@ -220,6 +240,8 @@ class Lab:
             check((await self.agent.command("start")).startswith("voice: refused"), f"{label}: a start is refused")
         else:
             check(" idle, " in await self.agent.command("status"), f"{label}: idle during immediate reconnect")
+        if offline:
+            await base.notice(self.hass, "unavailable", f"{label}, offline")
         await asyncio.sleep(offline)
         self.proxy.accepting = True
         await self.agent.wait_for(mark, "client subscribed", 90)
@@ -230,11 +252,12 @@ class Lab:
         await asyncio.sleep(1)
         check(not self.agent.since(mark, "requested"), f"{label}: the agent starts nothing by itself")
         check(base.synthetic(FRAMES).startswith(bytes(call.audio)), f"{label}: the STT has only the agent's frames")
+        await base.notice(self.hass, base.CANCELLED, f"{label}, after the old pipeline")
         executed = any("intent-start" in run for run in self.stages())
         self.lost.append(executed)
         say(
             f"note: {label}: reconnected while the old STT call was running: {recognising}; "
-            f"it ended as '{call.outcome}'; Home Assistant carried out the cut sentence: {executed}"
+            f"it ended as '{call.outcome}'; intent processing started: {executed}"
         )
 
 

@@ -90,6 +90,7 @@ class Assist:
     def __init__(self, client):
         self.client = client
         self.port = 0
+        self.report_start = True
         self.delay = 0
         self.reset()
         self.unsubscribe = client.subscribe_voice_assistant(
@@ -111,7 +112,7 @@ class Assist:
     async def start(self, conversation_id, flags, audio_settings, wake_word_phrase):
         self.request = (conversation_id, flags, audio_settings, wake_word_phrase)
         self.started.set()
-        if self.port == 0:
+        if self.port == 0 and self.report_start:
             self.event("VOICE_ASSISTANT_RUN_START")
             self.event("VOICE_ASSISTANT_STT_START")
         port = self.port
@@ -282,6 +283,21 @@ async def second_client(agent, assist, port, key):
     await full_run(agent, assist, 10)
 
 
+async def previous_pipeline(agent, assist, *, deliver_end):
+    waiting = "waiting for the previous pipeline"
+    answer = await agent.command("start 10")
+    check(answer == f"voice: refused, {waiting}", "a new subscription cannot overlap unfinished speech")
+    if deliver_end:
+        assist.event("VOICE_ASSISTANT_RUN_END")
+        await agent.wait_for("voice: previous pipeline ended after reconnect")
+    async with asyncio.timeout(4):
+        while waiting in (status := await agent.command("status")):
+            await asyncio.sleep(0.05)
+    await assist.client.device_info()
+    check(", client yes," in status and " idle," in status and not assist.started.is_set()
+          and not assist.frames and not assist.stops, f"the refused start is never replayed, end delivered={deliver_end}")
+
+
 async def dead_client(agent, port, key):
     subscribed, hung, over = asyncio.Event(), asyncio.Event(), threading.Event()
     notify = asyncio.get_running_loop().call_soon_threadsafe
@@ -308,6 +324,7 @@ async def dead_client(agent, port, key):
     await asyncio.sleep(0.5)
     await client.device_info()
     check(not new.started.is_set() and not new.frames, "the run does not move to the waiting client")
+    await previous_pipeline(agent, new, deliver_end=False)
     await full_run(agent, new, 10)
     over.set()
     await asyncio.to_thread(thread.join)
@@ -378,6 +395,7 @@ async def reconnection(binary, port, key, key_file, agent, assist):
     await client.device_info()
     await asyncio.sleep(0.3)
     check(not sessions[-1].started.is_set() and not sessions[-1].frames, "the lost run does not resume")
+    await previous_pipeline(agent, sessions[-1], deliver_end=True)
     await full_run(agent, sessions[-1], 10)
 
     sessions[-1].reset()
