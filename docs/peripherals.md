@@ -79,6 +79,14 @@ In a [second attended RAM check](https://github.com/bzumik1/opendot/issues/1#iss
 
 A [third attended RAM check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7891409473) completed with two Mute taps. The LP5036 samples showed raw switch values 0, 1, 0. All twelve modules reported zero effective output at each sample. No brightness or intensity differed from baseline at either follow-up. Both Mute interrupt counters increased by four. Action and volume counts stayed unchanged. The supervisor reaped the observer with exit 0. The kernel log, boot, mounts and service PIDs were unchanged, all twelve PCM substreams were closed before and after, and RAM files and lock were removed. This measures cached values only. Neither switch polarity nor microphone cutoff was established.
 
+The owner observed the top Mute button and the ring separately during the completed run. The button light followed the raw switch across all three samples on this unit. Microphones were never opened.
+
+| Sample | Raw switch | Top Mute button | Ring by eye | Ring modules reporting light |
+|---|---|---|---|---|
+| Before | 0 | Off | Dark | 0 |
+| After first tap | 1 | On | Dark | 0 |
+| After second tap | 0 | Off | Dark | 0 |
+
 ### ARM64 checks of the Mute observer
 
 The [Mute and ring test](../tools/input-probe/mute_ring.rs) runs the supervised CLI against Linux evdev and twelve LED class devices. Two separate QEMU boots expose one synthetic platform driver each. This exercises the same discovery checks as the CLI on the board, including the driver name and each module's channel order.
@@ -126,7 +134,7 @@ The first matching row wins.
 | awaiting the end, or all audio of the run is captured | cyan; the caller may dim it (`State::dim`) |
 | otherwise, also a run that captures nothing yet | released |
 
-- **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. How the Echo signals mute in hardware, and whether it uses these LEDs, is not known.
+- **The hardware mute indication is left alone.** While muted the ring gets no colour from OpenDot, not even an imitation of the mute light. The owner saw the top Mute button light up while the ring stayed dark in the [LP5036 check](#comparing-mute-with-the-led-ring). What drives that light remains unknown.
 - The ring is taken only when every module is dark. If a module later holds something OpenDot did not write, the state is refused with `Busy`, that module is left as it is, and the others go back to their first state. This check and the write after it are two steps, so a change between them is not seen.
 - `simulate --voice streaming` shows the ready state.
 - A write error starts a release. If a transfer failed, including during a health check, release rewrites both attributes on that module even when the cache already shows its starting values. A failed release remains pending. A module that now shows a foreign state is left alone.
