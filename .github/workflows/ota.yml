@@ -67,6 +67,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
           rustup target add aarch64-unknown-linux-musl
+          cargo fetch --locked
           cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
           cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
           docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
@@ -87,6 +88,18 @@ jobs:
           work=out/ubi-lab-net
           grep -E '^LAB .* ok ' "$work/base.log" "$work/points.log" "$work/rounds.log"
           python3 -I tools/compare-ota-rounds.py target/ci-fixture/approvals/second "$work/root-pair/inputs" target/home-assistant.log "$work/rounds.log"
+
+      - name: Check weekly FIT reads, ECC relocation and time across restarts
+        if: matrix.mode == 'real-rounds'
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+        run: |
+          sh bootctl-ubi/lab/build-clock-guest.sh
+          LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=weekly.log LAB_TIMEOUT=420 sh bootctl-ubi/lab/run-net.sh clock,scrub
+          log=out/ubi-lab-net/weekly.log
+          grep -E '^LAB (clock|scrub)' "$log"
+          sh bootctl-ubi/lab/check-weekly.sh "$log"
 
       - name: Check agent health, interrupted commits and manual recovery under ARM64
         if: matrix.mode == 'real-rounds'

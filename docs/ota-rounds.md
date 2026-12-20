@@ -10,7 +10,7 @@ Code at `bee1e71` exercises the same two releases through two paths. The Home As
 | --- | --- |
 | `all` | Home Assistant Core with two simulated devices, late fallback, shared blocking, trial failures, outages, service restarts and repeated updates |
 | `real` | Full-size transfers through Home Assistant, damaged running files, signed approval changes, process kills, damaged transfers and lost confirmations |
-| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, interrupted commits and manual recovery. |
+| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, interrupted commits, manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
 
 The mode names predate CI. **Both full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
 

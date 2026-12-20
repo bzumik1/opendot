@@ -1038,6 +1038,23 @@ pub fn interrupt_scrub() -> ! {
     panic!("expected an interrupted read, got {result:?}");
 }
 
+fn damaged_checkpoint(dir: &Path, length: usize, due: impl Fn() -> std::io::Result<bool>) {
+    let path = dir.join("weekly");
+    let original = checkpoint(dir).unwrap();
+    assert_eq!(original.1.len(), length);
+    let mut damaged = original.clone();
+    damaged.1[length - 1] ^= 1;
+    for size in [length, length - 1] {
+        damaged.1.truncate(size);
+        fs::write(&path, &damaged.1).unwrap();
+        assert_eq!(due().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(checkpoint(dir).unwrap(), damaged);
+        assert!(!dir.join("weekly.new").try_exists().unwrap());
+    }
+    fs::write(path, &original.1).unwrap();
+    assert_eq!(checkpoint(dir).unwrap(), original);
+}
+
 fn scrub_both_fits(rig: &mut Rig) -> usize {
     let packages = match rig.target {
         Slot::A => [rig.old, rig.active],
@@ -1197,8 +1214,9 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
         .unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     let interrupted = interruption_time();
-    assert!(!scheduled(interrupted + Duration::from_secs(3599), false).unwrap());
     let recovered = interrupted + Duration::from_secs(3600);
+    damaged_checkpoint(&dir, 72, || scheduled(recovered, false));
+    assert!(!scheduled(interrupted + Duration::from_secs(3599), false).unwrap());
     assert!(scheduled(recovered, true).unwrap());
     let saved = checkpoint(&dir).unwrap();
     let next_boot =
@@ -1237,6 +1255,7 @@ fn scrub_both_fits(rig: &mut Rig) -> usize {
     assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     assert_ne!(anchored, saved);
     assert_eq!(checkpoint(&dir).unwrap(), anchored);
+    damaged_checkpoint(&dir, 80, || reboot_poll(due, scan, false));
     assert!(reboot_poll(due, scan, true).unwrap());
     assert_ne!(checkpoint(&dir).unwrap(), anchored);
     assert!(!reboot_poll(due, scan, false).unwrap());
@@ -1285,7 +1304,7 @@ fn scrub() -> String {
     assert!(rig.active == new && rig.old == old);
     moved += scrub_both_fits(&mut rig);
     format!(
-        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2"
+        "passes=2 fit_blocks_moved={moved} flips={FLIPS} below_threshold=2 uncorrectable=2 retries=2 resumed=2 busy_both_ways=2 refused_before_attempt=6 child_kills=2 digest_errors=2 refused_clocks=8 reboot_due=2 reboot_skips=8 reboot_checkpoints=2 reboot_jumps=2 reboot_trials_refused=2 damaged_checkpoints_refused=8"
     )
 }
 

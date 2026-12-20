@@ -2,6 +2,16 @@
 
 The ARM64 lab at `fcbce3c` exercises both FIT volumes on Linux UBI. The shipped read-only image cannot relocate weak blocks. No service is enabled on an Echo. This leaves the weekly maintenance requirement in [issue 21](https://github.com/bzumik1/opendot/issues/21) open.
 
+## Automated maintenance checks
+
+The [OTA lab workflow](../.github/workflows/ota.yml) includes `clock,scrub` in the ARM64 job. It uses the two generated full-size pairs. The clock test uses a Rust Noise client inside the guest to simulate the Home Assistant time response. The separate API workflow tests the Python client. No week of wall time passes.
+
+The guest checks damage to the schedule after the reader process dies and again after the first early poll of a new boot. The first file is the 72-byte attempt record. The second is the 80-byte time reference. For each file on each slot, the guest changes one checksum bit and then truncates the file. At the deadline the scheduler must return invalid data, open neither FIT and leave the inode and damaged bytes intact without staging a replacement. Only the test harness restores the saved bytes. The retry and weekly checks must then finish on schedule.
+
+The [serial log check](../bootctl-ubi/lab/check-weekly.sh) expects 88 relocated blocks per slot selection for these fixture sizes, all eight damage refusals, both summaries and a clean shutdown. Other payload lengths can change the number of blocks. Use the guest assertions directly for different sizes.
+
+On the HP host both the generated pairs and the [Buildroot pairs used at 92546c7](ota-rounds.md) passed in separate ARM64 QEMU boots. Each run verified 176 block relocations, two uncorrectable reads, two interrupted scans and four time-triggered pair verifications. The checker rejected eight altered reports, the earlier report without damage tests and a failed run. These results cover simulated ECC and temporary schedule storage only.
+
 ## Original reader at `fcbce3c`
 
 The lab opens the two dynamic volumes named `boot_a` and `boot_b` for reading. The existing opener verifies the synthetic machine, volume identity, geometry and device node. It never opens a U-Boot volume for this scan. The shared reader validates both lengths before reading either payload. Each must fit in 53 logical eraseblocks of 258048 bytes. It reads from freshly opened handles through a 16 KiB buffer and stops at the supplied FIT sizes. The caller supplies sizes from the approved pairs. The reader does not authenticate bytes or inspect mapping.
@@ -61,7 +71,7 @@ The directory lock introduced at `303c2bf` covers loading the schedule, scanning
 - With a simulated new boot ID and uptime reset to zero, a sample one second behind the saved success failed. A poll one second before the weekly deadline skipped the read. The exact deadline ran it once. A duplicate poll skipped it. Both slots then exercised the digest failure and hourly retry with the new time sample.
 - The guest init SHA-256 was `a6e60883352b780f4cf34837800cbf637f3315138e208e82a642dd2fa11e1dbe`. The two groups `watch,scrub` and the separate `scrub` run each verified 176 relocations. The kernel stayed up during the simulated boot changes.
 
-CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the reviewed transfer sources at `1cd8777`, including trial-specific record repair and the inactive slot lease checks. The [OTA lab workflow](ota-rounds.md#automated-coverage) runs the NAND guest for install and recovery tests. Weekly scrubbing and clock scenarios remain separate.
+CI compiles the guest for host checks and runs 12 network fixture tests. It uses `extract-transfer.sh REPOSITORY --head` so a shallow checkout can supply the eight transfer sources. Each Git blob must match the pinned list. Updating those files requires reviewing the corresponding pins. The default extraction uses the reviewed transfer sources at `1cd8777`, including trial-specific record repair and the inactive slot lease checks. The [OTA lab workflow](ota-rounds.md#automated-coverage) runs the NAND guest for install and recovery tests. The same job runs the weekly reads and clock scenarios in a separate guest boot.
 
 ## Time from an encrypted client in the lab
 
@@ -111,7 +121,7 @@ The original deadline stays fixed. The scheduler adds the saved interval and sub
 
 Both groups passed separately and together in QEMU. The new Noise client jumped ahead by 100 weeks at 9 s. The guest verified that neither FIT opened and that the checkpoint retained its inode and bytes. The scan ran at 10 s. The storage test also checked the instant one nanosecond before the deadline, rejected an early trial and verified 176 block relocations. Host and ARM64 user emulation each passed 30 library and schedule tests. The guest init SHA-256 was `b21a7a40c0f699973ffad420b0687ae9656bc245ea4a24f6bf6ed20cc44b1023` and the agent test SHA-256 was `8af77e4f323f982b4a095df6c94584e51810dd989a5af45d782b2e7dbd00981e`.
 
-For replay prepare the pair inputs as below. Configure the AArch64 musl C compiler, archiver and sysroot for ring as in the HTTPS image build. The clock build includes the pair guest build. The default groups remain unchanged.
+For replay prepare the pair inputs as below. Configure the AArch64 musl C compiler, archiver and sysroot for ring as in the HTTPS image build. For the isolated test executable the Ubuntu CI job uses aarch64-linux-gnu-gcc and aarch64-linux-gnu-ar for ring with the Rust musl target and linker. The clock build includes the pair guest build. The default groups remain unchanged.
 
 ```sh
 set -eu
