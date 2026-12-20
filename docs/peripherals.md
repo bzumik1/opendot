@@ -73,6 +73,8 @@ Each tap needs a press, one opposite switch edge and a release. Repeats are allo
 
 The scans are sequential. They can miss brief changes or a lost hardware edge. The [driver cache](#what-sysfs-does-not-tell) cannot prove physical light output. This diagnostic covers the twelve ring modules only. It cannot determine microphone cutoff or inspect a separate button light. Tests use synthetic inputs and both simulated ring layouts. The earlier physical taps predate this command.
 
+On 20 December 2026 the owner reported seeing no red light during the earlier two taps. Linux recorded switch values 1 then 0 during that check. In a separate attended run from RAM, the LP5036 baseline showed `switch=0 sysfs_nonzero=0 sysfs_red_only=0`. The 60 second window expired without a recorded tap. The supervisor reaped the observer with exit 1. No comparison was possible. The tracked interrupts, kernel log, boot and service PIDs were unchanged, all twelve PCM substreams were closed before and after, and the temporary files and lock were removed. The baseline cannot be paired with the earlier taps.
+
 ## Finding the devices
 
 Nothing is found by its number, which depends on the probe order.
