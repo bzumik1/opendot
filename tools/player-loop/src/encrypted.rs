@@ -269,6 +269,20 @@ fn agent_cli(
     voice: Option<&str>,
     playing: impl FnOnce(std::net::SocketAddr, &mut std::process::Child, &Logs),
 ) -> Vec<u8> {
+    agent_session(voice, |addr, source, child, logs| {
+        crate::output::tests::play_clip(addr, source, |_| playing(addr, child, logs))
+    })
+}
+
+fn agent_session(
+    voice: Option<&str>,
+    session: impl FnOnce(
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+        &mut std::process::Child,
+        &Logs,
+    ) -> crate::api::tests::NoiseClient,
+) -> Vec<u8> {
     use std::{
         io::{BufRead, BufReader},
         os::unix::fs::OpenOptionsExt,
@@ -359,8 +373,7 @@ fn agent_cli(
     }
     std::fs::remove_file(key).unwrap();
     let capture = record();
-    let client =
-        crate::output::tests::play_clip(addr, source.addr, |_| playing(addr, &mut child, &logs));
+    let client = session(addr, source.addr, &mut child, &logs);
     assert!(
         source
             .handle
@@ -468,6 +481,54 @@ fn agent_cli_voice_handoff() {
         }
     }
     println!("voice interrupted playback first={first} last={last}");
+}
+
+#[cfg(feature = "simulated-voice-input")]
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn agent_cli_voice_answer() {
+    use crate::voice::{
+        AUDIO, FRAME_BYTES, RESPONSE_FINISHED,
+        tests::{accept, audio, connect, end_run, expect_silence, subscribe, tts_answer},
+    };
+    let data = agent_session(Some("simulated-ul9:stepped"), |addr, source, child, _| {
+        let mut voice = connect(addr);
+        subscribe(&mut voice, 4);
+        let input = child.stdin.as_mut().unwrap();
+        writeln!(input, "output volume 100").unwrap();
+        let mut ask = |client: &mut crate::api::tests::NoiseClient| {
+            writeln!(input, "start 3").unwrap();
+            accept(client);
+            for _ in 0..3 {
+                let frame = audio(&client.expect(AUDIO)).unwrap();
+                assert_eq!(frame.len(), FRAME_BYTES);
+                assert!(frame.iter().any(|b| *b != 0));
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+        };
+        ask(&mut voice);
+        tts_answer(&mut voice, &format!("http://{source}/announce/x.wav"));
+        let status = || std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !status().contains("RUNNING") {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        expect_silence(&mut voice);
+        assert!(position().0 > 0);
+        assert_eq!(voice.expect(RESPONSE_FINISHED), [8, 1]);
+        let stopped = status();
+        assert!(stopped.contains("SETUP"), "{stopped}");
+        ask(&mut voice);
+        end_run(&mut voice);
+        expect_silence(&mut voice);
+        voice
+    });
+    let (clip, _, _) = extract(&data);
+    assert_eq!(
+        digest(&clip),
+        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
+    );
 }
 
 #[test]

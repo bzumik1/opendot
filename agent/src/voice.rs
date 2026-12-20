@@ -1977,6 +1977,22 @@ pub(crate) mod tests {
         client.send(EVENT_RESPONSE as u16, &event.into_bytes());
     }
 
+    #[cfg(feature = "announce")]
+    fn tts_end(client: &mut NoiseClient, name: &str, value: &[u8]) {
+        let data = Message::default().string(1, name).bytes(2, value);
+        let event = Message::default()
+            .uint(1, EVENT_TTS_END)
+            .bytes(2, &data.into_bytes());
+        client.send(EVENT_RESPONSE as u16, &event.into_bytes());
+    }
+
+    #[cfg(all(opendot_aloop, feature = "announce", feature = "simulated-voice-input"))]
+    pub(crate) fn tts_answer(client: &mut NoiseClient, url: &str) {
+        event(client, EVENT_TTS_START);
+        tts_end(client, "url", url.as_bytes());
+        end_run(client);
+    }
+
     #[cfg(feature = "simulated-voice-input")]
     pub(crate) fn end_run(client: &mut NoiseClient) {
         event(client, EVENT_RUN_END);
@@ -3933,14 +3949,6 @@ pub(crate) mod tests {
             assert!(voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
             assert!(!voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
             (voice, fake, addr, client)
-        }
-
-        fn tts_end(client: &mut NoiseClient, name: &str, value: &[u8]) {
-            let data = Message::default().string(1, name).bytes(2, value);
-            let event = Message::default()
-                .uint(1, EVENT_TTS_END)
-                .bytes(2, &data.into_bytes());
-            client.send(EVENT_RESPONSE as u16, &event.into_bytes());
         }
 
         fn asked(voice: &Voice, client: &mut NoiseClient) {

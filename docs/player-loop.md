@@ -188,4 +188,6 @@ The `agent_cli_voice_handoff` case enables `simulated-ul9:stepped` in the same e
 
 After three voice frames the test simulates a mute press with zero reporting delay. The client must receive a stop request before the run completes, without a normal audio end marker. A new start while muted must be refused. After release the test waits for the input gate to reopen and checks a complete three-frame run with its normal end marker. This exercises a manual trigger and generated input. It cannot measure physical mute latency or acoustic echo.
 
+The `agent_cli_voice_answer` case uses a Rust Noise client to send the Assist text-to-speech events and run end after a three-frame voice request. The answer URL points to a generated WAV on the guest. The client sends a ping while the playback pointer advances and expects a pong without an early completion. On receipt of a successful completion it checks that ALSA is back in SETUP, then starts another three-frame request on the same connection. The captured answer must match all 96,000 stereo frames of the reference tone, with silence at both ends. Home Assistant Core and speech synthesis are outside this guest.
+
 This covers the executable and virtual PCM. Physical mixer routing, amplifier limits and acoustic output still require separate work. The workflow never opens a physical audio device.
