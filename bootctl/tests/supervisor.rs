@@ -11,7 +11,7 @@ use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::identity::RunningSystem;
 use bootctl::mem::MemStore;
 use bootctl::slot::Slot;
-use bootctl::supervisor::{Keepalive, SupervisorCheck, SupervisorError, SupervisorReport};
+use bootctl::supervisor::{Keepalive, Moment, SupervisorCheck, SupervisorError, SupervisorReport};
 use bootctl::txn::{self, CommitReport, LocalHealth, OperatorApproval, Refusal, TxnError};
 use common::board::{Board, Round, eventually};
 use common::{
@@ -887,4 +887,177 @@ fn the_kernel_uptime_is_understood() {
     let text = supervisor_text(&system(&trial_boot(), 1));
     let outcome = SupervisorReport::from_parts(&text, &uptime, Instant::now());
     assert!(!matches!(outcome, Err(SupervisorError::MalformedUptime)));
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn trial_text(running: &RunningSystem, checked: u64, confirmed: &str) -> String {
+    let text = change(
+        &supervisor_text(running),
+        "checked 200.00",
+        &format!("checked {checked}.00"),
+    );
+    let text = change(&text, "fed 200.01", &format!("fed {checked}.00"));
+    change(&text, "confirmed 26.10", &format!("confirmed {confirmed}"))
+}
+
+fn reach(checked: u64, confirmed: &str, uptime_ms: u64, elapsed_ms: u64) -> bool {
+    let running = system(&trial_boot(), 1);
+    let read_at = Instant::now();
+    let report = SupervisorReport::from_parts(
+        &trial_text(&running, checked, confirmed),
+        &format!("{checked}.00 1.00\n"),
+        read_at,
+    )
+    .unwrap();
+    report.allows_reach(
+        &running,
+        Moment {
+            monotonic: read_at + Duration::from_millis(elapsed_ms),
+            uptime: Duration::from_millis(uptime_ms),
+        },
+    )
+}
+
+#[test]
+fn a_fresh_confirmed_trial_report_reaches() {
+    assert!(reach(200, "26.10", 200_000, 0));
+    assert!(reach(299, "never", 299_990, 990));
+    assert!(reach(300, "26.10", 300_000, 0));
+    assert!(reach(400, "299.99", 400_000, 0));
+    assert!(reach(895, "26.10", 895_000, 0));
+    assert!(reach(899, "26.10", 899_990, 990));
+}
+
+#[test]
+fn reach_stops_at_the_confirmation_and_commit_deadlines() {
+    assert!(!reach(300, "never", 300_000, 0));
+    assert!(!reach(400, "300.00", 400_000, 0));
+    assert!(!reach(900, "26.10", 900_000, 0));
+    for (checked, confirmed) in [(299, "never"), (899, "26.10")] {
+        assert!(!reach(checked, confirmed, checked * 1000, 1000));
+        assert!(!reach(checked, confirmed, (checked + 1) * 1000, 0));
+    }
+}
+
+#[test]
+fn reach_needs_a_recent_report_on_both_clocks() {
+    let running = system(&trial_boot(), 1);
+    let read_at = Instant::now() + secs(1);
+    let report = SupervisorReport::from_parts(
+        &trial_text(&running, 200, "26.10"),
+        "205.00 1.00\n",
+        read_at,
+    )
+    .unwrap();
+    let fresh = |monotonic, uptime| report.allows_reach(&running, Moment { monotonic, uptime });
+    let last = read_at + secs(10);
+    assert!(fresh(last, secs(215)));
+    assert!(!fresh(last + Duration::from_millis(1), secs(205)));
+    assert!(!fresh(read_at, secs(215) + Duration::from_millis(1)));
+    assert!(!fresh(read_at, secs(204)));
+    assert!(!fresh(read_at - secs(1), secs(205)));
+}
+
+#[test]
+fn a_valid_report_that_does_not_match_a_healthy_running_trial_refuses_reach() {
+    let running = system(&trial_boot(), 1);
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("slot", &[("slot b", "slot a")]),
+        ("no-network", &[("network 1", "network 0")]),
+        (
+            "not-alive",
+            &[("alive 1", "alive 0"), ("network 1", "network 0")],
+        ),
+        (
+            "keepalive-failed",
+            &[
+                ("keepalive ok", "keepalive failed"),
+                ("keepalive-failures 0", "keepalive-failures 1"),
+            ],
+        ),
+        (
+            "not-feeding",
+            &[("keepalive ok", "keepalive none"), ("feed 1", "feed 0")],
+        ),
+        (
+            "earlier-failure",
+            &[("keepalive-failures 0", "keepalive-failures 1")],
+        ),
+        ("deadline", &[("deadline 300", "deadline 301")]),
+        (
+            "commit-deadline",
+            &[("commit-deadline 900", "commit-deadline 901")],
+        ),
+        ("committed", &[("committed never", "committed 26.10")]),
+        (
+            "expired",
+            &[
+                ("expired 0", "expired 1"),
+                ("feed 1", "feed 0"),
+                ("keepalive ok", "keepalive none"),
+            ],
+        ),
+    ];
+    for &(name, changes) in cases {
+        let read_at = Instant::now();
+        let mut text = trial_text(&running, 200, "26.10");
+        for &(from, to) in changes {
+            text = change(&text, from, to);
+        }
+        let report = SupervisorReport::from_parts(&text, "200.00 1.00\n", read_at).unwrap();
+        let now = Moment {
+            monotonic: read_at,
+            uptime: secs(200),
+        };
+        assert!(!report.allows_reach(&running, now), "{name}");
+    }
+}
+
+#[test]
+fn only_a_running_trial_reaches() {
+    let read_at = Instant::now();
+    let report = SupervisorReport::from_parts(
+        &supervisor_text(&system(&trial_boot(), 1)),
+        "201.00 1.00\n",
+        read_at,
+    )
+    .unwrap();
+    let now = Moment {
+        monotonic: read_at,
+        uptime: secs(201),
+    };
+    for reason in BootReason::ALL {
+        let seq = if reason == BootReason::NoRecord {
+            0
+        } else {
+            SEQ
+        };
+        let running = system(&info(Slot::B, reason, seq), 1);
+        assert_eq!(
+            report.allows_reach(&running, now),
+            reason == BootReason::Trial,
+            "{}",
+            reason.name()
+        );
+    }
+}
+
+#[test]
+fn a_report_from_another_boot_does_not_reach() {
+    let running = system(&trial_boot(), 1);
+    let read_at = Instant::now();
+    let text = change(
+        &trial_text(&running, 200, "26.10"),
+        &uuid(&boot_id(1)),
+        &uuid(&boot_id(2)),
+    );
+    let report = SupervisorReport::from_parts(&text, "200.00 1.00\n", read_at).unwrap();
+    let now = Moment {
+        monotonic: read_at,
+        uptime: secs(200),
+    };
+    assert!(!report.allows_reach(&running, now));
 }
