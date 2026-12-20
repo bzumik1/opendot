@@ -19,6 +19,27 @@ feeding() {
 	kill -0 "$feeder" && [ -f /dev/ram-audio-fed ]
 }
 
+next_feed() {
+	feeding && rm -f /dev/ram-audio-fed || return 1
+	for _ in 1 2 3 4 5 6 7; do
+		sleep 1 || return 1
+		kill -0 "$feeder" || return 1
+		[ ! -f /dev/ram-audio-fed ] || return 0
+	done
+	return 1
+}
+
+snapshot() {
+	busybox dmesg > /dev/ram-audio-log || return 1
+	if [ "$1" = show ]; then
+		cat /dev/ram-audio-log || return 1
+	fi
+	component='i2c|mt65xx|max98396|mt8519-mendocino|cannoli-board-probe'
+	fault='error|fail|timeout|nack|-EIO|-ETIMEDOUT|-ENXIO|-EREMOTEIO'
+	grep -Eiq "Reset failed|($component).*($fault)|($fault).*($component)" /dev/ram-audio-log
+	[ "$?" = 1 ]
+}
+
 ready() {
 	feeding && nand_read_only &&
 		[ -d /proc/device-tree/sound ] &&
@@ -45,22 +66,29 @@ request() {
 }
 
 report() {
-	busybox dmesg > /dev/ram-audio-log && cat /dev/ram-audio-log || return 1
+	snapshot show || return 1
 	ready || return 1
 	cat /proc/version /proc/asound/cards || return 1
 	for prop in control-max amp-registers; do
 		busybox od -An -tx1 "/proc/device-tree/sound/opendot,$prop" || return 1
 	done
 	echo 'RAM audio awaiting READ'
-	request 5 READ && ready || return 1
+	request 5 READ && next_feed || return 1
+	if ! snapshot check || ! ready; then
+		cat /dev/ram-audio-log
+		return 1
+	fi
+	outcome=0
 	control 'Digital Volume' 67 0 &&
 		control 'Speaker Volume' 1 0 &&
 		control 'Safe Mode Switch' 1 1 &&
 		control 'Ramp Up Switch' 1 1 &&
 		control 'Ramp Down Switch' 1 1 &&
 		control 'O04 I40 Switch' 1 route &&
-		control 'O05 I41 Switch' 1 route &&
-		ready
+		control 'O05 I41 Switch' 1 route || outcome=1
+	next_feed || outcome=1
+	echo 'RAM audio final log'
+	snapshot show && ready && [ "$outcome" = 0 ]
 }
 
 feed() {

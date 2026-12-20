@@ -6,5 +6,6 @@ MIXER inactive refused lines=3 unchanged
 MIXER stereo refused lines=4 unchanged
 MIXER missing refused lines=6 unchanged
 MIXER reverse accepted lines=7 unchanged
+MIXER late refused lines=7 unchanged
 MIXER-PASS
 reboot: Power down

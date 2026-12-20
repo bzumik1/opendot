@@ -65,7 +65,9 @@ static void exercise(int fd, const char *scenario)
 {
 	char line[1024], path[128];
 	struct termios term;
-	int reads = 0, prompt = 0, diagnostic = 0;
+	int reads = 0, prompt = 0, diagnostic = 0, final = 0, verified = 0;
+	int late = !strcmp(scenario, "late");
+	int seen = 0;
 	int success = !strcmp(scenario, "ok") || !strcmp(scenario, "reverse");
 	int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
 	assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
@@ -90,7 +92,7 @@ static void exercise(int fd, const char *scenario)
 
 	FILE *report = fdopen(master, "r");
 	assert(report);
-	alarm(12);
+	alarm(25);
 	assert(write(master, "REP", 3) == 3 && write(master, "ORT\n", 4) == 4);
 	for (;;) {
 		assert(fgets(line, sizeof(line), report));
@@ -98,6 +100,15 @@ static void exercise(int fd, const char *scenario)
 			assert(!prompt && !reads);
 			prompt = 1;
 			assert(write(master, "READ\n", 5) == 5);
+		} else if (!strcmp(line, "RAM audio final log\n")) {
+			assert(prompt && !final);
+			final = 1;
+		} else if (strstr(line, "OpenDot limits verified on 2-0038, speaker playback disabled")) {
+			verified++;
+			assert(verified == 1 + final);
+		} else if (strstr(line, "max98396 test -EREMOTEIO")) {
+			assert(late && final && !seen);
+			seen = 1;
 		} else if (!strncmp(line, "od-alsactl", 10)) {
 			assert(prompt && !diagnostic);
 			if (!strcmp(scenario, "missing"))
@@ -113,14 +124,21 @@ static void exercise(int fd, const char *scenario)
 				assert(strstr(line, state ? "values=1\n" : "values=0\n"));
 			}
 			reads++;
+			if (late && reads == 1) {
+				int log = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+				assert(log >= 0);
+				assert(dprintf(log, "<7>max98396 test -EREMOTEIO\n") > 0);
+				close(log);
+			}
 		} else if (!strncmp(line, "RAM audio ", 10)) {
-			assert(prompt);
+			assert(prompt && final && verified == 2);
 			assert(!strcmp(line, success ? "RAM audio complete\n" : "RAM audio refused\n"));
 			break;
 		}
 	}
 	assert(!success || reads == 7);
-	assert(diagnostic == (!success && strcmp(scenario, "unsafe") != 0));
+	assert(seen == late);
+	assert(diagnostic == (!success && !late && strcmp(scenario, "unsafe") != 0));
 	assert(kill(-child, SIGKILL) == 0 && waitpid(child, NULL, 0) == child);
 	alarm(0);
 	struct pollfd events = { .fd = fd, .events = POLLIN };
@@ -140,7 +158,7 @@ static void exercise(int fd, const char *scenario)
 int main(void)
 {
 	struct snd_ctl_card_info card = { 0 };
-	const char *cases[] = { "ok", "cap", "type", "unsafe", "inactive", "stereo", "missing", "reverse" };
+	const char *cases[] = { "ok", "cap", "type", "unsafe", "inactive", "stereo", "missing", "reverse", "late" };
 	setbuf(stdout, NULL);
 	assert(getppid() == 1);
 

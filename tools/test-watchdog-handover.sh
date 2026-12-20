@@ -124,7 +124,7 @@ base_tree() {
 		mkdir -p "$BASE$(dirname "$lib")"
 		cp -L "$lib" "$BASE$lib"
 	done
-	for a in sh cat grep readlink; do
+	for a in sh cat grep readlink rm; do
 		ln -s busybox "$BASE/bin/$a"
 	done
 	: > "$BASE/proc/sysrq-trigger"
@@ -391,6 +391,10 @@ audio_tests() {
 #!/bin/sh
 [ "$#" = 2 ] && [ "$1" = get ] || exit 1
 echo "$2" >> /calls
+if [ "$2" = 'O05 I41 Switch' ]; then
+	[ ! -f /late ] || cat /late >> /messages
+	[ ! -f /lost ] || rm /messages
+fi
 case $2 in
 'Digital Volume') max=67; value=0 ;;
 'Speaker Volume') max=1; value=0 ;;
@@ -403,7 +407,7 @@ esac
 echo "$2 min=0 max=$max values=$value"
 S
 	chmod +x "$BASE/usr/sbin/od-alsactl-ro"
-	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul; do
+	for scenario in ok writable first extra missing wrong offset ubi enabled log card feed bad report command truncated nul boot-error stale stalled late-stalled late-error late-fault late-ok lost; do
 		ram_tree "$WORK/audio"
 		: > "$T/log"
 		sed -i -e 's|busybox dmesg|cat /messages|' -e 's| < /dev/ttyGS0 > /dev/ttyGS0 2>\&1||' \
@@ -414,6 +418,14 @@ S
 		request='REPORT\nREAD\n'
 		case $scenario in
 		ok) expected=7; response=complete ;;
+		boot-error) echo 'I2C bus error' >> "$T/messages" ;;
+		stale) sed -i '/request 5 READ/i\	echo "timeout in mt65xx" >> /messages' "$T/init" ;;
+		stalled) sed -i '/^5)$/a\	exec /bin/busybox sleep 3' "$T/usr/sbin/sleep" ;;
+		late-stalled) sed -i '/^		: > \/dev\/ram-audio-fed/i\		[ ! -s /calls ] || /bin/busybox sleep 3' "$T/init"; expected=7 ;;
+		late-error) echo 'max98396 test -EREMOTEIO' > "$T/late"; expected=7 ;;
+		late-fault) echo 'NACK from cannoli-board-probe' > "$T/late"; expected=7 ;;
+		late-ok) echo 'unrelated service timeout' > "$T/late"; expected=7; response=complete ;;
+		lost) touch "$T/lost"; expected=7 ;;
 		writable) echo 0x400 > "$m/mtd7/flags" ;;
 		first) echo 0x400 > "$m/mtd0/flags" ;;
 		extra) mkdir "$m/mtd8"; echo 0x0 > "$m/mtd8/flags" ;;
@@ -435,7 +447,11 @@ S
 		printf '%b' "$request" | timeout 4 bwrap --unshare-all --die-with-parent --bind "$T" / \
 			--dev-bind /dev/null /dev/watchdog --dev-bind /dev/null /dev/null --dev-bind /dev/null /dev/ttyGS0 --clearenv /init > "$T/out" 2>&1 &&
 			grep -qx "RAM audio $response" "$T/out" && [ "$(wc -l < "$T/calls")" -eq "$expected" ] && [ ! -e "$T/wrong" ]
-		verdict $? "audio $scenario returns $response with $expected mixer reads"
+		status=$?
+		if [ -f "$T/late" ]; then
+			grep -Fxq 'RAM audio final log' "$T/out" && grep -Fxq "$(cat "$T/late")" "$T/out" || status=1
+		fi
+		verdict "$status" "audio $scenario returns $response with $expected mixer reads"
 	done
 	for fault in missing full; do
 		ram_tree "$WORK/audio"
