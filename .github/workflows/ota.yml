@@ -126,5 +126,5 @@ jobs:
           trap 'docker rm "$id" >/dev/null' EXIT
           docker cp "$id:/bin/busybox" target/busybox
           cargo build --locked --release --target aarch64-unknown-linux-musl -p opendot-agent
-          sh bootctl-ubi/lab/build-health-guest.sh --static-busybox target/busybox target/aarch64-unknown-linux-musl/release/opendot-agent
+          (cd bootctl-ubi && CARGO_TARGET_DIR=target sh lab/build-health-guest.sh --static-busybox ../target/busybox ../target/aarch64-unknown-linux-musl/release/opendot-agent)
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_ROOT=root-health LAB_LOG=health.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health

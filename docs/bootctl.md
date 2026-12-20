@@ -231,7 +231,7 @@ For an independent check without a controller signing key or ledger, the ARM64 h
 
 The output includes `boot_id`, `slot`, `reason`, `fail_count`, `boot_seq`, `current_seq`, `standing` and the running `build` (FIT hash, system length and system hash). A successful query may still report `undecided` with a null current sequence when copies are invalid or disagree. Compare the build against a trusted release separately. A committed standing alone establishes neither the success of a particular order nor agent health.
 
-The guest checks both slots before interruption, with a split record and after repair. It checks unchanged record bytes and NAND operation counts at every observation. The lab uses no router, real NAND or power cuts. Production still needs device enrollment and a trusted path to the device.
+The guest checks both slots before interruption, with a split record and after repair. It checks unchanged record bytes and NAND operation counts at every observation on clean media. The observer opens the volume read-only and issues no writes. On writable UBI, a read reporting corrected bitflips can still cause the kernel to schedule scrubbing and relocate a physical eraseblock. Do not assume zero physical writes on real NAND. The lab uses no router, real NAND or power cuts. Production still needs device enrollment and a trusted path to the device.
 
 ## The controller and failed builds
 

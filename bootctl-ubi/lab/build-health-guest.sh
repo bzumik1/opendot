@@ -33,10 +33,10 @@ install -m 755 "$overlay/usr/sbin/opendot-agent-supervise" "$root/usr/sbin/"
 install -m 755 "$agent" "$root/usr/bin/opendot-agent"
 install -m 755 "$repo/tools/agent-health-guest.sh" "$root/init"
 root=$(realpath "$root")
-(cd "$repo" && cargo build --frozen --release --target aarch64-unknown-linux-musl -p opendot-ota-controller)
+cd "$repo"
+cargo build --frozen --release --target aarch64-unknown-linux-musl -p opendot-ota-controller
 install -m 755 "${CARGO_TARGET_DIR:-$repo/target}/aarch64-unknown-linux-musl/release/opendot-ota-controller" "$root/controller"
 export CARGO_TARGET_DIR="$root/../target-health"
-cd "$repo"
 cargo build --frozen --manifest-path bootctl-ubi/Cargo.toml --release --target aarch64-unknown-linux-musl --bin opendot-boot-observe
 install -m 755 "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/opendot-boot-observe" "$root/observe"
 cargo test --frozen --manifest-path bootctl-ubi/Cargo.toml --release --no-run \
