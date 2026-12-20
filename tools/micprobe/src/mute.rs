@@ -285,7 +285,7 @@ impl Gate {
         match timed.reading {
             MuteReading::Unknown => {
                 self.note_time(timed.taken_ns);
-                self.refuse(Closed::Unknown);
+                self.shut(Closed::Unknown);
             }
             MuteReading::Muted => {
                 if !self.held.is_ok_and(|h| h.muted) {
@@ -293,7 +293,7 @@ impl Gate {
                     self.live_run = 0;
                 }
                 self.note_time(timed.taken_ns);
-                self.unmuted_since = None;
+                self.shut(Closed::Muted);
                 self.held = Ok(Held {
                     muted: true,
                     taken_ns: timed.taken_ns,
@@ -305,7 +305,7 @@ impl Gate {
             }
             MuteReading::Unmuted => {
                 if let Err(reason) = self.accept_unmuted(timed.taken_ns) {
-                    self.refuse(reason);
+                    self.shut(reason);
                 }
             }
         }
@@ -390,6 +390,9 @@ impl Gate {
         let continues = self
             .held
             .is_ok_and(|h| !h.muted && span.latest - h.at < max_age);
+        if !continues && self.open {
+            self.shut(Closed::Stale);
+        }
         if !continues || self.unmuted_since.is_none() {
             self.unmuted_since = Some(span.latest.max(now) as u64);
             self.cut_reported = None;

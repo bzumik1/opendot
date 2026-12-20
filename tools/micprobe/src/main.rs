@@ -380,6 +380,7 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
     let mut comparator = Comparator::new();
     let mut tally = Tally::default();
     let mut health_failures = 0u32;
+    let mut guard = micprobe::checked_switch::SwitchGuard::default();
     println!(
         "input={input} cpld={cpld} source=direct state=cpld-register polarity=unverified gate=not-fed"
     );
@@ -411,6 +412,7 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             health_failures += 1;
         }
         let active_low = sensor.identity().is_some_and(|i| i.active_low);
+        let checked = guard.check(direct, active_low, &poll, health, now);
         let found = comparator.observe(direct.ok(), active_low, &poll, now);
         for e in &poll.edges {
             println!("edge sample={n} raw={} at_ns={}", u8::from(e.raw), e.at_ns);
@@ -427,13 +429,16 @@ fn mute_direct(args: &Args) -> Result<(), Failure> {
             Err(fault) => format!("line=none status={}", fault.name()),
         };
         println!(
-            "sample={n} {line} evdev={} evdev_status={} compare={} between={} health={}",
+            "sample={n} {line} evdev={} evdev_status={} compare={} between={} health={} checked_raw={}",
             poll.raw
                 .map_or("none".to_string(), |r| u8::from(r).to_string()),
             poll.status.name(),
             found.verdict.name(),
             found.between.name(),
-            health.name()
+            health.name(),
+            checked
+                .raw()
+                .map_or("unknown", |raw| if raw { "1" } else { "0" })
         );
         tally.add(&direct, &poll, &found);
     }

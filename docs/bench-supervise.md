@@ -108,7 +108,7 @@ Build the matching probe from the repository root with `cargo build --manifest-p
 
 ```
 a88dbe6a3af3418fe228f1a78ea9363852f61eac3d15e8447ebe355effaa5a72  bench-supervise-mute
-8e074b1f0cddafb861b0bc1a9acd2ce2877f2727be3aa6e212103b356fcd5b50  micprobe
+c4b21d2e9bae76f5b762134044f9fe914769cf84f84050ae998bcc961aa16010  micprobe
 ```
 
 The first failed poll ends the probe with status 4. Do not retry. Keep the output and check the kernel log. After an input failure the original `events` mode can reopen the device, which can refresh the switch state. The supervisor now selects only [events-once](mic.md) and the checker rejects the old header. The probe cannot see all kernel errors. Continue to monitor the kernel independently and stop at any CPLD, input or I²C error.

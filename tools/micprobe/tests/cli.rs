@@ -246,6 +246,7 @@ fn the_direct_source_reports_faults_and_exits_4() {
         text.contains("irq_faults=unknown gpio_fault=unknown"),
         "{text}"
     );
+    assert!(text.contains("checked_raw=unknown"), "{text}");
     assert!(text.contains("health=unknown"), "{text}");
     assert!(text.contains("health_failures=1"), "{text}");
     assert!(text.contains("compare=no-direct"), "{text}");

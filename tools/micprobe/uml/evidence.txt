@@ -1,6 +1,6 @@
 kernel 6.12.120 driver-sha256 a247e1499c0adf01174248355af35ec9b846411a83cf0867dc79e824c84b98aa
-micprobe-src-sha256 a598625b26932208a26cc30fcac081d18e725676b076dc0cd33073d2a01438b6
-test-src-sha256 065a4bf71093065cd3a7c6b944d3645d6a9fa2b489ce0f01eeebaca5fbee0afa
+micprobe-src-sha256 19ad2eb199a90380aec8b51ed7849756740eec0a5f60cd44907cc719277d88ca
+test-src-sha256 5d06e9511f6f2bc646be7e9ac06b99ccda97dc75f4654f8c1d1e297552dac707
 ok isolation: network or sound present: [], host file system: false
 ok gpio-fault-flag[cpld45575]: initial=0 diag:0r/0w driver:0r/0w keys:0r/0w other:0r/0w
 ok irq-fault-counter[cpld45575]: initial=Ok(0) diag:0r/0w driver:0r/0w keys:0r/0w other:0r/0w
@@ -10,7 +10,7 @@ ok one-transfer-per-read[cpld45575]: 20 reads, diag:20r/0w driver:0r/0w keys:0r/
 ok quiet-reads-write-nothing[cpld45575]: diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w regs 5e200000000000000000000000000000 -> 5e200000000000000000000000000000
 ok reads-the-register-now[cpld45575]: levels 0 1 0 1 without an interrupt read as [Some(0), Some(1), Some(0), Some(1)]
 ok micprobe-steady-exit[cpld45575]: exit=0 final_gpio=0 final_irq=0 exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded]
-ok micprobe-steady-health[cpld45575]: health=["clear", "clear", "clear", "clear", "clear", "clear"] failures=0
+ok micprobe-steady-health[cpld45575]: health=["clear", "clear", "clear", "clear", "clear", "clear"] checked=["unknown", "0", "0", "0", "0", "0"] failures=0
 ok micprobe-steady[cpld45575]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded] diag:6r/0w driver:0r/0w keys:2r/0w other:0r/0w
 ok micprobe-announced-edges[cpld45575]: exit=0 edges=2 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 5x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/agree/pulse-not-excluded]
 ok writes-belong-to-the-driver[cpld45575]: diag:16r/0w driver:12r/8w keys:4r/0w other:0r/0w windows=4
@@ -62,7 +62,7 @@ ok one-transfer-per-read[cpld45165]: 20 reads, diag:20r/0w driver:0r/0w keys:0r/
 ok quiet-reads-write-nothing[cpld45165]: diag:20r/0w driver:0r/0w keys:0r/0w other:0r/0w regs 5e200000000000000000000000000000 -> 5e200000000000000000000000000000
 ok reads-the-register-now[cpld45165]: levels 0 1 0 1 without an interrupt read as [Some(0), Some(1), Some(0), Some(1)]
 ok micprobe-steady-exit[cpld45165]: exit=0 final_gpio=0 final_irq=0 exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded]
-ok micprobe-steady-health[cpld45165]: health=["clear", "clear", "clear", "clear", "clear", "clear"] failures=0
+ok micprobe-steady-health[cpld45165]: health=["clear", "clear", "clear", "clear", "clear", "clear"] checked=["unknown", "0", "0", "0", "0", "0"] failures=0
 ok micprobe-steady[cpld45165]: exit=0 edges=0 [1x ok/no-evdev/no-interval, 5x ok/agree/pulse-not-excluded] diag:6r/0w driver:0r/0w keys:2r/0w other:0r/0w
 ok micprobe-announced-edges[cpld45165]: exit=0 edges=2 [1x ok/no-evdev/no-interval, 4x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 5x ok/agree/pulse-not-excluded, 1x ok/settling/changed, 4x ok/agree/pulse-not-excluded]
 ok writes-belong-to-the-driver[cpld45165]: diag:16r/0w driver:12r/8w keys:4r/0w other:0r/0w windows=4

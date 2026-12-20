@@ -291,3 +291,31 @@ fn a_limit_set_late_drops_the_oldest_at_once() {
     assert_eq!(g.events(), &all[all.len() - 5..]);
     assert_eq!(g.events_dropped(), (all.len() - 5) as u64);
 }
+
+#[test]
+fn the_first_bad_observation_retracts_without_waiting_for_audio() {
+    for (reading, frame, reason) in [
+        (MuteReading::Unknown, 96_000, Closed::Unknown),
+        (MuteReading::Muted, 96_000, Closed::Muted),
+        (MuteReading::Unmuted, 95_040, Closed::OutOfOrder),
+        (MuteReading::Unmuted, 104_640, Closed::Stale),
+    ] {
+        let mut g = Gate::new(policy(), vec![0]);
+        for _ in 0..100 {
+            step(&mut g, Some(MuteReading::Unmuted), &mut [vec![12345; 960]]);
+        }
+        assert!(g.is_open());
+        let before = g.closures();
+        g.observe(common::at(frame, reading));
+        assert_eq!(g.state(), Err(reason));
+        assert!(!g.is_open());
+        assert_eq!(g.closures(), before + 1);
+        assert!(
+            matches!(g.events().last(), Some(Event::Closed { frame: 96_000, reason: why, retracted }) if *why == reason && *retracted == policy().retention())
+        );
+        let mut next = [vec![12345; 960]];
+        step(&mut g, None, &mut next);
+        assert!(next[0].iter().all(|v| *v == 0));
+        assert_eq!(g.closures(), before + 1);
+    }
+}

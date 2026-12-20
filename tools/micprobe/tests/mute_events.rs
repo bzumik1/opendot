@@ -888,6 +888,7 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
         let base = b.now;
         let frame = |t: u64| ((t - base) / MS) as usize * FRAMES_PER_MS;
         let mut verified = None;
+        let mut first_reason = Closed::Unknown;
         for k in 0..110 {
             if k == 50 {
                 assert!(gate.is_open(), "{name}");
@@ -896,12 +897,19 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
             let p = b.poll();
             assert_eq!(frame(b.now), (k as usize + 1) * 960);
             gate.anchor(Anchor::nominal((k + 1) * 960, 96_000));
+            if k == 50 && p.readings[0].reading == Muted {
+                first_reason = Closed::Muted;
+            }
             for r in &p.readings {
                 let taken = frame(r.taken_ns).saturating_sub(960);
                 gate.observe(at(taken, r.reading));
                 if k > 50 && r.reading == Unmuted && verified.is_none() {
                     verified = Some(taken as u64);
                 }
+            }
+            if k == 50 {
+                assert!(!gate.is_open(), "{name}");
+                assert_eq!(gate.state(), Err(Closed::Unknown), "{name}");
             }
             let mut block = vec![vec![7; 960]];
             gate.process(&mut block);
@@ -920,9 +928,9 @@ fn each_doubt_closes_the_gate_until_verification_and_a_full_hold() {
                 transitions[1],
                 Event::Closed {
                     frame: 48_000,
-                    reason: Closed::Unknown,
+                    reason,
                     ..
-                }
+                } if *reason == first_reason
             ),
             "{name}: {transitions:?}"
         );

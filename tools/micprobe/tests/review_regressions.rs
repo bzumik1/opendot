@@ -199,6 +199,7 @@ fn p1_pipeline_discards_both_branches_on_close_and_never_leaks() {
     let mut discarded_after_close = 0;
     for (k, block) in chunks(&cap, 960).into_iter().enumerate() {
         let f = k * 960;
+        let closures_before = pipe.gate().closures();
         pipe.anchor(anchor_after(f as u64, block[0].len()));
         if !(240_000..260_000).contains(&f) {
             let reading = if truth(f) {
@@ -208,7 +209,6 @@ fn p1_pipeline_discards_both_branches_on_close_and_never_leaks() {
             };
             pipe.observe(at(f, reading));
         }
-        let closures_before = pipe.gate().closures();
         let out = pipe.process(&block);
         let closed_here = pipe.gate().closures() != closures_before;
         for w in &out.wideband {

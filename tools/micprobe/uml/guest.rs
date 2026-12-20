@@ -448,10 +448,13 @@ fn steady_and_announced(bus: &Bus, report: &mut Report) {
     );
     report.check(
         &bus.name("micprobe-steady-health"),
-        p.all("health") == ["clear"; 6] && p.count("health_failures") == 0,
+        p.all("health") == ["clear"; 6]
+            && p.all("checked_raw") == ["unknown", "0", "0", "0", "0", "0"]
+            && p.count("health_failures") == 0,
         format!(
-            "health={:?} failures={}",
+            "health={:?} checked={:?} failures={}",
             p.all("health"),
+            p.all("checked_raw"),
             p.count("health_failures")
         ),
     );
@@ -755,6 +758,7 @@ fn stuck_clear(bus: &Bus, report: &mut Report) {
                 && quiet.last("compare") == "agree"
                 && quiet.count("gpio_fault") == i64::from(bus.model == "cpld45575")
                 && quiet.all("health") == ["fault"; 8]
+                && quiet.all("checked_raw") == ["unknown"; 8]
                 && quiet.count("health_failures") == 8
                 && quiet.count("irq_faults") == faults
                 && next.count("irq_faults") == faults
@@ -1027,6 +1031,7 @@ fn guarded_open(bus: &Bus, report: &mut Report) {
                     && p.count("faults") == 0
                     && p.count("irq_faults") == irq
                     && p.all("health") == ["fault"; 8]
+                    && p.all("checked_raw") == ["unknown"; 8]
                     && p.count("health_failures") == 8
                     && p.count("gpio_fault") == 1,
                 format!(
