@@ -405,6 +405,7 @@ fn check(target: Slot) {
     assert_eq!(rig.active, active);
     assert_eq!(rig.target, target);
     reach::timeout(&rig);
+    reach::commit_timeout(&rig);
     println!(
         "LAB SSH slot={target} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 confirmed=yes rollback=yes active={}",
         record.active

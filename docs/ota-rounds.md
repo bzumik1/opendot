@@ -150,6 +150,9 @@ For each target the guest starts from a known good pair and signs a list includi
 4. Resend the successful request with its stale sequence. Require controller failure, empty stdout, unchanged records and zero NAND changes. Reattach and verify the installed pair again.
 5. Use the existing simulator in the guest to authorize the trial, confirm it with the controller and roll back through the retained-slot path. Require signed confirmations and normal simulated boots in both directions. Neither switch may change the block mapping outside the records.
 6. Start a further trial with the automatic reachability marker disabled and no controller connection. Withhold the marker until the supervisor expires the trial at 300 seconds of simulated uptime. A late request for that same boot must fail. After the simulated watchdog reset, require `trial-failed`, the original active build and unchanged record copies.
+7. Start another trial, mark it reachable and reopen the controller ledger. Drop the simulated link and address at 20 seconds and restore them at 885 seconds. At 895 seconds reject the expired confirmation and a fresh one inside the 60-second reserve. Require feeding to stop at 900 seconds and the simulated watchdog to reset at 925 seconds. Reject replay after fallback. Reopen the ledger again and require the build to be blocked. A further normal restart must keep the original build and sequence with both records unchanged.
+
+Both slots passed both deadline cases in the ARM64 lab. The host checks all four reports in order.
 
 The installation uses real SSH and Linux UBI. Trial and rollback use the in-guest simulator after the SSH sessions end. No transferred kernel boots, physical power is never cut, and Home Assistant does not drive this test.
 

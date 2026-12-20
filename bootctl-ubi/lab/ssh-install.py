@@ -719,6 +719,16 @@ def core(guest, controller, root, private, state, packages, rounds):
     check(status == 0, f"docker exited with status {status}")
 
 
+def deadlines(reports):
+    expected = []
+    for slot, active in (("a", "b"), ("b", "a")):
+        expected.append(f"LAB SSH timeout slot={slot} expired=300 late=refused active={active} records=unchanged")
+        expected.append(f"LAB SSH commit-timeout slot={slot} marked=yes expired=900 reserve=refused "
+                        f"replay=refused active={active} records=unchanged")
+    actual = [line for line in reports if line.startswith(("LAB SSH timeout", "LAB SSH commit-timeout"))]
+    check(actual == expected, "missing, repeated or unexpected SSH trial deadline report")
+
+
 def exercise(controller, name, root, with_core, rounds):
     docker, keygen = program("docker"), program("ssh-keygen")
     private, state = root / "private", root / "state"
@@ -760,9 +770,8 @@ def exercise(controller, name, root, with_core, rounds):
         for index, (mode, slot) in enumerate(PLAN):
             transfer(guest, controller, root, private, builds, index, mode, slot, packages[0])
         guest.rest()
+        deadlines(guest.reports)
         for slot, active in (("a", "b"), ("b", "a")):
-            timeout = f"LAB SSH timeout slot={slot} expired=300 late=refused active={active} records=unchanged"
-            check(guest.reports.count(timeout) == 1, f"missing or repeated timeout for slot {slot}")
             marker = (f"LAB SSH slot={slot} interrupted=torn eof=timeout concurrent=busy retry=verified replay=writes-0 "
                       f"confirmed=yes rollback=yes active={active}")
             check(guest.reports.count(marker) == 1, f"missing or repeated result for slot {slot}")
