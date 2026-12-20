@@ -1,8 +1,4 @@
-#[path = "guard.rs"]
-mod guard;
-#[path = "../../loopback-pcm.rs"]
-#[allow(dead_code)]
-mod loopback;
+use crate::{guest_guard as guard, loop_pcm as loopback};
 
 use crate::alsa::{AlsaSink, Report, Reported};
 use crate::dl2;
@@ -39,16 +35,7 @@ fn digest(data: &[u8]) -> String {
 #[ignore = "only in an isolated ARM64 snd-aloop guest"]
 fn encrypted_media_reaches_loopback() {
     require_guest();
-    let pcm: Vec<u8> = (0..48000)
-        .flat_map(|i| {
-            let phase = std::f64::consts::TAU * 550.0 * f64::from(i) / 48000.0;
-            ((6000.0 * phase.sin()).round() as i16).to_le_bytes()
-        })
-        .collect();
-    assert_eq!(
-        digest(&pcm),
-        "7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb"
-    );
+    let pcm = tone();
     let (clip, offset, trailing) = capture(&pcm, |_, _, _| {});
     assert_eq!(
         digest(&clip),
@@ -79,6 +66,26 @@ fn capture(
         AlsaSink::new(device, dl2::FORMAT, loopback::BUFFER as u32),
         report.clone(),
     );
+    let capture = record();
+    crate::output::tests::encrypted_playback(Box::new(sink), pcm, |client| {
+        playing(client, &frames, &report)
+    });
+    assert_eq!(Arc::strong_count(&errno), 1);
+    assert_eq!(
+        std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+            .unwrap()
+            .trim(),
+        "closed"
+    );
+    let result = capture.join().unwrap();
+    assert!(result.status.success());
+    assert_eq!(frames.load(Ordering::SeqCst), 96000);
+    assert_eq!(*report.lock().unwrap(), Report::default());
+    assert_eq!(*errno.lock().unwrap(), None);
+    extract(&result.stdout)
+}
+
+fn record() -> thread::JoinHandle<std::process::Output> {
     let recorder = Command::new("/usr/bin/arecord")
         .args([
             "-q",
@@ -115,22 +122,10 @@ fn capture(
         thread::sleep(Duration::from_millis(5));
     }
     thread::sleep(Duration::from_millis(80));
-    crate::output::tests::encrypted_playback(Box::new(sink), pcm, |client| {
-        playing(client, &frames, &report)
-    });
-    assert_eq!(Arc::strong_count(&errno), 1);
-    assert_eq!(
-        std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
-            .unwrap()
-            .trim(),
-        "closed"
-    );
-    let result = capture.join().unwrap();
-    assert!(result.status.success());
-    assert_eq!(frames.load(Ordering::SeqCst), 96000);
-    assert_eq!(*report.lock().unwrap(), Report::default());
-    assert_eq!(*errno.lock().unwrap(), None);
-    let data = &result.stdout;
+    capture
+}
+
+fn extract(data: &[u8]) -> (Vec<u8>, usize, usize) {
     assert_eq!(data.len(), 3 * 384000);
     let offset = data
         .as_chunks::<4>()
@@ -237,3 +232,115 @@ pub(crate) use ul9::roundtrip as ul9_roundtrip;
 pub(crate) use ul9::{Interruption, stream as ul9_stream};
 #[cfg(feature = "simulated-voice-input")]
 pub(crate) use ul9::{monotonic, timed_stream};
+
+fn tone() -> Vec<u8> {
+    let pcm: Vec<u8> = (0..48000)
+        .flat_map(|i| {
+            let phase = std::f64::consts::TAU * 550.0 * f64::from(i) / 48000.0;
+            ((6000.0 * phase.sin()).round() as i16).to_le_bytes()
+        })
+        .collect();
+    assert_eq!(
+        digest(&pcm),
+        "7108f7754951666b53489cab3945a9ed22124b8cd767294afafd2410dac8f2cb"
+    );
+    pcm
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn agent_cli_playback() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::OpenOptionsExt,
+    };
+    require_guest();
+    let mac = "02:00:00:00:00:01";
+    let key = "/tmp/aloop-key";
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(key)
+        .unwrap();
+    writeln!(file, "{mac} {}", crate::api::tests::KEY).unwrap();
+    drop(file);
+    let agent = |url: &str| {
+        let mut cmd = Command::new("/opendot-agent");
+        cmd.args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--mac",
+            mac,
+            "--encryption-key-file",
+            key,
+            "--output",
+            "aloop-dl2",
+            "--announce-source",
+            url,
+        ]);
+        cmd
+    };
+    let refused = agent("http://127.0.0.1:8000/announce/")
+        .env("ALSA_CONFIG_PATH", "/dev/null")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .contains("ALSA_CONFIG_PATH is set")
+    );
+    assert_eq!(
+        std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+            .unwrap()
+            .trim(),
+        "closed"
+    );
+    let pcm = tone();
+    let mut wav = crate::wav::tests::header(48000, 1, Some(pcm.len() as u32));
+    wav.extend_from_slice(&pcm);
+    let source = crate::http_source::tests::serve(move |mut stream| {
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        stream.write_all(&wav).unwrap();
+    });
+    let mut child = agent(&format!("http://{}/announce/", source.addr))
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut opened = false;
+    let addr = loop {
+        let line = lines.next().expect("agent exited before serving").unwrap();
+        eprintln!("{line}");
+        opened |= line == "announce: ALSA Loopback DL2 in isolated guest";
+        if let Some(prefix) = line.strip_suffix(" with Noise encryption") {
+            break prefix.rsplit_once(" on ").unwrap().1.parse().unwrap();
+        }
+    };
+    assert!(opened);
+    std::fs::remove_file(key).unwrap();
+    let capture = record();
+    let client = crate::output::tests::play_clip(addr, source.addr, |_| {});
+    assert!(
+        source
+            .handle
+            .join()
+            .unwrap()
+            .unwrap()
+            .starts_with("GET /announce/x.wav HTTP/1.1\r\n")
+    );
+    drop(client);
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(child.wait().unwrap().success());
+    let result = capture.join().unwrap();
+    assert!(result.status.success());
+    let (clip, _, _) = extract(&result.stdout);
+    assert_eq!(
+        digest(&clip),
+        "a17e10fcf835e98caadd8ce85e930281c6994c779d6c09669ef6cb91bf5e5a01"
+    );
+}

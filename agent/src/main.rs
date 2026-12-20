@@ -1,9 +1,10 @@
 #[cfg(not(test))]
 #[macro_use]
 mod log;
-#[cfg(all(test, feature = "announce"))]
+#[cfg(all(any(test, opendot_aloop), feature = "announce"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod alsa;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "announce", opendot_aloop)))]
 mod alsa_identity;
 #[cfg(feature = "announce")]
 mod announce;
@@ -18,12 +19,19 @@ mod dl2;
 #[cfg(all(test, feature = "announce", opendot_aloop))]
 #[path = "../../tools/player-loop/src/encrypted.rs"]
 mod encrypted_loop;
+#[cfg(all(feature = "announce", opendot_aloop))]
+#[path = "../../tools/player-loop/src/guard.rs"]
+mod guest_guard;
 #[cfg(feature = "simulated-peripherals")]
 mod history;
 #[cfg(feature = "announce")]
 mod http_source;
 #[cfg(feature = "announce-https")]
 mod https_source;
+#[cfg(all(feature = "announce", opendot_aloop))]
+#[path = "../../tools/loopback-pcm.rs"]
+#[allow(dead_code)]
+mod loop_pcm;
 mod mdns;
 mod noise;
 #[cfg(feature = "simulated-output")]
@@ -129,7 +137,13 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
     #[cfg(feature = "announce")]
     (
+        #[cfg(not(opendot_aloop))]
         "--output simulated|simulated-dl2",
+        #[cfg(opendot_aloop)]
+        "--output simulated|simulated-dl2|aloop-dl2",
+        #[cfg(opendot_aloop)]
+        "Simulated output. The aloop-dl2 mode needs the isolated ALSA Loopback guest, loopback listener and --announce-source. Needs --encryption-key-file.",
+        #[cfg(not(opendot_aloop))]
         "Simulated output with no sound. The simulated-dl2 mode converts audio to 96 kHz S16LE dual mono. Needs --encryption-key-file.",
     ),
     #[cfg(all(feature = "announce", not(feature = "announce-https")))]
@@ -295,10 +309,24 @@ fn announcer(
     capture: Option<&std::path::Path>,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
-    dl2: bool,
+    route: OutputRoute,
 ) -> Result<Arc<announce::Player>, String> {
     let secure = sources.iter().filter(|source| source.secured()).count();
     let plain = sources.len() - secure;
+    let dl2 = route != OutputRoute::Software;
+    #[cfg(opendot_aloop)]
+    if route == OutputRoute::Loopback {
+        if capture.is_some() {
+            return Err("aloop-dl2 does not support --announce-capture".into());
+        }
+        guest_guard::require_marker()?;
+        guest_guard::require_virtual(std::path::Path::new("/"))?;
+        let device = loop_pcm::Device::open(Arc::default(), Arc::default())?;
+        let sink = alsa::AlsaSink::new(device, dl2::FORMAT, loop_pcm::BUFFER as u32);
+        let player = player_with_sink(sources, Box::new(sink), output, voice, true)?;
+        eprintln!("announce: ALSA Loopback DL2 in isolated guest");
+        return Ok(player);
+    }
     let sink = announce::SoftwareSink::default();
     let sink: announce::Device = match capture {
         Some(path) => Box::new(announce::Capture::create(sink, path)?),
@@ -322,11 +350,26 @@ fn announcer(
 }
 
 #[cfg(feature = "simulated-output")]
-fn named_output(name: &str) -> Result<(Arc<output::Output>, bool), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputRoute {
+    Software,
+    #[cfg(feature = "announce")]
+    SoftwareDl2,
+    #[cfg(all(feature = "announce", opendot_aloop))]
+    Loopback,
+}
+
+#[cfg(feature = "simulated-output")]
+fn named_output(name: &str) -> Result<(Arc<output::Output>, OutputRoute), String> {
     match name {
-        "simulated" => Ok((Arc::new(output::Output::default()), false)),
+        "simulated" => Ok((Arc::new(output::Output::default()), OutputRoute::Software)),
         #[cfg(feature = "announce")]
-        "simulated-dl2" => Ok((Arc::new(output::Output::default()), true)),
+        "simulated-dl2" => Ok((
+            Arc::new(output::Output::default()),
+            OutputRoute::SoftwareDl2,
+        )),
+        #[cfg(all(feature = "announce", opendot_aloop))]
+        "aloop-dl2" => Ok((Arc::default(), OutputRoute::Loopback)),
         #[cfg(feature = "announce")]
         _ => Err(format!(
             "unknown output {name:?}: use simulated or simulated-dl2"
@@ -394,7 +437,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     #[cfg(feature = "simulated-output")]
     let mut output = None;
     #[cfg(feature = "announce")]
-    let mut dl2 = false;
+    let mut route = OutputRoute::Software;
     #[cfg(feature = "announce")]
     let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
     #[cfg(feature = "announce-https")]
@@ -440,7 +483,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                 output = Some(named);
                 #[cfg(feature = "announce")]
                 {
-                    dl2 = adapted;
+                    route = adapted;
                 }
                 #[cfg(not(feature = "announce"))]
                 let _ = adapted;
@@ -544,6 +587,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     #[cfg(feature = "announce")]
     let mut announcing = None;
+    #[cfg(all(feature = "announce", opendot_aloop))]
+    if route == OutputRoute::Loopback && (!listen.ip().is_loopback() || announce_sources.is_empty())
+    {
+        return Err("aloop-dl2 needs a loopback listener and --announce-source".into());
+    }
     #[cfg(feature = "announce")]
     if !announce_sources.is_empty() || announce_capture.is_some() {
         if announce_sources.is_empty() {
@@ -556,7 +604,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
         let capture = announce_capture.as_deref();
-        let player = announcer(announce_sources, capture, output, config.voice.clone(), dl2)?;
+        let player = announcer(
+            announce_sources,
+            capture,
+            output,
+            config.voice.clone(),
+            route,
+        )?;
         announcing = Some(Arc::clone(&player));
         config.player = Some(player);
     }
@@ -1042,6 +1096,29 @@ mod tests {
 
     #[cfg(feature = "announce")]
     #[test]
+    fn loopback_output_requires_the_guest_build() {
+        let options = meaning("--output").unwrap().0;
+        assert_eq!(options.contains("aloop-dl2"), cfg!(opendot_aloop));
+        #[cfg(not(opendot_aloop))]
+        assert!(refusal(&["--output", "aloop-dl2"]).starts_with("unknown output"));
+        #[cfg(opendot_aloop)]
+        {
+            let args = ["--mac", "02:00:00:00:00:01", "--output", "aloop-dl2"];
+            let source = ["--announce-source", "http://127.0.0.1:8000/announce/"];
+            assert!(refusal(&args).starts_with("aloop-dl2 needs"));
+            assert!(
+                refusal(&[&args[..], &source, &["--listen", "0.0.0.0:0"]].concat())
+                    .starts_with("aloop-dl2 needs")
+            );
+            assert_eq!(
+                refusal(&[&args[..], &source, &["--listen", "127.0.0.1:0"]].concat()),
+                api::OUTPUT_NEEDS_KEY
+            );
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
     fn the_dl2_output_is_a_simulated_output_with_its_own_name() {
         let device = ["--mac", "02:00:00:00:00:01"];
         let args = ["--output", "simulated-dl2", "--announce-source"];
@@ -1060,10 +1137,13 @@ mod tests {
     #[cfg(feature = "announce")]
     #[test]
     fn the_last_output_flag_decides_the_adaptation() {
-        assert!(!named_output("simulated").unwrap().1);
-        assert!(named_output("simulated-dl2").unwrap().1);
+        assert_eq!(named_output("simulated").unwrap().1, OutputRoute::Software);
+        assert_eq!(
+            named_output("simulated-dl2").unwrap().1,
+            OutputRoute::SoftwareDl2
+        );
         let named = ["simulated-dl2", "simulated", "simulated-dl2", "simulated"]
-            .map(|name| named_output(name).unwrap().1);
+            .map(|name| named_output(name).unwrap().1 == OutputRoute::SoftwareDl2);
         assert_eq!(named, [true, false, true, false]);
         assert_eq!(
             named_output("simulated-dl3")

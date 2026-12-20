@@ -1171,7 +1171,7 @@ pub mod tests {
                 Some(&capture),
                 Arc::clone(&output),
                 Some(Arc::clone(&voice)),
-                false,
+                crate::OutputRoute::Software,
             );
             config.player = Some(player.unwrap());
             Self {
@@ -1331,8 +1331,14 @@ pub mod tests {
         let home = serve_wav(pcm(960));
         let origin = home.origin(&usual_trust());
         let output = Arc::new(Output::default());
-        let player =
-            crate::announcer(vec![origin], None, Arc::clone(&output), None, false).unwrap();
+        let player = crate::announcer(
+            vec![origin],
+            None,
+            Arc::clone(&output),
+            None,
+            crate::OutputRoute::Software,
+        )
+        .unwrap();
         config.output = Some(output);
         config.player = Some(player);
         assert_eq!(

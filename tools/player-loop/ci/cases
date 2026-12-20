@@ -10,3 +10,4 @@ voice_input::tests::encrypted_ul9_missed_period
 voice_input::tests::encrypted_ul9_periods
 voice_input::tests::encrypted_ul9_delayed_mute
 voice_input::tests::encrypted_ul9_timed_wake
+encrypted_loop::agent_cli_playback

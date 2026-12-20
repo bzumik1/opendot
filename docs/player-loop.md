@@ -94,7 +94,7 @@ The host passed 23 lab tests, three capture checks and 425 all-feature agent tes
 
 ## Encrypted media command through ALSA
 
-At `9e67ce7`, the agent and the test both use `player_with_sink` to construct the player, apply DL2 conversion and attach the voice speaker when supplied. The normal executable still uses the software sink. Only an agent test build with both `announce` and the explicit Rust configuration `opendot_aloop` links the loopback test. It adds no device selector to the CLI.
+At `9e67ce7`, the agent and the test both use `player_with_sink` to construct the player, apply DL2 conversion and attach the voice speaker when supplied. The normal executable still uses the software sink. Only an agent test build with both `announce` and the explicit Rust configuration `opendot_aloop` links the loopback test. That version added no device selector to the CLI.
 
 The test runs a single real API connection over TCP loopback using the existing Noise test client and server. It checks the initial idle state, Output problem off and volume 50 percent. The client sets 100 percent, requests a WAV over an approved loopback HTTP origin and observes playing followed by idle. This is ordinary media without a cue. The server thread exits after the peer disconnects. The test checks a healthy player shutdown and releases the PCM before checking the ALSA close result.
 
@@ -177,3 +177,11 @@ Use separate `CARGO_TARGET_DIR` values for the two source trees. An intermediate
 | 3840 frames | 10/10 | 32.77–44.77 ms | 36.77 ms | 28.77–40.77 ms |
 
 Both final series used one busy loop on one virtual CPU. Every successful capture reported the expected playback buffer and both channels passed the level checks. The default build also passed two idle trials and the byte-exact tone check. The runner refused a guest without the marker. A 40 ms queue can still take more than 40 ms to go silent because the producer can submit more audio between the first pointer read and application of mute. The result supports further evaluation of that queue. It does not establish a safe physical setting.
+
+## Agent executable in the ARM64 lab
+
+The [voice workflow](../.github/workflows/voice-input.yml) builds a separate agent executable with `announce` and the explicit Rust configuration `opendot_aloop`. Only this combination enables `--output aloop-dl2`. Normal builds, including Cargo builds with all features, reject the option. The lab route requires a loopback listener, encryption, an approved source and no file capture. It checks the kernel marker, QEMU machine, network interfaces and ALSA Loopback identity before use. The PCM name is fixed. An open failure stops startup.
+
+The last [guest case](../tools/player-loop/ci/cases) starts the executable with an ALSA configuration override and checks for refusal with the PCM closed. A second launch uses the normal guest environment. A Rust ESPHome client sets full volume and requests a generated one-second WAV over the encrypted API. The agent fetches the WAV over guest-local HTTP. The test checks the request, playing and idle reports, successful SIGTERM shutdown and the captured 96,000 stereo frames against the existing DL2 digest. The guest checks both ALSA substreams after the process exits.
+
+This covers the executable and virtual PCM. Physical mixer routing, amplifier limits and acoustic output still require separate work. The workflow never opens a physical audio device.

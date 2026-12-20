@@ -1128,6 +1128,41 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "announce")]
+    pub(crate) fn play_clip(
+        addr: SocketAddr,
+        source: SocketAddr,
+        on_playing: impl FnOnce(&mut NoiseClient),
+    ) -> NoiseClient {
+        let mut client = subscribed_player(addr, false);
+
+        let full = level(100, false);
+        let idle = state(key(), full);
+        let playing = super::state(
+            key(),
+            Report {
+                level: full,
+                playing: true,
+            },
+        );
+        client.send(COMMAND_REQUEST as u16, &volume(1.0));
+        assert_eq!(client.expect(STATE_RESPONSE), idle);
+
+        let command = plain(format!("http://{}/announce/x.wav", source).as_bytes()).into_bytes();
+        client.send(COMMAND_REQUEST as u16, &command);
+        let mut reported = client.expect(STATE_RESPONSE);
+        if reported == idle {
+            reported = client.expect(STATE_RESPONSE);
+        }
+        assert_eq!(reported, playing);
+        on_playing(&mut client);
+        while reported == playing {
+            reported = client.expect(STATE_RESPONSE);
+        }
+        assert_eq!(reported, idle);
+        client
+    }
+
+    #[cfg(feature = "announce")]
     pub(crate) fn encrypted_playback(
         sink: crate::announce::Device,
         pcm: &[u8],
@@ -1155,33 +1190,8 @@ pub(crate) mod tests {
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
         let (addr, server) = start_once(config);
-        let mut client = subscribed_player(addr, false);
-
+        let mut client = play_clip(addr, source.addr, on_playing);
         let full = level(100, false);
-        let idle = state(key(), full);
-        let playing = super::state(
-            key(),
-            Report {
-                level: full,
-                playing: true,
-            },
-        );
-        client.send(COMMAND_REQUEST as u16, &volume(1.0));
-        assert_eq!(client.expect(STATE_RESPONSE), idle);
-
-        let command =
-            plain(format!("http://{}/announce/x.wav", source.addr).as_bytes()).into_bytes();
-        client.send(COMMAND_REQUEST as u16, &command);
-        let mut reported = client.expect(STATE_RESPONSE);
-        if reported == idle {
-            reported = client.expect(STATE_RESPONSE);
-        }
-        assert_eq!(reported, playing);
-        on_playing(&mut client);
-        while reported == playing {
-            reported = client.expect(STATE_RESPONSE);
-        }
-        assert_eq!(reported, idle);
         assert_eq!(output.level(), full);
 
         player.close();
