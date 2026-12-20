@@ -78,6 +78,12 @@ If the connection is lost before the run is over, no late message follows on the
 - **Before the command**: the frames counted by `frames sent` in the answer to the command. They are in the socket and cannot be recalled. What the client has not processed yet may lie in the agent's send buffer, on the network or in the client's receive buffer, so a slow client still processes it after the command.
 - **After the command**: no sample. The source is dropped at once, so later samples are not read, let alone sent.
 
+### Checking a cancelled request
+
+Every voice profile exposes the read-only diagnostic text sensor **Voice notice** (`voice_notice`), including builds without simulated peripherals. If the agent cancels a run or loses its client after sending audio, the value changes from `none` to `The last request was cancelled, check its result`. Check the target device before repeating a command. Home Assistant may already have acted on part of the sentence.
+
+The notice survives unmuting, a refused start and a client reconnect. A new subscriber receives the current value. The next accepted request clears it. The agent stores only a flag in memory, so a restart also clears it. A cancellation before the first frame leaves no warning. The default service without voice still exposes only uptime.
+
 ### A client that stops taking audio
 
 The send buffer alone does not bound the first group. aioesphomeapi asks for a 2 MiB receive buffer, which holds a whole 30 s run, so a client whose program hangs looks fine to the socket. While it streams, the agent therefore sends a `PingRequest` at the start and then 0.5 s after the last answered one, and aborts the run if the answer has not been processed within 1 s. Clients answer pings by themselves, in order with the audio, so an answer also says that the frames before the ping were taken. At most about 1.5 s of audio can wait in front of a hanging client; a network that stands still for 1 s ends the run as well.
@@ -223,6 +229,8 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent
 ```
 
 The script starts the official Home Assistant 2026.12.2 image, pinned by digest, and runs `tools/ha-core-check.py` in it. A second argument, `simulated-ul9` or `simulated-ul9:stepped`, runs `tools/ha-core-input-check.py` instead; it needs an agent built with the feature `simulated-voice-input` and is described in [voice-input.md](voice-input.md). `wake` or `wake:stepped` with a model and recordings runs `tools/ha-core-wake-check.py` ([wake-word.md](wake-word.md)). `wake-media` or `wake-media:stepped` with the same arguments runs `tools/ha-core-wake-media-check.py`, which also needs the feature `announce` in the agent. `announcements` and `answers` run `tools/ha-core-announce-check.py` and `tools/ha-core-answer-check.py`, described in [announcements.md](announcements.md). Everything in this document is about the default `synthetic` source. The agent has to be static because the image uses musl. `HA_IMAGE` selects another image. `HA_PULL=never` stops Docker from downloading it.
+
+In the `reconnect` check with stock Core 2026.12.2, a lost stop during mute allowed intent processing to start on partial synthetic speech. Core showed the warning after reconnect and unmute, then showed `none` after the next command. The `loss` check with the experimental Core patch mounted inside the test container showed the same notice even though recognition was cancelled before intent processing. The notice reports what the agent sent and cannot tell whether an action occurred.
 
 The synthetic satellite check uses a temporary internal Docker network. The [UL9 input checks](voice-input.md#with-a-real-home-assistant-core) run with `--network none` and select `lo` in the disposable Home Assistant network configuration. This avoids Zeroconf trying to join multicast on a missing default interface. Both setups check that there is no default route and DNS resolution fails. The container runs with a read-only root file system and no capabilities. Its configuration and two random keys live in a temporary memory filesystem. No port is published on the host. Home Assistant has no human user.
 

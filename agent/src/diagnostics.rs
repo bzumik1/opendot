@@ -17,6 +17,7 @@ const NO_NOTICE: &str = "none";
 const CHECK_THE_RESULT: &str = "The last request was cancelled, check its result";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "simulated-peripherals"), allow(dead_code))]
 pub enum Control {
     Muted,
     #[default]
@@ -45,6 +46,7 @@ pub struct Report {
     pub notice: bool,
 }
 
+#[cfg(feature = "simulated-peripherals")]
 impl Report {
     pub fn problem_name(self) -> &'static str {
         match self.problem {
@@ -65,10 +67,25 @@ struct Inner {
 
 #[derive(Default)]
 pub struct Diagnostics {
+    notice_only: bool,
     inner: Mutex<Inner>,
 }
 
 impl Diagnostics {
+    pub fn notice_only() -> Self {
+        Self {
+            notice_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn publish_notice(&self, notice: bool) {
+        self.publish(Report {
+            notice,
+            ..Report::default()
+        });
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -137,54 +154,67 @@ impl Drop for Link<'_> {
     }
 }
 
-pub fn entities(key: fn(&str) -> u32) -> [(u32, Vec<u8>); 3] {
-    let text = |id, name| {
-        Message::default()
-            .string(1, id)
-            .fixed32(2, key(id))
-            .string(3, name)
-            .uint(7, DIAGNOSTIC)
-            .into_bytes()
-    };
-    let problem = Message::default()
-        .string(1, RING_PROBLEM)
-        .fixed32(2, key(RING_PROBLEM))
-        .string(3, "Ring problem")
-        .string(5, "problem")
-        .uint(9, DIAGNOSTIC)
-        .into_bytes();
-    [
-        (LIST_BINARY_SENSOR, problem),
-        (LIST_TEXT_SENSOR, text(VOICE_CONTROL, "Voice control")),
-        (LIST_TEXT_SENSOR, text(VOICE_NOTICE, "Voice notice")),
-    ]
-}
+type Packet = (u32, Vec<u8>);
 
-pub fn states(key: fn(&str) -> u32, report: Report) -> [(u32, Vec<u8>); 3] {
-    let text = |id, state| {
-        Message::default()
-            .fixed32(1, key(id))
-            .string(2, state)
-            .into_bytes()
-    };
-    let problem = Message::default()
-        .fixed32(1, key(RING_PROBLEM))
-        .bool(2, report.problem == Some(true))
-        .bool(3, report.problem.is_none())
-        .into_bytes();
-    let notice = if report.notice {
-        CHECK_THE_RESULT
-    } else {
-        NO_NOTICE
-    };
-    [
-        (BINARY_SENSOR_STATE, problem),
-        (
-            TEXT_SENSOR_STATE,
-            text(VOICE_CONTROL, report.control.name()),
-        ),
-        (TEXT_SENSOR_STATE, text(VOICE_NOTICE, notice)),
-    ]
+impl Link<'_> {
+    pub fn entities(&self, key: fn(&str) -> u32) -> Vec<Packet> {
+        let text = |id, name| {
+            (
+                LIST_TEXT_SENSOR,
+                Message::default()
+                    .string(1, id)
+                    .fixed32(2, key(id))
+                    .string(3, name)
+                    .uint(7, DIAGNOSTIC)
+                    .into_bytes(),
+            )
+        };
+        let mut packets = Vec::new();
+        if !self.diagnostics.notice_only {
+            let problem = Message::default()
+                .string(1, RING_PROBLEM)
+                .fixed32(2, key(RING_PROBLEM))
+                .string(3, "Ring problem")
+                .string(5, "problem")
+                .uint(9, DIAGNOSTIC)
+                .into_bytes();
+            packets.push((LIST_BINARY_SENSOR, problem));
+            packets.push(text(VOICE_CONTROL, "Voice control"));
+        }
+        packets.push(text(VOICE_NOTICE, "Voice notice"));
+        packets
+    }
+
+    pub fn states(&self, key: fn(&str) -> u32, report: Report) -> Vec<Packet> {
+        let text = |id, state| {
+            (
+                TEXT_SENSOR_STATE,
+                Message::default()
+                    .fixed32(1, key(id))
+                    .string(2, state)
+                    .into_bytes(),
+            )
+        };
+        let mut packets = Vec::new();
+        if !self.diagnostics.notice_only {
+            let problem = Message::default()
+                .fixed32(1, key(RING_PROBLEM))
+                .bool(2, report.problem == Some(true))
+                .bool(3, report.problem.is_none())
+                .into_bytes();
+            packets.push((BINARY_SENSOR_STATE, problem));
+            packets.push(text(VOICE_CONTROL, report.control.name()));
+        }
+        packets.push(text(
+            VOICE_NOTICE,
+            if report.notice {
+                CHECK_THE_RESULT
+            } else {
+                NO_NOTICE
+            },
+        ));
+        packets
+    }
 }
 
 #[cfg(test)]
@@ -197,7 +227,39 @@ mod tests {
     }
 
     #[test]
+    fn notice_only_exposes_one_diagnostic_and_replays_its_current_value() {
+        let diagnostics = Diagnostics::notice_only();
+        let mut link = diagnostics.attach().unwrap();
+        let notice_key = |id: &str| {
+            assert_eq!(id, "voice_notice");
+            42
+        };
+        let entities = link.entities(notice_key);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].0, LIST_TEXT_SENSOR);
+        for notice in [false, true, true, false] {
+            diagnostics.publish_notice(notice);
+            link.subscribe();
+            let (revision, report) = link.pending().unwrap();
+            let expected = if notice { CHECK_THE_RESULT } else { NO_NOTICE };
+            let payload = Message::default()
+                .fixed32(1, 42)
+                .string(2, expected)
+                .into_bytes();
+            assert_eq!(
+                link.states(notice_key, report),
+                [(TEXT_SENSOR_STATE, payload)]
+            );
+            link.reported(revision);
+            diagnostics.publish_notice(notice);
+            assert!(link.pending().is_none());
+        }
+    }
+
+    #[test]
     fn the_ring_problem_is_yes_no_or_unknown() {
+        let diagnostics = Diagnostics::default();
+        let link = diagnostics.attach().unwrap();
         for (problem, expected) in [
             (None, vec![(1, 12), (3, 1)]),
             (Some(false), vec![(1, 12)]),
@@ -207,7 +269,7 @@ mod tests {
                 problem,
                 ..Report::default()
             };
-            let (kind, payload) = &states(key, report)[0];
+            let (kind, payload) = &link.states(key, report)[0];
             let fields: Vec<_> = Fields::new(payload)
                 .map(|field| match field.unwrap() {
                     (field, Value::Fixed32(value)) => (field, u64::from(value)),

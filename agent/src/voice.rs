@@ -370,7 +370,6 @@ struct Inner {
     closings: u64,
     #[cfg(feature = "simulated-peripherals")]
     ring: Option<Ring>,
-    #[cfg(feature = "simulated-peripherals")]
     notice: bool,
     owner: Option<Client>,
     waiting: Option<Waiting>,
@@ -484,10 +483,7 @@ impl Inner {
         self.epoch += 1;
         self.phrase = phrase;
         self.sent = 0;
-        #[cfg(feature = "simulated-peripherals")]
-        {
-            self.notice = false;
-        }
+        self.notice = false;
     }
 
     fn close(&mut self) {
@@ -510,12 +506,8 @@ impl Inner {
         }
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
-    fn leave_notice(&self) {}
-
-    #[cfg(feature = "simulated-peripherals")]
     fn leave_notice(&mut self) {
-        if self.ring.is_some() && self.sent > 0 {
+        if self.sent > 0 {
             self.notice = true;
             eprintln!(
                 "voice: run {} cancelled, Home Assistant may have acted on part of the request; check the result",
@@ -620,9 +612,9 @@ impl Wait {
 
 type Reply = Option<(u32, Vec<u8>)>;
 
-type Observer = Box<dyn Fn() + Send + Sync>;
+type Observer = Box<dyn Fn(bool) + Send + Sync>;
 
-type Seen = (Mute, u64, &'static str, Capture);
+type Seen = (Mute, u64, &'static str, Capture, bool);
 
 struct Locked<'a> {
     inner: MutexGuard<'a, Inner>,
@@ -637,6 +629,7 @@ impl Locked<'_> {
             inner.closings,
             inner.phase.name(),
             inner.capture,
+            inner.notice,
         )
     }
 }
@@ -660,7 +653,7 @@ impl Drop for Locked<'_> {
         if let Some(observer) = self.observer
             && Self::seen(&self.inner) != self.before
         {
-            observer();
+            observer(self.inner.notice);
         }
     }
 }
@@ -701,7 +694,6 @@ impl Voice {
                 closings: 0,
                 #[cfg(feature = "simulated-peripherals")]
                 ring: None,
-                #[cfg(feature = "simulated-peripherals")]
                 notice: false,
                 owner: None,
                 waiting: None,
@@ -881,8 +873,7 @@ impl Voice {
         }
     }
 
-    #[cfg(feature = "simulated-peripherals")]
-    pub fn observe(&self, observer: impl Fn() + Send + Sync + 'static) -> bool {
+    pub fn observe(&self, observer: impl Fn(bool) + Send + Sync + 'static) -> bool {
         self.observer.set(Box::new(observer)).is_ok()
     }
 
@@ -2417,6 +2408,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cancellation_notice_survives_unmute_and_refusal_until_admission() {
+        let (voice, _, mut client) = ready(timing());
+        let diagnostics = Arc::new(crate::diagnostics::Diagnostics::notice_only());
+        let publisher = Arc::clone(&diagnostics);
+        assert!(voice.observe(move |notice| publisher.publish_notice(notice)));
+        cut(&voice, &mut client, |voice| voice.set_mute(Mute::On));
+        let mut link = diagnostics.attach().unwrap();
+        link.subscribe();
+        let (revision, report) = link.pending().unwrap();
+        assert!(report.notice);
+        link.reported(revision);
+        assert_eq!(voice.start(1), Err(Refused::Muted));
+        voice.set_mute(Mute::Off);
+        assert!(link.pending().is_none());
+        voice.start(1).unwrap();
+        assert!(!link.pending().unwrap().1.notice);
+    }
+
+    #[test]
     fn nothing_follows_stop_or_mute() {
         let (voice, _, mut client) = ready(timing());
         for _ in 0..3 {
@@ -2668,6 +2678,7 @@ pub(crate) mod tests {
         expect_silence(&mut client);
         event(&mut client, EVENT_RUN_END);
         wait_phase(&voice, "idle");
+        assert!(!voice.lock().notice);
         full_run(&voice, &mut client, 2);
     }
 
@@ -3685,10 +3696,10 @@ pub(crate) mod tests {
 
         let count = Arc::new(AtomicU64::new(0));
         let seen = Arc::clone(&count);
-        assert!(voice.observe(move || {
+        assert!(voice.observe(move |_| {
             seen.fetch_add(1, Ordering::SeqCst);
         }));
-        assert!(!voice.observe(|| {}));
+        assert!(!voice.observe(|_| {}));
         move || count.swap(0, Ordering::SeqCst)
     }
 

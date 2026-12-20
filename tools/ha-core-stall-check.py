@@ -204,8 +204,10 @@ class Lab:
         check(len(self.calls) == self.count + 1 and not self.agent.since(mark, "requested"),
               f"{label}: no automatic retry")
         await self.agent.command("mute off")
+        await base.notice(self.hass, base.CANCELLED, f"{label}, reconnected and unmuted")
         await base.quiet(self.hass, self.agent, f"{label}, unmuted")
         await self.full_run("new command after a lost stop")
+        await base.notice(self.hass, "none", "new command after a lost stop")
 
     async def lose(self, label, offline):
         call = await self.speak(label)

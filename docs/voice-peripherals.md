@@ -92,7 +92,7 @@ This is the decision of the project's UX specialist of 2026-12-19, implemented *
 - **A cancelled request may have had an effect.** Whenever a run with sent audio is cut short, by a fault, a mute, the stop button or a disconnection, the log says `Home Assistant may have acted on part of the request; check the result`, and the notice below says it until the next run starts.
 - **No remote bypass.** Home Assistant sees the state and has no command that changes it.
 
-The panel adds three read-only diagnostics with `--peripherals`. A configured player also exposes [Output problem](announcements.md#output-health). A permanent output failure leaves the ring result independent and disables the wake indication.
+Every voice profile includes [Voice notice](voice-satellite.md#checking-a-cancelled-request). The panel adds Ring problem and Voice control with `--peripherals`. All three diagnostics are read-only. A configured player also exposes [Output problem](announcements.md#output-health). A permanent output failure leaves the ring result independent and disables the wake indication.
 
 | Entity | Values |
 |---|---|

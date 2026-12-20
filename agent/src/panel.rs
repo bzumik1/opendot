@@ -218,7 +218,7 @@ impl Panel {
         voice.set_switch(voice::Mute::Unknown);
         let (sender, messages) = channel();
         let changed = sender.clone();
-        if !voice.observe(move || {
+        if !voice.observe(move |_| {
             let _ = changed.send(Message::Changed);
         }) {
             return Err("the voice satellite already has an observer".into());

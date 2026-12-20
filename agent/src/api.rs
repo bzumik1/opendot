@@ -1,4 +1,3 @@
-#[cfg(feature = "simulated-peripherals")]
 use crate::diagnostics::{self, Diagnostics};
 #[cfg(feature = "simulated-output")]
 use crate::output::{self, Output};
@@ -151,7 +150,6 @@ pub struct Config {
     pub output: Option<Arc<Output>>,
     #[cfg(feature = "simulated-output")]
     pub player: Option<Arc<dyn output::Playback>>,
-    #[cfg(feature = "simulated-peripherals")]
     pub diagnostics: Option<Arc<Diagnostics>>,
 }
 
@@ -177,7 +175,6 @@ impl Config {
             output: None,
             #[cfg(feature = "simulated-output")]
             player: None,
-            #[cfg(feature = "simulated-peripherals")]
             diagnostics: None,
         }
     }
@@ -328,7 +325,6 @@ struct Connection<'a> {
     voice: Option<voice::Link<'a>>,
     #[cfg(feature = "simulated-output")]
     output: Option<output::Link<'a>>,
-    #[cfg(feature = "simulated-peripherals")]
     diagnostics: Option<diagnostics::Link<'a>>,
     stream: TcpStream,
     outbox: Outbox,
@@ -352,7 +348,6 @@ impl<'a> Connection<'a> {
             voice: None,
             #[cfg(feature = "simulated-output")]
             output: None,
-            #[cfg(feature = "simulated-peripherals")]
             diagnostics: None,
             stream,
             outbox: Outbox::default(),
@@ -400,7 +395,6 @@ impl<'a> Connection<'a> {
         }
         #[cfg(feature = "announce-https")]
         self.keep_time()?;
-        #[cfg(feature = "simulated-peripherals")]
         if let Some(diagnostics) = self.config.diagnostics.as_deref() {
             self.diagnostics = Some(diagnostics.attach()?);
         }
@@ -518,9 +512,7 @@ impl<'a> Connection<'a> {
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
-        #[cfg(feature = "simulated-peripherals")]
-        let voice = voice.chain(self.diagnostics.iter().map(|link| &link.wake));
-        voice
+        voice.chain(self.diagnostics.iter().map(|link| &link.wake))
     }
 
     fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -618,24 +610,17 @@ impl<'a> Connection<'a> {
         Ok(false)
     }
 
-    #[cfg(not(feature = "simulated-peripherals"))]
     fn report_diagnostics(&mut self) -> io::Result<bool> {
-        Ok(false)
-    }
-
-    #[cfg(feature = "simulated-peripherals")]
-    fn report_diagnostics(&mut self) -> io::Result<bool> {
-        let Some((revision, report)) = self
-            .diagnostics
-            .as_ref()
-            .and_then(diagnostics::Link::pending)
-        else {
+        let Some(link) = &self.diagnostics else {
+            return Ok(false);
+        };
+        let Some((revision, report)) = link.pending() else {
             return Ok(false);
         };
         if !self.writable()? {
             return Ok(true);
         }
-        for (kind, state) in diagnostics::states(fnv1_hash, report) {
+        for (kind, state) in link.states(fnv1_hash, report) {
             self.send(kind, &state)?;
         }
         if let Some(link) = &mut self.diagnostics {
@@ -738,9 +723,8 @@ impl<'a> Connection<'a> {
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
                     }
                 }
-                #[cfg(feature = "simulated-peripherals")]
-                if self.diagnostics.is_some() {
-                    for (kind, entity) in diagnostics::entities(fnv1_hash) {
+                if let Some(link) = &self.diagnostics {
+                    for (kind, entity) in link.entities(fnv1_hash) {
                         self.send(kind, &entity)?;
                     }
                 }
@@ -767,7 +751,6 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.output {
                     link.subscribe();
                 }
-                #[cfg(feature = "simulated-peripherals")]
                 if let Some(link) = &mut self.diagnostics {
                     link.subscribe();
                 }

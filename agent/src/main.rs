@@ -12,7 +12,6 @@ mod api;
 mod check;
 #[cfg(feature = "simulated-output")]
 mod console;
-#[cfg(feature = "simulated-peripherals")]
 mod diagnostics;
 #[cfg(feature = "announce")]
 mod dl2;
@@ -592,6 +591,15 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     };
     let (voice, console) = voice.map(|(source, _)| source).unzip();
     let stopping = voice.clone();
+    if let Some(voice) = &voice
+        && config.diagnostics.is_none()
+    {
+        let diagnostics = Arc::new(diagnostics::Diagnostics::notice_only());
+        config.diagnostics = Some(Arc::clone(&diagnostics));
+        if !voice.observe(move |notice| diagnostics.publish_notice(notice)) {
+            return Err("the voice satellite already has an observer".into());
+        }
+    }
     config.voice = voice;
     #[cfg(feature = "simulated-output")]
     {

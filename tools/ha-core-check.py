@@ -44,7 +44,10 @@ FRAMES = 95
 LONG = 900
 STAGES = ["run-start", "stt-start", "stt-end", "intent-start", "intent-end", "tts-start", "tts-end", "run-end"]
 OPTIONAL_STAGES = ("stt-vad-start", "stt-vad-end", "intent-progress")
+NOTICE = "0/text_sensor/Voice notice"
+CANCELLED = "The last request was cancelled, check its result"
 ENTITIES = {
+    NOTICE,
     "0/sensor/Uptime",
     "assist_satellite",
     "pipeline",
@@ -215,6 +218,11 @@ async def add_device(hass, port, key, wrong_key):
     return entry
 
 
+async def notice(hass, expected, label):
+    entity = hass.data["opendot_test_notice"]
+    await until(lambda: hass.states.is_state(entity, expected), f"{label}: Voice notice is {expected}")
+
+
 async def check_entities(hass, entry):
     registry = entity_registry.async_get(hass)
 
@@ -239,6 +247,9 @@ async def check_entities(hass, entry):
         all(hass.states.get(kinds[name]).state == "unavailable" for name in ("wake_word", "wake_word_2")),
         "the wake word selects are unavailable, the agent has no wake word",
     )
+    check(found[kinds[NOTICE]].entity_category == "diagnostic", "Voice notice is a diagnostic")
+    hass.data["opendot_test_notice"] = kinds[NOTICE]
+    await notice(hass, "none", "first subscription")
     uptime = kinds["0/sensor/Uptime"]
     await until(lambda: hass.states.get(uptime).state.replace(".", "").isdigit(), "the uptime sensor has a value")
     return Satellite(hass, kinds["assist_satellite"]), uptime
@@ -343,6 +354,7 @@ async def mute_run(hass, agent, satellite, state):
     await quiet(hass, agent, label)
     check((await agent.command("mute off")).startswith("voice: mute off"), f"{label}: the owner unmutes")
     await quiet(hass, agent, f"after {label} and mute off")
+    await notice(hass, CANCELLED, f"{label} after unmuting")
 
 
 async def second_client(hass, agent, satellite, port, key):
@@ -380,7 +392,7 @@ async def drop_by_home_assistant(hass, agent, satellite, entry):
     line = await agent.wait_for(mark, "voice: run")
     await agent.wait_for(mark, "voice: client gone")
     await until(lambda: call.outcome != "listening", f"{label}: the STT call ends")
-    check(" idle, " in agent.since(mark, "voice: run")[-1], f"{label}: the agent drops the run")
+    check(" idle, " in await agent.command("status"), f"{label}: the agent drops the run")
     check(len(call.audio) < LONG * FRAME_BYTES, f"{label}: the audio is cut ({line.split(', ')[-1]})")
     note_lost_run(hass, call, label)
     check((await agent.command("start")).endswith("no Assist client is subscribed"), f"{label}: a start is refused")
@@ -390,6 +402,7 @@ async def drop_by_home_assistant(hass, agent, satellite, entry):
     await until(lambda: satellite.state == "idle", f"{label}: the satellite is back after enabling")
     await quiet(hass, agent, "entry enabled again")
     check(" idle, " in await agent.command("status"), "entry enabled again: the agent has no run")
+    await notice(hass, CANCELLED, "entry enabled again after a refused start")
 
 
 async def restart_agent(hass, agent, satellite, uptime, make_agent):
@@ -437,6 +450,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await mute_run(hass, agent, satellite, "on")
         await mute_run(hass, agent, satellite, "unknown")
         await full_run(hass, agent, satellite, FRAMES, "run after mute")
+        await notice(hass, "none", "new request after mute")
         await second_client(hass, agent, satellite, port, key)
         await full_run(hass, agent, satellite, FRAMES, "run after the second client")
         await drop_by_home_assistant(hass, agent, satellite, entry)
