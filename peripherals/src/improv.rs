@@ -1,6 +1,8 @@
 mod discovery;
 pub mod gatt;
 #[cfg(target_os = "linux")]
+pub mod lease;
+#[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
 mod listener;

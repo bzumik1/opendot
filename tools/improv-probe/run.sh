@@ -12,7 +12,14 @@ mkdir -p "$root/bin" "$root/lib" "$root/dev" "$root/proc" "$root/sys"
 cp "$work/sysroot/bin/busybox" "$root/bin"
 cp -a "$work/sysroot/lib/"*.so.1 "$root/lib"
 ln -s busybox "$root/bin/sh"
-install -m 755 tools/improv-probe/init "$root/init"
+for name in init default.script udhcpc; do
+    install -m 755 "tools/improv-probe/$name" "$root/$name"
+done
+for name in cat rm mv; do
+    ln -s busybox "$root/bin/$name"
+done
+install -m 755 buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv "$root/lease-hook"
+touch "$root/improv-lab"
 image=${IMPROV_KERNEL:-$work/kernel/arch/arm64/boot/Image}
 test -s "$image"
 log=$root.log
@@ -29,5 +36,5 @@ tr -d '\r' <"$log.raw" >"$log"
 cat "$log"
 [ "$status" = 0 ]
 if grep -E 'IMPROV-FAIL|Kernel panic|BUG:|WARNING:' "$log"; then exit 1; fi
-[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
+[ "$(grep -E '^(IMPROV|reboot:)' "$log")" = 'IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0
 reboot: Power down' ]

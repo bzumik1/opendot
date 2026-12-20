@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+[ -f /improv-lab ] || exit 1
+renew=0
+trap 'renew=1' USR1
+echo "$$" > /run/wifi/udhcpc.pid
+while [ "$renew" = 0 ]; do busybox sleep 0.05; done
+export interface=wlan0 ip
+ip=$(printf '%s.%s.%s.%s' 192 0 2 7)
+/default.script renew
+while [ ! -e /run/deconfig ]; do busybox sleep 0.05; done
+/default.script deconfig

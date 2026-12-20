@@ -784,6 +784,37 @@ check "own down is undone" "$(link) $(ups)" "0x1003 1"
 check "disabled networks are respected" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -cE '^wpa_cli (reassociate|scan)$')" 0
 common_checks
 
+CASE=lock-held-by-another
+to_first_cycle
+exec 8>> "$T/run/recover.lock"
+flock -n 8
+calls_sum=$(cksum < "$T/calls")
+state_sum=$(cksum < "$T/run/recover.state")
+log_sum=$(cksum < "$T/run/recover.log")
+at 915
+check "exit status while locked" "$?" 0
+check "no probes or actions while locked" "$(cksum < "$T/calls")" "$calls_sum"
+check "state unchanged while locked" "$(cksum < "$T/run/recover.state")" "$state_sum"
+check "log unchanged while locked" "$(cksum < "$T/run/recover.log")" "$log_sum"
+flock -u 8
+exec 8>&-
+at 915
+check "the due cycle runs after release" "$(count '^ip link set wlan0 down') $(link) $(ups)" "1 0x1003 1"
+check "the cycle is counted after release" "$(grep -c '^cycles=1$' "$T/run/recover.state")" 1
+common_checks
+
+CASE=lock-held-across-the-cycle
+to_first_cycle
+probe='if flock -n 8 8>> "$T/run/recover.lock"; then echo free; else echo held; fi >> "$T/lock_probe"'
+hook down "$probe; . \"\$T/../link_down\""
+hook up "$probe; . \"\$T/../link_up\""
+at 915
+check "lock held during link down and up" "$(cat "$T/lock_probe")" "held
+held"
+check "cycle completed" "$(link) $(ups)" "0x1003 1"
+check "lock released after the step" "$(if flock -n 8 8>> "$T/run/recover.lock"; then echo free; else echo held; fi)" free
+common_checks
+
 CASE=heartbeat
 setup
 mkdir -p "$T/beatbin"
@@ -811,7 +842,7 @@ $loop 930"
 check "no beat before a step is complete" "$(uniq "$T/during")" "none
 $loop 900
 $loop 915"
-check "the beat appears whole" "$(ls "$T/run" | grep -c 'recover.beat.new')" 0
+check "the beat appears whole" "$(if [ -e "$T/run/recover.beat.new" ]; then echo partial; else echo whole; fi)" whole
 rm "$T/run/recover.beat"
 at 1000
 check "a single step makes no beat" "$([ -e "$T/run/recover.beat" ] && echo beat)" ""

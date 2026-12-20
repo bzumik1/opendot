@@ -113,6 +113,8 @@ The last check means a change made at run time (`set_network`, `disable_network`
 
 **Watchdog and trials.** Unchanged. The watchdog's checks stay true during every action except a `wpa_supplicant` restart (at most about 20 s, above). A trial boot still needs the remote confirmation; recovery can only make that confirmation possible, never create it.
 
+**Provisioning.** Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. The lock does not serialize S41wifi or manual changes.
+
 **Hold.** `touch /run/wifi/recover-hold` turns every action into a logged `hold: would …`. The hold does not spend the restart budget. It is on tmpfs, so a reboot clears it.
 
 **Logs.** Class changes (with `wpa_state` and the scan count) and actions go to the kernel log (`wifi-recover: …`) and `/run/wifi/recover.log`, with the uptime. They carry no SSID, BSSID, MAC or IP address. `opendot-wifi-recover diag` prints a redacted, read-only snapshot. It covers:

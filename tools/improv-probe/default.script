@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+[ -f /improv-lab ] || exit 1
+/lease-hook "$1"
+exit 0

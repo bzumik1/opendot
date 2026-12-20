@@ -30,6 +30,51 @@ fn descriptors() -> usize {
         .count()
 }
 
+fn wait_for(path: &str) {
+    for _ in 0..100 {
+        if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("missing guest signal");
+}
+
+fn lease() {
+    use opendot_peripherals::improv::lease::Lease;
+    use std::{net::Ipv4Addr, process::Command};
+    fs::create_dir_all("/run/wifi").unwrap();
+    let mut child = Command::new("/udhcpc").spawn().unwrap();
+    wait_for("/run/wifi/udhcpc.pid");
+    let mut guard = Lease::acquire().unwrap();
+    assert!(Lease::acquire().is_err());
+    let ip = Ipv4Addr::new(192, 0, 2, 7);
+    let status = format!("id=4\nwpa_state=COMPLETED\nip_address={ip}\n");
+    assert!(guard.renew(3, &status).is_err());
+    guard.renew(4, &status).unwrap();
+    let path = "/run/wifi/improv-wait/lease";
+    for _ in 0..100 {
+        assert!(!guard.ready(&status).unwrap());
+        if std::path::Path::new(path).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait_for(path);
+    let record = fs::read_to_string(path).unwrap();
+    let values: Vec<_> = record.split_whitespace().collect();
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0], child.id().to_string());
+    assert!(values[1].parse::<u64>().unwrap() > 0);
+    assert_eq!(values[2], ip.to_string());
+    assert!(!guard.ready(&status).unwrap());
+    fs::write("/run/deconfig", []).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!std::path::Path::new(path).exists());
+    drop(guard);
+    assert!(!std::path::Path::new("/run/wifi/improv-wait").exists());
+}
+
 fn main() {
     assert_eq!(
         fs::read("/proc/device-tree/compatible").unwrap(),
@@ -48,6 +93,8 @@ fn main() {
             .is_none()
     );
     let base = descriptors();
+    lease();
+    assert_eq!(descriptors(), base);
     assert!(controllers().unwrap().is_empty());
     let mut missing = Session::default();
     missing.input(at(0), Event::Button(Button::Action, Action::Press));
@@ -110,6 +157,6 @@ fn main() {
     }
     assert_eq!(session.poll(at(930)), None);
     println!(
-        "IMPROV-PASS controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0"
+        "IMPROV-PASS dhcp=renew,deconfig controllers=0 absent=refused listeners=3 expired=1 lost=1 closed=1 leaked=0"
     );
 }

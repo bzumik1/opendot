@@ -40,7 +40,7 @@ Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [sessi
 ## Planned provisioning attempt
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
-2. Hold the Wi-Fi recovery service for the attempt, so it does not reassociate or restart `wpa_supplicant` underneath it (see the [recovery hold](wifi-recovery.md)).
+2. Acquire the [recovery lock](wifi-recovery.md) before changing any network. Keep it through persistence or restoration.
 3. Through `wpa_cli` on `/run/wpa_supplicant`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
 4. On failure: `remove_network` the new entry, `enable_network all` and `reassociate`, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
 5. On success: write the new network block into OpenDot's persistent Wi-Fi settings (write `.new`, `fsync`, rename, keep the old file as `.prev`), release the hold, state `PROVISIONED` (0x04), and answer the RPC with an empty URL list (or a URL to a status page once there is one). The agent needs no restart: it listens on the wildcard address and its mDNS follows the new address (when it has a key).
@@ -65,7 +65,7 @@ From the `improv_ble` integration (Home Assistant core, checked in the local che
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1 and writes nothing to flash (`docs/buildroot.md`), so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
 - **Buttons.** The [bench](peripherals.md) reports Action as code 138. The input owner still needs to arbitrate between voice and provisioning so a long press cannot also start Assist.
 - **Bluetooth.** The Rust library now drives Linux management and ATT sockets. An installed service still has to own the controller and drive the event loop. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
-- **Coordination with Wi-Fi recovery.** The recovery service already honours `/run/wifi/recover-hold`. The provisioning service still needs to coordinate with any operation already in progress and release the hold on failure.
+- **Network worker.** The lock and DHCP observer are available. The worker must select a temporary network, check its status, persist it on success and restore the old selection on failure.
 - **Key pairing without SSH.** A later step could let the device accept a key only inside the same kind of window (button, time limit, once); today the key comes only from the key file, and the agent ignores `NoiseEncryptionSetKeyRequest`.
 
 ## ATT transport core
@@ -95,3 +95,11 @@ Use a dedicated controller with no competing Bluetooth manager. Linux MGMT offer
 Each advertisement requests at most 60 seconds to avoid the [Linux 6.12.120 extended advertising duration overflow](upstream.md). With more time left the guard renews after 45 seconds. Changes of authorization state update the payload against the original deadline. The timeout is rounded down to whole seconds and a remaining fraction under one second cannot generate an unlimited request. The session stops accepting work at its absolute deadline. Actual over-the-air shutdown timing depends on the controller and the event loop.
 
 The ARM64 guest reads the controller list through the real Linux management socket, checks it is empty and verifies that opening a window with a missing controller fails and leaves no open descriptors. Tests with a simulated controller cover settings restoration, conflicts, lost replies and timed renewal. They do not prove that the MT7663 accepts an advertisement.
+
+## DHCP evidence
+
+The [lease guard](../peripherals/src/improv/lease.rs) holds the same nonblocking file lock as the recovery supervisor. Acquire it before changing the network. A manual hold or unfinished link restoration prevents acquisition. The guard opens a pidfd for the existing `udhcpc` and checks its name and PID file. The [Buildroot hook](../buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv) records events only while the private trial directory exists in RAM. Each `bound` or `renew` records the DHCP client PID, the start tick of its default script and the assigned IPv4 address. Other events on wlan0 clear that evidence.
+
+Call `renew` once with the temporary network ID and a fresh supplicant status. Keep polling `ready` with new statuses. On the first later centisecond it sends SIGUSR1 through the pidfd. The delay keeps a fast reply distinguishable from an earlier script started in the same tick. This uses the Linux ARM64 proc clock of 100 ticks per second. A positive result requires a script started after the association check, the same running client, the selected network in COMPLETED state, the matching address and an up default gateway route on wlan0. This does not establish that the gateway answers or that Home Assistant is reachable.
+
+The isolated ARM64 guest signals a stand-in DHCP client and executes the real hook via a stand-in default script. It checks PID ownership, address, deconfiguration and refusal without a route. Unit tests cover matching and stale receipts with synthetic routes. No network is configured in these tests.

@@ -75,7 +75,7 @@ bounded() {
 		echo $! > "$base.pid"
 		wait $!
 		result=$?
-		[ -e "$base.pid" ] && echo "$result" > "$base.rc") > /dev/null 2>&1 &
+		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 9>&- > /dev/null 2>&1 &
 	runner=$!
 	started=$(date +%s)
 	while [ ! -s "$base.rc" ]; do
@@ -638,6 +638,11 @@ disassociated_step() {
 }
 
 step() {
+	locked_step 9>> "$RUN/recover.lock"
+}
+
+locked_step() {
+	flock -n 9 || return 0
 	now=$(uptime_now)
 	load_state
 	if [ -z "$watchdog" ]; then

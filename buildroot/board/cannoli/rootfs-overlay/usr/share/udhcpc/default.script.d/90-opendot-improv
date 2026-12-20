@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+[ "${interface:-}" = wlan0 ] || exit 0
+dir=/run/wifi/improv-wait
+[ -d "$dir" ] || exit 0
+cd "$dir" || exit 0
+umask 077
+rm -f lease
+case "${1:-}" in
+bound|renew) ;;
+*) exit 0 ;;
+esac
+case "${ip:-}" in
+''|*[!0-9.]*) exit 0 ;;
+esac
+parent=$(cat "/proc/$PPID/stat") || exit 0
+fields=${parent##*) }
+set -f
+set -- $fields
+[ "$#" -ge 20 ] || exit 0
+[ "$2" = "$(cat ../udhcpc.pid)" ] || exit 0
+printf '%s %s %s\n' "$2" "${20}" "$ip" > "lease.$$"
+mv -f "lease.$$" lease
