@@ -2,10 +2,12 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::fs;
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bootctl::SupervisorSocket;
@@ -13,6 +15,7 @@ use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::identity::RunningSystem;
 use bootctl::mem::{Fault, MemStore};
 use bootctl::slot::Slot;
+use bootctl::store::{IoError, RecordStore};
 use bootctl::supervisor::{Moment, SupervisorCheck, SupervisorLink, SupervisorReport};
 use bootctl::txn::{self, CommitReport, LocalHealth, Proof, Refusal, RepairReport, TxnError};
 use bootctl::uboot::Key;
@@ -91,8 +94,12 @@ impl Link {
         }
     }
 
+    fn centis(&self) -> u64 {
+        u64::try_from(self.board.uptime().as_millis() / 10).unwrap()
+    }
+
     fn next(&self) -> u64 {
-        u64::try_from(self.board.uptime().as_millis() / 10).unwrap() + 500
+        self.centis() + 500
     }
 
     fn sent(&self, request: &str) -> usize {
@@ -370,7 +377,7 @@ fn a_finished_commit_lifts_the_bound_and_then_an_outage_is_an_ordinary_one() {
 }
 
 #[test]
-fn no_write_starts_in_the_last_minute() {
+fn a_commit_needs_an_admitting_check_no_later_than_840_s() {
     for (at, allowed) in [(83_500, true), (83_501, false), (89_000, false)] {
         let mut board = confirmed_board(&format!("reserve-{at}"), &trial_boot());
         board.round(Round::at(at));
@@ -387,6 +394,125 @@ fn no_write_starts_in_the_last_minute() {
             );
             assert_eq!(dev.store.lebs, before);
             assert_eq!(link.sent("committed"), 0);
+        }
+    }
+}
+
+const LAST_ADMITTING_CHECK: u64 = 84_000;
+
+struct Shared(Rc<RefCell<Link>>);
+
+impl txn::CommitLink for Shared {
+    fn check_local(&mut self, running: &RunningSystem) -> Result<(), txn::HealthCheck> {
+        txn::CommitLink::check_local(&mut *self.0.borrow_mut(), running)
+    }
+}
+
+impl SupervisorLink for Shared {
+    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
+        self.0.borrow_mut().now()
+    }
+
+    fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+        self.0.borrow_mut().ask(request)
+    }
+
+    fn answer(&mut self, timeout: Duration) -> Result<String, SupervisorCheck> {
+        self.0.borrow_mut().answer(timeout)
+    }
+}
+
+struct StalledStore<'a> {
+    store: &'a mut MemStore,
+    link: Rc<RefCell<Link>>,
+    stall_before: usize,
+    until: u64,
+    changed_at: Vec<u64>,
+}
+
+impl RecordStore for StalledStore<'_> {
+    fn read(&mut self, lnum: usize) -> Result<Vec<u8>, IoError> {
+        self.store.read(lnum)
+    }
+
+    fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
+        let mut link = self.link.borrow_mut();
+        if self.changed_at.len() == self.stall_before {
+            let from = link.next() / 100;
+            rounds(&mut link.board, from, self.until / 100, Round::at);
+        }
+        self.changed_at.push(link.centis());
+        self.store.change(lnum, data)
+    }
+}
+
+#[test]
+fn a_write_paused_after_the_last_admitting_check_settles_only_up_to_the_900_s_check() {
+    for stall_before in [0, 1] {
+        for (until, settles) in [(89_500, true), (90_000, false)] {
+            let name = format!("paused-{stall_before}-{until}");
+            let mut board = confirmed_board(&name, &trial_boot());
+            board.round(Round::at(LAST_ADMITTING_CHECK - 500));
+            let link = Rc::new(RefCell::new(Link::new(board)));
+            let mut dev = trial_device();
+            let proof = proof(&mut link.borrow_mut());
+            let mut store = StalledStore {
+                store: &mut dev.store,
+                link: Rc::clone(&link),
+                stall_before,
+                until,
+                changed_at: Vec::new(),
+            };
+            let done = txn::commit_trial(
+                &mut store,
+                &running(),
+                &proof,
+                &mut Shared(Rc::clone(&link)),
+                1,
+            )
+            .unwrap();
+            let first = if stall_before == 0 {
+                until
+            } else {
+                LAST_ADMITTING_CHECK
+            };
+            assert_eq!(store.changed_at, [first, until], "{name}");
+
+            let settled = if settles {
+                Ok(())
+            } else {
+                Err(SupervisorCheck::NotSettled)
+            };
+            assert_eq!(
+                (done.record.active, done.settled),
+                (Slot::B, settled),
+                "{name}"
+            );
+            assert_eq!(link.borrow().asked, ["check", "committed"], "{name}");
+            assert_eq!(dev.store.lebs[0], dev.store.lebs[1], "{name}");
+            assert_eq!(dev.newest().unwrap(), done.record, "{name}");
+
+            let mut link = link.borrow_mut();
+            let from = link.next() / 100;
+            rounds(&mut link.board, from, 2000, Round::at);
+            let last = report_of(&link.board, Duration::from_secs(2000));
+            let want_fed = if settles { 200_000 } else { 89_500 };
+            assert_eq!(last_fed(&link.board), want_fed, "{name}");
+            let ended = link.board.log().matches(ENDED).count();
+            assert_eq!(ended, usize::from(!settles), "{name}");
+            assert_eq!(last.expired(), !settles, "{name}");
+            let committed = settles.then_some(Duration::from_secs(900));
+            assert_eq!(last.committed(), committed, "{name}");
+            assert_eq!(reboots(&link.board), 0, "{name}");
+            if !settles {
+                let late = txn::settle_trial(&mut dev.store, &running(), &mut *link).unwrap();
+                assert_eq!(late.settled, Err(SupervisorCheck::NotSettled), "{name}");
+            }
+            assert_eq!(
+                next_boot(&mut dev),
+                (Slot::B, BootReason::Normal, 1),
+                "{name}"
+            );
         }
     }
 }

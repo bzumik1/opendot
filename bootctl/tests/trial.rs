@@ -508,6 +508,39 @@ fn a_confirmation_expires_before_and_after_it_is_accepted() {
     unit.commit(remote, last_moment).unwrap();
 }
 
+fn late_confirmation(name: &str) -> (Unit, RemoteConfirmation, Instant) {
+    let (_, mut unit, mut control, _) = trial(name, Slot::A);
+    let queried = Instant::now();
+    let issued = queried + Duration::from_secs(10);
+    let accepted = issued + CONFIRMATION_TTL - Duration::from_millis(1);
+    let device = unit.id();
+
+    let nonce = control.query(&device, queried).unwrap();
+    let statement = unit.statement(nonce, issued);
+    let Reply::Confirm(c) = control.receive(&device, &statement, issued).unwrap() else {
+        panic!();
+    };
+    let remote = unit.confirmer.accept(&c, accepted).unwrap();
+    (unit, remote, issued)
+}
+
+#[test]
+fn a_confirmation_expires_sixty_seconds_after_the_statement_was_issued() {
+    let (mut unit, remote, issued) = late_confirmation("expires-from-issue");
+    let before = unit.files();
+    assert!(remote.expired(issued + CONFIRMATION_TTL));
+    assert_eq!(
+        refused(unit.commit(remote, issued + CONFIRMATION_TTL)),
+        Refusal::ConfirmationExpired
+    );
+    assert_eq!(unit.files(), before);
+
+    let (mut unit, remote, issued) = late_confirmation("valid-until-issue-ttl");
+    let last_moment = issued + CONFIRMATION_TTL - Duration::from_millis(1);
+    assert!(!remote.expired(last_moment));
+    unit.commit(remote, last_moment).unwrap();
+}
+
 #[test]
 fn nothing_can_be_replayed() {
     let (_, mut unit, mut control, _) = trial("replay", Slot::A);
