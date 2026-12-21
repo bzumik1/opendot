@@ -511,6 +511,16 @@ impl Controller {
         signed: &[u8],
         now: Instant,
     ) -> Result<(Reply, BootId), ControlError> {
+        self.receive_with_seen(device, signed, now)
+            .map(|(reply, seen)| (reply, *seen.running.boot_id()))
+    }
+
+    pub fn receive_with_seen(
+        &mut self,
+        device: &DeviceKey,
+        signed: &[u8],
+        now: Instant,
+    ) -> Result<(Reply, Seen), ControlError> {
         let index = self.ledger.last(device).ok_or(ControlError::NoAttempt)?;
         let statement = self.answer(device, signed, now)?;
         let Attempt { order, outcome, .. } = self.ledger.attempts[index];
@@ -520,7 +530,7 @@ impl Controller {
             Outcome::Failed | Outcome::RetryAllowed => Ok(Reply::Failed),
             Outcome::NotStarted => Err(ControlError::NoAttempt),
         }?;
-        Ok((reply, *statement.running.boot_id()))
+        Ok((reply, Self::seen(&statement)))
     }
 
     fn review_commit(

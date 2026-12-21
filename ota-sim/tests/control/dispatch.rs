@@ -431,3 +431,64 @@ fn a_device_that_stops_answering_statements_cannot_hold_the_abandon_back() {
         s.running.as_deref() == Some("1.0") && s.seen.is_some_and(|s| s.committed)
     });
 }
+
+#[test]
+fn a_proven_new_build_is_reported_and_its_repeat_refused_while_the_closing_observation_is_silent() {
+    let mut b = Bench::new(&["one"]);
+    let wire = Wire::new(&b, "one");
+    b.reroute(&[("one", &wire)]);
+    let reply = wire.hold("confirm", true);
+    let r = id();
+    b.service().install(&r, "one", "1.1").unwrap();
+    reply.wait();
+    assert!(b.landed("one"));
+    let proof = wire.hold("statement", false);
+    let closing = wire.hold("statement", false);
+    reply.pass();
+    proof.wait();
+    proof.pass();
+    closing.wait();
+    b.fault("one", "lose-request statement 100000");
+    closing.pass();
+
+    assert_eq!(b.finish(&r), None);
+    assert_eq!(b.outcomes(), [Outcome::Committed]);
+    assert_eq!(b.record("one").active, Slot::B);
+    let silent = b.wait("one", "a silent device", |s| !s.reachable);
+    let again = b.service().install(&id(), "one", "1.1");
+    b.release("one");
+    let healed = b.wait("one", "the device heard again", |s| {
+        s.reachable && s.note.is_none()
+    });
+
+    assert_eq!(silent.note.as_deref(), Some("device_silent"));
+    assert_eq!(silent.running.as_deref(), Some("1.1"));
+    assert_eq!(silent.seen.map(|s| s.committed), Some(true));
+    assert_eq!(silent.previous.as_deref(), Some("1.0"));
+    assert_eq!(again, Err(Denied::AlreadyRunning));
+    assert_eq!(healed.running.as_deref(), Some("1.1"));
+    assert_eq!(healed.seen.map(|s| s.committed), Some(true));
+    assert_eq!(healed.previous.as_deref(), Some("1.0"));
+}
+
+#[test]
+fn an_open_trial_shows_the_verified_trial_build_not_the_one_before_it() {
+    let mut b = Bench::new(&["one"]);
+    let wire = Wire::new(&b, "one");
+    b.reroute(&[("one", &wire)]);
+    let confirm = wire.hold("confirm", false);
+    let r = id();
+    b.service().install(&r, "one", "1.1").unwrap();
+    confirm.wait();
+    let status = b.status("one");
+    let shown = (
+        status.running.clone(),
+        status.seen.map(|s| (s.committed, s.undecided)),
+        status.trial_open,
+    );
+    confirm.pass();
+
+    assert_eq!(shown, (some("1.1"), Some((false, false)), true));
+    assert_eq!(b.finish(&r), None);
+    b.runs("one", "1.1");
+}

@@ -728,15 +728,22 @@ impl Service {
                 return Ok(None);
             }
         };
-        let reply = self
-            .lock()
+        let mut inner = self.lock();
+        let reply = inner
             .control
-            .receive_with_boot(&device.key, &signed, Instant::now());
+            .receive_with_seen(&device.key, &signed, Instant::now());
         match reply {
-            Ok(reply) => Ok(Some(reply)),
+            Ok((reply, seen)) => {
+                if let Some(live) = inner.live.get_mut(&device.id) {
+                    live.seen = Some(seen);
+                }
+                Ok(Some((reply, *seen.running.boot_id())))
+            }
             Err(e) if storage(&e) => Err(e.into()),
             Err(e) => {
-                self.note(device, Some(format!("statement_refused:{e:?}")));
+                if let Some(live) = inner.live.get_mut(&device.id) {
+                    live.note = Some(format!("statement_refused:{e:?}"));
+                }
                 Ok(None)
             }
         }
