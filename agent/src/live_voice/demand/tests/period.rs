@@ -102,6 +102,31 @@ fn unknown_discards_queued_audio_during_a_supervised_command() {
     run_period(Some(MuteReading::Unknown));
 }
 
+#[derive(Default)]
+struct AfterCut {
+    writable: bool,
+    stops: usize,
+}
+
+impl Outlet for AfterCut {
+    fn writable(&self) -> io::Result<bool> {
+        Ok(self.writable)
+    }
+
+    fn send(&mut self, kind: u32, _: &[u8]) -> io::Result<()> {
+        assert_ne!(kind, AUDIO);
+        assert_ne!(kind, RUN_REQUEST);
+        Ok(())
+    }
+
+    fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+        assert_eq!(kind, RUN_REQUEST);
+        assert!(payload.is_empty());
+        self.stops += 1;
+        Ok(())
+    }
+}
+
 fn run_period(interrupt: Option<MuteReading>) {
     let time = Arc::new(AtomicU64::new(1_000_000_000));
     let clock = Arc::clone(&time);
@@ -175,7 +200,6 @@ fn run_period(interrupt: Option<MuteReading>) {
         }
         assert!(voice.needs_audio());
         assert_eq!(tap.dropped(), 0);
-        wire.0.clear();
         input.level = level;
         assert_eq!(
             control.tick(&voice, &mut input, &mut keys).unwrap_err(),
@@ -185,10 +209,16 @@ fn run_period(interrupt: Option<MuteReading>) {
         assert!(tap.start(320).is_none());
         assert!(tap.dropped() >= 5 * 320);
         assert!(!voice.needs_audio());
+        voice.close();
+        let mut after = AfterCut::default();
+        voice.step(link.id, &mut after).unwrap();
+        assert_eq!(after.stops, 1);
+        assert!(!voice.is_done(link.id));
+        after.writable = true;
         for _ in 0..5 {
-            voice.step(link.id, &mut wire).unwrap();
+            voice.step(link.id, &mut after).unwrap();
         }
-        assert!(!wire.0.contains(&AUDIO));
+        assert_eq!(after.stops, 1);
         assert!(voice.completed().is_err());
         return;
     }
