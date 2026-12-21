@@ -473,6 +473,7 @@ fn session(ctx: &mut Context) -> Ended {
 }
 
 fn capture(mut ctx: Context) {
+    ctx.guard.armed = true;
     ctx.voice.set_mute(Mute::Unknown);
     ctx.voice.set_switch(Mute::Unknown);
     let mut backoff = Backoff::new(ctx.pace);
@@ -519,7 +520,7 @@ impl Satellite {
             voice: Arc::clone(&voice),
             exit,
             sink: Arc::clone(&sink),
-            armed: true,
+            armed: false,
         };
         Self {
             voice: Arc::clone(&voice),
@@ -555,4 +556,41 @@ pub(crate) struct Built {
 pub(crate) fn detector(path: Option<&std::path::Path>) -> Result<Option<Detector>, String> {
     path.map(|path| Detector::load(&tap_voice::read(path, wake_word::MAX_MODEL)?))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Never;
+
+    impl Microphone for Never {
+        fn open(&mut self) -> Result<Opened, String> {
+            Err("never".into())
+        }
+    }
+
+    #[test]
+    fn a_satellite_that_was_never_launched_neither_exits_nor_reports() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::clone(&calls);
+        let lines = Arc::clone(&calls);
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let satellite = Satellite::new(
+            Box::new(Never),
+            None,
+            &slot,
+            Voice::synthetic(),
+            Pace::default(),
+            Arc::new(move |_| {
+                exits.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(move |_| {
+                lines.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        drop(satellite);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }
