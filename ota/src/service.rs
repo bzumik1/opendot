@@ -12,6 +12,7 @@ use bootctl::identity::{BootId, BuildIdentity};
 
 use crate::approved::{Approved, carried};
 use crate::boot_ssh::Endpoint;
+use crate::derived::{Trials, rollback_target};
 use crate::files::is_request;
 use crate::install_stream::Prepared;
 use crate::journal::{Done, Entries, Job, Journal, Op};
@@ -432,12 +433,8 @@ impl Service {
         if inner.journal.entries().job(&device.id).is_some() {
             return Err(Denied::Busy);
         }
-        let version = inner
-            .journal
-            .entries()
-            .previous
-            .get(&device.id)
-            .cloned()
+        let version = self
+            .offered_rollback(&inner, device)
             .ok_or(Denied::NothingToRollBackTo)?;
         self.accept(inner, device, request, Op::Rollback, &version)
     }
@@ -516,6 +513,25 @@ impl Service {
         Some(Progress::Finished(done.error.clone()))
     }
 
+    fn offered_rollback(&self, inner: &Inner, device: &Device) -> Option<String> {
+        let running = inner.live[&device.id].seen.map(|s| *s.running.build());
+        rollback_target(
+            inner
+                .journal
+                .entries()
+                .previous
+                .get(&device.id)
+                .map(String::as_str),
+            running.as_ref(),
+            |version| {
+                self.registry
+                    .build(device, version)
+                    .map(|b| b.package.identity)
+            },
+        )
+        .map(str::to_owned)
+    }
+
     pub fn status(&self) -> Vec<DeviceStatus> {
         let inner = self.lock();
         let entries = inner.journal.entries();
@@ -529,7 +545,9 @@ impl Service {
                     .iter()
                     .rfind(|x| x.device == d.id && x.op.is_update())
                     .cloned();
-                let latest = attempts(&inner.control, d).last();
+                let trials = Trials::tally(attempts(&inner.control, d));
+                let latest = trials.latest;
+                let job = entries.job(&d.id);
                 let outcome = latest.map(|a| a.outcome);
                 let running = live
                     .seen
@@ -551,13 +569,12 @@ impl Service {
                         })
                         .cloned()
                         .collect(),
-                    previous: entries.previous.get(&d.id).cloned(),
-                    job: entries.job(&d.id).cloned(),
+                    previous: self.offered_rollback(&inner, d),
+                    job: job.cloned(),
                     trial_open: outcome == Some(Outcome::Started),
                     last_trial_refusal: latest.and_then(|a| a.reported_refusal),
                     note: live.note.clone(),
-                    reverted: last.as_ref().is_some_and(|l| l.error.is_none())
-                        && outcome == Some(Outcome::Failed),
+                    reverted: trials.reverted(last.as_ref(), job),
                     last,
                 }
             })

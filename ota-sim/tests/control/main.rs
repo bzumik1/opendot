@@ -2,6 +2,7 @@ mod health;
 mod history;
 mod settle;
 mod unclear;
+mod view;
 
 use std::env;
 use std::fs;
