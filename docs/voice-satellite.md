@@ -157,6 +157,26 @@ In no case does a run or its audio move to another client. The run of the closed
 - The log holds phases, event names, frame counts and reasons, never audio, recognised or spoken text, URLs, error texts from the client or the key. Nothing is written to disk.
 - There is no audio queue: one 1 KiB frame on the stack and its encoded copies, at most one of them partly written. Connections of a voice-enabled agent ask for a 16 KiB send buffer (Linux doubles the value), so audio does not pile up in the agent; what can pile up at the client is bounded by the pings above.
 
+## Working checklist for the first live command
+
+The first live command is one spoken command started by a tap on the Action button of the UL9 agent. [`serve-ul9 --button-only`](voice-input.md#optional-action-and-improv-worker) starts Assist from the button alone, loads no wake model and never listens for a wake word. As in WallView, a button tap and a local wake are separate starts, so the run request of a tap carries no wake phrase. The design is inspired by WallView at `c6a0301000ea298cf4c3430441282a2397bc5ccb` ([`agent/src/voice/pipeline.rs`](https://github.com/bzumik1/wallview/blob/c6a0301000ea298cf4c3430441282a2397bc5ccb/agent/src/voice/pipeline.rs) and [`session.rs`](https://github.com/bzumik1/wallview/blob/c6a0301000ea298cf4c3430441282a2397bc5ccb/agent/src/voice/session.rs)) and no code is taken from it. Hardware facts come from [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot) and [echo64](https://github.com/b0bs0n/echo64). No item below has run on an Echo.
+
+### Needed for the first command
+
+- [x] `--button-only` replaces MODEL in the `ul9-improv` build and no detector or listener exists. Only the argument handling and the scripted button panel are tested.
+- [ ] Verified mute polarity and timing for the board in use ([mic.md](mic.md)). The evidence is unset, so both boards still stop at `Ul9::open`. A physical mute during a run must end it.
+- [ ] One Action tap on the Echo starts one run, and Home Assistant receives its audio over the encrypted connection.
+- [ ] Home Assistant returns a result for the spoken command, for example a light that changes, from a real speech engine.
+- [ ] The spoken answer plays through a protected output path. `serve-ul9` has no playback and the speaker stays disabled until the separate amplifier review in [audio.md](audio.md) passes.
+
+### Deferred
+
+- Wake tuning with the physical microphone, since [wake-word.md](wake-word.md) used simulated UL9 input only.
+- Echo cancellation for interrupting an answer by voice.
+- Endurance of reconnects over long runs and repeated Home Assistant restarts.
+- Timers and continued conversation.
+- A shared Rust voice API for WallView and OpenDot (#21).
+
 ## Later work
 
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.

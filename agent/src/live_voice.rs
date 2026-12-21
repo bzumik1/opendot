@@ -17,7 +17,7 @@ use micprobe::{
     mute::Closed,
 };
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     net::SocketAddr,
     path::Path,
     sync::{
@@ -33,11 +33,26 @@ use voice_input::{
 };
 use wake_word::{Detector, MAX_MODEL};
 
-pub const USAGE: &str =
-    "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
+macro_rules! usage {
+    ($($button:literal)?) => {
+        concat!(
+            "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
 Encrypted Assist with local wake detection. SKU is tlv320adc5140 or ak5704, MIC is 0, 1 or 2.
 EVENT is /dev/input/eventN and CPLD is /sys/bus/i2c/devices/N-0008.
-Requires verified mute polarity and timing. No stdin controls.";
+Requires verified mute polarity and timing. No stdin controls."
+            $(, "\n", $button)?
+        )
+    };
+}
+
+#[cfg(feature = "ul9-improv")]
+pub const USAGE: &str = usage!(
+    "Pass --button-only in place of MODEL to load no wake model. Only the Action button starts Assist."
+);
+#[cfg(not(feature = "ul9-improv"))]
+pub const USAGE: &str = usage!();
+
+const BUTTON_ONLY: &str = "--button-only";
 
 #[cfg(feature = "ul9-improv")]
 const WORKERS: std::time::Duration = std::time::Duration::from_millis(3500);
@@ -101,6 +116,16 @@ fn index(text: &str) -> bool {
         .is_ok_and(|value| value.to_string() == text)
 }
 
+fn button_only_selected(model: &OsStr) -> Result<bool, String> {
+    if model != BUTTON_ONLY {
+        Ok(false)
+    } else if cfg!(feature = "ul9-improv") {
+        Ok(true)
+    } else {
+        Err(USAGE.into())
+    }
+}
+
 struct Stopped(Mutex<Receiver<bool>>);
 
 impl Closing for Stopped {
@@ -117,6 +142,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let [listen, mac, key, model, sku, microphone, input, cpld] = args else {
         return Err(USAGE.into());
     };
+    let button_only = button_only_selected(model)?;
     let listen: SocketAddr = listen.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
     let identity = Identity::new(None, Mac::parse(mac.to_str().ok_or(USAGE)?).ok_or(USAGE)?)?;
     let sku = match sku.to_str() {
@@ -144,7 +170,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     }
     let mut config = Config::new(identity.clone(), Arc::new(read_uptime));
     config.encryption = Some(Arc::new(NoiseKey::load(Path::new(key), &identity.mac)?));
-    let detector = Detector::load(&tap_voice::read(Path::new(model), MAX_MODEL)?)?;
+    let detector = if button_only {
+        None
+    } else {
+        Some(Detector::load(&tap_voice::read(
+            Path::new(model),
+            MAX_MODEL,
+        )?)?)
+    };
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let (mut capture, tap) = Ul9::open(Path::new(input), Path::new(cpld), sku, microphone)
         .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
@@ -160,7 +193,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     if capture.suspended() {
         voice.set_mute(Mute::On);
     }
-    let mut listener = Listener::new(Arc::clone(&voice), detector, tap);
+    let mut listener = detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap));
     config.enable_voice(Arc::clone(&voice))?;
     let server = Server::bind(listen, config)?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
@@ -175,10 +208,13 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         .name("api".into())
         .spawn(move || server.run())
         .map_err(|e| format!("cannot start encrypted API: {e}"))?;
-    eprintln!(
-        "serving encrypted Assist on {bound}, wake word {:?}",
-        listener.phrase()
-    );
+    match &listener {
+        Some(listener) => eprintln!(
+            "serving encrypted Assist on {bound}, wake word {:?}",
+            listener.phrase()
+        ),
+        None => eprintln!("serving encrypted Assist on {bound}, Action button only"),
+    }
     #[cfg(feature = "ul9-improv")]
     let worker = buttons::spawn(keys, Arc::clone(&voice))
         .and_then(|handle| Worker::joined("button reader", handle));
@@ -197,7 +233,9 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let result = run(&voice, &mut listener, &mut capture);
     #[cfg(feature = "ul9-improv")]
     let deadline = Instant::now() + WORKERS;
-    listener.clear();
+    if let Some(listener) = &mut listener {
+        listener.clear();
+    }
     voice.set_mute(Mute::Unknown);
     #[cfg(feature = "ul9-ring")]
     voice.set_ring(false);
@@ -221,25 +259,27 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     result.and(closed)
 }
 
-fn run(voice: &Voice, listener: &mut Listener, capture: &mut Ul9) -> Result<(), String> {
+fn run(voice: &Voice, listener: &mut Option<Listener>, capture: &mut Ul9) -> Result<(), String> {
     let mut last = State::Closed(Reason::Gate(Closed::NoReading));
     while voice.closing().is_none() {
         let mut bad_clock = false;
         let state = capture
             .period_with(|samples, end_ns| {
-                listener.hear(samples, end_ns, || match Kernel.monotonic_ns() {
-                    Ok(now) if now >= end_ns => now,
-                    _ => {
-                        bad_clock = true;
-                        u64::MAX
-                    }
-                });
+                if let Some(listener) = listener.as_mut() {
+                    listener.hear(samples, end_ns, || match Kernel.monotonic_ns() {
+                        Ok(now) if now >= end_ns => now,
+                        _ => {
+                            bad_clock = true;
+                            u64::MAX
+                        }
+                    });
+                }
             })
             .map_err(|e| format!("UL9 capture failed: {e:?}"))?;
         if bad_clock {
             return Err("invalid wake listener clock".into());
         }
-        tap_voice::update(voice, Some(listener), last, state);
+        tap_voice::update(voice, listener.as_mut(), last, state);
         last = state;
         if capture.suspended() {
             continue;
@@ -360,5 +400,117 @@ mod tests {
             extended.push(extra.into());
             assert_eq!(serve(&extended).unwrap_err(), USAGE);
         }
+    }
+
+    fn arguments(key: &str, model: &str) -> Vec<OsString> {
+        [
+            "127.0.0.1:0",
+            "02:00:00:00:00:01",
+            key,
+            model,
+            "ak5704",
+            "2",
+            "/dev/input/event999999",
+            "/sys/bus/i2c/devices/999999-0008",
+        ]
+        .map(OsString::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn only_the_exact_option_selects_button_only_and_only_in_the_button_build() {
+        for model in [
+            "",
+            "model.tflite",
+            "--button-only ",
+            "--Button-only",
+            "--button-only=1",
+            "button-only",
+        ] {
+            assert_eq!(button_only_selected(OsStr::new(model)), Ok(false));
+        }
+        let exact = button_only_selected(OsStr::new(BUTTON_ONLY));
+        if cfg!(feature = "ul9-improv") {
+            assert_eq!(exact, Ok(true));
+        } else {
+            assert_eq!(exact, Err(USAGE.into()));
+        }
+        assert_eq!(USAGE.contains(BUTTON_ONLY), cfg!(feature = "ul9-improv"));
+        assert!(USAGE.starts_with(
+            "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD\n"
+        ));
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    #[test]
+    fn without_the_button_worker_the_option_is_a_usage_error_before_the_key_is_read() {
+        assert_eq!(serve(&arguments("", BUTTON_ONLY)).unwrap_err(), USAGE);
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    struct KeyFile(std::path::PathBuf);
+
+    #[cfg(feature = "ul9-improv")]
+    impl KeyFile {
+        fn create(name: &str) -> Self {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+            let path = std::env::temp_dir().join(format!("opendot-{name}-{}", std::process::id()));
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "02:00:00:00:00:01 {}", crate::api::tests::KEY).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    impl Drop for KeyFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    #[test]
+    fn button_only_loads_no_model_and_stops_at_the_same_unverified_mute_gate() {
+        let key = KeyFile::create("button-only-gate");
+        let refused = serve(&arguments(key.path(), BUTTON_ONLY)).unwrap_err();
+        assert!(refused.starts_with("UL9 unavailable"), "{refused}");
+        let missing = serve(&arguments(key.path(), "/nonexistent/model.tflite")).unwrap_err();
+        assert!(
+            missing.starts_with("cannot read /nonexistent/model.tflite"),
+            "{missing}"
+        );
+    }
+
+    #[cfg(feature = "ul9-improv")]
+    #[test]
+    fn button_only_keeps_the_fixed_arguments_and_adds_no_controls() {
+        let full = arguments("", BUTTON_ONLY);
+        for n in 0..full.len() {
+            assert_eq!(serve(&full[..n]).unwrap_err(), USAGE);
+        }
+        for extra in [
+            "--voice",
+            "--simulated-speech",
+            "mute off",
+            "start",
+            BUTTON_ONLY,
+        ] {
+            let mut extended = full.clone();
+            extended.push(extra.into());
+            assert_eq!(serve(&extended).unwrap_err(), USAGE);
+        }
+        let mut misplaced = arguments("", "model.tflite");
+        misplaced[4] = BUTTON_ONLY.into();
+        assert_eq!(serve(&misplaced).unwrap_err(), USAGE);
     }
 }
