@@ -33,6 +33,7 @@ struct Period<'a> {
     time: Arc<AtomicU64>,
     stop: Option<Box<dyn FnOnce() + 'a>>,
     parked: bool,
+    level: MuteReading,
 }
 
 impl Capture for Period<'_> {
@@ -57,7 +58,7 @@ impl Capture for Period<'_> {
             |_| {},
             |pipeline, _, _| {
                 pipeline.observe(TimedReading {
-                    reading: MuteReading::Unmuted,
+                    reading: self.level,
                     taken_ns: mono_ns,
                 });
                 if let Some(stop) = stop {
@@ -88,6 +89,20 @@ impl Capture for Period<'_> {
 
 #[test]
 fn delayed_acceptance_and_vad_inside_a_real_tap_period() {
+    run_period(None);
+}
+
+#[test]
+fn mute_discards_queued_audio_during_a_supervised_command() {
+    run_period(Some(MuteReading::Muted));
+}
+
+#[test]
+fn unknown_discards_queued_audio_during_a_supervised_command() {
+    run_period(Some(MuteReading::Unknown));
+}
+
+fn run_period(interrupt: Option<MuteReading>) {
     let time = Arc::new(AtomicU64::new(1_000_000_000));
     let clock = Arc::clone(&time);
     let (core, tap) = input::Core::new(
@@ -111,6 +126,7 @@ fn delayed_acceptance_and_vad_inside_a_real_tap_period() {
         time,
         stop: None,
         parked: false,
+        level: MuteReading::Unmuted,
     };
     let mut keys = VecDeque::new();
     for _ in 0..4 {
@@ -153,6 +169,29 @@ fn delayed_acceptance_and_vad_inside_a_real_tap_period() {
     }
     assert!(wire.0.contains(&AUDIO));
     packet(&peer, b'S');
+    if let Some(level) = interrupt {
+        for _ in 0..5 {
+            control.tick(&voice, &mut input, &mut keys).unwrap();
+        }
+        assert!(voice.needs_audio());
+        assert_eq!(tap.dropped(), 0);
+        wire.0.clear();
+        input.level = level;
+        assert_eq!(
+            control.tick(&voice, &mut input, &mut keys).unwrap_err(),
+            "Action cancelled"
+        );
+        assert!(input.parked && !control.active && !control.finished);
+        assert!(tap.start(320).is_none());
+        assert!(tap.dropped() >= 5 * 320);
+        assert!(!voice.needs_audio());
+        for _ in 0..5 {
+            voice.step(link.id, &mut wire).unwrap();
+        }
+        assert!(!wire.0.contains(&AUDIO));
+        assert!(voice.completed().is_err());
+        return;
+    }
     input.stop = Some(Box::new(|| {
         link.receive(EVENT_RESPONSE, &[8, 12]).unwrap();
     }));
