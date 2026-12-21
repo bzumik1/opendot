@@ -107,7 +107,7 @@ fn require_platform() -> Result<(), UbiError> {
 #[cfg(feature = "cannoli-install")]
 fn require_platform() -> Result<(), UbiError> {
     let machine = fs::read(MACHINE).map_err(|_| UbiError::WrongBoard)?;
-    if machine != target::CANNOLI_COMPATIBLE {
+    if machine != std::hint::black_box(target::CANNOLI_COMPATIBLE) {
         return Err(UbiError::WrongBoard);
     }
     Ok(())

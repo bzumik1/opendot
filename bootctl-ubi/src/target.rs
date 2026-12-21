@@ -232,7 +232,7 @@ fn cannoli_board(
         path: compatible.to_owned(),
         error,
     })?;
-    if board != CANNOLI_COMPATIBLE {
+    if board != std::hint::black_box(CANNOLI_COMPATIBLE) {
         return Err(UbiError::Unclear(compatible.to_owned()));
     }
     let device = ubi.join("ubi0");
