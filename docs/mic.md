@@ -132,6 +132,8 @@ The mute gate comes first, so neither branch ever sees a sample the gate has not
 
 ## Mute
 
+What is still missing before the microphone may open, the shortest check for it and the decision that remains are in [mute-evidence.md](mute-evidence.md).
+
 OpenDot never writes the mute state, and this tool cannot. The gate reacts to readings only, and is built so that any doubt closes it.
 
 ### Two profiles

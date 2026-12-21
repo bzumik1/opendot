@@ -58,7 +58,7 @@ Values that could not be determined are written `none`, or `na` for the 1 ms com
 This is a plan. It is not approved and needs its own review and approval.
 
 1. **Prerequisites.** The Echo lock for the unit (`tools/echo-lock.sh root@ECHO acquire "<agent> · ul9 mute trace"`), a risk review of this session plan, and Jakub present at the unit with a recent backup state. Nothing is flashed and no slot changes.
-2. **Build.** Static ARM64 builds of `ul9-mute-trace` with `-pthread` against the same `libasound.a` as the energy diagnostic, and of `ul9-session` with `-DUL9_MUTE_TRACE`, which runs `./ul9-mute-trace` instead of `./ul9-energy` with a child limit of 60 s instead of 10 s.
+2. **Build.** The [RAM bundle](ul9-ram-bundle.md) builder makes both binaries, with the trace linked against the `libasound.so.2` of the installed image. By hand: static ARM64 builds of `ul9-mute-trace` with `-pthread` against the same `libasound.a` as the energy diagnostic, and of `ul9-session` with `-DUL9_MUTE_TRACE`, which runs `./ul9-mute-trace` instead of `./ul9-energy` with a child limit of 60 s instead of 10 s.
 3. **Place.** Copy both binaries into a private directory under `/run` (RAM), mode 0700, one link each. Nothing goes to flash.
 4. **Check.** `./ul9-session check` must end with `result=check-passed writes=0`.
 5. **Run.** Start the unit unmuted. Start `./ul9-session trial`. When stderr shows `capture running, press Mute now`, the owner presses the Mute button four times about 6 s apart (mute, unmute, mute, unmute) and leaves it unmuted at the end. Nobody speaks, no audio is played and the room stays quiet.
@@ -79,7 +79,7 @@ This is a plan. It is not approved and needs its own review and approval.
 - **`channel ch=4`/`ch=5` with `always_zero=no`.** Contradicts the route state, as in the [energy readings](ul9-energy.md#reading-the-numbers).
 - **`direct_from_delay_ms` and `direct_to_delay_ms`.** The interval in which the debugfs line changed, counted from the key event.
 
-None of these outcomes is a verdict. This page and the program say nothing like "verified", and a report does not activate `VERIFIED`, which stays `Evidence::NONE`.
+None of these outcomes is a verdict. This page and the program say nothing like "verified", and a report does not activate `VERIFIED`, which stays `Evidence::NONE`. [Mute evidence for the satellite](mute-evidence.md) says what a report would and would not settle, and what is left to decide.
 
 ## Limits
 
@@ -105,4 +105,4 @@ $HOST/bin/aarch64-linux-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static -pthrea
 $HOST/bin/aarch64-linux-gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static -DUL9_MUTE_TRACE -o ul9-session tools/ul9-session.c
 ```
 
-The first line is the energy diagnostic's recipe with the threads added. The source asserts alsa-lib 1.2.15 like it.
+The first line is the energy diagnostic's recipe with the threads added. The source asserts alsa-lib 1.2.15 like it. The Buildroot tree of the image has no `libasound.a`, so the [RAM bundle](ul9-ram-bundle.md) links the trace dynamically instead.
