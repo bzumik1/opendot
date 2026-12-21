@@ -47,7 +47,30 @@ Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [sessi
 
 ## What Home Assistant does
 
-From the `improv_ble` integration (Home Assistant core, checked in the local checkout of 2026-12-15): it discovers the device by the Improv service UUID `00467768-6228-2272-4663-277478268000` or the service-data UUID `0x4677`, reads the capabilities (bit 0: identify), asks for authorization when the state is `AUTHORIZATION_REQUIRED`, sends the credentials, and after `PROVISIONED` waits 10 s (`PROVISIONING_TIMEOUT`) for an ESPHome zeroconf discovery whose Bluetooth address matches, to chain into the ESPHome flow. The ESPHome flow computes that address from the Wi-Fi MAC as the last byte + 2 (`wifi_mac_to_bluetooth_mac` in aioesphomeapi, the ESP32 layout). The Echo's Bluetooth address comes from its own IDME field and is very likely not the Wi-Fi address + 2, so the chaining will not happen: Improv ends with "provisioned", and the ESPHome discovery appears on its own once the device has a key and is on the network. This is acceptable and matches the separation above.
+From the `improv_ble` integration (Home Assistant core, checked in the local checkout of 2026-12-15), it discovers the device by the Improv service UUID `00467768-6228-2272-4663-277478268000` or the service-data UUID `0x4677`, reads the capabilities (bit 0 is identify), asks for authorization when the state is `AUTHORIZATION_REQUIRED` and sends the credentials.
+
+The library call that sends the credentials succeeds only when the RPC result of the Wi-Fi settings command arrives. The `PROVISIONED` state notification alone does not complete it. This was read on 21 December 2026 from `py-improv-ble-client` 2.0.1 in the pinned Home Assistant Core 2026.12.2 image.
+
+In the mock run below, the flow waited up to 10 s (`PROVISIONING_TIMEOUT`) for an ESPHome zeroconf discovery whose Bluetooth address matches, but only after the result had arrived. That wait is meant to chain into the ESPHome flow.
+
+The ESPHome flow computes that address from the Wi-Fi MAC as the last byte + 2 (`wifi_mac_to_bluetooth_mac` in aioesphomeapi, the ESP32 layout). The Echo's Bluetooth address comes from its own IDME field and is very likely not the Wi-Fi address + 2, so chaining is not expected. The flow would then end as provisioned after the wait, with the status URL if the result carried one. The ESPHome discovery appears on its own once the device has a key and is on the network. This is acceptable and matches the separation above.
+
+**Mock check of this flow (21 December 2026).** The real `improv_ble` integration and its configuration flow ran in Home Assistant Core 2026.12.2 with `py-improv-ble-client` 2.0.1 from the pinned image. Mocks replaced the BLE transport, which is the connection function and the GATT client, and two Home Assistant Bluetooth helpers, which are the callback registration and the match-history clearing. The flow was started from a synthetic Bluetooth discovery record and the Bluetooth integration itself was not loaded.
+
+The library's 90 s idle disconnect delay ran at 0.5 s and the flow's 10 s chaining wait at 1 s. No radio, Echo or Wi-Fi was involved, so the run says nothing about real timing or about how the Echo behaves. Each case below ran once.
+
+The library restarts its idle timer on connect, on every command and read and on every notification. Each idle disconnect in the first case below therefore came 0.5 s after the last notification of its connection.
+
+- **State without result.** The library waited for the idle timeout, disconnected, reconnected and sent the credentials again. After three connections and three writes the flow ended as `cannot_connect`.
+- **State, then an immediate disconnect by the peer.** Every reconnect sent the credentials again. After three connections and three writes the flow ended as `cannot_connect`.
+- **State and result, then an immediate disconnect by the peer.** The result was enough. There was one connection and one write, and the flow chained into an ESPHome flow that a synthetic zeroconf record started 0.3 s after the credentials.
+- **State, a disconnect by the peer and every reconnect refused.** There were three connection attempts and one write, and the flow ended as `cannot_connect`.
+
+The library sends the credentials again only after a reconnect succeeds, and each further attempt used a new connection. The retry on the same ATT connection in the [Linux regression test](../peripherals/src/improv/linux/tests.rs) below is a device-side test and not what Home Assistant does.
+
+The provisioning steps above persist the network before the final state and result are sent. If the result is lost, Home Assistant can therefore report `cannot_connect` although the Echo already saved the settings. Check whether the Echo joined the network before trying again.
+
+The scripts and saved outputs are private local files and are not part of the repository. The flow script has SHA-256 `e4de3d3ad39c734ecf1a77539baad7886a950a98d8ba485f747545d0ae02acfe`. The library script drove the same synthetic client against the library alone and has SHA-256 `4fedb50c9d026174a11dd44b176955f57af2a047de10089975350e9e341f464e`. The synthetic client has SHA-256 `94579015c7ed30e4a035a13fd5c7361879910738d10c169a07b61d054c2f10c8`.
 
 ## Interfaces for the implementation
 
@@ -178,6 +201,41 @@ A separate first timing harness ended at boot 1 before any data, because the gue
 - No arm is uninstrumented, and the instrumentation, the pauses and the file-based arm may change timing. The event order describes these boots only. Counting starts at the `send_acl` input, so loss earlier in the guest kernel is attributed only by elimination.
 - The shipping radio guard is unchanged. The pauses are diagnostic factors and not a proposed delay, and nothing here concerns a physical controller.
 - The sanitized summaries are private local evidence and are not part of the repository, and no raw logs were kept. The first series has summary SHA-256 `050b61878ff26732b9b4bb940d2d1932bcc8dc1fa18a801c17ba9c289d9ca1fa` under manifest `ec338ecfa5fe3af8854ca66cc7621ea7232bd9725eb92e4346651d1c876bcb2f`. The timing series has summary `b4ffc10eeb434a22cfe139fb9eb465c9d12ebe0c6f696927b7d0423ad1530f43` under manifest `393e1756b222eb9d7816a5a87ad7a2a335cffa8dc99c8cece04dfc19432f3451`. Every listed log and summary matched its manifest when this entry was written.
+
+**Credit and socket-queue diagnostics (21 December 2026), separate from the counts, from the diagnostics above and from the paired runs below.** Two series ran the [two-controller probe](../tools/improv-probe/btvirt/pair.rs) in fresh ARM64 guest boots, 6 boots in the credit series and 8 in the queue series. Both were built on the private patches of the series above and printed counts and times only. Both used a private `btvirt` that can withhold one Number Of Completed Packets event (NCP), the controller message that gives a buffer credit back to the host. In the hold arms a 10 ms timer withheld the NCP of the final state notification. A connection teardown before the timer expired cancelled the hold.
+
+The credit series had three arms with two boots each, run in the order no hold, hold, two credits, two credits, hold, no hold.
+
+- **No hold.** One controller credit and no withheld NCP.
+- **Hold.** One credit and the state NCP withheld.
+- **Two credits.** Two credits and the same hold.
+
+In the credit series both hold boots missed the result. The sender's `send` returned 4 and 6 with `errno` 0. The state notification and the refusal error notification reached the controller input and the write to the peer, but the result never reached the controller input, and the receiver drained one 4-byte PDU. The teardown cancelled the hold in both boots. Both no-hold boots and both two-credit boots passed with the exact pair.
+
+The queue series had four arms with two boots each, in a palindromic order. The sender compared the send buffer size of its ATT socket with the socket's free send space. The difference is the number of bytes still charged to the socket. The first sample was taken right after the second final send returned.
+
+- **One credit, hold, one sample.** The sender took the first sample and closed as before.
+- **One credit, hold, bounded wait.** After the first sample the sender polled every 2 ms for at most 100 ms until nothing was charged, then closed.
+- **One credit, no hold, bounded wait.** The same polling without a withheld NCP.
+- **Two credits, hold, bounded wait.** The same polling with the hold.
+
+The queue series showed the following.
+
+- In all four boots with one credit and the hold, 896 B were still charged to the socket at the first sample.
+- Both one-sample boots missed the result as in the credit series. The receiver drained one 4-byte PDU and the result never reached the controller input.
+- Both bounded-wait boots with one credit and the hold passed. The 10 ms timer fired and released the hold, the controller input counted the result after the release, and the receiver drained the exact pair. In both boots the controller had counted the result before the first poll that read nothing charged. That poll came 11.142 ms and 14.900 ms after the first sample.
+- The no-hold boots and the two-credit boots showed nothing charged at the first sample, and all four passed with the exact pair. In the two-credit boots the socket read nothing charged while the state NCP was still held.
+
+Hypothesis, not observed. With one credit and the state NCP withheld, the result packet may have stayed in the kernel's send queue for the socket until the teardown purged the queue. The guest kernel source (Linux 6.12.120) holds a packet there until a controller credit is free and purges the queue when the connection is deleted. The purge, the credit count and the packet's place in the queue were not observed, and the loss is inferred from the counters by elimination. The second credit and the bounded wait avoided the miss in these boots, which is consistent with the hypothesis and does not prove it.
+
+Read both series with these limits.
+
+- Free send space says only that the socket no longer holds the charge. The kernel drops that charge before it submits the packet to the driver, and a queue purge or a failed submission also leaves it at zero. Zero therefore shows neither a handoff to the driver nor receipt by the controller or the peer. Receipt here is judged from the controller input counters and from what the peer's receiver drained.
+- Six and eight boots are separate series with two boots per arm, so they are not rates, and neither series was rerun.
+- The first sample comes right after the second send returns. The 11.142 ms and 14.900 ms figures therefore run from that sample and not from the send itself, and the 2 ms poll interval limits their resolution.
+- Nothing here shows that the kernel send queue explains the earlier miss, which had no hold.
+- The instrumentation, the hold and the polling may change timing, there is no uninstrumented baseline and the runs are simulated with virtual controllers. The shipping radio guard is unchanged. The hold and the bounded wait are diagnostic factors and not a proposed delay, and no production change was made or is implied.
+- The sanitized boot logs, summaries and manifests are private local files and are not part of the repository. Each boot log holds only the numeric lines that a whitelist filter kept from the console. The credit series has summary SHA-256 `830a4706838d3ed0063e630f98f73d27d39fdb2d1ac2cae84b30e63c91694080` under manifest `5f1ed6964cb090d7028434505b0beba7c9880da2ff00adb4d59ce4261e7afa26`. The queue series has summary `95f2deed321daacaf2e99f917ce17f291ba1d8eb37ca1ae6eb32d3882233af8a` and aggregate `40fb99723641f4b152fd64b5f9709296143b1e5d50ffa51bbaa297ac495f3088` under manifest `2c31865ee74853fed8f01fecdeee5f8dfa8e8f80820fce279b6c3e2553cbb4c4`. Every listed file matched its manifest when this entry was written.
 
 **Paired delivery-hold runs (20 December 2026), separate from the counts and from the diagnostics above.** Thirty pairs of the two-controller probe ran in the ARM64 guest, each run a fresh boot, at `f2e31cb` plus an uncommitted experimental patch to the radio guard. The patch delays closing the connection and powering the controller off by up to 200 ms after the final notifications. One arm kept the configured 200 ms delay and the other set it to zero. Both arms used the same patched receiver, which records every notification until the peer closes and notes whether the closure appeared in the same drain as the second notification or only after it. The arm order alternated by pair.
 
