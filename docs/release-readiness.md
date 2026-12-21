@@ -100,8 +100,8 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 12. Buttons, light sensor and thermal
 
-- **Evidence.** Physical, partial: [two Mute presses](peripherals.md#two-physical-mute-presses), and one temporary read of CPU temperature and both light channels ([bench readings](home-assistant.md#live-readings-on-the-former-usb-bench)).
-- **Missing.** Other buttons and repeat behaviour, mute polarity proved by silent microphones, the cause of the mute light, light readings against a reference meter in several conditions, and thermal behaviour under load ([measurements still needed](peripherals.md#measurements-still-needed)).
+- **Evidence.** Partial physical evidence consists of single Linux taps of Volume Up, Volume Down and Action ([sources](peripherals.md#sources)), [two Mute presses](peripherals.md#two-physical-mute-presses), one attended run in which the top Mute button light followed the raw switch while the cached ring values did not change ([comparison](peripherals.md#comparing-mute-with-the-led-ring)), and one temporary read of CPU temperature and both light channels ([bench readings](home-assistant.md#live-readings-on-the-former-usb-bench)).
+- **Missing.** Deliberate holds of any button and repeats of the volume and Action keys, Volume Up detection and key selection during early boot, mute polarity and microphone cutoff proved by silent microphones, the hardware that drives the top Mute button light, light readings against a reference meter in several conditions, and thermal behaviour under load ([measurements still needed](peripherals.md#measurements-still-needed)).
 
 ### 13. ESPHome native API
 
@@ -115,7 +115,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 15. LEDs, mute, volume and reconnect
 
-- **Evidence.** Simulated: [simulated peripherals and output](voice-peripherals.md). Physical: only the two Mute presses above.
+- **Evidence.** Simulated evidence is in [simulated peripherals and output](voice-peripherals.md). Physical evidence is only the button taps, Mute presses and attended Mute light check under [item 12](#12-buttons-light-sensor-and-thermal). None of them controlled a real LED or tested a reconnect.
 - **Missing.** Everything in [what real wiring still needs](voice-peripherals.md#what-real-wiring-still-needs), and reconnect on the device.
 
 ### 16. 20 consecutive cold boots
