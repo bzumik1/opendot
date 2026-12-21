@@ -169,6 +169,8 @@ The first live command is one spoken command started by a tap on the Action butt
 - [ ] Home Assistant returns a result for the spoken command, for example a light that changes, from a real speech engine.
 - [ ] The spoken answer plays through a protected output path. `serve-ul9` has no playback and the speaker stays disabled until the separate amplifier review in [audio.md](audio.md) passes.
 
+The bench trial of 21 December 2026 ([#1 comment](https://github.com/bzumik1/opendot/issues/1#issuecomment-7911258536)) ticks none of these items. It was a separately approved standalone [four-route diagnostic](ul9-energy.md#session-wrapper), while the live agent uses six routes. It captured about one second with no speech requested and no button pressed, and it shows no speech, no polarity, no timing and no readiness. The [evidence](ul9-energy.md#evidence) has the details.
+
 ### Deferred
 
 - Wake tuning with the physical microphone, since [wake-word.md](wake-word.md) used simulated UL9 input only.
