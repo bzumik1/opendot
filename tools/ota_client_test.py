@@ -13,7 +13,7 @@ INTEGRATION = pathlib.Path(__file__).resolve().parent.parent / "custom_component
 JOB = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 OPERATIONS = {
     "install": ("one", "1.1"),
-    "rollback": ("one",),
+    "rollback": ("one", "1.0"),
     "abandon": ("one", JOB),
     "allow-retry": ("one", "1.1"),
 }

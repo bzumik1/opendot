@@ -12,7 +12,7 @@ from ha_nand_check import FAILURES, GuestFault, connect
 ANSWER = re.compile(rb"ODOTA answer ((?:[0-9a-f]{2})+)")
 ECHO = re.compile(rb"[0-9a-f]+")
 REQUEST = re.compile(
-    rb"status|result [0-9a-f]{32}|install [0-9a-f]{32} [!-~]+ [!-~]+|rollback [0-9a-f]{32} [!-~]+"
+    rb"status|result [0-9a-f]{32}|install [0-9a-f]{32} [!-~]+ [!-~]+|rollback [0-9a-f]{32} [!-~]+ [!-~]+"
 )
 REQUEST_LIMIT = 1024
 READ_SECONDS = 5
@@ -22,7 +22,6 @@ OPERATION_SECONDS = 450
 ANSWER_SECONDS = 120
 FINISH_SECONDS = 120
 INSTALLS = 50
-ROLLBACK = ("rollback", "one")
 
 
 class Relay:
@@ -213,7 +212,7 @@ async def update(home, check, relay):
             steps.append(("rollback", current, {}))
         for service, version, data in steps:
             await operate(home, check, service, **data)
-            operations.append(("install", "one", target) if data else ROLLBACK)
+            operations.append(("install", "one", target) if data else ("rollback", "one", version))
             slot = "b" if slot == "a" else "a"
             seq += 3 if data else 1
             settled(home, check, relay, version, slot, service, operations)

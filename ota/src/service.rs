@@ -13,7 +13,7 @@ use bootctl::identity::{BootId, BuildIdentity};
 use crate::approved::{Approved, carried};
 use crate::boot_ssh::Endpoint;
 use crate::derived::{Trials, rollback_target};
-use crate::files::is_request;
+use crate::files::{is_name, is_request};
 use crate::install_stream::Prepared;
 use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
@@ -52,6 +52,7 @@ pub enum Denied {
     BuildFailed,
     AlreadyRunning,
     NothingToRollBackTo,
+    RollbackTargetChanged,
     NotInTrial,
     NotFailed,
     Stopped,
@@ -69,6 +70,7 @@ impl Denied {
             Denied::BuildFailed => "build_failed",
             Denied::AlreadyRunning => "already_running",
             Denied::NothingToRollBackTo => "nothing_to_roll_back_to",
+            Denied::RollbackTargetChanged => "rollback_target_changed",
             Denied::NotInTrial => "not_in_trial",
             Denied::NotFailed => "not_failed",
             Denied::Stopped => "stopped",
@@ -456,7 +458,23 @@ impl Service {
     }
 
     pub fn rollback(&self, request: &str, device: &str) -> Result<(), Denied> {
-        let (inner, device, repeated) = self.admit(request, Op::Rollback, device, None)?;
+        self.roll_back(request, device, None)
+    }
+
+    pub fn rollback_expecting(
+        &self,
+        request: &str,
+        device: &str,
+        expected: &str,
+    ) -> Result<(), Denied> {
+        if !is_name(expected) {
+            return Err(Denied::Malformed);
+        }
+        self.roll_back(request, device, Some(expected))
+    }
+
+    fn roll_back(&self, request: &str, device: &str, expected: Option<&str>) -> Result<(), Denied> {
+        let (inner, device, repeated) = self.admit(request, Op::Rollback, device, expected)?;
         if repeated {
             return Ok(());
         }
@@ -466,6 +484,9 @@ impl Service {
         let version = self
             .offered_rollback(&inner, device)
             .ok_or(Denied::NothingToRollBackTo)?;
+        if expected.is_some_and(|name| name != version) {
+            return Err(Denied::RollbackTargetChanged);
+        }
         self.accept(inner, device, request, Op::Rollback, &version)
     }
 

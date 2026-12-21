@@ -116,6 +116,9 @@ pub fn answer(service: &Service, line: &str) -> String {
         }
         ["install", request, device, version] => service.install(request, device, version),
         ["rollback", request, device] => service.rollback(request, device),
+        ["rollback", request, device, expected] => {
+            service.rollback_expecting(request, device, expected)
+        }
         ["abandon", request, device, job] => service.abandon(request, device, job),
         ["allow-retry", request, device, version] => service.allow_retry(request, device, version),
         _ => Err(Denied::Malformed),

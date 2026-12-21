@@ -88,6 +88,8 @@
     "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
     "still_open": { "message": "The request is still open. The controller continues with it." },
     "transfer_unknown": { "message": "The transfer of {version} was interrupted or its result was lost. It was not repeated and {version} was not tried. The device keeps its running system. Start the update again if you still want it." },
+    "rollback_guard_unsupported": { "message": "This controller does not support a rollback that names its target, so it refused the request. Nothing was started. Update the controller before rolling back from Home Assistant." },
+    "rollback_target_changed": { "message": "The build that a rollback would start is no longer {version}. Nothing was started. Check the entity and request the rollback again if you still want it." },
     "rollback_not_started": { "message": "Rollback to {version} did not start. The original boot is still running. Check both slots before restarting. If the running files are healthy, you can reinstall the approved version from the controller. If both slots are damaged, use local recovery." },
     "trial_not_started": { "message": "The device refused to start {version} and confirmed it is still on the original boot. Check storage before requesting a rollback. The retained files will be verified again." },
     "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },

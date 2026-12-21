@@ -1,4 +1,5 @@
 mod dispatch;
+mod guard;
 mod health;
 mod history;
 mod settle;
@@ -424,6 +425,10 @@ impl Bench {
             }
         };
         ledger.attempts().iter().map(|a| a.outcome).collect()
+    }
+
+    fn stored(&self) -> [Vec<u8>; 2] {
+        ["journal", "ledger"].map(|name| fs::read(self.dir.join(name)).unwrap())
     }
 }
 

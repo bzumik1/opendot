@@ -30,6 +30,7 @@ REFUSALS = {
     "not_failed",
     "not_in_trial",
     "nothing_to_roll_back_to",
+    "rollback_target_changed",
     "unknown_build",
     "unknown_device",
 }
@@ -44,6 +45,7 @@ FAILURES = {
     "trial_failed",
     "trial_not_started",
     "rollback_not_started",
+    "rollback_guard_unsupported",
 }
 
 
@@ -227,7 +229,10 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             request = await self.coordinator.client.send(operation, self._device, *fields)
         except Refused as err:
             reports.async_answered(self.hass, self._device)
-            raise _failure(err.code, version) from err
+            code = err.code
+            if operation == "rollback" and code == "malformed":
+                code = "rollback_guard_unsupported"
+            raise _failure(code, version) from err
         except OutcomeUnknown as err:
             raise self._unknown(operation, version, err.request) from err
         except Unavailable as err:
@@ -284,7 +289,10 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         await self._run("install", version, version=version)
 
     async def async_rollback(self) -> None:
-        await self._run("rollback", version=self._status["previous"] or "-")
+        self._require_operator()
+        if (expected := self._status["previous"]) is None:
+            raise _failure("busy" if self._status["job"] else "nothing_to_roll_back_to", "-")
+        await self._run("rollback", expected, version=expected)
 
     async def async_allow_retry(self, version: str) -> None:
         self._require_operator()

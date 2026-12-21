@@ -110,7 +110,7 @@ fn drive(service: &Service, op: Op, version: &str) {
         match fields[..] {
             ["status"] | ["result", _] => (),
             ["install", _, "one", v] if op == Op::Install && v == version => (),
-            ["rollback", _, "one"] if op == Op::Rollback => (),
+            ["rollback", _, "one", v] if op == Op::Rollback && v == version => (),
             ["checkpoint", name] if name == op.name() => return,
             _ => panic!("unexpected request"),
         }

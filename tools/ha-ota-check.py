@@ -16,6 +16,7 @@ import tempfile
 import time
 from datetime import timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
 import aiohttp
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1845,6 +1846,153 @@ async def real_rounds(home):
     print(f"note: {time.monotonic() - start:.0f} s; simulated devices over files, not a hardware test of #21", flush=True)
 
 
+class Holding(Proxy):
+    def __init__(self, lab):
+        super().__init__(lab)
+        self.parking = False
+        self.old = False
+        self.lines = []
+        self.parked = []
+        self.arrived = asyncio.Event()
+
+    async def serve(self, reader, writer):
+        line = await reader.readline()
+        if not line.startswith(b"rollback "):
+            await self.pass_on(line, writer)
+            return
+        self.lines.append(line.decode().split())
+        if self.old and len(self.lines[-1]) != 3:
+            writer.write(b'{"ok":false,"error":"malformed"}\n')
+            writer.close()
+        elif self.parking:
+            self.parked.append((line, writer))
+            self.arrived.set()
+        else:
+            await self.pass_on(line, writer)
+
+    async def pass_on(self, line, writer):
+        there, back = await asyncio.open_unix_connection(self.back)
+        back.write(line)
+        answer = await there.readline()
+        back.close()
+        with contextlib.suppress(OSError):
+            writer.write(answer)
+            writer.close()
+
+    async def release(self):
+        self.parking = False
+        parked, self.parked = self.parked, []
+        self.arrived.clear()
+        for line, writer in parked:
+            await self.pass_on(line, writer)
+
+
+async def at_controller(proxy, *fields):
+    reader, writer = await asyncio.open_unix_connection(proxy.back)
+    writer.write(f"{' '.join(fields)}\n".encode())
+    answer = json.loads(await reader.readline())
+    writer.close()
+    return answer
+
+
+async def second_client_installs(proxy, version):
+    request = uuid4().hex
+    answer = await at_controller(proxy, "install", request, "one", version)
+    check(answer["ok"] is True, f"a second client starts {version} directly at the controller")
+    return request
+
+
+async def concluded(proxy, request):
+    return (await at_controller(proxy, "result", request))["state"] not in ("open", "unknown")
+
+
+async def held_rollback(home, proxy):
+    proxy.lines.clear()
+    proxy.parking = True
+    task = asyncio.create_task(home.call("rollback"))
+    async with asyncio.timeout(20):
+        await proxy.arrived.wait()
+    check(not task.done() and len(proxy.lines) == 1, "the rollback request is held at the proxy")
+    return task
+
+
+async def rollback_guard(home):
+    lab = home.lab
+    hass = home.hass
+    async with Holding(lab) as proxy:
+        await home.refused("nothing_to_roll_back_to", "rollback")
+        async_expose_entity(hass, "conversation", ONE, True)
+        await home.refused("exposed_to_assistant", "rollback")
+        async_expose_entity(hass, "conversation", ONE, False)
+        check(not proxy.lines, "a rollback without a target is refused in Home Assistant and never sent")
+
+        await home.call("install", version="1.1")
+        home.runs("1.1")
+        check(home.state().attributes["rollback_version"] == "1.0", "the entity names 1.0 as the rollback target")
+        before = len(await lab.attempts())
+        await home.call("rollback")
+        check(len(proxy.lines) == 1 and proxy.lines[0][2:] == ["one", "1.0"],
+              f"the rollback request names the device and the expected version, got {proxy.lines}")
+        home.runs("1.0")
+        check(len(await lab.attempts()) == before + 1, "a rollback to the named target is one attempt")
+        home.reports("ok")
+
+        await home.call("install", version="1.1")
+        home.runs("1.1")
+        task = await held_rollback(home, proxy)
+        direct = await second_client_installs(proxy, "1.2")
+        await home.until(lambda: concluded(proxy, direct), "the second client's update to 1.2 is finished")
+        before = len(await lab.attempts())
+        await proxy.release()
+        try:
+            await task
+        except HomeAssistantError as err:
+            got = (err.translation_key, err.translation_placeholders["version"])
+        else:
+            got = None
+        check(got == ("rollback_target_changed", "1.0"), f"the operator is told the target changed, got {got}")
+        check(len(proxy.lines) == 1, "the held request was sent once and not repeated")
+        check(len(await lab.attempts()) == before, "the refused rollback started no trial")
+        home.runs("1.2")
+        home.reports("ok")
+        check(home.state().attributes["rollback_version"] == "1.1", "the entity now names 1.1")
+
+        proxy.lines.clear()
+        before = len(await lab.attempts())
+        await home.call("rollback")
+        check(len(proxy.lines) == 1 and proxy.lines[0][2:] == ["one", "1.1"], "a new request names the new target")
+        home.runs("1.1")
+        check(len(await lab.attempts()) == before + 1, "it is one attempt")
+
+        proxy.old = True
+        proxy.lines.clear()
+        before = await lab.attempts()
+        await home.fails("rollback_guard_unsupported", "rollback")
+        check(len(proxy.lines) == 1 and len(proxy.lines[0]) == 4, "an old controller got one request and no unguarded repeat")
+        check(await lab.attempts() == before, "and it started nothing")
+        home.runs("1.1")
+        proxy.old = False
+
+        named = home.state().attributes["rollback_version"]
+        before = len(await lab.attempts())
+        task = await held_rollback(home, proxy)
+        try:
+            await task
+        except HomeAssistantError as err:
+            got = err.translation_key
+        else:
+            got = None
+        check(got == "outcome_unknown", f"a request with no answer is reported as unknown, got {got}")
+        home.reports("outcome_unknown", ("outcome_unknown", f"rollback {named}"))
+        check(len(await lab.attempts()) == before, "the controller has not admitted it yet")
+        await proxy.release()
+        await home.until(lambda: home.issues() == [], "the late admission resolves the report")
+        await home.until(lambda: home.state().attributes["installed_version"] == named
+                         and not home.state().attributes["in_progress"], "the late rollback is carried out")
+        home.runs(named)
+        check(len(await lab.attempts()) == before + 1 and len(proxy.lines) == 1, "it ran once")
+
+
 async def scenario(root, mode):
     guests = {"boot": exercise, "boot-ssh": exercise_ssh, "nand": nand_exercise, "ubi-update": ubi_update_exercise,
               "ubi-ssh": ubi_ssh_exercise, "ubi-ssh-rounds": ubi_ssh_rounds_exercise}
@@ -1882,6 +2030,10 @@ async def scenario(root, mode):
             await home.stop()
             return
         home.runs("1.0", TWO)
+        if mode == "guard":
+            await rollback_guard(home)
+            await home.stop()
+            return
         if mode == "fallback":
             await late_fallback(home)
         if mode == "unclear":
@@ -1951,13 +2103,14 @@ def main():
         run(resumed(*sys.argv[2:]), "note: after the restart")
         return
     mode = sys.argv[1]
-    if mode not in ("boot", "boot-ssh", "nand", "ubi-update", "ubi-ssh", "ubi-ssh-rounds", "checks", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
-        raise SystemExit("mode: boot, boot-ssh, nand, ubi-update, ubi-ssh, ubi-ssh-rounds, checks, fallback, unclear, outages, rounds, all, real or real-rounds")
+    if mode not in ("boot", "boot-ssh", "nand", "ubi-update", "ubi-ssh", "ubi-ssh-rounds", "checks", "guard", "fallback", "unclear", "outages", "rounds", "all", "real", "real-rounds"):
+        raise SystemExit("mode: boot, boot-ssh, nand, ubi-update, ubi-ssh, ubi-ssh-rounds, checks, guard, fallback, unclear, outages, rounds, all, real or real-rounds")
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     check_isolation()
     if mode == "all":
         subprocess.run([sys.executable, __file__, "boot"], check=True)
         subprocess.run([sys.executable, __file__, "fallback"], check=True)
+        subprocess.run([sys.executable, __file__, "guard"], check=True)
     run(in_own_directory(mode), "PASS")
 
 
