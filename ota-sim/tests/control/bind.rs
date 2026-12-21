@@ -21,7 +21,7 @@ fn open(b: &Bench) -> Result<Service, StartError> {
     Service::open(&b.dir, registry, SigningKey::from_bytes(&[7; 32]), settings)
 }
 
-fn refusal(b: &Bench) -> String {
+pub(super) fn refusal(b: &Bench) -> String {
     match open(b) {
         Err(e) => e.0,
         Ok(_) => panic!("the service opened"),
@@ -45,7 +45,7 @@ fn assert_bound(b: &Bench, request: &str, version: &str, build: BuildIdentity) {
     assert!(!job.sent && job.from.is_none());
 }
 
-fn accepted_install(b: &mut Bench, version: &str) -> String {
+pub(super) fn accepted_install(b: &mut Bench, version: &str) -> String {
     b.stop();
     let service = open(b).unwrap();
     let request = id();
@@ -54,7 +54,7 @@ fn accepted_install(b: &mut Bench, version: &str) -> String {
     request
 }
 
-fn accepted_rollback(b: &mut Bench, version: &str) -> String {
+pub(super) fn accepted_rollback(b: &mut Bench, version: &str) -> String {
     b.stop();
     let service = open(b).unwrap();
     let request = id();
@@ -138,11 +138,11 @@ fn rekey(b: &Bench) -> (String, String) {
     (old, new)
 }
 
-fn state(b: &Bench) -> [Vec<u8>; 2] {
+pub(super) fn state(b: &Bench) -> [Vec<u8>; 2] {
     ["journal", "ledger"].map(|f| fs::read(b.dir.join(f)).unwrap())
 }
 
-fn untouched(b: &Bench) -> (Vec<Outcome>, Vec<String>, u32) {
+pub(super) fn untouched(b: &Bench) -> (Vec<Outcome>, Vec<String>, u32) {
     (b.outcomes(), b.trials("one"), b.boots("one"))
 }
 

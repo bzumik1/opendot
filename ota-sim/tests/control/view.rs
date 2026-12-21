@@ -99,7 +99,10 @@ fn a_postcommit_fallback_reports_the_update_as_reverted() {
 #[test]
 fn a_newer_job_that_owns_the_failed_attempt_leaves_the_last_update_unreverted() {
     let mut b = Bench::new(&["one"]);
-    let job = open_job(&b, Op::Install, "1.2", 1);
+    let job = Job {
+        sent: true,
+        ..open_job(&b, Op::Install, "1.2", 1)
+    };
     let service = idle_service(&mut b, &["1.1", "1.2"], |e| {
         e.finish(finished(Op::Install, "1.1", None));
         e.jobs.push(job);

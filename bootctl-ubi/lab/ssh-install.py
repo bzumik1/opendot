@@ -553,16 +553,20 @@ def core(guest, controller, root, private, state, packages, rounds):
             original = journal.read_bytes()
             other = root / "refused.sock"
             named, rebound = restart_journals(original, registry.read_bytes())
-            for altered, expected in ((named, b"another build"), (rebound, reason)):
+            cases = ((named, lab, b"another build"),
+                     (rebound, lab, b"trial ledger does not match"),
+                     (original, [*lab[:-1], "2"], reason),
+                     (original, [*lab[:-2], device, "1"], reason))
+            for altered, settings, expected in cases:
                 try:
                     journal.write_bytes(altered)
-                    result = subprocess.run([controller, "serve", state, other, "--simulation", *lab, *control_args],
+                    result = subprocess.run([controller, "serve", state, other, "--simulation", *settings, *control_args],
                                             capture_output=True, timeout=5, env=environment, cwd=root)
                     check(result.returncode == 1 and expected in result.stderr and not other.exists(),
-                          "restart accepted a different signed version for the recorded trial")
+                          "restart accepted a different signed version or approval for the recorded trial")
                 finally:
                     journal.write_bytes(original)
-            print("ok: restart refused a job inconsistent with its recorded trial", flush=True)
+            print("ok: restart refused a job inconsistent with its recorded trial or approval", flush=True)
 
         def start():
             return subprocess.Popen(

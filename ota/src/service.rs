@@ -253,6 +253,69 @@ fn bound(registry: &Registry, jobs: &[Job]) -> Result<(), StartError> {
     Ok(())
 }
 
+fn mismatch(job: &Job, why: String) -> StartError {
+    StartError(format!(
+        "the trial ledger does not match the open job of {}: {why}. Check the original journal and ledger before restarting",
+        job.device
+    ))
+}
+
+fn recorded(ledger: &Ledger, jobs: &[Job]) -> Result<(), StartError> {
+    for job in jobs {
+        let own: Vec<&Attempt> = ledger
+            .attempts()
+            .iter()
+            .filter(|a| a.order.device == job.key)
+            .collect();
+        let before = job.attempts_before;
+        if own.len() < before {
+            return Err(mismatch(
+                job,
+                format!(
+                    "the job was accepted after {before} attempts of the device and the ledger holds only {}",
+                    own.len()
+                ),
+            ));
+        }
+        if before > 0 && own[before - 1].outcome == Outcome::Started {
+            return Err(mismatch(
+                job,
+                "the attempt before the job is still open".to_owned(),
+            ));
+        }
+        if job.op == Op::Rollback && job.sent {
+            return Err(mismatch(job, "a rollback never sends a build".to_owned()));
+        }
+        match &own[before..] {
+            [] => {}
+            [attempt] => {
+                if attempt.order.build != job.build {
+                    return Err(mismatch(
+                        job,
+                        "its trial is recorded for another build".to_owned(),
+                    ));
+                }
+                if job.op == Op::Install && !job.sent {
+                    return Err(mismatch(
+                        job,
+                        "its trial is recorded although the job never sent a build".to_owned(),
+                    ));
+                }
+            }
+            later => {
+                return Err(mismatch(
+                    job,
+                    format!(
+                        "the ledger holds {} attempts of the device after the job was accepted",
+                        later.len()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Service {
     pub fn open(
         state: &Path,
@@ -265,6 +328,7 @@ impl Service {
         let journal =
             Journal::open(&state.join("journal")).map_err(|e| StartError(e.to_string()))?;
         bound(&registry, &journal.entries().jobs)?;
+        recorded(&ledger, &journal.entries().jobs)?;
         let live = registry
             .devices()
             .iter()

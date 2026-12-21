@@ -55,6 +55,10 @@ The binding freezes nothing else. Other build lines, other devices, the offered 
 
 Only open jobs are bound. The last 64 results of each device (`done`) and the rollback offer (`previous`) keep version names alone. A registry that gives such a name to another build changes what the name means for them, and the controller does not detect that. A new `rollback` aims at whatever build the registry names for the offered version at the time of the request. The device still refuses it when the retained slot holds another build. `EXPECTED` is compared as a name, only at admission, with the name that Core cached. Never give a device name or a version name that was used to another key or another build. Add a new name instead.
 
+**Ledger check.** In the same step the controller compares each open job with the trial ledger of its device, before it starts any worker. The job records `n`, the number of attempts of the device that the ledger held when the job was accepted. The ledger must hold either `n` attempts of that device or `n + 1`. With `n + 1` the extra attempt must be for the target build of the job, and an install must have sent its transfer. The attempt before the job, if there is one, must not be open. A rollback never sends a build, so a journal that says it did is refused. Attempts of other devices are not counted. Any other state stops the start. The controller modifies neither the journal nor the ledger and the message names the device and the reason.
+
+The check finds only some stale or mixed copies of the two files. A stale journal with no open job has nothing to compare and is accepted. A later request for the same device, build and attempt index looks like the recorded job and is also accepted. The controller does not promise to recover from stale state and it repairs nothing. Never mix a journal and a ledger from different snapshots. Restore both from the same moment or leave both as they are.
+
 ## Transfer of a build
 
 **Approved builds.** A `build` line binds one version to the length and SHA-256 of one FIT and of one SquashFS. The controller has these lines in its registry. The device has its own signed list in `approved`, see "A new build for a device that is set up". A build is accepted only when all four values match one line of the device's own list. A FIT may have at most 12,697,600 B and a system at most 131,088,384 B.
@@ -314,7 +318,7 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Device refuses the build or its readback differs | `job_failed` in Home Assistant, `device_refused:WHY` in `last_error`; no trial |
 | Any other answer lost between two parts | The same question is asked again; one trial only |
 | Controller does not answer | `request_not_sent` or `outcome_unknown`, see above |
-| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job, unless its transfer had started (`transfer_unknown`). A waiting call goes on if the controller is back within 30 s |
+| Controller killed or restarted | The entity is unavailable, the journal and ledger resume the same job. A sent install with no attempt in the ledger ends with `transfer_unknown`. A waiting call goes on if the controller is back within 30 s |
 | The registry no longer matches the device, key, target or recorded source of an open job | The controller refuses to start and writes nothing. Restore the original registry to have the job handled as usual |
 | Home Assistant restarted | The job goes on in the controller and is shown again. The waiting call is lost, its result is in `last_error` |
 | Request longer than 15 minutes | The call ends with `still_open`, the job goes on |
