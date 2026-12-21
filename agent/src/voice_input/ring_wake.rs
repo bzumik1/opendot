@@ -90,15 +90,15 @@ fn ul9_timed_ring_wake() {
         + FRAME_SAMPLES * ul9::FACTOR;
     let mut monitor = Monitor::default();
     let mut consumer = Consumer::default();
-    let (raw, first, before_blue) = timed_stream(&source, |read| {
+    let (raw, first, before_blue, blue_ns, periods) = timed_stream(&source, |read| {
         let mut buffer = vec![0; PERIOD * SLOT];
         let mut next = |capture: &mut Capture, buffer: &mut [u8]| {
             let end = read(buffer);
             capture.microphones.lose_frames(PERIOD as u64);
-            capture.deliver(buffer, end)
+            (capture.deliver(buffer, end), end)
         };
         for _ in 0..1100 {
-            if next(&mut capture, &mut buffer) == State::Open {
+            if next(&mut capture, &mut buffer).0 == State::Open {
                 break;
             }
         }
@@ -120,13 +120,15 @@ fn ul9_timed_ring_wake() {
         capture.listener = Some(Listener::new(voice.clone(), detector, capture.tap.clone()));
 
         let mut raw = Vec::new();
+        let mut periods: Vec<Captured> = Vec::with_capacity(source.len() / SLOT / PERIOD + 1);
         for _ in 0..400 {
-            let state = next(&mut capture, &mut buffer);
+            let (state, end) = next(&mut capture, &mut buffer);
             assert_eq!(state, State::Open);
             voice.step(link.id, &mut consumer).unwrap();
             assert!(consumer.samples.is_empty());
             if voice.status().run != 0 {
                 raw.extend_from_slice(&buffer);
+                periods.push(end);
                 break;
             }
             assert!(consumer.requests.is_empty());
@@ -148,9 +150,10 @@ fn ul9_timed_ring_wake() {
         link.receive(RUN_RESPONSE, &[]).unwrap();
 
         for _ in 0..BLUE_DELAY {
-            let state = next(&mut capture, &mut buffer);
+            let (state, end) = next(&mut capture, &mut buffer);
             assert_eq!(state, State::Open);
             raw.extend_from_slice(&buffer);
+            periods.push(end);
             voice.step(link.id, &mut consumer).unwrap();
             assert_eq!(voice.status().phase, "streaming");
             assert!(!voice.is_confirmed());
@@ -159,9 +162,11 @@ fn ul9_timed_ring_wake() {
         let before_blue = first + raw.len() / SLOT;
         assert!(before_blue < ul9::COMMAND_START);
         let mut shown = false;
+        let mut blue_ns = 0;
         monitor.step(&voice, Instant::now(), |request| {
             assert_eq!(request, Request::Show(scene::Voice::Ready));
             shown = true;
+            blue_ns = (capture.clock)();
             true
         });
         assert!(shown && voice.is_confirmed());
@@ -171,12 +176,17 @@ fn ul9_timed_ring_wake() {
             "queued PCM survived blue confirmation"
         );
 
-        thread::sleep(Duration::from_millis(50));
+        let deadline = periods.last().unwrap().mono_ns + 60_000_000;
+        let remaining = deadline.saturating_sub((capture.clock)());
+        if remaining > 0 {
+            thread::sleep(Duration::from_nanos(remaining));
+        }
         while first + raw.len() / SLOT < settled {
             assert!(first + raw.len() / SLOT < source.len() / SLOT);
-            let state = next(&mut capture, &mut buffer);
+            let (state, end) = next(&mut capture, &mut buffer);
             assert_eq!(state, State::Open);
             raw.extend_from_slice(&buffer);
+            periods.push(end);
             monitor.step(&voice, Instant::now(), |request| {
                 assert_eq!(request, Request::Refresh);
                 true
@@ -184,7 +194,7 @@ fn ul9_timed_ring_wake() {
             voice.step(link.id, &mut consumer).unwrap();
             assert_eq!(voice.status().phase, "streaming");
         }
-        (raw, first, before_blue)
+        (raw, first, before_blue, blue_ns, periods)
     });
 
     assert_eq!(capture.tap.dropped(), 0);
@@ -218,4 +228,41 @@ fn ul9_timed_ring_wake() {
     );
     let command = (ul9::COMMAND_START - from) / ul9::FACTOR..(command_end - from) / ul9::FACTOR;
     assert!(peak(&consumer.samples[command]) > 1000);
+
+    let matches = reference
+        .windows(FRAME_SAMPLES)
+        .filter(|&samples| samples == &consumer.samples[..FRAME_SAMPLES])
+        .count();
+    assert_eq!(
+        matches, 1,
+        "the first PCM window matches {matches} reference offsets"
+    );
+    let contributing = offset
+        .checked_add(1)
+        .and_then(|window| window.checked_mul(ul9::FACTOR))
+        .and_then(|end| end.checked_sub(taps))
+        .unwrap_or_else(|| panic!("the first PCM window at {offset} has zero-filled history"));
+    let slowest = i128::from(micprobe::frame::UL9_RATE)
+        * (1_000_000 - i128::from(policy(250).max_rate_error_ppm));
+    assert!(slowest > 0);
+    let earliest = periods
+        .iter()
+        .enumerate()
+        .filter_map(|(index, end)| {
+            let boundary = (index + 1).checked_mul(PERIOD)?;
+            let frames = i128::try_from(boundary.checked_sub(contributing)?).ok()?;
+            if frames == 0 {
+                return None;
+            }
+            let span = (frames * 1_000_000_000_000_000 + slowest - 1) / slowest;
+            Some(i128::from(end.mono_ns) - i128::from(end.uncertainty_ns) - span)
+        })
+        .max()
+        .expect("no period ends after the first contributing raw frame");
+    assert!(
+        earliest >= i128::from(blue_ns),
+        "PCM may predate blue: earliest {earliest} ns, blue {blue_ns} ns, short by {} ns, \
+         contributing raw frame {contributing}, offset {offset}",
+        i128::from(blue_ns) - earliest
+    );
 }
