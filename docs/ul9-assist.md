@@ -1,0 +1,34 @@
+# One Action Assist supervisor
+
+This standalone candidate is for isolated host tests only. There is no approval for device use, installation, recording or deployment. Build `tools/ul9-assist.c` separately. The ordinary `ul9-session check` and `ul9-session trial` paths keep their existing behavior. This patch includes no agent, image or startup changes. An agent without the matching opt-in mode must refuse the command.
+
+Run `ul9-assist LISTEN MAC NAME` with exactly three arguments. LISTEN is a numeric IPv4 endpoint or bracketed IPv6 endpoint with a decimal port from 1 through 65535. MAC has six colon-separated hexadecimal octets, excluding all zero and all ones. NAME contains 1 through 31 bytes of lowercase ASCII letters, digits and internal hyphens, matching `agent/src/api.rs`. The child receives this fixed argument vector.
+
+```
+./opendot-agent-ul9 serve-ul9 LISTEN MAC ./api.key --button-only tlv320adc5140 0 /dev/input/event0 /sys/bus/i2c/devices/3-0008 --action-once-fd3 --name NAME
+```
+
+The same directory ownership, mode and executable checks as ul9-session apply. Trust the private directory, executable and same-user processes. The child gets an empty environment, three standard descriptors on /dev/null and only fd 3 above them. This is a connected blocking AF_UNIX SOCK_SEQPACKET endpoint. The supervisor uses nonblocking operations on its end. Child setup fails closed if closing inherited descriptors fails.
+
+## Agent contract
+
+1. Require the exact opt-in flag and button-only mode together. Validate fd 3 as the connected local packet socket, set close-on-exec and retain it privately until process exit. Never transfer it, fork a worker or fall back to ordinary capture.
+2. Finish startup checks without opening PCM. Require a live authorized subscription, valid device and microphone state, and a fresh qualified Action tap. After checking them together send one ASCII `A` packet. Every protocol message is exactly one byte with no newline, terminator or sender-supplied ancillary data.
+3. Wait at most two seconds for exactly one `R` packet. Treat truncation, unexpected data, channel loss, signal, deadline or authorization loss as failure. Recheck authorization and tap freshness immediately before opening PCM. Never open it on an error.
+4. Send exactly one `S` when ready for speech. Monitor the channel and authorization throughout the run. Stop on loss, close PCM, finish worker shutdown and exit once. Return zero only after one successful run. No retries or second tap.
+
+Linux SCM_CREDENTIALS identifies the direct child PID and distinguishes zero-length packets from EOF. The supervisor relies on the trusted agent for tap and subscription evidence. It cannot prevent a compromised executable from opening PCM independently. No key data or audio crosses this channel.
+
+## Supervisor contract
+
+The supervisor locks the control device and inspects the baseline with quiet kernel monitoring before spawn. The monotonic request budget is 60 seconds from entry including startup. Only a credentialed `A` can start the second full baseline and quiet check. Acceptance starts both a two-second route grant deadline and a 150-second active ceiling. Neither is renewed. The ceiling includes route setup, 24 seconds for qualification, two 10-second response windows, 32 seconds of audio, 60 seconds for the Home Assistant result, shutdown and reap.
+
+Before each of eight enable writes the supervisor checks for disconnects, extra packets, signals and expiry. It reads each control back, inspects the complete enabled state and checks quiet monitoring before sending `R` once. A detected denial prevents the reply and further enables. The agent starts its own timeout when sending `A`, so it may expire first. Polling, clock checks, kernel monitoring, control operations, sending and process exit cannot be made atomic. A change after the last check can race a write, reply or cue. Blocked kernel calls cannot be interrupted by these deadlines.
+
+Success requires exactly one credentialed `S` after the grant. While the child is live the supervisor attempts the fixed `Speak now.` diagnostic on a clear channel. The cue can be dropped under backpressure. A queued `S` followed by EOF at confirmed reap counts without printing a stale cue. Duplicates, wrong order, malformed packets and premature disconnects fail. After `S`, Linux may release descriptors just before exit becomes observable. After EOF the supervisor polls for exit. Once 10 ms have elapsed, a wait that still reports a running child fails the session. If the supervisor resumes after that interval and finds the child already exited successfully, the exit can still count. The original active deadline remains binding through the final output disconnect check. A deliberate close immediately followed by clean exit is indistinguishable from normal exit.
+
+Failures including output disconnect, stop signals and sticky kernel faults lead to TERM for a running child. Assist allows five seconds before KILL to cover the agent's 3.5-second shutdown and four-second alarm. After another three seconds the supervisor reports unconfirmed restoration and keeps polling every 100 ms until reap. A permanent wait error leaves restoration unknown. No rollback occurs without confirmed reap. After reap the supervisor drains kernel events once more in the granted trial phase before rollback, including a final disable event arriving during wait. Every attempted write including a failing one is restored in reverse order and the full baseline is checked. Rollback continues through errors. A supervisor crash or uncatchable kill cannot guarantee restoration.
+
+Success also requires clean exit, the four ordered kernel events during the granted phase, quiet checks outside it and verified restoration. Exit codes are 0 for success, 2 for usage, 10 for startup refusal, 11 for failed sessions and 12 for failed or unconfirmed restoration. Diagnostics retain the shared ul9-session prefix and omit raw records, audio and agent output.
+
+Run `tools/test-ul9-assist.sh` with a private absolute TMPDIR. It uses a fake backend, shortened test deadlines and a synthetic child. CROSS_CC selects an optional static ARM64 compile. With qemu-aarch64-static available the script also runs the credential packet checks under emulation.

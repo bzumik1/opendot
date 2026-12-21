@@ -29,7 +29,11 @@
 #define ADC_NAME "tlv320adc5140"
 #define ADC_DRIVER_LINK "/sys/bus/i2c/devices/3-004c/driver"
 #define ADC_DRIVER "tlv320adcx140-codec"
+#ifdef UL9_ASSIST
+#define CHILD_PATH "./opendot-agent-ul9"
+#else
 #define CHILD_PATH "./ul9-energy"
+#endif
 
 #ifndef CHILD_LIMIT_MS
 #define CHILD_LIMIT_MS 10000
@@ -78,6 +82,11 @@ struct control {
 };
 
 struct session {
+#ifdef UL9_ASSIST
+	char *listen_arg, *mac_arg, *name_arg;
+	long long deadline;
+	int channel;
+#endif
 	const struct backend *be;
 	struct control controls[CONTROLS];
 	int steps[STEPS];
@@ -609,6 +618,10 @@ static int start(struct session *s, int trial)
 	return kmsg_drain(s, UL9_KMSG_QUIET) < 0 || bad ? -1 : 0;
 }
 
+#ifdef UL9_ASSIST
+static int channel_clear(struct session *s);
+#endif
+
 static int enable(struct session *s)
 {
 	long value;
@@ -621,6 +634,10 @@ static int enable(struct session *s)
 			say("stopped by signal %d before enabling %s", s->stopped, c->name);
 			return -1;
 		}
+#ifdef UL9_ASSIST
+		if (!channel_clear(s))
+			return -1;
+#endif
 		s->attempted[s->attempts++] = s->steps[i];
 		bad = put(s, c, c->trial) < 0;
 		if (!bad && (read_control(s, c, &value) < 0 || value != c->trial)) {
@@ -642,9 +659,16 @@ static int ready(struct session *s)
 		return -1;
 	}
 	bad = inspect(s, 1) < 0;
+#ifdef UL9_ASSIST
+	if (!channel_clear(s))
+		bad = 1;
+#endif
 	return kmsg_drain(s, UL9_KMSG_QUIET) < 0 || bad ? -1 : 0;
 }
 
+#ifdef UL9_ASSIST
+static int run_child(struct session *s);
+#else
 static pid_t spawn(void)
 {
 	char *const argv[] = { CHILD_PATH, NULL };
@@ -758,6 +782,8 @@ static int run_child(struct session *s)
 	return -1;
 }
 
+#endif
+
 static int rollback(struct session *s)
 {
 	int errors = 0, i;
@@ -781,7 +807,11 @@ static int run_trial(struct session *s)
 	int failed = 0, restore_errors = 0, unconfirmed;
 	const char *restore;
 
+#ifdef UL9_ASSIST
+	if (run_child(s) < 0)
+#else
 	if (enable(s) < 0 || ready(s) < 0 || run_child(s) < 0)
+#endif
 		failed = 1;
 	if (s->attempts && !s->unknown)
 		restore_errors = rollback(s);
@@ -807,16 +837,30 @@ int ul9_session_main(int argc, char **argv, const struct backend *be)
 	struct session s;
 	int trial, rc;
 
+#ifdef UL9_ASSIST
+	long long deadline = now_ms() + REQUEST_MS;
+	if (argc != 4 || !valid_endpoint(argv[1], argv[2]) || !valid_name(argv[3]))
+		return RC_USAGE;
+#else
 	if (argc != 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "trial"))) {
 		fprintf(stderr, "usage: ul9-session check | trial\n");
 		return RC_USAGE;
 	}
+#endif
 	memset(&s, 0, sizeof s);
 	s.be = be;
 	s.fd = -1;
 	s.sfd = -1;
 	ul9_kmsg_init(&s.km);
+#ifdef UL9_ASSIST
+	s.listen_arg = argv[1];
+	s.mac_arg = argv[2];
+	s.name_arg = argv[3];
+	s.deadline = deadline;
+	trial = 1;
+#else
 	trial = !strcmp(argv[1], "trial");
+#endif
 	signal(SIGPIPE, SIG_IGN);
 	if (start(&s, trial) < 0) {
 		say("result=refused writes=0");
