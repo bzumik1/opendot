@@ -475,6 +475,8 @@ impl<'a> Connection<'a> {
                 && let Some(deadline) = voice.closing()
             {
                 if voice.is_done(id) && self.outbox.is_empty() {
+                    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                    voice.flushed(id);
                     return Ok("the agent stops");
                 }
                 if Instant::now() >= deadline {

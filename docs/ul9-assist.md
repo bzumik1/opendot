@@ -1,6 +1,6 @@
 # One Action Assist supervisor
 
-This standalone candidate is for isolated host tests only. There is no approval for device use, installation, recording or deployment. Build `tools/ul9-assist.c` separately. The ordinary `ul9-session check` and `ul9-session trial` paths keep their existing behavior. This patch includes no agent, image or startup changes. An agent without the matching opt-in mode must refuse the command.
+This standalone candidate is for isolated host tests only. There is no approval for device use, installation, recording or deployment. Build `tools/ul9-assist.c` separately. The ordinary `ul9-session check` and `ul9-session trial` paths keep their existing behavior. The [supervised agent](voice-input.md#supervised-command) requires the dedicated TI button build. The image and startup scripts remain unchanged. An agent without the matching opt-in mode must refuse the command.
 
 Run `ul9-assist LISTEN MAC NAME` with exactly three arguments. LISTEN is a numeric IPv4 endpoint or bracketed IPv6 endpoint with a decimal port from 1 through 65535. MAC has six colon-separated hexadecimal octets, excluding all zero and all ones. NAME contains 1 through 31 bytes of lowercase ASCII letters, digits and internal hyphens, matching `agent/src/api.rs`. The child receives this fixed argument vector.
 
@@ -15,7 +15,7 @@ The same directory ownership, mode and executable checks as ul9-session apply. T
 1. Require the exact opt-in flag and button-only mode together. Validate fd 3 as the connected local packet socket, set close-on-exec and retain it privately until process exit. Never transfer it, fork a worker or fall back to ordinary capture.
 2. Finish startup checks without opening PCM. Require a live authorized subscription, valid device and microphone state, and a fresh qualified Action tap. After checking them together send one ASCII `A` packet. Every protocol message is exactly one byte with no newline, terminator or sender-supplied ancillary data.
 3. Wait at most two seconds for exactly one `R` packet. Treat truncation, unexpected data, channel loss, signal, deadline or authorization loss as failure. Recheck authorization and tap freshness immediately before opening PCM. Never open it on an error.
-4. Send exactly one `S` when ready for speech. Monitor the channel and authorization throughout the run. Stop on loss, close PCM, finish worker shutdown and exit once. Return zero only after one successful run. No retries or second tap.
+4. Send exactly one `S` only when capture is running and Home Assistant has accepted the current request for API audio. Start the tap session only after acceptance. Continue checking capture while awaiting the response. A route grant alone cannot trigger the cue. Monitor the channel and authorization throughout the run. Stop on loss, close PCM, finish worker shutdown and exit once. Return zero only after one successful run. No retries or second tap.
 
 Linux SCM_CREDENTIALS identifies the direct child PID and distinguishes zero-length packets from EOF. The supervisor relies on the trusted agent for tap and subscription evidence. It cannot prevent a compromised executable from opening PCM independently. No key data or audio crosses this channel.
 
@@ -32,3 +32,13 @@ Failures including output disconnect, stop signals and sticky kernel faults lead
 Success also requires clean exit, the four ordered kernel events during the granted phase, quiet checks outside it and verified restoration. Exit codes are 0 for success, 2 for usage, 10 for startup refusal, 11 for failed sessions and 12 for failed or unconfirmed restoration. Diagnostics retain the shared ul9-session prefix and omit raw records, audio and agent output.
 
 Run `tools/test-ul9-assist.sh` with a private absolute TMPDIR. It uses a fake backend, shortened test deadlines and a synthetic child. CROSS_CC selects an optional static ARM64 compile. With qemu-aarch64-static available the script also runs the credential packet checks under emulation.
+
+## Capture timing test
+
+The demand controller test advances a synthetic capture clock by two seconds while the request waits. It uses the real gate, tap queue and session adapter. It checks that no cue or audio precedes acceptance and that fresh audio follows it. The client then ends listening inside a period before the gate releases samples. The test requires PCM retirement and a normal pipeline end. The clock and switch readings are synthetic and provide no hardware evidence.
+
+## Encrypted loopback test
+
+Run `bash tools/ul9-e2e.sh` from the repository in a private Linux user, mount, PID and network namespace with tini as PID 1, nice level 19, only loopback up and a private tmpfs on `/dev/shm`. Use a private overlay for `CARGO_HOME` with the locked dependencies available offline. Set `TMPDIR` to an absolute private directory outside the repository. The test needs Rust, a C compiler and the ALSA development library. It creates a fresh source copy and build directory under `TMPDIR` for each invocation.
+
+The production binary must refuse unverified mute evidence before opening a network socket. A separate test binary uses a scripted panel, synthetic input and an encrypted client. Ten rounds cover completion, disconnect and explicit refusal. Refusal must close the input without a readiness log or supervisor cue and restore the simulated controls after child exit. A final trial omits the kernel events and requires an unconfirmed restore. These checks use no physical devices or live Home Assistant instance.

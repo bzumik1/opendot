@@ -1,4 +1,4 @@
-use crate::Clock;
+use super::Clock;
 use micprobe::{
     decimate::VOICE_TAPS,
     frame::{UL9_RATE, VOICE_RATE},

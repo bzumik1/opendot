@@ -484,3 +484,27 @@ pub(super) fn with_changed_routes(run: impl Fn()) {
         );
     }
 }
+
+#[cfg(opendot_ul9)]
+#[test]
+fn revoked_demand_prevents_open_or_start_after_route_checks() {
+    for stop in 1..=2 {
+        fake::install(TARGETS[0].1, &[]);
+        fake::set_profile(RouteProfile::TiCaptureOnly);
+        let mut calls = 0;
+        let result = Stream::start_guarded(
+            &identity::UL9,
+            |ctl| unsafe { super::routes::verify(ctl, RouteProfile::TiCaptureOnly) },
+            || {
+                calls += 1;
+                calls < stop
+            },
+        );
+        assert!(matches!(result, Err(OpenError::Backend(Fault::State))));
+        let record = finished(&[]);
+        assert_eq!(calls, stop);
+        assert_eq!(count(&record, "snd_pcm_open"), stop - 1);
+        assert_eq!(count(&record, "snd_pcm_close"), stop - 1);
+        assert_eq!(count(&record, "snd_pcm_start"), 0);
+    }
+}

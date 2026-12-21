@@ -92,15 +92,44 @@ impl Buttons {
         self.session.close();
     }
 
+    pub fn poll_action(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<(Decision, Option<Duration>, bool)> {
+        let mut pressed = None;
+        let mut clean = true;
+        let decision = self.read(timeout, |events| {
+            for &(at, event) in events {
+                match event {
+                    Event::Button(Button::Action, Action::Press) => {
+                        pressed = Some(at);
+                    }
+                    Event::Button(Button::Mute, _) | Event::MuteSwitch(_) | Event::Lost => {
+                        clean = false
+                    }
+                    _ => {}
+                }
+            }
+        })?;
+        if decision == Decision::Window {
+            self.cancel_window();
+        }
+        Ok((decision, pressed, clean && self.mute() == Mute::Off))
+    }
+
     pub fn poll(&mut self, timeout: Duration) -> io::Result<Decision> {
-        let result = self.read(timeout);
+        let result = self.read(timeout, |_| {});
         if result.is_err() {
             self.session.close();
         }
         result
     }
 
-    fn read(&mut self, timeout: Duration) -> io::Result<Decision> {
+    fn read(
+        &mut self,
+        timeout: Duration,
+        observe: impl FnOnce(&[(Duration, Event)]),
+    ) -> io::Result<Decision> {
         if self.session.window.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -110,6 +139,7 @@ impl Buttons {
         if time == Duration::MAX {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        observe(&events);
         let assist = self.session.route_batch(time, &events);
         Ok(
             if self.session.poll(time) == Some(State::AuthorizationRequired) {

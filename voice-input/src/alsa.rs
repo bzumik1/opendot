@@ -164,11 +164,23 @@ impl Stream {
         Self::start_checked(target, |_| Ok(()))
     }
 
+    #[cfg(any(test, opendot_aloop))]
     fn start_checked(
         target: &identity::Target,
         verify: impl Fn(*mut c_void) -> Result<(), OpenError>,
     ) -> Result<Self, OpenError> {
+        Self::start_guarded(target, verify, || true)
+    }
+
+    fn start_guarded(
+        target: &identity::Target,
+        verify: impl Fn(*mut c_void) -> Result<(), OpenError>,
+        mut current: impl FnMut() -> bool,
+    ) -> Result<Self, OpenError> {
         target.check_control(&verify)?;
+        if !current() {
+            return Err(Fault::State.into());
+        }
         let mut handle = ptr::null_mut();
         check(unsafe {
             snd_pcm_open(
@@ -198,6 +210,9 @@ impl Stream {
             PERIOD,
             BUFFER,
         )?;
+        if !current() {
+            return Err(Fault::State.into());
+        }
         check(unsafe { snd_pcm_start(handle) })?;
         Ok(Self { reader, pcm })
     }

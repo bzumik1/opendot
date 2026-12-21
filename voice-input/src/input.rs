@@ -1,4 +1,4 @@
-use crate::{
+use super::{
     Clock, Tap,
     tap::{Pushed, Rearm, Shared},
 };

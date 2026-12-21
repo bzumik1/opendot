@@ -1,5 +1,9 @@
 #[cfg(feature = "ul9-button")]
 mod buttons;
+#[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+mod demand;
+#[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+use demand::Channel;
 #[cfg(feature = "ul9-ring")]
 mod ring;
 
@@ -54,6 +58,7 @@ pub const USAGE: &str = usage!(
 pub const USAGE: &str = usage!(
     "Pass --button-only in place of MODEL to load no wake model. Only the Action button starts Assist."
     "A long Action press is cancelled in this build and opens no Improv window."
+    "Dedicated button-only capture requires tlv320adc5140. Supervisor suffix --action-once-fd3 --name NAME."
 );
 #[cfg(not(feature = "ul9-button"))]
 pub const USAGE: &str = usage!();
@@ -143,10 +148,12 @@ fn route_profile(sku: Sku, button_only: bool) -> RouteProfile {
     }
 }
 
-struct Stopped(Mutex<Receiver<bool>>);
+struct Stopped(Mutex<Receiver<bool>>, std::sync::atomic::AtomicBool);
 
 impl Closing for Stopped {
-    fn close(&self) {}
+    fn close(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
 
     fn wait_closed(&self, deadline: Instant) -> bool {
         self.0.lock().is_ok_and(|done| {
@@ -156,12 +163,24 @@ impl Closing for Stopped {
 }
 
 pub fn serve(args: &[OsString]) -> Result<(), String> {
-    let [listen, mac, key, model, sku, microphone, input, cpld] = args else {
+    let [
+        listen,
+        mac,
+        key,
+        model,
+        sku,
+        microphone,
+        input,
+        cpld,
+        tail @ ..,
+    ] = args
+    else {
         return Err(USAGE.into());
     };
     let button_only = button_only_selected(model)?;
+    let dedicated = cfg!(all(feature = "ul9-button", not(feature = "ul9-improv"))) && button_only;
     let listen: SocketAddr = listen.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
-    let identity = Identity::new(None, Mac::parse(mac.to_str().ok_or(USAGE)?).ok_or(USAGE)?)?;
+    let mac = Mac::parse(mac.to_str().ok_or(USAGE)?).ok_or(USAGE)?;
     let sku = match sku.to_str() {
         Some("tlv320adc5140") => Sku::Tlv320adc5140,
         Some("ak5704") => Sku::Ak5704,
@@ -185,8 +204,35 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     {
         return Err(USAGE.into());
     }
+    let name = match tail {
+        [] => None,
+        [flag, option, name]
+            if dedicated
+                && flag == "--action-once-fd3"
+                && option == "--name"
+                && sku == Sku::Tlv320adc5140
+                && microphone == 0
+                && key == "./api.key"
+                && input == "/dev/input/event0"
+                && cpld == "/sys/bus/i2c/devices/3-0008" =>
+        {
+            Some(name.to_str().ok_or(USAGE)?.to_owned())
+        }
+        _ => return Err(USAGE.into()),
+    };
+    if dedicated && sku != Sku::Tlv320adc5140 {
+        return Err("AK5704 is unsupported in dedicated button-only mode".into());
+    }
+    let supervised = name.is_some();
+    let identity = Identity::new(name, mac)?;
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+    let mut channel = supervised.then(Channel::inherited).transpose()?;
     let mut config = Config::new(identity.clone(), Arc::new(read_uptime));
     config.encryption = Some(Arc::new(NoiseKey::load(Path::new(key), &identity.mac)?));
+    #[cfg(all(test, feature = "ul9-button", not(feature = "ul9-improv")))]
+    if supervised && env!("CARGO_CRATE_NAME") == "assist_e2e" {
+        return demand::tests::e2e(config, listen, channel.as_mut().unwrap());
+    }
     let detector = if button_only {
         None
     } else {
@@ -196,7 +242,12 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         )?)?)
     };
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
-    let (mut capture, tap) = Ul9::open_with_profile(
+    let open = if dedicated {
+        Ul9::on_demand
+    } else {
+        Ul9::open_with_profile
+    };
+    let (mut capture, tap) = open(
         Path::new(input),
         Path::new(cpld),
         route_profile(sku, button_only),
@@ -212,7 +263,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     voice.set_ring(false);
     #[cfg(feature = "ul9-button")]
     voice.set_switch(Mute::Unknown);
-    if capture.suspended() {
+    if !dedicated && capture.suspended() {
         voice.set_mute(Mute::On);
     }
     let mut listener = detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap));
@@ -220,11 +271,9 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let server = Server::bind(listen, config)?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
     let (done, stopped) = sync_channel(1);
+    let stop = Arc::new(Stopped(Mutex::new(stopped), Default::default()));
     signals
-        .watch(
-            Some(Arc::clone(&voice)),
-            Some(Arc::new(Stopped(Mutex::new(stopped)))),
-        )
+        .watch(Some(Arc::clone(&voice)), Some(stop.clone()))
         .map_err(|e| format!("cannot watch signals: {e}"))?;
     thread::Builder::new()
         .name("api".into())
@@ -238,8 +287,17 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         None => eprintln!("serving encrypted Assist on {bound}, Action button only"),
     }
     #[cfg(feature = "ul9-button")]
-    let worker = buttons::spawn(keys, Arc::clone(&voice))
-        .and_then(|handle| Worker::joined("button reader", handle));
+    let (worker, local) = if dedicated {
+        (None, Some(keys))
+    } else {
+        (
+            Some(
+                buttons::spawn(keys, Arc::clone(&voice))
+                    .and_then(|handle| Worker::joined("button reader", handle)),
+            ),
+            None,
+        )
+    };
     #[cfg(feature = "ul9-ring")]
     let lights = ring::spawn(panel, Arc::clone(&voice));
     #[cfg(feature = "ul9-ring")]
@@ -247,9 +305,11 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         voice.close();
     }
     #[cfg(feature = "ul9-button")]
-    let result = match &worker {
-        Ok(_) => run(&voice, &mut listener, &mut capture),
-        Err(_) => Err("cannot start button reader".into()),
+    let result = match (&worker, local) {
+        #[cfg(not(feature = "ul9-improv"))]
+        (None, Some(mut keys)) => demand::run(&voice, &mut capture, &mut keys, channel.as_mut()),
+        (Some(Ok(_)), _) => run(&voice, &mut listener, &mut capture),
+        _ => Err("cannot start button reader".into()),
     };
     #[cfg(not(feature = "ul9-button"))]
     let result = run(&voice, &mut listener, &mut capture);
@@ -270,11 +330,21 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         let workers = vec![
             worker,
             #[cfg(feature = "ul9-ring")]
-            lights,
+            Some(lights),
         ];
-        result.and(settle(workers, deadline))
+        result.and(settle(workers.into_iter().flatten().collect(), deadline))
     };
-    let _ = done.send(result.is_ok() && closed.is_ok());
+    let _ = done.send(!supervised && result.is_ok() && closed.is_ok());
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+    if let Some(channel) = channel {
+        let shutdown = voice.wait_supervised(|| {
+            if stop.1.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Assist interrupted".into());
+            }
+            channel.check()
+        });
+        return result.and(closed).and(shutdown);
+    }
     if !voice.wait_closed() {
         return Err("Assist did not stop in time".into());
     }
@@ -325,7 +395,7 @@ mod tests {
     fn only_a_successful_shutdown_is_clean() {
         for result in [Some(true), Some(false), None] {
             let (done, stopped) = sync_channel(1);
-            let stop = Stopped(Mutex::new(stopped));
+            let stop = Stopped(Mutex::new(stopped), Default::default());
             if let Some(value) = result {
                 done.send(value).unwrap();
             }
@@ -336,7 +406,7 @@ mod tests {
             );
         }
         let (_pending, stopped) = sync_channel(1);
-        assert!(!Stopped(Mutex::new(stopped)).wait_closed(Instant::now()));
+        assert!(!Stopped(Mutex::new(stopped), Default::default()).wait_closed(Instant::now()));
     }
 
     #[cfg(feature = "ul9-button")]
@@ -532,6 +602,10 @@ mod tests {
             let mut args = arguments(key.path(), BUTTON_ONLY);
             args[4] = sku.into();
             let refused = serve(&args).unwrap_err();
+            if !cfg!(feature = "ul9-improv") && sku == "ak5704" {
+                assert!(refused.contains("unsupported"));
+                continue;
+            }
             assert!(
                 refused.contains("unverified microphone mute switch"),
                 "{refused}"
@@ -565,5 +639,48 @@ mod tests {
         let mut misplaced = arguments("", "model.tflite");
         misplaced[4] = BUTTON_ONLY.into();
         assert_eq!(serve(&misplaced).unwrap_err(), USAGE);
+    }
+    #[test]
+    fn supervised_arguments_are_exact_and_preserve_name_validation() {
+        let args = [
+            "127.0.0.1:6053",
+            "02:00:00:00:00:01",
+            "./api.key",
+            BUTTON_ONLY,
+            "tlv320adc5140",
+            "0",
+            "/dev/input/event0",
+            "/sys/bus/i2c/devices/3-0008",
+            "--action-once-fd3",
+            "--name",
+            "bad name",
+        ]
+        .map(OsString::from);
+        let error = serve(&args).unwrap_err();
+        if cfg!(all(feature = "ul9-button", not(feature = "ul9-improv"))) {
+            assert!(error.starts_with("invalid name"));
+        } else {
+            assert_eq!(error, USAGE);
+        }
+        for (index, other) in [
+            (2, "api.key"),
+            (3, "model"),
+            (4, "ak5704"),
+            (5, "1"),
+            (6, "/dev/input/event1"),
+            (7, "/sys/bus/i2c/devices/0-0008"),
+            (8, "--action-once-fd4"),
+            (9, "--Name"),
+        ] {
+            let mut bad = args.clone();
+            bad[index] = other.into();
+            assert_eq!(serve(&bad).unwrap_err(), USAGE);
+        }
+        for n in 9..11 {
+            assert_eq!(serve(&args[..n]).unwrap_err(), USAGE);
+        }
+        let mut extra = args.to_vec();
+        extra.push("extra".into());
+        assert_eq!(serve(&extra).unwrap_err(), USAGE);
     }
 }

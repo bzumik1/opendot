@@ -157,6 +157,7 @@ impl Mute {
     feature = "simulated-peripherals",
     all(feature = "ul9-button", opendot_ul9)
 ))]
+#[derive(Clone, Copy)]
 pub(crate) struct ActionPress {
     epoch: u64,
     run: u32,
@@ -419,7 +420,23 @@ enum Tts {
     Ended,
 }
 
+#[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    Ordinary,
+    Supervised,
+    Announced,
+}
+
 struct Inner {
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+    demand: Option<Demand>,
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+    attempt: Option<(u64, u32)>,
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+    normal_end: bool,
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+    delivered: bool,
     next_id: u64,
     epoch: u64,
     phrase: Option<&'static str>,
@@ -451,6 +468,12 @@ struct Inner {
 }
 
 impl Inner {
+    #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+    fn matches_attempt(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| self.attempt == Some((owner.id, self.run)))
+    }
     fn mute(&self) -> Mute {
         self.switch
             .map_or(self.mute, |switch| self.mute.strictest(switch))
@@ -466,6 +489,10 @@ impl Inner {
     }
 
     fn settle(&mut self, phase: Phase, why: &str) {
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+        {
+            self.demand = None;
+        }
         self.source = None;
         self.capture = Capture::Waiting;
         self.phase = phase;
@@ -502,6 +529,13 @@ impl Inner {
         } else if capture != self.capture {
             self.capture = capture;
             if capture == Capture::Running {
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                if let Some(mode) = self.demand {
+                    if mode != Demand::Ordinary || !matches!(self.phase, Phase::Streaming { .. }) {
+                        return;
+                    }
+                    self.demand = Some(Demand::Announced);
+                }
                 eprintln!("voice: run {} ready to speak", self.run);
             }
         }
@@ -783,6 +817,14 @@ impl Voice {
             timing,
             make_source,
             inner: Mutex::new(Inner {
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                demand: None,
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                attempt: None,
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                normal_end: false,
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                delivered: false,
                 next_id: 0,
                 epoch: 0,
                 phrase: None,
@@ -1110,6 +1152,10 @@ impl Voice {
             Mute::On => return Err(Refused::Muted),
             Mute::Off => {}
         }
+        self.admit_client(inner, frames)
+    }
+
+    fn admit_client(&self, inner: &Inner, frames: u32) -> Result<(), Refused> {
         #[cfg(any(
             feature = "simulated-peripherals",
             all(feature = "ul9-ring", opendot_ul9)
@@ -1253,6 +1299,13 @@ impl Voice {
     }
 
     fn stop_locked(&self, mut inner: Locked<'_>) {
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+        if inner.phase == Phase::Idle
+            && inner.switch == Some(Mute::Off)
+            && inner.mute == Mute::Unknown
+        {
+            inner.epoch += 1;
+        }
         self.cut(&mut inner, "stopped");
         #[cfg(feature = "announce")]
         self.hush(&inner);
@@ -1473,6 +1526,10 @@ impl Voice {
         {
             inner.previous_until = Some(Instant::now() + self.timing.drain);
         }
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+        {
+            inner.attempt = None;
+        }
         inner.drop_run(why);
         inner.responding = false;
         #[cfg(feature = "announce")]
@@ -1523,6 +1580,15 @@ impl Voice {
         if !inner.owned_by(id) {
             return None;
         }
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+        if (inner.matches_attempt() || inner.demand.is_some())
+            && (error
+                || port != 0
+                || matches!(inner.phase, Phase::Requested { deadline } if Instant::now() >= deadline))
+        {
+            inner.attempt = None;
+            inner.abort("invalid or late Assist response");
+        }
         let answered = mem::take(&mut inner.unanswered);
         match inner.phase {
             Phase::Requested { .. } | Phase::Aborting | Phase::Draining { .. }
@@ -1534,6 +1600,14 @@ impl Voice {
                 inner.abort("the client wants UDP audio");
             }
             Phase::Requested { .. } => {
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                if inner.demand.is_some() {
+                    let Some(source) = (self.make_source)(MAX_FRAMES) else {
+                        inner.abort("the input closed before acceptance");
+                        return None;
+                    };
+                    inner.source = Some(source);
+                }
                 inner.probe.take_if(|probe| !probe.sent);
                 inner.phase = Phase::Streaming {
                     started: Instant::now(),
@@ -1594,6 +1668,14 @@ impl Voice {
 
     fn event(&self, id: u64, kind: u64) -> bool {
         let mut inner = self.lock();
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+        if inner.owned_by(id)
+            && inner.matches_attempt()
+            && (kind == EVENT_ERROR
+                || matches!(inner.phase, Phase::Streaming { started } if Instant::now() >= started + self.timing.run))
+        {
+            inner.attempt = None;
+        }
         if !inner.owned_by(id) {
             return false;
         }
@@ -1628,6 +1710,15 @@ impl Voice {
         }
         match (kind, inner.phase) {
             (EVENT_RUN_END, _) if !inner.unanswered => {
+                #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+                if inner.matches_attempt() {
+                    let timely = match inner.phase {
+                        Phase::Streaming { started } => Instant::now() < started + self.timing.run,
+                        Phase::AwaitingEnd { deadline } => Instant::now() < deadline,
+                        _ => false,
+                    };
+                    inner.normal_end = timely && inner.sent > 0 && inner.tts != Tts::Started;
+                }
                 inner.settle(Phase::Idle, "ended by the client");
             }
             (EVENT_RUN_END, phase) => {
@@ -1922,6 +2013,152 @@ impl Voice {
                 Phase::Draining { deadline, .. } => return Ok(Wait::until(deadline)),
             }
         }
+    }
+}
+
+#[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
+impl Voice {
+    pub(crate) fn with_request(
+        &self,
+        press: &ActionPress,
+        send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inner = self.guard();
+        if !self.eligible(&inner, press) {
+            return Err("Assist request expired".into());
+        }
+        send()
+    }
+
+    pub(crate) fn notify_running(
+        &self,
+        send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let inner = self.guard();
+        if self.closing().is_some() || !inner.matches_attempt() {
+            return Err("Assist cancelled".into());
+        }
+        if inner.capture == Capture::Running && matches!(inner.phase, Phase::Streaming { .. }) {
+            send()?;
+            eprintln!("voice: run {} ready to speak", inner.run);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn completed(&self) -> Result<bool, String> {
+        let inner = self.guard();
+        if self.closing().is_some() || !inner.matches_attempt() {
+            return Err("Assist client lost".into());
+        }
+        match inner.phase {
+            Phase::AwaitingEnd { deadline } if Instant::now() < deadline => Ok(false),
+            Phase::Idle if inner.normal_end => Ok(!inner.responding),
+            _ => Err("Assist did not complete".into()),
+        }
+    }
+
+    pub(crate) fn flushed(&self, id: u64) {
+        let mut inner = self.lock();
+        if inner.matches_attempt()
+            && inner.owned_by(id)
+            && inner.normal_end
+            && !inner.responding
+            && inner.phase == Phase::Idle
+        {
+            inner.delivered = true;
+        }
+    }
+
+    pub(crate) fn wait_supervised(
+        &self,
+        mut check: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let deadline = self.closing().ok_or("Assist is still running")? + CLOSE_MARGIN;
+        let mut inner = self.guard();
+        let mut result = check();
+        while inner.owner.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Assist did not stop in time".into());
+            }
+            (inner, _) = self
+                .released
+                .wait_timeout(inner, remaining.min(Duration::from_millis(10)))
+                .unwrap_or_else(PoisonError::into_inner);
+            result = result.and(check());
+        }
+        result?;
+        if !inner.delivered {
+            return Err("Assist delivery failed".into());
+        }
+        Ok(())
+    }
+
+    fn eligible(&self, inner: &Inner, press: &ActionPress) -> bool {
+        self.closing().is_none()
+            && self.healthy()
+            && press.idle
+            && inner.phase == Phase::Idle
+            && inner.epoch == press.epoch
+            && inner.run == press.run
+            && inner.switch == Some(Mute::Off)
+            && inner.mute == Mute::Unknown
+            && self.admit_client(inner, MAX_FRAMES).is_ok()
+    }
+
+    pub(crate) fn current_request(&self, press: &ActionPress) -> bool {
+        self.eligible(&self.guard(), press)
+    }
+
+    pub(crate) fn qualify(
+        &self,
+        press: &ActionPress,
+        until: Instant,
+        supervised: bool,
+    ) -> Result<(), Refused> {
+        let mut inner = self.lock();
+        if !self.eligible(&inner, press) {
+            return Err(Refused::Outdated);
+        }
+        if self.closing().is_some() || Instant::now() >= until {
+            return Err(Refused::Outdated);
+        }
+        inner.mute = Mute::Off;
+        inner.enter(None);
+        if supervised {
+            inner.attempt = inner.owner.as_ref().map(|owner| (owner.id, inner.run));
+        }
+        inner.demand = Some(if supervised {
+            Demand::Supervised
+        } else {
+            Demand::Ordinary
+        });
+        inner.phase = Phase::Starting {
+            deadline: Instant::now() + self.timing.response,
+        };
+        inner.wake();
+        Ok(())
+    }
+
+    pub(crate) fn needs_audio(&self) -> bool {
+        let inner = self.guard();
+        self.closing().is_none()
+            && inner.reserved()
+            && inner.demand.is_some()
+            && inner.mute() == Mute::Off
+    }
+
+    pub(crate) fn retire_input(&self) {
+        let mut inner = self.lock();
+        if inner.reserved() {
+            inner.abort("capture stopped");
+            inner.wake();
+        }
+        if inner.mute == Mute::Off {
+            inner.closings += 1;
+        }
+        inner.mute = Mute::Unknown;
+        inner.epoch += 1;
     }
 }
 

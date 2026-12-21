@@ -45,6 +45,7 @@ pub enum Error {
 pub struct Ul9 {
     pump: Pump,
     switch: HardwareSwitch,
+    demand: bool,
 }
 
 impl Ul9 {
@@ -63,6 +64,28 @@ impl Ul9 {
         profile: RouteProfile,
         microphone: usize,
     ) -> Result<(Self, Tap), Error> {
+        Self::prepare(input, cpld, profile, microphone, false)
+    }
+
+    pub fn on_demand(
+        input: &Path,
+        cpld: &Path,
+        profile: RouteProfile,
+        microphone: usize,
+    ) -> Result<(Self, Tap), Error> {
+        if profile != RouteProfile::TiCaptureOnly {
+            return Err(Error::Configuration);
+        }
+        Self::prepare(input, cpld, profile, microphone, true)
+    }
+
+    fn prepare(
+        input: &Path,
+        cpld: &Path,
+        profile: RouteProfile,
+        microphone: usize,
+        demand: bool,
+    ) -> Result<(Self, Tap), Error> {
         let layout = profile.layout();
         if microphone >= layout.mics().len() {
             return Err(Error::Configuration);
@@ -77,11 +100,47 @@ impl Ul9 {
             Core::new(layout, microphone, policy, clock).ok_or(Error::Configuration)?;
         Ok((
             Self {
-                pump: Pump::start(core, profile, level)?,
+                pump: if demand {
+                    Pump::waiting(core, profile)
+                } else {
+                    Pump::start(core, profile, level)?
+                },
+                demand,
                 switch,
             },
             tap,
         ))
+    }
+
+    pub fn checked_idle(&mut self) -> Result<MuteReading, Fault> {
+        if !self.demand {
+            return Err(Fault::State);
+        }
+        let reading = self
+            .switch
+            .diagnostic()
+            .map_err(|_| Fault::State)?
+            .checked
+            .reading();
+        self.pump.idle(reading, self.switch.failed())
+    }
+
+    pub fn request(&mut self, mut current: impl FnMut() -> bool) -> Result<bool, Fault> {
+        if self.checked_idle()? != MuteReading::Unmuted || !current() {
+            return Ok(false);
+        }
+        self.pump.request(|| {
+            self.switch
+                .diagnostic()
+                .is_ok_and(|s| s.checked.reading().reading == MuteReading::Unmuted)
+                && !self.switch.failed()
+                && current()
+        })?;
+        Ok(true)
+    }
+
+    pub fn park(&mut self) -> Result<(), Fault> {
+        self.pump.park()
     }
 
     pub fn suspended(&self) -> bool {
@@ -94,6 +153,9 @@ impl Ul9 {
 
     pub fn period_with(&mut self, released: impl FnOnce(&[f32], u64)) -> Result<State, Fault> {
         if self.suspended() {
+            if self.demand {
+                return Err(Fault::State);
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
             let reading = self
                 .switch
@@ -156,27 +218,73 @@ struct Pump {
 
 impl Pump {
     fn open_stream(profile: RouteProfile) -> Result<Stream, OpenError> {
-        Stream::start_checked(&identity::UL9, |ctl| unsafe {
-            super::routes::verify(ctl, profile)
-        })
+        Self::guarded_stream(profile, || true)
+    }
+
+    fn guarded_stream(
+        profile: RouteProfile,
+        current: impl FnMut() -> bool,
+    ) -> Result<Stream, OpenError> {
+        Stream::start_guarded(
+            &identity::UL9,
+            |ctl| unsafe { super::routes::verify(ctl, profile) },
+            current,
+        )
     }
 
     fn start(core: Core, profile: RouteProfile, level: MuteReading) -> Result<Self, Error> {
-        let (stream, resume) = match level {
-            MuteReading::Muted => (None, Some(Resume::Waiting)),
-            MuteReading::Unmuted => (
-                Some(Self::open_stream(profile).map_err(Error::Audio)?),
-                None,
-            ),
+        let mut pump = Self::waiting(core, profile);
+        match level {
+            MuteReading::Muted => {}
+            MuteReading::Unmuted => {
+                pump.stream = Some(Self::open_stream(profile).map_err(Error::Audio)?);
+                pump.resume = None;
+            }
             MuteReading::Unknown => return Err(Error::Configuration),
-        };
-        Ok(Self {
+        }
+        Ok(pump)
+    }
+
+    fn waiting(core: Core, profile: RouteProfile) -> Self {
+        Self {
             core,
             profile,
-            stream,
-            resume,
+            stream: None,
+            resume: Some(Resume::Waiting),
             scratch: Scratch(vec![0; PERIOD * FRAME_BYTES]),
-        })
+        }
+    }
+
+    fn idle(&mut self, reading: TimedReading, failed: bool) -> Result<MuteReading, Fault> {
+        if failed || self.stream.is_some() || self.resume.is_none() {
+            return Err(Fault::State);
+        }
+        if let Some(Resume::Parked(since)) = self.resume {
+            if reading.taken_ns <= since || reading.reading != MuteReading::Muted {
+                return Ok(MuteReading::Unknown);
+            }
+            self.resume = Some(Resume::Waiting);
+        }
+        Ok(reading.reading)
+    }
+
+    fn request(&mut self, current: impl FnMut() -> bool) -> Result<(), Fault> {
+        if self.resume != Some(Resume::Waiting) || self.stream.is_some() {
+            return Err(Fault::State);
+        }
+        self.resume = None;
+        self.stream = Some(Self::guarded_stream(self.profile, current).map_err(|_| Fault::State)?);
+        Ok(())
+    }
+
+    fn park(&mut self) -> Result<(), Fault> {
+        self.core.doubt(Reason::Gate(Closed::Fault));
+        self.scratch.wipe();
+        if self.stream.is_some() {
+            self.stop()?;
+            self.resume = Some(Resume::Waiting);
+        }
+        Ok(())
     }
 
     fn resume_with(&mut self, reading: TimedReading, failed: bool) -> Result<State, Fault> {
@@ -240,6 +348,7 @@ impl Pump {
         }) {
             Ok(timing) => timing,
             Err(error) => {
+                self.scratch.wipe();
                 let _ = self.stop();
                 return Err(error);
             }
@@ -533,6 +642,12 @@ mod tests {
 
     impl Rig {
         fn new(sku: Sku) -> Self {
+            let mut rig = Self::waiting(sku);
+            rig.pump.request(|| true).unwrap();
+            rig
+        }
+
+        fn waiting(sku: Sku) -> Self {
             let ns = Arc::new(AtomicU64::new(1_000_000_000));
             let clock: Clock = Arc::new({
                 let ns = ns.clone();
@@ -551,12 +666,7 @@ mod tests {
                 clock,
             )
             .unwrap();
-            let pump = Pump::start(
-                core,
-                RouteProfile::WithReferences(sku),
-                MuteReading::Unmuted,
-            )
-            .unwrap();
+            let pump = Pump::waiting(core, RouteProfile::WithReferences(sku));
             Self { ns, pump, tap }
         }
 
@@ -629,6 +739,95 @@ mod tests {
             assert!(self.pump.scratch.0.iter().all(|v| *v == 0));
             assert!(self.tap.start(160).is_none());
         }
+    }
+
+    #[test]
+    fn demand_waits_for_each_request_and_invalidates_old_sessions() {
+        let sku = Sku::Tlv320adc5140;
+        with_cut_ul9(sku, &[], &[], 2, || {
+            let mut rig = Rig::waiting(sku);
+            let idle = |rig: &mut Rig| {
+                for reading in [
+                    MuteReading::Muted,
+                    MuteReading::Unmuted,
+                    MuteReading::Unmuted,
+                ] {
+                    assert_eq!(
+                        rig.pump.idle(
+                            TimedReading {
+                                reading,
+                                taken_ns: rig.ns.load(Ordering::SeqCst)
+                            },
+                            false
+                        ),
+                        Ok(reading)
+                    );
+                    rig.assert_nothing_usable();
+                }
+            };
+            idle(&mut rig);
+            rig.pump.request(|| true).unwrap();
+            assert!(rig.tap.start(160).is_none());
+            let mut old = rig.session();
+            rig.pump.park().unwrap();
+            idle(&mut rig);
+            assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+            rig.ns.store(3_000_000_000, Ordering::SeqCst);
+            rig.pump.request(|| true).unwrap();
+            let mut fresh = rig.session();
+            let mut data = [0; 160];
+            assert_eq!(old.read(&mut data), Read::Lost);
+            assert_eq!(fresh.read(&mut data), Read::Samples);
+            assert!(data.iter().all(|v| *v < 0));
+            rig.pump.park().unwrap();
+            idle(&mut rig);
+        });
+    }
+
+    #[test]
+    fn demand_retains_cut_interlock_across_cancellation() {
+        let sku = Sku::Tlv320adc5140;
+        with_cut_ul9(sku, &silence(sku, 1, CUT, true), &[], 1, || {
+            let mut rig = Rig::new(sku);
+            let _old = rig.session();
+            assert_eq!(rig.until_cut(), PARKED);
+            rig.pump.park().unwrap();
+            let since = rig.parked_since();
+            for (reading, taken_ns) in [
+                (MuteReading::Muted, since),
+                (MuteReading::Unmuted, since + 1),
+            ] {
+                assert_eq!(
+                    rig.pump.idle(TimedReading { reading, taken_ns }, false),
+                    Ok(MuteReading::Unknown)
+                );
+                assert_eq!(rig.pump.request(|| true), Err(Fault::State));
+            }
+            assert_eq!(
+                rig.pump.idle(
+                    TimedReading {
+                        reading: MuteReading::Muted,
+                        taken_ns: since + 2
+                    },
+                    false
+                ),
+                Ok(MuteReading::Muted)
+            );
+            assert_eq!(rig.pump.resume, Some(Resume::Waiting));
+            rig.assert_nothing_usable();
+        });
+    }
+
+    #[test]
+    fn demand_rejects_missing_evidence_and_other_skus() {
+        let absent = Path::new("");
+        assert!(
+            matches!(Ul9::on_demand(absent,absent,RouteProfile::TiCaptureOnly,0),Err(Error::Switch(e)) if e.kind()==io::ErrorKind::Unsupported)
+        );
+        assert!(matches!(
+            Ul9::on_demand(absent, absent, RouteProfile::WithReferences(Sku::Ak5704), 0),
+            Err(Error::Configuration)
+        ));
     }
 
     fn silence(sku: Sku, stream: usize, frame: usize, mics_only: bool) -> Vec<Cut> {
