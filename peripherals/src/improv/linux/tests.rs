@@ -9,6 +9,7 @@ unsafe extern "C" {
 const WRITE: &[u8] = b"\x12\r\0\x01\r\x03lab\x08abcdefghl";
 const PRESS: Event = Event::Button(Button::Action, Action::Press);
 const RELEASE: Event = Event::Button(Button::Action, Action::Release);
+const FINAL: [&[u8]; 2] = [&[27, 7, 0, 4], &[27, 15, 0, 1, 0, 1]];
 
 #[derive(Default)]
 struct Log {
@@ -18,6 +19,7 @@ struct Log {
     ready: Cell<bool>,
     fail: Cell<bool>,
     disconnect: Cell<Option<OwnedFd>>,
+    persist_disconnect: Cell<Option<OwnedFd>>,
 }
 
 struct Worker {
@@ -42,6 +44,7 @@ impl Trial for Worker {
         if self.log.fail.get() {
             return Err(io::Error::other("storage"));
         }
+        drop(self.log.persist_disconnect.take());
         self.committed = true;
         self.log.persisted.set(self.log.persisted.get() + 1);
         Ok(())
@@ -127,6 +130,38 @@ fn pending(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
     expect(&fd, &[27, 7, 0, 3]);
     assert_eq!(log.starts.get(), 1);
     (server, fd, log)
+}
+
+fn socket<'a>(server: &'a Server<'_, Worker>) -> &'a OwnedFd {
+    let Bearer::Attached(socket) = &server.bearer else {
+        panic!()
+    };
+    socket
+}
+
+fn fill(socket: &OwnedFd, len: usize) -> usize {
+    let mut queued = 0;
+    loop {
+        match transmit(socket, vec![vec![0; len]]) {
+            Ok(()) => queued += 1,
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                return queued;
+            }
+        }
+    }
+}
+
+fn drain(fd: &OwnedFd) -> (Vec<Vec<u8>>, io::ErrorKind) {
+    let mut messages = Vec::new();
+    loop {
+        let mut data = [0; MTU + 1];
+        match receive(fd, &mut data) {
+            Ok(Some(len)) => messages.push(data[..len].to_vec()),
+            Ok(None) => return (messages, io::ErrorKind::WouldBlock),
+            Err(e) => return (messages, e.kind()),
+        }
+    }
 }
 
 #[test]
@@ -324,6 +359,77 @@ fn full_send_queue_releases_pending_trial() {
     };
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(log.restored.get(), 1);
+    assert_eq!(s.poll(at(9)), None);
+}
+
+#[test]
+fn full_send_queue_after_persist_drops_final_notifications_and_closes() {
+    let mut s = Session::default();
+    let (server, fd, log) = pending(&mut s);
+    log.ready.set(true);
+    let queued = fill(socket(&server), MTU);
+    let Err(error) = server.step(|| at(9), &[], |_| panic!()) else {
+        panic!()
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(log.persisted.get(), 1);
+    assert_eq!(log.restored.get(), 0);
+    assert_eq!(s.poll(at(9)), None);
+    let (messages, end) = drain(&fd);
+    assert_eq!(messages, vec![vec![0; MTU]; queued]);
+    assert_eq!(end, io::ErrorKind::UnexpectedEof);
+    assert!(transmit(&fd, vec![WRITE.to_vec()]).is_err());
+    assert_eq!(log.starts.get(), 1);
+    assert_eq!(log.persisted.get(), 1);
+    assert_eq!(log.restored.get(), 0);
+    assert_eq!(s.poll(at(9)), None);
+}
+
+#[test]
+fn partially_drained_send_queue_after_persist_keeps_final_notification_order() {
+    for len in [MTU, 1] {
+        let mut s = Session::default();
+        let (server, fd, log) = pending(&mut s);
+        log.ready.set(true);
+        let queued = fill(socket(&server), len);
+        expect(&fd, &vec![0; len]);
+        let result = server
+            .step(|| at(9), &[], |_| panic!())
+            .map(|next| next.is_some());
+        let (messages, end) = drain(&fd);
+        let (fillers, finals) = messages.split_at(queued - 1);
+        assert_eq!(fillers, vec![vec![0; len]; queued - 1]);
+        assert!(finals.len() <= FINAL.len());
+        assert_eq!(finals, &FINAL[..finals.len()]);
+        match result {
+            Ok(false) => assert_eq!(finals.len(), FINAL.len()),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                assert!(finals.len() < FINAL.len());
+            }
+            Ok(true) => panic!(),
+        }
+        assert_eq!(end, io::ErrorKind::UnexpectedEof);
+        assert_eq!(log.starts.get(), 1);
+        assert_eq!(log.persisted.get(), 1);
+        assert_eq!(log.restored.get(), 0);
+        assert_eq!(s.poll(at(9)), None);
+    }
+}
+
+#[test]
+fn disconnect_inside_persist_keeps_the_commit_and_closes() {
+    let mut s = Session::default();
+    let (server, fd, log) = pending(&mut s);
+    log.ready.set(true);
+    log.persist_disconnect.set(Some(fd));
+    let Err(error) = server.step(|| at(9), &[], |_| panic!()) else {
+        panic!()
+    };
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(log.starts.get(), 1);
+    assert_eq!(log.persisted.get(), 1);
+    assert_eq!(log.restored.get(), 0);
     assert_eq!(s.poll(at(9)), None);
 }
 
