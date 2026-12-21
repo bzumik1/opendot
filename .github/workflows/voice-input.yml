@@ -59,6 +59,7 @@ on:
       - "tools/ha-*.py"
       - "tools/announce*.py"
       - "buildroot/board/cannoli/post-build.sh"
+      - "tools/test-agent-image-https.sh"
       - "buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
@@ -118,6 +119,8 @@ jobs:
           python -I tools/check_run_test.py
           python -I tools/abort_line_test.py
           python -I tools/ring_release_test.py
+      - name: Test the image build options with stubbed Docker and Cargo
+        run: sh tools/test-agent-image-https.sh
       - name: Whole chain, simulated time
         run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
       - name: Whole chain, real time

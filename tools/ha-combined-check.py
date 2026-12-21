@@ -380,12 +380,22 @@ async def defaults(bench, default_binary):
     check(len(starts) == 2 and {word for line in starts for word in re.findall(r"--[a-z-]+", line)} <= SERVICE_OPTIONS, "the service passes no option of voice, sensors, output or announcements")
     script = (BOARD / "post-build.sh").read_text().replace("\\\n", " ")
     builds = [line for line in script.splitlines() if "cargo build " in line and "-p opendot-agent" in line]
-    check(len(builds) == 1 and "feature" not in builds[0] and "AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}" in script,
+    ul9 = [line for line in builds if "ul9-ring" in line]
+    default = [line for line in builds if line not in ul9]
+    check(len(default) == 1 and "feature" not in default[0] and "AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}" in script,
           "the image builds the default agent unless HTTPS is requested")
-    options = script.split(builds[0], 1)[1].split('env -i "$@"', 1)[0].strip().splitlines()
+    options = (script.split(default[0], 1)[1] if default else "").split('env -i "$@"', 1)[0].strip().splitlines()
     check(options[:3] == ['if [ "$AGENT_HTTPS" = 1 ]; then', '\tset -- "$@" --features announce-https', 'fi']
           and not any("set --" in line for line in options[3:]),
           "only the explicit HTTPS profile adds agent features")
+    guarded = [block.split("\nfi\n", 1)[0] for block in script.split('if [ "$UL9_RING" = 1 ]; then\n')[1:]]
+    check(len(ul9) == 1
+          and " ".join(ul9[0].split()).endswith('--bin opendot-agent --features ul9-ring --message-format=json-render-diagnostics > "$UL9_LOG"')
+          and 'CARGO_TARGET_DIR="$UL9_BUILD"' in ul9[0]
+          and "UL9_BUILD=$BUILD_DIR/opendot-agent-ul9" in script
+          and "UL9_RING=${OPENDOT_UL9_RING-0}" in script
+          and any(ul9[0] in block and not re.search(r"^el(se|if)\b", block, re.M) for block in guarded),
+          "the UL9 agent is built only when OPENDOT_UL9_RING=1, apart from the default agent and with only its own feature")
     manifest = (REPOSITORY / "agent/Cargo.toml").read_text()
     check(not re.search(r"^default\s*=", manifest, re.M), "no feature is on by default")
 
