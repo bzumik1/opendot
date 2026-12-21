@@ -16,7 +16,8 @@ spec = importlib.util.spec_from_file_location("core", "/tools/ha-core-check.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
 case = os.environ["ONCECORE_CASE"]
-positive = case in ("", "speech")
+positive = case in ("", "speech", "tap")
+tapped = case in ("tap", "tapmute")
 light_name = "Light" if case else "Test Lamp"
 core.CONFIGURATION += """
 intent:
@@ -192,17 +193,41 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         require(timing("tap", start) < 60, "deadline")
         if not positive:
             PipelineRun.process_event = observe
+        tapped_at = clock()
         (work / "tap").touch()
         async with asyncio.timeout(45):
             result = await child.wait()
         require(result == 0, "supervisor")
+        timing("tapexit", tapped_at)
         require((work / "diag").read_text().count("Speak now.") == 1, "cue")
         frames = int((work / "frames").read_text())
-        require(len(calls) == 1 and calls[0].outcome == "finished" and calls[0].worker == "returned"
-                and calls[0].audio == expected and frames >= 63, "audio")
+        if tapped:
+            require(len(calls) == 1, "stream")
+            cue = int((work / "cue_ms").read_text())
+            print(f"seconds cue {cue / 1000:.3f}", flush=True)
+            released = (work / "released").read_bytes()
+            audio = bytes(calls[0].audio)
+            offset = released.find(audio)
+            skip = int((work / "skip").read_text())
+            require(skip > 0 and offset >= 2 * skip, "skip")
+            require(any(abs(x) > 100 for x in memoryview(audio).cast("h")), "signal")
+            require(audio and offset > 0 and offset % 2 == 0 and audio != expected, "filtered")
+            if positive:
+                require(len(audio) == 64000, "length")
+                expected = released[offset:offset + 64000]
+                Path("/exchange/filtered").write_bytes(expected)
+        if case == "tapmute":
+            require(len(calls) == 1 and 0 < len(audio) < 64000 and 0 < frames < 63, "partial")
+            require((work / "delivery").read_text() == "Assist delivery failed", "unconfirmed")
+            print(f"seconds partial {len(audio) / 32000:.3f}", flush=True)
+            require(calls[0].outcome == "CancelledError" and calls[0].worker == "idle"
+                    and not transcripts and not Path("/exchange/request").exists(), "cancelled")
+        else:
+            require(len(calls) == 1 and calls[0].outcome == "finished" and calls[0].worker == "returned"
+                    and calls[0].audio == expected and frames >= 63, "audio")
         print("frames", frames, flush=True)
         run, = core.pipeline_runs(hass)
-        if case:
+        if case and case != "tapmute":
             require(len(transcripts) == 1 and (transcripts[0] == command) == positive, "transcript")
         if positive:
             require([name for name in core.event_names(run) if name not in core.OPTIONAL_STAGES] == core.STAGES, "stages")
@@ -212,6 +237,11 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                     and light.states == ["on"] and light.state == "on", "intent")
             require(replies == [answer["speech"]["plain"]["speech"]] and replies[0], "tts")
             require(satellite.states[:4] == ["listening", "processing", "responding", "idle"], "idle")
+        elif case == "tapmute":
+            require(core.event_names(run)[:2] == ["run-start", "stt-start"]
+                    and core.event_names(run)[-1] == "run-end", "ended")
+            require(not any(name.startswith(("intent", "tts", "stt-end")) for name in core.event_names(run)), "aborted")
+            require(not replies and not light.states and light.state == "off", "unchanged")
         else:
             stages = [name for name in core.event_names(run) if name not in ("stt-vad-start", "stt-vad-end")]
             require(stages == ["run-start", "stt-start", "error", "run-end"], "rejection")

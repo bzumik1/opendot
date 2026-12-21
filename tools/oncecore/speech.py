@@ -40,7 +40,9 @@ def transcribe():
     deadline = time.monotonic() + 90
     request = Path("exchange/request")
     while not request.exists():
-        if Path("stop").exists() or time.monotonic() >= deadline:
+        if Path("stop").exists():
+            return
+        if time.monotonic() >= deadline:
             raise TimeoutError
         time.sleep(0.02)
     audio = request.read_bytes()

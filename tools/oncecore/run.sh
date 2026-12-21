@@ -12,7 +12,7 @@ case_name=${1-}
 [[ $# -le 1 ]]
 case "$case_name" in
     "") ;;
-    speech|reverse|silence) [[ -f speech.whl ]] ;;
+    speech|reverse|silence|tap|tapmute) [[ -f speech.whl ]] ;;
     *) exit 2 ;;
 esac
 mkdir "$run/tmp"
@@ -45,10 +45,20 @@ nice -n 19 docker run --stop-timeout 5 --rm --init --pull never --cidfile "$run/
 grep -Ex 'seconds [a-z]+ [0-9]+[.][0-9]+|entities restored [0-9]+|satellite (absent|unavailable|available)|verified [a-z]+|frames [0-9]+|passed|(normal|disconnect) supervisor=[0-9-]+ child=[0-9-]+ writes=[0-9]+ evidence_refusal=[01] kernel=[01] ready=[01] restored=[01] order=[01]' "$run/private" || :
 if [[ $rc != 0 ]]; then exit "$rc"; fi
 grep -qx passed "$run/private"
+if [[ $case_name == tapmute ]]; then
+    [[ ! -e $run/exchange/request && ! -e $run/decoded && ! -e $run/silent ]]
+    touch "$run/stop"
+    wait "$worker"
+    worker=
+fi
 if [[ -n $worker ]]; then
     wait "$worker"
     worker=
-    cmp -s "$run/stimulus/input" "$run/exchange/request"
+    if [[ $case_name == tap ]]; then
+        cmp -s "$run/exchange/filtered" "$run/exchange/request"
+    else
+        cmp -s "$run/stimulus/input" "$run/exchange/request"
+    fi
     if [[ $case_name == silence ]]; then
         [[ -f $run/silent && ! -e $run/decoded && ! -s $run/exchange/result ]]
     else

@@ -15,6 +15,7 @@ grep -Fq 'if (!strcmp(argv[1], "occupied"))' tools/ul9-e2e.c
 grep -Fq 'bad |= !ready' tools/ul9-e2e.c
 cc -static -O2 tools/ul9-e2e.c -o "$out/check"
 sed -i '/^    pub(in crate::live_voice) fn e2e(/,/^    }$/c\    include!("../../../tools/oncecore/drive.rs");' agent/src/live_voice/demand.rs
+echo 'include!("../../../../../tools/oncecore/tap.rs");' >>agent/src/live_voice/demand/tests/period.rs
 cat >>agent/Cargo.toml <<'TARGET'
 
 [[test]]

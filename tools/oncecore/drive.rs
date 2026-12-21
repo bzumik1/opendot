@@ -23,6 +23,9 @@ pub(in crate::live_voice) fn e2e(
         fn discard(&mut self) {}
     }
     let case = fs::read_to_string("case").unwrap();
+    if matches!(case.as_str(), "tap" | "tapmute") {
+        return period::speech(config, addr, channel, case == "tapmute");
+    }
     let voice = Arc::new(if case.is_empty() {
         Voice::synthetic()
     } else {
