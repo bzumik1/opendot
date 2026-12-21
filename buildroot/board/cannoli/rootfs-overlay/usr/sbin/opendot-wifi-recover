@@ -48,7 +48,7 @@ SETTLE_SECONDS=2
 RESTORE_SECONDS=120
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp renew_owed daemons_missing watchdog calls"
 
 terminated=0
 pending=
@@ -238,6 +238,7 @@ load_state() {
 	renew_done=0
 	rebind_done=0
 	next_dhcp=0
+	renew_owed=0
 	daemons_missing=0
 	watchdog=
 	calls=0
@@ -267,16 +268,17 @@ defer_if_held() {
 act() {
 	defer_if_held "$1" && return 1
 	perform "$@"
-	return 0
 }
 
 perform() {
 	what=$1
 	shift
 	"$@" > "$RUN/act.out" 2>&1
+	performed=$?
 	result=$(head -n 1 "$RUN/act.out")
 	rm -f "$RUN/act.out"
 	log "$what: ${result:-done}"
+	return "$performed"
 }
 
 request_scan() {
@@ -514,8 +516,17 @@ restart_supplicant() {
 
 signal_dhcp() {
 	pid=$(pid_of "$DHCP_PID" udhcpc) || { echo "udhcpc is not running"; return 1; }
+	sent=
 	for sig in "$@"; do
-		$KILL "-$sig" "$pid" || return 1
+		if ! $KILL "-$sig" "$pid" 2> /dev/null; then
+			echo "${sent:+sent $sent, }could not send $sig"
+			return 1
+		fi
+		sent="${sent:+$sent }$sig"
+		case "$sig" in
+		USR1) renew_owed=0 ;;
+		USR2) renew_owed=1 ;;
+		esac
 	done
 	echo "sent $*"
 }
@@ -631,6 +642,15 @@ associated_step() {
 		return 0
 	fi
 	assoc=1
+	if [ "$renew_owed" = 1 ]; then
+		if act "renewing the lease after an incomplete release and renew" signal_dhcp USR1; then
+			renew_done=1
+			rebind_done=1
+			next_dhcp=$((now + DHCP_SPACING))
+			[ "$lease_since" -lt 0 ] && lease_since=$now
+		fi
+		return 0
+	fi
 	if network_ok; then
 		[ "$lease_since" -ge 0 ] && log "lease and gateway usable again"
 		reset_dhcp

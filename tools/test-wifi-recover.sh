@@ -84,6 +84,7 @@ EOF
 	cat > "$WORK/bin/fakekill" << 'EOF'
 #!/bin/sh
 echo "kill $*" >> "$T/calls"
+[ -e "$T/kill_fails_${1#-}" ] && exit 1
 case "$1" in
 -USR1)
 	if [ -e "$T/dhcp_ack" ]; then
@@ -207,6 +208,26 @@ at() {
 
 hook() {
 	printf '%s\n' "$2" > "$T/hook_$1"
+}
+
+fail_signal() {
+	touch "$T/kill_fails_$1"
+}
+
+heal_signal() {
+	rm -f "$T/kill_fails_$1"
+}
+
+stale_lease_before_release() {
+	setup
+	at 600
+	rm "$T/gateway_answers"
+	run_until 615 780 15
+}
+
+lease_usable_again() {
+	touch "$T/ipv4" "$T/gateway_answers"
+	route_up
 }
 
 hold_at_gate() {
@@ -806,6 +827,180 @@ rm "$T/run/recover-hold"
 at 930
 check "first cycle counted once" "$(state_value cycles) $(count '^ip link set wlan0 down')" "1 1"
 check "first cycle numbered 1" "$(logged 'cycling wlan0 down and up (1 of 12)')" 1
+common_checks
+
+CASE=dhcp-renew-fails
+setup
+at 600
+rm "$T/gateway_answers"
+fail_signal USR1
+run_until 615 720 15
+check "renew tried at every check from 60 s" "$(count '^kill -USR1 200$')" 4
+check "failures logged" "$(logged 'usable lease for [0-9]* s, renewing: could not send USR1')" 4
+check "nothing logged as sent" "$(logged ': sent')" 0
+check "renew progress kept" "$(state_value renew_done)" 0
+check "no release" "$(count '^kill -USR2')" 0
+heal_signal USR1
+at 735
+check "renew sent once the signal works" "$(logged 'usable lease for 120 s, renewing: sent USR1')" 1
+check "renew progress recorded" "$(state_value renew_done)" 1
+run_until 750 900 15
+check "release 180 s after the start" "$(logged_at 'releasing and renewing')" 795
+check "one release" "$(count '^kill -USR2 200$')" 1
+common_checks
+
+CASE=dhcp-release-first-signal-fails
+stale_lease_before_release
+fail_signal USR2
+run_until 795 825 15
+check "release tried at every check" "$(count '^kill -USR2 200$')" 3
+check "no renew after a refused release" "$(count '^kill -USR1 200$')" 1
+check "failures logged" "$(logged 'releasing and renewing: could not send USR2')" 3
+check "release progress and debt kept" "$(state_value rebind_done) $(state_value renew_owed)" "0 0"
+heal_signal USR2
+at 840
+check "release and renew sent once" "$(logged 'releasing and renewing: sent USR2 USR1')" 1
+check "release recorded" "$(state_value rebind_done) $(state_value renew_owed) $(state_value next_dhcp)" "1 0 2640"
+common_checks
+
+CASE=dhcp-renew-fails-after-release-with-usable-lease
+stale_lease_before_release
+fail_signal USR1
+at 795
+check "release sent first" "$(count '^kill -USR2 200$')" 1
+check "partial send logged" "$(logged 'releasing and renewing: sent USR2, could not send USR1')" 1
+check "debt recorded and release progress kept" "$(state_value renew_owed) $(state_value rebind_done)" "1 0"
+lease_usable_again
+heal_signal USR1
+at 810
+check "renew only at the next check" "$(count '^kill -USR2 200$') $(count '^kill -USR1 200$')" "1 3"
+check "retry logged" "$(logged 'renewing the lease after an incomplete release and renew: sent USR1')" 1
+check "debt cleared and spacing started" "$(state_value renew_owed) $(state_value rebind_done) $(state_value next_dhcp)" "0 1 2610"
+run_until 825 2580 15
+check "usable lease noticed" "$(logged 'lease and gateway usable again')" 1
+check "no further signal" "$(count '^kill -USR')" 4
+common_checks
+
+CASE=dhcp-renew-retry-keeps-failing
+stale_lease_before_release
+fail_signal USR1
+at 795
+lease_usable_again
+run_until 810 870 15
+check "release not repeated" "$(count '^kill -USR2 200$')" 1
+check "renew retried at every check" "$(count '^kill -USR1 200$')" 7
+check "failed retries logged" "$(logged 'incomplete release and renew: could not send USR1')" 5
+check "debt kept" "$(state_value renew_owed)" 1
+heal_signal USR1
+at 885
+check "retry lands" "$(logged 'incomplete release and renew: sent USR1')" 1
+check "debt cleared" "$(state_value renew_owed)" 0
+run_until 900 2500 30
+check "no signal after the retry" "$(count '^kill -USR')" 9
+common_checks
+
+CASE=dhcp-debt-survives-a-hold
+stale_lease_before_release
+fail_signal USR1
+at 795
+lease_usable_again
+heal_signal USR1
+touch "$T/run/recover-hold"
+run_until 810 1000 15
+check "no signal under hold" "$(count '^kill -USR')" 3
+check "debt kept under hold" "$(state_value renew_owed)" 1
+check "no hold decision logged" "$(logged 'hold: would')" 0
+rm "$T/run/recover-hold"
+at 1015
+check "renew only once the hold is gone" "$(count '^kill -USR2 200$') $(count '^kill -USR1 200$')" "1 3"
+check "debt cleared and release progress recorded" "$(state_value renew_owed) $(state_value rebind_done)" "0 1"
+run_until 1030 2800 30
+check "no signal afterwards" "$(count '^kill -USR')" 4
+common_checks
+
+CASE=dhcp-debt-and-improv-marker
+stale_lease_before_release
+fail_signal USR1
+at 795
+lease_usable_again
+: > "$T/run/improv-renew"
+at 810
+check "marker kept while the signal fails" "$(markers)" improv-renew
+check "Improv renew came first" "$(logged 'incomplete release')" 0
+heal_signal USR1
+at 825
+check "marker used and removed" "$(markers)" ""
+check "Improv renew logged" "$(logged 'requested DHCP renewal after Improv')" 1
+check "debt cleared by it" "$(state_value renew_owed)" 0
+check "no separate debt retry" "$(logged 'incomplete release')" 0
+run_until 840 1500 30
+check "no further signal" "$(count '^kill -USR2 200$') $(count '^kill -USR1 200$')" "1 4"
+common_checks
+
+CASE=dhcp-debt-cleared-by-reassociation
+stale_lease_before_release
+fail_signal USR1
+at 795
+heal_signal USR1
+scans_stuck
+run_until 810 840 15
+lease_usable_again
+associate
+at 855
+check "renew sent at reassociation" "$(logged 'renewing the lease after reassociation: sent USR1')" 1
+check "debt cleared" "$(state_value renew_owed)" 0
+check "old debt not retried" "$(logged 'incomplete release')" 0
+run_until 870 1500 30
+check "no signal beyond the reassociation renew" "$(count '^kill -USR')" 4
+common_checks
+
+CASE=dhcp-reassociation-renew-fails
+setup
+at 600
+scans_stuck
+run_until 615 645 15
+rm "$T/gateway_answers"
+fail_signal USR1
+associate
+run_until 660 705 15
+check "renew tried at every check" "$(count '^kill -USR1 200$')" 4
+check "failures logged" "$(logged 'renewing the lease after reassociation: could not send USR1')" 4
+check "nothing logged as sent" "$(logged 'after reassociation: sent')" 0
+check "reassociation renew still due" "$(state_value assoc) $(state_value renew_done)" "0 0"
+heal_signal USR1
+at 720
+check "renew lands" "$(logged 'after reassociation: sent USR1')" 1
+check "progress recorded" "$(state_value assoc) $(state_value renew_done)" "1 1"
+run_until 735 1100 15
+check "release 180 s after the renew" "$(logged_at 'releasing and renewing')" 900
+common_checks
+
+CASE=dhcp-spaced-renew-fails
+setup
+at 600
+rm "$T/gateway_answers"
+run_until 615 2580 15
+renews=$(count '^kill -USR1')
+check "ladder reached the spaced renew" "$(state_value next_dhcp)" 2595
+fail_signal USR1
+run_until 2595 2640 15
+check "spaced renew retried at every check" "$(count '^kill -USR1')" "$((renews + 4))"
+check "failures logged" "$(logged 'usable lease for [0-9]* s, renewing: could not send USR1')" 4
+check "spacing kept" "$(state_value next_dhcp)" 2595
+heal_signal USR1
+at 2655
+check "spaced renew lands" "$(state_value next_dhcp)" 4455
+run_until 2670 2700 15
+check "no repeated renew" "$(count '^kill -USR1')" "$((renews + 5))"
+common_checks
+
+CASE=dhcp-debt-ignored-while-the-watchdog-is-old
+setup
+printf 'ELF...healthy...' > "$T/proc/1/exe"
+echo renew_owed=1 > "$T/run/recover.state"
+run_until 600 900 15
+check "no signal" "$(count '^kill -USR')" 0
+check "debt kept" "$(state_value renew_owed)" 1
 common_checks
 
 CASE=daemon-missing
