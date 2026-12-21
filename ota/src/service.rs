@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
 use crate::measure::Sources;
 use crate::registry::{Device, Registry};
+
+const DISPATCH_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -123,6 +125,7 @@ struct Inner {
     live: BTreeMap<String, Live>,
     fatal: Option<String>,
     stop: bool,
+    flights: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -159,6 +162,23 @@ struct Fatal(String);
 impl<E: fmt::Display> From<E> for Fatal {
     fn from(e: E) -> Self {
         Fatal(e.to_string())
+    }
+}
+
+struct Flight<'a> {
+    service: &'a Service,
+    device: &'a str,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.service
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flights
+            .remove(self.device);
+        self.service.wake.notify_all();
     }
 }
 
@@ -228,6 +248,7 @@ impl Service {
                 live,
                 fatal: None,
                 stop: false,
+                flights: BTreeSet::new(),
             }),
             wake: Condvar::new(),
         })
@@ -443,14 +464,25 @@ impl Service {
         if !is_request(job) {
             return Err(Denied::Malformed);
         }
-        let (mut inner, device, repeated) = self.admit(request, Op::Abandon, device, Some(job))?;
-        if repeated {
-            return Ok(());
-        }
-        let open = inner.journal.entries().job(&device.id);
-        if open.is_none_or(|j| j.request != job) {
-            return Err(Denied::NotInTrial);
-        }
+        let deadline = Instant::now() + DISPATCH_WAIT;
+        let (mut inner, device) = loop {
+            let (inner, device, repeated) = self.admit(request, Op::Abandon, device, Some(job))?;
+            if repeated {
+                return Ok(());
+            }
+            let open = inner.journal.entries().job(&device.id);
+            if open.is_none_or(|j| j.request != job) {
+                return Err(Denied::NotInTrial);
+            }
+            if !inner.flights.contains(&device.id) {
+                break (inner, device);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Denied::Busy);
+            }
+            drop(self.wake.wait_timeout(inner, left).unwrap());
+        };
         match inner.control.abandon(&device.key) {
             Ok(()) => {}
             Err(ControlError::NoAttempt) => return Err(Denied::NotInTrial),
@@ -726,7 +758,7 @@ impl Service {
         let step = match own.map(|a| a.outcome) {
             None => self.prepare(device, link, job, since)?,
             Some(Outcome::Started) => match own {
-                Some(a) => self.follow(device, link, &a.order, job.op)?,
+                Some(a) => self.follow(device, link, &a.order, job)?,
                 None => Step::Again,
             },
             Some(Outcome::Committed) => Step::Finish(None),
@@ -929,7 +961,7 @@ impl Service {
                 return failed(code.to_owned());
             }
         }
-        self.demand(device, link, &order, job.op)?;
+        self.demand(device, link, &order, job)?;
         Ok(Step::Again)
     }
 
@@ -970,11 +1002,72 @@ impl Service {
         false
     }
 
-    fn demand(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<(), Fatal> {
+    fn running(&self) -> bool {
+        let inner = self.lock();
+        !inner.stop && inner.fatal.is_none()
+    }
+
+    fn reserve<'a>(&'a self, device: &'a Device, order: &Order, job: &Job) -> Option<Flight<'a>> {
+        let mut inner = self.lock();
+        if inner.stop || inner.fatal.is_some() {
+            return None;
+        }
+        let open = inner
+            .journal
+            .entries()
+            .job(&device.id)
+            .is_some_and(|j| j.request == job.request);
+        let started = attempts(&inner.control, device)
+            .nth(job.attempts_before)
+            .is_some_and(|a| a.outcome == Outcome::Started && a.order == *order);
+        if !open || !started || !inner.flights.insert(device.id.clone()) {
+            return None;
+        }
+        Some(Flight {
+            service: self,
+            device: &device.id,
+        })
+    }
+
+    fn dispatched<T>(
+        &self,
+        device: &Device,
+        order: &Order,
+        job: &Job,
+        send: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _flight = self.reserve(device, order, job)?;
+        Some(send())
+    }
+
+    fn commit(
+        &self,
+        device: &Device,
+        order: &Order,
+        job: &Job,
+        reach: impl FnOnce() -> bool,
+        confirm: impl FnOnce() -> Result<(), LinkError>,
+    ) -> Option<Result<(), LinkError>> {
+        if !self.approval_ready(device) {
+            return None;
+        }
+        self.dispatched(device, order, job, || {
+            if !reach() {
+                self.note(device, Some("commit_unreachable".to_owned()));
+                return None;
+            }
+            (self.approval_ready(device) && self.running()).then(confirm)
+        })
+        .flatten()
+    }
+
+    fn demand(&self, device: &Device, link: &Link, order: &Order, job: &Job) -> Result<(), Fatal> {
         if !self.approval_ready(device) {
             return Ok(());
         }
-        let Err(error) = link.try_slot(order, op == Op::Rollback) else {
+        let Some(Err(error)) = self.dispatched(device, order, job, || {
+            link.try_slot(order, job.op == Op::Rollback)
+        }) else {
             return Ok(());
         };
         self.note(device, Some(format!("trial_{}", describe(&error))));
@@ -998,7 +1091,13 @@ impl Service {
         Ok(())
     }
 
-    fn start_committed(&self, device: &Device, link: &Link) -> Result<(), Fatal> {
+    fn start_committed(
+        &self,
+        device: &Device,
+        link: &Link,
+        order: &Order,
+        job: &Job,
+    ) -> Result<(), Fatal> {
         let Some(seen) = self.observe(device, link, false)? else {
             return Ok(());
         };
@@ -1011,7 +1110,8 @@ impl Service {
         if by_itself
             && !seen.committed
             && !seen.undecided
-            && let Err(e) = link.reboot(seen.running.boot_id())
+            && let Some(Err(e)) =
+                self.dispatched(device, order, job, || link.reboot(seen.running.boot_id()))
         {
             note = format!("reboot_{}", describe(&e));
         }
@@ -1019,31 +1119,35 @@ impl Service {
         Ok(())
     }
 
-    fn follow(&self, device: &Device, link: &Link, order: &Order, op: Op) -> Result<Step, Fatal> {
+    fn follow(
+        &self,
+        device: &Device,
+        link: &Link,
+        order: &Order,
+        job: &Job,
+    ) -> Result<Step, Fatal> {
         let Some((reply, boot_id)) = self.receive(device, link)? else {
             return Ok(Step::Again);
         };
         match reply {
             Reply::NotYet => {
-                self.demand(device, link, order, op)?;
+                self.demand(device, link, order, job)?;
                 Ok(Step::Again)
             }
             Reply::Confirm(confirmation) => {
-                if !self.approval_ready(device) {
-                    return Ok(Step::Again);
+                let sent = self.commit(
+                    device,
+                    order,
+                    job,
+                    || link.reach(&boot_id),
+                    || link.confirm(&confirmation),
+                );
+                if let Some(sent) = sent {
+                    self.note(
+                        device,
+                        sent.err().map(|e| format!("commit_{}", describe(&e))),
+                    );
                 }
-                if !link.reach(&boot_id) {
-                    self.note(device, Some("commit_unreachable".to_owned()));
-                    return Ok(Step::Again);
-                }
-                if !self.approval_ready(device) {
-                    return Ok(Step::Again);
-                }
-                let note = match link.confirm(&confirmation) {
-                    Ok(()) => None,
-                    Err(e) => Some(format!("commit_{}", describe(&e))),
-                };
-                self.note(device, note);
                 Ok(Step::Again)
             }
             Reply::Undecided => {
@@ -1052,7 +1156,7 @@ impl Service {
                 Ok(Step::Again)
             }
             Reply::CommittedNotRunning => {
-                self.start_committed(device, link)?;
+                self.start_committed(device, link, order, job)?;
                 Ok(Step::Again)
             }
             Reply::Committed => Ok(Step::Finish(None)),
@@ -1066,5 +1170,364 @@ fn describe(e: &LinkError) -> String {
         LinkError::Silent => "device_silent".to_owned(),
         LinkError::Refused(why) => format!("device_refused:{why}"),
         LinkError::Uncertain(why) => format!("outcome_uncertain:{why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
+
+    use bootctl::confirm::SigningKey;
+    use bootctl::identity::{SystemId, hex};
+    use bootctl::slot::Slot;
+
+    use super::*;
+    use crate::registry::HEADER;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    fn request() -> String {
+        format!("{:032x}", NEXT.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn identity(n: u8) -> BuildIdentity {
+        BuildIdentity {
+            fit_sha256: [n; 32],
+            system: SystemId {
+                bytes: 8192,
+                sha256: [n + 1; 32],
+            },
+        }
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        service: Service,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let dir =
+                env::temp_dir().join(format!("ota-flight-{}-{}", std::process::id(), request()));
+            fs::create_dir(&dir).unwrap();
+            Ledger::create(&dir.join("ledger")).unwrap();
+            Journal::create(&dir.join("journal")).unwrap();
+            let key = hex(&SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
+            let build = |version: &str, n: u8| {
+                format!(
+                    "build {version} 100 {} 8192 {}\n",
+                    hex(&[n; 32]),
+                    hex(&[n + 1; 32])
+                )
+            };
+            let text = format!(
+                "{HEADER}\n{}{}device one {key} simulation:/flights/one 1.1 1.0,1.1\n",
+                build("1.0", 1),
+                build("1.1", 3),
+            );
+            let registry = Registry::parse(&text).unwrap();
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let service = Service::open(&dir, registry, key, Settings::default()).unwrap();
+            Fixture { dir, service }
+        }
+
+        fn trial(&self) -> (&Device, Order, Job) {
+            let device = self.service.registry.device("one").unwrap();
+            let order = Order {
+                device: device.key,
+                from_boot: [5; 16],
+                slot: Slot::B,
+                seq: 1,
+                build: identity(3),
+            };
+            let job = Job {
+                device: "one".to_owned(),
+                request: request(),
+                op: Op::Install,
+                version: "1.1".to_owned(),
+                attempts_before: 0,
+                from: None,
+                sent: true,
+            };
+            let mut inner = self.service.lock();
+            inner.control.begin(&order).unwrap();
+            assert!(inner.journal.update(|e| e.jobs.push(job.clone())).is_ok());
+            drop(inner);
+            (device, order, job)
+        }
+
+        fn latest(&self, device: &Device) -> Outcome {
+            let inner = self.service.lock();
+            attempts(&inner.control, device).last().unwrap().outcome
+        }
+
+        fn results(&self, request: &str) -> usize {
+            let inner = self.service.lock();
+            let entries = inner.journal.entries();
+            entries.done.iter().filter(|d| d.request == request).count()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _removed = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct Held {
+        arrived: mpsc::Receiver<()>,
+        resume: mpsc::Sender<()>,
+    }
+
+    impl Held {
+        fn wait(&self) {
+            self.arrived
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the dispatch never started");
+        }
+
+        fn release(&self) {
+            self.resume.send(()).unwrap();
+        }
+    }
+
+    fn parked() -> (impl FnOnce() + Send, Held) {
+        let (arrive, arrived) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let park = move || {
+            arrive.send(()).unwrap();
+            let _released = resumed.recv_timeout(Duration::from_secs(30));
+        };
+        (park, Held { arrived, resume })
+    }
+
+    #[test]
+    fn only_the_current_job_with_its_own_started_order_may_dispatch() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let sends = |o: &Order, j: &Job| f.service.dispatched(device, o, j, || ()).is_some();
+        assert!(sends(&order, &job));
+        assert!(!sends(&Order { seq: 2, ..order }, &job));
+        assert!(!sends(
+            &Order {
+                slot: Slot::A,
+                ..order
+            },
+            &job
+        ));
+        let other = Job {
+            request: request(),
+            ..job.clone()
+        };
+        assert!(!sends(&order, &other));
+        let earlier = Job {
+            attempts_before: 1,
+            ..job.clone()
+        };
+        assert!(!sends(&order, &earlier));
+        assert!(sends(&order, &job));
+    }
+
+    #[test]
+    fn a_second_dispatch_on_a_device_is_refused_and_leaves_the_first_reserved() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        thread::scope(|s| {
+            let (park, held) = parked();
+            s.spawn(|| service.dispatched(device, &order, &job, park));
+            held.wait();
+            let ran = AtomicBool::new(false);
+            let second = service.dispatched(device, &order, &job, || {
+                ran.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(second, None);
+            assert!(!ran.load(Ordering::SeqCst));
+            let abandoned = service.abandon(&request(), "one", &job.request);
+            assert_eq!(abandoned, Err(Denied::Busy));
+            assert_eq!(f.latest(device), Outcome::Started);
+            held.release();
+        });
+        assert_eq!(f.service.abandon(&request(), "one", &job.request), Ok(()));
+        assert_eq!(f.latest(device), Outcome::Failed);
+    }
+
+    #[test]
+    fn nothing_is_dispatched_after_a_stop() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        f.service.stop();
+        assert_eq!(f.service.dispatched(device, &order, &job, || ()), None);
+        assert!(f.service.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_dispatched_after_a_fatal_error() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let mut inner = f.service.lock();
+        f.service.fail(&mut inner, "the journal failed".to_owned());
+        drop(inner);
+        assert_eq!(f.service.dispatched(device, &order, &job, || ()), None);
+        assert!(f.service.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_of_an_abandon() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        thread::scope(|s| {
+            let (park, held) = parked();
+            s.spawn(|| service.dispatched(device, &order, &job, park));
+            held.wait();
+            let waiting = s.spawn(|| service.abandon(&request(), "one", &job.request));
+            thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished());
+            service.stop();
+            assert_eq!(waiting.join().unwrap(), Err(Denied::Stopped));
+            held.release();
+        });
+        assert_eq!(f.latest(device), Outcome::Started);
+    }
+
+    #[test]
+    fn identical_abandons_waiting_together_record_one_result() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        let same = request();
+        thread::scope(|s| {
+            let (park, held) = parked();
+            s.spawn(|| service.dispatched(device, &order, &job, park));
+            held.wait();
+            let waiting: Vec<_> = (0..3)
+                .map(|_| s.spawn(|| service.abandon(&same, "one", &job.request)))
+                .collect();
+            thread::sleep(Duration::from_millis(200));
+            assert!(waiting.iter().all(|w| !w.is_finished()));
+            held.release();
+            for w in waiting {
+                assert_eq!(w.join().unwrap(), Ok(()));
+            }
+        });
+        assert_eq!(f.results(&same), 1);
+        assert_eq!(f.latest(device), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_panicking_dispatch_releases_its_reservation() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            f.service
+                .dispatched(device, &order, &job, || panic!("the send failed"))
+        }));
+        assert!(panicked.is_err());
+        let started = Instant::now();
+        assert_eq!(f.service.abandon(&request(), "one", &job.request), Ok(()));
+        assert!(started.elapsed() < DISPATCH_WAIT);
+    }
+
+    #[test]
+    fn a_hung_reach_holds_the_abandon_back_and_the_confirmation_still_goes_out() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        let again = request();
+        thread::scope(|s| {
+            let (park, held) = parked();
+            let committing = s.spawn(|| {
+                let reach = || {
+                    park();
+                    true
+                };
+                service.commit(device, &order, &job, reach, || Ok(()))
+            });
+            held.wait();
+            assert_eq!(
+                service.abandon(&again, "one", &job.request),
+                Err(Denied::Busy)
+            );
+            assert_eq!(f.latest(device), Outcome::Started);
+            held.release();
+            assert_eq!(committing.join().unwrap(), Some(Ok(())));
+        });
+        assert_eq!(f.service.abandon(&again, "one", &job.request), Ok(()));
+        assert_eq!(f.results(&again), 1);
+        assert_eq!(f.latest(device), Outcome::Failed);
+    }
+
+    #[test]
+    fn no_confirmation_follows_an_abandon() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        assert_eq!(f.service.abandon(&request(), "one", &job.request), Ok(()));
+        let sent = f.service.commit(
+            device,
+            &order,
+            &job,
+            || unreachable!("reached after the abandon"),
+            || unreachable!("confirmed after the abandon"),
+        );
+        assert_eq!(sent, None);
+    }
+
+    #[test]
+    fn an_unreachable_device_is_not_sent_a_confirmation() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let sent = f.service.commit(
+            device,
+            &order,
+            &job,
+            || false,
+            || unreachable!("confirmed without a reach"),
+        );
+        assert_eq!(sent, None);
+        let note = f.service.status()[0].note.clone();
+        assert_eq!(note.as_deref(), Some("commit_unreachable"));
+        assert_eq!(f.latest(device), Outcome::Started);
+    }
+
+    #[test]
+    fn no_confirmation_follows_a_stop_during_the_reach() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        let sent = service.commit(
+            device,
+            &order,
+            &job,
+            || {
+                service.stop();
+                true
+            },
+            || unreachable!("confirmed after the stop"),
+        );
+        assert_eq!(sent, None);
+    }
+
+    #[test]
+    fn no_confirmation_follows_a_fatal_error_during_the_reach() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        let sent = service.commit(
+            device,
+            &order,
+            &job,
+            || {
+                let mut inner = service.lock();
+                service.fail(&mut inner, "the journal failed".to_owned());
+                true
+            },
+            || unreachable!("confirmed after the fatal error"),
+        );
+        assert_eq!(sent, None);
     }
 }

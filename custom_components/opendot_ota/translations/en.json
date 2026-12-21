@@ -66,7 +66,7 @@
     "attempt_open": { "message": "A trial of this device is still open." },
     "build_failed": { "message": "{version} is blocked on all devices. Allow a retry first." },
     "build_not_available": { "message": "The approved files of {version} are missing or damaged in the controller. Nothing was sent to the device." },
-    "busy": { "message": "Another update or rollback of this device is in progress." },
+    "busy": { "message": "The controller is busy with this device. An update or rollback is open, or a trial command is still in progress. This request was refused. Check the trial and the reported version before trying again." },
     "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
     "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
     "device_silent": { "message": "The device does not answer. {version} was not tried." },
