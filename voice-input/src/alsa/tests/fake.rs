@@ -49,10 +49,21 @@ struct Params {
     avail_min: c_ulong,
 }
 
+#[cfg(opendot_ul9)]
+#[derive(Clone, Copy)]
+pub(in crate::alsa) struct Cut {
+    pub(in crate::alsa) stream: usize,
+    pub(in crate::alsa) channel: usize,
+    pub(in crate::alsa) frame: usize,
+    pub(in crate::alsa) end: usize,
+}
+
 #[derive(Default)]
 struct Fake {
     #[cfg(opendot_ul9)]
     routes: Vec<(&'static str, u32)>,
+    #[cfg(opendot_ul9)]
+    cuts: Vec<Cut>,
     #[cfg(opendot_ul9)]
     route: Vec<u8>,
     hardware: Option<Hardware>,
@@ -499,12 +510,34 @@ unsafe extern "C" fn snd_pcm_readi(pcm: *mut c_void, buf: *mut c_void, frames: c
         if valid {
             let value = if restarted(f) { 0x91 } else { 0x71 };
             unsafe { ptr::write_bytes(buf.cast::<u8>(), value, PERIOD * FRAME_BYTES) };
+            #[cfg(opendot_ul9)]
+            unsafe {
+                zero_cuts(f, buf.cast::<u8>())
+            };
         }
         match f.fallible("snd_pcm_readi") {
             Some(How::Code(code)) => c_long::from(code),
             _ => frames as c_long,
         }
     })
+}
+
+#[cfg(opendot_ul9)]
+unsafe fn zero_cuts(f: &Fake, bytes: *mut u8) {
+    let streams = f.calls.iter().filter(|n| **n == "snd_pcm_start").count();
+    let read = f
+        .calls
+        .iter()
+        .rev()
+        .take_while(|n| **n != "snd_pcm_start")
+        .filter(|n| **n == "snd_pcm_readi")
+        .count();
+    for cut in f.cuts.iter().filter(|cut| cut.stream == streams) {
+        let start = read * PERIOD;
+        for frame in cut.frame.saturating_sub(start)..cut.end.saturating_sub(start).min(PERIOD) {
+            unsafe { ptr::write_bytes(bytes.add(frame * FRAME_BYTES + cut.channel * 4), 0, 4) };
+        }
+    }
 }
 
 fn stamp(periods: usize) -> timespec {
@@ -560,6 +593,11 @@ unsafe extern "C" fn snd_pcm_status_get_trigger_htstamp(
         f.holds("snd_pcm_status_get_trigger_htstamp", status, "status");
         unsafe { time.write(stamp(trigger(f))) };
     });
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn set_cuts(cuts: &[Cut]) {
+    with(|f| f.cuts = cuts.to_vec());
 }
 
 #[cfg(opendot_ul9)]

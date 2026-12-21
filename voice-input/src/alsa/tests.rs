@@ -3,6 +3,8 @@ pub(super) use fake::clock_gettime;
 
 use super::{OpenError, PERIOD, Stream, identity};
 use crate::{FRAME_BYTES, capture::Fault};
+#[cfg(opendot_ul9)]
+pub(super) use fake::Cut;
 use fake::{Fail, Hardware, How, Record};
 
 const EIO: i32 = -libc::EIO;
@@ -381,6 +383,28 @@ pub(super) fn with_ul9(sku: micprobe::frame::Sku, xrun: bool, resumed: bool, run
         count(&record, "snd_pcm_wait"),
         if resumed { 121 } else { 61 }
     );
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn with_cut_ul9(
+    sku: micprobe::frame::Sku,
+    cuts: &[Cut],
+    stop_faults: &[(&'static str, usize)],
+    streams: usize,
+    run: impl FnOnce(),
+) {
+    let faults: Vec<Fail> = stop_faults
+        .iter()
+        .map(|&(name, nth)| fail(name, nth, How::Code(EIO)))
+        .collect();
+    fake::install(TARGETS[0].1, &faults);
+    fake::set_routes(sku);
+    fake::set_cuts(cuts);
+    run();
+    let record = finished(&faults);
+    for call in ["snd_pcm_start", "snd_pcm_drop", "snd_pcm_close"] {
+        assert_eq!(count(&record, call), streams, "{call}");
+    }
 }
 
 #[cfg(opendot_ul9)]

@@ -11,6 +11,7 @@ use micprobe::{
     mute::{Closed, MuteReading},
     mute_sensor::Status,
     split::Pipeline,
+    timeline::TimedReading,
 };
 use std::{io, path::Path, sync::Arc};
 
@@ -71,9 +72,7 @@ impl Ul9 {
                 .map_err(|_| Fault::State)?
                 .checked
                 .reading();
-            return self
-                .pump
-                .resume_after(reading.reading, self.switch.failed());
+            return self.pump.resume_with(reading, self.switch.failed());
         }
         self.pump.period_with(released, |pipeline, clock, shared| {
             let start = clock();
@@ -111,10 +110,11 @@ impl Drop for Scratch {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Resume {
     Waiting,
     Confirming,
+    Parked(u64),
 }
 
 struct Pump {
@@ -147,12 +147,28 @@ impl Pump {
         })
     }
 
+    fn resume_with(&mut self, reading: TimedReading, failed: bool) -> Result<State, Fault> {
+        let level = match self.resume {
+            Some(Resume::Parked(since_ns)) if reading.taken_ns <= since_ns => MuteReading::Unknown,
+            _ => reading.reading,
+        };
+        self.resume_after(level, failed)
+    }
+
     fn resume_after(&mut self, level: MuteReading, failed: bool) -> Result<State, Fault> {
         let previous = self.resume.take().ok_or(Fault::State)?;
         if failed {
             return Err(Fault::State);
         }
         let reason = match level {
+            MuteReading::Muted if matches!(previous, Resume::Parked(_)) => {
+                self.resume = Some(Resume::Waiting);
+                Closed::Muted
+            }
+            _ if matches!(previous, Resume::Parked(_)) => {
+                self.resume = Some(previous);
+                Closed::SuspectCut
+            }
             MuteReading::Unmuted if previous == Resume::Confirming => {
                 self.stream = Some(Self::open_stream(self.sku).map_err(|_| Fault::State)?);
                 Closed::Settling
@@ -216,6 +232,12 @@ impl Pump {
                 self.core.doubt(reason);
                 self.stop()?;
                 self.resume = Some(Resume::Waiting);
+            } else if state == State::Closed(Reason::Gate(Closed::SuspectCut)) {
+                self.core.doubt(Reason::Gate(Closed::SuspectCut));
+                self.stop()?;
+                self.resume = Some(Resume::Parked(
+                    timing.end.mono_ns.saturating_add(timing.end.uncertainty_ns),
+                ));
             } else {
                 self.stop()?;
             }
@@ -226,8 +248,11 @@ impl Pump {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{Cut, with_cut_ul9};
     use super::*;
+    use crate::Session;
     use crate::{Policy, Read};
+    use micprobe::frame::UL9_CHANNELS;
     use micprobe::{frame::UL9_RATE, mute::MuteReading, timeline::TimedReading};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -419,6 +444,413 @@ mod tests {
                     assert!(tap.start(160).is_none());
                     assert!(pump.stream.is_none());
                     assert_eq!(pump.period_with(|_, _| {}, clean), Err(Fault::State));
+                });
+            }
+        }
+    }
+
+    const CUT: usize = 70 * PERIOD;
+    const STEP_NS: u64 = 20_000_000;
+
+    struct Rig {
+        ns: Arc<AtomicU64>,
+        pump: Pump,
+        tap: Tap,
+    }
+
+    impl Rig {
+        fn new(sku: Sku) -> Self {
+            let ns = Arc::new(AtomicU64::new(1_000_000_000));
+            let clock: Clock = Arc::new({
+                let ns = ns.clone();
+                move || ns.load(Ordering::SeqCst)
+            });
+            let (core, tap) = Core::new(
+                Layout::ul9(sku),
+                1,
+                Policy::simulated(
+                    UL9_RATE,
+                    micprobe::mute::Evidence {
+                        polarity: micprobe::mute_sensor::Polarity::SetMeansMuted,
+                        latency_bound_ms: std::num::NonZeroU32::new(250),
+                    },
+                ),
+                clock,
+            )
+            .unwrap();
+            let pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
+            Self { ns, pump, tap }
+        }
+
+        fn period(&mut self, allow: bool) -> Result<State, Fault> {
+            self.period_with_levels(allow, MuteReading::Unmuted, Some(MuteReading::Unmuted))
+        }
+
+        fn period_with_levels(
+            &mut self,
+            allow: bool,
+            cached: MuteReading,
+            checked: Option<MuteReading>,
+        ) -> Result<State, Fault> {
+            self.ns.fetch_add(STEP_NS, Ordering::SeqCst);
+            self.pump.period_with(
+                |_, _| assert!(allow),
+                |pipeline, clock, _| {
+                    let taken_ns = clock();
+                    pipeline.observe(TimedReading {
+                        reading: cached,
+                        taken_ns,
+                    });
+                    if let Some(checked) = checked {
+                        pipeline.confirm_simulated(TimedReading {
+                            reading: checked,
+                            taken_ns,
+                        });
+                    }
+                    Ok((Status::Ok, Some(taken_ns)))
+                },
+            )
+        }
+
+        fn session(&mut self) -> Session {
+            for i in 0..30 {
+                self.period(i >= 5).unwrap();
+            }
+            let session = self.tap.start(16000).unwrap();
+            for _ in 0..30 {
+                assert_eq!(self.period(true), Ok(State::Open));
+            }
+            session
+        }
+
+        fn before_cut(&mut self) {
+            for _ in 60..CUT / PERIOD + 2 {
+                assert_eq!(self.period(true), Ok(State::Open));
+            }
+        }
+
+        fn until_cut(&mut self) -> Result<State, Fault> {
+            self.before_cut();
+            self.period(false)
+        }
+
+        fn read(&mut self, reading: MuteReading, taken_ns: u64) -> Result<State, Fault> {
+            self.pump
+                .resume_with(TimedReading { reading, taken_ns }, false)
+        }
+
+        fn parked_since(&self) -> u64 {
+            match self.pump.resume {
+                Some(Resume::Parked(since_ns)) => since_ns,
+                other => panic!("not parked: {other:?}"),
+            }
+        }
+
+        fn assert_nothing_usable(&self) {
+            assert!(self.pump.stream.is_none());
+            assert!(self.pump.scratch.0.iter().all(|v| *v == 0));
+            assert!(self.tap.start(160).is_none());
+        }
+    }
+
+    fn silence(sku: Sku, stream: usize, frame: usize, mics_only: bool) -> Vec<Cut> {
+        let mics = Layout::ul9(sku).mics();
+        (0..UL9_CHANNELS)
+            .filter(|channel| !mics_only || mics.contains(channel))
+            .map(|channel| Cut {
+                stream,
+                channel,
+                frame,
+                end: usize::MAX,
+            })
+            .collect()
+    }
+
+    const PARKED: Result<State, Fault> = Ok(State::Closed(Reason::Gate(Closed::SuspectCut)));
+    const MUTED: Result<State, Fault> = Ok(State::Closed(Reason::Gate(Closed::Muted)));
+
+    #[test]
+    fn lost_confirmation_during_a_total_cut_uses_normal_recovery() {
+        use MuteReading::{Unknown, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            for (cached, checked, expected) in [
+                (Unmuted, Some(Unknown), Closed::HardwareUnconfirmed),
+                (Unknown, Some(Unknown), Closed::HardwareUnconfirmed),
+                (Unknown, None, Closed::Unknown),
+            ] {
+                with_cut_ul9(sku, &silence(sku, 1, CUT, true), &[], 2, || {
+                    let mut rig = Rig::new(sku);
+                    let mut old = rig.session();
+                    rig.before_cut();
+                    assert_eq!(
+                        rig.period_with_levels(false, cached, checked),
+                        Ok(State::Closed(Reason::Gate(expected)))
+                    );
+                    rig.assert_nothing_usable();
+                    assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+                    assert_eq!(rig.pump.resume, Some(Resume::Waiting));
+                    let now = rig.ns.load(Ordering::SeqCst);
+                    assert_eq!(
+                        rig.read(Unmuted, now + STEP_NS),
+                        Ok(State::Closed(Reason::Gate(Closed::HardwareUnconfirmed)))
+                    );
+                    assert_eq!(
+                        rig.read(Unmuted, now + 2 * STEP_NS),
+                        Ok(State::Closed(Reason::Gate(Closed::Settling)))
+                    );
+                    assert!(rig.pump.stream.is_some());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_inside_the_block_that_crosses_the_threshold_is_terminal() {
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            let mut cuts = silence(sku, 1, CUT, true);
+            for cut in &mut cuts {
+                cut.end = CUT + 2 * PERIOD + PERIOD / 2 + 1;
+            }
+            with_cut_ul9(sku, &cuts, &[], 1, || {
+                let mut rig = Rig::new(sku);
+                let mut old = rig.session();
+                assert_eq!(
+                    rig.until_cut(),
+                    Ok(State::Closed(Reason::Gate(Closed::Unsynced)))
+                );
+                rig.assert_nothing_usable();
+                assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+                assert!(rig.pump.resume.is_none());
+                assert_eq!(rig.read(MuteReading::Muted, u64::MAX), Err(Fault::State));
+            });
+        }
+    }
+
+    #[test]
+    fn a_cut_of_every_microphone_parks_the_pump_with_nothing_left_to_use() {
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            for mics_only in [false, true] {
+                with_cut_ul9(sku, &silence(sku, 1, CUT, mics_only), &[], 1, || {
+                    let mut rig = Rig::new(sku);
+                    let mut old = rig.session();
+                    let mut data = [0; 160];
+                    assert_eq!(old.read(&mut data), Read::Samples);
+                    assert!(data.iter().all(|v| *v > 0));
+                    assert_eq!(rig.until_cut(), PARKED);
+                    rig.parked_since();
+                    rig.assert_nothing_usable();
+                    assert_eq!(old.read(&mut data), Read::Lost);
+                    assert!(rig.tap.dropped() > 0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_mute_after_the_cut_starts_the_normal_unmute_sequence() {
+        use MuteReading::{Muted, Unknown, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            with_cut_ul9(sku, &silence(sku, 1, CUT, false), &[], 2, || {
+                let mut rig = Rig::new(sku);
+                let mut old = rig.session();
+                let mut data = [0; 160];
+                assert_eq!(rig.until_cut(), PARKED);
+                let since = rig.parked_since();
+                for step in 1..=5 {
+                    assert_eq!(rig.read(Unmuted, since + step * STEP_NS), PARKED);
+                }
+                assert_eq!(rig.read(Unknown, since + 6 * STEP_NS), PARKED);
+                for stale in [since - STEP_NS, since] {
+                    assert_eq!(rig.read(Muted, stale), PARKED);
+                }
+                assert_eq!(rig.read(Unmuted, since + 7 * STEP_NS), PARKED);
+                rig.parked_since();
+                rig.assert_nothing_usable();
+                assert_eq!(rig.read(Muted, since + 8 * STEP_NS), MUTED);
+                assert_eq!(rig.pump.resume, Some(Resume::Waiting));
+                for level in [Unmuted, Unknown, Unmuted, Muted, Unmuted] {
+                    assert!(matches!(
+                        rig.read(level, since + 9 * STEP_NS),
+                        Ok(State::Closed(_))
+                    ));
+                    assert!(rig.pump.resume.is_some());
+                    rig.assert_nothing_usable();
+                }
+                assert_eq!(old.read(&mut data), Read::Lost);
+                assert_eq!(
+                    rig.read(Unmuted, since + 10 * STEP_NS),
+                    Ok(State::Closed(Reason::Gate(Closed::Settling)))
+                );
+                assert!(rig.pump.resume.is_none());
+                assert!(rig.tap.start(160).is_none());
+                rig.ns.store(3_000_000_000, Ordering::SeqCst);
+                let mut fresh = rig.session();
+                assert_eq!(old.read(&mut data), Read::Lost);
+                assert_eq!(fresh.read(&mut data), Read::Samples);
+                assert!(data.iter().all(|v| *v < 0));
+                rig.pump.stop().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn without_a_mute_reading_the_pump_stays_parked_and_never_reopens() {
+        use MuteReading::{Unknown, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            with_cut_ul9(sku, &silence(sku, 1, CUT, false), &[], 1, || {
+                let mut rig = Rig::new(sku);
+                let mut old = rig.session();
+                assert_eq!(rig.until_cut(), PARKED);
+                let since = rig.parked_since();
+                for step in 1..=300 {
+                    let level = if step % 3 == 0 { Unknown } else { Unmuted };
+                    assert_eq!(rig.read(level, since + step * STEP_NS), PARKED);
+                }
+                assert_eq!(rig.parked_since(), since);
+                rig.assert_nothing_usable();
+                assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+            });
+        }
+    }
+
+    #[test]
+    fn a_failed_switch_ends_the_pump_whether_parked_waiting_or_confirming() {
+        use MuteReading::{Muted, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            for stage in 0..3 {
+                with_cut_ul9(sku, &silence(sku, 1, CUT, false), &[], 1, || {
+                    let mut rig = Rig::new(sku);
+                    let _old = rig.session();
+                    assert_eq!(rig.until_cut(), PARKED);
+                    let since = rig.parked_since();
+                    if stage > 0 {
+                        assert_eq!(rig.read(Muted, since + STEP_NS), MUTED);
+                    }
+                    if stage > 1 {
+                        assert!(rig.read(Unmuted, since + 2 * STEP_NS).is_ok());
+                    }
+                    let failed = TimedReading {
+                        reading: Muted,
+                        taken_ns: since + 3 * STEP_NS,
+                    };
+                    assert_eq!(rig.pump.resume_with(failed, true), Err(Fault::State));
+                    assert!(rig.pump.resume.is_none());
+                    for level in [Unmuted, Muted] {
+                        assert_eq!(rig.read(level, since + 4 * STEP_NS), Err(Fault::State));
+                    }
+                    assert_eq!(rig.period(true), Err(Fault::State));
+                    rig.assert_nothing_usable();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_ends_the_pump_instead_of_parking_it() {
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            for call in ["snd_pcm_drop", "snd_pcm_close"] {
+                with_cut_ul9(sku, &silence(sku, 1, CUT, false), &[(call, 1)], 1, || {
+                    let mut rig = Rig::new(sku);
+                    let mut old = rig.session();
+                    assert_eq!(rig.until_cut(), Err(Fault::Errno(-libc::EIO)));
+                    assert!(rig.pump.resume.is_none());
+                    rig.assert_nothing_usable();
+                    assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+                    assert!(rig.tap.dropped() > 0);
+                    assert_eq!(rig.read(MuteReading::Muted, u64::MAX), Err(Fault::State));
+                    assert_eq!(rig.period(true), Err(Fault::State));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_after_reopening_needs_its_own_fresh_mute() {
+        use MuteReading::{Muted, Unmuted};
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            let mut cuts = silence(sku, 1, CUT, false);
+            cuts.extend(silence(sku, 2, 0, false));
+            with_cut_ul9(sku, &cuts, &[], 2, || {
+                let mut rig = Rig::new(sku);
+                let mut old = rig.session();
+                assert_eq!(rig.until_cut(), PARKED);
+                let first = rig.parked_since();
+                assert_eq!(rig.read(Muted, first + STEP_NS), MUTED);
+                assert!(rig.read(Unmuted, first + 2 * STEP_NS).is_ok());
+                assert_eq!(
+                    rig.read(Unmuted, first + 3 * STEP_NS),
+                    Ok(State::Closed(Reason::Gate(Closed::Settling)))
+                );
+                rig.ns.store(3_000_000_000, Ordering::SeqCst);
+                let mut state = State::Open;
+                for _ in 0..40 {
+                    state = rig.period(false).unwrap();
+                    if state == State::Closed(Reason::Gate(Closed::SuspectCut)) {
+                        break;
+                    }
+                    assert!(matches!(
+                        state,
+                        State::Closed(Reason::Gate(Closed::Settling | Closed::RateUnqualified))
+                    ));
+                }
+                assert_eq!(state, State::Closed(Reason::Gate(Closed::SuspectCut)));
+                let second = rig.parked_since();
+                assert!(second > first + 3 * STEP_NS);
+                rig.assert_nothing_usable();
+                for stale in [first + 4 * STEP_NS, second] {
+                    assert_eq!(rig.read(Muted, stale), PARKED);
+                }
+                assert_eq!(rig.read(Unmuted, second + STEP_NS), PARKED);
+                assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+                assert_eq!(rig.read(Muted, second + 2 * STEP_NS), MUTED);
+            });
+        }
+    }
+
+    #[test]
+    fn a_partial_cut_stays_terminal_and_so_does_a_one_frame_skew_at_a_block_end() {
+        use MuteReading::{Muted, Unmuted};
+        let partial = Ok(State::Closed(Reason::Gate(Closed::PartialCut)));
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            let mics = Layout::ul9(sku).mics();
+            let one = [Cut {
+                stream: 1,
+                channel: mics[0],
+                frame: CUT,
+                end: usize::MAX,
+            }];
+            let edge = CUT + PERIOD / 2;
+            let at = |skewed: bool| -> Vec<Cut> {
+                mics.iter()
+                    .enumerate()
+                    .map(|(i, &channel)| Cut {
+                        stream: 1,
+                        channel,
+                        frame: edge + usize::from(skewed && i > 0),
+                        end: usize::MAX,
+                    })
+                    .collect()
+            };
+            for (cuts, expected) in [
+                (one.to_vec(), partial),
+                (at(true), partial),
+                (at(false), PARKED),
+            ] {
+                with_cut_ul9(sku, &cuts, &[], 1, || {
+                    let mut rig = Rig::new(sku);
+                    let mut old = rig.session();
+                    assert_eq!(rig.until_cut(), expected);
+                    rig.assert_nothing_usable();
+                    assert_eq!(old.read(&mut [0; 160]), Read::Lost);
+                    if expected == partial {
+                        assert!(rig.pump.resume.is_none());
+                        for level in [Muted, Unmuted, Unmuted] {
+                            assert_eq!(rig.read(level, u64::MAX), Err(Fault::State));
+                        }
+                        assert_eq!(rig.period(true), Err(Fault::State));
+                    } else {
+                        rig.parked_since();
+                    }
                 });
             }
         }

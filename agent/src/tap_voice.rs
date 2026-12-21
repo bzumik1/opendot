@@ -97,3 +97,18 @@ pub(crate) fn update(
     }
     voice.captured();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_input_never_unmutes() {
+        for closed in [Closed::SuspectCut, Closed::PartialCut] {
+            assert_eq!(
+                mute(State::Closed(Reason::Gate(closed))),
+                Some(Mute::Unknown)
+            );
+        }
+    }
+}
