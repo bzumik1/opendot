@@ -29,7 +29,7 @@ use std::{
 };
 use voice_input::{
     Reason, State,
-    alsa::live::{Sku, Ul9},
+    alsa::live::{RouteProfile, Sku, Ul9},
 };
 use wake_word::{Detector, MAX_MODEL};
 
@@ -132,6 +132,17 @@ fn button_only_selected(model: &OsStr) -> Result<bool, String> {
     }
 }
 
+fn route_profile(sku: Sku, button_only: bool) -> RouteProfile {
+    if cfg!(all(feature = "ul9-button", not(feature = "ul9-improv")))
+        && button_only
+        && sku == Sku::Tlv320adc5140
+    {
+        RouteProfile::TiCaptureOnly
+    } else {
+        RouteProfile::WithReferences(sku)
+    }
+}
+
 struct Stopped(Mutex<Receiver<bool>>);
 
 impl Closing for Stopped {
@@ -185,8 +196,13 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         )?)?)
     };
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
-    let (mut capture, tap) = Ul9::open(Path::new(input), Path::new(cpld), sku, microphone)
-        .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
+    let (mut capture, tap) = Ul9::open_with_profile(
+        Path::new(input),
+        Path::new(cpld),
+        route_profile(sku, button_only),
+        microphone,
+    )
+    .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
     #[cfg(feature = "ul9-button")]
     let keys = buttons::open(Path::new(input))?;
     #[cfg(feature = "ul9-ring")]
@@ -424,6 +440,22 @@ mod tests {
     }
 
     #[test]
+    fn capture_only_requires_the_dedicated_ti_action_mode() {
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            assert_eq!(route_profile(sku, false), RouteProfile::WithReferences(sku));
+        }
+        assert_eq!(
+            route_profile(Sku::Ak5704, true),
+            RouteProfile::WithReferences(Sku::Ak5704)
+        );
+        let ti = route_profile(Sku::Tlv320adc5140, true);
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+        assert_eq!(ti, RouteProfile::TiCaptureOnly);
+        #[cfg(any(not(feature = "ul9-button"), feature = "ul9-improv"))]
+        assert_eq!(ti, RouteProfile::WithReferences(Sku::Tlv320adc5140));
+    }
+
+    #[test]
     fn only_the_exact_option_selects_button_only_and_only_in_the_button_build() {
         for model in [
             "",
@@ -496,8 +528,15 @@ mod tests {
     #[test]
     fn button_only_loads_no_model_and_stops_at_the_same_unverified_mute_gate() {
         let key = KeyFile::create("button-only-gate");
-        let refused = serve(&arguments(key.path(), BUTTON_ONLY)).unwrap_err();
-        assert!(refused.starts_with("UL9 unavailable"), "{refused}");
+        for sku in ["tlv320adc5140", "ak5704"] {
+            let mut args = arguments(key.path(), BUTTON_ONLY);
+            args[4] = sku.into();
+            let refused = serve(&args).unwrap_err();
+            assert!(
+                refused.contains("unverified microphone mute switch"),
+                "{refused}"
+            );
+        }
         let missing = serve(&arguments(key.path(), "/nonexistent/model.tflite")).unwrap_err();
         assert!(
             missing.starts_with("cannot read /nonexistent/model.tflite"),

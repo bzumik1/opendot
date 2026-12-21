@@ -15,6 +15,26 @@ use micprobe::{
 };
 use std::{io, path::Path, sync::Arc};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteProfile {
+    WithReferences(Sku),
+    TiCaptureOnly,
+}
+
+impl RouteProfile {
+    pub(super) fn layout(self) -> Layout {
+        match self {
+            Self::WithReferences(sku) => Layout::ul9(sku),
+            Self::TiCaptureOnly => {
+                let mut layout = Layout::ul9(Sku::Tlv320adc5140);
+                layout.routes.truncate(4);
+                layout.roles[4..].fill(micprobe::frame::Role::Unrouted);
+                layout
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Switch(io::Error),
@@ -34,7 +54,16 @@ impl Ul9 {
         sku: Sku,
         microphone: usize,
     ) -> Result<(Self, Tap), Error> {
-        let layout = Layout::ul9(sku);
+        Self::open_with_profile(input, cpld, RouteProfile::WithReferences(sku), microphone)
+    }
+
+    pub fn open_with_profile(
+        input: &Path,
+        cpld: &Path,
+        profile: RouteProfile,
+        microphone: usize,
+    ) -> Result<(Self, Tap), Error> {
+        let layout = profile.layout();
         if microphone >= layout.mics().len() {
             return Err(Error::Configuration);
         }
@@ -48,7 +77,7 @@ impl Ul9 {
             Core::new(layout, microphone, policy, clock).ok_or(Error::Configuration)?;
         Ok((
             Self {
-                pump: Pump::start(core, sku, level)?,
+                pump: Pump::start(core, profile, level)?,
                 switch,
             },
             tap,
@@ -118,7 +147,7 @@ enum Resume {
 }
 
 struct Pump {
-    sku: Sku,
+    profile: RouteProfile,
     core: Core,
     stream: Option<Stream>,
     scratch: Scratch,
@@ -126,21 +155,24 @@ struct Pump {
 }
 
 impl Pump {
-    fn open_stream(sku: Sku) -> Result<Stream, OpenError> {
+    fn open_stream(profile: RouteProfile) -> Result<Stream, OpenError> {
         Stream::start_checked(&identity::UL9, |ctl| unsafe {
-            super::routes::verify(ctl, sku)
+            super::routes::verify(ctl, profile)
         })
     }
 
-    fn start(core: Core, sku: Sku, level: MuteReading) -> Result<Self, Error> {
+    fn start(core: Core, profile: RouteProfile, level: MuteReading) -> Result<Self, Error> {
         let (stream, resume) = match level {
             MuteReading::Muted => (None, Some(Resume::Waiting)),
-            MuteReading::Unmuted => (Some(Self::open_stream(sku).map_err(Error::Audio)?), None),
+            MuteReading::Unmuted => (
+                Some(Self::open_stream(profile).map_err(Error::Audio)?),
+                None,
+            ),
             MuteReading::Unknown => return Err(Error::Configuration),
         };
         Ok(Self {
             core,
-            sku,
+            profile,
             stream,
             resume,
             scratch: Scratch(vec![0; PERIOD * FRAME_BYTES]),
@@ -170,7 +202,7 @@ impl Pump {
                 Closed::SuspectCut
             }
             MuteReading::Unmuted if previous == Resume::Confirming => {
-                self.stream = Some(Self::open_stream(self.sku).map_err(|_| Fault::State)?);
+                self.stream = Some(Self::open_stream(self.profile).map_err(|_| Fault::State)?);
                 Closed::Settling
             }
             MuteReading::Unmuted => {
@@ -257,6 +289,47 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn ti_capture_keeps_six_slots_without_reference_audio() {
+        let layout = RouteProfile::TiCaptureOnly.layout();
+        assert_eq!(layout.channels(), 6);
+        assert_eq!(layout.mics(), [0, 1, 2]);
+        assert_eq!(layout.unwired(), [3]);
+        assert_eq!(layout.converter_slots(), [0, 1, 2, 3]);
+        assert!(layout.refs().is_empty());
+        assert_eq!(
+            layout.routes,
+            [
+                ("O26 I42 Switch", 1),
+                ("O27 I43 Switch", 1),
+                ("O28 I44 Switch", 1),
+                ("O29 I45 Switch", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn ti_capture_refuses_changed_routes_on_reopen() {
+        use MuteReading::Unmuted;
+        super::super::tests::with_changed_routes(|| {
+            let profile = RouteProfile::TiCaptureOnly;
+            let (core, tap) = Core::new(
+                profile.layout(),
+                0,
+                Policy::synthetic(UL9_RATE),
+                Arc::new(|| 1_000_000_000),
+            )
+            .unwrap();
+            let mut pump = Pump::start(core, profile, Unmuted).unwrap();
+            pump.stop().unwrap();
+            pump.resume = Some(Resume::Waiting);
+            pump.resume_after(Unmuted, false).unwrap();
+            assert_eq!(pump.resume_after(Unmuted, false), Err(Fault::State));
+            assert!(pump.stream.is_none());
+            assert!(tap.start(160).is_none());
+        });
+    }
+
+    #[test]
     fn muted_start_does_not_touch_alsa_until_confirmed_unmute() {
         use MuteReading::{Muted, Unknown, Unmuted};
         for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
@@ -271,11 +344,11 @@ mod tests {
                     .unwrap()
                 };
                 assert!(matches!(
-                    Pump::start(setup().0, sku, Unknown),
+                    Pump::start(setup().0, RouteProfile::WithReferences(sku), Unknown),
                     Err(Error::Configuration)
                 ));
                 let (core, tap) = setup();
-                let mut pump = Pump::start(core, sku, Muted).unwrap();
+                let mut pump = Pump::start(core, RouteProfile::WithReferences(sku), Muted).unwrap();
                 idle();
                 for level in [Muted, Unmuted, Unknown, Unmuted, Muted, Unmuted] {
                     pump.resume_after(level, false).unwrap();
@@ -297,17 +370,17 @@ mod tests {
     #[test]
     fn resume_requires_stable_unmute_and_fresh_audio() {
         use MuteReading::{Muted, Unknown, Unmuted};
-        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+        for profile in super::super::tests::PROFILES {
             for failed in [false, true] {
-                super::super::tests::with_ul9(sku, false, !failed, || {
+                super::super::tests::with_ul9(profile, false, !failed, || {
                     let ns = Arc::new(AtomicU64::new(1_000_000_000));
                     let clock: Clock = Arc::new({
                         let ns = ns.clone();
                         move || ns.load(Ordering::SeqCst)
                     });
                     let (core, tap) =
-                        Core::new(Layout::ul9(sku), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
-                    let mut pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
+                        Core::new(profile.layout(), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
+                    let mut pump = Pump::start(core, profile, MuteReading::Unmuted).unwrap();
                     let block = |pump: &mut Pump, reading, allow: bool| {
                         ns.fetch_add(20_000_000, Ordering::SeqCst);
                         pump.period_with(
@@ -363,18 +436,18 @@ mod tests {
     }
 
     #[test]
-    fn faults_discard_audio_and_end_capture_for_both_layouts() {
-        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+    fn faults_discard_audio_and_end_capture_for_all_profiles() {
+        for profile in super::super::tests::PROFILES {
             for reason in [Closed::Xrun, Closed::Muted, Closed::Unknown, Closed::Fault] {
-                super::super::tests::with_ul9(sku, reason == Closed::Xrun, false, || {
+                super::super::tests::with_ul9(profile, reason == Closed::Xrun, false, || {
                     let ns = Arc::new(AtomicU64::new(1_000_000_000));
                     let clock: Clock = Arc::new({
                         let ns = ns.clone();
                         move || ns.load(Ordering::SeqCst)
                     });
                     let (core, tap) =
-                        Core::new(Layout::ul9(sku), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
-                    let mut pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
+                        Core::new(profile.layout(), 1, Policy::synthetic(UL9_RATE), clock).unwrap();
+                    let mut pump = Pump::start(core, profile, MuteReading::Unmuted).unwrap();
                     let advance = || {
                         ns.fetch_add(20_000_000, Ordering::SeqCst);
                     };
@@ -478,7 +551,12 @@ mod tests {
                 clock,
             )
             .unwrap();
-            let pump = Pump::start(core, sku, MuteReading::Unmuted).unwrap();
+            let pump = Pump::start(
+                core,
+                RouteProfile::WithReferences(sku),
+                MuteReading::Unmuted,
+            )
+            .unwrap();
             Self { ns, pump, tap }
         }
 

@@ -601,12 +601,58 @@ pub(super) fn set_cuts(cuts: &[Cut]) {
 }
 
 #[cfg(opendot_ul9)]
+pub(super) fn set_profile(profile: crate::alsa::live::RouteProfile) {
+    with(|f| f.routes = profile.layout().routes);
+}
+
+#[cfg(opendot_ul9)]
 pub(super) fn set_routes(sku: micprobe::frame::Sku) {
     with(|f| f.routes = micprobe::frame::Layout::ul9(sku).routes);
 }
 
 #[cfg(opendot_ul9)]
 mod routes {
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_list(ctl: *mut c_void, _: *mut c_void) -> c_int {
+        with(|f| {
+            f.holds("snd_ctl_elem_list", ctl, "ctl");
+            f.code("snd_ctl_elem_list")
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_list_get_count(_: *const c_void) -> c_uint {
+        39
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_list_get_used(_: *const c_void) -> c_uint {
+        39
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn snd_ctl_elem_list_get_name(_: *const c_void, index: c_uint) -> *const c_char {
+        if index == 38 {
+            return with(|f| match f.call("extra_control") {
+                Some(How::Wrong) => c"O30 I99 Switch".as_ptr(),
+                _ => c"O32 I18 Switch".as_ptr(),
+            });
+        }
+        static NAMES: std::sync::LazyLock<Vec<std::ffi::CString>> =
+            std::sync::LazyLock::new(|| {
+                crate::alsa::routes::INPUTS
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(n, inputs)| {
+                        inputs.iter().map(move |i| {
+                            std::ffi::CString::new(format!("O{} I{i} Switch", n + 26)).unwrap()
+                        })
+                    })
+                    .collect()
+            });
+        NAMES[index as usize].as_ptr()
+    }
+
     use super::*;
     unsafe extern "C" {
         fn snd_ctl_elem_info_get_interface(info: *const c_void) -> c_int;

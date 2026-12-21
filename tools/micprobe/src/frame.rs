@@ -31,6 +31,7 @@ impl Sku {
 pub enum Role {
     Mic(u8),
     Unwired,
+    Unrouted,
     Reference(u8),
 }
 
@@ -39,6 +40,7 @@ impl Role {
         match self {
             Role::Mic(n) => format!("mic{n}"),
             Role::Unwired => "unwired".to_string(),
+            Role::Unrouted => "unrouted".to_string(),
             Role::Reference(n) => format!("ref{n}"),
         }
     }

@@ -1,3 +1,12 @@
+#[cfg(opendot_ul9)]
+use super::live::{RouteProfile, Sku};
+#[cfg(opendot_ul9)]
+pub(super) const PROFILES: [RouteProfile; 3] = [
+    RouteProfile::WithReferences(Sku::Tlv320adc5140),
+    RouteProfile::WithReferences(Sku::Ak5704),
+    RouteProfile::TiCaptureOnly,
+];
+
 mod fake;
 pub(super) use fake::clock_gettime;
 
@@ -347,17 +356,17 @@ fn failed_reads_discard_partial_audio_and_never_retry() {
 #[cfg(opendot_ul9)]
 #[test]
 fn missing_mute_evidence_never_opens_alsa() {
-    use super::live::{Error, Sku, Ul9};
+    use super::live::{Error, Ul9};
     use std::{io::ErrorKind, path::Path};
-    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+    for profile in PROFILES {
         fake::install(TARGETS[0].1, &[]);
         for mic in 0..3 {
             assert!(
-                matches!(Ul9::open(Path::new(""), Path::new(""), sku, mic), Err(Error::Switch(e)) if e.kind() == ErrorKind::Unsupported)
+                matches!(Ul9::open_with_profile(Path::new(""), Path::new(""), profile, mic), Err(Error::Switch(e)) if e.kind() == ErrorKind::Unsupported)
             );
         }
         assert!(matches!(
-            Ul9::open(Path::new(""), Path::new(""), sku, 3),
+            Ul9::open_with_profile(Path::new(""), Path::new(""), profile, 3),
             Err(Error::Configuration)
         ));
         assert!(finished(&[]).calls.is_empty());
@@ -365,14 +374,14 @@ fn missing_mute_evidence_never_opens_alsa() {
 }
 
 #[cfg(opendot_ul9)]
-pub(super) fn with_ul9(sku: micprobe::frame::Sku, xrun: bool, resumed: bool, run: impl FnOnce()) {
+pub(super) fn with_ul9(profile: RouteProfile, xrun: bool, resumed: bool, run: impl FnOnce()) {
     let faults = if xrun {
         vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]
     } else {
         vec![]
     };
     fake::install(TARGETS[0].1, &faults);
-    fake::set_routes(sku);
+    fake::set_profile(profile);
     run();
     let record = finished(&faults);
     let streams = if resumed { 2 } else { 1 };
@@ -422,17 +431,16 @@ pub(super) fn with_idle_ul9(sku: micprobe::frame::Sku, run: impl FnOnce(fn())) {
 #[cfg(opendot_ul9)]
 #[test]
 fn ul9_rejects_every_wrong_route_before_capture() {
-    use micprobe::frame::Sku;
-    for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+    for profile in PROFILES {
         let start = || {
             Stream::start_checked(&identity::UL9, |ctl| unsafe {
-                super::routes::verify(ctl, sku)
+                super::routes::verify(ctl, profile)
             })
         };
         for i in 1..=76 {
             let faults = [fail("snd_ctl_elem_read", i, How::Wrong)];
             fake::install(TARGETS[0].1, &faults);
-            fake::set_routes(sku);
+            fake::set_profile(profile);
             assert_eq!(start().err(), Some(OpenError::Routing));
             let record = finished(&faults);
             assert_eq!(count(&record, "snd_pcm_start"), 0);
@@ -442,17 +450,37 @@ fn ul9_rejects_every_wrong_route_before_capture() {
             for i in [1, 38, 39, 76] {
                 let faults = [fail(call, i, How::Code(EIO))];
                 fake::install(TARGETS[0].1, &faults);
-                fake::set_routes(sku);
+                fake::set_profile(profile);
                 assert!(start().is_err());
                 assert_eq!(count(&finished(&faults), "snd_pcm_start"), 0);
             }
         }
-        fake::install(TARGETS[0].1, &[]);
-        fake::set_routes(match sku {
-            Sku::Tlv320adc5140 => Sku::Ak5704,
-            Sku::Ak5704 => Sku::Tlv320adc5140,
-        });
-        assert_eq!(start().err(), Some(OpenError::Routing));
-        assert_eq!(count(&finished(&[]), "snd_pcm_open"), 0);
+        for other in PROFILES.into_iter().filter(|other| *other != profile) {
+            fake::install(TARGETS[0].1, &[]);
+            fake::set_profile(other);
+            assert_eq!(start().err(), Some(OpenError::Routing));
+            assert_eq!(count(&finished(&[]), "snd_pcm_open"), 0);
+        }
+    }
+}
+
+#[cfg(opendot_ul9)]
+pub(super) fn with_changed_routes(run: impl Fn()) {
+    for fault in [
+        fail("snd_ctl_elem_read", 77, How::Wrong),
+        fail("snd_ctl_elem_read", 152, How::Wrong),
+        fail("extra_control", 3, How::Wrong),
+        fail("extra_control", 4, How::Wrong),
+        fail("snd_ctl_elem_list", 4, How::Code(EIO)),
+    ] {
+        fake::install(TARGETS[0].1, &[fault]);
+        fake::set_profile(RouteProfile::TiCaptureOnly);
+        run();
+        let record = finished(&[fault]);
+        assert_eq!(count(&record, "snd_pcm_start"), 1);
+        assert_eq!(
+            count(&record, "snd_pcm_open"),
+            count(&record, "snd_pcm_close")
+        );
     }
 }

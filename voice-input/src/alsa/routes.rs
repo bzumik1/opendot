@@ -1,8 +1,8 @@
+use super::live::RouteProfile;
 use super::{OpenError, Owned, check};
-use micprobe::frame::{Layout, Sku};
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 
-const INPUTS: [&[u8]; 6] = [
+pub(super) const INPUTS: [&[u8]; 6] = [
     &[12, 40, 42, 43, 44, 45],
     &[13, 41, 42, 43, 44, 45],
     &[14, 22, 42, 43, 44, 45],
@@ -15,6 +15,14 @@ const MIXER: c_int = 2;
 const BOOLEAN: c_int = 1;
 
 unsafe extern "C" {
+    fn snd_ctl_elem_list_malloc(out: *mut *mut c_void) -> c_int;
+    fn snd_ctl_elem_list_free(list: *mut c_void);
+    fn snd_ctl_elem_list_alloc_space(list: *mut c_void, space: c_uint) -> c_int;
+    fn snd_ctl_elem_list_free_space(list: *mut c_void);
+    fn snd_ctl_elem_list(ctl: *mut c_void, list: *mut c_void) -> c_int;
+    fn snd_ctl_elem_list_get_count(list: *const c_void) -> c_uint;
+    fn snd_ctl_elem_list_get_used(list: *const c_void) -> c_uint;
+    fn snd_ctl_elem_list_get_name(list: *const c_void, index: c_uint) -> *const c_char;
     fn snd_ctl_elem_info_malloc(out: *mut *mut c_void) -> c_int;
     fn snd_ctl_elem_info_free(info: *mut c_void);
     fn snd_ctl_elem_info_set_interface(info: *mut c_void, iface: c_int);
@@ -32,14 +40,69 @@ unsafe extern "C" {
     fn snd_ctl_elem_value_get_boolean(value: *const c_void, idx: c_uint) -> c_int;
 }
 
-pub(super) unsafe fn verify(ctl: *mut c_void, sku: Sku) -> Result<(), OpenError> {
-    let layout = Layout::ul9(sku);
+unsafe extern "C" fn free_list(list: *mut c_void) {
+    unsafe {
+        snd_ctl_elem_list_free_space(list);
+        snd_ctl_elem_list_free(list);
+    }
+}
+
+unsafe fn verify_inventory(ctl: *mut c_void) -> Result<(), OpenError> {
+    const LIMIT: c_uint = 8192;
+    unsafe {
+        let list = Owned::new(snd_ctl_elem_list_malloc, free_list)?;
+        check(snd_ctl_elem_list_alloc_space(list.raw, LIMIT))?;
+        check(snd_ctl_elem_list(ctl, list.raw))?;
+        let count = snd_ctl_elem_list_get_count(list.raw);
+        if count > LIMIT || snd_ctl_elem_list_get_used(list.raw) != count {
+            return Err(OpenError::Routing);
+        }
+        let mut remaining: std::collections::BTreeSet<_> = INPUTS
+            .iter()
+            .enumerate()
+            .flat_map(|(n, inputs)| {
+                inputs
+                    .iter()
+                    .map(move |i| format!("O{} I{i} Switch", 26 + n).into_bytes())
+            })
+            .collect();
+        for index in 0..count {
+            let name = snd_ctl_elem_list_get_name(list.raw, index);
+            if name.is_null() {
+                return Err(OpenError::Routing);
+            }
+            let name = CStr::from_ptr(name).to_bytes();
+            if matches!(
+                name,
+                [b'O', b'2', b'6'..=b'9', b' ', ..] | [b'O', b'3', b'0'..=b'1', b' ', ..]
+            ) && !remaining.remove(name)
+            {
+                return Err(OpenError::Routing);
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(OpenError::Routing);
+        }
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn verify(ctl: *mut c_void, profile: RouteProfile) -> Result<(), OpenError> {
+    if profile == RouteProfile::TiCaptureOnly {
+        unsafe {
+            verify_inventory(ctl)?;
+        }
+    }
+    let layout = profile.layout();
     for (channel, inputs) in INPUTS.iter().enumerate() {
-        let (wanted, _) = layout.routes[channel];
+        let wanted = match profile {
+            RouteProfile::TiCaptureOnly if channel >= 4 => None,
+            _ => Some(layout.routes[channel].0),
+        };
         let mut found = false;
         for input in *inputs {
             let name = format!("O{} I{input} Switch", 26 + channel);
-            let expected = name == wanted;
+            let expected = Some(name.as_str()) == wanted;
             found |= expected;
             let name = CString::new(name).unwrap();
             unsafe {
@@ -63,7 +126,7 @@ pub(super) unsafe fn verify(ctl: *mut c_void, sku: Sku) -> Result<(), OpenError>
                 }
             }
         }
-        if !found {
+        if wanted.is_some() && !found {
             return Err(OpenError::Routing);
         }
     }
