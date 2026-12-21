@@ -53,6 +53,14 @@ on:
       - "buildroot/patches/linux/0009-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0010-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0012-asoc-max98396-*.patch"
+      - "tools/test-ul9-session.sh"
+      - "tools/test-ul9-assist.sh"
+      - "tools/ul9-session*"
+      - "tools/ul9-assist*"
+      - "tools/ul9-kmsg*"
+      - "tools/ul9-e2e*"
+      - "tools/ul9-loopback.sh"
+      - "buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts"
       - "tools/ul9-timing*"
       - "tools/ul9-energy*"
       - "tools/ul9_timing*"
@@ -247,6 +255,18 @@ jobs:
           sh tools/player-loop/test-live-load.sh
           cargo test --locked --manifest-path tools/player-loop/Cargo.toml
           cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bins --test lab -- -D warnings
+      - name: Check UL9 session and Assist with fake devices
+        timeout-minutes: 5
+        run: |
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/ul9.XXXXXXXX")
+          trap 'rm -rf -- "$tmp"' EXIT
+          export TMPDIR="$tmp" OPENDOT_OUT="$tmp" LC_ALL=C
+          sh tools/test-ul9-session.sh
+          sh tools/test-ul9-assist.sh
+          bash -n tools/ul9-loopback.sh
+          bash -n tools/ul9-e2e.sh
+          cc -O2 tools/ul9-e2e.c -o "$tmp/ul9-e2e"
       - name: Check UL9 timing with fake ALSA and analyze simulated reports
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o "$RUNNER_TEMP/ul9-timing-test" tools/ul9-timing-test.c

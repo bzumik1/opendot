@@ -142,8 +142,6 @@ static int synthetic(int argc, char **argv)
 		send(3, "A", 1, MSG_NOSIGNAL);
 	if (is_mode("empty-after"))
 		send(3, "", 0, MSG_NOSIGNAL);
-	if (is_mode("signal"))
-		kill(getppid(), SIGTERM);
 	return is_mode("nonzero") ? 1 : 0;
 }
 
@@ -186,6 +184,8 @@ static pid_t observed_reap(pid_t pid, int *status)
 			violation = 1;
 	}
 	r = fake_reap(pid, status);
+	if (r == pid && is_mode("signal") && raise(SIGTERM))
+		violation = 1;
 	if (r == pid && (is_mode("expired-reap") || is_mode("disconnect") ||
 	    is_mode("unknown")) && (!WIFEXITED(*status) || WEXITSTATUS(*status)))
 		violation = 1;
@@ -272,8 +272,6 @@ static int scenario(const char *name, int expected, int attempts, int reply)
 		ft.kinject_write = is_mode("sticky") ? 2 : STEPS + 1;
 		ft.kinject = KN_WARNING;
 	}
-	if (is_mode("signal"))
-		ft.reap_hold_ms = 50;
 	if (is_mode("success"))
 		ft.reap_eintr = 2;
 	if (is_mode("last")) {
@@ -288,7 +286,8 @@ static int scenario(const char *name, int expected, int attempts, int reply)
 		ft.reap_hold_ms = ACTIVE_MS + TERM_GRACE_MS + KILL_WAIT_MS + 300;
 	rc = ul9_session_main(4, args, &be);
 	slurp("diag", actual, sizeof actual);
-	if ((is_mode("unknown") && (!strstr(actual, "cannot be reaped") ||
+	if ((is_mode("signal") && !strstr(actual, "result=failed restore=verified writes=16 signal=15\n")) ||
+	    (is_mode("unknown") && (!strstr(actual, "cannot be reaped") ||
 	    !strstr(actual, "restore=unknown"))) ||
 	    (is_mode("prompt") && !strstr(actual, "Speak now.")) ||
 	    (is_mode("at-reap") && strstr(actual, "Speak now.")) ||

@@ -15,7 +15,7 @@ cd "$S"
 test "$(pwd -P)" = "$S"
 export CARGO_TARGET_DIR="$S/target" CARGO_NET_OFFLINE=true RUSTFLAGS="--cfg opendot_ul9"
 mkdir source
-tar -C "$source_dir" --exclude=./.git --exclude=./target -cf - . | tar -C source -xf -
+tar --no-same-owner -xf - -C source
 cd source
 test "$(pwd -P)" = "$S/source"
 build() {

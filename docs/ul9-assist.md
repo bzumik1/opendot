@@ -39,6 +39,10 @@ The demand controller test advances a synthetic capture clock by two seconds whi
 
 ## Encrypted loopback test
 
-Run `bash tools/ul9-e2e.sh` from the repository in a private Linux user, mount, PID and network namespace with tini as PID 1, nice level 19, only loopback up and a private tmpfs on `/dev/shm`. Use a private overlay for `CARGO_HOME` with the locked dependencies available offline. Set `TMPDIR` to an absolute private directory outside the repository. The test needs Rust, a C compiler and the ALSA development library. It creates a fresh source copy and build directory under `TMPDIR` for each invocation.
+Run `TMPDIR=/var/tmp bash tools/ul9-loopback.sh` as an ordinary user from a trusted checkout. The runner takes its build inputs from `git archive HEAD`. Uncommitted edits are excluded from the build. Choose an absolute temporary directory outside the repository on a filesystem that supports overlayfs with userxattr and has more than 9728 MiB free.
+
+Use Linux with unprivileged user namespaces, util-linux, iproute2, tini, GNU coreutils, Rust, a C compiler and the ALSA runtime library. Populate the Cargo registry with `cargo fetch --locked` beforehand. The runner builds offline with a private registry overlay, private shared memory and only loopback up. It removes its temporary directory on exit and bounds the namespace lifetime to 15 minutes plus five seconds for shutdown.
+
+The hosted voice workflow runs the session and Assist suites, checks both shell scripts and compiles the loopback harness. Hosted Ubuntu images can restrict unprivileged namespace creation and overlay mounts. Run the encrypted trials locally on a compatible host. The workflow does not change host security settings or run the harness with elevated privileges.
 
 The production binary must refuse unverified mute evidence before opening a network socket. A separate test binary uses a scripted panel, synthetic input and an encrypted client. Ten rounds cover completion, disconnect and explicit refusal. Refusal must close the input without a readiness log or supervisor cue and restore the simulated controls after child exit. A final trial omits the kernel events and requires an unconfirmed restore. These checks use no physical devices or live Home Assistant instance.
