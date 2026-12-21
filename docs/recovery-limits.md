@@ -75,6 +75,29 @@ The device must find exactly one timestamped stage1 copy message for the Dropbea
 
 The message records a past copy. It cannot prove key continuity or predict recovery. This check never reboots the device or starts recovery. Any future reboot or recovery attempt requires separate owner consent and an external bench reservation. After boot, verify SSH with the existing pin and stop on a mismatch.
 
+## What a RAM rehearsal could establish
+
+This is a plan for the former USB bench only. The owner confirmed that service USB can be restored later. There is no permission to connect it, interrupt service, boot an image or write flash. The [December 18 bench run](mainline-uboot.md) used different wiring from the current setup.
+
+On 21 December 2026 an offline check matched both archived file sizes to the Phase 3 record and calculated these SHA-256 digests.
+
+| Archived file | Bytes | SHA-256 |
+|---|---:|---|
+| `uboot-phase3-bl2.img` | 430080 | `d7f2b838ec78fe690968e32e217264e8d6e495c139868fe6846062684b7f5000` |
+| `cannoli-612-ramtest.itb` | 5691116 | `ca4d87bc99f6a3f1c974bc939450639984e9b0c7f40356c8cdac6b8f25e8dddc` |
+
+The default FIT configuration selects three payloads. Each matched its embedded SHA-256. These checks identify the archive and do not authenticate a release. The DTB marks all eight NAND partitions read-only. The loader [disables PSCI and OP-TEE](../bootloader/u-boot/src/arch/arm/mach-mediatek/mt8519/el3-dt.c) during handoff. Their status in the archived DTB alone cannot verify the running tree.
+
+The embedded kernel configuration forces a command line with `rdinit=/init`, no `ubi.mtd` and **`panic=5`**. The overlay has no scheduled reset. It logs to the kernel and conditionally writes a marker to pmsg backed by reserved RAM. It does not request UBI attachment. A panic can trigger a reboot after five seconds. The watchdog can also reset the board. Loss of the serial session leaves the boot state unknown.
+
+Before any future rehearsal, obtain separate approval and independent review. Confirm the unit, accepted outage and loss of the temporary Home Assistant connection, power isolation and absence of USB backfeed. Reserve the bench externally for the entire outage. Check the existing SSH pin and baseline, rule out other maintenance and acquire the device lock before disruption. Power loss can remove the lock. Keep the reservation until normal access and ownership are confirmed again. Never override another holder.
+
+Limit the proposed observation to the RAM marker, expected serial interface, one online CPU, disabled PSCI and OP-TEE, and the eight expected MTD partitions with flags exactly `0x0` and no UBI attachment. Exclude the historical volume reads, UBI attachment and reset experiments. Stop on any mismatch, timeout, reset, electrical uncertainty or loss of the interface. Do not retry or assume RAM Linux is still running.
+
+A return plan must cover complete power removal, owner removal of service wiring while unpowered, and one ordinary cold start. Never press a button with service wiring connected. Require the original pinned SSH identity, normal A handoff at sequence 7 with no trial or failures, and a fresh ownership check. Stop if authenticated service does not return within the agreed window. Restoring the temporary Home Assistant connection needs separate approval.
+
+A successful round trip would show that this bench can reach the diagnostic environment and return to the existing system. It cannot prove flash repair, zero persistent changes by every boot component, rollback, protection against interrupted writes, microphone safety or recovery of another unit.
+
 ## Can Volume Up recover the other system?
 
 When OpenDot U-Boot is running, a short press of Volume Up alone requests a one-shot trial of the slot opposite the committed slot, provided the target is marked bootable. If A is committed this tries B. If B is committed it tries A. The key must be detected during the bootloader's sampling window and released before its five-second hold timer expires. The timer starts after three positive samples, not at power-on. A long press selects manual mode with a 30-second delay and the committed slot selected. Neither press switches between `uboot_a` and `uboot_b`.
