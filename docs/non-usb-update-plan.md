@@ -1,6 +1,6 @@
 # Updating the bench Echo without USB
 
-Status: 21 December 2026, 23:57 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches that had no commits yet when this was written.
+Status: 22 December 2026, 00:20 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches, three of which had no commits yet when this was written.
 
 ## Result
 
@@ -39,9 +39,9 @@ Line numbers below for U-Boot and Buildroot files are those at `a9b18fe`. Kernel
 | NAND commands and writes | closed | `D:29-32` no `mtd`, `nand`, `ubi`, `ubifs` commands; `D:42` no write support in the SNFI driver; `C:189` refuses a writeable MTD; `C:226` refuses UBI that is not read-only |
 | USB download | not in the installed build | the main configuration has no USB or fastboot. `fastboot boot` exists only in the separate RAM build, which itself needs USB to load |
 
-**Reboot modes.** The device tree defines them in `buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts:14-25` and U-Boot enables the node (`C:497-520`).
+**Reboot modes.** The device tree defines them in `buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts:14-25` and U-Boot enables the node (`C:497-520`). The mode name must reach the kernel through the `LINUX_REBOOT_CMD_RESTART2` system call. BusyBox `reboot` ignores it and makes a normal restart ([mainline-uboot.md](mainline-uboot.md) line 896), so a small helper program is needed.
 
-| `reboot …` | Effect | Useful for an update? |
+| Mode | Effect | Useful for an update? |
 |---|---|---|
 | `try-a`, `try-b` | one boot of that slot as a trial | No. Both slots hold the same FIT. Slot B adds only the PR #20 root file system |
 | `bootloader` | U-Boot waits 30 s, then boots the committed slot (`C:473-475`) | No. No stop string is configured, so nothing on the console can interrupt it ([mainline-uboot.md](mainline-uboot.md) line 904) |
@@ -67,7 +67,7 @@ The installed device tree marks the UBI partition read-only (`mt8519-amazon-cann
 | Adding a second, writable partition (`BLKPG`) | closed | `mtdchar.c:556` refuses it on a partition. The whole-chip device has no node because `CONFIG_MTD_PARTITIONED_MASTER` is unset (`mtdcore.c:1079`) |
 | MTD sysfs and debugfs | no such switch | the only writable sysfs attribute is `bitflip_threshold` (`mtdcore.c:299`). The debugfs entry is `expert_analysis_mode` (`:2555`) |
 | UBI on that MTD | read-only | `drivers/mtd/ubi/build.c:753-756` sets `ro_mode`. The code only ever sets it (`ubi.h:1145-1148`) and its sysfs file is read-only (`build.c:146-147`) |
-| `ubiupdatevol`, atomic LEB change, `ubimkvol`, `ubirmvol`, `ubirsvol`, rename | closed | `-EROFS` in `drivers/mtd/ubi/cdev.c:265,405,442,475`, `upd.c:273,388`, `vmt.c:172,371,455`, `eba.c:452,1020,1124,1202`, `kapi.c:547,592,629,689,725`, `io.c:248,327,547,623` |
+| `ubiupdatevol`, atomic LEB change, `ubimkvol`, `ubirmvol`, `ubirsvol`, rename | closed | `ro_mode` gives `-EROFS` in `drivers/mtd/ubi/upd.c:273,388`, `vmt.c:172,371,455`, `eba.c:452,1020,1124,1202` and, for every physical write or erase, `io.c:248,327,547,623`. Separately, `cdev.c:405,442,475` and `kapi.c:547,592,629,689,725` refuse a volume that was opened read-only. `cdev.c:265` only concerns static volumes |
 | Detach and attach again | gives the same result | the attach request has no write option; the flag comes from the MTD. It would also remove the root file system's device |
 | UBI module parameters and debugfs | no such switch | `build.c:1577` (`mtd`, read-only), `:1595` (`fm_autoconvert`); `debug.c:607-652` has nothing that clears `ro_mode` |
 | `mtdblock`, `gluebi`, `block2mtd` | not built | `CONFIG_MTD_BLOCK`, `CONFIG_MTD_UBI_GLUEBI` and `CONFIG_MTD_BLOCK2MTD` are unset. They would sit on the same read-only MTD anyway |
@@ -126,14 +126,14 @@ The echo64 kernel patches did not change. The microphone converter, LED controll
 
 ### 2.2 The parallel branches
 
-State at 23:57 CET: all work uncommitted, no commit after `d6509d4`. Check this table again before using it.
+State at 00:17 CET on 22 December: `t3-hp/satellite-service` has three commits (head `c98f575`). The other three have only uncommitted work on top of `d6509d4`. Check this table again before using it.
 
 | Branch | Adds | Effect on this plan |
 |---|---|---|
 | `t3-hp/ota-nand-write` | kernel guard that opens only the inactive slot and `cache` for writing; UBI writable in the normal device tree; a separate read-only RAM device tree | provides the Wi-Fi write path. **It never opens `uboot_*` or `userdata`** |
 | `t3-hp/ota-cannoli-installer` | on-device installer, control service and Home Assistant controller | reads its keys from `userdata/opendot/ota/`, so they must be provisioned by USB |
 | `t3-hp/speaker-output` | amplifier fault reporting, stopping order, data monitor settings | does not close all eight speaker conditions by itself |
-| `t3-hp/satellite-service` | voice satellite as a boot service | needs a kernel with the Mute diagnostics; `Evidence::NONE` is still in place, so the microphone stays refused |
+| `t3-hp/satellite-service` | voice satellite as a boot service | needs a kernel with the Mute diagnostics; `Evidence::NONE` is still in place at `c98f575`, so the microphone stays refused |
 
 ## 3. Two options
 
@@ -179,84 +179,184 @@ Host opendot-bench
     ConnectTimeout 10
 ```
 
-**3. Prepare the files.** Take the static `opendot-agent` from the CI image of the chosen commit and record its SHA-256. Use the API key that the existing Home Assistant entry already has. If it is gone, make a new one with `tools/opendot-api-key.sh new MAC FILE` and reconfigure the entry. Set `OPENDOT_NAME` below to the device name that Home Assistant already shows, not to a new one.
+**3. Prepare the files.** Take the static `opendot-agent` from the CI image of the chosen commit and record its SHA-256. Use the API key that the existing Home Assistant entry already has. If it is gone, make a new one with `tools/opendot-api-key.sh new MAC FILE` and reconfigure the entry. Set `OPENDOT_NAME` below to the ESPHome node name of that entry, not to Home Assistant's friendly name such as "Echo Dot 5". It is `opendot-` plus the last six MAC digits, unless the agent was started with another name. It has 1 to 31 lowercase letters, digits and inner hyphens (`agent/src/api.rs:121-129`), and the script refuses anything else.
 
-**4. Check the unit, read-only.** Run `tools/bench-status.py` as in [recovery-limits.md](recovery-limits.md). Expect slot A, trial 0, failures 0, read-only UBI.
+**4. Check the unit, read-only.** Run `tools/bench-status.py` as in [recovery-limits.md](recovery-limits.md). Expect slot A, trial 0, failures 0, read-only UBI. Then check that nothing listens on TCP port 6053:
+
+```sh
+ssh opendot-bench 'grep -E ":17A5 [0-9A-F]+:0000 0A " /proc/net/tcp /proc/net/tcp6; ls -l /proc/[0-9]*/exe | grep opendot-agent'
+```
+
+The agent of 21 December was left running on purpose ([home-assistant.md](home-assistant.md), "Manual address in the owner's Home Assistant"). It lives outside `/run/opendot-ram`, so the script neither stops nor replaces it, and refuses to deploy while it holds the port. If it still runs, end it under the Echo lock with Jakub's agreement: `kill -TERM` to the PID shown, or a power cycle. Its key goes with its tmpfs.
 
 **5. Save the script** below as `opendot-ram-deploy.sh` on that machine.
 
 ```sh
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
-ACTION=${1:?usage: opendot-ram-deploy.sh status|deploy|stop}
-: "${OPENDOT_REPO:?}" "${OPENDOT_AGENT:?}" "${OPENDOT_KEY:?}" "${OPENDOT_NAME:?}"
+usage() {
+	echo "usage: $0 status|deploy|stop" >&2
+	exit 2
+}
+
+fail() {
+	echo "$*" >&2
+	exit 1
+}
+
+[ $# -eq 1 ] || usage
+ACTION=$1
+case $ACTION in
+status) ;;
+stop)
+	: "${OPENDOT_REPO:?}"
+	;;
+deploy)
+	: "${OPENDOT_REPO:?}" "${OPENDOT_AGENT:?}" "${OPENDOT_KEY:?}" "${OPENDOT_NAME:?}"
+	case $OPENDOT_NAME in
+	-* | *- | *[!a-z0-9-]*) fail "OPENDOT_NAME: use lowercase letters, digits and inner hyphens" ;;
+	esac
+	[ ${#OPENDOT_NAME} -le 31 ] || fail "OPENDOT_NAME: at most 31 characters"
+	[ -f "$OPENDOT_AGENT" ] && [ -r "$OPENDOT_AGENT" ] || fail "OPENDOT_AGENT is not a readable file"
+	[ -f "$OPENDOT_KEY" ] && [ -r "$OPENDOT_KEY" ] || fail "OPENDOT_KEY is not a readable file"
+	;;
+*) usage ;;
+esac
 HOST=${OPENDOT_HOST:-opendot-bench}
-SSH=${OPENDOT_SSH:-ssh -o BatchMode=yes -o ConnectTimeout=10}
-OWNER="${OPENDOT_OWNER:-HP · RAM agent deploy}"
+OWNER=${OPENDOT_OWNER:-HP · RAM agent deploy}
 DIR=/run/opendot-ram
+LOCK=${OPENDOT_REPO:-.}/tools/echo-lock.sh
+[ "$ACTION" = status ] || [ -f "$LOCK" ] || fail "$LOCK not found"
+
+helpers='
+DIR='$DIR'
+agents() {
+	for p in /proc/[0-9]*; do
+		[ "$(readlink "$p/exe" 2>/dev/null)" != "$DIR/opendot-agent" ] || echo "${p#/proc/}"
+	done
+}
+listening() {
+	cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -Eq ":17A5 [0-9A-F]+:0000 0A "
+}
+'
 
 remote() {
-	$SSH "$HOST" "$1"
+	ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$helpers$1"
 }
 
-running='pid=$(cat '$DIR'/pid 2>/dev/null) && [ "$(readlink /proc/$pid/exe)" = '$DIR'/opendot-agent ]'
-
-send() {
-	sum=$(sha256sum < "$1" | cut -d' ' -f1) &&
-	$SSH "$HOST" "umask 077; cat > $DIR/$2.new" < "$1" &&
-	remote "[ \"\$(sha256sum < $DIR/$2.new | cut -d' ' -f1)\" = $sum ] && chmod $3 $DIR/$2.new && mv $DIR/$2.new $DIR/$2"
+sha256() {
+	if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi
 }
 
-stop() {
-	remote "if $running; then kill -TERM \$pid; n=0; while [ -d /proc/\$pid ] && [ \$n -lt 10 ]; do sleep 1; n=\$((n + 1)); done; [ ! -d /proc/\$pid ]; fi && if grep -q ' $DIR tmpfs ' /proc/mounts; then umount $DIR; fi"
+running() {
+	remote '[ -n "$(agents)" ]'
 }
 
 preflight() {
-	remote '[ "$(uname -r)" = 6.12.120-echo64 ] && [ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ]'
+	remote '
+		[ "$(uname -r)" = 6.12.120-echo64 ] || { echo "unexpected kernel $(uname -r)" >&2; exit 1; }
+		[ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || { echo "ubi0 is not read-only" >&2; exit 1; }
+		if listening; then
+			echo "TCP port 6053 is already in use, perhaps by:" >&2
+			ls -l /proc/[0-9]*/exe 2>/dev/null | grep opendot-agent >&2
+			exit 1
+		fi
+	'
+}
+
+send() {
+	sum=$(sha256 < "$1" | cut -d' ' -f1) &&
+	[ ${#sum} -eq 64 ] &&
+	remote "
+		umask 077
+		cat > \$DIR/$2.new &&
+		[ \"\$(sha256sum < \$DIR/$2.new | cut -d' ' -f1)\" = $sum ] &&
+		chmod $3 \$DIR/$2.new &&
+		mv \$DIR/$2.new \$DIR/$2
+	" < "$1"
+}
+
+stop() {
+	remote '
+		rm -f $DIR/api.key $DIR/api.key.new
+		for p in $(agents); do kill -TERM $p; done
+		n=0
+		while [ -n "$(agents)" ] && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
+		for p in $(agents); do echo "killing $p" >&2; kill -KILL $p; done
+		n=0
+		while [ -n "$(agents)" ] || grep -q " $DIR tmpfs " /proc/mounts; do
+			if [ -z "$(agents)" ] && umount $DIR 2>/dev/null; then continue; fi
+			[ $n -lt 5 ] || { echo "$DIR is still in use" >&2; exit 1; }
+			sleep 1
+			n=$((n + 1))
+		done
+	'
 }
 
 deploy() {
-	remote "mkdir -p $DIR && mount -t tmpfs -o size=24m,mode=0700,nosuid,nodev tmpfs $DIR" &&
+	remote 'mkdir -p $DIR && mount -t tmpfs -o size=24m,mode=0700,nosuid,nodev tmpfs $DIR' &&
 	send "$OPENDOT_AGENT" opendot-agent 700 &&
 	send "$OPENDOT_KEY" api.key 600 &&
-	remote "cd $DIR && ./opendot-agent serve --help > /dev/null" &&
-	remote "cd $DIR && (setsid sh -c 'echo \$\$ > pid; exec $DIR/opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --name $OPENDOT_NAME --encryption-key-file $DIR/api.key --mdns wlan0 --sensors /sys' 2>&1 | logger -t opendot-ram) < /dev/null > /dev/null 2>&1 &" &&
-	sleep 3 &&
-	remote "$running"
+	remote '$DIR/opendot-agent serve --help > /dev/null' &&
+	remote "
+		cd / || exit 1
+		setsid sh -c '$DIR/opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --name $OPENDOT_NAME --encryption-key-file $DIR/api.key --mdns wlan0 --sensors /sys 2>&1 | logger -t opendot-ram' < /dev/null > /dev/null 2>&1 &
+	" &&
+	remote '
+		n=0
+		until [ -n "$(agents)" ] && listening; do
+			[ $n -lt 10 ] || exit 1
+			sleep 1
+			n=$((n + 1))
+		done
+		sleep 2
+		[ -n "$(agents)" ]
+	'
 }
 
-case "$ACTION" in
+remote true
+case $ACTION in
 status)
-	remote true
-	if remote "$running"; then echo running; else echo "not running"; exit 1; fi
+	if running; then echo running; else echo "not running"; exit 1; fi
+	exit 0
 	;;
-deploy | stop)
-	if [ "$ACTION" = deploy ]; then
-		remote true
-		if remote "$running"; then echo "already running"; exit 0; fi
-		preflight
-	fi
-	trap 'exit 130' INT
-	trap 'exit 143' TERM HUP
-	sh "$OPENDOT_REPO/tools/echo-lock.sh" "$HOST" acquire "$OWNER"
-	trap 'sh "$OPENDOT_REPO/tools/echo-lock.sh" "$HOST" release "$OWNER"' EXIT
-	stop
-	if [ "$ACTION" = deploy ]; then
-		if ! deploy; then
-			stop
-			exit 1
-		fi
-	fi
-	echo "$ACTION done"
-	;;
-*)
-	exit 2
+deploy)
+	if running; then echo "already running"; exit 0; fi
+	preflight
 	;;
 esac
+
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+sh "$LOCK" "$HOST" acquire "$OWNER"
+trap 'sh "$LOCK" "$HOST" release "$OWNER"' EXIT
+if [ "$ACTION" = deploy ]; then
+	if running; then echo "already running"; exit 0; fi
+	preflight
+fi
+stop
+if [ "$ACTION" = deploy ] && ! deploy; then
+	echo "deploy failed, last log lines:" >&2
+	remote 'grep opendot-ram /var/log/messages | tail -n 20' >&2 || true
+	stop
+	exit 1
+fi
+echo "$ACTION done"
 ```
 
-It takes the Echo lock, checks kernel release and read-only UBI, mounts a 24 MB tmpfs with mode 0700, copies agent and key over SSH standard input, compares the agent's and key's SHA-256, tries the binary with `--help`, starts it and releases the lock. If a deploy step fails it stops the agent and unmounts. The agent logs through `logger`, so a full tmpfs cannot stop it. If the connection drops or the script is killed, the agent, the key and the lock may remain. Once the Echo answers, check `tools/echo-lock.sh opendot-bench status`. If the lock is this script's own, release it with the same owner text, then run `stop`, which takes the lock itself.
+How it works:
+
+- **Variables.** `status` needs none, `stop` needs `OPENDOT_REPO`, `deploy` needs all four.
+- **SSH.** Every connection option belongs in the `Host` entry of step 2. `tools/echo-lock.sh` calls `ssh` by itself with fixed options, so an SSH command set only for this script would not reach the lock.
+- **Before the lock** `deploy` ends if its agent already runs, then checks the kernel release, read-only UBI and port 6053. It repeats these checks after it has the lock, because a timer run and a manual run can meet.
+- **Deploy.** It mounts a 24 MB tmpfs with mode 0700, copies agent and key over SSH standard input, compares SHA-256 (`shasum` on a Mac), tries the binary with `--help` and starts it from `/`. It succeeds only when the agent runs and port 6053 listens. The agent logs through `logger`, so a full tmpfs cannot stop it.
+- **Finding the agent.** There is no PID file. The agent is every process whose `/proc/PID/exe` is `/run/opendot-ram/opendot-agent`.
+- **Stop.** It deletes the key first, sends TERM, waits 10 s, sends KILL, and retries the unmount for 5 s. If the tmpfs is still in use it says so and exits with 1.
+- **Failure.** It prints the last 20 log lines of `opendot-ram`, which can include earlier runs, then stops the agent and unmounts.
+
+If the connection drops or the script is killed, the agent, the key and the lock may remain. Once the Echo answers, check `tools/echo-lock.sh opendot-bench status`. If the lock is this script's own, release it with the same owner text, then run `stop`, which takes the lock itself. To change the agent, key or name, run `stop` first: `deploy` leaves a running agent alone.
 
 **6. Run it.**
 
@@ -264,7 +364,7 @@ It takes the Echo lock, checks kernel release and read-only UBI, mounts a 24 MB 
 export OPENDOT_REPO=/path/to/opendot
 export OPENDOT_AGENT=/path/to/opendot-agent
 export OPENDOT_KEY=/path/outside/repositories/bench.key
-export OPENDOT_NAME=EXISTING_DEVICE_NAME
+export OPENDOT_NAME=opendot-xxxxxx
 sh opendot-ram-deploy.sh deploy
 sh opendot-ram-deploy.sh status
 ```
@@ -273,7 +373,17 @@ sh opendot-ram-deploy.sh status
 
 **Way back:** `sh opendot-ram-deploy.sh stop`, or a power cycle. NAND, boot slot, Wi-Fi and SSH are not touched. Post `Done` on #1.
 
-**What was tested.** The script ran on this host against a BusyBox container with a stub in place of SSH and a dummy agent. The kernel release and the UBI path were replaced for the test. Deploy, repeated deploy, crash and redeploy, stop, a held lock, a broken binary, a writable UBI and a TERM during deployment all behaved as described. It has not run against an Echo, over real SSH or with the real agent.
+**What was tested.** On 22 December the script ran on this host against a BusyBox container (Alpine). A stub replaced `ssh`, a dummy agent replaced the real one, and the kernel release and UBI path were changed for the test. `tools/echo-lock.sh` was the real one. All cases behaved as described:
+
+- deploy, repeated deploy, `status`, `stop`, and `status` and `stop` without the deploy variables;
+- ten invalid names, none of which reached SSH, and one of 31 characters;
+- a crash and redeploy, an agent that exits at once, one that dies after it listens, and a broken binary;
+- an agent that ignores TERM, a tmpfs busy for 3 s, and a tmpfs that stays busy (exit 1, key already deleted);
+- another agent on port 6053: refused, and left running by `stop`;
+- a held lock (exit 75), two deploys at once, and an agent that appears while the script waits for the lock;
+- a writable UBI, a host with only `shasum`, and TERM during deployment followed by `stop`.
+
+It has not run against an Echo, over real SSH, on macOS or with the real agent.
 
 ### 3.3 Optional: deploy again after a reboot
 
@@ -367,17 +477,28 @@ Do all of this first. The session should only write and check files that are rea
 - [ ] The four branches are merged into one integrated commit. CI is green and the QEMU guard, OTA and fallback tests pass on that commit.
 - [ ] **Signing decision made.** Either a development U-Boot that accepts unsigned FITs, or an enforced key with its key handling ([fit-signatures.md](fit-signatures.md), [fit-key-lifecycle.md](fit-key-lifecycle.md)). No release key exists yet.
 - [ ] `anti-rollback-version` in the U-Boot container is unchanged at 2.
-- [ ] Build A and build B: two complete, distinguishable FIT + SquashFS pairs of the integrated commit. Each kernel starts only its own SquashFS. Also one deliberately failing pair for the fallback test. SHA-256 and size recorded for every file.
-- [ ] New U-Boot as the packed container from `pack-uboot-fit.sh`, never a bare `u-boot.bin`, plus its RAM build.
-- [ ] **A flasher that can write.** The integrated kernel cannot be the flasher, because its guard blocks `uboot_*`, `userdata` and the active slot. The archived RAM test image cannot either, because all its partitions are read-only. Find the December flasher FIT on the Mac, or build one with `tools/make-ram-linux-fit.sh` from a kernel without the guard and a device tree where only `mtd7` is writable.
-- [ ] A tool that writes a slot record **with the build ids**. The encoder exists (`bootctl/src/record.rs:139`) but no command uses it. Without build ids the later commit refuses ([bootctl.md](bootctl.md)).
-- [ ] Per-device files staged outside the repository: Wi-Fi configuration, SSH `authorized_keys` and host key, `userdata/opendot/api.key`, `ha-ca.pem` if used, and everything in `userdata/opendot/ota/`.
+- [ ] Four good builds, A to D: complete, distinguishable FIT + SquashFS pairs of the integrated commit. A and B are flashed over USB, C and D are the first Wi-Fi updates (steps 12 and 13). Each kernel starts only its own SquashFS. SHA-256 and size recorded for every file.
+- [ ] **One failing pair (build F) for step 15.** Make it fail in userspace: a complete build in which `S45opendot-ota` starts nothing. The controller then cannot reach the control service, which alone creates `/run/opendot/reachable` for it. SSH still works, so the unit can be watched, but nobody may create that file by hand. An early kernel hang cannot come through OTA: signing and approval require a real arm64 `Image` (`ARMd` header) that is bound to its SquashFS, with a valid signature. Test such a hang only with a flasher write to the inactive slot, if at all.
+- [ ] **All FITs signed, also for a development U-Boot.** A development U-Boot ignores the signature, but `tools/approve-package.sh` refuses a package without one it can check. Use a development RSA-4096 key and `tools/sign-fit.sh --profile cannoli-612`. A release key is needed for an enforcing U-Boot.
+- [ ] **One approved package.** `tools/make-ota-package.sh` with builds A, B, C, D and F, then `tools/approve-package.sh` with sequence 1. Every build that the unit runs or keeps for a rollback must stay in each later list too. **From here on only these exact files are flashed.** A rebuilt or newly signed file has another hash, and the Echo then refuses every list.
+- [ ] **Home Assistant side ready:** `opendot-ota-controller` installed, this unit enrolled with `opendot-ota-controller enrol`, the package files in `builds/`, the signed list as `approved`. Test it against the QEMU lab first. These tools are in `t3-hp/ota-cannoli-installer` and not merged.
+- [ ] New U-Boot as the packed container from `pack-uboot-fit.sh`, never a bare `u-boot.bin`, plus its RAM build. For enforced signatures the container holds `production/u-boot-signed.bin`. The RAM build never carries the key (`tools/build-bootloader.sh:793-818`).
+- [ ] **A flasher that can write.** The integrated kernel cannot be the flasher, because its guard blocks `uboot_*`, `userdata` and the active slot. The archived RAM test image cannot either, because all its partitions are read-only. Use a kernel without the guard and a device tree where only `mtd7` is writable, packed with `tools/make-ram-linux-fit.sh`.
+- [ ] **Flasher tools.** Stage 1 brings only `ubiattach` and `ubiblock` (`stage1/assemble.sh:59-61`). Add `ubiupdatevol`, `ubidetach`, `ubinfo` and `nanddump` with one `--extra-bin` each. A FIT `out-phase4b/fit/cannoli-612-phase4b-flasher.itb` is reported to exist on the Mac. This review could not see it. If it is used, list its contents before the session: without `nanddump` step 2 is impossible.
+- [ ] **A reboot helper for step 5.** The old system in slot A has only BusyBox `reboot`, which cannot ask for a trial. Stage a static arm64 program that makes the `LINUX_REBOOT_CMD_RESTART2` call with `try-b`. December's helper is reported as `out-watchdog/images/reboot_arg` on the Mac, also not seen here. New builds have `/usr/sbin/opendot-ota-restart` instead.
+- [ ] A tool that writes a slot record **with the build ids**. The encoder exists (`bootctl/src/record.rs:139`) but no command uses it. Without build ids the later commit refuses ([bootctl.md](bootctl.md)). `opendot-ota-controller first-record` in the installer branch is not enough: it always writes sequence 1, slot A active, slot B not bootable. Steps 6 and 7 need slot B active, a sequence above 7 and two build ids.
+- [ ] Per-device files staged outside the repository: `opendot/api.key`, `opendot/ha-ca.pem` if used, and the five files of `opendot/ota/` from `tools/ota-keys.sh bundle`. The enrolment must use the SSH host key that the unit already has. Wi-Fi and SSH files stay as they are on the unit.
+- [ ] **Signatures checked offline.** For all five builds, run `fit_check_sign` on every configuration against `production/u-boot-signed.dtb`, and the real slot loader in the sandbox ([fit-signatures.md](fit-signatures.md) section 6.2). For a development U-Boot use the public development key in a scratch device tree.
 - [ ] Write scripts as files, each checking MTD flags, volume name, size and image SHA-256, then reading back.
 - [ ] Reviews: `risk-reviewer` for the whole sequence. Jakub's written approval for the `uboot_*` writes in the executing thread ([mainline-uboot.md](mainline-uboot.md) section 7.1).
+
+**A shorter variant** is described in the installer branch (`docs/ota-device.md`, "The first image"): flash only slot A, write the `first-record` output and leave slot B not bootable. It needs no record tool and no reboot helper. Until the first OTA succeeds it has no second slot to fall back to, so this plan does not use it.
 
 #### Session checklist
 
 Take the Echo lock and post `Start` on #1 with the way back. Do not press buttons while the service wiring is connected.
+
+**Leaving the flasher** always means the same thing, called "cold start" below: unmount, `ubidetach`, `sync`, `reboot -f` into the RAM U-Boot, cut the power there for 10 s, then power on with no loader armed. The unit then boots from NAND. The lock is in RAM, so take it again after every start of Linux.
 
 **Baseline**
 
@@ -386,29 +507,44 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 
 **Per-device files**
 
-- [ ] 3. Write the staged files to `userdata`. Unmount, mount read-only and compare.
+- [ ] 3. Mount `userdata` read-write in the flasher and change only `opendot/`:
+  - **Leave `techo5-linux/` untouched.** It holds the working Wi-Fi configuration, `authorized_keys`, `wlan-mac` and `dropbear/dropbear_ed25519_host_key`. Hash all of it before and after. A lost Wi-Fi file affects both slots. A new host key breaks the SSH pin and the controller's enrolment.
+  - **`opendot/ota/`** is a plain directory, root, mode 0700, with exactly five regular files of mode 0600 and nothing else: `device.seed` (32 bytes), `approver.pub` and `controller.pub` (64 lowercase hex digits and a newline), `install.pub` and `control.pub` (one `ssh-ed25519` line without comment, 81 bytes, two different keys). `S45opendot-ota` refuses to start OTA on any deviation, and also if one of the two SSH keys is already in `authorized_keys` without its forced command.
+  - Unmount, mount read-only, compare every file, unmount.
 
 **System, slot B first.** Slot A stays committed and bootable.
 
-- [ ] 4. Write `boot_b` and `system_b` as one pair (build B). Read back.
-- [ ] 5. Boot, then `reboot try-b`. Check slot B, trial 1, kernel, sound card with microphones, Wi-Fi, SSH, API, the guard's sysfs state and no speaker playback beyond what was approved. Create `/run/opendot/reachable` over SSH before 300 s, or the trial ends then. It cannot commit under the old U-Boot, so it ends at 900 s at the latest and must return to slot A. That return is a test result too.
-- [ ] 6. From the flasher write both `cache` copies: active B, only B bootable, its build id, a higher sequence. Cold boot into B.
-- [ ] 7. Only now write `boot_a` and `system_a` (build A) and read back. Write a new record with a higher sequence: active B, both bootable, both build ids. Then `reboot try-a`, make the same checks as in step 5 and let it return to B. Slot A is the only fallback when U-Boot is written, so it must have booted before that.
+- [ ] 4. Write `boot_b` and `system_b` as one pair: the exact files of build B from the approved package. Read back and compare with the package's `SHA256SUMS`. **Cold start** into slot A, which still holds the old system.
+- [ ] 5. Copy the reboot helper to RAM over SSH, check its SHA-256 and start it with `try-b`. This is also the first time the installed U-Boot starts a signed, uncompressed FIT on hardware: by its source it should, because it checks only hashes and has no key. Check slot B, trial 1, kernel, sound card with microphones, Wi-Fi, SSH, API, the guard's sysfs state and no speaker playback beyond what was approved. Create `/run/opendot/reachable` over SSH before 300 s, or the trial ends then. It cannot commit under the old U-Boot, so it ends at 900 s at the latest and must return to slot A. That return is a test result too. If slot B does not start, slot A comes back by itself. Stop then.
+- [ ] 6. Start the flasher over USB again. Write both `cache` copies: active B, only B bootable, its build id, a higher sequence. Read back. **Cold start** into slot B and check it.
+- [ ] 7. Start the flasher again. Only now write `boot_a` and `system_a`: the exact files of build A from the approved package. Read back. Write a new record with a higher sequence: active B, both bootable, both build ids. **Cold start** into slot B from NAND. There run `/usr/sbin/opendot-ota-restart try-a`, make the same checks as in step 5 and let it return to B. Slot A is the only fallback when U-Boot is written, so it must have booted before that.
 
 **U-Boot last**
 
-- [ ] 8. Start the RAM build of the new U-Boot source. `oem board:ab-dryrun` must give the expected slot and `fit=ok`. Then cut the power. This tests slot selection only: the USB path runs at EL3, where U-Boot refuses to boot a slot, so `fit-sha256` is first seen on hardware in step 9.
-- [ ] 9. Write `uboot_a` only. `uboot_b` keeps the known loader. Read back, cut the power, cold boot and compare `/chosen/opendot,fit-sha256` with the FIT. If the property is absent, BL2 may have started the old `uboot_b`: the new `uboot_a` is then not proven. Stop and do not write `uboot_b`.
+- [ ] 8. Start the RAM build of the new U-Boot source. `oem board:ab-dryrun` must give slot B and `fit=ok`. This checks less than it seems:
+  - It loads **only the slot it chose**. It says nothing about slot A.
+  - The RAM build has no key, so it checks **no signature**.
+  - The USB path runs at EL3, where U-Boot refuses to boot a slot, so `fit-sha256` is first seen on hardware in step 9.
+
+  Therefore read `boot_a` and `boot_b` back in the flasher once more. Cut each to the length of its FIT and compare it with the file that passed the offline signature check. Both must match before step 9. An enforcing U-Boot with one unsigned slot has no fallback.
+- [ ] 9. Write `uboot_a` only. `uboot_b` keeps the known loader. Read back, **cold start** and compare `/chosen/opendot,fit-sha256` with the FIT. If the property is absent, BL2 may have started the old `uboot_b`: the new `uboot_a` is then not proven. Stop and do not write `uboot_b`.
 - [ ] 10. When repeated cold boots pass, write `uboot_b`. Which copy BL2 picks, and whether it falls back, is still open (Q5 in [mainline-uboot.md](mainline-uboot.md)). Do not count the second copy as a proven fallback.
+
+> **Optional, not part of the plan: measure Q5 between steps 9 and 10.** An agent suggested this to prepare a later U-Boot update over Wi-Fi. Jakub has not asked for it in this thread. It needs its own procedure, a `risk-reviewer` pass and Jakub's approval, and USB RAM recovery that worked in this session.
+>
+> - **Which copy starts:** after step 9 the two copies differ. If `/chosen/opendot,fit-sha256` is present, BL2 started `uboot_a`. This needs no extra write.
+> - **Does BL2 fall back:** write an image that BL2 must reject to `uboot_a`, keep the known loader in `uboot_b`, start cold and see whether the unit boots. Restore `uboot_a` over USB in either case. If it does not boot, the USB window of BL2 is the only way back.
+> - `anti-rollback-version` stays at 2 in every image, and BL2, TEE, `misc` and the slot switch are not written.
+> - A good result allows only a design discussion. The guard keeps `uboot_*` closed, and nothing here is ever tried on `echo1`.
 
 **Wi-Fi OTA with USB still connected.** This is the actual goal. Nothing before it proves it.
 
 - [ ] 11. Confirm that a write to the active slot, `uboot_*` and `userdata` is refused in the running system.
-- [ ] 12. Install a build into the inactive slot over Wi-Fi from Home Assistant. Trial, remote confirmation, commit. Cold boot.
-- [ ] 13. Do the same in the other direction, so that both slots have been written over Wi-Fi.
-- [ ] 14. Fallback: start a trial and do not confirm it. It must return by itself.
-- [ ] 15. Fallback: install the failing pair. It must return by itself.
-- [ ] 16. Cut Wi-Fi during a transfer, and cut the power during a write to the inactive slot. The active slot must boot and a new attempt must succeed.
+- [ ] 12. Install build C into the inactive slot A over Wi-Fi from Home Assistant. Trial, remote confirmation, commit. Cold boot.
+- [ ] 13. Install build D into slot B the same way, so that both slots have been written over Wi-Fi.
+- [ ] 14. Fallback: start a trial of a healthy build and do not confirm it. It must return by itself, at 900 s at the latest.
+- [ ] 15. Fallback: install build F over Wi-Fi. It never becomes reachable, so the watchdog is no longer fed from 300 s and the unit must be back in the old slot soon after. The December runs reset at about 320 s of uptime ([mainline-uboot.md](mainline-uboot.md) line 1108). A hang before Linux feeds the watchdog would end after U-Boot's 15 s instead, which this step does not test. The controller must then keep build F blocked until someone calls `opendot_ota.allow_retry`.
+- [ ] 16. Cut Wi-Fi during a transfer. In a second run cut the power, but **only while `opendot-ubi-install` writes `boot_` or `system_` of the inactive slot**, after it has marked that slot not bootable in `cache`. Never cut the power during a write to `uboot_*` or `userdata`. The active slot must boot and a new attempt must succeed.
 - [ ] 17. Three cold boots of each slot. Compare a final read of all volumes with the records.
 
 **Finish**
@@ -419,16 +555,27 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 
 #### Way back during the session
 
-While USB is connected, start the flasher from RAM and read both `cache` copies first. After the OTA tests either slot can be the committed one. Restore the slot that `cache` does **not** name, read it back and write a record naming it. Then restore the other slot and write the final record. This way the named slot always has a complete pair. If neither pair is known to be good, stay in the flasher until one is. Restore the previous `userdata` files from step 2 as well, because the old system reads them too. A failed U-Boot write is restored from the archived container (`0386851f…`) the same way. After USB is removed only automatic slot fallback remains.
+While USB is connected, start the flasher from RAM. Read both `cache` copies and hash `uboot_a` and `uboot_b` first. After the OTA tests either slot can be the committed one. Then restore in this order, with a readback after every write:
+
+1. **U-Boot first, if either copy was changed.** Write the archived container (`0386851f…`) to `uboot_a` and read it back, then to `uboot_b` and read it back. An enforcing U-Boot refuses the old FIT `0279cfc3…`, because it is unsigned and its kernel is gzip-compressed (`fit_boot.c:177`). With the old slots restored first, the unit would not boot. The old U-Boot has no key and accepts both generations, which steps 5 and 7 have shown for the new one. Restore both copies, because it is not known which one BL2 picks.
+2. The slot that `cache` does **not** name: `boot_` and `system_` as one pair from step 2.
+3. `cache`: a record that names this slot and marks only it bootable.
+4. The other slot, as one pair.
+5. `cache`: the content saved in step 2.
+6. `userdata`: the previous files. The old system reads them too.
+
+This way the named slot always has a complete pair that the installed U-Boot accepts. If neither pair is known to be good, or a U-Boot write failed, stay in the flasher until it is repaired. After USB is removed only automatic slot fallback remains.
 
 #### Main risks
 
 | Risk | Mitigation |
 |---|---|
 | U-Boot write leaves a unit that BL2 cannot start | USB recovery tested in step 1, one copy at a time, stop rule in step 9. The RAM test in step 8 covers slot selection only |
+| An enforcing U-Boot meets an unsigned or gzip FIT and refuses it | both slots hold signed FITs before step 9, checked offline and by readback. The way back restores U-Boot first |
+| A flashed file differs from the approved package | the Echo refuses every update and only USB repairs it. Steps 4 and 7 compare with `SHA256SUMS` |
 | Amplifier limits fail to apply, the new kernel registers no sound card and the microphones disappear too | step 5 checks the card in a trial, before slot A changes |
 | New U-Boot applies stricter slot eligibility (`d5ade45`) and rejects a record that the old one accepted | the record from step 7 marks both slots bootable, and the dry run in step 8 reads it with the new code |
-| Wi-Fi settings wrong in `userdata` | both slots read the same file, so fallback does not help. Check in step 5 |
+| Wi-Fi settings damaged in `userdata` | both slots read the same file, so fallback does not help. Step 3 leaves `techo5-linux/` untouched, step 5 checks it |
 | Unfinished branch goes in under time pressure | speaker and voice can come later over Wi-Fi. Steps 3 to 17 need only the guard, the installer and U-Boot |
 
 ## 4. Decisions for Jakub
@@ -442,9 +589,11 @@ While USB is connected, start the flasher from RAM and read both `cache` copies 
 | 5 | Which speaker plays replies, by event or by direct action? | Event |
 | 6 | Which machine deploys, and may it keep the SSH and API keys unattended? | By hand first, timer later |
 | 7 | When to solder? | Only when every item in "Before soldering" is ticked |
-| 8 | Development or signed U-Boot? | Decide before the session. Changing it later needs USB again |
+| 8 | Development or signed U-Boot? | Decide before the session. Changing it later needs USB again. The FITs are signed in both cases |
 | 9 | Writable store for Wi-Fi and keys? | Design it before the session, or accept USB for every such change |
 | 10 | Leave a USB connector on the unit? | Yes. It covers everything the guard keeps closed |
+| 11 | Measure BL2's choice between `uboot_a` and `uboot_b` (Q5) during the session? | Only if a later U-Boot update over Wi-Fi is wanted. It adds risk and time |
+| 12 | End the agent of 21 December before A0, if it still runs? | Yes, under the Echo lock. It blocks port 6053, and Home Assistant loses its values until A0 runs |
 
 Speaker playback stays disabled in both options until the conditions in [audio.md](audio.md) are met and accepted.
 
@@ -454,4 +603,6 @@ Speaker playback stays disabled in both options until the conditions in [audio.m
 - The contents of the PR #14 root file system beyond its build configuration.
 - Any code in the four parallel branches. They were read while still changing.
 - The Home Assistant routing on a running instance.
-- Whether a usable flasher FIT still exists.
+- Whether a usable flasher FIT and the reboot helper still exist on the Mac. Their paths were reported by another agent.
+- That the installed U-Boot starts a signed, uncompressed FIT on hardware. This follows from its source only.
+- The OTA packaging, approval and controller steps. They describe uncommitted work in `t3-hp/ota-cannoli-installer` and may change.
