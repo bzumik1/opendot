@@ -127,7 +127,14 @@ UL9_RING = {
         "untrusted 0.9.0",
     )},
 }
-PROFILES = {"0": BASE, "1": {**BASE, **HTTPS}, "observer": OBSERVER, "improv": IMPROV, "ul9-ring": UL9_RING}
+PROFILES = {
+    "0": BASE,
+    "1": {**BASE, **HTTPS},
+    "observer": OBSERVER,
+    "improv": IMPROV,
+    "ul9-ring": UL9_RING,
+    "ul9-button": BASE,
+}
 AGENT_BUILD = {
     "title": "OpenDot agent",
     "lock": "Cargo.lock",
@@ -157,15 +164,17 @@ UL9_RING_BUILD = {
     **AGENT_BUILD,
     "local": {**LOCAL, "voice-input": "voice-input", "micprobe": "tools/micprobe", "wake-word": "wake-word"},
     "local_version": "0.1.0",
-    "features": ["ul9-improv", "ul9-input", "ul9-ring"],
+    "features": ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
     "target": RUST_TARGET,
 }
+UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
 BUILDS = {
     "0": AGENT_BUILD,
     "1": AGENT_BUILD,
     "observer": OBSERVER_BUILD,
     "improv": IMPROV_BUILD,
     "ul9-ring": UL9_RING_BUILD,
+    "ul9-button": UL9_BUTTON_BUILD,
 }
 WAKE_WORD_NOTICES = {
     "wake-word/NOTICE": "c52ec0193bfbca5fd746c87b9bd8e5e772952248c34c986e6ef62d1aa3061de1",
@@ -533,7 +542,7 @@ def generate(profile, log_path, root):
         "",
         "",
     ]
-    if profile == "ul9-ring":
+    if profile in ("ul9-ring", "ul9-button"):
         lines = [RULE, "wake-word 0.1.0"]
         for relative, digest in WAKE_WORD_NOTICES.items():
             lines += [THIN, f"File: {relative}", THIN, read_regular(root, relative, digest=digest)]

@@ -12,8 +12,6 @@ NOTICES=$TARGET/usr/share/licenses/opendot-agent
 REMAP_FLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 UL9_BUILD=$BUILD_DIR/opendot-agent-ul9
 UL9_BUILT=$UL9_BUILD/$RUST_TARGET/release/opendot-agent
-UL9_LOG=$UL9_BUILD/ul9-ring-cargo.json
-UL9_TXT=$UL9_BUILD/ul9-ring-crates.txt
 UL9_BIN=$TARGET/usr/bin/opendot-agent-ul9
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
@@ -72,6 +70,41 @@ if [ "$UL9_RING" = 1 ]; then
 	fi
 fi
 
+UL9_BUTTON=${OPENDOT_UL9_BUTTON-0}
+case "$UL9_BUTTON" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_UL9_BUTTON must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$UL9_BUTTON" = 1 ]; then
+	if [ "$UL9_RING" = 1 ]; then
+		echo "post-build: OPENDOT_UL9_BUTTON is incompatible with OPENDOT_UL9_RING=1" >&2
+		exit 1
+	fi
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_UL9_BUTTON requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+fi
+
+UL9_PROFILE=
+UL9_FEATURE=
+UL9_OPTION=
+if [ "$UL9_RING" = 1 ]; then
+	UL9_PROFILE=ul9-ring
+	UL9_FEATURE=ul9-ring
+	UL9_OPTION=OPENDOT_UL9_RING
+elif [ "$UL9_BUTTON" = 1 ]; then
+	UL9_PROFILE=ul9-button
+	UL9_FEATURE=ul9-button
+	UL9_OPTION=OPENDOT_UL9_BUTTON
+fi
+UL9_LOG=$UL9_BUILD/$UL9_PROFILE-cargo.json
+UL9_TXT=$UL9_BUILD/$UL9_PROFILE-crates.txt
+
 for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key; do
 	if [ -e "$TARGET/$seed" ] || [ -L "$TARGET/$seed" ]; then
 		echo "post-build: unexpected boot seed at $seed" >&2
@@ -88,14 +121,14 @@ ul9_present() {
 	[ -e "$1" ] || [ -L "$1" ]
 }
 
-rm -f "$UL9_BIN" "$UL9_LOG" "$UL9_TXT"
-if [ "$UL9_RING" = 1 ]; then
+rm -f "$UL9_BIN" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt
+if [ -n "$UL9_PROFILE" ]; then
 	UL9_CC=${HOST_DIR:-}/bin/aarch64-linux-gcc
 	UL9_AR=${HOST_DIR:-}/bin/aarch64-linux-ar
 	for tool in "$UL9_CC" "$UL9_AR"; do
-		[ -x "$tool" ] || ul9_fail "${HOST_DIR:-HOST_DIR}/bin/$(basename "$tool") is missing; OPENDOT_UL9_RING needs it"
+		[ -x "$tool" ] || ul9_fail "${HOST_DIR:-HOST_DIR}/bin/$(basename "$tool") is missing; $UL9_OPTION needs it"
 	done
-	{ [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; } || ul9_fail "STAGING_DIR is not set to a directory; OPENDOT_UL9_RING needs it"
+	{ [ -n "${STAGING_DIR:-}" ] && [ -d "$STAGING_DIR" ]; } || ul9_fail "STAGING_DIR is not set to a directory; $UL9_OPTION needs it"
 	UL9_SYSROOT=$("$UL9_CC" -print-sysroot) || ul9_fail "$UL9_CC -print-sysroot failed"
 	{ [ -n "$UL9_SYSROOT" ] && [ -d "$UL9_SYSROOT" ]; } || ul9_fail "the cross compiler reports no sysroot directory"
 	[ "$(cd "$UL9_SYSROOT" && pwd -P)" = "$(cd "$STAGING_DIR" && pwd -P)" ] || ul9_fail "the cross compiler sysroot $UL9_SYSROOT is not STAGING_DIR $STAGING_DIR"
@@ -167,7 +200,7 @@ if [ "$IMPROV" = 1 ]; then
 		python3 -I tools/agent-notices.py improv "$IMPROV_LOG" "$IMPROV_TXT"
 	)
 fi
-if [ "$UL9_RING" = 1 ]; then
+if [ -n "$UL9_PROFILE" ]; then
 	install -d "$UL9_BUILD"
 	(
 		cd "$OPENDOT"
@@ -177,8 +210,8 @@ if [ "$UL9_RING" = 1 ]; then
 			PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_SYSROOT_DIR="$STAGING_DIR" \
 			PKG_CONFIG_LIBDIR="$STAGING_DIR/usr/lib/pkgconfig:$STAGING_DIR/usr/share/pkgconfig" \
 			cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent --bin opendot-agent \
-			--features ul9-ring --message-format=json-render-diagnostics > "$UL9_LOG"
-		python3 -I tools/agent-notices.py ul9-ring "$UL9_LOG" "$UL9_TXT"
+			--features "$UL9_FEATURE" --message-format=json-render-diagnostics > "$UL9_LOG"
+		python3 -I tools/agent-notices.py "$UL9_PROFILE" "$UL9_LOG" "$UL9_TXT"
 	)
 fi
 set -- "$@" cargo build --release --locked --target "$RUST_TARGET" -p opendot-agent --message-format=json-render-diagnostics
@@ -236,12 +269,12 @@ if [ "$IMPROV" = 1 ]; then
 	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-improv" "$IMPROV_BIN"
 	install -T -m 0755 "$OPENDOT/buildroot/board/cannoli/S43opendot-improv" "$IMPROV_INIT"
 fi
-if [ "$UL9_RING" = 1 ]; then
+if [ -n "$UL9_PROFILE" ]; then
 	notice_input "$UL9_TXT"
 	if [ -L "$UL9_BUILT" ] || [ ! -f "$UL9_BUILT" ] || [ ! -s "$UL9_BUILT" ]; then
 		ul9_fail "$UL9_BUILT is missing, empty or a symlink; the ul9 build needs a regular file"
 	fi
-	install -T -m 0644 "$UL9_TXT" "$NOTICES/ul9-ring-crates.txt"
+	install -T -m 0644 "$UL9_TXT" "$NOTICES/$UL9_PROFILE-crates.txt"
 	install -T -m 0755 "$UL9_BUILT" "$UL9_BIN"
 fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"

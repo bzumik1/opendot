@@ -59,6 +59,12 @@ with no autostart, wake model or keys. Its microphone input refuses to start
 without verified mute evidence, and ring writes need an approved LED current
 limit that does not exist yet ([docs/voice-input.md](docs/voice-input.md#dedicated-ul9-agent)).
 
+A second opt-in, `OPENDOT_UL9_BUTTON=1`, packages the same `opendot-agent-ul9` path
+with the Action button worker only. It has no Improv writer, no Bluetooth
+provisioning and no ring worker, so a long Action press is cancelled. It conflicts
+with the ring option, adds no autostart, wake model or keys and stops at the same
+mute evidence gate ([docs/voice-input.md](docs/voice-input.md#optional-action-and-improv-worker)).
+
 The default [Buildroot image](docs/buildroot.md) mounts flash read-only and has
 no updater. It also runs no weekly maintenance service. The `weekly-lab` agent
 feature is for a synthetic NAND guest, and the default builds omit it

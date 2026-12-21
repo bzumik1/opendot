@@ -380,7 +380,7 @@ async def defaults(bench, default_binary):
     check(len(starts) == 2 and {word for line in starts for word in re.findall(r"--[a-z-]+", line)} <= SERVICE_OPTIONS, "the service passes no option of voice, sensors, output or announcements")
     script = (BOARD / "post-build.sh").read_text().replace("\\\n", " ")
     builds = [line for line in script.splitlines() if "cargo build " in line and "-p opendot-agent" in line]
-    ul9 = [line for line in builds if "ul9-ring" in line]
+    ul9 = [line for line in builds if "UL9_FEATURE" in line]
     default = [line for line in builds if line not in ul9]
     check(len(default) == 1 and "feature" not in default[0] and "AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}" in script,
           "the image builds the default agent unless HTTPS is requested")
@@ -388,16 +388,25 @@ async def defaults(bench, default_binary):
     check(options[:3] == ['if [ "$AGENT_HTTPS" = 1 ]; then', '\tset -- "$@" --features announce-https', 'fi']
           and not any("set --" in line for line in options[3:]),
           "only the explicit HTTPS profile adds agent features")
-    guarded = [block.split("\nfi\n", 1)[0] for block in script.split('if [ "$UL9_RING" = 1 ]; then\n')[1:]]
+    guarded = [block.split("\nfi\n", 1)[0] for block in script.split('if [ -n "$UL9_PROFILE" ]; then\n')[1:]]
     check(len(ul9) == 1
-          and " ".join(ul9[0].split()).endswith('--bin opendot-agent --features ul9-ring --message-format=json-render-diagnostics > "$UL9_LOG"')
+          and " ".join(ul9[0].split()).endswith('--bin opendot-agent --features "$UL9_FEATURE" --message-format=json-render-diagnostics > "$UL9_LOG"')
           and 'CARGO_TARGET_DIR="$UL9_BUILD"' in ul9[0]
           and "UL9_BUILD=$BUILD_DIR/opendot-agent-ul9" in script
           and "UL9_RING=${OPENDOT_UL9_RING-0}" in script
+          and "UL9_BUTTON=${OPENDOT_UL9_BUTTON-0}" in script
+          and re.findall(r"^\s*(UL9_PROFILE=\S+|UL9_FEATURE=\S+)$", script, re.M)
+          == ["UL9_PROFILE=ul9-ring", "UL9_FEATURE=ul9-ring", "UL9_PROFILE=ul9-button", "UL9_FEATURE=ul9-button"]
           and any(ul9[0] in block and not re.search(r"^el(se|if)\b", block, re.M) for block in guarded),
-          "the UL9 agent is built only when OPENDOT_UL9_RING=1, apart from the default agent and with only its own feature")
+          "the UL9 agent is built only for OPENDOT_UL9_RING=1 with ul9-ring or OPENDOT_UL9_BUTTON=1 with ul9-button, apart from the default agent")
     manifest = (REPOSITORY / "agent/Cargo.toml").read_text()
     check(not re.search(r"^default\s*=", manifest, re.M), "no feature is on by default")
+    check(re.findall(r"^(ul9-[a-z]+) = (\[.*\])$", manifest, re.M)
+          == [("ul9-button", '["ul9-input"]'),
+              ("ul9-improv", '["ul9-button", "opendot-peripherals/improv-store"]'),
+              ("ul9-ring", '["ul9-improv", "opendot-peripherals/ring-write"]'),
+              ("ul9-input", '["dep:micprobe", "dep:voice-input", "dep:wake-word"]')],
+          "the ul9 button feature adds only input, Improv adds the store and the ring adds the sysfs writer")
 
 
 async def main():

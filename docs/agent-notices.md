@@ -24,7 +24,7 @@ The Rust toolchain contributes code outside Cargo's package list. Link maps for 
 
 ## Standalone UL9 ring build
 
-The tested `ul9-ring` profile uses the workspace `Cargo.lock` and the Cargo JSON log for the standalone `opendot-agent` build. The checked log records 31 crates.io packages including build dependencies and five local packages (`opendot-agent`, `opendot-peripherals`, `voice-input`, `micprobe`, and `wake-word`). The binary targets `aarch64-unknown-linux-musl` with exactly `ul9-improv`, `ul9-input`, and `ul9-ring`.
+The tested `ul9-ring` profile uses the workspace `Cargo.lock` and the Cargo JSON log for the standalone `opendot-agent` build. The checked log records 31 crates.io packages including build dependencies and five local packages (`opendot-agent`, `opendot-peripherals`, `voice-input`, `micprobe`, and `wake-word`). The binary targets `aarch64-unknown-linux-musl` with exactly `ul9-button`, `ul9-improv`, `ul9-input`, and `ul9-ring`.
 
 From the repository root, use the build log and its unpacked Cargo sources to generate the notice file.
 
@@ -35,6 +35,16 @@ python3 -I -B tools/agent-notices.py ul9-ring /path/to/build.json /path/to/crate
 The generator includes [the wake-word NOTICE](../wake-word/NOTICE) and the Apache-2.0 and BSD-3-Clause texts for the TensorFlow microfrontend and KISS FFT code adapted into the Rust frontend. Check the provenance and licence terms of wake models separately.
 
 Review the Rust toolchain notices and the runtime components separately from the Cargo report. The checked binary dynamically requires musl (`libc.so`), ALSA (`libasound.so.2`), and GCC's runtime (`libgcc_s.so.1`). Verify notices against the toolchain and libraries used for the build, and check corresponding source availability and redistribution terms separately.
+
+## Standalone UL9 button build
+
+The `ul9-button` profile checks the 25 crates.io packages of the default agent and the same five local packages as `ul9-ring`, and adds the same wake-word notices. The binary must list exactly `ul9-button` and `ul9-input`. The `ul9-improv` feature adds the Improv writer and with it the `ring` crate and its build dependencies, so a log that enables `ul9-improv` or `ul9-ring` or lacks either required feature is refused. The ring profile likewise refuses a button log, and either profile refuses a package set that differs from its reviewed one.
+
+```sh
+python3 -I -B tools/agent-notices.py ul9-button /path/to/build.json /path/to/crates.txt
+```
+
+`post-build.sh` runs this generator for `OPENDOT_UL9_BUTTON=1` and installs the result as `ul9-button-crates.txt`. The binary requires the same musl (`libc.so`), ALSA (`libasound.so.2`) and GCC runtime (`libgcc_s.so.1`) as the ring build. Review the runtime components and the wake model provenance separately, as for the ring build.
 
 ## Reproduction and limits
 

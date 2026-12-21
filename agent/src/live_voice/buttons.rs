@@ -1,11 +1,10 @@
 use crate::voice::{Mute, Voice};
 use micprobe::{hardware::HardwareSwitch, mute_sensor::Polarity as Verified};
+#[cfg(feature = "ul9-improv")]
+use opendot_peripherals::improv::radio::controllers;
 use opendot_peripherals::{
     files::Tree,
-    improv::{
-        buttons::{Buttons, Decision},
-        radio::controllers,
-    },
+    improv::buttons::{Buttons, Decision},
     input::{self, Polarity},
     scene::Mute as Switch,
 };
@@ -35,6 +34,7 @@ impl Panel for Buttons {
         Ok((decision, self.action_pending(), self.mute()))
     }
 
+    #[cfg(feature = "ul9-improv")]
     fn window(&mut self, voice: &Voice) -> io::Result<()> {
         let available = controllers();
         if let Ok([index]) = available.as_deref() {
@@ -45,6 +45,18 @@ impl Panel for Buttons {
             Ok(())
         }
     }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    fn window(&mut self, _voice: &Voice) -> io::Result<()> {
+        declined(|| self.cancel_window())
+    }
+}
+
+#[cfg(not(feature = "ul9-improv"))]
+fn declined(cancel: impl FnOnce()) -> io::Result<()> {
+    cancel();
+    eprintln!("Long Action press cancelled, this build has no Improv window");
+    Ok(())
 }
 
 fn run(mut panel: impl Panel, voice: &Voice) -> io::Result<()> {
@@ -109,7 +121,14 @@ pub(super) fn spawn(
 mod tests {
     use super::*;
     use crate::voice::{MAX_FRAMES, Refused, SUBSCRIBE_REQUEST};
+    #[cfg(not(feature = "ul9-improv"))]
+    use opendot_peripherals::{
+        improv::{Session, State},
+        input::{Action, Button, Event},
+    };
     use std::sync::mpsc::sync_channel;
+    #[cfg(not(feature = "ul9-improv"))]
+    use std::{cell::Cell, collections::VecDeque};
 
     type Tick = (Decision, bool, Switch);
     const IDLE: Tick = (Decision::Idle, false, Switch::Off);
@@ -332,6 +351,110 @@ mod tests {
     #[test]
     fn a_press_and_release_queued_across_the_window_cannot_start_assist() {
         queued_action_after_window(&[PRESS, TAP]);
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    type Step = (Duration, Vec<Event>, bool);
+
+    #[cfg(not(feature = "ul9-improv"))]
+    struct Gesture<'a> {
+        voice: &'a Voice,
+        cancelled: &'a Cell<usize>,
+        session: Session,
+        steps: VecDeque<Step>,
+        after_hold: bool,
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    impl Panel for Gesture<'_> {
+        fn next(&mut self) -> io::Result<Tick> {
+            let status = self.voice.status();
+            match self.steps.len() {
+                3 if self.after_hold && self.cancelled.get() == 1 => {
+                    assert_eq!(status.mute, Mute::Unknown);
+                }
+                2 if self.after_hold => {
+                    assert_eq!(status.mute, Mute::Off);
+                    assert_eq!(status.phase, "idle");
+                    assert_eq!(status.run, 0);
+                }
+                0 => {
+                    assert_eq!(status.phase, "starting");
+                    assert_eq!(status.run, 1);
+                    self.voice.close();
+                    return Ok(IDLE);
+                }
+                _ => {}
+            }
+            let (now, events, pending) = self.steps.pop_front().unwrap();
+            let timed: Vec<_> = events.into_iter().map(|event| (now, event)).collect();
+            let assist = self.session.route_batch(now, &timed);
+            let decision = if self.session.poll(now) == Some(State::AuthorizationRequired) {
+                Decision::Window
+            } else if assist {
+                Decision::Assist
+            } else {
+                Decision::Idle
+            };
+            Ok((decision, pending, Switch::Off))
+        }
+
+        fn window(&mut self, _voice: &Voice) -> io::Result<()> {
+            self.cancelled.set(self.cancelled.get() + 1);
+            declined(|| self.session.close())
+        }
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    fn gesture(hold: Option<Duration>, windowed: usize) {
+        let press = Event::Button(Button::Action, Action::Press);
+        let release = Event::Button(Button::Action, Action::Release);
+        let pause = Duration::from_millis(100);
+        let mut steps = VecDeque::from([(Duration::from_secs(10), vec![], false)]);
+        let mut at = Duration::from_secs(20);
+        if let Some(hold) = hold {
+            steps.extend([
+                (at, vec![press], true),
+                (at + hold, vec![release], false),
+                (at + hold + pause, vec![], false),
+            ]);
+            at += hold + Duration::from_secs(4);
+        }
+        steps.extend([(at, vec![press], true), (at + pause, vec![release], false)]);
+        subscribed(|voice| {
+            let cancelled = Cell::new(0);
+            let panel = Gesture {
+                voice,
+                cancelled: &cancelled,
+                session: Session::default(),
+                steps,
+                after_hold: hold.is_some(),
+            };
+            run(panel, voice).unwrap();
+            assert_eq!(cancelled.get(), windowed);
+        });
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    #[test]
+    fn a_long_press_is_cancelled_and_never_starts_assist() {
+        for (seconds, windowed) in [(2, 0), (6, 1), (14, 1), (20, 0)] {
+            gesture(Some(Duration::from_secs(seconds)), windowed);
+        }
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    #[test]
+    fn a_short_tap_starts_assist_without_any_window() {
+        gesture(None, 0);
+    }
+
+    #[cfg(not(feature = "ul9-improv"))]
+    #[test]
+    fn declining_cancels_exactly_once_and_succeeds() {
+        let mut calls = 0;
+        assert!(declined(|| calls += 1).is_ok());
+        assert_eq!(calls, 1);
     }
 
     #[test]

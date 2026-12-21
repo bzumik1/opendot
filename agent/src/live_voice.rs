@@ -1,4 +1,4 @@
-#[cfg(feature = "ul9-improv")]
+#[cfg(feature = "ul9-button")]
 mod buttons;
 #[cfg(feature = "ul9-ring")]
 mod ring;
@@ -34,13 +34,13 @@ use voice_input::{
 use wake_word::{Detector, MAX_MODEL};
 
 macro_rules! usage {
-    ($($button:literal)?) => {
+    ($($line:literal)*) => {
         concat!(
             "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD
 Encrypted Assist with local wake detection. SKU is tlv320adc5140 or ak5704, MIC is 0, 1 or 2.
 EVENT is /dev/input/eventN and CPLD is /sys/bus/i2c/devices/N-0008.
 Requires verified mute polarity and timing. No stdin controls."
-            $(, "\n", $button)?
+            $(, "\n", $line)*
         )
     };
 }
@@ -48,22 +48,28 @@ Requires verified mute polarity and timing. No stdin controls."
 #[cfg(feature = "ul9-improv")]
 pub const USAGE: &str = usage!(
     "Pass --button-only in place of MODEL to load no wake model. Only the Action button starts Assist."
+    "A long Action press opens the Improv window in this build."
 );
-#[cfg(not(feature = "ul9-improv"))]
+#[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+pub const USAGE: &str = usage!(
+    "Pass --button-only in place of MODEL to load no wake model. Only the Action button starts Assist."
+    "A long Action press is cancelled in this build and opens no Improv window."
+);
+#[cfg(not(feature = "ul9-button"))]
 pub const USAGE: &str = usage!();
 
 const BUTTON_ONLY: &str = "--button-only";
 
-#[cfg(feature = "ul9-improv")]
+#[cfg(feature = "ul9-button")]
 const WORKERS: std::time::Duration = std::time::Duration::from_millis(3500);
 
-#[cfg(feature = "ul9-improv")]
+#[cfg(feature = "ul9-button")]
 struct Worker {
     name: &'static str,
     done: Receiver<Result<(), String>>,
 }
 
-#[cfg(feature = "ul9-improv")]
+#[cfg(feature = "ul9-button")]
 impl Worker {
     fn new(name: &'static str, done: Receiver<Result<(), String>>) -> Self {
         Self { name, done }
@@ -101,7 +107,7 @@ impl Worker {
     }
 }
 
-#[cfg(feature = "ul9-improv")]
+#[cfg(feature = "ul9-button")]
 fn settle(workers: Vec<Result<Worker, String>>, deadline: Instant) -> Result<(), String> {
     let mut result = Ok(());
     for worker in workers {
@@ -119,7 +125,7 @@ fn index(text: &str) -> bool {
 fn button_only_selected(model: &OsStr) -> Result<bool, String> {
     if model != BUTTON_ONLY {
         Ok(false)
-    } else if cfg!(feature = "ul9-improv") {
+    } else if cfg!(feature = "ul9-button") {
         Ok(true)
     } else {
         Err(USAGE.into())
@@ -181,14 +187,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
     let (mut capture, tap) = Ul9::open(Path::new(input), Path::new(cpld), sku, microphone)
         .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     let keys = buttons::open(Path::new(input))?;
     #[cfg(feature = "ul9-ring")]
     let panel = ring::open()?;
     let voice = Arc::new(tap_voice::voice(tap.clone()));
     #[cfg(feature = "ul9-ring")]
     voice.set_ring(false);
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     voice.set_switch(Mute::Unknown);
     if capture.suspended() {
         voice.set_mute(Mute::On);
@@ -215,7 +221,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
         ),
         None => eprintln!("serving encrypted Assist on {bound}, Action button only"),
     }
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     let worker = buttons::spawn(keys, Arc::clone(&voice))
         .and_then(|handle| Worker::joined("button reader", handle));
     #[cfg(feature = "ul9-ring")]
@@ -224,14 +230,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     if lights.is_err() {
         voice.close();
     }
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     let result = match &worker {
         Ok(_) => run(&voice, &mut listener, &mut capture),
         Err(_) => Err("cannot start button reader".into()),
     };
-    #[cfg(not(feature = "ul9-improv"))]
+    #[cfg(not(feature = "ul9-button"))]
     let result = run(&voice, &mut listener, &mut capture);
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     let deadline = Instant::now() + WORKERS;
     if let Some(listener) = &mut listener {
         listener.clear();
@@ -243,7 +249,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     let closed = capture
         .close()
         .map_err(|e| format!("UL9 shutdown failed: {e:?}"));
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     let result = {
         let workers = vec![
             worker,
@@ -317,7 +323,7 @@ mod tests {
         assert!(!Stopped(Mutex::new(stopped)).wait_closed(Instant::now()));
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     fn stuck(name: &'static str) -> (Result<Worker, String>, std::sync::mpsc::SyncSender<()>) {
         let (release, gate) = sync_channel::<()>(1);
         let handle = thread::spawn(move || {
@@ -327,7 +333,7 @@ mod tests {
         (Worker::joined(name, handle), release)
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     #[test]
     fn blocked_workers_share_one_deadline_and_the_timeout_is_an_error() {
         let (first, _hold_first) = stuck("first worker");
@@ -340,7 +346,7 @@ mod tests {
         assert!(WORKERS <= Duration::from_millis(3500));
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     #[test]
     fn workers_that_stop_report_their_own_result() {
         let finish =
@@ -430,27 +436,35 @@ mod tests {
             assert_eq!(button_only_selected(OsStr::new(model)), Ok(false));
         }
         let exact = button_only_selected(OsStr::new(BUTTON_ONLY));
-        if cfg!(feature = "ul9-improv") {
+        if cfg!(feature = "ul9-button") {
             assert_eq!(exact, Ok(true));
         } else {
             assert_eq!(exact, Err(USAGE.into()));
         }
-        assert_eq!(USAGE.contains(BUTTON_ONLY), cfg!(feature = "ul9-improv"));
+        assert_eq!(USAGE.contains(BUTTON_ONLY), cfg!(feature = "ul9-button"));
+        assert_eq!(
+            USAGE.contains("opens the Improv window"),
+            cfg!(feature = "ul9-improv")
+        );
+        assert_eq!(
+            USAGE.contains("opens no Improv window"),
+            cfg!(all(feature = "ul9-button", not(feature = "ul9-improv")))
+        );
         assert!(USAGE.starts_with(
             "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD\n"
         ));
     }
 
-    #[cfg(not(feature = "ul9-improv"))]
+    #[cfg(not(feature = "ul9-button"))]
     #[test]
     fn without_the_button_worker_the_option_is_a_usage_error_before_the_key_is_read() {
         assert_eq!(serve(&arguments("", BUTTON_ONLY)).unwrap_err(), USAGE);
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     struct KeyFile(std::path::PathBuf);
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     impl KeyFile {
         fn create(name: &str) -> Self {
             use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -471,14 +485,14 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     impl Drop for KeyFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     #[test]
     fn button_only_loads_no_model_and_stops_at_the_same_unverified_mute_gate() {
         let key = KeyFile::create("button-only-gate");
@@ -491,7 +505,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ul9-improv")]
+    #[cfg(feature = "ul9-button")]
     #[test]
     fn button_only_keeps_the_fixed_arguments_and_adds_no_controls() {
         let full = arguments("", BUTTON_ONLY);

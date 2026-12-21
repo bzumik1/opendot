@@ -105,7 +105,7 @@ The ARM64 lab uses RAM-backed UBIFS, a virtual input device and the real service
 
 ## Linux button owner
 
-The `ul9-improv` feature includes the writer and the [button thread](../agent/src/live_voice/buttons.rs). It depends on admission to the encrypted UL9 agent, including a provisioned key and verified hardware. The standalone service above does not depend on voice admission or an API key.
+The `ul9-improv` feature includes the writer and the [button thread](../agent/src/live_voice/buttons.rs) of `ul9-button`. Without the writer that thread cancels a long press and opens no window. It depends on admission to the encrypted UL9 agent, including a provisioned key and verified hardware. The standalone service above does not depend on voice admission or an API key.
 
 [Buttons](../peripherals/src/improv/buttons.rs) reads one nonblocking evdev descriptor with monotonic timestamps. Poll it until it reports a decision. A short tap can request Assist only with a known open mute switch. The caller must still check the live microphone gate and voice session. A missing switch transition after a Mute press blocks Action, including when a held Mute key is recovered from an overflow snapshot.
 

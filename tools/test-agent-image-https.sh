@@ -64,6 +64,7 @@ for arg in "$@"; do
 	[ "$arg" != opendot-boot-observe ] || { kind=observer; binary=opendot-boot-observe; }
 	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
 	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
+	[ "$arg" != ul9-button ] || { kind=ul9; content=opendot-agent-ul9; }
 done
 : "${content:=$binary}"
 echo "$kind" >> "@WORK@/cargo.order"
@@ -102,7 +103,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -143,6 +144,8 @@ OPENDOT_BOOT_OBSERVER=${3:-0}
 OPENDOT_IMPROV=${5:-0}
 -e
 OPENDOT_UL9_RING=${6:-0}
+-e
+OPENDOT_UL9_BUTTON=${7:-0}
 opendot-buildroot
 sh
 -euc
@@ -299,6 +302,59 @@ run_build_image env OPENDOT_UL9_RING=2 OPENDOT_IMPROV=2 "$SHELL_UNDER_TEST" "$BU
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/docker.log" ]' "build-image refuses simultaneous malformed values before any docker call"
 
+for https in 0 1; do
+	for observer in 0 1; do
+		for improv in 0 1; do
+			run_build_image env OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" OPENDOT_UL9_RING=0 OPENDOT_UL9_BUTTON=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+			status=$?
+			run_logged > "$WORK/actual"
+			expected_run all "$https" "$observer" 0 "$improv" 0 1 > "$WORK/expected"
+			check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_UL9_BUTTON=1 right after OPENDOT_UL9_RING=0 with OPENDOT_IMPROV=$improv, OPENDOT_BOOT_OBSERVER=$observer and OPENDOT_AGENT_HTTPS=$https"
+		done
+	done
+done
+
+run_build_image env OPENDOT_UL9_BUTTON=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" linux-rebuild all
+status=$?
+run_logged > "$WORK/actual"
+expected_run "linux-rebuild all" 0 0 0 0 0 1 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image with the ul9 button keeps the target arguments"
+
+run_build_image env OPENDOT_UL9_RING=1 OPENDOT_UL9_BUTTON=0 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+run_logged > "$WORK/actual"
+expected_run all 0 0 0 0 1 0 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image keeps the ul9 ring selection with the button explicitly off"
+
+for value in "" 2 yes true " 1" "1 " 01 -1 0x1 "1;0"; do
+	run_build_image env OPENDOT_UL9_BUTTON="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UL9_BUTTON must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_UL9_BUTTON='$value' before any docker call"
+done
+
+for https in 0 1; do
+	for observer in 0 1; do
+		for improv in 0 1; do
+			run_build_image env OPENDOT_UL9_BUTTON=1 OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+			status=$?
+			check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses the ul9 button with the stock loader before any docker call (HTTPS=$https observer=$observer improv=$improv)"
+			run_build_image env OPENDOT_UL9_BUTTON=1 OPENDOT_UL9_RING=1 OPENDOT_AGENT_HTTPS="$https" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_IMPROV="$improv" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+			status=$?
+			check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UL9_BUTTON is incompatible with OPENDOT_UL9_RING=1" "$WORK/image.out"' "build-image refuses the ul9 button together with the ul9 ring before any docker call (HTTPS=$https observer=$observer improv=$improv)"
+		done
+	done
+done
+
+run_build_image env OPENDOT_UL9_BUTTON=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UL9_BUTTON requires OpenDot U-Boot" "$WORK/image.out"' "build-image names the ul9 button when it alone conflicts with the stock loader"
+
+run_build_image env OPENDOT_UL9_BUTTON=0 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+run_logged > "$WORK/actual"
+expected_run all 0 0 1 0 0 0 > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the ul9 button still accepts the stock loader"
+
 mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 echo "stub library" > "$WORK/staging/usr/lib/libasound.so"
 echo "stub pkg-config" > "$WORK/staging/usr/lib/pkgconfig/alsa.pc"
@@ -343,7 +399,7 @@ import os
 import sys
 
 work = "@WORK@"
-prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen"}.get(sys.argv[1], "/gen")
+prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen", "ul9-button": "/ul9-gen"}.get(sys.argv[1], "/gen")
 with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
 with open(work + prefix + ".state", "w") as handle:
@@ -1101,6 +1157,7 @@ check 'status_zero && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$I
 
 UL9_BIN=usr/bin/opendot-agent-ul9
 UL9_TXT=$NOTICE_DIR/ul9-ring-crates.txt
+BUTTON_TXT=$NOTICE_DIR/ul9-button-crates.txt
 UL9_DIR=$WORK/cargo-build/opendot-agent-ul9
 UL9_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo --cfg opendot_ul9 -Ctarget-feature=-crt-static -Lnative=$WORK/staging/usr/lib -Lnative=$WORK/staging/lib -Lnative=$WORK/gcc -Clink-arg=$WORK/gcc/Scrt1.o -Clink-arg=$WORK/gcc/crti.o -Clink-arg=$WORK/gcc/crtn.o -Clink-arg=--sysroot=$WORK/staging -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
 AGENT_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo"
@@ -1148,7 +1205,7 @@ ul9_not_run() {
 }
 
 ul9_not_installed() {
-	for item in "$UL9_BIN" "$UL9_TXT"; do
+	for item in "$UL9_BIN" "$UL9_TXT" "$BUTTON_TXT"; do
 		if [ -e "$WORK/target/$item" ] || [ -L "$WORK/target/$item" ]; then
 			return 1
 		fi
@@ -1453,6 +1510,209 @@ rm -f "$WORK/cargo.fail"
 post_ul9_toolchain 1 1 1 1
 status=$?
 check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -s "$WORK/target/$UL9_TXT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 19 ]' "ul9: the build passes again after the failures with every option enabled"
+
+post_button() {
+	button=$1
+	ring=$2
+	improv=$3
+	observer=$4
+	https=$5
+	shift 5
+	run_post_build OPENDOT_UL9_BUTTON="$button" OPENDOT_UL9_RING="$ring" OPENDOT_IMPROV="$improv" OPENDOT_BOOT_OBSERVER="$observer" OPENDOT_AGENT_HTTPS="$https" "$@" \
+		"$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+post_button_toolchain() {
+	post_button "$@" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+}
+
+button_args() {
+	ul9_args | sed 's/^ul9-ring$/ul9-button/'
+}
+
+post_button 0 0 0 0 0
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && [ "$(cat "$WORK/cargo.order")" = cargo ]' "button: explicit 0 neither builds nor installs it"
+
+post_button_toolchain 0 0 1 1 1
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && ! grep -q "opendot_ul9\|PKG_CONFIG" "$WORK/cargo.env" "$WORK/improv.env" "$WORK/observer.env"' "button: explicit 0 adds nothing to the other builds even with a toolchain present"
+
+for observer in 0 1; do
+	for improv in 0 1; do
+		for https in 0 1; do
+			label="observer=$observer improv=$improv HTTPS=$https"
+			extra=$((observer + improv + 17))
+			post_button_toolchain 1 0 "$improv" "$observer" "$https"
+			status=$?
+			check 'status_zero' "button: post-build with the button option and $label succeeds"
+			button_args > "$WORK/expected"
+			check 'cmp -s "$WORK/expected" "$WORK/ul9.args" && ! grep -qx ul9-ring "$WORK/ul9.args" && ! grep -qx ul9-improv "$WORK/ul9.args" && ! grep -qx ul9-input "$WORK/ul9.args"' "button: $label uses the exact ul9 cargo command with ul9-button alone"
+			{
+				base_args
+				[ "$https" = 0 ] || printf '%s\n' --features announce-https
+			} > "$WORK/expected"
+			check 'cmp -s "$WORK/expected" "$WORK/cargo.args"' "button: $label leaves the agent cargo command unchanged"
+			ul9_order "$observer" "$improv" > "$WORK/expected"
+			check '[ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ]' "button: $label builds the ul9 agent once, after observer and improv and before the agent"
+			check '[ "$(ul9_env CARGO_TARGET_DIR)" = "$UL9_DIR" ] && [ "$(env_value CARGO_TARGET_DIR)" = "$WORK/cargo-build/opendot-agent" ] && [ "$(cat "$WORK/ul9.cwd")" = "$WORK/opendot" ] && [ "$(ul9_env RUSTFLAGS)" = "$UL9_FLAGS" ]' "button: $label uses the ring build's target directory, repository directory, cfg and linker flags"
+			check '[ "$(env_value RUSTFLAGS)" = "$AGENT_FLAGS" ] && ! grep -q "opendot_ul9\|PKG_CONFIG" "$WORK/cargo.env"' "button: $label keeps the agent RUSTFLAGS and environment free of ul9 settings"
+			check '[ "$(ul9_env CC_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-gcc" ] && [ "$(ul9_env AR_aarch64_unknown_linux_musl)" = "$WORK/host/bin/aarch64-linux-ar" ] && [ "$(ul9_env CFLAGS_aarch64_unknown_linux_musl)" = "--sysroot=$WORK/staging" ] && [ "$(ul9_env PKG_CONFIG_SYSROOT_DIR)" = "$WORK/staging" ]' "button: $label uses the Buildroot cross compiler, archiver and sysroot"
+			check '[ "$(cat "$WORK/ul9-gen.args")" = "$(printf "ul9-button\n%s\n%s" "$UL9_DIR/ul9-button-cargo.json" "$UL9_DIR/ul9-button-crates.txt")" ] && grep -qx "isolated=1 cwd=$WORK/opendot" "$WORK/ul9-gen.state"' "button: $label generates its notices with the ul9-button profile, its own log and output under python3 -I"
+			check 'grep -q "\"stub\":\"ul9\"" "$UL9_DIR/ul9-button-cargo.json" && [ ! -e "$UL9_DIR/ul9-ring-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ] && ! grep -q "\"stub\":\"ul9\"" "$WORK/cargo-build/opendot-agent/cargo-messages.json"' "button: $label keeps its cargo log apart and leaves no ring file"
+			check '[ "$(cat "$WORK/target/$UL9_BIN")" = opendot-agent-ul9 ] && [ "$(stat -c %a "$WORK/target/$UL9_BIN")" = 755 ] && [ ! -L "$WORK/target/$UL9_BIN" ] && [ "$(cat "$WORK/target/usr/bin/opendot-agent")" = opendot-agent ]' "button: $label installs opendot-agent-ul9 at the ring's path as 0755 next to the unchanged agent"
+			check 'grep -qx "stub notices profile ul9-button, 3 log lines" "$WORK/target/$BUTTON_TXT" && [ "$(stat -c %a "$WORK/target/$BUTTON_TXT")" = 644 ] && [ ! -L "$WORK/target/$BUTTON_TXT" ] && [ ! -e "$WORK/target/$UL9_TXT" ]' "button: $label installs ul9-button-crates.txt as 0644 and no ring notice"
+			check '[ "$(notice_count)" -eq "$extra" ]' "button: $label adds exactly one notice file"
+			check '[ "$(find "$WORK/target" -name "*ul9*" | wc -l)" -eq 2 ] && ! grep -rq "opendot-agent-ul9" "$WORK/target/etc" "$WORK/target/sbin" "$WORK/target/usr/sbin"' "button: $label adds exactly the binary and the notice and no startup"
+
+			KEEP_TARGET=1
+			post_button_toolchain 0 0 "$improv" "$observer" "$https"
+			status=$?
+			KEEP_TARGET=
+			check 'status_zero && ul9_not_run && ul9_not_installed && [ ! -e "$UL9_DIR/ul9-button-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-button-crates.txt" ]' "button: $label reuse with 0 removes the binary, the notice and the build log and text"
+		done
+	done
+done
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR" "$UL9_DIR"
+echo stale > "$WORK/target/$UL9_BIN"
+echo stale > "$WORK/target/$UL9_TXT"
+echo stale > "$UL9_DIR/ul9-ring-cargo.json"
+echo stale > "$UL9_DIR/ul9-ring-crates.txt"
+KEEP_TARGET=1
+post_button_toolchain 1 0 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$UL9_DIR/ul9-ring-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-ring-crates.txt" ] && [ ! -e "$WORK/target/$UL9_TXT" ] && [ -f "$WORK/target/$BUTTON_TXT" ] && [ "$(cat "$WORK/target/$UL9_BIN")" = opendot-agent-ul9 ]' "button: stale ring files are removed when the button profile is built"
+
+prepare_target
+mkdir -p "$WORK/target/$NOTICE_DIR" "$UL9_DIR"
+echo stale > "$WORK/target/$UL9_BIN"
+echo stale > "$WORK/target/$BUTTON_TXT"
+echo stale > "$UL9_DIR/ul9-button-cargo.json"
+echo stale > "$UL9_DIR/ul9-button-crates.txt"
+KEEP_TARGET=1
+post_ul9_toolchain 1 0 0 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$UL9_DIR/ul9-button-cargo.json" ] && [ ! -e "$UL9_DIR/ul9-button-crates.txt" ] && [ ! -e "$WORK/target/$BUTTON_TXT" ] && [ -f "$WORK/target/$UL9_TXT" ] && [ "$(cat "$WORK/target/$UL9_BIN")" = opendot-agent-ul9 ]' "button: stale button files are removed when the ring profile is built"
+
+for value in "" 2 yes true " 1" 01 "1;0"; do
+	post_button_toolchain "$value" 0 0 0 0
+	status=$?
+	expect_missing="OPENDOT_UL9_BUTTON must be 0 or 1"
+	check 'ul9_refused' "button: post-build refuses OPENDOT_UL9_BUTTON='$value' before cargo"
+done
+
+for observer in 0 1; do
+	for improv in 0 1; do
+		for https in 0 1; do
+			post_button_toolchain 1 1 "$improv" "$observer" "$https"
+			status=$?
+			expect_missing="OPENDOT_UL9_BUTTON is incompatible with OPENDOT_UL9_RING=1"
+			check 'ul9_refused && improv_not_installed && observer_not_installed' "button: the button option together with the ring option is refused before cargo with observer=$observer improv=$improv HTTPS=$https"
+		done
+	done
+done
+
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
+for observer in 0 1; do
+	for improv in 0 1; do
+		post_button_toolchain 1 0 "$improv" "$observer" 1
+		status=$?
+		expect_missing="requires OpenDot U-Boot"
+		check 'ul9_refused && improv_not_installed && observer_not_installed' "button: the stock loader configuration is refused before cargo with observer=$observer improv=$improv"
+	done
+done
+post_button_toolchain 1 0 0 0 0
+status=$?
+expect_missing="OPENDOT_UL9_BUTTON requires OpenDot U-Boot"
+check 'ul9_refused' "button: the stock loader refusal names the button option when it alone conflicts"
+post_button_toolchain 0 0 0 0 0
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed' "button: the stock loader configuration still builds without it"
+cp "$WORK/br2-config.keep" "$WORK/br2-config"
+echo "# BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER is not set" >> "$WORK/br2-config"
+post_button_toolchain 1 0 0 0 0
+status=$?
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -f "$WORK/target/$BUTTON_TXT" ]' "button: a disabled stock loader option is accepted"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+
+expect_missing="aarch64-linux-gcc is missing; OPENDOT_UL9_BUTTON needs it"
+post_button 1 0 1 1 1 STAGING_DIR="$WORK/staging"
+status=$?
+check 'ul9_refused' "button: without HOST_DIR it stops before any cargo and names the button option"
+
+expect_missing="STAGING_DIR is not set to a directory; OPENDOT_UL9_BUTTON needs it"
+post_button 1 0 1 1 1 HOST_DIR="$WORK/host"
+status=$?
+check 'ul9_refused' "button: without STAGING_DIR it stops before any cargo and names the button option"
+
+mkdir -p "$WORK/other-sysroot"
+echo "$WORK/other-sysroot" > "$WORK/gcc.sysroot"
+expect_missing="is not STAGING_DIR"
+post_button_toolchain 1 0 1 1 1
+status=$?
+check 'ul9_refused' "button: a compiler sysroot that is not STAGING_DIR stops before any cargo"
+rm -f "$WORK/gcc.sysroot"
+rmdir "$WORK/other-sysroot"
+
+mv "$WORK/gcc/Scrt1.o" "$WORK/missing.keep"
+expect_missing="Scrt1.o is not provided by the cross toolchain"
+post_button_toolchain 1 0 1 1 1
+status=$?
+check 'ul9_refused' "button: a missing Scrt1.o stops before any cargo"
+mv "$WORK/missing.keep" "$WORK/gcc/Scrt1.o"
+
+mv "$WORK/staging/usr/lib/libasound.so" "$WORK/missing.keep"
+expect_missing="$WORK/staging/usr/lib/libasound.so is missing"
+post_button_toolchain 1 0 1 1 1
+status=$?
+check 'ul9_refused' "button: a missing libasound.so in the sysroot stops before any cargo"
+mv "$WORK/missing.keep" "$WORK/staging/usr/lib/libasound.so"
+
+for victim in lib/ld-musl-aarch64.so.1 usr/lib/libasound.so.2 lib/libgcc_s.so.1; do
+	prepare_target
+	rm "$WORK/target/$victim"
+	KEEP_TARGET=1
+	post_button_toolchain 1 0 1 1 1
+	status=$?
+	KEEP_TARGET=
+	expect_missing="$(basename "$victim") is missing from the target"
+	check 'ul9_refused' "button: a missing $(basename "$victim") in the target stops before any cargo"
+done
+
+touch "$WORK/ul9.fail"
+post_button_toolchain 1 0 1 1 1
+status=$?
+printf 'observer\nimprov\nul9\n' > "$WORK/expected"
+check 'status_nonzero && [ "$(cat "$WORK/cargo.order")" = "$(cat "$WORK/expected")" ] && [ ! -e "$WORK/ul9-gen.args" ] && [ ! -e "$WORK/cargo.args" ] && ul9_not_installed && [ ! -e "$WORK/target/usr/bin/opendot-agent" ]' "button: a failing ul9 cargo stops before the notices and the agent cargo and installs nothing"
+check 'grep -q "\"success\":false" "$UL9_DIR/ul9-button-cargo.json" && grep -q "cargo stub diagnostic" "$WORK/post.out" && [ ! -e "$UL9_DIR/ul9-button-crates.txt" ]' "button: a failing ul9 cargo keeps its log and stderr and leaves no notice text"
+rm -f "$WORK/ul9.fail"
+
+touch "$WORK/ul9-gen.fail"
+post_button_toolchain 1 0 0 0 0
+status=$?
+check 'status_nonzero && grep -q "agent-notices stub failure" "$WORK/post.out" && [ -e "$WORK/ul9-gen.args" ] && [ ! -e "$WORK/cargo.args" ] && ul9_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "button: a failing ul9 generator stops before the agent cargo and installs nothing"
+rm -f "$WORK/ul9-gen.fail"
+
+touch "$WORK/ul9-gen.empty"
+post_button_toolchain 1 0 0 0 0
+status=$?
+check 'status_nonzero && grep -q "ul9-button-crates.txt is missing or empty" "$WORK/post.out" && ul9_not_installed && [ ! -e "$WORK/target/$NOTICE_DIR/crates.txt" ]' "button: an empty ul9 generator output prevents the installation"
+rm -f "$WORK/ul9-gen.empty"
+
+touch "$WORK/ul9.nobinary"
+post_button_toolchain 1 0 0 0 0
+status=$?
+check 'status_nonzero && grep -q "is missing, empty or a symlink" "$WORK/post.out" && ul9_not_installed' "button: a missing ul9 binary prevents the installation"
+rm -f "$WORK/ul9.nobinary"
+
+post_button_toolchain 1 0 1 1 1
+status=$?
+check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -s "$WORK/target/$BUTTON_TXT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 19 ]' "button: the build passes again after the failures with every option enabled"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]

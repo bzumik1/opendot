@@ -248,6 +248,7 @@ class ImprovFixture(ObserverFixture):
 
 class Ul9RingFixture(ObserverFixture):
     lock_name = "Cargo.lock"
+    features = ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"]
     local_names = ("opendot-agent", "opendot-peripherals", "micprobe", "voice-input", "wake-word")
 
     def __init__(self, base, profile):
@@ -263,7 +264,7 @@ class Ul9RingFixture(ObserverFixture):
             "opendot-agent",
             kind=["bin"],
             executable="/out/aarch64-unknown-linux-musl/release/opendot-agent",
-            features=["ul9-improv", "ul9-input", "ul9-ring"],
+            features=self.features,
         )
         binary["target"]["name"] = "opendot-agent"
         return self.registry_entries() + [
@@ -276,7 +277,16 @@ class Ul9RingFixture(ObserverFixture):
         ]
 
 
-FIXTURES = {"observer": ObserverFixture, "improv": ImprovFixture, "ul9-ring": Ul9RingFixture}
+class Ul9ButtonFixture(Ul9RingFixture):
+    features = ["ul9-button", "ul9-input"]
+
+
+FIXTURES = {
+    "observer": ObserverFixture,
+    "improv": ImprovFixture,
+    "ul9-ring": Ul9RingFixture,
+    "ul9-button": Ul9ButtonFixture,
+}
 
 
 class Base(unittest.TestCase):
@@ -1163,6 +1173,9 @@ class Ul9Ring(Base):
         fixture.bin_entry()["features"] = ["ul9-ring"]
         self.refuse(fixture, "features")
         fixture = self.fixture("ul9-ring")
+        fixture.bin_entry()["features"] = ["ul9-improv", "ul9-input", "ul9-ring"]
+        self.refuse(fixture, "features")
+        fixture = self.fixture("ul9-ring")
         fixture.bin_entry()["executable"] = "/out/aarch64-unknown-linux-gnu/release/opendot-agent"
         self.refuse(fixture, "not a aarch64-unknown-linux-musl release build")
 
@@ -1199,6 +1212,45 @@ class Ul9Ring(Base):
             path.rename(backup)
             path.symlink_to(backup)
             self.refuse(fixture, "symlink")
+
+
+class Ul9Button(Base):
+    def test_lists_the_agent_packages_without_the_improv_writer(self):
+        button = self.fixture("ul9-button").generate()
+        ring = self.fixture("ul9-ring").generate()
+        self.assertEqual(notices.PROFILES["ul9-button"], notices.PROFILES["0"])
+        self.assertIn("25 crates.io packages", button)
+        self.assertIn("31 crates.io packages", ring)
+        for name in ("ring", "cc", "shlex", "untrusted", "find-msvc-tools"):
+            self.assertNotIn(f"Package: {name}\n", button)
+            self.assertIn(f"Package: {name}\n", ring)
+        self.assertIn("File: wake-word/NOTICE", button)
+
+    def test_rejects_the_improv_and_ring_features_and_the_ring_profile_on_a_button_log(self):
+        self.refuse(self.fixture("ul9-ring"), "features", "ul9-button")
+        self.refuse(self.fixture("ul9-button"), "features", "ul9-ring")
+        for features in (
+            ["ul9-improv", "ul9-input"],
+            ["ul9-button", "ul9-improv", "ul9-input"],
+            ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
+            ["ul9-input"],
+            ["ul9-button"],
+            [],
+        ):
+            fixture = self.fixture("ul9-button")
+            fixture.bin_entry()["features"] = features
+            self.refuse(fixture, "features")
+
+    def test_rejects_the_package_graph_of_the_improv_writer(self):
+        fixture = self.fixture("ul9-button")
+        ring = self.fixture("ul9-ring").registry_entries()
+        fixture.entries.insert(0, next(entry for entry in ring if "#ring@" in entry["package_id"]))
+        self.refuse(fixture, "differs from profile ul9-button: missing \\[\\], extra .*ring")
+
+    def test_rejects_a_missing_package(self):
+        fixture = self.fixture("ul9-button")
+        fixture.drop("snow 0.10.3")
+        self.refuse(fixture, "differs from profile ul9-button: missing")
 
 
 class Command(Base):

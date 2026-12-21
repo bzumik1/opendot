@@ -58,7 +58,10 @@ mod sensors;
 mod session_time;
 #[cfg(feature = "announce")]
 mod speech;
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(not(feature = "ul9-button"), feature = "ul9-improv")
+))]
 mod stage1_wifi;
 mod stop;
 #[cfg(any(
@@ -750,9 +753,15 @@ fn main() -> ExitCode {
         _ => {}
     }
     match args.first().and_then(|a| a.to_str()) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(not(feature = "ul9-button"), feature = "ul9-improv")
+        ))]
         Some("stage1-wifi") if args.len() == 1 => stage1_wifi::run(),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(
+            target_os = "linux",
+            any(not(feature = "ul9-button"), feature = "ul9-improv")
+        ))]
         Some("recover-wifi") if args.len() == 1 => {
             if opendot_peripherals::improv::store::Store::recover_wifi().is_ok() {
                 ExitCode::SUCCESS

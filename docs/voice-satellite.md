@@ -163,7 +163,7 @@ The first live command is one spoken command started by a tap on the Action butt
 
 ### Needed for the first command
 
-- [x] `--button-only` replaces MODEL in the `ul9-improv` build and no detector or listener exists. Only the argument handling and the scripted button panel are tested.
+- [x] `--button-only` replaces MODEL in the `ul9-button` and `ul9-improv` builds and no detector or listener exists. Only the argument handling and the scripted button panel are tested.
 - [ ] Verified mute polarity and timing for the board in use ([mic.md](mic.md)). The evidence is unset, so both boards still stop at `Ul9::open`. A physical mute during a run must end it.
 - [ ] One Action tap on the Echo starts one run, and Home Assistant receives its audio over the encrypted connection.
 - [ ] Home Assistant returns a result for the spoken command, for example a light that changes, from a real speech engine.
