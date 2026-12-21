@@ -171,6 +171,8 @@ The first live command is one spoken command started by a tap on the Action butt
 
 The bench trial of 21 December 2026 ([#1 comment](https://github.com/bzumik1/opendot/issues/1#issuecomment-7911258536)) ticks none of these items. It was a separately approved standalone [four-route diagnostic](ul9-energy.md#session-wrapper), while the live agent uses six routes. It captured about one second with no speech requested and no button pressed, and it shows no speech, no polarity, no timing and no readiness. The [evidence](ul9-energy.md#evidence) has the details.
 
+The two mute trials of the same day ([#1 comment](https://github.com/bzumik1/opendot/issues/1#issuecomment-7912335073)) tick none of them either. They ran the same four-route diagnostic and not the live agent, and the owner tapped Mute twice while the unit was idle. The trial after the first tap read all six channels as digital zero and the trial after the second tap read nonzero microphone channels. The item on verified mute polarity and timing stays open, because the zero ch3 leaves the cause inconclusive and no latency, no polarity proof and no end of a run by a physical mute was measured.
+
 ### Deferred
 
 - Wake tuning with the physical microphone, since [wake-word.md](wake-word.md) used simulated UL9 input only.
