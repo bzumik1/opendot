@@ -15,6 +15,7 @@ boot_observer=${OPENDOT_BOOT_OBSERVER-0}
 improv=${OPENDOT_IMPROV-0}
 ul9_ring=${OPENDOT_UL9_RING-0}
 ul9_button=${OPENDOT_UL9_BUTTON-0}
+mute_diag=${OPENDOT_MUTE_DIAG-0}
 targets=${*:-all}
 
 case "$improv" in
@@ -77,6 +78,18 @@ if [ "$ul9_button" = 1 ] && [ "$ul9_ring" = 1 ]; then
 	exit 1
 fi
 
+case "$mute_diag" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_MUTE_DIAG must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$mute_diag" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_MUTE_DIAG requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+	exit 1
+fi
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -101,6 +114,7 @@ docker run --rm \
 	-e OPENDOT_IMPROV="$improv" \
 	-e OPENDOT_UL9_RING="$ul9_ring" \
 	-e OPENDOT_UL9_BUTTON="$ul9_button" \
+	-e OPENDOT_MUTE_DIAG="$mute_diag" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
@@ -111,6 +125,13 @@ docker run --rm \
 			exit 1
 		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
+		if [ "$OPENDOT_MUTE_DIAG" = 1 ]; then
+			fragment=/opendot/tools/micprobe/kernel/mute-diag.fragment
+			test -f "$fragment"
+			sed -i "/^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=/s|\"$| $fragment\"|" /out/build/.config
+			make -s -C "$src" O=/out/build olddefconfig
+			grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.* $fragment\"$" /out/build/.config
+		fi
 		if [ "$STOCK_LOADER" = 1 ]; then
 			echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >> /out/build/.config
 			make -s -C "$src" O=/out/build olddefconfig

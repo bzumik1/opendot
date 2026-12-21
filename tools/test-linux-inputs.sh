@@ -11,15 +11,18 @@ echo64=$board/echo64/patches/mt8519-612
 mkdir -p baseline/linux
 (cd "$src" && cp -R --parents "$board/linux-inputs.sh" "$board/linux.fragment" "$board/echo64/configs" "$echo64" patches/linux "$tmp/baseline")
 guard=$board/linux-inputs.sh
+image_guard=$src/$board/check-mute-diag.sh
+unset OPENDOT_MUTE_DIAG
 list=linux/.applied_patches_list
 stamp=linux/.opendot-linux-inputs
 mkdir fixture
 cd fixture
 cp -R ../baseline/. .
+base=$PWD/$board/linux.fragment
 printf '%s\n' "$PWD"/patches/linux/*.patch >"$list"
-sh "$guard" record linux
+sh "$guard" record linux "$base"
 [ -f "$stamp" ] && [ ! -L "$stamp" ] || exit 1
-sh "$guard" check linux
+sh "$guard" check linux "$base"
 cp "$list" "$stamp" ../baseline/linux/
 set -- patches/linux/*.patch
 patch=$1
@@ -41,7 +44,7 @@ for case_name in absent stamp driver patch hash extra-patch extra-source removed
 	order) sort -r -o "$list" "$list" ;;
 	link) ln -sf "$tmp/baseline/$driver" "$driver" ;;
 	esac
-	if sh "$guard" check linux >log 2>&1 || ! grep -q '^OpenDot Linux inputs:' log; then
+	if sh "$guard" check linux "$base" >log 2>&1 || ! grep -q '^OpenDot Linux inputs:' log; then
 		cat log >&2
 		echo "expected refusal for $case_name" >&2
 		exit 1
@@ -51,5 +54,75 @@ for case_name in absent stamp driver patch hash extra-patch extra-source removed
 	cp -R baseline fixture
 	cd fixture
 done
-sh "$guard" check linux
+sh "$guard" check linux "$base"
+
+reject() {
+	if "$@" >log 2>&1; then
+		echo "unexpected success for $*" >&2
+		exit 1
+	fi
+}
+
+fragment=$tmp/tools/micprobe/kernel/mute-diag.fragment
+mkdir -p "$(dirname "$fragment")"
+cp "$src/../tools/micprobe/kernel/mute-diag.fragment" "$fragment"
+both="$base $fragment"
+reject sh "$guard" record linux "$both"
+export OPENDOT_MUTE_DIAG=1
+reject sh "$guard" record linux "$base"
+reject sh "$guard" check linux "$both"
+sh "$guard" record linux "$both"
+sh "$guard" check linux "$both"
+printf x >>"$fragment"
+reject sh "$guard" check linux "$both"
+rm "$fragment"
+reject sh "$guard" check linux "$both"
+export OPENDOT_MUTE_DIAG=0
+reject sh "$guard" check linux "$base"
+sh "$guard" record linux "$base"
+sh "$guard" check linux "$base"
+
+export BR2_CONFIG=$PWD/br.config
+touch "$BR2_CONFIG"
+symbol=CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
+echo "# $symbol is not set" >off
+echo "$symbol=y" >on
+printf 'kernel\000' >plain
+attrs="mute_diag mute_irq_faults mute_gpio_fault"
+printf '%s\000' $attrs >full
+sh "$image_guard" off plain
+reject sh "$image_guard" on plain
+reject sh "$image_guard" off full
+for attr in $attrs; do
+	printf '%s\000' "$attr" >stale
+	reject sh "$image_guard" off stale
+done
+export OPENDOT_MUTE_DIAG=1
+sh "$image_guard" on full
+reject sh "$image_guard" off full
+reject sh "$image_guard" on plain
+cat on off >duplicate
+reject sh "$image_guard" duplicate full
+for attr in $attrs; do
+	sed "s/$attr/X/" full >partial
+	reject sh "$image_guard" on partial
+done
+echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >"$BR2_CONFIG"
+reject sh "$image_guard" on full
+
+echo 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="fixture"' >"$BR2_CONFIG"
+export BUILD_DIR=$PWD BINARIES_DIR=$PWD
+mkdir linux-fixture
+cp on linux-fixture/.config
+cp plain Image
+reject sh "$src/$board/post-image.sh"
+grep -q 'unexpected mute_diag state' log
+cp full Image
+reject sh "$src/$board/post-image.sh"
+grep -q 'CONFIG_SND_SOC_MT8519_MENDOCINO=y missing' log
+export OPENDOT_MUTE_DIAG=0
+cp off linux-fixture/.config
+reject sh "$src/$board/post-image.sh"
+grep -q 'unexpected mute_diag state' log
+[ ! -e cannoli-612-Image ]
 echo 'Linux input checks passed'

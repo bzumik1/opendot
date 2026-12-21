@@ -103,7 +103,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -146,6 +146,8 @@ OPENDOT_IMPROV=${5:-0}
 OPENDOT_UL9_RING=${6:-0}
 -e
 OPENDOT_UL9_BUTTON=${7:-0}
+-e
+OPENDOT_MUTE_DIAG=${8:-0}
 opendot-buildroot
 sh
 -euc
@@ -354,6 +356,22 @@ status=$?
 run_logged > "$WORK/actual"
 expected_run all 0 0 1 0 0 0 > "$WORK/expected"
 check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image without the ul9 button still accepts the stock loader"
+
+for diag in 0 1; do
+	run_build_image env OPENDOT_MUTE_DIAG="$diag" OPENDOT_UL9_BUTTON=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	expected_run all 0 0 0 0 0 1 "$diag" > "$WORK/expected"
+	run_logged > "$WORK/actual"
+	check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_MUTE_DIAG=$diag with the ul9 button"
+done
+for value in "" 2 yes 01 "1 "; do
+	run_build_image env OPENDOT_MUTE_DIAG="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_MUTE_DIAG must be 0 or 1" "$WORK/image.out"' "build-image refuses invalid mute diagnostic mode"
+done
+run_build_image env OPENDOT_MUTE_DIAG=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_MUTE_DIAG requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses mute diagnostics with the stock loader"
 
 mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 echo "stub library" > "$WORK/staging/usr/lib/libasound.so"

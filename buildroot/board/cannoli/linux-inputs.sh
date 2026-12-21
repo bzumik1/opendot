@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-[ "$#" -eq 2 ] || exit 2
+[ "$#" -eq 3 ] || exit 2
 case "$1" in
 record|check) ;;
 *) exit 2 ;;
@@ -26,16 +26,32 @@ for file in patches/linux/*.patch; do
 	printf '%s/%s\n' "$root" "$file"
 done >"$work/patches"
 mode=$1
+fragments=$3
 set -- "$board/linux.fragment" "$board/echo64/configs/mt8519-612-base.config" \
 	patches/linux/linux.hash patches/linux/*.patch "$echo64"/[0-9][0-9][0-9][0-9]-*.patch \
 	"$echo64/drivers" "$echo64/include" "$echo64/sound"
 
+diag=${OPENDOT_MUTE_DIAG-0}
+expected=$root/$board/linux.fragment
+case "$diag" in
+0) ;;
+1)
+	fragment=$(dirname "$root")/tools/micprobe/kernel/mute-diag.fragment
+	expected="$expected $fragment"
+	[ -f "$fragment" ] || fail "missing mute diagnostic fragment"
+	set -- "$@" "$fragment"
+	;;
+*) fail "OPENDOT_MUTE_DIAG must be 0 or 1" ;;
+esac
+[ "$fragments" = "$expected" ] || fail "unexpected Linux configuration fragments"
+
 find "$@" ! -type d ! -type f -print >"$work/unsupported"
 [ ! -s "$work/unsupported" ] || fail "expected regular input files"
 find "$@" -type f -print0 >"$work/files"
+[ -s "$work/files" ] || fail "no inputs found"
 sort -z "$work/files" >"$work/sorted"
-xargs -0 -r sha256sum -- <"$work/sorted" >"$work/current"
-[ -s "$work/current" ] || fail "no inputs found"
+printf 'OPENDOT_MUTE_DIAG=%s\n' "$diag" >"$work/current"
+xargs -0 -r sha256sum -- <"$work/sorted" >>"$work/current"
 if [ "$mode" = record ]; then
 	mv -T "$work/current" "$stamp"
 else

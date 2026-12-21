@@ -329,7 +329,7 @@ The `presses` mode uses `--source events-presses` instead. Its header adds `samp
 
 The source cannot show what the CPLD does inside on a read, whether bit 5 follows the circuit that really cuts the microphones, or which level means muted. The device tree's active-low flag only says that the switch value is the inverse of the raw level. Those are questions for the bench.
 
-**The kernel part** is `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`. `CONFIG_GPIO_AMZNCPLD_MUTE_DIAG` is off by default and the image does not enable it. When on, the CPLD's I2C device has a root-only, read-only attribute `mute_diag`. Each read of it makes one transfer and returns
+**The kernel part** is `buildroot/patches/linux/0003-gpio-amzncpld-add-mute-state-diagnostic.patch`. `CONFIG_GPIO_AMZNCPLD_MUTE_DIAG` is off by default. To enable it for an ARM64 development image, run `OPENDOT_MUTE_DIAG=1 tools/build-image.sh` with OpenDot U-Boot. Only `0` and `1` are accepted. You can also set `OPENDOT_UL9_BUTTON=1`. Use a separate `OPENDOT_OUT` or run `tools/build-image.sh linux-dirclean` before switching in either direction. The option installs no probe and starts no service. When on, the CPLD's I2C device has a root-only, read-only attribute `mute_diag`. Each read of it makes one transfer and returns
 
 `v1 model=cpld45575 reg=0xf1 mask=0x20 raw=1 begin_ns=… end_ns=… seq=…`
 
