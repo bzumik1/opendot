@@ -30,14 +30,22 @@
 #define ADC_NAME "tlv320adc5140"
 #define ADC_DRIVER_LINK "/sys/bus/i2c/devices/3-004c/driver"
 #define ADC_DRIVER "tlv320adcx140-codec"
-#ifdef UL9_ASSIST
+#if defined(UL9_ASSIST) && defined(UL9_MUTE_TRACE)
+#error UL9_ASSIST and UL9_MUTE_TRACE exclude each other
+#elif defined(UL9_ASSIST)
 #define CHILD_PATH "./opendot-agent-ul9"
+#elif defined(UL9_MUTE_TRACE)
+#define CHILD_PATH "./ul9-mute-trace"
 #else
 #define CHILD_PATH "./ul9-energy"
 #endif
 
 #ifndef CHILD_LIMIT_MS
+#ifdef UL9_MUTE_TRACE
+#define CHILD_LIMIT_MS 60000
+#else
 #define CHILD_LIMIT_MS 10000
+#endif
 #endif
 #ifndef TERM_GRACE_MS
 #define TERM_GRACE_MS 2000

@@ -51,6 +51,20 @@ mkdir -p "$out/tmp"
 
 check "ul9-session compiles with -Werror" build -c -o "$out/ul9-session.o" "$tool"
 check "ul9-session-test compiles with -Werror" build -o "$out/ul9-session-test" "$repo/tools/ul9-session-test.c"
+check "ul9-session-test compiles with -Werror for the mute trace child" build -DUL9_MUTE_TRACE -o "$out/ul9-session-test-mt" "$repo/tools/ul9-session-test.c"
+if [ -x "$out/ul9-session-test-mt" ]; then
+	mkdir -p "$out/tmp-mt"
+	if TMPDIR="$out/tmp-mt" "$out/ul9-session-test-mt" > "$out/ul9-session-test-mt.log" 2>&1; then
+		ok "fake backend tests with the mute trace child: $(tail -1 "$out/ul9-session-test-mt.log")"
+	else
+		bad "fake backend tests with the mute trace child: $(grep -E '^(FAIL|FAILED)' "$out/ul9-session-test-mt.log" | head -5 | tr '\n' ' ')"
+	fi
+fi
+mt_limit=$("$cc" -E -dM -DUL9_MUTE_TRACE "$tool" | sed -n 's/^#define CHILD_LIMIT_MS //p')
+mt_path=$("$cc" -E -dM -DUL9_MUTE_TRACE "$tool" | sed -n 's/^#define CHILD_PATH //p')
+check "mute trace build runs ./ul9-mute-trace for up to 60 s" [ "$mt_limit" = 60000 ] && [ "$mt_path" = '"./ul9-mute-trace"' ]
+check "mute trace and assist builds exclude each other" [ -z "$("$cc" -fsyntax-only -DUL9_MUTE_TRACE -DUL9_ASSIST "$tool" 2>&1 >/dev/null | grep -c 'exclude each other' | grep -x 0)" ]
+check "mute trace child path is the one fixed string" [ "$(grep -c '"\./ul9-mute-trace"' "$tool")" = 1 ]
 check "ul9-kmsg-test compiles with strict warnings" kmsg_build -O2 -o "$out/ul9-kmsg-test" "$repo/tools/ul9-kmsg-test.c"
 if [ -x "$out/ul9-kmsg-test" ]; then
 	if "$out/ul9-kmsg-test" > "$out/ul9-kmsg-test.log" 2>&1; then

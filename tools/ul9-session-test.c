@@ -4,6 +4,11 @@
 #define CHILD_LIMIT_MS 600
 #define TERM_GRACE_MS 300
 #define KILL_WAIT_MS 1500
+#ifdef UL9_MUTE_TRACE
+#define CHILD_FILE "ul9-mute-trace"
+#else
+#define CHILD_FILE "ul9-energy"
+#endif
 
 #include <sys/types.h>
 
@@ -605,7 +610,7 @@ static int fake_write(struct snd_ctl_elem_value *v)
 		event("violation write while child alive");
 	if (ft.signal_write == n)
 		raise(ft.signal);
-	if (ft.chmod_write == n && chmod("ul9-energy", 0600) < 0)
+	if (ft.chmod_write == n && chmod(CHILD_FILE, 0600) < 0)
 		event("violation chmod failed");
 	failing = ft.fail_write && n >= ft.fail_write && n < ft.fail_write + ft.fail_count;
 	changed = c->value != v->value.integer.value[0];
@@ -1509,16 +1514,16 @@ static void test_trusted_exec(void)
 	checkf(chmod(".", 0755) == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "world-readable cwd");
 	checkf(chmod(".", 0700) == 0 && quick("check") == RC_OK, "private cwd");
 	for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-		checkf(chmod("ul9-energy", bad[i]) == 0 && quick("check") == RC_REFUSED && fk.opens == 0,
+		checkf(chmod(CHILD_FILE, bad[i]) == 0 && quick("check") == RC_REFUSED && fk.opens == 0,
 		       "child mode %o", (unsigned int)bad[i]);
 	}
-	chmod("ul9-energy", 0700);
-	checkf(link("ul9-energy", "hardlink") == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "hard link");
+	chmod(CHILD_FILE, 0700);
+	checkf(link(CHILD_FILE, "hardlink") == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "hard link");
 	unlink("hardlink");
-	checkf(rename("ul9-energy", "moved") == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "missing child");
-	checkf(symlink("moved", "ul9-energy") == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "symlinked child");
-	unlink("ul9-energy");
-	checkf(rename("moved", "ul9-energy") == 0 && quick("check") == RC_OK, "restored child");
+	checkf(rename(CHILD_FILE, "moved") == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "missing child");
+	checkf(symlink("moved", CHILD_FILE) == 0 && quick("check") == RC_REFUSED && fk.opens == 0, "symlinked child");
+	unlink(CHILD_FILE);
+	checkf(rename("moved", CHILD_FILE) == 0 && quick("check") == RC_OK, "restored child");
 	quiet(0);
 	section("trusted cwd and child", before);
 }
@@ -1691,7 +1696,7 @@ static void test_child_outcomes(void)
 	ft.chmod_write = STEPS;
 	run(&r, "trial", "ok", &plain);
 	expect_trial("child cannot be executed", &r, RC_FAILED, STEPS, 0);
-	chmod("ul9-energy", 0700);
+	chmod(CHILD_FILE, 0700);
 	fake_reset();
 	run(&r, "trial", "wait", &plain);
 	expect_trial("child runs past the limit", &r, RC_FAILED, STEPS, 1);
@@ -2827,7 +2832,7 @@ int main(int argc, char **argv)
 	int in, out, i;
 
 	base = base ? base + 1 : argv[0];
-	if (!strcmp(base, "ul9-energy"))
+	if (!strcmp(base, CHILD_FILE))
 		return fake_child();
 	if (argc == 2 && !strcmp(argv[1], "routes")) {
 		for (i = 0; i < ROUTES; i++)
@@ -2850,7 +2855,7 @@ int main(int argc, char **argv)
 	if (!mkdtemp(dir) || chdir(dir) < 0)
 		return 2;
 	in = open("/proc/self/exe", O_RDONLY);
-	out = open("ul9-energy", O_WRONLY | O_CREAT | O_TRUNC, 0700);
+	out = open(CHILD_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0700);
 	while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0)
 		if (write(out, buf, (size_t)n) != n)
 			return 2;
@@ -2892,7 +2897,7 @@ int main(int argc, char **argv)
 	test_stdio();
 	remove_runtime_files();
 	unlink("ctl");
-	unlink("ul9-energy");
+	unlink(CHILD_FILE);
 	if (chdir("/") == 0)
 		rmdir(dir);
 	printf("ul9-session tests: %d passed, %d failed\n", passed, failed);

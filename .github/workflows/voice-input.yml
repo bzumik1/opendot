@@ -63,6 +63,8 @@ on:
       - "buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts"
       - "tools/ul9-timing*"
       - "tools/ul9-energy*"
+      - "tools/ul9-mute-trace*"
+      - "tools/test-ul9-mute-trace.sh"
       - "tools/ul9_timing*"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
@@ -276,6 +278,8 @@ jobs:
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o "$RUNNER_TEMP/ul9-energy-test" tools/ul9-energy-test.c -lm
           "$RUNNER_TEMP/ul9-energy-test"
+      - name: Check UL9 mute trace with fake ALSA
+        run: OPENDOT_OUT="$RUNNER_TEMP" sh tools/test-ul9-mute-trace.sh
       - name: Check both ALSA capture backends without opening a device
         run: |
           for backend in opendot_aloop opendot_ul9; do
@@ -293,6 +297,12 @@ jobs:
           cargo test --locked -p opendot-agent --features ul9-improv --bin opendot-agent live_voice::
           cargo clippy --locked -p opendot-agent --features ul9-ring --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features ul9-ring --bin opendot-agent -- live_voice:: voice::tests::ring::
+          cargo clippy --locked -p opendot-agent --features satellite --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features satellite --bin opendot-agent
+          if cargo check --locked -p opendot-agent --features satellite,simulated-peripherals 2>satellite-guard.log; then
+            exit 1
+          fi
+          grep -F 'the satellite build takes no simulated peripherals' satellite-guard.log
           if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p opendot-agent --features ul9-input,simulated-voice-input 2>agent-guard.log; then
             exit 1
           fi
