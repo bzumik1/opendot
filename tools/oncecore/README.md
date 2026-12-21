@@ -69,4 +69,4 @@ The tapmute and tapstop checks require one start request, one stop request, pipe
 
 These checks cover an isolated loopback connection with the pinned client and Core versions. They do not test a lost stop, a provider that finalizes partial speech or cancellation of an action already performed.
 
-The tap time runs from supervisor launch to HA requesting the synthetic tap. Cue time runs from Rust queuing the tap to observing the supervisor message, with period-level resolution. Tapexit runs from HA requesting the tap to supervisor exit. Partial is the duration of audio buffered by HA. These timings describe this loopback fixture only.
+The tap time runs from supervisor launch to HA requesting the synthetic tap. Cue time runs from Rust queuing the tap to observing the supervisor message, with period-level resolution. Tapexit runs from HA requesting the tap to observed supervisor exit. Actionexit uses the same exit timestamp and starts just before supervisor launch. Onset is a sample offset in the audio received by STT, expressed in seconds. Partial is the duration of audio buffered by HA. These timings describe this loopback fixture only.

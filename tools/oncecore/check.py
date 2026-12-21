@@ -112,8 +112,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
 
     clock = asyncio.get_running_loop().time
 
-    def timing(label, start):
-        elapsed = clock() - start
+    def timing(label, start, end=None):
+        elapsed = (clock() if end is None else end) - start
         print(f"seconds {label} {elapsed:.3f}", flush=True)
         return elapsed
 
@@ -222,7 +222,9 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         async with asyncio.timeout(45):
             result = await child.wait()
         require(result == 0, "supervisor")
-        timing("tapexit", tapped_at)
+        exited_at = clock()
+        timing("tapexit", tapped_at, exited_at)
+        timing("actionexit", start, exited_at)
         require((work / "diag").read_text().count("Speak now.") == 1, "cue")
         frames = int((work / "frames").read_text())
         if tapped:
@@ -244,8 +246,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                     after = memoryview(released[offset + len(audio):]).cast("h")
                     require(all(abs(x) <= 100 for x in before), "onset")
                     require(all(abs(x) <= 100 for x in after), "tail")
-                    start = next(i for i, x in enumerate(memoryview(audio).cast("h")) if abs(x) > 100)
-                    print(f"seconds onset {start / 16000:.4f}", flush=True)
+                    onset_sample = next(i for i, x in enumerate(memoryview(audio).cast("h")) if abs(x) > 100)
+                    print(f"seconds onset {onset_sample / 16000:.4f}", flush=True)
                 expected = released[offset:offset + 64000]
                 Path("/exchange/filtered").write_bytes(expected)
         if case == "tapmute":
@@ -279,7 +281,6 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             require(stages == ["run-start", "stt-start", "error", "run-end"], "rejection")
             require(errors == [("stt-stream-failed", True)], "connected")
             require(not replies and not light.states and light.state == "off", "unchanged")
-        timing("actionexit", start)
         await core.until(lambda: hass.states.is_state(uptime, "unavailable")
                          and hass.states.is_state(satellite.entity_id, "unavailable"), "disconnected")
         if case == "tapmute":
