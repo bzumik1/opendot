@@ -6,6 +6,15 @@ use micprobe::synth::{Scene, render};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+mod presses;
+
 const USAGE: &str = "usage:
   micprobe analyze [--sku tlv320adc5140|ak5704] [--mute unknown|muted|unmuted] [--expect-frames N] [--max-seconds S]
       reads raw S32_LE, 6 channels, 96 kHz from stdin, keeps it in memory only and prints statistics
@@ -16,6 +25,8 @@ const USAGE: &str = "usage:
       poll asks for the state the kernel cached (EVIOCGSW), which is not a read of the hardware; events also drains the input's event queue (x86_64 and aarch64)
   micprobe mute --source events-once --input /dev/input/eventN [--samples N] [--interval-ms M]
       unverified gpio-keys only; stops on the first invalid poll with exit status 4, never reopens
+  micprobe mute --source events-presses --input /dev/input/eventN
+      mute only, diagnostic, unverified gpio-keys only: 300 samples every 100 ms, expects two groups of changed samples with one switch edge each, separated by stable samples and ending at the initial level; stops on the first invalid poll with exit status 4, never reopens; also exits 4 if a group carries no switch edge or more than one, or if there are not exactly two groups
   micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008 [--samples N] [--interval-ms M]
       diagnostic, needs a kernel with CONFIG_GPIO_AMZNCPLD_MUTE_DIAG and root: reads the mute line from the CPLD and compares it with the input's events
       raw levels only, no polarity; two equal readings do not exclude a pulse between them; never opens the gate; exits 4 on any fault, mismatch, pulse or loss of the input, if the last sample does not agree, or if the IRQ count or GPIO fault flag is nonzero or unavailable";
@@ -25,10 +36,13 @@ enum Source {
     Poll,
     Events,
     EventsOnce,
+    EventsPresses,
     Direct,
 }
 
 const MIN_DIRECT_INTERVAL_MS: u64 = 20;
+const PRESS_SAMPLES: u32 = 300;
+const PRESS_INTERVAL_MS: u64 = 100;
 
 struct Args {
     sku: Sku,
@@ -43,9 +57,10 @@ struct Args {
     interval_ms: u64,
     source: Source,
     cpld: Option<String>,
+    schedule_set: bool,
 }
 
-fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+fn parse(cmd: &str, mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         sku: Sku::Tlv320adc5140,
         mute: MuteReading::Unknown,
@@ -59,7 +74,9 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         interval_ms: 100,
         source: Source::Poll,
         cpld: None,
+        schedule_set: false,
     };
+    let mut source_set = false;
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
@@ -81,18 +98,38 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     Polarity::parse(&value).ok_or_else(|| format!("unknown polarity {value}"))?
             }
             "--source" => {
-                a.source = match value.as_str() {
+                let source = match value.as_str() {
                     "poll" => Source::Poll,
                     "events" => Source::Events,
                     "events-once" => Source::EventsOnce,
+                    "events-presses" => Source::EventsPresses,
                     "direct" => Source::Direct,
                     _ => return Err(format!("unknown source {value}")),
+                };
+                if source_set
+                    && (source == Source::EventsPresses || a.source == Source::EventsPresses)
+                {
+                    return Err(
+                        "--source events-presses cannot be combined with another --source"
+                            .to_string(),
+                    );
                 }
+                a.source = source;
+                source_set = true;
             }
-            "--samples" => a.samples = value.parse().map_err(|_| "bad --samples")?,
-            "--interval-ms" => a.interval_ms = value.parse().map_err(|_| "bad --interval-ms")?,
+            "--samples" => {
+                a.samples = value.parse().map_err(|_| "bad --samples")?;
+                a.schedule_set = true;
+            }
+            "--interval-ms" => {
+                a.interval_ms = value.parse().map_err(|_| "bad --interval-ms")?;
+                a.schedule_set = true;
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
+    }
+    if a.source == Source::EventsPresses && cmd != "mute" {
+        return Err("--source events-presses belongs to mute".to_string());
     }
     if !(a.max_seconds > 0.0 && a.max_seconds <= 120.0 && a.seconds > 0.0 && a.seconds <= 120.0) {
         return Err("seconds must be in (0, 120]".to_string());
@@ -102,6 +139,18 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if a.source == Source::EventsOnce && a.polarity != Polarity::Unverified {
         return Err("--source events-once requires unverified polarity".into());
+    }
+    if a.source == Source::EventsPresses {
+        if a.polarity != Polarity::Unverified {
+            return Err("--source events-presses requires unverified polarity".into());
+        }
+        if a.schedule_set {
+            return Err(format!(
+                "--source events-presses is fixed at {PRESS_SAMPLES} samples every {PRESS_INTERVAL_MS} ms"
+            ));
+        }
+        a.samples = PRESS_SAMPLES;
+        a.interval_ms = PRESS_INTERVAL_MS;
     }
     if a.source == Source::Direct {
         if a.polarity != Polarity::Unverified {
@@ -139,7 +188,7 @@ impl From<&str> for Failure {
 fn run() -> Result<(), Failure> {
     let mut argv = std::env::args().skip(1);
     let cmd = argv.next().ok_or(USAGE)?;
-    let args = parse(argv)?;
+    let args = parse(&cmd, argv)?;
     let layout = Layout::ul9(args.sku);
     match cmd.as_str() {
         "analyze" => {
@@ -176,7 +225,7 @@ fn run() -> Result<(), Failure> {
         }
         "mute" => match args.source {
             Source::Poll => Ok(mute(&args)?),
-            Source::Events | Source::EventsOnce => mute_events(&args),
+            Source::Events | Source::EventsOnce | Source::EventsPresses => mute_events(&args),
             Source::Direct => mute_direct(&args),
         },
         _ => Err(USAGE.into()),
@@ -247,14 +296,26 @@ fn mute_events(args: &Args) -> Result<(), Failure> {
         sys: Kernel,
         path: input.into(),
     };
-    let once = args.source == Source::EventsOnce;
-    let source = if once { "events-once" } else { "events" };
+    let (source, guard) = match args.source {
+        Source::EventsOnce => ("events-once", Guard::once()),
+        Source::EventsPresses => ("events-presses", Guard::presses()),
+        _ => ("events", Guard::Off),
+    };
     let mut sensor = MuteEvents::new(opener, args.polarity);
-    println!(
-        "input={input} polarity={} source={source} state=kernel-cache",
-        args.polarity.name()
-    );
-    event_series(&mut sensor, args.samples, args.interval_ms, once, || {
+    if args.source == Source::EventsPresses {
+        println!(
+            "input={input} polarity={} source={source} state=kernel-cache samples={} interval_ms={}",
+            args.polarity.name(),
+            args.samples,
+            args.interval_ms
+        );
+    } else {
+        println!(
+            "input={input} polarity={} source={source} state=kernel-cache",
+            args.polarity.name()
+        );
+    }
+    event_series(&mut sensor, args.samples, args.interval_ms, guard, || {
         Kernel.monotonic_ns()
     })
 }
@@ -270,16 +331,16 @@ fn event_series<O>(
     sensor: &mut micprobe::mute_events::MuteEvents<O>,
     samples: u32,
     interval_ms: u64,
-    once: bool,
+    mut guard: Guard,
     mut now_ns: impl FnMut() -> io::Result<u64>,
 ) -> Result<(), Failure>
 where
     O: micprobe::mute_sensor::Opener,
     O::Device: micprobe::mute_events::EventDevice,
 {
-    let mut previous = None;
+    let strict = guard.strict();
     let clock_error = |e: io::Error| {
-        if once {
+        if strict {
             Failure::Diagnostic
         } else {
             Failure::Usage(e.to_string())
@@ -300,7 +361,7 @@ where
             *clock.as_ref().unwrap_or(&0)
         });
         let now = clock.map_err(clock_error)?;
-        if once && now < start {
+        if strict && now < start {
             return Err(Failure::Diagnostic);
         }
         for e in &p.edges {
@@ -318,13 +379,15 @@ where
             p.status.name(),
             sensor.device_name().unwrap_or("none")
         );
-        if once && !valid_event_poll(previous, sensor.device_name(), &p) {
+        if !guard.accepts(sensor.opens(), sensor.device_name(), &p) {
             println!("opens={} failures={}", sensor.opens(), sensor.failures());
             return Err(Failure::Diagnostic);
         }
-        previous = p.raw;
     }
     println!("opens={} failures={}", sensor.opens(), sensor.failures());
+    if !guard.complete() {
+        return Err(Failure::Diagnostic);
+    }
     Ok(())
 }
 
@@ -500,6 +563,64 @@ fn valid_event_poll(
     poll.raw == Some(level)
 }
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+enum Guard {
+    Off,
+    Once { previous: Option<bool> },
+    Presses(presses::PressGate),
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+impl Guard {
+    fn once() -> Guard {
+        Guard::Once { previous: None }
+    }
+
+    fn presses() -> Guard {
+        Guard::Presses(presses::PressGate::default())
+    }
+
+    fn strict(&self) -> bool {
+        !matches!(self, Guard::Off)
+    }
+
+    fn accepts(
+        &mut self,
+        opens: u64,
+        name: Option<&str>,
+        poll: &micprobe::mute_events::Poll,
+    ) -> bool {
+        match self {
+            Guard::Off => true,
+            Guard::Once { previous } => {
+                let valid = valid_event_poll(*previous, name, poll);
+                *previous = poll.raw;
+                valid
+            }
+            Guard::Presses(gate) => gate.accepts(opens, name, poll),
+        }
+    }
+
+    fn complete(&self) -> bool {
+        match self {
+            Guard::Presses(gate) => gate.complete(),
+            Guard::Off | Guard::Once { .. } => true,
+        }
+    }
+}
+
 #[test]
 fn guarded_polls_must_agree_across_the_initial_verification() {
     use micprobe::mute_events::{Edge, Poll};
@@ -612,7 +733,7 @@ mod guarded_tests {
                     lost,
                 };
                 let mut sensor = MuteEvents::new(input, Polarity::Unverified);
-                let result = event_series(&mut sensor, 5, 0, true, || Ok(1));
+                let result = event_series(&mut sensor, 5, 0, Guard::once(), || Ok(1));
                 assert_eq!(matches!(result, Err(Failure::Diagnostic)), fault <= 5);
                 assert_eq!(queries.get(), fault.min(5));
                 assert_eq!(sensor.opens(), 1);
@@ -630,7 +751,7 @@ mod guarded_tests {
             };
             let mut sensor = MuteEvents::new(input, Polarity::Unverified);
             let mut calls = 0;
-            let result = event_series(&mut sensor, 5, 0, true, || {
+            let result = event_series(&mut sensor, 5, 0, Guard::once(), || {
                 calls += 1;
                 if calls == fail {
                     Err(io::ErrorKind::Other.into())

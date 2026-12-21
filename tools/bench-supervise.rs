@@ -107,25 +107,23 @@ fn plan() -> Result<Plan, String> {
     let (Some(mode), None) = (given.next(), given.next()) else {
         return Err("takes exactly one argument: quiet or presses".to_string());
     };
-    let (samples, seconds) = match mode.to_str() {
-        Some("quiet") => ("50", 20),
-        Some("presses") => ("300", 50),
+    let (source, schedule, seconds) = match mode.to_str() {
+        Some("quiet") => (
+            "events-once",
+            vec!["--samples", "50", "--interval-ms", "100"],
+            20,
+        ),
+        Some("presses") => ("events-presses", Vec::new(), 50),
         _ => return Err("the argument is quiet or presses".to_string()),
     };
-    let fixed = [
-        "mute",
-        "--input",
-        "/dev/input/event0",
-        "--source",
-        "events-once",
-        "--samples",
-        samples,
-        "--interval-ms",
-        "100",
-    ];
+    let fixed = ["mute", "--input", "/dev/input/event0", "--source", source];
     Ok(Plan {
         program: "./micprobe".to_string(),
-        args: fixed.iter().map(|arg| arg.to_string()).collect(),
+        args: fixed
+            .into_iter()
+            .chain(schedule)
+            .map(String::from)
+            .collect(),
         lifetime: Duration::from_secs(seconds),
         grace: Duration::from_secs(5),
     })

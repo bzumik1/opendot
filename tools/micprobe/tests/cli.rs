@@ -291,3 +291,139 @@ fn events_once_refuses_verified_polarity() {
         assert!(!ok && out.is_empty() && err.contains("unverified"));
     }
 }
+
+#[test]
+fn events_presses_refuses_verified_polarity() {
+    for polarity in ["set-is-muted", "set-is-unmuted"] {
+        let (ok, out, err) = mute(&["--source", "events-presses", "--polarity", polarity]);
+        assert!(!ok && out.is_empty() && err.contains("unverified"));
+    }
+}
+
+#[test]
+fn events_presses_has_a_fixed_schedule() {
+    for option in [
+        ["--samples", "10"],
+        ["--samples", "300"],
+        ["--interval-ms", "0"],
+        ["--interval-ms", "100"],
+    ] {
+        let (ok, out, err) = mute(&["--source", "events-presses", option[0], option[1]]);
+        assert!(!ok && out.is_empty() && err.contains("fixed at 300 samples every 100 ms"));
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn events_presses_needs_an_explicit_input() {
+    let (ok, out, err) = mute(&["--source", "events-presses"]);
+    assert!(!ok && out.is_empty() && err.contains("explicit --input"));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn events_presses_stops_on_the_first_failed_poll() {
+    for (input, opens) in [("/nonexistent/event9", 0), ("/dev/null", 1)] {
+        let out = micprobe()
+            .args(["mute", "--source", "events-presses", "--input", input])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(
+            "polarity=unverified source=events-presses state=kernel-cache samples=300 interval_ms=100"
+        ));
+        assert!(text.contains("sample=0 readings=[Unknown] raw=none"));
+        assert!(!text.contains("sample=1"));
+        assert!(text.ends_with(&format!("opens={opens} failures=1\n")));
+    }
+}
+
+fn run_command(command: &str, args: &[&str]) -> (Option<i32>, Vec<u8>, String) {
+    let out = micprobe()
+        .arg(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        out.stdout,
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn events_presses_belongs_exclusively_to_mute() {
+    let extras: [&[&str]; 3] = [&[], &["--samples", "5"], &["--polarity", "set-is-muted"]];
+    for command in ["analyze", "synth"] {
+        for extra in extras {
+            let args = [&["--source", "events-presses"][..], extra].concat();
+            let (code, out, err) = run_command(command, &args);
+            assert_eq!(code, Some(2), "{command} {args:?}");
+            assert!(out.is_empty(), "{command} {args:?}");
+            assert!(
+                err.contains("--source events-presses belongs to mute"),
+                "{command} {args:?}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn events_presses_cannot_be_combined_with_another_source() {
+    for sources in [
+        ["events-presses", "poll"],
+        ["events-presses", "events"],
+        ["events-presses", "events-presses"],
+        ["poll", "events-presses"],
+        ["events", "events-presses"],
+        ["direct", "events-presses"],
+    ] {
+        let args = [
+            "--source",
+            sources[0],
+            "--source",
+            sources[1],
+            "--input",
+            "/dev/null",
+        ];
+        let (code, out, err) = run_command("mute", &args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(out.is_empty(), "{args:?}");
+        assert!(
+            err.contains("--source events-presses cannot be combined with another --source"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn other_sources_keep_accepting_repeated_flags_and_unrelated_commands() {
+    let (code, _, _) = run_command("synth", &["--source", "poll", "--seconds", "0.1"]);
+    assert_eq!(code, Some(0));
+    let (ok, _, _) = analyze(&synth("idle", "0.5"), &["--source", "events"]);
+    assert!(ok);
+    let (code, _, err) = run_command(
+        "mute",
+        &[
+            "--source",
+            "events",
+            "--source",
+            "direct",
+            "--input",
+            "/dev/null",
+        ],
+    );
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("explicit --cpld") || err.contains("needs Linux"),
+        "{err}"
+    );
+}

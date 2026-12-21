@@ -4,14 +4,17 @@ import re
 import sys
 
 INPUT = "/dev/input/event0"
-HEADER = f"input={INPUT} polarity=unverified source=events-once state=kernel-cache"
+SOURCES = {"quiet": "events-once", "presses": "events-presses"}
 FOOTER = "opens=1 failures=0"
 NAME = "gpio-keys"
 READINGS = "[Unknown]"
 FIRST_STATUS = "verifying"
 STATUS = "polarity-unverified"
+CHANGED = "changed"
 SAMPLES = {"quiet": 50, "presses": 300}
+INTERVAL_MS = 100
 LIFETIME = {"quiet": 20, "presses": 50}
+GROUPS = 2
 HEAD_STABLE = 5
 TAIL_STABLE = 3
 MAX_BYTES = 1 << 20
@@ -21,6 +24,13 @@ KERNEL_ALERT = re.compile(
     r"hung.task|blocked for more than|oops|panic|warning:|bug:|call trace|out of memory|oom-kill",
     re.IGNORECASE,
 )
+BASELINE_FAULT = re.compile(r"failed to clear irq|failed to get gpio state", re.IGNORECASE)
+IRQ_FAULT = re.compile(
+    r"\birq -?[0-9]+: nobody cared\b|"
+    r"\birq event -?[0-9]+: bogus return value [0-9a-f]+\b|"
+    r"\bdisabling irq #-?[0-9]+\b",
+    re.IGNORECASE,
+)
 NUMBER = r"(0|[1-9][0-9]*)"
 EDGE = re.compile(rf"edge sample={NUMBER} raw=([01]) age_us={NUMBER}")
 SAMPLE = re.compile(rf"sample={NUMBER} readings=(\[[^\]]*\]) raw=(\S+) status=(\S+) name=(.*)")
@@ -28,6 +38,11 @@ SUPERVISOR_START = re.compile(
     r"bench-supervise: child ([1-9][0-9]*) of supervisor [1-9][0-9]*, lifetime ([0-9]+) s, then TERM, KILL after 5 s"
 )
 SUPERVISOR_END = re.compile(r"bench-supervise: child ([1-9][0-9]*) reaped: exit status: 0")
+
+
+def header(mode):
+    schedule = f" samples={SAMPLES[mode]} interval_ms={INTERVAL_MS}" if mode == "presses" else ""
+    return f"input={INPUT} polarity=unverified source={SOURCES[mode]} state=kernel-cache{schedule}"
 
 
 def shown(line):
@@ -51,7 +66,13 @@ def read_text(path, errors, what):
         return None
 
 
-def parse(lines, errors):
+def allowed_statuses(mode, first):
+    if first:
+        return [FIRST_STATUS]
+    return [STATUS, CHANGED] if mode == "presses" else [STATUS]
+
+
+def parse(mode, lines, errors):
     samples = []
     pending = []
     footer = False
@@ -68,7 +89,7 @@ def parse(lines, errors):
             continue
         found = SAMPLE.fullmatch(line)
         if not found:
-            errors.append(f"line {number}: not a line of micprobe mute --source events-once: {shown(line)}")
+            errors.append(f"line {number}: not a line of micprobe mute --source {SOURCES[mode]}: {shown(line)}")
             continue
         index = int(found[1])
         raw = int(found[3]) if found[3] in ("0", "1") else -1
@@ -78,9 +99,9 @@ def parse(lines, errors):
             errors.append(f"line {number}: sample {index}, expected {len(samples)}")
         if found[2] != READINGS:
             errors.append(f"line {number}: readings {found[2]}, expected {READINGS}")
-        expected = FIRST_STATUS if not samples else STATUS
-        if found[4] != expected:
-            errors.append(f"line {number}: status {found[4]}, expected {expected}")
+        expected = allowed_statuses(mode, not samples)
+        if found[4] not in expected:
+            errors.append(f"line {number}: status {found[4]}, expected {' or '.join(expected)}")
         if found[5] != NAME:
             errors.append(f"line {number}: name {shown(found[5])}, expected {NAME}")
         edges = []
@@ -89,7 +110,7 @@ def parse(lines, errors):
                 errors.append(f"line {edge_number}: edge of sample {edge_sample} before the line of sample {index}")
             edges.append(edge_raw)
         pending = []
-        samples.append((index, raw, edges))
+        samples.append((index, raw, edges, found[4]))
     if not footer:
         errors.append(f"the final line {FOOTER} is missing")
     if pending:
@@ -102,7 +123,7 @@ def levels(samples, errors):
     if not samples:
         return flips
     level = samples[0][1]
-    for index, raw, edges in samples:
+    for index, raw, edges, _ in samples:
         for edge in edges:
             if edge == level:
                 errors.append(f"sample {index}: edge to raw {edge} while the level was already {level}")
@@ -113,33 +134,74 @@ def levels(samples, errors):
     return flips
 
 
+def judge_quiet(samples, flips, errors):
+    first = samples[0][1]
+    if flips:
+        errors.append(f"{len(flips)} edges, quiet allows none")
+    if any(raw != first for _, raw, _, _ in samples):
+        errors.append("the raw value changes")
+    return f"{len(samples)} samples, raw {first} constant, no edges"
+
+
+def groups_of(samples):
+    groups = []
+    for position, sample in enumerate(samples):
+        if sample[3] != CHANGED:
+            continue
+        if groups and groups[-1][-1] == position - 1:
+            groups[-1].append(position)
+        else:
+            groups.append([position])
+    return groups
+
+
+def edges_in(samples, group):
+    return [(samples[position][0], edge) for position in group for edge in samples[position][2]]
+
+
+def judge_presses(samples, errors):
+    first = samples[0][1]
+    groups = groups_of(samples)
+    for index, _, edges, status in samples:
+        if edges and status != CHANGED:
+            errors.append(f"sample {index}: {len(edges)} edges outside a changed sample")
+    if len(groups) != GROUPS:
+        errors.append(f"{len(groups)} groups of changed samples, presses needs exactly {GROUPS}")
+    found = [edges_in(samples, group) for group in groups]
+    for number, (group, edges) in enumerate(zip(groups, found), 1):
+        if len(edges) != 1:
+            errors.append(
+                f"group {number}, samples {samples[group[0]][0]} to {samples[group[-1]][0]},"
+                f" has {len(edges)} edges, exactly 1 is needed"
+            )
+    summary = f"{len(samples)} samples, {len(groups)} groups of changed samples"
+    if not groups:
+        return summary
+    if groups[0][0] < HEAD_STABLE:
+        errors.append(
+            f"the first changed sample is {samples[groups[0][0]][0]},"
+            f" at least {HEAD_STABLE} stable samples must come first"
+        )
+    after = len(samples) - 1 - groups[-1][-1]
+    if after < TAIL_STABLE:
+        errors.append(f"only {after} stable samples after the last changed sample, at least {TAIL_STABLE} are needed")
+    if samples[-1][1] != first:
+        errors.append(f"the final raw is {samples[-1][1]}, expected {first}")
+    if len(groups) != GROUPS or any(len(edges) != 1 for edges in found):
+        return summary
+    (first_at, first_raw), (second_at, second_raw) = (edges[0] for edges in found)
+    return (
+        f"{summary} with one edge each: to raw {first_raw} in sample {first_at}"
+        f" and to raw {second_raw} in sample {second_at}, {after} stable samples after the last group"
+    )
+
+
 def judge(mode, samples, flips, errors):
     if not samples:
         return "no samples"
-    first = samples[0][1]
     if mode == "quiet":
-        if flips:
-            errors.append(f"{len(flips)} edges, quiet allows none")
-        if any(raw != first for _, raw, _ in samples):
-            errors.append("the raw value changes")
-        return f"{len(samples)} samples, raw {first} constant, no edges"
-    if len(flips) != 2:
-        errors.append(f"{len(flips)} edges, presses needs exactly 2")
-        return f"{len(samples)} samples, {len(flips)} edges"
-    (first_at, first_raw), (second_at, second_raw) = flips
-    if first_raw == first or second_raw != first:
-        errors.append(f"the edges are {first_raw} then {second_raw} from a start at {first}, expected {1 - first} then {first}")
-    if first_at < HEAD_STABLE:
-        errors.append(f"the first edge is in sample {first_at}, at least {HEAD_STABLE} stable samples must come first")
-    if second_at <= first_at:
-        errors.append("both edges are in the same sample")
-    after = len(samples) - 1 - second_at
-    if after < TAIL_STABLE:
-        errors.append(f"only {after} samples after the second edge, at least {TAIL_STABLE} are needed")
-    return (
-        f"{len(samples)} samples, raw {first} to {first_raw} in sample {first_at}"
-        f" and back to {second_raw} in sample {second_at}, {after} stable samples after"
-    )
+        return judge_quiet(samples, flips, errors)
+    return judge_presses(samples, errors)
 
 
 def supervisor(mode, text, errors):
@@ -168,11 +230,11 @@ def check(mode, text, exit_code, stderr=None):
     lines = text.split("\n")
     if lines[-1] == "":
         lines.pop()
-    if not lines or lines[0] != HEADER:
-        errors.append(f"the first line is {shown(lines[0] if lines else '')}, expected {HEADER}")
+    if not lines or lines[0] != header(mode):
+        errors.append(f"the first line is {shown(lines[0] if lines else '')}, expected {header(mode)}")
     summary = None
     if lines:
-        samples = parse(lines, errors)
+        samples = parse(mode, lines, errors)
         if len(samples) != SAMPLES[mode]:
             errors.append(f"{len(samples)} samples, {mode} needs {SAMPLES[mode]}")
         summary = judge(mode, samples, levels(samples, errors), errors)
@@ -196,16 +258,17 @@ def check_kernel(paths, errors):
     if not before.strip() or not before.endswith("\n") or not after.endswith("\n") or not after.startswith(before):
         errors.append("missing, incomplete or rotated kernel log baseline")
         return
-    if re.search(r"failed to clear irq|failed to get gpio state", before, re.IGNORECASE):
+    if BASELINE_FAULT.search(before) or IRQ_FAULT.search(before):
         errors.append("kernel baseline already contains an interrupt or GPIO read failure")
     for number, line in enumerate(after[len(before):].splitlines(), 1):
-        if KERNEL_ALERT.search(line):
+        if KERNEL_ALERT.search(line) or IRQ_FAULT.search(line):
             errors.append(f"new kernel message requires investigation at delta line {number}")
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="Checks the output of micprobe mute --source events-once from bench-supervise built with bench_mute"
+        description="Checks the output of micprobe mute from bench-supervise built with bench_mute:"
+        " quiet is --source events-once, presses is --source events-presses"
     )
     parser.add_argument("mode", choices=sorted(SAMPLES))
     parser.add_argument("log")

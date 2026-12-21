@@ -283,16 +283,18 @@ chmod +x "$MD/micprobe"
 
 for mode in quiet presses; do
 	if [ "$mode" = quiet ]; then
-		samples=50
+		probe_source=events-once
+		schedule='--samples\n50\n--interval-ms\n100\n'
 		seconds=20
 	else
-		samples=300
+		probe_source=events-presses
+		schedule=
 		seconds=50
 	fi
 	rm -f "$MD/argv" "$MD/ran"
 	(cd "$MD" && "$MUTE" "$mode" > /dev/null 2> "$WORK/m-$mode.log")
 	rc=$?
-	printf 'mute\n--input\n/dev/input/event0\n--source\nevents-once\n--samples\n%s\n--interval-ms\n100\n' "$samples" > "$MD/want"
+	printf 'mute\n--input\n/dev/input/event0\n--source\n%s\n%b' "$probe_source" "$schedule" > "$MD/want"
 	DESC="the mute build with $mode runs micprobe with exactly its fixed arguments and lifetime $seconds s"
 	[ "$rc" = 0 ] && cmp -s "$MD/argv" "$MD/want" && has "$WORK/m-$mode.log" "lifetime $seconds s, then TERM, KILL after 5 s" && pass "$DESC" || fail "$DESC (status $rc)"
 done
