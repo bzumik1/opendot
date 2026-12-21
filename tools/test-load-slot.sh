@@ -259,7 +259,8 @@ def record(seq, active, flags):
     body = struct.pack("<IHHIBBB", 0x5242444F, 1, 64, seq, active, flags, 3).ljust(60, b"\0")
     return (body + struct.pack("<I", zlib.crc32(body))).ljust(4096, b"\0")
 
-records = {"rec-a": (5, 0, 7), "rec-b": (6, 1, 7), "rec-b-only": (7, 1, 2), "rec-a-nofallback": (8, 0, 3)}
+records = {"rec-a": (5, 0, 7), "rec-b": (6, 1, 7), "rec-b-only": (7, 1, 2), "rec-a-nofallback": (8, 0, 3),
+           "rec-a-only": (9, 0, 1)}
 for name, args in records.items():
     open(f"{sys.argv[1]}/{name}", "wb").write(record(*args))
 EOF
@@ -569,6 +570,18 @@ late 0 "$(geometry 54 53 dynamic)$(put boot_a "$t/a.itb" $A)$(put boot_b "$t/b.i
 booted b fallback 0000b400 "record A, A with 54 LEBs: B boots"
 late b100 "$g$(record rec-a)"
 booted b trial 0000b300 "record A, trial of B: B boots"
+late a100 "$g$(record rec-b)"
+booted a trial 0000a300 "record B, trial of A: A boots"
+late b100 "$g$(record rec-a-only)"
+booted a normal 0000a200 "record A only, stale trial request for B: A boots"
+late a100 "$g$(record rec-b-only)"
+booted b normal 0000b200 "record B only, stale trial request for A: B boots"
+late b100 "$g"
+booted a no-record 0000a200 "no record, stale trial request for B: A boots"
+late b300 "$g$(record rec-a)"
+booted a trial-failed 0000a200 "record A, unconfirmed trial of B: A boots"
+late a300 "$g$(record rec-b)"
+booted b trial-failed 0000b200 "record B, unconfirmed trial of A: B boots"
 late b100 "$g$(record rec-a) $bad_b"
 booted a trial-load-failed 0000a200 "record A, trial of a corrupt B: A boots"
 late a100 "$g$(record rec-b) $bad_a"

@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - bootloader/**
+      - bootctl/src/**
+      - bootctl/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
       - tools/build-bootloader.sh
       - tools/fetch-pinned-source.sh
       - tools/flaky-git-server.py
@@ -34,6 +38,10 @@ on:
   pull_request:
     paths:
       - bootloader/**
+      - bootctl/src/**
+      - bootctl/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
       - tools/build-bootloader.sh
       - tools/fetch-pinned-source.sh
       - tools/flaky-git-server.py
@@ -89,6 +97,13 @@ jobs:
         run: tools/test-fetch-pinned-source.sh
       - name: Test that a crashed, cut or unclear sandbox run is no result
         run: tools/test-sandbox-run.sh
+      - name: Build the bootctl handoff reader
+        run: |
+          mkdir -p bootctl/examples
+          test ! -e bootctl/examples/running_system.rs
+          cp bootloader/u-boot/tests/running_system.rs bootctl/examples/
+          cargo build --locked -p opendot-bootctl --example running_system
+          rm bootctl/examples/running_system.rs
       - name: Make a throwaway FIT test key
         run: tools/fit-key.sh new "$RUNNER_TEMP/fit-test-key" opendot-test --temporary
       - name: Build and run the gates
@@ -111,7 +126,10 @@ jobs:
       - name: Test od_load_slot() on modelled NAND in the sandbox
         run: |
           set -o pipefail
+          export OPENDOT_RUNNING_SYSTEM="$PWD/target/debug/examples/running_system"
           OPENDOT_JOBS=$(nproc) tools/test-load-slot.sh out/bootloader "$RUNNER_TEMP/fit-test-key" opendot-test 2>&1 | tee load-slot.log
+          grep -q '^ok .*bootctl reads: slot a reason trial-failed trial false ' load-slot.log
+          grep -q '^ok .*bootctl reads: slot b reason trial-failed trial false ' load-slot.log
       - name: Rebuild without a key into the same directory
         run: |
           set -o pipefail

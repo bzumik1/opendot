@@ -511,6 +511,8 @@ Every check also requires no write or erase after the attach, and no byte change
 
 Also: an EIO that ends within UBI's four attempts loads; a missing volume, an unsigned FIT and a foreign key are refused. `board_late_init()` then runs with boot records for A and B, trials, and corrupt, unreadable, half-updated and oversized slots. The test checks the slot, the reason, the `OD_STATE` written, `bootargs`, the configuration `bootm` loads and `/chosen`.
 
+The sandbox also supplies a stale trial request for a slot excluded by the current record in each direction. Both FITs are valid. The committed slot must win with reason `normal`. Without a valid record a request for B must leave A selected with reason `no-record`. For an unconfirmed trial the test supplies the trial-in-progress register and the original committed record. It checks the return to that record's slot in both directions. These inputs model the state after a reset without causing one.
+
 **The identity ([section 1.2](#12-the-identity-of-the-fit-that-boots)).** The test saves the DTB `bootm` would hand to Linux and compares `opendot,fit-sha256` with `sha256sum` of the FIT file on the host. The DTB is read from `fdtaddr` after `bootm`, because `bootm` may move it and fix up only the moved copy. It also requires that the property occurs once, that the file is `fdt_totalsize` long, and that the value is not the hash of the padded volume. Cases:
 - every boot of the `board_late_init()` part, so both slots, trials and every fallback;
 - one system image in `system_a` and `system_b`, with FITs that differ everywhere, only in the kernel, or only in the DTB: four FITs, four identities;
@@ -521,7 +523,7 @@ Also: an EIO that ends within UBI's four attempts loads; a missing volume, an un
 - a manual `bootm` and a RAM boot of a DTB that brings a value, and a RAM boot after a slot boot that returned: no property;
 - the write fails (injected into libfdt): no handoff to Linux.
 
-`OPENDOT_RUNNING_SYSTEM` adds the reader's side. It names a build of `bootloader/u-boot/tests/running_system.rs` against the `bootctl` crate (as an example of the crate: `cargo build --example running_system`). The test writes the saved `/chosen` out as the files Linux would show, adds a boot id and a stage 1 file, and `RunningSystem::read_from()` must return the slot, the reason, the host's SHA-256 and the system identity, or refuse a manual `bootm` with `NoFitIdentity`. The crate is not on this branch, so CI skips this part and says so.
+`OPENDOT_RUNNING_SYSTEM` adds the reader's side. It names a build of `bootloader/u-boot/tests/running_system.rs` against the `bootctl` crate (as an example of the crate: `cargo build --example running_system`). The test writes the saved `/chosen` out as the files Linux would show, adds a boot id and a stage 1 file, and `RunningSystem::read_from()` must return the slot, the reason, the host's SHA-256 and the system identity, or refuse a manual `bootm` with `NoFitIdentity`. The Bootloader workflow builds this reader with the workspace lockfile and requires a non-trial handoff with reason `trial-failed` for both A and B. Local runs without the reader report the omission.
 
 **Result for the NAND reads: the loader is right, and nothing in it changed.** 53 × 258,048 = 13,676,544 = `OD_BOOT_MAX`, so the capacity of a dynamic 53-LEB volume passes the size check exactly at the limit. A dynamic volume of 54 LEBs is refused whatever FIT it holds; that geometry is not supported, and the limit stays.
 
@@ -563,6 +565,10 @@ The last-padding row is no hole: those bytes are in the FIT's `totalsize`, but h
 **The loader's limit is above the package's.** `sign-fit.sh` signs nothing over 12,697,600 B, while the loader takes up to 13,676,544 B. The FIT of exactly 13,676,544 B is therefore signed by `mkimage` directly, and the test also requires `sign-fit.sh` to refuse it.
 
 **Limits of the model.** It has no `mtk-snand`, no ECC engine, no bad blocks, no NAND timing and no real registers; the caches, the 15 s watchdog and the speed of the Cortex-A53 are not there either. It stops where U-Boot would jump, so no kernel, no stage 1 and no system starts.
+
+**Action and Mute diagnostic image, 21 December 2026.** A separate offline run rebuilt the sandbox with the board code at `e4e1400`. The kernel and DTB match the [RAM diagnostic inputs](audio.md#offline-replay-with-the-mute-diagnostic-kernel). The kernel manifest matched SquashFS SHA-256 `9fea62eded5f366f6bebe09b13c93e36a4840e6d8714597287616cecc5b21582`. A temporary RSA-4096 key with `required = "conf"` produced a signed FIT of 11,427,122 bytes, leaving 1,270,478 bytes under the packaging limit. Signing again with the same inputs, key and timestamp reproduced the file.
+
+Two passes covered 20 handoffs in total. Both directions passed normal selection, trial, return after an unconfirmed trial, recovery from a corrupt trial and fallback from a corrupt committed slot. Each handoff checked the kernel digest, FIT identity, slot, reason, trial flag and register. Both slots rejected unsigned inputs. The sandbox stopped before Linux execution. Hardware telemetry was simulated and no physical reset or release signing occurred.
 
 **Local run** (2026-12-19, home server, x86-64 container, one CPU, a throwaway key), loader of `39edda2`: 101 of 101, with the signed #22 FIT of section 6.1 (11,361,294 B, `5e6d73be9d23f5f808ce826a11e6938c35630812ef3de32fd7ec5a7223f36a0c`). The deployed FIT was not at hand in that run.
 
