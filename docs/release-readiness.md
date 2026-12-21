@@ -123,6 +123,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 ### 16. 20 consecutive cold boots
 
 - **Evidence.** Physical, historical: five cold power cycles in one development run ([3.13](mainline-uboot.md#313-phase-5a-design-a-rollback-and-fault-injection-matrix-2026-12-18-p)). The [phase gates](mainline-uboot.md#72-phase-gates) list 20 as open.
+- **Simulated.** The [host series check](boot-series.md) pairs 21 signed observations with a synthetic baseline and 20 power cycles. It rejects a repeated boot ID, a recorded failure, a missing power event or a changed build. The fixture accepts a report exactly 120 seconds after power returns and rejects one a millisecond later. No physical cycles are counted.
 - **Missing.** A record of 20 consecutive cold boots.
 
 ### 17. 200 interrupted commits with no unbootable result
