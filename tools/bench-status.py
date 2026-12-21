@@ -110,6 +110,80 @@ check
 busybox dd if=/dev/ubi0_11 bs=64 count=1
 busybox dd if=/dev/ubi0_11 bs=64 skip=4032 count=1
 check"""
+RECOVERY_RESULT = "recovery_baseline=pass"
+RECOVERY_REQUEST = r"""exec 2>/dev/null
+set -eu
+set -o pipefail
+export LC_ALL=C
+ubi=/sys/class/ubi/ubi0
+boot_id() {
+    busybox awk '
+        NR == 1 && length == 36 && /^[0-9a-f-]+$/ &&
+        substr($0,9,1) == "-" && substr($0,14,2) == "-4" &&
+        substr($0,19,2) ~ /^-[89ab]$/ && substr($0,24,1) == "-" {
+            id = $0
+            if (gsub(/-/, "") == 4) valid = 1
+        }
+        END { if (NR != 1 || !valid) exit 1; print id }
+    ' /proc/sys/kernel/random/boot_id
+}
+expect() {
+    actual=$(cat "$1" && printf .)
+    [ "$actual" = "$2
+." ]
+}
+volume() {
+    path=${ubi}_$1
+    expect "$path/name" "$2"
+    expect "$path/corrupted" 0
+    expect "$path/upd_marker" 0
+}
+storage() {
+    expect "$ubi/mtd_num" 7
+    expect "$ubi/ro_mode" 1
+    expect /sys/class/mtd/mtd7/ecc_failures 0
+    index=0
+    for name in uboot_a uboot_b tee1 tee2 idme_nand persist misc boot_a boot_b \
+                system_a system_b cache userdata mcupm_a mcupm_b scp_a scp_b; do
+        volume "$index" "$name"
+        index=$((index + 1))
+    done
+    set -- "$ubi"_*
+    [ "$#" = "$index" ]
+}
+property() {
+    hex=$(busybox hexdump -v -e '1/1 "%02x"' "opendot,$1")
+    [ "$hex" = "$2" ]
+}
+before=$(boot_id)
+release=$(uname -r)
+[ "$release" = 6.12.120-echo64 ]
+busybox awk '
+    NR == 1 && /^[0-9]+\.[0-9][0-9] [0-9]+\.[0-9][0-9]$/ && $1 > 600 { ok = 1 }
+    END { exit !(NR == 1 && ok) }
+' /proc/uptime
+cd /sys/firmware/devicetree/base/chosen
+property slot 6100
+property boot-reason 6e6f726d616c00
+property trial 00000000
+property fail-count 00000000
+property record-seq 00000007
+storage
+busybox dmesg | busybox awk '
+    BEGIN {
+        key = "dropbear_ed25519_host_key"
+        message = "opendot-stage1: copied /mnt/data/techo5-linux/dropbear/" key
+    }
+    index($0, key) {
+        candidates++
+        if (sub(/^\[ *[0-9]+\.[0-9][0-9][0-9][0-9][0-9][0-9]\] /, "") && $0 == message) matches++
+    }
+    END { exit !(candidates == 1 && matches == 1) }
+'
+storage
+after=$(boot_id)
+[ "$before" = "$after" ]
+echo recovery_baseline=pass"""
 BUTTON_LINES = {
     "volumeup": ("cpld", "1"),
     "volumedown": ("cpld", "0"),
@@ -121,7 +195,8 @@ BUTTON_REQUEST = (
     "grep -E '^[[:space:]]*CPU[0-9]|[[:space:]](volumeup|volumedown|action|mute|mute_state)$' "
     "/proc/interrupts && " + REQUEST
 )
-REQUESTS = {"": REQUEST, "--audio-preflight": AUDIO_REQUEST, "--records": RECORD_REQUEST,
+REQUESTS = {"--recovery-baseline": RECOVERY_REQUEST, "": REQUEST,
+            "--audio-preflight": AUDIO_REQUEST, "--records": RECORD_REQUEST,
             "--button-irqs": BUTTON_REQUEST, "--systems": SYSTEM_REQUEST, "--bootloaders": UBOOT_REQUEST}
 REASONS = {
     "normal", "trial", "key", "trial-failed", "trial-load-failed", "fallback",
@@ -281,7 +356,7 @@ def main(argv):
     if mode:
         argv = argv[1:]
     if len(argv) != 3:
-        print("usage: bench-status.py [--audio-preflight|--records|--button-irqs|--systems|--bootloaders] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
+        print("usage: bench-status.py [--recovery-baseline|--audio-preflight|--records|--button-irqs|--systems|--bootloaders] IPV4|opendot KNOWN_HOSTS IDENTITY", file=sys.stderr)
         return 2
     try:
         address, hosts, key = argv
@@ -293,7 +368,12 @@ def main(argv):
     try:
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "pin").write_bytes(pin)
-            if mode == "--audio-preflight":
+            if mode == "--recovery-baseline":
+                expected = (RECOVERY_RESULT + "\n").encode()
+                if exchange(args, directory, limit=len(expected)) != expected:
+                    raise ValueError
+                result = RECOVERY_RESULT
+            elif mode == "--audio-preflight":
                 result = audio_report(exchange(args, directory, timeout=120, limit=256 + 2 * FIT_SIZE))
             elif mode in ("--systems", "--bootloaders"):
                 result = image_report(exchange(args, directory, timeout=120, limit=392), mode)

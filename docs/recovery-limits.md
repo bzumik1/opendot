@@ -61,6 +61,20 @@ The check trusts the running Linux system. It excludes volume padding, the two d
 
 A failure before Wi-Fi, a broken SSH key or two unusable slots can leave the unit unreachable. Do not rely on the historical flasher procedure, USB console or UART. Do not change boot metadata, loaders, untrialled images, Wi-Fi or SSH settings on the strength of the old bench results. A procedure that depends on USB requires renewed and tested physical recovery or a separately reviewed way back without USB.
 
+### Optional recovery baseline
+
+Reserve the bench externally before running this check. The command takes no lock.
+
+```sh
+python3 -I -B tools/bench-status.py --recovery-baseline "$BENCH_IPV4" "$BENCH_KNOWN_HOSTS" "$BENCH_IDENTITY"
+```
+
+The only success output is `recovery_baseline=pass`. One pinned SSH session checks kernel `6.12.120-echo64`, uptime strictly above 600 seconds and a normal slot A handoff at sequence 7 with zero trial and failure counts. It requires the same boot ID at both ends. Before and after inspecting the kernel log it checks read-only UBI on MTD 7, zero ECC failures and all 17 [recorded volume names](mainline-uboot.md) at their expected indices with clear update and corruption flags.
+
+The device must find exactly one timestamped stage1 copy message for the Dropbear Ed25519 host key in the retained log, as emitted by `d89e3c4`. Missing, malformed or conflicting evidence means stop. The log and boot ID stay on the device. This mode reads no UBI volume contents, keys, credentials or user files on the device, opens no audio or button devices and makes no changes.
+
+The message records a past copy. It cannot prove key continuity or predict recovery. This check never reboots the device or starts recovery. Any future reboot or recovery attempt requires separate owner consent and an external bench reservation. After boot, verify SSH with the existing pin and stop on a mismatch.
+
 ## Can Volume Up recover the other system?
 
 When OpenDot U-Boot is running, a short press of Volume Up alone requests a one-shot trial of the slot opposite the committed slot, provided the target is marked bootable. If A is committed this tries B. If B is committed it tries A. The key must be detected during the bootloader's sampling window and released before its five-second hold timer expires. The timer starts after three positive samples, not at power-on. A long press selects manual mode with a 30-second delay and the committed slot selected. Neither press switches between `uboot_a` and `uboot_b`.

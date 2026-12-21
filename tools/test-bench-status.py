@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import shutil
 import socket
 from pathlib import Path
 import struct
@@ -222,6 +223,90 @@ class Status(unittest.TestCase):
                     reply().replace(b"echo64", b"other")]:
             with self.assertRaises(ValueError):
                 bench.report(bad)
+
+    def test_recovery_fixed_reply(self):
+        expected = b"recovery_baseline=pass\n"
+        for data in (expected, b"", expected[:-1], expected * 2, b"private\n" + expected):
+            output = io.StringIO()
+            with patch.object(bench, "exchange", return_value=data) as call, \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertEqual(bench.main(["--recovery-baseline", *self.args]), int(data != expected))
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0][-1], bench.RECOVERY_REQUEST)
+            self.assertEqual(call.call_args.kwargs, {"limit": len(expected)})
+            self.assertEqual(output.getvalue(), expected.decode() if data == expected else
+                             "Could not verify the bench SSH session and boot report.\n")
+
+    @unittest.skipUnless(shutil.which("busybox"), "BusyBox required for recovery fixtures")
+    def test_recovery_busybox(self):
+        root = self.directory
+        chosen = "sys/firmware/devicetree/base/chosen/opendot,"
+        ubi = "sys/class/ubi/ubi0"
+        boot = "proc/sys/kernel/random/boot_id"
+        line = (b"[    2.123456] opendot-stage1: copied /mnt/data/techo5-linux/dropbear/"
+                b"dropbear_ed25519_host_key\n")
+        files = {
+            "release": b"6.12.120-echo64\n", "messages": b"other\n" + line,
+            boot: b"01234567-89ab-4cde-8012-3456789abcde\n",
+            "proc/uptime": b"600.01 10.00\n", chosen + "slot": b"a\0",
+            chosen + "boot-reason": b"normal\0", chosen + "trial": bytes(4),
+            chosen + "fail-count": bytes(4), chosen + "record-seq": bytes.fromhex("00000007"),
+            ubi + "/mtd_num": b"7\n", ubi + "/ro_mode": b"1\n",
+            "sys/class/mtd/mtd7/ecc_failures": b"0\n",
+        }
+        names = ("uboot_a uboot_b tee1 tee2 idme_nand persist misc boot_a boot_b "
+                 "system_a system_b cache userdata mcupm_a mcupm_b scp_a scp_b")
+        for i, name in enumerate(names.split()):
+            files[f"{ubi}_{i}/name"] = name.encode() + b"\n"
+            for flag in ("corrupted", "upd_marker"):
+                files[f"{ubi}_{i}/{flag}"] = b"0\n"
+        for path, data in files.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes(data)
+
+        def run(action="true", success=False):
+            script = bench.RECOVERY_REQUEST.replace("uname -r", 'cat "$root/release"')
+            for prefix in ("/sys/class/", "/sys/firmware/", "/proc/"):
+                script = script.replace(prefix, '"$root"' + prefix)
+            script = script.replace("busybox dmesg", '(cat "$root/messages"; ' + action + ')')
+            self.assertNotIn("dmesg", script)
+            self.assertNotIn("/dev/ubi", script)
+            result = subprocess.run(["busybox", "ash", "-c", "root=$PWD\n" + script],
+                                    cwd=root, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode == 0, success)
+            self.assertEqual(result.stdout, b"recovery_baseline=pass\n" if success else b"")
+            self.assertEqual(result.stderr, b"")
+
+        run(success=True)
+        for path, data in files.items():
+            with self.subTest(path=path):
+                (root / path).write_bytes(b"1\n" if data == b"0\n" else b"invalid\n")
+                run()
+                (root / path).write_bytes(data)
+        for path, values in {
+            "proc/uptime": [b"600.00 1.00\n", b"599.99 1.00\n", b"601.00 0.00\n" * 2],
+            boot: [files[boot] * 2, b"0" * 36 + b"\n"],
+            chosen + "slot": [b"b\0", b"a"], chosen + "boot-reason": [b"manual\0"],
+            chosen + "record-seq": [bytes.fromhex("00000008")],
+            "messages": [b"", line * 2, line[15:], b"x" + line, line.replace(b".", b"x"),
+                         line.replace(b"123456", b"12345"), line.rstrip() + b".bak\n",
+                         line + line.replace(b"copied", b"failed"), line.replace(b"linux", b"other")],
+        }.items():
+            for value in values:
+                with self.subTest(path=path, value=value):
+                    (root / path).write_bytes(value)
+                    run()
+                    (root / path).write_bytes(files[path])
+        extra = root / (ubi + "_17")
+        extra.mkdir()
+        run()
+        extra.rmdir()
+        run("exit 1")
+        run('echo 1 > "$root/sys/class/ubi/ubi0_12/upd_marker"')
+        (root / (ubi + "_12/upd_marker")).write_bytes(b"0\n")
+        run('echo 11234567-89ab-4cde-8012-3456789abcde > "$root/proc/sys/kernel/random/boot_id"')
+        (root / boot).unlink()
+        run()
 
     def test_audio_ubi_checks(self):
         attrs = {"ubi0/mtd_num": "7", "ubi0/ro_mode": "1",
