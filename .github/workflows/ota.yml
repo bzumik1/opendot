@@ -22,6 +22,7 @@ on:
       - "tools/ha_ubi_update.py"
       - "tools/ha_ubi_ssh.py"
       - "tools/ha-ota-check.*"
+      - "tools/ota_client_test.py"
       - "tools/compare-ota-rounds.py"
       - "tools/test-compare-ota-rounds.py"
       - "tools/*ota-sim-supervisor*"
@@ -48,6 +49,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test the Home Assistant client against a real Unix socket
+        if: matrix.mode == 'all'
+        timeout-minutes: 5
+        run: python3 -IB tools/ota_client_test.py
       - name: Fetch the pinned Home Assistant image
         run: docker pull "$(sh tools/ha-ota-check.sh --print-image)"
       - name: Build static simulator, controller and supervisor

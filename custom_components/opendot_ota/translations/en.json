@@ -24,19 +24,26 @@
   },
   "issues": {
     "request_not_sent": {
-      "title": "{device}: a request did not reach the OTA controller",
+      "title": "{device}: a request was not confirmed by the OTA controller",
       "fix_flow": {
         "step": {
           "confirm": {
-            "title": "{device}: nothing was started",
-            "description": "The request `{request}` for {device} did not reach the OpenDot OTA controller, so nothing was started, and it is not repeated by itself.\n\nCheck that the controller runs. When {device} is available again, repeat the request if you still want it. Submit closes this message."
+            "title": "{device}: the request was not confirmed",
+            "description": "The OpenDot OTA controller did not confirm `{request}` for {device}. It is reported as not sent, but an earlier version of this integration gave the same report for requests that had been sent, so it is not certain that nothing was started. It is not repeated by itself.\n\nCheck the reported version and the state of {device} before you decide to repeat it. Submit only closes this message."
           }
         }
       }
     },
     "outcome_unknown": {
       "title": "{device}: the result of a request is not known",
-      "description": "The OpenDot OTA controller stopped answering after `{request}` for {device} was sent. The request may have been carried out.\n\nDo not repeat it. Check that the controller runs. When it answers again, Home Assistant looks up this request: the message disappears if the controller has it, or says that nothing was started."
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{device}: the result is not known",
+            "description": "The OpenDot OTA controller did not report a result for `{request}` for {device}. It stopped answering after the request was sent, or it no longer keeps a record of it. The request may have been carried out, may still be running or may never have arrived.\n\nDo not repeat it. Check the reported version and the state of {device} first. Home Assistant keeps asking the controller and removes this message by itself as soon as the controller has any record of the request, even while the request is still running.\n\nSubmit only closes this message. It does not start, repeat, stop or undo anything, and it does not tell Home Assistant what happened."
+          }
+        }
+      }
     }
   },
   "services": {
@@ -77,7 +84,7 @@
     "not_in_trial": { "message": "The device has no open trial." },
     "nothing_to_roll_back_to": { "message": "There is no earlier build to roll back to." },
     "operator_only": { "message": "Only an administrator can do this, directly and not by voice, a script or an automation." },
-    "outcome_unknown": { "message": "The controller received the request or may have received it, but stopped answering. It is not known whether the update or change was carried out. Do not repeat it; its result is looked up when the controller answers again." },
+    "outcome_unknown": { "message": "The controller may have received the request, but its result is not known. It may have been carried out or may still be running. Do not repeat it. Home Assistant keeps asking the controller and shows an open question in Repairs until the controller has any record of the request or you close it there. Closing it changes nothing about the request." },
     "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
     "still_open": { "message": "The request is still open. The controller continues with it." },
     "transfer_unknown": { "message": "The transfer of {version} was interrupted or its result was lost. It was not repeated and {version} was not tried. The device keeps its running system. Start the update again if you still want it." },

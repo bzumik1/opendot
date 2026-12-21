@@ -62,9 +62,11 @@ class ControllerClient:
         try:
             parsed = json.loads(answer)
             accepted = parsed["ok"]
-            error = None if accepted else str(parsed["error"])
+            error = None if accepted else parsed["error"]
         except (ValueError, KeyError, TypeError) as err:
             raise Unavailable("unreadable answer") from err
+        if accepted is not True and not (accepted is False and isinstance(error, str) and error):
+            raise Unavailable("unreadable answer")
         if error == "stopped":
             raise Unavailable("the controller is stopping")
         if error is not None:
@@ -77,7 +79,6 @@ class ControllerClient:
 
     async def send(self, operation: str, *fields: str) -> str:
         request = uuid4().hex
-        written = False
         for attempt in range(SEND_ATTEMPTS):
             if attempt:
                 await asyncio.sleep(SEND_PAUSE)
@@ -86,32 +87,53 @@ class ControllerClient:
             except NotSent as err:
                 lost = err
             except Unavailable:
-                written = True
+                return await self._look_up(request)
             else:
                 return request
-        if not written:
-            raise lost
-        try:
-            if await self.knows(request):
-                return request
-        except Unavailable:
-            pass
+        raise lost
+
+    async def _look_up(self, request: str) -> str:
+        for attempt in range(SEND_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(SEND_PAUSE)
+            try:
+                if await self.knows(request):
+                    return request
+            except (Unavailable, Refused):
+                pass
         raise OutcomeUnknown(request)
 
+    async def _result(self, request: str) -> tuple[str, str | None]:
+        answer = await self.ask("result", request)
+        try:
+            state, error = answer["state"], answer["error"]
+        except KeyError as err:
+            raise Unavailable("unreadable answer") from err
+        if state in ("open", "done", "unknown") and error is None:
+            return state, None
+        if state == "failed" and isinstance(error, str) and error:
+            return state, error
+        raise Unavailable("unreadable answer")
+
     async def knows(self, request: str) -> bool:
-        return (await self.ask("result", request))["state"] != "unknown"
+        state, _ = await self._result(request)
+        return state != "unknown"
 
     async def finished(self, request: str) -> str | None:
         clock = asyncio.get_running_loop().time
         heard = clock()
         while True:
             try:
-                answer = await self.ask("result", request)
+                state, error = await self._result(request)
             except Unavailable as err:
                 if clock() - heard >= SILENCE_LIMIT:
                     raise OutcomeUnknown(request) from err
+            except Refused as err:
+                raise OutcomeUnknown(request) from err
             else:
                 heard = clock()
-                if answer["state"] != "open":
-                    return answer["error"] if answer["state"] != "unknown" else "request_unknown"
+                if state == "unknown":
+                    raise OutcomeUnknown(request)
+                if state != "open":
+                    return error
             await asyncio.sleep(JOB_PAUSE)

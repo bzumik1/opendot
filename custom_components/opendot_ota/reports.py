@@ -1,11 +1,8 @@
-from datetime import timedelta
-
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.util import dt as dt_util
 
 from .client import ControllerClient, Refused, Unavailable
-from .const import DOMAIN, SETTLE_TIME
+from .const import DOMAIN
 
 OK = "ok"
 NOT_SENT = "request_not_sent"
@@ -38,7 +35,7 @@ def _create(
         f"{key}_{name}",
         config_entry_id=entry_id,
         data={"device": device, "label": label, "request": request},
-        is_fixable=key == NOT_SENT,
+        is_fixable=key in (NOT_SENT, OUTCOME_UNKNOWN),
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key=key,
@@ -69,6 +66,28 @@ def async_answered(hass: HomeAssistant, device: str) -> None:
 
 
 @callback
+def async_make_closable(hass: HomeAssistant) -> None:
+    for issue in _issues(hass, OUTCOME_UNKNOWN):
+        if not issue.is_fixable:
+            ir.async_create_issue(
+                hass,
+                DOMAIN,
+                issue.issue_id,
+                breaks_in_ha_version=issue.breaks_in_ha_version,
+                config_entry_id=issue.config_entry_id,
+                config_subentry_id=issue.config_subentry_id,
+                data=issue.data,
+                is_fixable=True,
+                is_persistent=issue.is_persistent,
+                issue_domain=issue.issue_domain,
+                learn_more_url=issue.learn_more_url,
+                severity=issue.severity,
+                translation_key=issue.translation_key,
+                translation_placeholders=issue.translation_placeholders,
+            )
+
+
+@callback
 def async_state(hass: HomeAssistant, device: str) -> str:
     for key in (OUTCOME_UNKNOWN, NOT_SENT):
         if any(issue.data["device"] == device for issue in _issues(hass, key)):
@@ -82,11 +101,5 @@ async def async_resolve(hass: HomeAssistant, client: ControllerClient) -> None:
             known = await client.knows(issue.data["request"])
         except (Unavailable, Refused):
             return
-        if not known:
-            if dt_util.utcnow() - issue.created < timedelta(seconds=SETTLE_TIME):
-                continue
-            device = issue.data["device"]
-            _create(
-                hass, issue.config_entry_id, NOT_SENT, device, device, issue.data["label"]
-            )
-        ir.async_delete_issue(hass, DOMAIN, issue.issue_id)
+        if known:
+            ir.async_delete_issue(hass, DOMAIN, issue.issue_id)

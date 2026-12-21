@@ -3,6 +3,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
+from . import reports
 from .client import ControllerClient
 from .const import DOMAIN, SOCKET
 from .coordinator import OtaConfigEntry, OtaCoordinator
@@ -18,6 +19,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: OtaConfigEntry) -> bool:
+    reports.async_make_closable(hass)
     client = ControllerClient(hass.config.path(*SOCKET))
     entry.runtime_data = OtaCoordinator(hass, entry, client)
     await entry.runtime_data.async_config_entry_first_refresh()

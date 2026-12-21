@@ -3,6 +3,7 @@ import contextlib
 import functools
 import hashlib
 import inspect
+import json
 import logging
 import os
 import pathlib
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import aiohttp
@@ -34,6 +36,7 @@ from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import entity_registry as er, issue_registry as ir, label_registry as lr
 from homeassistant.helpers.chat_session import async_get_chat_session
+from homeassistant.util import dt as dt_util
 
 CONFIGURATION = """\
 homeassistant:
@@ -71,6 +74,8 @@ ONE = "update.one"
 TWO = "update.two"
 REQUEST = "sensor.one_last_request"
 ROUNDS = 50
+FORMER_SETTLE_TIME = 10
+MUTATIONS = ("install", "rollback", "abandon", "allow-retry")
 APPROVALS = pathlib.Path("/approvals")
 REFUSED = pathlib.Path("/refused")
 UNAPPROVED = {"foreign": "1.1", "unsigned": "1.1", "mispaired": "1.0"}
@@ -336,7 +341,12 @@ class Proxy:
         self.back = lab.socket.with_name("real.sock")
         self.drop = 0
         self.mute = None
+        self.forget = False
+        self.hold = None
+        self.held = False
         self.seen = []
+        self.received = []
+        self.looked = []
 
     async def __aenter__(self):
         await asyncio.to_thread(self.front.rename, self.back)
@@ -351,6 +361,17 @@ class Proxy:
     async def serve(self, reader, writer):
         line = await reader.readline()
         operation = line.split()[0].decode()
+        if operation in MUTATIONS:
+            self.received.append(line)
+        if operation == "result":
+            self.looked.append(line)
+        if self.hold and operation == "result":
+            self.held = True
+            await self.hold.wait()
+        if self.forget and operation == "result":
+            writer.write(b'{"ok":true,"state":"unknown","error":null}\n')
+            writer.close()
+            return
         if self.mute == "before" or (self.mute and operation not in ("install", "rollback")):
             writer.close()
             return
@@ -400,6 +421,9 @@ class Home:
         form = await flow.async_init("opendot_ota", context={"source": "user"})
         check(form["type"] == "form" and not form["data_schema"], "the config flow asks for no path")
         return await flow.async_configure(form["flow_id"], {})
+
+    async def refresh(self):
+        await self.hass.config_entries.async_entries("opendot_ota")[0].runtime_data.async_refresh()
 
     def state(self, entity=ONE):
         return self.hass.states.get(entity)
@@ -492,6 +516,28 @@ async def acknowledge(home, issue_id):
         async with session.post(f"{fix}/{form['flow_id']}", json={}) as answer:
             done = await answer.json()
     check(form["step_id"] == "confirm" and done["type"] == "create_entry", "the operator closes the report in Repairs")
+
+
+def unknown_issues(home):
+    return [
+        issue for issue in ir.async_get(home.hass).issues.values()
+        if issue.domain == "opendot_ota" and issue.translation_key == "outcome_unknown"
+    ]
+
+
+async def close_in_repairs(home, issue):
+    listed, = await websocket(home, {"type": "repairs/list_issues"})
+    shown = [i for i in listed["result"]["issues"] if i["issue_id"] == issue.issue_id]
+    check(len(shown) == 1 and shown[0]["is_fixable"], "Repairs offers to close the report of the unknown result")
+    await acknowledge(home, issue.issue_id)
+
+
+async def asked_after_former_limit(home):
+    former = timedelta(seconds=FORMER_SETTLE_TIME)
+    created = max(issue.created for issue in unknown_issues(home))
+    await asyncio.sleep(max((former - (dt_util.utcnow() - created)).total_seconds(), 0) + 1)
+    await home.refresh()
+    check(dt_util.utcnow() - created > former, f"the controller was asked again after the former {FORMER_SETTLE_TIME} s limit")
 
 
 async def websocket(home, *messages):
@@ -609,16 +655,22 @@ async def lost_answers(home):
         before = len(await home.lab.attempts())
         proxy.drop = 2
         await home.call("rollback")
-        requests = {line for line, _ in proxy.seen}
-        check(len(proxy.seen) == 3 and len(requests) == 1, "a lost answer repeats the same request")
+        request = proxy.seen[0][0].split()[1]
+        check(len(proxy.seen) == 1 and proxy.drop == 1, "a lost answer does not send the request again")
+        check(proxy.looked and {line.split()[1] for line in proxy.looked} == {request},
+              "the result of the same request is asked for instead")
         check(len(await home.lab.attempts()) == before + 1, "and the controller runs it once")
         home.runs("1.1")
         proxy.seen.clear()
+        proxy.looked.clear()
         proxy.drop = 5
         before = len(await home.lab.attempts())
         await home.call("install", version="1.2")
-        check(len(proxy.seen) == 5 and len(await home.lab.attempts()) == before + 1,
-              "an update whose every answer was lost is found again by its request and runs once")
+        request = proxy.seen[0][0].split()[1]
+        check(len(proxy.seen) == 1 and proxy.drop == 4 and len(await home.lab.attempts()) == before + 1
+              and proxy.looked and {line.split()[1] for line in proxy.looked} == {request},
+              "an update whose answer was lost is found again by its request and runs once")
+        proxy.drop = 0
         home.runs("1.2")
         home.reports("ok")
     await home.lab.fault("one", "lose-reply try 1")
@@ -1201,19 +1253,62 @@ async def outages(home):
         check(len(await lab.attempts()) == len(before) + 1, "the request with the lost answer ran once")
 
         before = await lab.attempts()
+        proxy.received.clear()
+        proxy.looked.clear()
         proxy.mute = "before"
         await home.fails("outcome_unknown", "rollback")
-        home.reports("outcome_unknown", ("outcome_unknown", f"rollback {current}"),
-                     ("request_not_sent", f"install {current}"))
+        unknown = ("outcome_unknown", f"rollback {current}")
+        skipped = ("request_not_sent", f"install {current}")
+        home.reports("outcome_unknown", unknown, skipped)
         proxy.mute = None
-        never = ("request_not_sent", f"rollback {current}")
-        await home.until(lambda: home.issues() == [never], "a request that never arrived is reported as not sent")
-        home.reports("request_not_sent", never)
-        check(await lab.attempts() == before, "and nothing was started")
+        await home.until(lambda: home.state().state != "unavailable", "the controller answers again")
+        await asked_after_former_limit(home)
+        home.reports("outcome_unknown", unknown, skipped)
+        check(await lab.attempts() == before, "a request the controller does not know stays unknown and nothing was started")
+        check([line.split()[0] for line in proxy.received] == [b"rollback"] and proxy.looked
+              and {line.split()[1] for line in proxy.looked} == {proxy.received[0].split()[1]},
+              "the unanswered request was received once and afterwards only its result was asked for")
+        texts = json.loads(await asyncio.to_thread(pathlib.Path("/integration/opendot_ota/translations/en.json").read_text))
+        confirmation = texts["issues"]["outcome_unknown"]["fix_flow"]["step"]["confirm"]["description"]
+        refusal = texts["exceptions"]["outcome_unknown"]["message"]
+        unsent = texts["issues"]["request_not_sent"]["fix_flow"]["step"]["confirm"]["description"]
+        check("Do not repeat it" in confirmation and "Submit only closes this message" in confirmation
+              and "does not start, repeat, stop or undo anything" in confirmation
+              and "even while the request is still running" in confirmation
+              and "Do not repeat it" in refusal and "or you close it there" in refusal,
+              "the translated texts say that the result is unknown and that closing it changes nothing")
+        check("not certain that nothing was started" in unsent and "repeat the request" not in unsent,
+              "the text of a report that an older version may have converted promises nothing and advises no retry")
+        sent = list(proxy.received)
+        issue, = unknown_issues(home)
+        await close_in_repairs(home, issue)
+        home.reports("request_not_sent", skipped)
+        check(await lab.attempts() == before and proxy.received == sent and not home.state().attributes["in_progress"],
+              "closing the report starts nothing, repeats nothing and keeps the other report of the device")
     await home.call("rollback")
     check(len(await lab.attempts()) == len(before) + 1, "the repeated rollback is one attempt")
     home.runs(current)
     home.reports("ok")
+
+    async with Proxy(lab) as proxy:
+        before = await lab.attempts()
+        proxy.forget = True
+        await home.fails("outcome_unknown", "install", version=target)
+        accepted = ("outcome_unknown", f"install {target}")
+        home.reports("outcome_unknown", accepted)
+        await home.until(lambda: home.state().attributes["installed_version"] == target
+                         and home.state().attributes["committed"] is True
+                         and not home.state().attributes["in_progress"],
+                         "the accepted install goes on and finishes", 90)
+        await asked_after_former_limit(home)
+        home.reports("outcome_unknown", accepted)
+        check(len(await lab.attempts()) == len(before) + 1 and [line.split()[0] for line in proxy.received] == [b"install"]
+              and proxy.looked and {line.split()[1] for line in proxy.looked} == {proxy.received[0].split()[1]},
+              "the install whose result is unknown ran once, was sent once and only its result was asked for")
+        proxy.forget = False
+        await home.refresh()
+        home.reports("ok")
+        home.runs(target)
 
 
 async def restarts(home):
@@ -1239,15 +1334,84 @@ async def restarts(home):
     await lab.kill("controller")
     await waiting
     home.reports("outcome_unknown", ("outcome_unknown", f"install {target}"))
+    await before_upgrade(home)
     return target, before
 
 
-async def after_restart(home, target, before):
+def unknown_report(home, device, request, label, fixable):
+    entry, = home.hass.config_entries.async_entries("opendot_ota")
+    issue_id = f"outcome_unknown_{request}"
+    ir.async_create_issue(
+        home.hass, "opendot_ota", issue_id, config_entry_id=entry.entry_id,
+        data={"device": device, "label": label, "request": request}, is_fixable=fixable,
+        is_persistent=True, severity=ir.IssueSeverity.WARNING, translation_key="outcome_unknown",
+        translation_placeholders={"device": device, "request": label},
+    )
+    return issue_id
+
+
+async def before_upgrade(home):
+    lost, = unknown_issues(home)
+    unknown_report(home, lost.data["device"], lost.data["request"], lost.data["label"], False)
+    quiet = unknown_report(home, "two", "a" * 32, "rollback 1.1", False)
+    ir.async_ignore_issue(home.hass, "opendot_ota", quiet, True)
+    ir.async_create_issue(
+        home.hass, "unrelated", "kept", is_fixable=True, is_persistent=True,
+        severity=ir.IssueSeverity.ERROR, translation_key="kept",
+    )
+
+
+async def stored_issues(lab):
+    path = lab.config / ".storage" / "repairs.issue_registry"
+    stored = json.loads(await asyncio.to_thread(path.read_text))
+    return {issue["issue_id"]: issue for issue in stored["data"]["issues"]}
+
+
+def kept(home, stored):
+    issue = ir.async_get(home.hass).async_get_issue("unrelated", "kept")
+    check(issue is not None and issue.to_json() == stored["kept"], "the report of another integration is untouched")
+
+
+async def upgraded(home, stored):
+    old = {name: issue for name, issue in stored.items() if issue["domain"] == "opendot_ota"}
+    check(len(old) == 2 and not any(issue["is_fixable"] for issue in old.values()),
+          "the reports of unknown results were stored as not fixable")
+    now = {issue.issue_id: issue for issue in unknown_issues(home)}
+    check(now.keys() == old.keys() and all(now[name].to_json() == {**old[name], "is_fixable": True} for name in old),
+          "setup without a controller makes them fixable and keeps their id, data, entry, age and ignored state")
+    quiet, = (name for name, issue in old.items() if issue["dismissed_version"])
+    listed, = await websocket(home, {"type": "repairs/list_issues"})
+    shown = {issue["issue_id"]: issue for issue in listed["result"]["issues"] if issue["domain"] == "opendot_ota"}
+    check(shown.keys() == old.keys() and all(issue["is_fixable"] for issue in shown.values())
+          and [name for name, issue in shown.items() if issue["ignored"]] == [quiet],
+          "Repairs offers to close both and still shows the ignored one as ignored")
+    await acknowledge(home, quiet)
+    check([issue.issue_id for issue in unknown_issues(home)] == [name for name in old if name != quiet],
+          "closing the ignored report leaves the other one")
+    kept(home, stored)
+
+
+async def acknowledged_during_lookup(home):
+    racing = unknown_report(home, "two", "b" * 32, "install 1.2", True)
+    async with Proxy(home.lab) as proxy:
+        proxy.hold = asyncio.Event()
+        lookup = await background(home.refresh())
+        await home.until(lambda: proxy.held, "the controller is asked about the request")
+        await acknowledge(home, racing)
+        proxy.hold.set()
+        await lookup
+        check(not unknown_issues(home) and not proxy.received and home.issues() == [("request_not_sent", "install 1.0")]
+              and {line.split()[1] for line in proxy.looked} == {b"b" * 32},
+              "a report closed while it is looked up does not come back and nothing is sent")
+
+
+async def after_restart(home, target, before, stored):
     lab = home.lab
     lost = ("outcome_unknown", f"install {target}")
     entry = home.hass.config_entries.async_entries("opendot_ota")[0]
     check(entry.state.value == "setup_retry" and home.state().state == "unavailable",
           "Home Assistant restarts without a controller: the entity is there and unavailable")
+    await upgraded(home, stored)
     check(home.issues() == [lost], "the unknown result is still reported after the restart")
     await home.refused("request_not_sent", "rollback")
     await home.call("install", version="1.0")
@@ -1258,6 +1422,7 @@ async def after_restart(home, target, before):
     attributes = home.state().attributes
     check(attributes["in_progress"] and attributes["job_version"] == target, "it shows the job that is still open")
     home.reports("request_not_sent", ("request_not_sent", "install 1.0"))
+    await acknowledged_during_lookup(home)
     await home.refused("update_in_progress", "install", version=target)
     await lab.heal("one")
     await home.until(lambda: home.state().attributes["installed_version"] == target
@@ -1267,6 +1432,7 @@ async def after_restart(home, target, before):
     await home.call("rollback")
     check(len(await lab.attempts()) == before + 2, "a rollback after both restarts is one attempt")
     home.reports("ok")
+    kept(home, stored)
 
 
 async def rounds(home):
@@ -1749,8 +1915,9 @@ async def resumed(root, target, before, mode):
     lab = Aside(Lab(root))
     home = Home(lab)
     try:
+        stored = await stored_issues(lab)
         await home.start()
-        await after_restart(home, target, int(before))
+        await after_restart(home, target, int(before), stored)
         if mode == "all":
             await rounds(home)
         await home.stop()
