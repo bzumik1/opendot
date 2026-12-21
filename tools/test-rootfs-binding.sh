@@ -97,6 +97,28 @@ S
 case "$1" in
 if=/dev/ubiblock*) ;;
 *)
+	case "$1" in
+	if=*/opendot/api.key)
+		echo "key-read $*" >> /events
+		case "$*" in
+		*skip=*)
+			[ ! -e /nand/key_probe_fails ] || {
+				echo "key-fault probe" >> /events
+				exit 1
+			}
+			;;
+		*)
+			for fault in read write; do
+				[ ! -e /nand/key_${fault}_fails ] || {
+					echo "key-fault $fault" >> /events
+					head -c 10 "${1#if=}" > "${2#of=}"
+					exit 1
+				}
+			done
+			;;
+		esac
+		;;
+	esac
 	case "$*" in
 	*ha-ca.pem.new*)
 		echo "copy $*" >> /events
@@ -118,6 +140,54 @@ if [ -e /nand/late_error ]; then
 fi
 exec /bin/busybox dd "$@"
 S
+	stub cat <<'S'
+#!/bin/sh
+case "$*" in
+*/opendot/api.key*)
+	echo "key-read cat $*" >> /events
+	for fault in read write; do
+		[ ! -e /nand/key_${fault}_fails ] || {
+			echo "key-fault $fault" >> /events
+			head -c 10 "$1"
+			exit 1
+		}
+	done
+	;;
+esac
+exec /bin/busybox cat "$@"
+S
+	stub chmod <<'S'
+#!/bin/sh
+case "$*" in
+*/api.key.new)
+	[ ! -e /nand/key_chmod_fails ] || {
+		echo "key-fault chmod $*" >> /events
+		exit 1
+	}
+	;;
+esac
+exec /bin/busybox chmod "$@"
+S
+	stub rm <<'S'
+#!/bin/sh
+[ -e /nand/key_cleanup_fails ] || exec /bin/busybox rm "$@"
+status=0
+for arg; do
+	shift
+	case "$arg" in
+	*/api.key.new)
+		[ ! -s "$arg" ] || {
+			echo "key-fault rm $arg" >> /events
+			status=1
+			continue
+		}
+		;;
+	esac
+	set -- "$@" "$arg"
+done
+/bin/busybox rm "$@" || status=1
+exit $status
+S
 	stub find <<'S'
 #!/bin/sh
 [ ! -e /nand/find_fails ] || exit 1
@@ -127,6 +197,13 @@ S
 	stub mv <<'S'
 #!/bin/sh
 case "$*" in
+*api.key.new*)
+	echo "key-rename $*" >> /events
+	[ ! -e /nand/key_rename_fails ] || {
+		echo "key-fault rename" >> /events
+		exit 1
+	}
+	;;
 *ha-ca.pem.new*)
 	echo "rename $*" >> /events
 	[ ! -e /nand/ca_rename_fails ] || exit 1
@@ -391,7 +468,8 @@ run_tree() {
 	cat "$run/boot-id" > "$T/proc/sys/kernel/random/boot_id"
 }
 
-API_MARK=opendot-synthetic-fixture-not-a-secret
+API_MARK=zq7k9x-vf3-synthetic-api-key-not-a-secret
+API_PREFIX=$(printf %s "$API_MARK" | head -c 10)
 
 api_key_case() {
 	case_tree "$1" 1
@@ -408,15 +486,13 @@ api_key_imported() {
 	orig=$T/mnt/data/opendot/api.key
 	[ -f "$orig" ] && [ ! -L "$orig" ] && cmp -s "$orig" "$T/nand/api.fixture"
 	verdict $? "the original API key in userdata is unchanged, $1"
-	! grep -qF "$API_MARK" "$T/log" "$T/events" "$T/out"
-	verdict $? "no API key contents reach the log, the events or the output, $1"
+	key_leak_free "$1"
 }
 
 api_key_skipped() {
 	[ ! -e "$T/newroot/etc/opendot/api.key" ] && [ ! -L "$T/newroot/etc/opendot/api.key" ]
 	verdict $? "no API key is imported: $1"
-	! grep -qF "$API_MARK" "$T/log" "$T/events" "$T/out"
-	verdict $? "no API key contents reach the log, the events or the output: $1"
+	key_quiet "$1"
 }
 
 api_key_tests() {
@@ -441,6 +517,300 @@ api_key_tests() {
 	api_key_skipped "folder is a link"
 	api_key_case b "an API key folder that is a dangling link" "ln -s nowhere /mnt/data/opendot"
 	api_key_skipped "folder is a dangling link"
+	api_key_limit_tests
+}
+
+MAX_KEY_FILE=256
+image_key='echo "mkdir -p /newroot/etc/opendot; echo old > /newroot/etc/opendot/api.key" > $T/nand/at_overlay'
+
+key_fixture() {
+	{
+		printf '%s\n\000\377' "$API_MARK"
+		head -c 1100000 /dev/zero | tr '\0' k
+	} | head -c "$1" > "$T/nand/api.fixture"
+}
+
+key_case() {
+	case_tree "$1" 1
+	key_fixture "$3"
+	D=$T/mnt/data/opendot
+	mkdir -p "$D"
+	cat "$T/nand/api.fixture" > "$D/api.key"
+	chmod "${5:-600}" "$D/api.key"
+	eval "$4"
+	[ "$1" = a ] && vol=4 || vol=5
+	boots "$2" "$vol"
+}
+
+key_with_ca() {
+	ca_fixture "$1"
+	cat "$T/nand/ca.fixture" > "$D/ha-ca.pem"
+	chmod 0755 "$D"
+	chmod 0644 "$D/ha-ca.pem"
+}
+
+key_no_temp() {
+	left=$(find "$T/newroot/etc/opendot" -maxdepth 1 -name 'api.key.*' 2> /dev/null | grep -c .)
+	[ "$left" = 0 ]
+	verdict $? "no API key temporary file is left, $1"
+}
+
+key_leak_free() {
+	[ "$(wc -c < "$T/nand/api.fixture")" -ge "${#API_PREFIX}" ] || return 0
+	! grep -qF "$API_PREFIX" "$T/log" "$T/events" "$T/out"
+	verdict $? "no API key contents reach the log, the events or the output, $1"
+}
+
+key_quiet() {
+	key_no_temp "$1"
+	key_leak_free "$1"
+}
+
+key_original() {
+	[ -f "$D/api.key" ] && [ ! -L "$D/api.key" ] && cmp -s "$D/api.key" "$T/nand/api.fixture"
+	verdict $? "the original API key in userdata is unchanged, $1"
+}
+
+key_bounded() {
+	awk -v limit=$((MAX_KEY_FILE + 1)) '
+		/^key-read / {
+			reads++
+			bs = 512
+			count = -1
+			for (i = 2; i <= NF; i++) {
+				if ($i ~ /^bs=[0-9]+$/) bs = substr($i, 4)
+				if ($i ~ /^count=[0-9]+$/) count = substr($i, 7)
+			}
+			if (count < 0) bad = 1
+			total += bs * count
+		}
+		END { exit !(reads > 0 && !bad && total <= limit) }
+	' "$T/events"
+	verdict $? "at most $((MAX_KEY_FILE + 1)) bytes of the API key file are read, $1"
+}
+
+key_unread() {
+	! grep -q '^key-read ' "$T/events"
+	verdict $? "nothing of the API key input is read: $1"
+}
+
+key_absent() {
+	[ ! -e "$T/newroot/etc/opendot/api.key" ] && [ ! -L "$T/newroot/etc/opendot/api.key" ]
+	verdict $? "no API key is imported: $1"
+}
+
+key_logged_refusal() {
+	grep -q "not copying /mnt/data/opendot/api.key" "$T/log"
+	verdict $? "the API key refusal is logged by path only: $1"
+}
+
+key_imported() {
+	got=$T/newroot/etc/opendot/api.key
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$T/nand/api.fixture" && [ "$(stat -c %a "$got")" = 600 ]
+	verdict $? "the API key is imported byte for byte with mode 600, $1"
+	grep -q "copied /mnt/data/opendot/api.key" "$T/log"
+	verdict $? "the API key copy is logged by path only, $1"
+	key_original "$1"
+	key_bounded "$1"
+	key_quiet "$1"
+}
+
+key_refused() {
+	key_absent "$1"
+	key_logged_refusal "$1"
+	key_quiet "$1"
+}
+
+key_image_kept() {
+	[ -f "$T/newroot/etc/opendot/api.key" ] && [ ! -L "$T/newroot/etc/opendot/api.key" ] &&
+		[ "$(cat "$T/newroot/etc/opendot/api.key")" = old ]
+	verdict $? "the API key of the image is kept: $1"
+}
+
+key_kept() {
+	key_image_kept "$1"
+	key_logged_refusal "$1"
+	key_quiet "$1"
+}
+
+key_unchanged() {
+	if [ "$1" = old ]; then
+		key_image_kept "$2"
+	else
+		key_absent "$2"
+	fi
+}
+
+key_prefix_unique() {
+	[ "${#API_PREFIX}" = 10 ] && ! printf '%s\n' "$CA_MARK" | grep -qF "$API_PREFIX" && ! grep -qF "$API_PREFIX" "$INIT"
+	result $? "the first 10 bytes of the API key fixture are found in no other fixture and not in stage 1"
+}
+
+key_fault_hit() {
+	hit=0
+	for name in $1; do
+		grep -q "^key-fault $name" "$T/events" || hit=1
+	done
+	[ "$hit" = 0 ] && [ "$(tail -n 1 "$T/events")" = "switch_root /newroot /sbin/init" ]
+	verdict $? "the injected fault was hit and stage 1 went on to switch_root, $2"
+}
+
+key_prefix_left() {
+	left=$T/newroot/etc/opendot/api.key.new
+	[ "$(find "$T/newroot/etc/opendot" -maxdepth 1 -name 'api.key.*' | sed 's|.*/||')" = api.key.new ] &&
+		[ -f "$left" ] && [ ! -L "$left" ] && [ "$(stat -c %a "$left")" = 600 ] &&
+		head -c "${#API_PREFIX}" "$T/nand/api.fixture" | cmp -s - "$left"
+	verdict $? "only the private regular file api.key.new holding exactly the failed prefix is left, no probe, $1"
+}
+
+key_fault() {
+	label=$1
+	hits=$2
+	leftover=$3
+	shift 3
+	for slot in a b; do
+		[ "$slot" = a ] && mode=644 || mode=600
+		for dest in none old; do
+			setup=:
+			[ "$dest" != old ] || setup=$image_key
+			for flag; do
+				setup="$setup; : > \$T/nand/$flag"
+			done
+			where="slot $slot, source mode $mode, $dest destination"
+			key_case "$slot" "an API key and $label, $where" 200 "$setup" "$mode"
+			key_fault_hit "$hits" "$label, $where"
+			key_unchanged "$dest" "$label, $where"
+			key_logged_refusal "$label, $where"
+			key_original "$label, $where"
+			key_bounded "$label, $where"
+			key_leak_free "$label, $where"
+			$leftover "$label, $where"
+		done
+	done
+}
+
+key_fault_tests() {
+	key_fault "a read that fails after a few bytes" read key_no_temp key_read_fails
+	key_fault "a probe read that fails" probe key_no_temp key_probe_fails
+	key_fault "a rename that fails" rename key_no_temp key_rename_fails
+	key_fault "a write that fails after a few bytes with no space left" write key_no_temp key_write_fails
+	key_fault "a permission change that fails" chmod key_no_temp key_chmod_fails
+	key_fault "a read that fails after a few bytes and a cleanup that fails" "read rm" key_prefix_left key_read_fails key_cleanup_fails
+}
+
+api_key_limit_tests() {
+	key_prefix_unique
+	for slot in a b; do
+		for mode in 644 600; do
+			where="slot $slot, source mode $mode"
+			for size in 1 255 256; do
+				key_case "$slot" "an API key of $size bytes, $where" "$size" ':' "$mode"
+				key_imported "$size bytes, $where"
+			done
+			for size in 257 1048576; do
+				key_case "$slot" "an API key of $size bytes, $where" "$size" ':' "$mode"
+				key_refused "$size bytes, $where"
+				key_original "$size bytes, $where"
+				key_bounded "$size bytes, $where"
+			done
+			key_case "$slot" "an empty API key, $where" 0 ':' "$mode"
+			key_refused "empty file, $where"
+			key_original "empty file, $where"
+		done
+	done
+
+	key_case b "no API key file" 100 'rm "$D/api.key"'
+	key_absent "no file"
+	key_no_temp "no file"
+	key_unread "no file"
+	key_case b "no API key folder" 100 'rm -r "$D"'
+	key_absent "no folder"
+	key_no_temp "no folder"
+	key_unread "no folder"
+	key_case b "an API key that is a link" 100 'mv "$D/api.key" "$D/real.key"; ln -s real.key "$D/api.key"'
+	key_refused "file is a link"
+	key_unread "file is a link"
+	key_case b "an API key that is a dangling link" 100 'rm "$D/api.key"; ln -s nowhere "$D/api.key"'
+	key_refused "file is a dangling link"
+	key_unread "file is a dangling link"
+	key_case b "an API key that is a link to a device" 100 'rm "$D/api.key"; ln -s /dev/zero "$D/api.key"'
+	key_refused "file is a link to /dev/zero"
+	key_unread "file is a link to /dev/zero"
+	key_case b "an API key that is a folder" 100 'rm "$D/api.key"; mkdir "$D/api.key"; echo keep > "$D/api.key/inner"'
+	key_refused "file is a folder"
+	key_unread "file is a folder"
+	ca_dir_kept "$D/api.key" "the folder in userdata"
+	key_case b "an API key that is a named pipe" 100 'rm "$D/api.key"; mkfifo "$D/api.key"'
+	key_refused "file is a named pipe"
+	key_unread "file is a named pipe"
+	key_case b "an API key folder that is a link" 100 'mv "$D" "$T/mnt/data/elsewhere"; ln -s elsewhere "$D"'
+	key_absent "folder is a link"
+	key_no_temp "folder is a link"
+	key_unread "folder is a link"
+	key_case b "an API key folder that is a dangling link" 100 'rm -r "$D"; ln -s nowhere "$D"'
+	key_absent "folder is a dangling link"
+	key_no_temp "folder is a dangling link"
+	key_unread "folder is a dangling link"
+
+	key_fault_tests
+
+	key_case b "an API key that replaces one the image ships" 200 "$image_key"
+	key_imported "over a file in the image"
+	key_case b "an oversized API key and one the image ships" 257 "$image_key"
+	key_kept "oversized"
+	key_case b "an empty API key and one the image ships" 0 "$image_key"
+	key_kept "empty"
+	key_case b "an API key link and one the image ships" 100 "$image_key"'; rm "$D/api.key"; ln -s nowhere "$D/api.key"'
+	key_kept "link"
+	key_case b "no API key and one the image ships" 100 "$image_key"'; rm "$D/api.key"'
+	expect_test "the API key of the image is kept when userdata has none" "$(cat "$T/newroot/etc/opendot/api.key")" = old
+
+	key_case b "an image that ships the API key as a link to a file" 200 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/api.key" > $T/nand/at_overlay'
+	key_imported "over a link to a file in the image"
+	expect_test "the file the API key link points to is not written" "$(cat "$T/newroot/target")" = keep
+	key_case b "an image that ships the API key as a dangling link" 200 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/api.key" > $T/nand/at_overlay'
+	key_imported "over a dangling link in the image"
+	expect_test "the target of the dangling link is not created" -z "$(find "$T/newroot/nowhere" -maxdepth 0 2> /dev/null)"
+	for name in new probe; do
+		key_case b "an image that ships the API key $name name as a link to a file" 200 'echo "mkdir -p /newroot/etc/opendot; echo keep > /newroot/target; ln -s /newroot/target /newroot/etc/opendot/api.key.'$name'" > $T/nand/at_overlay'
+		key_imported "over a $name link to a file in the image"
+		expect_test "the file the $name link points to is not written" "$(cat "$T/newroot/target")" = keep
+		key_case b "an image that ships the API key $name name as a dangling link" 200 'echo "mkdir -p /newroot/etc/opendot; ln -s /newroot/nowhere /newroot/etc/opendot/api.key.'$name'" > $T/nand/at_overlay'
+		key_imported "over a $name dangling link in the image"
+		expect_test "the target of the $name dangling link is not created" -z "$(find "$T/newroot/nowhere" -maxdepth 0 2> /dev/null)"
+		key_case b "an image that ships a folder named like the API key $name file" 200 'echo "mkdir -p /newroot/etc/opendot/api.key.'$name'; echo keep > /newroot/etc/opendot/api.key.'$name'/inner" > $T/nand/at_overlay'
+		key_absent "a folder where the $name file goes"
+		key_logged_refusal "a folder where the $name file goes"
+		ca_dir_kept "$T/newroot/etc/opendot/api.key.$name" "the folder named like the API key $name file"
+	done
+	key_case b "an image that ships a folder where the API key goes" 200 'echo "mkdir -p /newroot/etc/opendot/api.key; echo keep > /newroot/etc/opendot/api.key/inner" > $T/nand/at_overlay'
+	key_logged_refusal "over a folder in the image"
+	key_no_temp "over a folder in the image"
+	ca_dir_kept "$T/newroot/etc/opendot/api.key" "the folder where the API key goes"
+	key_case b "an image that ships a link to a folder where the API key goes" 200 'echo "mkdir -p /newroot/etc/opendot /newroot/realdir; echo keep > /newroot/realdir/inner; ln -s /newroot/realdir /newroot/etc/opendot/api.key" > $T/nand/at_overlay'
+	key_logged_refusal "over a link to a folder in the image"
+	key_no_temp "over a link to a folder in the image"
+	ca_dir_kept "$T/newroot/realdir" "the folder the API key link points to"
+	expect_test "the link to a folder is not replaced" -L "$T/newroot/etc/opendot/api.key"
+
+	key_case b "an oversized API key and a CA bundle" 257 'key_with_ca 1500'
+	key_refused "oversized key, CA bundle present"
+	ca_imported "an oversized API key"
+	key_case b "an API key and an oversized CA bundle" 256 'key_with_ca $((CA_LIMIT + 1))'
+	key_imported "oversized CA bundle"
+	ca_skipped "an API key is imported"
+	key_case b "an API key whose read fails and a CA bundle" 200 ': > $T/nand/key_read_fails; key_with_ca 1500'
+	key_refused "the key read fails, CA bundle present"
+	ca_imported "the API key read fails"
+	key_case b "an API key whose rename fails and a CA bundle" 200 ': > $T/nand/key_rename_fails; key_with_ca 1500'
+	key_refused "the key rename fails, CA bundle present"
+	ca_imported "the API key rename fails"
+	key_case b "an API key and a CA bundle whose copy fails" 200 ': > $T/nand/ca_copy_fails; key_with_ca 1500'
+	key_imported "the CA copy fails"
+	ca_quiet "the CA copy fails"
+	key_case b "an API key and a CA bundle whose rename fails" 200 ': > $T/nand/ca_rename_fails; key_with_ca 1500'
+	key_imported "the CA rename fails"
+	ca_quiet "the CA rename fails"
 }
 
 CA_MARK=opendot-synthetic-ca-fixture-not-a-secret
