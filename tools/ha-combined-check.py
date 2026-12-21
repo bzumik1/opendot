@@ -241,7 +241,7 @@ async def stop_in_run(session):
     session.ended(label, await ending, mark)
     check(agent.capture.size == size and len(media.requests) == requests and not session.playing, f"{label}: no announcement plays or is fetched")
     check(len(assist.frames) == count, f"{label}: no audio after the abort")
-    check(any("panel: ring released" in line for line in LOG[mark:]), f"{label}: the ring is released")
+    check(panels.ends_released(mark, CHIP), f"{label}: the ring is released")
     await session.close()
 
 

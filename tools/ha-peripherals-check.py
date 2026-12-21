@@ -24,6 +24,9 @@ from aioesphomeapi import (
 spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__file__).with_name("ha-voice-check.py"))
 voice = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(voice)
+release_spec = importlib.util.spec_from_file_location("ring_release", pathlib.Path(__file__).with_name("ring_release.py"))
+ring_release = importlib.util.module_from_spec(release_spec)
+release_spec.loader.exec_module(ring_release)
 api = voice.api
 check_run = voice.check_run
 check = check_run.check
@@ -84,6 +87,11 @@ class Agent(voice.Agent):
             while not any(text in line for line in LOG[since:]):
                 await asyncio.sleep(0.005)
 
+    async def logged_release(self, since, chip):
+        async with asyncio.timeout(15):
+            while not ends_released(since, chip):
+                await asyncio.sleep(0.005)
+
     async def panel(self, *commands):
         since = len(LOG)
         self.send("\n".join(f"panel {command}" for command in (*commands, "status")))
@@ -117,6 +125,14 @@ class Agent(voice.Agent):
 
 def rings(since):
     return [line.strip() for line in LOG[since:] if line.startswith("panel: ring ")]
+
+
+def ring_mentions(since, chip):
+    return ring_release.mentions(LOG, since, chip)
+
+
+def ends_released(since, chip):
+    return ring_release.ends_released(LOG, since, chip)
 
 
 def shows(scene, color):
@@ -209,14 +225,14 @@ async def runs(agent, assist, chip):
     await finish(agent, assist)
 
 
-async def closed(agent, assist, before, after, mute):
+async def closed(agent, assist, chip, before, after, mute):
     say(f"-- {', '.join(before)} during a stream")
     await begin(agent, assist)
     await agent.panel("tap volume-up")
     since = len(LOG)
     status = await agent.panel(*before)
     check(status.mute == mute and not status.lit, f"mute {mute}, the ring is released")
-    check(len(rings(since)) == 1 and "ring released" in rings(since)[0], "the release is the only thing the ring was told")
+    check(ring_mentions(since, chip) == ["release"], "the release is the only thing the ring was told")
     await asyncio.wait_for(assist.ended.wait(), 10)
     check(assist.stops == [True], "the run is aborted")
     await silent(agent, assist, before[0])
@@ -241,25 +257,26 @@ async def closed(agent, assist, before, after, mute):
     check(status.phase == "idle" and len(assist.frames) == count and not rings(since), "open again: no audio, no light, no run by itself")
 
 
-async def pulse(agent, assist):
+async def pulse(agent, assist, chip):
     say("-- a short mute during a stream")
     await begin(agent, assist)
     since = len(LOG)
     await agent.panel("switch 1", "switch 0")
     await asyncio.wait_for(assist.ended.wait(), 10)
-    check(assist.stops == [True] and "ring released" in rings(since)[0], "it aborts the run and releases the ring")
+    mentioned = ring_mentions(since, chip)
+    check(assist.stops == [True] and mentioned[:1] == mentioned[-1:] == ["release"], "it aborts the run and releases the ring")
     await silent(agent, assist, "short mute")
     await finish(agent, assist)
 
 
-async def write_errors(agent, assist):
+async def write_errors(agent, assist, chip):
     say("-- writes that fail while the switch mutes")
     await begin(agent, assist)
     since = len(LOG)
     await agent.panel("fail 5 4", "switch 1")
     await agent.until(lambda status: not status.lit)
     lines = rings(since)
-    check("not released" in lines[0] and "ring released" in lines[-1], f"the release is repeated until it works ({len(lines) - 1} times)")
+    check("not released" in lines[0] and ends_released(since, chip), f"the release is repeated until it works ({len(lines) - 1} times)")
     check(not any(LIT.match(line) for line in lines), "nothing is lit meanwhile")
     await finish(agent, assist)
     check((await agent.panel()).faulty, "the failed release is a fault; the working one while muted does not clear it")
@@ -683,14 +700,15 @@ async def late_response(agent, assist):
         await agent.panel("switch 0", "report")
 
 
-async def disconnection(agent, assist, port, key):
+async def disconnection(agent, assist, chip, port, key):
     say("-- the client disconnects")
     for force in (True, False):
         await begin(agent, assist)
         since = len(LOG)
         await assist.client.disconnect(force=force)
         status = await agent.until(lambda status: status.phase == "idle")
-        check(not status.lit and "ring released" in rings(since)[-1], f"disconnected mid-stream, force={force}: the ring is released")
+        await agent.logged_release(since, chip)
+        check(not status.lit and ends_released(since, chip), f"disconnected mid-stream, force={force}: the ring is released")
         since = len(LOG)
         assist = voice.Assist(await voice.connect(port, key))
         await assist.client.device_info()
@@ -749,14 +767,14 @@ async def chain(binary, port, key, key_file, chip, source):
         await agent.open_gate()
         check(not rings(started), "the ring is untouched until something is to be shown")
         await runs(agent, assist, chip)
-        await closed(agent, assist, ["switch 1"], ["switch 0"], "on")
-        await closed(agent, assist, ["drop"], ["report"], "unknown")
-        await closed(agent, assist, ["unplug"], ["plug"], "unknown")
-        await pulse(agent, assist)
-        await write_errors(agent, assist)
+        await closed(agent, assist, chip, ["switch 1"], ["switch 0"], "on")
+        await closed(agent, assist, chip, ["drop"], ["report"], "unknown")
+        await closed(agent, assist, chip, ["unplug"], ["plug"], "unknown")
+        await pulse(agent, assist, chip)
+        await write_errors(agent, assist, chip)
         await output(agent, assist, port, key)
         await late_response(agent, assist)
-        assist = await disconnection(agent, assist, port, key)
+        assist = await disconnection(agent, assist, chip, port, key)
         mute_wins(agent.since)
 
         say("-- the agent is killed during a run and starts again")
@@ -787,10 +805,10 @@ async def chain(binary, port, key, key_file, chip, source):
         since = len(LOG)
         agent.close_console()
         await agent.logged("console closed", since)
-        await agent.logged("panel: ring released", since)
+        await agent.logged_release(since, chip)
         await asyncio.wait_for(assist.ended.wait(), 10)
         await silent(agent, assist, "closed console")
-        check(not any(LIT.match(line) for line in rings(since)), "and nothing lights the ring again")
+        check(ends_released(since, chip) and not any(LIT.match(line) for line in rings(since)), "and nothing lights the ring again")
         mute_wins(agent.since)
         await assist.client.disconnect()
     finally:

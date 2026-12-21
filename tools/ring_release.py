@@ -76,6 +76,12 @@ class Ring:
     def unlit(self, lines, since, until=None):
         return self.state(lines, since, until) != "lit"
 
+    def mentions(self, lines, since, until=None):
+        return [kind for _, kind in self.kinds(lines, since, until)]
+
+    def ends_released(self, lines, since, until=None):
+        return self.mentions(lines, since, until)[-1:] == ["release"]
+
     def scenes(self, lines, since, until=None):
         return [i for i, kind in self.kinds(lines, since, until) if kind == "scene"]
 
@@ -114,6 +120,14 @@ def is_release(line, chip):
 
 def unlit(lines, since, chip):
     return Ring(chip).unlit(lines, since)
+
+
+def mentions(lines, since, chip):
+    return Ring(chip).mentions(lines, since)
+
+
+def ends_released(lines, since, chip):
+    return Ring(chip).ends_released(lines, since)
 
 
 def verdict(lines, since, ready, chip):

@@ -10,6 +10,7 @@ on:
       - "tools/test-ring-owner.py"
       - "tools/frame_pace.py"
       - "tools/check_run*.py"
+      - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "wake-word/**"
       - "Cargo.*"
@@ -44,6 +45,8 @@ jobs:
           python -I tools/test-ring-owner.py target/debug/opendot-agent
           pip install aioesphomeapi==46.35.1
       - name: The end of the Python checks
-        run: python -I tools/check_run_test.py
+        run: |
+          python -I tools/check_run_test.py
+          python -I tools/ring_release_test.py
       - name: Buttons, switch, output volume and mute, ring and its faults of both chips against aioesphomeapi
         run: python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent

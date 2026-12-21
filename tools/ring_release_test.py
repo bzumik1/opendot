@@ -794,6 +794,122 @@ class Recovery(unittest.TestCase):
             self.assertFalse(recovered(model, [*head, exact, VERIFIED], anchor), (chip, take))
 
 
+class Ending(unittest.TestCase):
+    def mentions(self, lines, since=0, chip="lp5036", *commands, until=None):
+        return ring(chip, *commands).mentions(newlines(lines), since, until)
+
+    def ends(self, lines, since=0, chip="lp5036", *commands, until=None):
+        return ring(chip, *commands).ends_released(newlines(lines), since, until)
+
+    def later(self, chip):
+        other = next(name for name in CHIPS if name != chip)
+        return (
+            *MALFORMED,
+            *FAILURES,
+            *(f"{pad}{line}" for pad in (" ", "  ", "\t") for line in (release(chip), scene("ready"))),
+            scene("ready"),
+            release(chip, 0),
+            release(chip, 24, "12 modules 128 x [0 0 0]"),
+            release(chip) + " ",
+            release(chip) + " x",
+            "x" + release(chip),
+            release(chip).upper(),
+            release(other),
+        )
+
+    def test_the_exact_release_as_the_last_mention_ends_released(self):
+        for chip in CHIPS:
+            self.assertTrue(self.ends([release(chip)], 0, chip), chip)
+            self.assertTrue(self.ends([READY, release(chip)], 0, chip), chip)
+            self.assertTrue(self.ends(["voice: run 25 starting", scene("ready"), FAILURES[0], release(chip), "voice: run 25 idle"], 0, chip), chip)
+            self.assertEqual(self.mentions([READY, release(chip)], 0, chip), ["scene", "release"])
+
+    def test_no_mention_does_not_end_released(self):
+        for lines in ([], ["voice: run 25 starting", "panel: signalling verified, a new request may start a run"]):
+            self.assertEqual(self.mentions(lines), [])
+            self.assertFalse(self.ends(lines))
+
+    def test_any_mention_after_the_release_ends_it_even_indented_or_malformed(self):
+        for chip in CHIPS:
+            for line in self.later(chip):
+                with self.subTest(chip=chip, line=line):
+                    found = self.mentions([release(chip), line], 0, chip)
+                    self.assertEqual(found[0], "release")
+                    self.assertNotEqual(found[-1], "release")
+                    self.assertFalse(self.ends([release(chip), line], 0, chip))
+                    self.assertFalse(self.ends([release(chip), line, "voice: run 26 idle"], 0, chip))
+
+    def test_the_release_after_any_other_mention_ends_released(self):
+        for chip in CHIPS:
+            for line in self.later(chip):
+                with self.subTest(chip=chip, line=line):
+                    self.assertTrue(self.ends([line, release(chip)], 0, chip))
+
+    def test_the_release_of_the_other_chip_is_no_release(self):
+        for chip in CHIPS:
+            other = next(name for name in CHIPS if name != chip)
+            self.assertEqual(self.mentions([release(other)], 0, chip), ["unsafe"])
+            self.assertFalse(self.ends([release(other)], 0, chip))
+
+    def test_the_release_must_be_the_baseline_of_the_taken_modules(self):
+        take = ("panel take 5", "panel give 5")
+        taken = release("lp5036", state=TAKEN_FIVE["lp5036"])
+        self.assertFalse(self.ends([release("lp5036")], 0, "lp5036", *take))
+        self.assertTrue(self.ends([taken], 0, "lp5036", *take))
+        self.assertFalse(self.ends([taken], 0, "lp5036"))
+        self.assertTrue(self.ends([release("is31fl3246")], 0, "is31fl3246", *take))
+
+    def test_the_end_of_the_line_may_be_a_carriage_return_and_a_newline(self):
+        for chip in CHIPS:
+            self.assertTrue(ring(chip).ends_released([release(chip) + "\r\n"], 0), chip)
+            self.assertTrue(ring(chip).ends_released([release(chip)], 0), chip)
+
+    def test_the_lines_before_the_mark_are_not_looked_at(self):
+        lines = [scene("ready"), release("lp5036"), "voice: run 25 idle", scene("ready")]
+        self.assertEqual(self.mentions(lines, 1), ["release", "scene"])
+        self.assertFalse(self.ends(lines, 1))
+        self.assertTrue(self.ends(lines[:2], 1))
+        self.assertEqual(self.mentions(lines[:2], 2), [])
+        self.assertFalse(self.ends(lines[:2], 2))
+
+    def test_the_window_ends_at_the_limit(self):
+        lines = [release("lp5036"), scene("ready")]
+        self.assertTrue(self.ends(lines, 0, "lp5036", until=1))
+        self.assertFalse(self.ends(lines, 0, "lp5036", until=2))
+        self.assertEqual(self.mentions(lines, 0, "lp5036", until=1), ["release"])
+
+    def test_the_first_and_the_last_mention_are_told_apart(self):
+        for chip in CHIPS:
+            found = self.mentions([release(chip), release(chip)], 0, chip)
+            self.assertEqual((found[:1], found[-1:]), (["release"], ["release"]))
+            found = self.mentions([scene("ready"), release(chip)], 0, chip)
+            self.assertEqual((found[:1], found[-1:]), (["scene"], ["release"]))
+            found = self.mentions([release(chip), scene("ready")], 0, chip)
+            self.assertEqual((found[:1], found[-1:]), (["release"], ["scene"]))
+
+    def test_one_release_is_the_only_mention_only_if_nothing_else_was_said(self):
+        for chip in CHIPS:
+            self.assertEqual(self.mentions([release(chip)], 0, chip), ["release"])
+            self.assertNotEqual(self.mentions([release(chip), release(chip)], 0, chip), ["release"])
+            for line in self.later(chip):
+                self.assertNotEqual(self.mentions([line, release(chip)], 0, chip), ["release"], line)
+                self.assertNotEqual(self.mentions([release(chip), line], 0, chip), ["release"], line)
+
+    def test_the_module_functions_follow_the_model(self):
+        for chip in CHIPS:
+            for lines in ([release(chip)], [release(chip), scene("ready")], [scene("ready"), release(chip)], []):
+                self.assertEqual(ring_release.mentions(newlines(lines), 0, chip), self.mentions(lines, 0, chip))
+                self.assertEqual(ring_release.ends_released(newlines(lines), 0, chip), self.ends(lines, 0, chip))
+
+    def test_an_unknown_chip_is_refused_and_no_panel_has_no_release(self):
+        with self.assertRaises(KeyError):
+            ring_release.ends_released([release("lp5036")], 0, "other")
+        with self.assertRaises(KeyError):
+            ring_release.mentions([release("lp5036")], 0, "other")
+        self.assertFalse(ring_release.ends_released(newlines([release("lp5036")]), 0, None))
+        self.assertEqual(ring_release.mentions(newlines([release("lp5036")]), 0, None), ["unsafe"])
+
+
 class Product(unittest.TestCase):
     def test_every_combination_of_modules_is_a_unique_exact_release(self):
         for taken in itertools.chain.from_iterable(itertools.combinations(range(12), n) for n in (0, 1, 2, 12)):
