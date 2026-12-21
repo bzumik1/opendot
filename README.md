@@ -8,10 +8,12 @@ agent and recoverable system updates.
 
 ## Current status
 
-**No supported installation is available.** Start with [project status and recovery limits](docs/recovery-limits.md).
+**No supported installation is available.**
+Start with [project status and recovery limits](docs/recovery-limits.md) and the
+[release evidence checklist](docs/release-readiness.md).
 The bench unit booted both development slots during earlier USB tests.
-USB is now disconnected. The bench and `echo1` both lack cable recovery.
-The signed chain and a return to TECHO5 on `echo1` remain unproven.
+USB is now disconnected and the bench has no USB recovery path. The owner no longer has `echo1`.
+The signed chain on hardware and a return to TECHO5 remain unproven.
 
 ## Agent and image service
 
@@ -26,8 +28,11 @@ there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
 listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)). In the image,
 `S60opendot-agent` keeps it running: on loopback without a key, and on the LAN
 with Noise and mDNS discovery once a per-device key has been provisioned into
-`userdata`. Wi-Fi setup from Home Assistant over Bluetooth (Improv) is only a
-design so far ([docs/improv-ble.md](docs/improv-ble.md)).
+`userdata`. Wi-Fi setup from Home Assistant over Bluetooth (Improv) exists only
+as an optional lab service that the default image omits. In one run of its
+virtual-controller (VHCI) test, the final notification was missing although both
+sends had succeeded, and the cause is undetermined
+([docs/improv-ble.md](docs/improv-ble.md)).
 
 `opendot-agent check` tests the running image service over encrypted loopback.
 It requires the device key and the expected device identity. A successful
@@ -49,13 +54,23 @@ on all IPv4 interfaces on port 6053. Tests with containerized Home Assistant
 Core and the [virtual player](docs/player-loop.md) do not establish live
 microphone or speaker operation on an Echo.
 
-The [Buildroot image](docs/buildroot.md) uses read-only flash partitions.
+A separate opt-in UL9 build (`OPENDOT_UL9_RING=1`) packages `opendot-agent-ul9`
+with no autostart, wake model or keys. Its microphone input refuses to start
+without verified mute evidence, and ring writes need an approved LED current
+limit that does not exist yet ([docs/voice-input.md](docs/voice-input.md#dedicated-ul9-agent)).
+
+The default [Buildroot image](docs/buildroot.md) mounts flash read-only and has
+no updater. It also runs no weekly maintenance service. The `weekly-lab` agent
+feature is for a synthetic NAND guest, and the default builds omit it
+([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)).
 See the [integration record](docs/cannoli-integration-20261219.md) for the
 offline build and [optional HTTPS profile](docs/agent-image-https.md).
 
-`opendot-peripherals` reads the LED ring, buttons, light sensor and CPU
-temperature and simulates the ring states. It writes nothing to the hardware
-([docs/peripherals.md](docs/peripherals.md)).
+The default `opendot-peripherals` tool reads the LED ring, buttons, light sensor
+and CPU temperature and simulates the ring states. It writes nothing to the
+hardware. The optional `ring-write` library feature adds a sysfs ring writer.
+The UL9 ring build enables it and so do the ring tests. No LED current ceiling
+has been approved ([docs/peripherals.md](docs/peripherals.md)).
 
 ## Development
 
@@ -79,8 +94,11 @@ cargo build --locked --release --target aarch64-unknown-linux-musl
 ```
 
 Each binary is written to `target/<target>/release/opendot-agent`.
-CI runs both executables under QEMU. This exercises the CLI with Linux
-procfs, without emulating the Echo board or peripherals.
+CI runs `status` and `serve` from both executables under QEMU, with `serve`
+checked against `aioesphomeapi`. This exercises the CLI and API with Linux
+procfs, without emulating the Echo board or peripherals. The lab features
+are off by default, and `bootctl-ubi` and `tools/micprobe` are separate crates
+outside the workspace.
 
 ## Development evidence and open work
 
@@ -88,7 +106,7 @@ procfs, without emulating the Echo board or peripherals.
 - [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
 - [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
-- [Production checklist](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
+- [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 
 OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)
 for hardware and voice work, [echo64](https://github.com/b0bs0n/echo64)
