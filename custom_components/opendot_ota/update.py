@@ -19,6 +19,7 @@ from .coordinator import OtaConfigEntry, OtaCoordinator, device_info
 from .services import is_direct_operator
 
 PARALLEL_UPDATES = 0
+SUMMARY_LIMIT = 255
 
 ASSISTANTS = ("conversation", "cloud.alexa", "cloud.google_assistant")
 REFUSALS = {
@@ -122,6 +123,18 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             "fallback", "both-failing", "no-record"
         }
 
+    def _abandoned_summary(self, last: dict[str, Any]) -> str:
+        status = self._status
+        running = status["running"]
+        outcome = f"Last {last['op']} of {last['version']} was abandoned."
+        if status["job"] or running is None or not status["reachable"]:
+            return outcome
+        if not running["committed"]:
+            return f"{outcome} The last verified report did not confirm a committed build."
+        if running["version"] == last["version"]:
+            return f"{outcome} The last verified report showed this version committed."
+        return outcome
+
     @property
     @override
     def release_summary(self) -> str | None:
@@ -151,6 +164,8 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
                     f"The controller could not verify approval for {last['version']}. "
                     "Check the signed build list before retrying."
                 )
+            elif last["error"] == "abandoned":
+                parts.append(self._abandoned_summary(last))
             elif last["op"] == "install" and last["error"] == "transfer_unknown":
                 parts.append(
                     f"The controller could not confirm the transfer of {last['version']}. "
@@ -158,11 +173,13 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
                 )
             else:
                 parts.append(f"Last {last['op']} of {last['version']} failed: {last['error']}.")
+        offline = [] if status["reachable"] else ["The device does not answer."]
         if status["offer"] in status["blocked"]:
-            parts.append(f"{status['offer']} is blocked on all devices.")
-        if not status["reachable"]:
-            parts.append("The device does not answer.")
-        return " ".join(parts)[:255] or None
+            for blocked in (f"{status['offer']} is blocked on all devices.", "Offer blocked."):
+                if len(" ".join([*parts, blocked, *offline])) <= SUMMARY_LIMIT:
+                    parts.append(blocked)
+                    break
+        return " ".join([*parts, *offline])[:SUMMARY_LIMIT] or None
 
     @property
     @override

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import aiohttp
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -769,14 +770,115 @@ async def failures(home):
     await home.refused("busy", "rollback")
     await home.call("abandon")
     await waiting
+    await home.until(lambda: not home.state().attributes["reachable"], "the abandoned device is shown as silent")
+    summary = home.state().attributes["release_summary"]
+    check(home.state().attributes["last_error"] == "abandoned"
+          and summary.startswith("Simulated device. Last install of 1.1 was abandoned.")
+          and summary.endswith("The device does not answer.") and "failed" not in summary
+          and "last verified report" not in summary,
+          "a silent device is not described from its last statement")
     await lab.heal("one")
     await lab.start("one")
     await home.until(lambda: home.state().attributes["reachable"], "the abandoned device is back")
     home.runs("1.2")
+    summary = home.state().attributes["release_summary"]
+    check(summary.startswith("Simulated device. Last install of 1.1 was abandoned.")
+          and "does not answer" not in summary and "failed" not in summary
+          and "last verified report" not in summary and "fell back" not in summary and "manual recovery" not in summary,
+          "the old build runs again and the entity promises no rollback")
     await home.call("allow_retry", version="1.1")
 
 
+def last_report_summary():
+    from custom_components.opendot_ota.update import OtaUpdateEntity
+
+    simulated = "Simulated device. "
+    recovery = "This device needs manual recovery before another update. "
+    showed = "The last verified report showed this version committed."
+    unconfirmed = "The last verified report did not confirm a committed build."
+    silent = "The device does not answer."
+    unverified = "The controller could not verify approval for {}. Check the signed build list before retrying."
+    refusal = "statement_refused:Mismatch(Nonce)"
+    notes = ((None, "an accepted statement"), (refusal, "a refused statement"))
+    long = "v" + "1" * 63
+    other = "v" + "2" * 39
+    job = {"op": "install", "version": "1.3", "trial": False, "request": "0123456789abcdef" * 2}
+
+    def build(version, committed, reason="normal", undecided=False):
+        return {"version": version, "committed": committed, "reason": reason, "undecided": undecided,
+                "slot": "a", "fit_sha256": "0" * 64}
+
+    def described(running, op, version, error="abandoned", **fields):
+        status = {
+            "evidence": "simulated", "reachable": True, "running": running, "job": None, "note": None,
+            "reverted": False, "last": {"op": op, "version": version, "error": error},
+            "offer": None, "blocked": [], "previous": None, "versions": [],
+        } | fields
+        coordinator = SimpleNamespace(data={"one": status}, last_update_success=True)
+        return OtaUpdateEntity(coordinator, "one").release_summary
+
+    for op in ("install", "rollback"):
+        outcome = f"Last {op} of 1.1 was abandoned."
+        for note, heard in notes:
+            for label, running, fields, before, after in (
+                ("an uncommitted build of that version", build("1.1", False, "trial", True), {}, "", unconfirmed),
+                ("an uncommitted build of another version", build("1.0", False, "trial"), {}, "", unconfirmed),
+                ("an uncommitted fallback build", build("1.0", False, "fallback"), {}, recovery, unconfirmed),
+                ("a committed build of that version", build("1.1", True), {}, "", showed),
+                ("a committed build of another version", build("1.2", True), {}, "", None),
+                ("an unregistered committed build", build(None, True), {}, "", None),
+                ("no report of a build", None, {}, "", None),
+                ("a silent device with an uncommitted build", build("1.1", False, "trial", True),
+                 {"reachable": False}, "", silent),
+                ("a silent device with a committed build of that version", build("1.1", True),
+                 {"reachable": False}, "", silent),
+                ("a new job over an uncommitted build", build("1.1", False, "trial", True), {"job": job}, "", None),
+                ("a new job over a committed build of that version", build("1.1", True), {"job": job}, "", None),
+            ):
+                want = simulated + before + outcome + (f" {after}" if after else "")
+                got = described(running, op, "1.1", note=note, **fields)
+                check(got == want and len(got) <= 255, f"an abandoned {op} over {label} after {heard} is summarized exactly")
+
+        for note, heard in notes:
+            for label, running, after in (
+                ("an uncommitted build", build("1.1", False, "trial", True), unconfirmed),
+                ("a committed build", build("1.1", True), showed),
+            ):
+                want = f"{simulated}{outcome} {after} 1.1 is blocked on all devices."
+                got = described(running, op, "1.1", note=note, offer="1.1", blocked=["1.1"])
+                check(got == want and len(got) <= 255,
+                      f"a blocked offer after an abandoned {op} over {label} and {heard} is summarized exactly")
+
+        outcome = f"Last {op} of {long} was abandoned."
+        for note, heard in notes:
+            for label, running, before, after in (
+                ("an uncommitted build", build(long, False, "fallback"), recovery, unconfirmed),
+                ("a committed build", build(long, True), "", showed),
+            ):
+                want = f"{simulated}{before}{outcome} {after}"
+                got = described(running, op, long, note=note, offer=long, blocked=[long])
+                check(got == f"{want} Offer blocked." and len(got) <= 255,
+                      f"a 64 character {op} over {label} and {heard} shortens the blocked sentence")
+                got = described(running, op, long, note=note)
+                check(got == want and len(got) <= 255,
+                      f"a 64 character {op} over {label} and {heard} without a block keeps the whole report")
+            want = f"{simulated}{outcome} {long} is blocked on all devices. {silent}"
+            got = described(build(long, True), op, long, note=note, offer=long, blocked=[long], reachable=False)
+            check(got == want and len(got) <= 255,
+                  f"a 64 character {op} on a silent device after {heard} keeps the whole blocked sentence")
+
+            refused = f"{simulated}{unverified.format(long)}"
+            got = described(build(long, True), op, long, "approval_not_available", note=note, offer=other, blocked=[other])
+            check(got == f"{refused} {other} is blocked on all devices." and len(got) <= 255,
+                  f"a refused approval for a 64 character {op} after {heard} keeps the whole blocked sentence")
+            got = described(build(long, True), op, long, "approval_not_available", note=note, offer=other,
+                            blocked=[other], reachable=False)
+            check(got == f"{refused} Offer blocked. {silent}" and len(got) <= 255,
+                  f"a refused approval for a 64 character {op} on a silent device after {heard} keeps room for the silence")
+
+
 async def unclear(home):
+    last_report_summary()
     lab = home.lab
 
     async def opened(target):
@@ -871,12 +973,74 @@ async def unclear(home):
     await lab.record_faults("one", "")
     await lab.conditions("one", speed="100")
 
+    target = home.other()
+    before, committed, trials = len(await lab.attempts()), await lab.committed(), len(await lab.trials("one"))
+    attributes = home.state().attributes
+    active = attributes["slot"]
+    kept, stamp = await lab.pair(active), await lab.written(active)
+    await lab.conditions("one", speed="20")
+    await lab.record_faults("one", "commit 9 4 write-fails\n")
+    waiting = await background(home.fails("abandoned", "install", version=target))
+    await home.until(lambda: home.state().attributes["job_phase"] == "trial", "a trial is open")
+    await home.until(lambda: home.state().attributes["record_undecided"], "the entity shows an undecided record")
+    await home.call("abandon")
+    await waiting
+    attributes = home.state().attributes
+    summary = attributes["release_summary"]
+    check(attributes["last_error"] == "abandoned" and attributes["last_version"] == target
+          and target in attributes["blocked_versions"] and not attributes["in_progress"],
+          "the caller was told that the trial was abandoned, and the build is blocked")
+    check(attributes["reverted"] is False and attributes["recovery_required"] is False
+          and attributes["boot_reason"] != "fallback" and attributes["record_undecided"] is True
+          and attributes["committed"] is False,
+          "an abandoned trial is not shown as a fallback while the record is undecided")
+    check(summary.startswith(f"Simulated device. Last install of {target} was abandoned. "
+                             "The last verified report did not confirm a committed build.")
+          and len(summary) <= 255 and "failed" not in summary and " now " not in summary
+          and "fell back" not in summary and "manual recovery" not in summary,
+          "the entity reports the abandoned install and that the last verified report did not confirm a committed build")
+    check(len(await lab.attempts()) == before + 1 and (await lab.attempts())[-1].startswith("failed ")
+          and await lab.committed() == committed, "the controller counts one failed attempt and no commit")
+    check(await lab.record_faults_left("one") == "commit 8 4 write-fails\n", "and the commit is not written again")
+    check(attributes["rollback_version"] is None, "the open trial left no rollback target")
+    await lab.conditions("one", speed="300")
+    await home.until(lambda: home.state().attributes["committed"] and not home.state().attributes["record_undecided"],
+                     "the repair at the next boot finds the build committed", 90)
+    attributes = home.state().attributes
+    summary = attributes["release_summary"]
+    home.runs(target)
+    check((await lab.trials("one"))[trials:] == [f"boot {await lab.boots('one') - 1} uptime 925.00 fed 895.00 committed no"],
+          "the supervisor stopped feeding at 900 s and reset the device at 925 s")
+    check(attributes["last_error"] == "abandoned" and target in attributes["blocked_versions"]
+          and attributes["reverted"] is False and attributes["recovery_required"] is False
+          and attributes["boot_reason"] != "fallback" and attributes["rollback_version"] is None,
+          "the device runs the committed build with no false fallback")
+    check(summary.startswith(f"Simulated device. Last install of {target} was abandoned. "
+                             "The last verified report showed this version committed.")
+          and len(summary) <= 255 and "failed" not in summary and "did not confirm" not in summary
+          and " now " not in summary
+          and "fell back" not in summary and "manual recovery" not in summary,
+          "the entity separates the abandoned install from the committed build in the last verified report")
+    check(len(await lab.attempts()) == before + 1 and (await lab.attempts())[-1].startswith("failed ")
+          and await lab.committed() == committed,
+          "the controller still counts one failed attempt, not the commit the device made")
+    check(await lab.pair(active) == kept and await lab.written(active) == stamp, "the old pair is unchanged")
+    await lab.record_faults("one", "")
+    await home.call("allow_retry", version=target)
+    await home.refused("nothing_to_roll_back_to", "rollback")
+    check(target not in home.state().attributes["blocked_versions"] and len(await lab.attempts()) == before + 1
+          and (await lab.attempts())[-1].startswith("retry-allowed "), "permission lifts the block and adds no attempt")
+    await lab.conditions("one", speed="100")
+
     for agent, speed, want in (("no", "100", "Agent"), ("841", "30", "TooLittleTime")):
         target, running = home.other(), home.state().attributes["installed_version"]
         before, committed, trials = len(await lab.attempts()), await lab.committed(), len(await lab.trials("one"))
         await lab.conditions("one", agent=agent, speed=speed)
         waiting = await background(home.fails("trial_failed", "install", version=target))
         await home.until(lambda: want in (home.state().attributes["note"] or ""), f"the commit is refused: {want}")
+        summary = home.state().attributes["release_summary"]
+        check(home.state().attributes["in_progress"] and "last verified report" not in summary,
+              "a new job makes no claim about the device state left by an earlier install")
         await waiting
         await home.until(lambda: home.state().attributes["installed_version"] == running, "it fell back")
         check((await lab.trials("one"))[trials:][0].endswith(" uptime 925.00 fed 895.00 committed no"),
