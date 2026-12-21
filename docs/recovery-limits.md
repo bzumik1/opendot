@@ -75,6 +75,8 @@ The device must find exactly one timestamped stage1 copy message for the Dropbea
 
 The message records a past copy. It cannot prove key continuity or predict recovery. This check never reboots the device or starts recovery. Any future reboot or recovery attempt requires separate owner consent and an external bench reservation. After boot, verify SSH with the existing pin and stop on a mismatch.
 
+On 21 December 2026 the [single pinned check](https://github.com/bzumik1/opendot/issues/1#issuecomment-7918872858) passed on the running bench. The kernel reported normal A at sequence 7, no trial or failures, read-only UBI with all 17 volumes passing the flag checks and zero reported ECC failures. The retained stage1 copy message matched. No reboot took place. Repeat the check under a new reservation and permission if a later rehearsal needs a current baseline.
+
 ## What a RAM rehearsal could establish
 
 This is a plan for the former USB bench only. The owner confirmed that service USB can be restored later. There is no permission to connect it, interrupt service, boot an image or write flash. The [December 18 bench run](mainline-uboot.md) used different wiring from the current setup.

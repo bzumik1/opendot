@@ -215,6 +215,20 @@ The [guest](../tools/player-loop/ci/mixer-init) boots Linux with snd-aloop and n
 
 Both the CI configuration and the extracted FIT above passed all eleven scenarios locally. Two valid route combinations returned seven values. A raised digital cap, a boolean speaker volume, Safe Mode off, an inactive ramp, a stereo ramp and a missing route each stopped the session. Changing the device tree volume limit between the prompt and the read request resulted in refusal with zero mixer readings. Clearing the register mask after the first reading resulted in refusal after all seven readings. The last case injects a synthetic MAX98396 `-EREMOTEIO` message into the guest kernel log after the first value arrives. All seven values remain correct, but the diagnostic must return the new message in the final log and refuse the session. The fixture subscribed to ALSA control changes and received no events during the sessions. It read back the initial values after each scenario and found every PCM substream closed at the end. The test does not boot the Cannoli kernel, exercise the USB gadget driver or measure the amplifier.
 
+### Offline replay with the Mute diagnostic kernel
+
+On 21 December 2026 the Session A tools from `5d24592` packaged the kernel from the offline build with `OPENDOT_MUTE_DIAG=1` and `OPENDOT_UL9_BUTTON=1`. The external RAM overlay supplies the diagnostic init and static read-only helper. This FIT does not include the system SquashFS or run the Action agent. The helper used Buildroot AArch64 GCC 14.3.0 with `-static -O2 -Wall -Wextra -Werror -DOD_READ_ONLY`. U-Boot mkimage 2026.10 produced a 5,753,424-byte unsigned RAM FIT.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| Image | `3e85f8c240b619da1ec04c25d811d25865c84a67cb0720ba7ca3761d27c6117c` |
+| DTB | `11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0` |
+| Helper | `c2be57c63cb6b02bc7b742083ff751b202c3ff4dd71ae45d4d65936aff0bf66e` |
+| Overlay init | `269d10c2391d93505b98c083a89a1240d5682f470eeff86b468cf56cb03f1aa0` |
+| RAM FIT | `6ca2d7118660c5e607786f701c34ca2bb3bcae5cfa28b3518b3302c22420f47d` |
+
+The board check accepted the original and rejected all eight altered DTBs. All 22 payload checks passed. The separate mixer guest used its own virtual kernel with the BusyBox, musl loader, init, helper and sound properties extracted by the checker from this FIT. All 11 scenarios passed, with two accepted route sets and nine refusals. The fixture found no control changes and all PCM substreams ended closed. This exercise cannot establish physical Mute timing, speaker safety or recovery. It did not boot the Cannoli kernel.
+
 ### Why RAM
 
 A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*`, `cache` or `uboot_*`. Shown on this unit: Phase 3 Bench Run 1 (`docs/mainline-uboot.md` section 3.9: four RAM U-Boot loads and four `fastboot boot` Linux boots, no NAND write, ended by a power cut at the plug) and the Phase 4b pre-write verification (section 3.11: a RAM Linux with tools added by `--extra-bin`); the later flasher sessions (Phase 5b, PR #20, PR #22) used the same RAM U-Boot path. Not shown: what a warm reset out of the RAM Linux (the deadman's sysrq `b`) does to Design A's next decision. Each session therefore ends with a power cut at the plug before the deadman can fire; the deadman is only the last resort.
