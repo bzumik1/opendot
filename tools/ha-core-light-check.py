@@ -6,6 +6,8 @@ import pathlib
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
@@ -29,6 +31,16 @@ STT_BYTES_PER_SECOND = 32000
 STOP_DELAY = 5.0
 SETTLE_SECONDS = 15
 PRESS_MS = 100
+HELD_BYTES = 64000
+ENTRY_SECONDS = 20
+HOLD_SECONDS = 1
+DELIVERY_SECONDS = 8
+RECONNECT_SECONDS = 90
+RECONNECT_HOLD = 3
+RELEASE_SECONDS = 10
+STILL_SECONDS = 3
+WORKER_SECONDS = RECONNECT_SECONDS + RECONNECT_HOLD + RELEASE_SECONDS
+STILL = ("still early", "still late")
 LIGHTS_ON = "lights on"
 LIGHT_ON_CALLS = [
     ("light", "turn_on", ("light.test_lamp",)),
@@ -373,6 +385,218 @@ async def interrupted(hass, agent, proxy, lamps, probe, lose, cancel, hold):
     await endpoint(call, first, started, pressed, sent, hold, lose, label)
 
 
+class Worker:
+    def __init__(self, probe):
+        self.probe = probe
+        self.gate = threading.Event()
+        self.entered = threading.Event()
+        self.exited = threading.Event()
+        self.released_at = None
+        self.exited_at = None
+        self.expired = None
+
+    def recognize(self, audio):
+        self.entered.set()
+        self.expired = not self.gate.wait(WORKER_SECONDS)
+        try:
+            return self.probe.recognize(audio)
+        finally:
+            self.exited_at = time.monotonic()
+            self.exited.set()
+
+    def release(self):
+        if self.released_at is None:
+            self.released_at = time.monotonic()
+        self.gate.set()
+
+
+async def press(agent, run, label, action):
+    answer = await agent.command(f"press {PRESS_MS}")
+    check(not answer.startswith("voice: refused"), f"{label}: the local mute is accepted")
+    [pressed, _] = await wired.logged(agent, action, r"pressed at frame (\d+), reported at frame (\d+)")
+    await core.until(lambda: wired.aborts.abort_line(agent.lines, action, run),
+                     f"{label}: the agent aborts the run for the mute")
+    sent = wired.aborts.frames_sent(wired.aborts.abort_line(agent.lines, action, run)) * core.FRAME_BYTES
+    return pressed, sent
+
+
+async def lights_off(hass, agent, satellite, lamps):
+    history = lamps.polled["test_lamp"]
+    await control(hass, agent, satellite, lamps, 4, "lights off", STATE_OFF, lamp_states(*history, STATE_OFF))
+
+
+async def dark(hass, agent, satellite, lamps):
+    await unmute(agent)
+    if hass.states.is_state(LAMP, STATE_ON):
+        await lights_off(hass, agent, satellite, lamps)
+
+
+async def toggle(hass, agent, satellite, lamps):
+    if hass.states.is_state(LAMP, STATE_ON):
+        await lights_off(hass, agent, satellite, lamps)
+    else:
+        history = lamps.polled["test_lamp"]
+        await control(hass, agent, satellite, lamps, 3, "lights on", STATE_ON, lamp_states(*history, STATE_ON))
+
+
+async def draining(agent):
+    async with asyncio.timeout(2):
+        while " draining, " not in await agent.command("status"):
+            await asyncio.sleep(0.01)
+
+
+def heard(agent, mark):
+    return [line for line in agent.lines[mark:] if line.startswith("voice: run ") and " event " in line]
+
+
+def progress(hass, runs, call, probe, serviced, lamps, lit):
+    names = core.event_names(core.new_runs(hass, runs)[0])
+    return {
+        "coroutine": call.worker,
+        "stt-end": "stt-end" in names,
+        "intents": names.count("intent-start"),
+        "services": probe.services[serviced:],
+        "lamp": lamps.polled["test_lamp"][lit:],
+        "ended": ended(hass, runs),
+    }
+
+
+async def resubscribe(agent, proxy, label, accepted):
+    cut = agent.mark()
+    proxy.cut()
+    proxy.flowing.set()
+    await agent.wait_for(cut, "client subscribed", RECONNECT_SECONDS)
+    seen = time.monotonic()
+    check("voice: mute on" in await agent.command("status"), f"{label}: the mute survives the reconnection")
+    await asyncio.sleep(RECONNECT_HOLD)
+    lines = [line for line in agent.lines[cut:] if "client gone" in line or "client subscribed" in line]
+    check(len(lines) == 2 and "client gone" in lines[0] and "client subscribed" in lines[1]
+          and proxy.accepted == accepted + 1, f"{label}: one fresh subscription over one new connection")
+    return seen
+
+
+async def restore(agent, proxy, call, label, action):
+    await asyncio.sleep(HOLD_SECONDS)
+    check(call.worker == "waiting" and not heard(agent, action),
+          f"{label}: after {HOLD_SECONDS} s of standing still Core still waits and the agent heard no event")
+    proxy.flowing.set()
+    await core.until(lambda: call.worker != "waiting", f"{label}: Core reacts to the restored stop", DELIVERY_SECONDS)
+    await asyncio.sleep(STILL_SECONDS)
+
+
+async def held(hass, agent, satellite, proxy, lamps, probe, kind, stock):
+    label = kind if kind in STILL else f"held {kind}"
+    calls = hass.data["opendot_test"]
+    hass.data["opendot_test_delay"] = 0
+    worker = Worker(probe)
+    hass.data["opendot_test_recognize"] = worker.recognize
+    lit = len(lamps.changes(label)["test_lamp"])
+    serviced, recognized = len(probe.services), len(probe.recognitions)
+    pressed = sent = seen = before = None
+    try:
+        count, runs, mark, run, first, started = await start_turn(hass, agent, 3)
+        await core.until(worker.entered.is_set, f"{label}: the recognizer worker starts", ENTRY_SECONDS)
+        call = calls[-1]
+        check(len(calls) == count + 1 and call.outcome == "finished" and call.worker == "waiting"
+              and len(call.audio) >= HELD_BYTES,
+              f"{label}: the STT call finished at its natural cutoff and its coroutine waits for the worker")
+        action, accepted = agent.mark(), proxy.accepted
+        if kind == "positive":
+            await asyncio.sleep(HOLD_SECONDS)
+        else:
+            if kind in ("lost", *STILL):
+                proxy.flowing.clear()
+            pressed, sent = await press(agent, run, label, action)
+            if kind == "delivered":
+                await core.until(lambda: call.worker != "waiting", f"{label}: Core reacts to the delivered stop",
+                                 DELIVERY_SECONDS)
+            else:
+                await draining(agent)
+                check(call.worker == "waiting", f"{label}: Core still waits for the worker, the stop did not arrive")
+                if kind == "lost":
+                    seen = await resubscribe(agent, proxy, label, accepted)
+                else:
+                    check(proxy.accepted == accepted and not heard(agent, action),
+                          f"{label}: the agent drains on its standing connection and has heard no event")
+                    if kind == "still early":
+                        await restore(agent, proxy, call, label, action)
+        state = call.worker
+        early = ("waiting",) if kind in ("positive", "still late") else ("CancelledError",)
+        if kind == "lost" and stock:
+            early = ("waiting", "CancelledError")
+        check(state in early, f"{label}: the STT coroutine is {' or '.join(early)} while the worker is held")
+        check("stt-end" not in core.event_names(core.new_runs(hass, runs)[0]) and not worker.exited.is_set()
+              and (state != "waiting" or not ended(hass, runs)),
+              f"{label}: no recognition result and no run end for a waiting coroutine while the worker is held")
+        worker.release()
+        await core.until(worker.exited.is_set, f"{label}: the worker returns after the release", RELEASE_SECONDS)
+        if kind == "still late":
+            await asyncio.sleep(STILL_SECONDS)
+            before = progress(hass, runs, call, probe, serviced, lamps, lit)
+            acted = before["intents"] > 0
+            say(f"note: {label}: before the restoration coroutine={before['coroutine']}, stt-end={before['stt-end']}, "
+                f"intent-start={before['intents']}, services={len(before['services'])}, "
+                f"test lamp changes={before['lamp']}, run ended={before['ended']}")
+            check(not heard(agent, action) and proxy.accepted == accepted and not agent.since(action, "client gone"),
+                  f"{label}: until the restoration the agent heard no event and kept its connection")
+            check(before["intents"] in (0, 1) and before["services"] == (LIGHT_ON_CALLS if acted else [])
+                  and before["lamp"] == ([STATE_ON] if acted else []),
+                  f"{label}: before the restoration the light and helper calls and the lamp match intent processing exactly")
+            proxy.flowing.set()
+        await core.until(lambda: ended(hass, runs), f"{label}: the pipeline run ends", RELEASE_SECONDS)
+    finally:
+        proxy.flowing.set()
+        worker.release()
+        hass.data["opendot_test_recognize"] = probe.recognize
+    await core.quiet(hass, agent, label)
+    if kind == "positive":
+        await core.until(lambda: satellite.state == "idle", f"{label}: the satellite returns to idle")
+    fresh = core.new_runs(hass, runs)
+    check(len(fresh) == 1 and len(calls) == count + 1 and len(agent.since(mark, "wake: heard")) == 1
+          and len(agent.since(mark, " requested")) == 1, f"{label}: exactly one Assist run, STT call, wake and request")
+    names = core.event_names(fresh[0])
+    acts = call.worker == "returned"
+    settled = ("returned",) if state == "waiting" else ("CancelledError",)
+    if kind == "still late":
+        settled = ("returned", "CancelledError")
+    check(call.worker in settled, f"{label}: after the release the STT coroutine is {' or '.join(settled)}")
+    check(probe.recognitions[recognized:] == [LIGHTS_ON] and not worker.expired and worker.exited_at >= worker.released_at,
+          f"{label}: the worker returned {LIGHTS_ON} once, only after the release")
+    starts = names.count("intent-start")
+    check(("stt-end" in names) == acts and starts == int(acts),
+          f"{label}: the pipeline reaches stt-end and starts one intent exactly when the coroutine returned")
+    check(probe.services[serviced:] == (LIGHT_ON_CALLS if acts else []),
+          f"{label}: the light and helper turn_on calls for the test lamp happen exactly when the coroutine returned")
+    changed = lamps.changes(label)
+    check(not changed["other_lamp"] and not changed["private_lamp"],
+          f"{label}: the other room and the unexposed lamp never change")
+    check(changed["test_lamp"][lit:] == ([STATE_ON] if acts else []),
+          f"{label}: the test lamp turns on exactly when the coroutine returned")
+    if before is not None:
+        after = progress(hass, runs, call, probe, serviced, lamps, lit)
+        check(all(after[key] == before[key] for key in ("stt-end", "intents", "services", "lamp")),
+              f"{label}: the restoration adds no recognition result, intent, service call or lamp change")
+    if seen is not None:
+        check(worker.released_at - seen >= RECONNECT_HOLD,
+              f"{label}: the worker stayed held for {RECONNECT_HOLD} s after the observed resubscription")
+        if stock:
+            say(f"note: {label}: coroutine {state} at the release, intent processing started={bool(starts)}, "
+                f"test lamp changes={changed['test_lamp'][lit:]}")
+    if pressed is not None:
+        check("voice: mute on" in await agent.command("status"), f"{label}: the mute is kept")
+        await endpoint(call, first, started, pressed, sent, STOP_BYTES, True, label)
+
+
+async def retained(hass, agent, satellite, proxy, lamps, probe, kind, stock):
+    action, accepted = agent.mark(), proxy.accepted
+    await held(hass, agent, satellite, proxy, lamps, probe, kind, stock)
+    await unmute(agent)
+    await toggle(hass, agent, satellite, lamps)
+    lines = [line for line in agent.lines[action:] if "client gone" in line or "client subscribed" in line]
+    check(not lines and proxy.accepted == accepted,
+          f"{kind}: the same connection stays, with no loss and no new subscription, through the fresh command")
+
+
 async def lost_stop(hass, binary, key_file, key, wrong_key):
     port = core.free_port()
     proxy = wired.load("ha-core-stall-check").Proxy(port)
@@ -391,6 +615,17 @@ async def lost_stop(hass, binary, key_file, key, wrong_key):
         for hold in (PARTIAL_BYTES, STOP_BYTES):
             await unmute(agent)
             await interrupted(hass, agent, proxy, lamps, probe, lose=True, cancel=args.lost_stop == "cancel", hold=hold)
+        stock = args.lost_stop == "record"
+        await dark(hass, agent, satellite, lamps)
+        await held(hass, agent, satellite, proxy, lamps, probe, "positive", stock)
+        await lights_off(hass, agent, satellite, lamps)
+        await held(hass, agent, satellite, proxy, lamps, probe, "delivered", stock)
+        await unmute(agent)
+        await held(hass, agent, satellite, proxy, lamps, probe, "lost", stock)
+        await dark(hass, agent, satellite, lamps)
+        await retained(hass, agent, satellite, proxy, lamps, probe, "still early", stock)
+        await lights_off(hass, agent, satellite, lamps)
+        await retained(hass, agent, satellite, proxy, lamps, probe, "still late", stock)
     finally:
         proxy.flowing.set()
         try:

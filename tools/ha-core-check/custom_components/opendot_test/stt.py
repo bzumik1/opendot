@@ -23,6 +23,7 @@ class Call:
     audio: bytearray = field(default_factory=bytearray)
     arrivals: list = field(default_factory=list)
     outcome: str = "listening"
+    worker: str = "idle"
 
 
 class TestSpeechToText(SpeechToTextEntity):
@@ -50,7 +51,15 @@ class TestSpeechToText(SpeechToTextEntity):
             call.outcome = type(error).__name__
             raise
         call.outcome = "finished"
-        text = await asyncio.to_thread(recognize, bytes(call.audio)) if recognize else TRANSCRIPT
+        text = TRANSCRIPT
+        if recognize:
+            call.worker = "waiting"
+            try:
+                text = await asyncio.to_thread(recognize, bytes(call.audio))
+            except BaseException as error:
+                call.worker = type(error).__name__
+                raise
+            call.worker = "returned"
         return SpeechResult(text, SpeechResultState.SUCCESS if text else SpeechResultState.ERROR)
 
 
