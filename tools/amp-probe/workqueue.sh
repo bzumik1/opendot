@@ -74,4 +74,5 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 for panel in lp5036 is31fl3246; do
 	tr -d '\r' <"$tree/serial-$panel" >"$work/log"
 	sh "$here/check-workqueue.sh" "$panel" "$work/log"
+	sh "$here/check-workqueue-test.sh" "$panel" "$work/log"
 done
