@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
-use std::thread::sleep;
+use std::sync::{OnceLock, mpsc};
+use std::thread::{Builder, sleep};
 use std::time::{Duration, Instant};
 
 use bootctl::chosen::BootInfo;
@@ -73,7 +73,7 @@ pub struct Board {
     parent: Child,
     socket: String,
     commands: Option<ChildStdin>,
-    rounds: BufReader<ChildStdout>,
+    rounds: Option<BufReader<ChildStdout>>,
 }
 
 fn supervisor() -> &'static Path {
@@ -185,7 +185,7 @@ impl Board {
             parent,
             socket,
             commands,
-            rounds,
+            rounds: Some(rounds),
         };
         board.finish_round();
         board
@@ -248,7 +248,7 @@ impl Board {
 
     fn finish_round(&mut self) {
         let mut line = String::new();
-        self.rounds.read_line(&mut line).unwrap();
+        self.rounds.as_mut().unwrap().read_line(&mut line).unwrap();
         let next: u64 = line.trim().parse().expect("the supervisor ended");
         self.set_uptime(next - 500);
     }
@@ -371,6 +371,20 @@ impl Board {
     pub fn stop(&mut self) {
         self.commands = None;
     }
+
+    fn await_end(&mut self) {
+        let Some(mut rounds) = self.rounds.take() else {
+            return;
+        };
+        let (ended, closed) = mpsc::channel();
+        let waiter = Builder::new().spawn(move || {
+            let _ = io::copy(&mut rounds, &mut io::sink());
+            let _ = ended.send(());
+        });
+        if waiter.is_ok() {
+            let _ = closed.recv_timeout(PATIENCE);
+        }
+    }
 }
 
 pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -385,6 +399,7 @@ impl Drop for Board {
     fn drop(&mut self) {
         self.stop();
         let _ = self.parent.wait();
+        self.await_end();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
