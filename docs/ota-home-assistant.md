@@ -464,6 +464,8 @@ Home Assistant takes back a new HTTP configuration and restarts after 5 minutes 
 
 Home Assistant's own `analytics` and `marketplace` log errors in this container because it has no network.
 
+On 21 December 2026 `all`, `real` and `real-rounds` ran once each on `aaea78c`, followed by a serial guest run of the same 75 steps. The [results](ota-rounds.md#ledger-checks-with-static-binaries-on-21-december-2026) are separate from the runs above, use simulated devices and **do not count towards the hardware tests of #21**.
+
 **Blocking calls.** Earlier runs logged warnings about blocking calls in the event loop. All of them named the test script, none the integration, which only uses asyncio sockets. The last one, `scandir` after `PASS`, was the removal of the test's own directory. The test now does its file and process work in threads, prints `PASS` after the directory and the loop are gone, and fails when Home Assistant reports a blocking call. Every scenario reaches the lab through one wrapper that runs its file and process work in a thread and passes its coroutines on, so each call is awaited, and `until` takes a plain or an async condition. The `unclear` scenario had kept the old direct calls, so its first `len(lab.attempts())` failed on an unawaited coroutine. Neither run had one; a `listdir` put into the test's event loop on purpose made it fail.
 
 ## Remaining limitations

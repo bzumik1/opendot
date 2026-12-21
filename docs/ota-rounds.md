@@ -412,3 +412,27 @@ The inputs were the two signed FITs and system images of the UL9 ring profile, w
 Core passed 843 checks. All 75 `LAB HA` lines gave the expected operation, slot and record sequence. The 50 installs and 25 guarded rollbacks ended on B at sequence 177. The guest reported 49 identical rewrites, 181 seconds and `detached=yes`. The saved serial log has SHA-256 `9e6f26531daf595e224f76cb0533904c3966603372c0c54d9e3cea65eed38410` and the guest `/init` has `30a58c52344946f4ee90e814edf066675e636d0f0643f74afa78508e8cfcd2e8`.
 
 This run predates `opendot-ota-journal 3`. The guest ran the service, and the service wrote `opendot-ota-journal 2` even while jobs were open. Its job lines held version names and no device key or build identity. The fourth field of each rollback request was a version name. The service and the simulated device both ran inside the guest. It booted no uploaded FIT and made no physical trial. It is separate from the earlier runs and results.
+
+#### Ledger checks with static binaries on 21 December 2026
+
+Core 2026.12.2 ran each of three modes once on `aaea78c`, the commit with the ledger check of `Service::open`. A serial guest run followed once on `4e166f9`. These runs are separate from the [SSH ledger checks](#ledger-checks-on-21-december-2026) and from the [guarded rollback run](#guarded-rollback-run-on-21-december-2026), and their counts are not added to either.
+
+The Core runs used the pinned container with no network and a `git archive` of `aaea78c` without history. `opendot-ota-controller`, `opendot-ota-sim` and `ota-sim-supervisor` were static host binaries that matched their recorded SHA-256 sums, and `ci_pairs` generated synthetic payloads at the image sizes. Each mode exited with status 0 and showed no failed check.
+
+| Mode | Core checks | Other results |
+| --- | --- | --- |
+| `all` | 66 in `boot`, 56 in `fallback`, 49 in `guard`, 445 in the main scenario and 31 after the restart of Home Assistant | 647 `ok` lines in 587 s |
+| `real` | 374 | 231 s |
+| `real-rounds` | 177 | 75 steps with 50 installs and 25 rollbacks, slots strictly alternating, ending on 1.1 in slot B, in 74 s |
+
+These modes printed no final record sequence from the simulator, so they give none. Core logged zeroconf setup errors (`OSError: [Errno 19] No such device`) in all three modes because the containers had no network. The raw logs are not part of the repository.
+
+The serial run used the [linked series](#home-assistant-controlling-the-ubi-guest) with a fresh service inside the guest and the UL9 ring fixtures. The tracked files of `4e166f9` differ from `aaea78c` only in the Wi-Fi recovery script, its test and two docs. The three host binaries were only mounted and not rebuilt. The guest `/init` has SHA-256 `06517782fb348d46e3db7170723eeccab7f70f3e2a48f553430ac1abc0ee0f13` before and after the run.
+
+Core passed 843 checks. The guest reported 164 seconds, 49 identical rewrites and `detached=yes`, and it ended on B at record sequence 177 after 50 installs and 25 rollbacks. The sequence rose from 2, by three per install and one per rollback. All 75 checkpoint rows matched the derived sequence, the observed committed version and the committed slot. The 75 observed steps are identical to the step list of `real-rounds` above (SHA-256 `441340209f1647013ec845da6a2b2c19675caa2a52b560c1ffe5c0f2424b2671`), so operation, counts, version and slot agree across two different fixtures.
+
+The count of 843 checks equals that of the guarded rollback run, but this is a different run on a different build and took 164 seconds instead of 181. It neither repeats nor extends that run and has no connection to the SSH runs.
+
+The saved manifest of the Core runs has SHA-256 `6b2d6d6f024cfa78ae6c7ec9a2654c7952165a85f7b85c0598cef4274829ba6f` and the evidence list of the serial run has `df71b5e09bd07685ed464a1114f61940ee9f79dfd7df55cb40b1d09d05fd9e95`. Every file listed in both matched. These files are private and are not part of the repository.
+
+Limits. The trials, health reports and devices are simulated on synthetic NAND or regular files. No uploaded FIT was booted, no physical trial was made and there were zero power cuts. These runs do not count toward the hardware tests, and item 18 of the [release checklist](release-readiness.md#18-50-alternating-updates-with-home-assistant-rollback) still lacks 50 alternating updates on hardware.
