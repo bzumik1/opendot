@@ -10,6 +10,7 @@ simulated-voice-input = ["dep:micprobe", "dep:voice-input", "voice-input/simulat
 ul9-button = ["ul9-input"]
 ul9-improv = ["ul9-button", "opendot-peripherals/improv-store"]
 ul9-ring = ["ul9-improv", "opendot-peripherals/ring-write"]
+satellite = ["ul9-button"]
 ul9-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
 simulated-output = []
 announce = ["simulated-output"]

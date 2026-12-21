@@ -1,3 +1,4 @@
+use super::mixer::{Alsa, Routes};
 use super::{OpenError, PERIOD, Stream, identity};
 use crate::{
     Clock, FRAME_BYTES, MAX_LATENCY_MS, Reason, State, Tap, capture::Fault, input::Core,
@@ -44,6 +45,7 @@ pub enum Error {
 
 pub struct Ul9 {
     pump: Pump,
+    routes: Option<Routes<Alsa>>,
     switch: HardwareSwitch,
     demand: bool,
 }
@@ -64,7 +66,18 @@ impl Ul9 {
         profile: RouteProfile,
         microphone: usize,
     ) -> Result<(Self, Tap), Error> {
-        Self::prepare(input, cpld, profile, microphone, false)
+        Self::prepare(input, cpld, profile, microphone, false, false)
+    }
+
+    pub fn open_routed(input: &Path, cpld: &Path, microphone: usize) -> Result<(Self, Tap), Error> {
+        Self::prepare(
+            input,
+            cpld,
+            RouteProfile::TiCaptureOnly,
+            microphone,
+            false,
+            true,
+        )
     }
 
     pub fn on_demand(
@@ -76,7 +89,7 @@ impl Ul9 {
         if profile != RouteProfile::TiCaptureOnly {
             return Err(Error::Configuration);
         }
-        Self::prepare(input, cpld, profile, microphone, true)
+        Self::prepare(input, cpld, profile, microphone, true, false)
     }
 
     fn prepare(
@@ -85,6 +98,7 @@ impl Ul9 {
         profile: RouteProfile,
         microphone: usize,
         demand: bool,
+        routed: bool,
     ) -> Result<(Self, Tap), Error> {
         let layout = profile.layout();
         if microphone >= layout.mics().len() {
@@ -98,6 +112,12 @@ impl Ul9 {
         let clock: Clock = Arc::new(|| Kernel.monotonic_ns().unwrap_or(0));
         let (core, tap) =
             Core::new(layout, microphone, policy, clock).ok_or(Error::Configuration)?;
+        let routes = if routed {
+            let mixer = Alsa::open(&identity::UL9).map_err(Error::Audio)?;
+            Some(Routes::acquire(mixer).map_err(Error::Audio)?)
+        } else {
+            None
+        };
         Ok((
             Self {
                 pump: if demand {
@@ -105,6 +125,7 @@ impl Ul9 {
                 } else {
                     Pump::start(core, profile, level)?
                 },
+                routes,
                 demand,
                 switch,
             },
@@ -182,7 +203,12 @@ impl Ul9 {
 
     pub fn close(mut self) -> Result<(), Fault> {
         self.pump.core.doubt(Reason::Gate(Closed::Fault));
-        self.pump.stop()
+        let stopped = self.pump.stop();
+        let restored = self
+            .routes
+            .take()
+            .map_or(Ok(()), |mut routes| routes.restore());
+        stopped.and(restored)
     }
 }
 
@@ -396,6 +422,15 @@ mod tests {
     use micprobe::frame::UL9_CHANNELS;
     use micprobe::{frame::UL9_RATE, mute::MuteReading, timeline::TimedReading};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn a_routed_open_fails_at_the_switch_before_any_audio_control() {
+        let missing = Path::new("/nonexistent/opendot-test");
+        assert!(matches!(
+            Ul9::open_routed(missing, missing, 0),
+            Err(Error::Switch(_))
+        ));
+    }
 
     #[test]
     fn ti_capture_keeps_six_slots_without_reference_audio() {

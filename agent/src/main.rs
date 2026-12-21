@@ -1,3 +1,5 @@
+#[cfg(all(feature = "satellite", feature = "simulated-peripherals", opendot_ul9))]
+compile_error!("the satellite build takes no simulated peripherals");
 #[cfg(not(test))]
 #[macro_use]
 mod log;
@@ -27,6 +29,11 @@ mod history;
 mod http_source;
 #[cfg(feature = "announce-https")]
 mod https_source;
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "ul9-button", opendot_ul9)
+))]
+mod keys;
 #[cfg(all(feature = "ul9-input", opendot_ul9))]
 mod live_voice;
 #[cfg(all(feature = "announce", opendot_aloop))]
@@ -34,6 +41,7 @@ mod live_voice;
 #[allow(dead_code)]
 mod loop_pcm;
 mod mdns;
+mod name_file;
 mod noise;
 #[cfg(feature = "simulated-output")]
 mod output;
@@ -53,6 +61,11 @@ mod proto;
     )
 ))]
 mod ring_monitor;
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+))]
+mod satellite;
 mod sensors;
 #[cfg(feature = "announce-https")]
 mod session_time;
@@ -115,6 +128,10 @@ const OPTIONS: &[(&str, &str)] = &[
         "Use 1-31 lowercase letters, digits or internal hyphens. The default is opendot- followed by the last six MAC digits.",
     ),
     (
+        "--name-file FILE",
+        "Read the name from this regular file of at most 64 bytes: one line in the --name format. A missing or invalid file gives the default name. Excludes --name.",
+    ),
+    (
         "--interface IFACE",
         "Take the device MAC from this interface, default wlan0. Excludes --mac.",
     ),
@@ -135,25 +152,46 @@ const OPTIONS: &[(&str, &str)] = &[
         "--sensors SYSFS",
         "Report the CPU temperature and light sensors found under this sysfs root, such as /sys.",
     ),
-    #[cfg(not(feature = "simulated-voice-input"))]
+    #[cfg(not(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    )))]
     (
         "--voice synthetic",
         "Simulated input with generated audio, no microphone. Needs --encryption-key-file.",
     ),
+    #[cfg(all(
+        feature = "satellite",
+        opendot_ul9,
+        not(feature = "simulated-voice-input")
+    ))]
+    (
+        "--voice synthetic|ul9",
+        "Simulated input with generated audio, or the permanent UL9 voice satellite on the real microphone, which opens, loses and reopens it underneath the running API. Needs --encryption-key-file.",
+    ),
     #[cfg(feature = "simulated-voice-input")]
     (
-        "--voice synthetic|simulated-ul9[:LATENCY_MS][:age50][:unverified][:stepped]",
-        "Simulated input with generated audio or simulated UL9 capture, no microphone. LATENCY_MS is 0-1000. Needs --encryption-key-file.",
+        "--voice synthetic|simulated-ul9[:LATENCY_MS][:age50][:unverified][:stepped]|simulated-satellite[:LATENCY_MS][:age50][:unverified][:stepped]",
+        "Simulated input with generated audio, simulated UL9 capture, or the simulated permanent satellite that reopens its microphone (stdin commands action, fail and refuse N), no microphone. LATENCY_MS is 0-1000. Needs --encryption-key-file.",
     ),
     #[cfg(feature = "simulated-voice-input")]
     (
         "--wake-word MODEL",
-        "Detect this wake word model in the simulated input. Needs --voice simulated-ul9.",
+        "Detect this wake word model in the simulated input. Needs --voice simulated-ul9 or simulated-satellite.",
     ),
     #[cfg(feature = "simulated-voice-input")]
     (
         "--simulated-speech FILE",
-        "Simulated input with a 16 kHz mono S16LE recording for the stdin command say. Needs --voice simulated-ul9. Repeatable.",
+        "Simulated input with a 16 kHz mono S16LE recording for the stdin command say. Needs --voice simulated-ul9 or simulated-satellite. Repeatable.",
+    ),
+    #[cfg(all(
+        feature = "satellite",
+        opendot_ul9,
+        not(feature = "simulated-voice-input")
+    ))]
+    (
+        "--wake-word MODEL",
+        "Detect this wake word model in the simulated input or the UL9 microphone. Needs --voice ul9. Without it only the Action button starts Assist.",
     ),
     #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
     (
@@ -210,7 +248,7 @@ const OPTIONS: &[(&str, &str)] = &[
 
 const CHECK_USAGE: &str = "Usage: opendot-agent check
 Check the encrypted API of the running agent on 127.0.0.1:6053 and exit.
-Takes no options. Uses the wlan0 MAC, the default name and /etc/opendot/api.key.
+Takes no options. Uses the wlan0 MAC, the name in /etc/opendot/name (the default name when that file is missing or invalid) and /etc/opendot/api.key.
 Requires the expected server identity, an encrypted hello, a ping and a clean disconnect within 1.5 s.
 Exits with 0 when all of them succeed and 1 otherwise. Never falls back to plaintext.";
 
@@ -284,6 +322,62 @@ fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
 struct Options {
     wake_word: Option<PathBuf>,
     speech: Vec<PathBuf>,
+}
+
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+))]
+type Pending = Option<satellite::Satellite>;
+#[cfg(not(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+)))]
+struct Pending;
+
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+))]
+fn choose(
+    name: &str,
+    options: &Options,
+    key: bool,
+    pending: &mut Pending,
+) -> Result<(Arc<voice::Voice>, Console), String> {
+    #[cfg(feature = "simulated-voice-input")]
+    if let Some(profile) = voice_input::satellite_profile(name) {
+        let built = voice_input::simulated_satellite(profile, options)?;
+        *pending = Some(built.satellite);
+        return Ok((built.voice, built.console));
+    }
+    #[cfg(all(feature = "satellite", opendot_ul9))]
+    if name == "ul9" {
+        if !options.speech.is_empty() {
+            return Err("--simulated-speech cannot be used with --voice ul9".into());
+        }
+        if !key {
+            return Err("--voice ul9 needs --encryption-key-file".into());
+        }
+        let built = satellite::ul9::build(options.wake_word.as_deref())?;
+        *pending = Some(built.satellite);
+        return Ok((built.voice, built.console));
+    }
+    let _ = key;
+    voice_source(name, options)
+}
+
+#[cfg(not(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+)))]
+fn choose(
+    name: &str,
+    options: &Options,
+    _key: bool,
+    _pending: &mut Pending,
+) -> Result<(Arc<voice::Voice>, Console), String> {
+    voice_source(name, options)
 }
 
 fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Console), String> {
@@ -449,6 +543,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut weekly_root = None;
     let mut listen = api::DEFAULT_LISTEN.to_string();
     let mut name = None;
+    let mut name_file = None;
     let mut interface = None;
     let mut mac = None;
     let mut key_file = None;
@@ -457,6 +552,16 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mdns_listen = None;
     let mut sensors = None;
     let mut options = Options::default();
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    let mut pending: Pending = None;
+    #[cfg(not(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    )))]
+    let mut pending = Pending;
     #[cfg(feature = "simulated-peripherals")]
     let mut peripherals = None;
     #[cfg(feature = "simulated-peripherals")]
@@ -485,7 +590,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                 }
             }
             "--listen" => listen = value,
+            "--name" if name_file.is_some() => {
+                return Err("use --name or --name-file, not both".into());
+            }
+            "--name-file" if name.is_some() => {
+                return Err("use --name or --name-file, not both".into());
+            }
             "--name" => name = Some(value),
+            "--name-file" => name_file = Some(PathBuf::from(value)),
             "--interface" => interface = Some(value),
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
@@ -541,7 +653,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err("--wake-word and --simulated-speech need --voice".into());
         }
         None => None,
-        Some(name) => Some((voice_source(name, &options)?, name)),
+        Some(name) => Some((
+            choose(name, &options, key_file.is_some(), &mut pending)?,
+            name,
+        )),
     };
     let listen: SocketAddr = listen
         .parse()
@@ -574,6 +689,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         (None, interface) => {
             api::Mac::from_interface(interface.as_deref().unwrap_or(api::DEFAULT_INTERFACE))?
         }
+    };
+    let name = match name_file {
+        Some(path) => name_file::load(&path),
+        None => name,
     };
     let identity = api::Identity::new(name, mac)?;
     let mut config = api::Config::new(identity.clone(), Arc::new(read_uptime));
@@ -669,6 +788,26 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let closing: Option<Arc<dyn stop::Closing>> = None;
     #[cfg(feature = "weekly-lab")]
     let closing = closing.or_else(|| weekly.map(|worker| worker as Arc<dyn stop::Closing>));
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    let (closing, satellite) = match pending {
+        Some(satellite) => {
+            let latch: Arc<dyn stop::Closing> = satellite.latch.clone();
+            let closing: Arc<dyn stop::Closing> = match closing {
+                Some(other) => Arc::new(satellite::Both(other, latch)),
+                None => latch,
+            };
+            (Some(closing), Some(satellite))
+        }
+        None => (closing, None),
+    };
+    #[cfg(not(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    )))]
+    let _unused = pending;
     signals
         .watch(stopping, closing)
         .map_err(|e| format!("cannot wait for signals: {e}"))?;
@@ -698,6 +837,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
                 }
             })
             .map_err(|e| format!("cannot start the mDNS thread: {e}"))?;
+    }
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    if let Some(satellite) = satellite {
+        satellite.launch()?;
     }
     eprintln!(
         "serving the ESPHome native API as {} on {bound} with {mode}",
@@ -872,6 +1018,7 @@ mod tests {
     #[test]
     fn the_usage_lists_exactly_the_options_this_build_supports() {
         let voice_input = cfg!(feature = "simulated-voice-input");
+        let wake = voice_input || cfg!(all(feature = "satellite", opendot_ul9));
         let output = cfg!(feature = "simulated-output");
         let announce = cfg!(feature = "announce");
         let https = cfg!(feature = "announce-https");
@@ -880,6 +1027,7 @@ mod tests {
             ("--listen", true),
             ("--weekly-lab", cfg!(feature = "weekly-lab")),
             ("--name", true),
+            ("--name-file", true),
             ("--interface", true),
             ("--mac", true),
             ("--encryption-key-file", true),
@@ -887,7 +1035,7 @@ mod tests {
             ("--mdns-listen", true),
             ("--sensors", true),
             ("--voice", true),
-            ("--wake-word", voice_input),
+            ("--wake-word", wake),
             ("--simulated-speech", voice_input),
             ("--output", output),
             ("--announce-source", announce),
@@ -906,7 +1054,9 @@ mod tests {
         for (flag, supported) in options {
             let refused = refusal(&[flag, "x", "--end", "x"]);
             let known = refused != format!("unknown option {flag}");
-            let unusable = !voice_input && ["--wake-word", "--simulated-speech"].contains(&flag);
+            let unusable = !voice_input
+                && !(wake && flag == "--wake-word")
+                && ["--wake-word", "--simulated-speech"].contains(&flag);
             assert_eq!(known, supported || unusable, "{flag}: {refused}");
             if unusable {
                 assert_eq!(
@@ -925,12 +1075,25 @@ mod tests {
     }
 
     #[test]
+    fn the_name_and_the_name_file_exclude_each_other() {
+        assert_eq!(
+            refusal(&["--name", "a", "--name-file", "/nonexistent/name"]),
+            "use --name or --name-file, not both"
+        );
+        assert_eq!(
+            refusal(&["--name-file", "/nonexistent/name", "--name", "a"]),
+            "use --name or --name-file, not both"
+        );
+    }
+
+    #[test]
     fn the_check_usage_matches_what_the_check_uses() {
         let seconds = format!("within {} s", check::DEADLINE.as_secs_f32());
         for text in [
             api::DEFAULT_LISTEN,
             api::DEFAULT_INTERFACE,
             check::KEY_FILE,
+            name_file::DEVICE_NAME_FILE,
             &seconds,
             "no options",
         ] {
@@ -975,7 +1138,14 @@ mod tests {
             ("--mdns", "needs --encryption-key-file"),
             ("--mdns-listen", "needs --mdns"),
             ("--voice", "needs --encryption-key-file"),
-            ("--wake-word", "needs --voice simulated-ul9"),
+            (
+                "--wake-word",
+                if cfg!(feature = "simulated-voice-input") {
+                    "needs --voice simulated-ul9"
+                } else {
+                    "needs --voice ul9"
+                },
+            ),
             ("--simulated-speech", "needs --voice simulated-ul9"),
             ("--output", "needs --encryption-key-file"),
             ("--announce-source", "needs --output"),
@@ -1005,7 +1175,14 @@ mod tests {
         #[cfg(feature = "simulated-voice-input")]
         for name in ["simulated-ul9", "simulated-ul9:1000:unverified:stepped"] {
             assert!(voice_input::profile(name).is_some(), "{name}");
+            let name = name.replace("ul9", "satellite");
+            assert!(voice_input::satellite_profile(&name).is_some(), "{name}");
+            assert!(voice.contains(name.split(':').next().unwrap()));
         }
+        assert_eq!(
+            voice.contains("|ul9"),
+            cfg!(all(feature = "satellite", opendot_ul9))
+        );
         #[cfg(feature = "simulated-output")]
         {
             let values = meaning("--output").unwrap().0.strip_prefix("--output ");
@@ -1032,10 +1209,30 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "satellite", opendot_ul9))]
+    #[test]
+    fn the_satellite_voice_needs_the_key_and_takes_no_simulated_speech() {
+        let mut pending: Pending = None;
+        let plain = Options::default();
+        let refused = choose("ul9", &plain, false, &mut pending).err().unwrap();
+        assert_eq!(refused, "--voice ul9 needs --encryption-key-file");
+        let speech = Options {
+            speech: vec![PathBuf::from("speech.pcm")],
+            ..Options::default()
+        };
+        let refused = choose("ul9", &speech, true, &mut pending).err().unwrap();
+        assert_eq!(
+            refused,
+            "--simulated-speech cannot be used with --voice ul9"
+        );
+        assert!(pending.is_none());
+    }
+
     #[test]
     fn no_build_opens_a_live_input() {
         for name in [
             "live",
+            #[cfg(not(all(feature = "satellite", opendot_ul9)))]
             "ul9",
             "mic",
             "hw:0,0",

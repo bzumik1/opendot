@@ -1,4 +1,5 @@
 use super::{CAPTURE, OpenError, Owned, check};
+use crate::capture::Fault;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 unsafe extern "C" {
@@ -88,7 +89,14 @@ pub(super) const LOOPBACK: Target = Target {
     address: c"hw:0,1,0",
 };
 
-struct Control(*mut c_void);
+pub(super) struct Control(pub(super) *mut c_void);
+
+impl Control {
+    pub(super) fn close(mut self) -> Result<(), Fault> {
+        let raw = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        check(unsafe { snd_ctl_close(raw) })
+    }
+}
 
 impl Drop for Control {
     fn drop(&mut self) {
@@ -134,17 +142,14 @@ impl Target {
         }
     }
 
-    pub(super) fn check_control(
-        &self,
-        verify: impl FnOnce(*mut c_void) -> Result<(), OpenError>,
-    ) -> Result<(), OpenError> {
+    pub(super) fn open_control(&self) -> Result<Control, OpenError> {
         let mut raw = std::ptr::null_mut();
         unsafe {
             check(snd_ctl_open(&raw mut raw, c"hw:0".as_ptr(), 0))?;
             if raw.is_null() {
                 return Err(OpenError::Card);
             }
-            let mut ctl = Control(raw);
+            let ctl = Control(raw);
             if snd_ctl_type(raw) != 0 {
                 return Err(OpenError::NotHardware);
             }
@@ -168,10 +173,17 @@ impl Target {
             snd_pcm_info_set_stream(info.raw, CAPTURE);
             check(snd_ctl_pcm_info(raw, info.raw))?;
             self.verify(&info)?;
-            verify(raw)?;
-            ctl.0 = std::ptr::null_mut();
-            check(snd_ctl_close(raw))?;
+            Ok(ctl)
         }
+    }
+
+    pub(super) fn check_control(
+        &self,
+        verify: impl FnOnce(*mut c_void) -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        let ctl = self.open_control()?;
+        verify(ctl.0)?;
+        ctl.close()?;
         Ok(())
     }
 

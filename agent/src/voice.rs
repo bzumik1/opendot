@@ -155,6 +155,7 @@ impl Mute {
 
 #[cfg(any(
     feature = "simulated-peripherals",
+    feature = "simulated-voice-input",
     all(feature = "ul9-button", opendot_ul9)
 ))]
 #[derive(Clone, Copy)]
@@ -1263,6 +1264,7 @@ impl Voice {
 
     #[cfg(any(
         feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
         all(feature = "ul9-button", opendot_ul9)
     ))]
     pub(crate) fn action_press(&self) -> ActionPress {
@@ -1276,6 +1278,7 @@ impl Voice {
 
     #[cfg(any(
         feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
         all(feature = "ul9-button", opendot_ul9)
     ))]
     pub(crate) fn action_release(&self, press: &ActionPress) -> Result<(), Refused> {
@@ -1326,6 +1329,7 @@ impl Voice {
 
     #[cfg(any(
         feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
         all(feature = "ul9-button", opendot_ul9)
     ))]
     pub fn set_switch(&self, mute: Mute) {

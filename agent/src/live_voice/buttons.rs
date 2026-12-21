@@ -1,3 +1,4 @@
+use crate::keys::{Keys, run};
 use crate::voice::{Mute, Voice};
 use micprobe::{hardware::HardwareSwitch, mute_sensor::Polarity as Verified};
 #[cfg(feature = "ul9-improv")]
@@ -10,7 +11,7 @@ use opendot_peripherals::{
 };
 use std::{io, path::Path, sync::Arc, thread, time::Duration};
 
-pub(super) fn open(path: &Path) -> Result<Buttons, String> {
+pub(crate) fn open(path: &Path) -> Result<Buttons, String> {
     let polarity = match HardwareSwitch::verified_polarity() {
         Verified::SetMeansMuted => Polarity::SetIsMuted,
         Verified::SetMeansUnmuted => Polarity::SetIsUnmuted,
@@ -23,12 +24,7 @@ pub(super) fn open(path: &Path) -> Result<Buttons, String> {
     Buttons::open(path, &info, polarity).map_err(|e| e.to_string())
 }
 
-trait Panel {
-    fn next(&mut self) -> io::Result<(Decision, bool, Switch)>;
-    fn window(&mut self, voice: &Voice) -> io::Result<()>;
-}
-
-impl Panel for Buttons {
+impl Keys for Buttons {
     fn next(&mut self) -> io::Result<(Decision, bool, Switch)> {
         let decision = self.poll(Duration::from_millis(20))?;
         Ok((decision, self.action_pending(), self.mute()))
@@ -56,42 +52,6 @@ impl Panel for Buttons {
 fn declined(cancel: impl FnOnce()) -> io::Result<()> {
     cancel();
     eprintln!("Long Action press cancelled, this build has no Improv window");
-    Ok(())
-}
-
-fn run(mut panel: impl Panel, voice: &Voice) -> io::Result<()> {
-    let mut held = None;
-    let mut previous = None;
-    while voice.closing().is_none() {
-        let press = held.take().unwrap_or_else(|| voice.action_press());
-        let (decision, pending, switch) = panel.next()?;
-        if voice.closing().is_some() {
-            break;
-        }
-        if decision == Decision::Window {
-            voice.set_switch(Mute::Unknown);
-            previous = None;
-            if let Err(error) = panel.window(voice) {
-                eprintln!("Improv window ended, {}", error.kind());
-            }
-            continue;
-        }
-        if previous != Some(switch) {
-            voice.set_switch(match switch {
-                Switch::On => Mute::On,
-                Switch::Off => Mute::Off,
-                Switch::Unknown => Mute::Unknown,
-            });
-            previous = Some(switch);
-        }
-        if pending {
-            held = Some(press);
-        } else if decision == Decision::Assist
-            && let Err(reason) = voice.action_release(&press)
-        {
-            eprintln!("Action refused, {reason}");
-        }
-    }
     Ok(())
 }
 
@@ -137,7 +97,7 @@ mod tests {
     const OPEN: Tick = (Decision::Window, false, Switch::Off);
 
     struct Script<F, W>(F, W);
-    impl<F: FnMut() -> io::Result<Tick>, W: FnMut(&Voice) -> io::Result<()>> Panel for Script<F, W> {
+    impl<F: FnMut() -> io::Result<Tick>, W: FnMut(&Voice) -> io::Result<()>> Keys for Script<F, W> {
         fn next(&mut self) -> io::Result<Tick> {
             (self.0)()
         }
@@ -366,7 +326,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "ul9-improv"))]
-    impl Panel for Gesture<'_> {
+    impl Keys for Gesture<'_> {
         fn next(&mut self) -> io::Result<Tick> {
             let status = self.voice.status();
             match self.steps.len() {

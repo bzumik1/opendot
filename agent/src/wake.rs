@@ -64,6 +64,15 @@ impl Listener {
         self.heard.is_some()
     }
 
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    pub fn into_detector(mut self) -> Detector {
+        self.detector.reset();
+        self.detector
+    }
+
     pub fn clear(&mut self) {
         if self.heard.take().is_some() {
             self.detector.reset();
