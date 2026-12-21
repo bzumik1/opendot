@@ -14,6 +14,7 @@
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -692,7 +693,8 @@ static pid_t spawn(void)
 	null = open("/dev/null", O_RDONLY);
 	if (null < 0 || dup2(null, 0) < 0)
 		_exit(127);
-	close_range(3, ~0U, 0);
+	if (syscall(SYS_close_range, 3U, ~0U, 0U) < 0)
+		_exit(127);
 	execve(CHILD_PATH, argv, envp);
 	_exit(127);
 }

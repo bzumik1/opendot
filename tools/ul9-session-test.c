@@ -21,7 +21,17 @@ static int fake_kmsg_close(int fd);
 #define UL9_KMSG_READ(fd, buf, len) fake_kmsg_read(fd, buf, len)
 #define UL9_KMSG_CLOSE(fd) fake_kmsg_close(fd)
 
+#ifndef UL9_ASSIST
+#include <unistd.h>
+static int fail_close_range;
+#define syscall(nr, ...) (fail_close_range && (nr) == SYS_close_range ? -1L : syscall(nr, __VA_ARGS__))
+#endif
+
 #include "ul9-session.c"
+
+#ifndef UL9_ASSIST
+#undef syscall
+#endif
 
 #include <dirent.h>
 #include <sys/resource.h>
@@ -1978,6 +1988,15 @@ static void test_inherited_state(void)
 	checkf(!strcmp(r.out, "self argc=1 env=0 fds=0 blocked=0 default=1 lock=busy stdin=eof\n"),
 	       "child environment: %s", r.out);
 	fake_reset();
+#ifndef UL9_ASSIST
+	fail_close_range = 1;
+	run(&r, "trial", "selfcheck", &ign);
+	fail_close_range = 0;
+	expect_trial("cannot close inherited descriptors", &r, RC_FAILED, STEPS, 0);
+	checkf(strstr(r.err, "exited with status 127") != NULL && !r.out[0],
+	       "child must not execute after close failure");
+	fake_reset();
+#endif
 	run(&r, "trial", "fail", &ign);
 	expect_trial("exit status with SIGCHLD ignored", &r, RC_FAILED, STEPS, 1);
 	checkf(strstr(r.err, "exited with status 3") != NULL, "child status: %s", r.err);
