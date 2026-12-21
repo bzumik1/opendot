@@ -355,6 +355,10 @@ All fields start at zero on bind. Probe schedules an initial clear, so the first
 
 An interrupt may already be pending before the worker takes the lock. A failed read leaves the bits unknown. A change after F5 and before acknowledgement can disappear during the clear. The worker sets F4 bit 0, sleeps and clears it. Each step reads, modifies and writes F4 under `i2c_lock`. Other F4 updates for software mute, ADC reset, direction or the 45575 external interrupt mask can run between steps and carry the sampled clear bit into another write. The window lock does not serialize those writers. A failed second step can leave clear asserted. This metadata observes no F4 value and cannot establish acknowledgement on the device, physical press time, state polarity, microphone cutoff or latency. It does not change `VERIFIED`.
 
+For offline comparison, pipe exactly two complete `mute_irq_meta` lines in chronological order into `python3 -IB tools/mute-irq-check.py`. Establish the same boot, device and uninterrupted driver binding independently. The lines carry no identity. A rebind can reset the counters without an obvious decrease. Discard the pair if continuity is uncertain or either read failed.
+
+Exit 0 means the two snapshots are identical. Exit 1 reports the number of intervening windows and observations of each bit. Exit 2 rejects malformed data, faults, saturation or inconsistent history. Every changed generation counts as activity even if both bit counts are unchanged. Identical snapshots can miss pending work. No result authorizes audio or proves a press count, polarity or timing.
+
 **The user-space part** is `micprobe mute --source direct --input /dev/input/eventN --cpld /sys/bus/i2c/devices/N-0008`. For each sample it prints the raw level with its interval, sequence number and age, the evdev state, and a comparison. A read counts only if all of this holds; otherwise the sample has no state and names the fault:
 
 | Check | Fault |

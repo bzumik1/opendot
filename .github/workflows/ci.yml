@@ -59,6 +59,7 @@ jobs:
       - name: Check mute logs and process supervision with simulated input
         run: |
           python3 -IB tools/mute_log_check_test.py
+          python3 -IB tools/mute_irq_check_test.py
           cargo build --locked -p opendot-agent
           sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:
