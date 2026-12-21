@@ -602,6 +602,132 @@ mod tests {
 
     const KINDS: [&str; 4] = ["empty", "cut frame", "stray byte", "oversized"];
 
+    fn restart_offsets(
+        ends: &[u64],
+        first: usize,
+        (before, after): (u64, u64),
+        stride: usize,
+        reference_offset: usize,
+        skipped: impl Fn(u64) -> usize,
+    ) -> Vec<std::ops::RangeInclusive<usize>> {
+        let offset = |index: usize, end: u64, start: u64| {
+            (index + 1) * stride + skipped(end - start) - reference_offset
+        };
+        let mut latest = 0;
+        let mut ranges = Vec::new();
+        for (index, &end) in ends.iter().enumerate().skip(first) {
+            let from = before.max(latest);
+            if end > from && from <= after {
+                let until = after.min(end - 1);
+                ranges.push(offset(index, end, from)..=offset(index, end, until));
+            }
+            latest = latest.max(end);
+        }
+        ranges.sort_by_key(|range| *range.start());
+        let mut merged: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if *range.start() <= last.end() + 1 => {
+                    *last = *last.start()..=*last.end().max(range.end());
+                }
+                _ => merged.push(range),
+            }
+        }
+        merged
+    }
+
+    #[test]
+    fn restart_offsets_cover_every_start_in_the_bracket() {
+        const STRIDE: usize = 320;
+        const LEAD: usize = 40;
+        let Built { capture, .. } = build(stepped(), &options(None)).unwrap();
+        let reference_offset = capture.input.reference_offset();
+        let skipped = |since| capture.tap.skipped_samples_since(since);
+        let padded = |ends: &[u64]| [&[0; LEAD][..], ends].concat();
+        let offsets = |ends: &[u64], first: usize, bracket| {
+            let ends = padded(ends);
+            restart_offsets(
+                &ends,
+                LEAD + first,
+                bracket,
+                STRIDE,
+                reference_offset,
+                skipped,
+            )
+        };
+        let cases: [(&[u64], usize, (u64, u64)); 12] = [
+            (
+                &[15_000_000, 35_000_000, 55_000_000],
+                0,
+                (14_980_000, 15_020_000),
+            ),
+            (&[15_000_000, 40_000_000], 0, (14_999_999, 15_000_000)),
+            (&[15_000_000, 35_200_000], 0, (14_900_000, 15_100_000)),
+            (&[15_000_000, 75_000_000], 0, (14_990_000, 15_010_000)),
+            (&[15_000_000, 35_000_000], 0, (20_000_000, 20_050_000)),
+            (
+                &[15_000_000, 14_000_000, 14_500_000, 15_030_000],
+                0,
+                (14_990_000, 15_040_000),
+            ),
+            (
+                &[15_030_000, 15_000_000, 15_060_000],
+                0,
+                (14_990_000, 15_070_000),
+            ),
+            (
+                &[15_000_000, 15_020_000, 15_010_000, 15_040_000],
+                0,
+                (14_990_000, 15_050_000),
+            ),
+            (
+                &[15_000_000, 15_000_000, 15_050_000],
+                0,
+                (14_990_000, 15_060_000),
+            ),
+            (
+                &[15_000_000, 40_000_000, 60_000_000],
+                1,
+                (14_999_000, 15_001_000),
+            ),
+            (&[15_000_000, 15_020_000], 0, (15_020_000, 15_030_000)),
+            (&[15_000_000, 15_020_000], 0, (0, 0)),
+        ];
+        for (ends, first, (before, after)) in cases {
+            let ranges = offsets(ends, first, (before, after));
+            assert!(
+                ranges
+                    .windows(2)
+                    .all(|pair| pair[0].end() + 1 < *pair[1].start()),
+                "{ranges:?}"
+            );
+            let all = padded(ends);
+            let expected: std::collections::BTreeSet<usize> = (before..=after)
+                .filter_map(|start| {
+                    let (index, &end) = all
+                        .iter()
+                        .enumerate()
+                        .skip(LEAD + first)
+                        .find(|&(_, &end)| end > start)?;
+                    Some((index + 1) * STRIDE + skipped(end - start) - reference_offset)
+                })
+                .collect();
+            let found: std::collections::BTreeSet<usize> =
+                ranges.iter().flat_map(|range| range.clone()).collect();
+            assert_eq!(found, expected, "{ends:?} first={first} {before}..={after}");
+        }
+        let ends = [15_000_000, 40_000_000];
+        let at = |start| *offsets(&ends, 0, (start, start))[0].start();
+        assert!(at(15_000_000) < at(14_999_999));
+        assert_eq!(offsets(&ends, 0, (14_999_999, 15_000_000)).len(), 2);
+        assert_eq!(
+            offsets(&[15_000_000, 35_200_000], 0, (14_900_000, 15_100_000)).len(),
+            1
+        );
+        assert!(offsets(&[15_000_000], 0, (15_000_000, 15_050_000)).is_empty());
+        assert!(offsets(&[15_000_000, 40_000_000], 2, (14_000_000, 16_000_000)).is_empty());
+    }
+
     #[cfg(all(opendot_aloop, feature = "announce", feature = "simulated-peripherals"))]
     mod ring_wake {
         include!("voice_input/ring_wake.rs");
@@ -879,19 +1005,17 @@ mod tests {
                 ul9::COMMAND_START
             );
         }
-        let predicted = |start| {
-            let (n, &end) = ends
-                .iter()
-                .enumerate()
-                .find(|&(_, end)| *end > start)
-                .unwrap();
-            (n + 1) * PERIOD / ul9::FACTOR + capture.tap.skipped_samples_since(end - start)
-                - capture.input.reference_offset()
-        };
-        let bounds = predicted(before)..=predicted(after);
+        let reachable = restart_offsets(
+            &ends,
+            0,
+            (before, after),
+            PERIOD / ul9::FACTOR,
+            capture.input.reference_offset(),
+            |since| capture.tap.skipped_samples_since(since),
+        );
         assert!(
-            bounds.contains(&offset),
-            "offset={offset}, bounds={bounds:?}"
+            reachable.iter().any(|range| range.contains(&offset)),
+            "offset={offset}, reachable={reachable:?}"
         );
         let safe = if press.is_some() {
             let safe = ul9::decimated(&raw[..safe_periods * BYTES], 0);

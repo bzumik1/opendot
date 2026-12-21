@@ -90,7 +90,7 @@ fn ul9_timed_ring_wake() {
         + FRAME_SAMPLES * ul9::FACTOR;
     let mut monitor = Monitor::default();
     let mut consumer = Consumer::default();
-    let (raw, first, before_blue, blue_ns, periods) = timed_stream(&source, |read| {
+    let (raw, first, before_blue, blue_ns, periods, restart) = timed_stream(&source, |read| {
         let mut buffer = vec![0; PERIOD * SLOT];
         let mut next = |capture: &mut Capture, buffer: &mut [u8]| {
             let end = read(buffer);
@@ -163,12 +163,14 @@ fn ul9_timed_ring_wake() {
         assert!(before_blue < ul9::COMMAND_START);
         let mut shown = false;
         let mut blue_ns = 0;
+        let collected = periods.len();
         monitor.step(&voice, Instant::now(), |request| {
             assert_eq!(request, Request::Show(scene::Voice::Ready));
             shown = true;
             blue_ns = (capture.clock)();
             true
         });
+        let after_blue = (capture.clock)();
         assert!(shown && voice.is_confirmed());
         voice.step(link.id, &mut consumer).unwrap();
         assert!(
@@ -194,8 +196,10 @@ fn ul9_timed_ring_wake() {
             voice.step(link.id, &mut consumer).unwrap();
             assert_eq!(voice.status().phase, "streaming");
         }
-        (raw, first, before_blue, blue_ns, periods)
+        let restart = (collected, after_blue);
+        (raw, first, before_blue, blue_ns, periods, restart)
     });
+    let (collected, after_blue) = restart;
 
     assert_eq!(capture.tap.dropped(), 0);
     assert_eq!(consumer.requests.len(), 1);
@@ -236,6 +240,22 @@ fn ul9_timed_ring_wake() {
     assert_eq!(
         matches, 1,
         "the first PCM window matches {matches} reference offsets"
+    );
+    let ends: Vec<u64> = periods
+        .iter()
+        .map(|end| end.mono_ns.saturating_sub(end.uncertainty_ns))
+        .collect();
+    let reachable = restart_offsets(
+        &ends,
+        collected,
+        (blue_ns, after_blue),
+        PERIOD / ul9::FACTOR,
+        capture.input.reference_offset(),
+        |since| capture.tap.skipped_samples_since(since),
+    );
+    assert!(
+        reachable.iter().any(|range| range.contains(&offset)),
+        "offset={offset}, reachable={reachable:?}"
     );
     let contributing = offset
         .checked_add(1)

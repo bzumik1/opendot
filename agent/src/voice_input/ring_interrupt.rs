@@ -56,6 +56,12 @@ fn stable_probes(monitor: &mut Monitor, voice: &Voice, start: Instant) -> Instan
     at
 }
 
+fn settle(opened: u64, now: u64) {
+    thread::sleep(Duration::from_nanos(
+        (opened + 50_000_000).saturating_sub(now),
+    ));
+}
+
 fn begin_run(
     voice: &Voice,
     link: &Link<'_>,
@@ -141,21 +147,23 @@ fn exercise_ring(stop: Stop) {
     let mut consumer = Consumer::default();
     timed_stream(&ul9::source(), |read| {
         let mut buffer = vec![0; PERIOD * voice_input::FRAME_BYTES];
-        let mut next = || {
+        let mut pull = || {
             let end = read(&mut buffer);
             capture.microphones.lose_frames(PERIOD as u64);
-            capture.deliver(&buffer, end)
+            (capture.deliver(&buffer, end), end.mono_ns)
         };
-        let mut open = next() == State::Open;
+        let (mut state, mut opened) = pull();
         for _ in 0..1099 {
-            if open {
+            if state == State::Open {
                 break;
             }
-            open = next() == State::Open;
+            (state, opened) = pull();
         }
-        thread::sleep(Duration::from_millis(50));
-        assert!(open);
+        assert_eq!(state, State::Open);
         stable_probes(&mut monitor, &voice, Instant::now() - STABLE);
+        settle(opened, clock());
+        let mut next = || pull().0;
+        assert_eq!(next(), State::Open);
 
         let run = begin_run(&voice, &link, &mut consumer, &mut next);
         let shown = Instant::now();
@@ -402,10 +410,16 @@ fn exercise_client(stop: Interruption) {
             let poll = clock();
             (capture.deliver(buffer, end), poll, end)
         };
-        assert!((0..1100).any(|_| pull(&mut capture, &mut buffer).0 == State::Open));
+        let mut opened = 0;
+        assert!((0..1100).any(|_| {
+            let (state, _, end) = pull(&mut capture, &mut buffer);
+            opened = end.mono_ns;
+            state == State::Open
+        }));
         assert_eq!(capture.input.state(), State::Open);
-        thread::sleep(Duration::from_millis(50));
         stable_probes(&mut monitor, &voice, Instant::now() - STABLE);
+        settle(opened, clock());
+        assert_eq!(pull(&mut capture, &mut buffer).0, State::Open);
 
         voice.start(MAX_FRAMES).unwrap();
         let accepted = thread::spawn(move || {
@@ -567,26 +581,25 @@ fn exercise_client(stop: Interruption) {
             .eq(raw.iter()),
         "raw stream discontinuity"
     );
-    let predicted = |start| {
-        let (n, &end) = ends
-            .iter()
-            .enumerate()
-            .find(|&(_, end)| *end > start)
-            .unwrap();
-        (n + 1) * PERIOD / ul9::FACTOR + capture.tap.skipped_samples_since(end - start)
-            - capture.input.reference_offset()
-    };
-    let bounds = predicted(before)..=predicted(after);
+    let reachable = restart_offsets(
+        &ends,
+        0,
+        (before, after),
+        PERIOD / ul9::FACTOR,
+        capture.input.reference_offset(),
+        |since| capture.tap.skipped_samples_since(since),
+    );
 
     let safe = ul9::decimated(&raw[..safe_periods * BYTES], 0);
     let pcm: Vec<i16> = frames.iter().flat_map(|frame| decoded(frame)).collect();
-    let found: Vec<usize> = bounds
-        .clone()
+    let found: Vec<usize> = reachable
+        .iter()
+        .flat_map(|range| range.clone())
         .filter(|&at| safe.get(at..at + pcm.len()) == Some(pcm.as_slice()))
         .collect();
     let [offset] = found[..] else {
         panic!(
-            "received PCM matches at {found:?} within {bounds:?}, safe through {} samples",
+            "received PCM matches at {found:?} within {reachable:?}, safe through {} samples",
             safe.len()
         );
     };
