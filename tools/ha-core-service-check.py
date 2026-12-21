@@ -46,7 +46,7 @@ class Echo:
         self.path = path
         self.secrets = []
 
-    async def run(self, command, timeout=40):
+    async def exchange(self, request, timeout):
         async with asyncio.timeout(timeout + 10):
             while True:
                 try:
@@ -54,12 +54,22 @@ class Echo:
                     break
                 except (FileNotFoundError, ConnectionRefusedError):
                     await asyncio.sleep(0.1)
-            writer.write(json.dumps({"command": command, "timeout": timeout}).encode() + b"\n")
+            writer.write(json.dumps(request).encode() + b"\n")
             await writer.drain()
             answer = json.loads(await reader.readline())
             writer.close()
             await writer.wait_closed()
         return answer["status"], answer["output"]
+
+    async def run(self, command, timeout=40):
+        return await self.exchange({"command": command, "timeout": timeout}, timeout)
+
+    async def hold(self, port):
+        status, output = await self.exchange({"hold": port}, 10)
+        check(status == 0, f"the test holds port {port} ({output})")
+
+    async def release(self):
+        await self.exchange({"release": True}, 10)
 
     async def ok(self, command, timeout=40):
         status, output = await self.run(command, timeout)
@@ -341,10 +351,12 @@ async def failed_starts(hass, echo, key):
     status, output = await echo.install_ram(key, "OPENDOT_SUPERVISE=/run/bench/no-start")
     check(status == 4 and "NOT ACTIVATED" in output and "\nactivated" not in output, "a start that fails: stored, not activated")
     check(not await echo.agents(), "no agent runs then")
-    await echo.ok("nc -l -p 6053 > /dev/null 2>&1 < /dev/null & sleep 0.5")
-    status, output = await echo.install_ram(key)
-    check(status == 5 and "NOT ACTIVATED" in output and "\nactivated" not in output, "a port held by another process: stored, not activated")
-    await echo.run("killall nc")
+    await echo.hold(PORT)
+    try:
+        status, output = await echo.install_ram(key)
+        check(status == 5 and "NOT ACTIVATED" in output and "\nactivated" not in output, "a port held by another process: stored, not activated")
+    finally:
+        await echo.release()
     status, output = await echo.install_ram(key)
     check(status == 0 and "\nactivated" in output, "the same key is activated once nothing is in the way")
 
