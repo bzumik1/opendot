@@ -46,3 +46,21 @@ Use Linux with unprivileged user namespaces, util-linux, iproute2, tini, GNU cor
 The hosted voice workflow runs the session and Assist suites, checks both shell scripts and compiles the loopback harness. Hosted Ubuntu images can restrict unprivileged namespace creation and overlay mounts. Run the encrypted trials locally on a compatible host. The workflow does not change host security settings or run the harness with elevated privileges.
 
 The production binary must refuse unverified mute evidence before opening a network socket. A separate test binary uses a scripted panel, synthetic input and an encrypted client. Ten rounds cover completion, disconnect and explicit refusal. Refusal must close the input without a readiness log or supervisor cue and restore the simulated controls after child exit. A final trial omits the kernel events and requires an unconfirmed restore. These checks use no physical devices or live Home Assistant instance.
+
+## Offline candidate packaging
+
+Use a trusted Linux checkout, Python 3.9 or newer, glibc with renameat2, GNU readelf, unsquashfs with -cat support and an installed ARM64 GCC with static libc. CROSS_CC selects a compiler executable and defaults to aarch64-linux-gnu-gcc. Use the same toolchain and source for reproducible supervisor bytes. Run in an offline environment with a private absolute TMPDIR. Use canonical absolute paths without symlinks and a trusted output parent owned by the caller without group or other write access. Allow room for a temporary image copy.
+
+To reproduce the reviewed stripped supervisor (SHA-256 `7bd0dfbb146fea97e5ab1cf10dcedd68d232bcab469da6f7ec34ff7951ff46b3`), set `CROSS_CC` to the absolute path of `out/build/host/bin/aarch64-linux-gcc` in the matching Buildroot tree (GCC 14.3.0). The default GNU compiler may produce a different hash.
+
+The builder accepts only the reviewed TI button image and installed agent below. Supply both pins independently of the input file. A new image requires a separate review and an update to both the builder and tests. The exact pins exclude ring, ordinary and test builds. ELF and flag checks alone cannot prove the mode.
+
+```sh
+image=/absolute/path/to/system-cannoli-base.sqfs
+image_sha=9fea62eded5f366f6bebe09b13c93e36a4840e6d8714597287616cecc5b21582
+agent_sha=bf904c06278674e3589ccf86afd83e6263017a337e980eda5e3133f9272788d9
+tools/test-build-ul9-assist.sh "$image"
+tools/build-ul9-assist.py "$image" "$image_sha" "$agent_sha" "$TMPDIR/candidate"
+```
+
+The test uses Bash and GNU coreutils and compares two builds. The builder prints SHA-256 checksums relative to the fresh 0700 directory. Its only entries are the single-link 0700 executables ul9-assist and opendot-agent-ul9. The supervisor is static. The agent requires the matching ARM64 musl runtime with /lib/ld-musl-aarch64.so.1, libasound.so.2, libgcc_s.so.1 and libc.so. Neither executable runs during packaging. The directory includes no runtime libraries or keys. This step generates no keys, changes no image or startup configuration and provides no evidence of deployment readiness.
