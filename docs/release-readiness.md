@@ -1,6 +1,6 @@
 # Release evidence checklist
 
-This page tracks the evidence behind the 21 open items of the [production checklist (#21)](https://github.com/bzumik1/opendot/issues/21) as of 20 December 2026. It does not declare readiness. **No supported installation exists** ([recovery limits](recovery-limits.md)), and no item below is complete.
+This page tracks the evidence behind the 21 open items of the [production checklist (#21)](https://github.com/bzumik1/opendot/issues/21) as of 21 December 2026. It does not declare readiness. **No supported installation exists** ([recovery limits](recovery-limits.md)), and no item below is complete.
 
 ## Reading this page
 
@@ -108,7 +108,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 14. On-device wake word, Assist, TTS and media
 
-- **Evidence.** Simulated: generated frames, a software output and virtual loopback ([voice satellite](voice-satellite.md#limits), [voice input](voice-input.md), [player loop](player-loop.md), [announcements](announcements.md)). No test opens an Echo microphone or speaker. The ALSA 4 of 10 result and the separate 28-case pass above apply. On stock Core 2026.12.2 a lost stop during mute let intent processing start on partial synthetic speech ([stock and patched Core runs](voice-satellite.md#mute-when-the-cancellation-cannot-reach-core)). That shows a risk with synthetic PCM and a fixed-sentence recognizer. In one later run with delayed synthetic recognition, a template lamp turned on after the lost stop on stock Core and stayed off with the disposable overlay ([third virtual lamp experiment](voice-satellite.md#mute-with-a-lost-stop-in-a-third-virtual-lamp-experiment)). Whether a real appliance would act or a real speech engine would behave this way is unproven.
+- **Evidence.** Simulated: generated frames, a software output and virtual loopback ([voice satellite](voice-satellite.md#limits), [voice input](voice-input.md), [player loop](player-loop.md), [announcements](announcements.md)). No test opens an Echo microphone or speaker. The ALSA 4 of 10 result and the separate 28-case pass above apply. On stock Core 2026.12.2 a lost stop during mute let intent processing start on partial synthetic speech ([stock and patched Core runs](voice-satellite.md#mute-when-the-cancellation-cannot-reach-core)). That shows a risk with synthetic PCM and a fixed-sentence recognizer. In one later run with delayed synthetic recognition, a template lamp turned on after the lost stop on stock Core and stayed off with the disposable overlay ([third virtual lamp experiment](voice-satellite.md#mute-with-a-lost-stop-in-a-third-virtual-lamp-experiment)). The check script now repeats this lost-stop case in two modes, one that only records the stock outcome and one that requires cancellation with the overlay, each with one run on 21 December 2026 ([repeatable modes](voice-satellite.md#repeating-the-lost-stop-with-a-lamp-in-a-check)). Whether a real appliance would act or a real speech engine would behave this way is unproven.
 - **Missing.** Live microphone, wake, Assist round trip, spoken answer and media on a device with acoustic evidence, and a cause or fix for the intermittent `Xrun`. The microphone input refuses startup pending mute evidence.
 
 ### 15. LEDs, mute, volume and reconnect

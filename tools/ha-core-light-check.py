@@ -22,6 +22,9 @@ LAMPS = ("test_lamp", "other_lamp", "private_lamp")
 PAUSE = 12000
 REMOTE = "turn on other lamp"
 REPLY = "Turned on the light"
+STOP_BYTES = 44800
+STOP_DELAY = 5.0
+PRESS_MS = 100
 
 
 def recordings(word, commands):
@@ -62,10 +65,11 @@ def score(audio, template):
     return float(np.max(matches / np.maximum(scale, 1.0)))
 
 
-def recognize(audio):
+def recognize(audio, report=True):
     scores = sorted(((score(audio, clip), text) for text, clip in commands.items()), reverse=True)
     (best, text), (other, _) = scores[:2]
-    say(f"best candidate {text} score={best:.3f} other={other:.3f} samples={len(audio) // 2}")
+    if report:
+        say(f"best candidate {text} score={best:.3f} other={other:.3f} samples={len(audio) // 2}")
     return text if best >= 0.8 and best - other > 0.15 else None
 
 
@@ -138,6 +142,183 @@ async def interrupt(hass, agent, satellite, lamp):
           "wake gap: no additional wake or run on recovery")
 
 
+async def enroll(hass, agent, port, key, wrong_key):
+    await agent.wait_for(0, "serving")
+    await wired.check_profile(agent, agent.source)
+    entry = await core.add_device(hass, port, key, wrong_key)
+    satellite, _ = await core.check_entities(hass, entry)
+    await agent.wait_for(0, "voice: client subscribed")
+    area = area_registry.async_get(hass).async_get_or_create("Test Room")
+    entities = entity_registry.async_get(hass)
+    device = entities.async_get(satellite.entity_id).device_id
+    device_registry.async_get(hass).async_update_device(device, area_id=area.id)
+    other = area_registry.async_get(hass).async_get_or_create("Other Room")
+    for name in LAMPS:
+        entity = f"light.{name}"
+        location = other if name == "other_lamp" else area
+        entities.async_update_entity(entity, area_id=location.id)
+        async_expose_entity(hass, "conversation", entity, name != "private_lamp")
+    await hass.async_block_till_done()
+    check(all(hass.states.is_state(f"light.{name}", STATE_OFF) for name in LAMPS), "all lamps start off")
+    await core.quiet_start(hass, agent)
+    return entry, satellite, entities
+
+
+def lamp_states(*test):
+    return {"test_lamp": list(test), "other_lamp": [], "private_lamp": []}
+
+
+class Lamps:
+    def __init__(self, hass):
+        self.hass = hass
+        self.events = {name: core.Satellite(hass, f"light.{name}") for name in LAMPS}
+        self.polled = {name: [] for name in LAMPS}
+        self.poller = asyncio.create_task(self.poll())
+
+    async def poll(self):
+        last = {name: STATE_OFF for name in LAMPS}
+        while True:
+            for name in LAMPS:
+                state = self.hass.states.get(f"light.{name}").state
+                if state != last[name]:
+                    last[name] = state
+                    self.polled[name].append(state)
+            await asyncio.sleep(0.01)
+
+    async def stop(self):
+        self.poller.cancel()
+        await asyncio.gather(self.poller, return_exceptions=True)
+
+    def changes(self, label):
+        check(not self.poller.done(), f"{label}: the polling observer is still running")
+        seen = {name: observer.states for name, observer in self.events.items()}
+        check(seen == self.polled, f"{label}: the event and polling observers agree on every lamp")
+        return seen
+
+
+async def start_turn(hass, agent, number):
+    await wired.until_open(agent)
+    await asyncio.sleep(2)
+    count, runs, mark = len(hass.data["opendot_test"]), core.pipeline_runs(hass), agent.mark()
+    await agent.command(f"say {number}")
+    await agent.wait_for(mark, 'wake: heard "Okay Nabu"')
+    [run] = await wired.logged(agent, mark, r"voice: run (\d+) requested")
+    await wired.logged(agent, mark, r"input: started at frame (\d+)")
+    return count, runs, mark, run
+
+
+async def control(hass, agent, satellite, lamps, number, text, state, expected):
+    label = f"control {text}"
+    calls = hass.data["opendot_test"]
+    hass.data["opendot_test_delay"] = 0
+    count, runs, mark, _ = await start_turn(hass, agent, number)
+    await agent.wait_for(mark, " event run-end")
+    await core.until(lambda: satellite.state == "idle", f"{label}: the satellite returns to idle")
+    fresh = core.new_runs(hass, runs)
+    check(len(fresh) == 1 and len(calls) == count + 1 and calls[-1].outcome == "finished",
+          f"{label}: one Assist run with one completed STT call")
+    data = {str(event.type): event.data for event in fresh[0].events}
+    check(data["stt-end"]["stt_output"]["text"] == text, f"{label}: the transcript matches")
+    check(data["intent-end"]["intent_output"]["response"]["response_type"] == "action_done",
+          f"{label}: Home Assistant accepts the intent")
+    await core.until(lambda: hass.states.is_state(LAMP, state), f"{label}: the test lamp turns {state}")
+    await core.quiet(hass, agent, label)
+    check(lamps.changes(label) == expected, f"{label}: only the test lamp changed")
+
+
+async def unmute(agent):
+    mark = agent.mark()
+    await agent.command("release")
+    await wired.logged(agent, mark, r"released at frame (\d+)")
+    await wired.logged(agent, mark, r"input: open at frame (\d+)")
+
+
+async def interrupted(hass, agent, proxy, lamps, lose, cancel):
+    label = "lost stop" if lose else "delivered stop"
+    calls = hass.data["opendot_test"]
+    hass.data["opendot_test_delay"] = STOP_DELAY
+    lit = len(lamps.changes(label)["test_lamp"])
+    count, runs, mark, run = await start_turn(hass, agent, 3)
+    await core.until(lambda: len(calls) == count + 1 and len(calls[-1].audio) >= STOP_BYTES,
+                     f"{label}: audio reaches 1.4 s at the test STT")
+    call = calls[-1]
+    check(recognize(bytes(call.audio[:STOP_BYTES]), report=False) == "lights on",
+          f"{label}: the complete phrase is at the STT before the mute")
+    action = agent.mark()
+    if lose:
+        proxy.flowing.clear()
+    try:
+        answer = await agent.command(f"press {PRESS_MS}")
+        check(not answer.startswith("voice: refused"), f"{label}: the local mute is accepted")
+        await core.until(lambda: wired.aborts.abort_line(agent.lines, action, run),
+                         f"{label}: the agent aborts the run for the mute")
+        if lose:
+            async with asyncio.timeout(2):
+                while " draining, " not in await agent.command("status"):
+                    await asyncio.sleep(0.01)
+            check(call.outcome == "listening", f"{label}: Core is still listening, the stop did not arrive")
+            accepted, cut = proxy.accepted, agent.mark()
+            proxy.cut()
+    finally:
+        proxy.flowing.set()
+    if lose:
+        await agent.wait_for(cut, "client subscribed", 90)
+        check("voice: mute on" in await agent.command("status"), f"{label}: the mute survives the reconnection")
+    await core.until(lambda: call.outcome != "listening", f"{label}: the STT call ends", 15)
+    await core.quiet(hass, agent, label)
+    check("voice: mute on" in await agent.command("status"), f"{label}: the mute is kept")
+    fresh = core.new_runs(hass, runs)
+    check(len(fresh) == 1 and "stt-start" in core.event_names(fresh[0]),
+          f"{label}: one Assist run reached speech recognition")
+    names = core.event_names(fresh[0])
+    executed = "intent-start" in names
+    check(len(calls) == count + 1, f"{label}: exactly one STT call")
+    check(len(agent.since(mark, "wake: heard")) == 1 and len(agent.since(mark, " requested")) == 1,
+          f"{label}: no second wake or run")
+    if lose:
+        seen = [line for line in agent.lines[cut:] if "client gone" in line or "client subscribed" in line]
+        check(len(seen) == 2 and "client gone" in seen[0] and "client subscribed" in seen[1]
+              and proxy.accepted == accepted + 1, f"{label}: one fresh subscription over one new connection")
+    changed = lamps.changes(label)
+    check(not changed["other_lamp"] and not changed["private_lamp"],
+          f"{label}: the other room and the unexposed lamp never change")
+    acted = changed["test_lamp"][lit:]
+    check(acted == ([STATE_ON] if executed else []),
+          f"{label}: the test lamp turns on exactly when intent processing started")
+    if cancel:
+        check(call.outcome == "CancelledError" and "stt-end" not in names and not executed,
+              f"{label}: recognition is cancelled without an intent or a lamp action")
+    else:
+        check(call.outcome in ("CancelledError", "finished"), f"{label}: known recognition outcome")
+        say(f"note: {label}: recognition={call.outcome}, intent processing started={executed}, test lamp changes={acted}")
+
+
+async def lost_stop(hass, binary, key_file, key, wrong_key):
+    port = core.free_port()
+    proxy = wired.load("ha-core-stall-check").Proxy(port)
+    agent = core.Agent(binary, port, str(key_file))
+    lamps = None
+    try:
+        hass.data["opendot_test_recognize"] = recognize
+        await core.add_speech(hass)
+        _, satellite, _ = await enroll(hass, agent, proxy.port, key, wrong_key)
+        lamps = Lamps(hass)
+        await control(hass, agent, satellite, lamps, 3, "lights on", STATE_ON, lamp_states(STATE_ON))
+        await control(hass, agent, satellite, lamps, 4, "lights off", STATE_OFF, lamp_states(STATE_ON, STATE_OFF))
+        await interrupted(hass, agent, proxy, lamps, lose=False, cancel=True)
+        await unmute(agent)
+        await interrupted(hass, agent, proxy, lamps, lose=True, cancel=args.lost_stop == "cancel")
+    finally:
+        proxy.flowing.set()
+        try:
+            if lamps:
+                await lamps.stop()
+        finally:
+            await agent.kill()
+    log = "".join(core.Agent.log)
+    check(key not in log and wrong_key not in log, "no key in the agent log")
+
+
 async def scenario(hass, binary, key_file, key, wrong_key, external=None):
     port = core.free_port() if external is None else external.port
     observer = core.Satellite
@@ -150,24 +331,7 @@ async def scenario(hass, binary, key_file, key, wrong_key, external=None):
     try:
         hass.data["opendot_test_recognize"] = recognize
         await core.add_speech(hass)
-        await agent.wait_for(0, "serving")
-        await wired.check_profile(agent, agent.source)
-        entry = await core.add_device(hass, port, key, wrong_key)
-        satellite, _ = await core.check_entities(hass, entry)
-        await agent.wait_for(0, "voice: client subscribed")
-        area = area_registry.async_get(hass).async_get_or_create("Test Room")
-        entities = entity_registry.async_get(hass)
-        device = entities.async_get(satellite.entity_id).device_id
-        device_registry.async_get(hass).async_update_device(device, area_id=area.id)
-        other = area_registry.async_get(hass).async_get_or_create("Other Room")
-        for name in LAMPS:
-            entity = f"light.{name}"
-            location = other if name == "other_lamp" else area
-            entities.async_update_entity(entity, area_id=location.id)
-            async_expose_entity(hass, "conversation", entity, name != "private_lamp")
-        await hass.async_block_till_done()
-        check(all(hass.states.is_state(f"light.{name}", STATE_OFF) for name in LAMPS), "all lamps start off")
-        await core.quiet_start(hass, agent)
+        entry, satellite, entities = await enroll(hass, agent, port, key, wrong_key)
         if args.answers:
             items = entity_registry.async_entries_for_config_entry(entities, entry.entry_id)
             [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
@@ -276,8 +440,11 @@ if __name__ == "__main__":
     parser.add_argument("--gap", action="store_true")
     parser.add_argument("--answers", action="store_true")
     parser.add_argument("--feedback", action="store_true")
+    parser.add_argument("--lost-stop", choices=("record", "cancel"))
     args = parser.parse_args()
     args.answers = args.answers or args.feedback
+    if args.lost_stop and (args.gap or args.answers):
+        parser.error("--lost-stop excludes --gap, --answers and --feedback")
     word = (args.recordings / "word.pcm").read_bytes()
     commands = {f"lights {name}": (args.recordings / f"{name}.pcm").read_bytes() for name in ("on", "off")}
     core.Agent.source = args.source
@@ -311,4 +478,4 @@ if __name__ == "__main__":
         path.write_bytes(audio)
         core.Agent.options += ["--simulated-speech", str(path)]
     core.CONFIGURATION += configuration()
-    core.run(args.agent, scenario)
+    core.run(args.agent, scenario if args.lost_stop is None else lost_stop)

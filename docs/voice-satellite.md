@@ -369,7 +369,7 @@ The separate aioesphomeapi check takes over from an unresponsive client and wait
 sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent loss
 ```
 
-Only `loss` applies the [experimental Core patch](../tools/ha-core-loss.patch). It extracts the ESPHome satellite module from the pinned Core 2026.12.2 image, checks the original and patched SHA-256 values, and mounts the modified file read-only over that module in a network-isolated test container. The scratch directory is removed on exit. The stock image, other test modes and installed Home Assistant instances remain unchanged.
+Only `loss` and `wake-light-loss` apply the [experimental Core patch](../tools/ha-core-loss.patch). It extracts the ESPHome satellite module from the pinned Core 2026.12.2 image, checks the original and patched SHA-256 values, and mounts the modified file read-only over that module in a network-isolated test container. The scratch directory is created under `target/` in the working directory and removed on exit. The stock image, other test modes and installed Home Assistant instances remain unchanged.
 
 On entity removal the patch marks the satellite inactive and cancels its pipeline before awaiting superclass cleanup. The original implementation queued a normal end of audio. The patch also prevents the removed satellite from sending pipeline events to a disconnected or replacement client. Without that check the cancelled pipeline raised `ConnectionNotEstablishedAPIError` on its final event when the agent was killed.
 
@@ -475,6 +475,28 @@ Mute stayed on wherever it was recorded. That was after the reconnect and at the
 - The automatic verdict stored for the delivered-stop control was inconclusive. A race in the outcome detection of the check script reported the speech call as still listening at the 30 s limit, so the window ran 38.008 s. The same record holds the direct speech-call entry (cancelled at 0.134 s after 48,960 bytes), no recognizer call and no lamp change in the state events, the polling and the helper switches. Its re-analysis gives "no lamp change" over 37.874 s after the cancellation. The race was fixed for later cases, and both lost-stop runs received conclusive automatic verdicts, "acted" on stock and "no lamp change" on overlay.
 
 These runs establish only what the table shows. They used synthetic PCM, a fixed 5 s recognizer delay, a simulated mute switch and template lamps. They say nothing about hardware, a physical button, a real speech engine, a stream cut inside the phrase or the safety of any appliance. Mute cannot retract speech that was already delivered to Core. After muting around a spoken command, check whether the action happened before repeating the command.
+
+### Repeating the lost stop with a lamp in a check
+
+The [third experiment](#mute-with-a-lost-stop-in-a-third-virtual-lamp-experiment) was a single run of a separate experiment script that is not in the repository. Its table stays as it was and the runs below do not add to it. Two modes of `tools/ha-core-check.sh` now repeat its lost-stop case from the repository.
+
+```sh
+for mode in wake-light-reconnect wake-light-loss; do
+    tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent "$mode" local/wake-word/okay_nabu.tflite local/light-clips
+done
+```
+
+Use the agent, model and clips of the [spoken commands check](#spoken-commands-and-a-virtual-light) and run the command from the repository root. `wake-light-loss` mounts the [experimental Core patch](../tools/ha-core-loss.patch) in the same way as `loss`. It creates its scratch directory under `target/` in the working directory, so `target/` must exist there. The directory is removed on exit.
+
+Both modes build the simulated `wake-light` fixture with a proxy between the agent and Core. Two complete commands, "lights on" and "lights off", must first switch the test lamp on and off. The test then starts two more requests and presses the simulated mute with `press 100` when the recognizer holds 1.4 s of audio, which already contains the whole phrase. The recognizer answers 5 s after its audio ends. In the first request the proxy forwards the stop. After an unmute the second request runs with the proxy paused before the press, and the proxy closes both sockets once the agent is draining, so the stop is lost.
+
+Both modes require the delivered stop to cancel the speech call. After each interrupted request the mute must still be on, the agent must start no further wake or request, Core must open exactly one speech call, the lamp in the other room and the unexposed lamp must stay off, and the test lamp must turn on exactly when intent processing started. An event observer and a polling observer must agree on every lamp. The polling observer must also still be running at each comparison, so a failed poller fails the run even when no lamp changed. The modes differ only for the lost stop.
+
+`wake-light-reconnect` runs on stock Core and only records the lost-stop outcome. The speech call may have finished or been cancelled and any other end fails the run. The check prints whether intent processing started and what the test lamp did, and it passes either way. `wake-light-loss` runs the same case with the overlay and requires cancellation. The speech call must end with `CancelledError` and show no `stt-end`, no intent and no lamp change.
+
+On 21 December 2026 the HP host ran each mode once without retries. It used the static x86-64 agent from `f2e31cb`, the pinned Core 2026.12.2 image and a container with no network. `wake-light-reconnect` passed 101 checks and recorded that the speech call finished, intent processing started and the test lamp turned on. `wake-light-loss` passed 101 checks and cancelled the speech call with no intent and no lamp change. Both outcomes agree with the table of the third experiment, and each rests on a single run.
+
+These runs show only that the checks pass in this setup. They use synthetic PCM, a test recognizer with a fixed 5 s delay, a simulated mute switch, template lamps and a proxy that cuts the connection. The stock outcome is recorded and never required, so `wake-light-reconnect` would also pass if another Core version or different timing cancelled the call. The overlay is a disposable patch and not a fix in any supported Core. Nothing here covers hardware, a physical button, a real speech engine or a cut inside the phrase.
 
 ## Limits
 
