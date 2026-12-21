@@ -54,6 +54,7 @@ on:
       - "buildroot/patches/linux/0010-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0012-asoc-max98396-*.patch"
       - "tools/ul9-timing*"
+      - "tools/ul9-energy*"
       - "tools/ul9_timing*"
       - "tools/micprobe/**"
       - "tools/ha-*.py"
@@ -251,6 +252,10 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o "$RUNNER_TEMP/ul9-timing-test" tools/ul9-timing-test.c
           "$RUNNER_TEMP/ul9-timing-test"
           python3 -IB tools/ul9_timing_analyze_test.py
+      - name: Check UL9 energy with fake ALSA
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o "$RUNNER_TEMP/ul9-energy-test" tools/ul9-energy-test.c -lm
+          "$RUNNER_TEMP/ul9-energy-test"
       - name: Check both ALSA capture backends without opening a device
         run: |
           for backend in opendot_aloop opendot_ul9; do
