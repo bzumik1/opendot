@@ -1,6 +1,6 @@
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "install")]
 mod input;
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "install")]
 pub use input::install_stdin;
 
 use std::io::{self, Read, Write};
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::maintenance::Approvals;
 use crate::target::SlotVolume;
 use crate::verify::invalid;
-use crate::{UbiStore, current_target, require_lab, sys};
+use crate::{UbiStore, current_target, require_platform, sys};
 
 fn refused(error: TxnError) -> io::Error {
     io::Error::other(format!("install refused: {error:?}"))
@@ -91,11 +91,18 @@ impl UbiStore {
         mut input: R,
         start: impl FnOnce(&mut R) -> io::Result<Vec<u8>>,
     ) -> io::Result<Record> {
-        require_lab().map_err(io::Error::other)?;
+        require_platform().map_err(io::Error::other)?;
         let boot = running.boot();
         let slot = request.slot;
         if running.boot_id() != &request.boot_id || slot == boot.slot {
             return Err(invalid("wrong install boot or slot"));
+        }
+        #[cfg(feature = "cannoli-install")]
+        {
+            if !crate::guard::install_boot(boot.trial, boot.reason) {
+                return Err(invalid("installs are refused in this boot"));
+            }
+            crate::guard::require_installer(slot)?;
         }
         let before = Snapshot::load(self);
         let record = before
@@ -129,6 +136,8 @@ impl UbiStore {
                 return Err(invalid("install target changed"));
             }
             held.check(store)?;
+            #[cfg(feature = "cannoli-install")]
+            crate::guard::require_installer(slot)?;
             if approvals.read_list()? != list {
                 return Err(invalid("install approval changed"));
             }

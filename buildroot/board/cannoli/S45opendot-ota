@@ -1,0 +1,197 @@
+#!/bin/sh
+set -u
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+umask 077
+
+R=${OPENDOT_OTA_ROOT-}
+EXE=/usr/bin/opendot-ota-control
+INSTALL_EXE=/usr/bin/opendot-ubi-install
+PIDFILE=$R/run/opendot-ota-control.pid
+MNT=$R/run/opendot-ota-data
+STAGE=$R/run/opendot-ota-stage
+ETC=$R/etc/opendot
+KEYS=$R/root/.ssh/authorized_keys
+SSH_RE='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}'
+
+log() {
+	echo "S45opendot-ota: $*" >&2
+	echo "$*" | logger -t opendot-ota -p daemon.info 2> /dev/null || true
+}
+
+mounted=0
+cleanup() {
+	if [ "$mounted" = 1 ]; then
+		umount "$MNT" 2> /dev/null && mounted=0
+	fi
+	rm -rf "$STAGE"
+	[ "$mounted" = 1 ] || rmdir "$MNT" 2> /dev/null
+	return 0
+}
+
+bad() {
+	log "refusing: $*"
+	cleanup
+	exit 1
+}
+
+size_is() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c < "$1")" = "$2" ]
+}
+
+hex_ok() {
+	size_is "$1" 65 && grep -Eqx '[0-9a-f]{64}' "$1"
+}
+
+ssh_ok() {
+	size_is "$1" 81 && grep -Eqx "$SSH_RE" "$1"
+}
+
+blob() {
+	cut -d' ' -f2 "$1"
+}
+
+forced() {
+	printf 'restrict,command="%s" %s\n' "$1" "$(cat "$2")"
+}
+
+unrestricted() {
+	[ -f "$KEYS" ] || return 1
+	grep -F -- "$(blob "$1")" "$KEYS" | grep -qvxF -- "$2"
+}
+
+present() {
+	[ -f "$KEYS" ] && grep -qxF -- "$1" "$KEYS"
+}
+
+fetch() {
+	src=$MNT/opendot/ota
+	if [ ! -e "$MNT/opendot" ] && [ ! -L "$MNT/opendot" ]; then return 2; fi
+	[ ! -L "$MNT/opendot" ] && [ -d "$MNT/opendot" ] || bad "opendot is not a plain directory"
+	if [ ! -e "$src" ] && [ ! -L "$src" ]; then return 2; fi
+	[ ! -L "$src" ] && [ -d "$src" ] || bad "opendot/ota is not a plain directory"
+	for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		case ${entry##*/} in
+		device.seed | approver.pub | controller.pub | install.pub | control.pub) ;;
+		*) bad "unexpected entry ${entry##*/} in opendot/ota" ;;
+		esac
+	done
+	for name in device.seed approver.pub controller.pub install.pub control.pub; do
+		[ -f "$src/$name" ] && [ ! -L "$src/$name" ] || bad "$name is missing or not a regular file"
+		[ "$(wc -c < "$src/$name")" -le 1024 ] || bad "$name is larger than 1024 bytes"
+		cat "$src/$name" > "$STAGE/$name" || bad "$name could not be read"
+	done
+}
+
+validate() {
+	size_is "$STAGE/device.seed" 32 || bad "device.seed is not 32 bytes"
+	hex_ok "$STAGE/approver.pub" || bad "approver.pub is not 64 lower-case hex digits and a newline"
+	hex_ok "$STAGE/controller.pub" || bad "controller.pub is not 64 lower-case hex digits and a newline"
+	ssh_ok "$STAGE/install.pub" || bad "install.pub is not one ssh-ed25519 line"
+	ssh_ok "$STAGE/control.pub" || bad "control.pub is not one ssh-ed25519 line"
+	[ "$(blob "$STAGE/install.pub")" != "$(blob "$STAGE/control.pub")" ] || bad "install.pub and control.pub are the same key"
+	for k in install control; do
+		case $k in
+		install) cmd="$INSTALL_EXE --receive" ;;
+		*) cmd="$EXE --stdio" ;;
+		esac
+		if unrestricted "$STAGE/$k.pub" "$(forced "$cmd" "$STAGE/$k.pub")"; then
+			bad "the $k key is already in authorized_keys without its forced command"
+		fi
+	done
+}
+
+keys_add() {
+	[ -d "${KEYS%/*}" ] || install -d -m 0700 "${KEYS%/*}" || return 1
+	{
+		[ ! -f "$KEYS" ] || cat "$KEYS"
+		if [ -s "$KEYS" ] && [ -n "$(tail -c 1 "$KEYS")" ]; then echo; fi
+		for k in install control; do
+			case $k in
+			install) cmd="$INSTALL_EXE --receive" ;;
+			*) cmd="$EXE --stdio" ;;
+			esac
+			line=$(forced "$cmd" "$STAGE/$k.pub")
+			present "$line" || echo "$line"
+		done
+	} > "$KEYS.new" && chmod 0600 "$KEYS.new" && mv "$KEYS.new" "$KEYS"
+}
+
+place() {
+	install -d -m 0755 "$ETC" &&
+		install -m 0600 "$STAGE/device.seed" "$ETC/ota.seed" &&
+		install -m 0644 "$STAGE/approver.pub" "$ETC/approver.pub" &&
+		install -m 0644 "$STAGE/controller.pub" "$ETC/controller.pub" &&
+		keys_add
+}
+
+running() {
+	pid=$(cat "$PIDFILE" 2> /dev/null) || return 1
+	case $pid in '' | *[!0-9]*) return 1 ;; esac
+	kill -0 "$pid" 2> /dev/null
+}
+
+serve() {
+	mkdir -p "$R/run/opendot"
+	running && return 0
+	start-stop-daemon -S -m -p "$PIDFILE" -x "$EXE" -- --serve > "$R/dev/kmsg" 2>&1 < /dev/null &
+	i=0
+	while [ "$i" -lt 20 ]; do
+		running && return 0
+		i=$((i + 1))
+		sleep 0.1
+	done
+	log "the control daemon did not start"
+	return 1
+}
+
+start() {
+	trap cleanup EXIT
+	rm -rf "$STAGE" "$MNT"
+	mkdir -p "$STAGE" "$MNT" || bad "no private directory under /run"
+	if ! mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$MNT" > /dev/null 2>&1; then
+		bad "userdata did not mount"
+	fi
+	mounted=1
+	fetch
+	case $? in
+	0) ;;
+	*)
+		umount "$MNT" && mounted=0
+		log "not enrolled"
+		cleanup
+		return 0
+		;;
+	esac
+	umount "$MNT" || bad "userdata did not unmount"
+	mounted=0
+	validate
+	place || bad "the files could not be installed"
+	cleanup
+	log "enrolled"
+	serve
+}
+
+stop() {
+	start-stop-daemon -K -p "$PIDFILE" -x "$EXE" > /dev/null 2>&1 || true
+	i=0
+	while running; do
+		[ "$i" -lt 50 ] || return 1
+		sleep 0.1
+		i=$((i + 1))
+	done
+	rm -f "$PIDFILE"
+}
+
+case ${1-} in
+start) start ;;
+stop) stop ;;
+restart)
+	stop
+	start
+	;;
+*)
+	echo "usage: $0 start|stop|restart" >&2
+	exit 2
+	;;
+esac

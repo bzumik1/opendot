@@ -94,6 +94,16 @@ set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
 fi
+if [ -n "${OPENDOT_OTA+x}" ]; then
+	case "$OPENDOT_OTA" in
+	0 | 1) ;;
+	*)
+		echo "OPENDOT_OTA must be 0 or 1" >&2
+		exit 1
+		;;
+	esac
+	set -- "$@" -e OPENDOT_OTA="$OPENDOT_OTA"
+fi
 
 mkdir -p "$out"
 docker build -q -t "$IMAGE" - < "$repo/buildroot/Containerfile" > /dev/null

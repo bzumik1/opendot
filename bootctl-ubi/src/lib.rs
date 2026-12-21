@@ -1,7 +1,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(all(feature = "lab-install", feature = "cannoli-install"))]
+compile_error!("lab-install and cannoli-install exclude each other");
+
+#[cfg(feature = "cannoli-install")]
+pub mod control;
+#[cfg(feature = "cannoli-install")]
+pub mod guard;
 pub mod install;
 pub mod maintenance;
+#[cfg(feature = "trial-reach")]
+pub mod reach;
+#[cfg(feature = "cannoli-install")]
+pub mod restart;
 pub mod scrub;
 mod sys;
 mod target;
@@ -18,15 +29,20 @@ use bootctl::file::VOLUME_LEB_BYTES;
 use bootctl::record::{LEB_SIZE, PAD_BYTE};
 use bootctl::store::{COPIES, IoError, RecordStore};
 
-use target::{MTD_CLASS, Target, UBI_CLASS, VOLUME_NODE, identify};
+#[cfg(not(feature = "cannoli-install"))]
+use target::identify;
+use target::{MTD_CLASS, Target, UBI_CLASS, VOLUME_NODE};
 
 const MACHINE: &str = "/proc/device-tree/compatible";
+#[cfg(not(feature = "cannoli-install"))]
 const LAB_MACHINE_NAME: &[u8] = b"linux,dummy-virt\0";
+#[cfg(not(feature = "cannoli-install"))]
 const LAB_FLASH: &str = "/proc/synthnand";
 
 #[derive(Debug)]
 pub enum UbiError {
     NotTheLab,
+    WrongBoard,
     Unreadable {
         path: PathBuf,
         error: io::Error,
@@ -48,6 +64,7 @@ impl fmt::Display for UbiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UbiError::NotTheLab => write!(f, "this is not the synthetic NAND guest"),
+            UbiError::WrongBoard => write!(f, "this is not an Echo Dot 5"),
             UbiError::Unreadable { path, error } => write!(f, "{}: {error}", path.display()),
             UbiError::Foreign { path, found, want } => {
                 write!(f, "{} is {found:?}, not {want:?}", path.display())
@@ -73,6 +90,7 @@ pub struct UbiStore {
     failed: bool,
 }
 
+#[cfg(not(feature = "cannoli-install"))]
 fn require_lab() -> Result<(), UbiError> {
     let machine = fs::read(MACHINE).map_err(|_| UbiError::NotTheLab)?;
     if machine != LAB_MACHINE_NAME || !Path::new(LAB_FLASH).exists() {
@@ -81,8 +99,32 @@ fn require_lab() -> Result<(), UbiError> {
     Ok(())
 }
 
+#[cfg(not(feature = "cannoli-install"))]
+fn require_platform() -> Result<(), UbiError> {
+    require_lab()
+}
+
+#[cfg(feature = "cannoli-install")]
+fn require_platform() -> Result<(), UbiError> {
+    let machine = fs::read(MACHINE).map_err(|_| UbiError::WrongBoard)?;
+    if machine != target::CANNOLI_COMPATIBLE {
+        return Err(UbiError::WrongBoard);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "cannoli-install"))]
 fn current_target() -> Result<Target, UbiError> {
     identify(Path::new(UBI_CLASS), Path::new(MTD_CLASS))
+}
+
+#[cfg(feature = "cannoli-install")]
+fn current_target() -> Result<Target, UbiError> {
+    target::cannoli_writable(
+        Path::new(MACHINE),
+        Path::new(UBI_CLASS),
+        Path::new(MTD_CLASS),
+    )
 }
 
 fn open_volume(target: &Target) -> Result<File, UbiError> {
@@ -116,7 +158,7 @@ fn open_cache(target: &Target, writable: bool) -> Result<File, UbiError> {
 }
 
 pub fn observe_cache() -> Result<bootctl::Snapshot, UbiError> {
-    require_lab()?;
+    require_platform()?;
     observe(current_target()?, current_target)
 }
 
@@ -183,7 +225,9 @@ fn sample(
 
 impl UbiStore {
     pub fn open() -> Result<UbiStore, UbiError> {
-        require_lab()?;
+        require_platform()?;
+        #[cfg(feature = "cannoli-install")]
+        guard::require_store()?;
         let target = current_target()?;
         if target.read_only {
             return Err(UbiError::ReadOnly);
@@ -262,6 +306,14 @@ impl RecordStore for UbiStore {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "cannoli-install")]
+    #[test]
+    fn nothing_opens_outside_the_echo() {
+        assert!(matches!(observe_cache(), Err(UbiError::WrongBoard)));
+        assert!(matches!(UbiStore::open(), Err(UbiError::WrongBoard)));
+    }
+
+    #[cfg(not(feature = "cannoli-install"))]
     #[test]
     fn nothing_opens_outside_the_lab() {
         assert!(!Path::new(LAB_FLASH).exists());

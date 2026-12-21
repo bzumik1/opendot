@@ -54,6 +54,22 @@ if [ "$BOOT_OBSERVER" = 1 ]; then
 	fi
 fi
 
+OTA=${OPENDOT_OTA-0}
+case "$OTA" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_OTA must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$OTA" = 1 ]; then
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_OTA requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+fi
+
 UL9_RING=${OPENDOT_UL9_RING-0}
 case "$UL9_RING" in
 0 | 1) ;;
@@ -105,7 +121,7 @@ fi
 UL9_LOG=$UL9_BUILD/$UL9_PROFILE-cargo.json
 UL9_TXT=$UL9_BUILD/$UL9_PROFILE-crates.txt
 
-for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key; do
+for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key etc/opendot/ota.seed etc/opendot/approver.pub etc/opendot/controller.pub run/opendot/approved; do
 	if [ -e "$TARGET/$seed" ] || [ -L "$TARGET/$seed" ]; then
 		echo "post-build: unexpected boot seed at $seed" >&2
 		exit 1
@@ -179,7 +195,16 @@ IMPROV_BIN=$TARGET/usr/bin/opendot-improv
 IMPROV_INIT=$TARGET/etc/init.d/S43opendot-improv
 IMPROV_LOG=$AGENT_BUILD/improv-cargo.json
 IMPROV_TXT=$AGENT_BUILD/improv-crates.txt
+OTA_BUILD=$BUILD_DIR/opendot-ota
+OTA_LOG=$OTA_BUILD/cargo-messages.json
+OTA_TXT=$OTA_BUILD/crates.txt
+OTA_INIT=$TARGET/etc/init.d/S45opendot-ota
+OTA_BINS="usr/bin/opendot-ubi-install usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart"
 install -d "$AGENT_BUILD"
+for f in $OTA_BINS; do
+	rm -f "$TARGET/$f"
+done
+rm -f "$OTA_INIT" "$OTA_LOG" "$OTA_TXT"
 rm -f "$IMPROV_BIN" "$IMPROV_INIT" "$IMPROV_LOG" "$IMPROV_TXT"
 rm -f "$OBSERVER_BIN" "$OBSERVER_LOG" "$OBSERVER_TXT"
 if [ "$BOOT_OBSERVER" = 1 ]; then
@@ -189,6 +214,17 @@ if [ "$BOOT_OBSERVER" = 1 ]; then
 			--manifest-path bootctl-ubi/Cargo.toml --features cannoli-read-only \
 			--bin opendot-boot-observe --message-format=json-render-diagnostics > "$OBSERVER_LOG"
 		python3 -I tools/agent-notices.py observer "$OBSERVER_LOG" "$OBSERVER_TXT"
+	)
+fi
+if [ "$OTA" = 1 ]; then
+	install -d "$OTA_BUILD"
+	(
+		cd "$OPENDOT"
+		env -i "$@" CARGO_TARGET_DIR="$OTA_BUILD" cargo build --release --locked --target "$RUST_TARGET" \
+			--manifest-path bootctl-ubi/Cargo.toml --no-default-features --features cannoli-install \
+			--bin opendot-ubi-install --bin opendot-ota-control --bin opendot-ota-restart \
+			--message-format=json-render-diagnostics > "$OTA_LOG"
+		python3 -I tools/agent-notices.py ota "$OTA_LOG" "$OTA_TXT"
 	)
 fi
 if [ "$IMPROV" = 1 ]; then
@@ -261,6 +297,23 @@ if [ "$BOOT_OBSERVER" = 1 ]; then
 	notice_input "$OBSERVER_TXT"
 	install -T -m 0644 "$OBSERVER_TXT" "$NOTICES/observer-crates.txt"
 	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-boot-observe" "$OBSERVER_BIN"
+fi
+if [ "$OTA" = 1 ]; then
+	notice_input "$OTA_TXT"
+	notice_input "$OPENDOT/buildroot/board/cannoli/S45opendot-ota"
+	for f in $OTA_BINS; do
+		bin=$OTA_BUILD/$RUST_TARGET/release/$(basename "$f")
+		if [ -L "$bin" ] || [ ! -f "$bin" ] || [ ! -s "$bin" ]; then
+			echo "post-build: $bin is missing, empty or a symlink" >&2
+			exit 1
+		fi
+	done
+	install -T -m 0644 "$OTA_TXT" "$NOTICES/ota-crates.txt"
+	for f in $OTA_BINS; do
+		install -D -T -m 0755 "$OTA_BUILD/$RUST_TARGET/release/$(basename "$f")" "$TARGET/$f"
+	done
+	install -T -m 0755 "$OPENDOT/buildroot/board/cannoli/S45opendot-ota" "$OTA_INIT"
+	[ -x "$TARGET/etc/init.d/S50dropbear" ] || { echo "post-build: etc/init.d/S50dropbear is missing; S45opendot-ota must run before it" >&2; exit 1; }
 fi
 if [ "$IMPROV" = 1 ]; then
 	notice_input "$IMPROV_TXT"

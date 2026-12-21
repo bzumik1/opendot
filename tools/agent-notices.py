@@ -131,6 +131,7 @@ PROFILES = {
     "0": BASE,
     "1": {**BASE, **HTTPS},
     "observer": OBSERVER,
+    "ota": OBSERVER,
     "improv": IMPROV,
     "ul9-ring": UL9_RING,
     "ul9-button": BASE,
@@ -150,6 +151,14 @@ OBSERVER_BUILD = {
     "local": OBSERVER_LOCAL,
     "features": ["cannoli-read-only"],
     "target": None,
+}
+OTA_BUILD = {
+    **OBSERVER_BUILD,
+    "target": RUST_TARGET,
+    "title": "OpenDot OTA",
+    "binary": "opendot-ota-control",
+    "binaries": ("opendot-ota-control", "opendot-ota-restart", "opendot-ubi-install"),
+    "features": ["cannoli-install", "install", "trial-reach"],
 }
 IMPROV_BUILD = {
     "title": "OpenDot Improv",
@@ -172,6 +181,7 @@ BUILDS = {
     "0": AGENT_BUILD,
     "1": AGENT_BUILD,
     "observer": OBSERVER_BUILD,
+    "ota": OTA_BUILD,
     "improv": IMPROV_BUILD,
     "ul9-ring": UL9_RING_BUILD,
     "ul9-button": UL9_BUTTON_BUILD,
@@ -268,6 +278,21 @@ def split_id(package_id):
     return source, name, version
 
 
+def check_binaries(build, package, binaries):
+    names = sorted(build["binaries"])
+    found = sorted(os.path.basename(str(m.get("executable"))) for m in binaries)
+    if found != names:
+        fail(f"the build log holds {found}, not exactly {names}")
+    for binary in binaries:
+        executable, name = binary["executable"], binary["target"].get("name")
+        if os.path.basename(executable) != name:
+            fail(f"the {package} binary target is not {os.path.basename(executable)}")
+        if binary.get("features") != build["features"]:
+            fail(f"the {name} features {binary.get('features')} are not {build['features']}")
+        if pathlib.PurePosixPath(executable).parts[-3:-1] != (build["target"], "release"):
+            fail(f"the {name} executable is not a {build['target']} release build")
+
+
 def collect(messages, profile):
     build = BUILDS[profile]
     package, expected = build["package"], build["binary"]
@@ -289,6 +314,9 @@ def collect(messages, profile):
         name = split_id(package_id)[1]
         if name == package and target.get("kind") == ["bin"]:
             binaries.append(message)
+    if "binaries" in build:
+        check_binaries(build, package, binaries)
+        return seen
     if len(binaries) != 1:
         fail(f"the build log does not hold exactly one {expected} executable")
     binary = binaries[0]
