@@ -56,7 +56,7 @@ tar -xf first/opendot-ul9-ram.tar -C unpacked
 for file in ul9-session ul9-mute-trace opendot-agent-satellite; do cmp "unpacked/$file" "first/$file"; done
 test "$(tar -tf first/opendot-ul9-ram.tar)" = "$(tar -tf first/opendot-ul9-ram.tar | LC_ALL=C sort)"
 if grep -rEa -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5} [A-Za-z0-9+/]{43}=$' first/PROCEDURE.md first/SHA256SUMS unpacked/binaries.sha256; then exit 1; fi
-if grep -Ea '\b[0-9]{1,3}(\.[0-9]{1,3}){3}\b|\b[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}\b' first/PROCEDURE.md | grep -v '0\.0\.0\.0:6053' ; then exit 1; fi
+if grep -Ea '\b[0-9]{1,3}(\.[0-9]{1,3}){3}\b|\b[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}\b' first/PROCEDURE.md | grep -v '0\.0\.0\.0:6054' ; then exit 1; fi
 python3 -B - first/PROCEDURE.md "$doc" <<'PY'
 import re
 import sys

@@ -693,6 +693,106 @@ mod tests {
         rig.stop();
     }
 
+    struct Held {
+        inner: Box<dyn Pcm>,
+        states: Vec<(State, u32)>,
+        held: bool,
+    }
+
+    impl Pcm for Held {
+        fn period(&mut self, hear: &mut dyn FnMut(&[f32], u64)) -> Result<State, String> {
+            let Some((state, left)) = self.states.last_mut() else {
+                self.held = false;
+                return self.inner.period(hear);
+            };
+            let state = *state;
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.states.pop();
+            }
+            self.held = true;
+            self.inner.period(&mut |_, _| {}).map(|_| state)
+        }
+
+        fn suspended(&self) -> bool {
+            self.held
+        }
+
+        fn close(self: Box<Self>) -> Result<(), String> {
+            self.inner.close()
+        }
+    }
+
+    fn held(states: &[(Closed, u32)]) -> Wrap {
+        let states: Vec<_> = states
+            .iter()
+            .rev()
+            .map(|&(closed, periods)| (State::Closed(Reason::Gate(closed)), periods))
+            .collect();
+        let mut first = Some(states);
+        wrapped(move |mut opened| {
+            if let Some(states) = first.take() {
+                opened.input = Box::new(Held {
+                    inner: opened.input,
+                    states,
+                    held: false,
+                });
+            }
+            opened
+        })
+    }
+
+    #[test]
+    fn a_suspected_cut_is_not_reported_as_a_mute_and_stays_closed() {
+        let rig = rig(
+            &options(None, Vec::new()),
+            held(&[(Closed::SuspectCut, u32::MAX)]),
+        );
+        rig.until("the cut line", |r| {
+            r.lines()
+                .iter()
+                .any(|l| l.starts_with("microphone: closed after a suspected cut"))
+        });
+        assert_eq!(rig.mute(), Mute::Unknown);
+        assert!(rig.voice.listening().is_none());
+        thread::sleep(Duration::from_millis(2200));
+        assert_eq!(rig.control.opens(), 1);
+        assert_eq!(rig.control.closes(), 0);
+        assert!(!rig.lines().iter().any(|l| l == "microphone: muted"));
+        rig.stop();
+    }
+
+    #[test]
+    fn an_unknown_mute_state_is_tolerated_briefly_and_then_reopens() {
+        let rig = rig(
+            &options(None, Vec::new()),
+            held(&[(Closed::HardwareUnconfirmed, u32::MAX)]),
+        );
+        rig.until("a refusal", |r| {
+            r.lines()
+                .iter()
+                .any(|l| l == "microphone: refused, the mute state is unknown; trying again")
+        });
+        rig.until("an open microphone", |r| r.mute() == Mute::Off);
+        assert_eq!(rig.control.opens(), 2);
+        assert!(!rig.lines().iter().any(|l| l == "microphone: muted"));
+        rig.stop();
+    }
+
+    #[test]
+    fn a_short_unknown_after_a_mute_does_not_end_the_session() {
+        let rig = rig(
+            &options(None, Vec::new()),
+            held(&[(Closed::Muted, 20), (Closed::HardwareUnconfirmed, 3)]),
+        );
+        rig.until("the open line", |r| {
+            r.lines().iter().any(|l| l == "microphone: open")
+        });
+        assert_eq!(rig.control.opens(), 1);
+        assert_eq!(rig.lines(), ["microphone: muted", "microphone: open"]);
+        rig.stop();
+    }
+
     #[test]
     fn a_button_error_restarts_the_session() {
         let mut first = true;
@@ -709,7 +809,7 @@ mod tests {
         assert!(
             rig.lines()
                 .iter()
-                .any(|l| l.starts_with("microphone: refused, the button service ended")),
+                .any(|l| l.starts_with("microphone: refused, the button service failed: ")),
             "{:?}",
             rig.lines()
         );

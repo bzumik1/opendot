@@ -51,11 +51,11 @@ Nothing here runs without all of these, written in your own thread:
 - Context below about 120 k. The Echo lock is free: `status` shows `free`.
 - A `Start` comment on issue #1 that says what runs and the way back (step 7).
 
-The shell on the machine that holds the bundle needs `BENCH_IDENTITY` (the private key file) and `BENCH_KNOWN_HOSTS` (the pinned host key file). `W` is the bundle directory. ECHO stands for the unit's address and is never written into the repository or on GitHub.
+The shell on the machine that holds the bundle needs `BENCH_IDENTITY` (the private key file) and `BENCH_KNOWN_HOSTS` (the pinned host key file). `W` is the absolute path of the bundle directory, and every command runs from the root of the repository checkout. ECHO stands for the unit's address and is never written into the repository or on GitHub.
 
 ```sh
 unit() { ssh -F /dev/null -T -i "$BENCH_IDENTITY" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none -o ClearAllForwardings=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$BENCH_KNOWN_HOSTS" -o HostKeyAlgorithms=ssh-ed25519 -o HostKeyAlias=opendot-bench root@ECHO "$@"; }
-cd "$W" && sha256sum -c SHA256SUMS
+(cd "$W" && sha256sum -c SHA256SUMS)
 tools/echo-lock.sh root@ECHO status
 tools/echo-lock.sh root@ECHO acquire "<agent> · ul9 ram bundle"
 ```
@@ -75,13 +75,16 @@ unit 'for f in /proc/asound/card0/pcm*/sub*/status; do echo "$f: $(cat "$f")"; d
 grep -v ': closed$' "$W/baseline-pcm.txt"
 unit 'for p in /proc/[0-9]*; do ls -l "$p"/fd 2>/dev/null | grep -q /dev/snd && echo "$p $(cat "$p"/comm)"; done'
 unit 'amixer -c 0 contents' > "$W/baseline-amixer.txt"
-unit 'grep -i ":17A5 " /proc/net/tcp /proc/net/tcp6'
+unit 'grep -iE ":17A[56] " /proc/net/tcp /proc/net/tcp6'
+unit 'ps w | grep "opendot-agent" | grep -v grep'
 unit 'for f in /sys/class/ubi/ubi0/volumes_count /sys/class/ubi/ubi0/bad_peb_count /sys/class/ubi/ubi0/max_ec; do echo "$f $(cat $f)"; done; for d in /sys/class/ubi/ubi0_*; do echo "$d $(cat $d/name) $(cat $d/corrupted) $(cat $d/upd_marker)"; done' > "$W/baseline-ubi.txt"
 ```
 
-Expected, in order: `created`; a kernel release and a `MemAvailable` of at least 32768 kB; `/run` (and `/tmp`) listed as `tmpfs` without `noexec`; no line from the `grep -v` on the PCM status file (every substream is `closed`); no process listed as holding a sound device; a non-empty `baseline-amixer.txt`; no line for port 6053 (0x17A5); a non-empty `baseline-ubi.txt`.
+Expected, in order: `created`; a kernel release and a `MemAvailable` of at least 32768 kB; `/run` (and `/tmp`) listed as `tmpfs` without `noexec`; no line from the `grep -v` on the PCM status file (every substream is `closed`); no process listed as holding a sound device; a non-empty `baseline-amixer.txt`; the agent of the installed system, see below; a non-empty `baseline-ubi.txt`.
 
-Stop if any of these differs. Stage A needs a quiet system, because its kernel log monitor treats any other audio, I2C or interrupt message as a fault. If something holds the sound device or port 6053, stopping that service is a separate change that needs its own review: do not do it here. The sysfs names in the UBI line are the kernel's, not checked against this unit: if one is missing, adapt the line and record that you did.
+The installed system always runs its own agent on port 6053 (0x17A5). Leave it running. `0100007F:17A5` means that it has no API key and listens on loopback only: both stages can run. `00000000:17A5` means that it has a key and announces itself: run stage A only and skip step 5, because a second agent would announce the same hardware address to Home Assistant. Any line with `:17A6` means that port 6054, which stage B needs, is taken: skip step 5 as well.
+
+Stop if any of these differs. Stage A needs a quiet system, because its kernel log monitor treats any other audio, I2C or interrupt message as a fault. If something holds the sound device, stopping that service is a separate change that needs its own review: do not do it here. The sysfs names in the UBI line are the kernel's, not checked against this unit: if one is missing, adapt the line and record that you did.
 
 ## 2. Copy and verify
 
@@ -141,13 +144,13 @@ tools/opendot-api-key.sh new "$MAC" "$KEYFILE"
 tools/opendot-api-key.sh show "$KEYFILE"
 unit 'umask 077; cat > /run/ul9-ram/api.key' < "$KEYFILE"
 unit 'ls -ln /run/ul9-ram/api.key'
-unit 'cd /run/ul9-ram && umask 077 && ( ./opendot-agent-satellite serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file /run/ul9-ram/api.key --mdns wlan0 --name ul9-ram-test --voice ul9 </dev/null >agent.log 2>&1 & echo $! >agent.pid )'
+unit 'cd /run/ul9-ram && umask 077 && ( ./opendot-agent-satellite serve --interface wlan0 --listen 0.0.0.0:6054 --encryption-key-file /run/ul9-ram/api.key --mdns wlan0 --name ul9-ram-test --voice ul9 </dev/null >agent.log 2>&1 & echo $! >agent.pid )'
 unit 'sleep 10; cat /run/ul9-ram/agent.log'
 ```
 
-Expected in the log: `advertising ul9-ram-test over mDNS on wlan0`; `serving the ESPHome native API as ul9-ram-test on 0.0.0.0:6053`; and, about once per backoff step, `microphone: refused` with `unverified microphone mute switch` and `trying again`. That refusal is expected and correct, it is not a fault. The key file must be mode 0600 and one line, or the agent refuses to start.
+Expected in the log: `advertising ul9-ram-test over mDNS on wlan0`; `serving the ESPHome native API as ul9-ram-test on 0.0.0.0:6054`; and one line `microphone: refused, …; trying again`. The agent keeps trying with a backoff but logs the same reason only once an hour. The reason is either the closed mute gate, with `unverified microphone mute switch`, or an earlier one if the unit has no usable Mute input device, for example `no gpio-keys input found`. Both are expected and correct, not a fault. The key file must be mode 0600 and one line, or the agent refuses to start.
 
-Now Jakub adds the device in Home Assistant (discovered, or by host and port) with the shown key. Expected log lines: `connected`. Then he removes the entry or reloads the integration; expected: `closed (` and a later `connected` again. Look at the log after each step:
+Now Jakub adds the device in Home Assistant with the shown key: the discovered `ul9-ram-test`, or by the unit's address with port 6054, not the default 6053. Expected log lines: `connected`. Then he removes the entry or reloads the integration; expected: `closed (` and a later `connected` again. Look at the log after each step:
 
 ```sh
 unit 'tail -n 20 /run/ul9-ram/agent.log'
@@ -203,6 +206,16 @@ diff "$W/baseline-amixer.txt" "$W/now-amixer.txt"
 - The agent still runs: `unit 'kill -TERM "$(cat /run/ul9-ram/agent.pid)"'`, wait 4 seconds and look at the process list again. A `kill -KILL` on the PID read from `agent.pid` is the last resort.
 - The unit does not answer: ask Jakub to cut the power. A power cycle clears the RAM directory and every mixer setting; no file on NAND was written. The unit starts the system that is installed. There is no USB path for this unit.
 - Mounts or UBI state differ from the baseline in step 6: do not continue and do not try to repair them. Write down both files and give them to Jakub.
+
+When nothing of the bundle runs any more and the unit answers, keep the logs and remove the RAM directory, which also holds a copy of the API key:
+
+```sh
+unit 'cat /run/ul9-ram/trace.err /run/ul9-ram/trace.out /run/ul9-ram/trace.rc' > "$W/stopped-trace.txt"
+unit 'cat /run/ul9-ram/agent.log' > "$W/stopped-agent.log"
+unit 'rm -rf /run/ul9-ram'
+```
+
+A file that a stage did not create gives `No such file or directory`, which is fine. After a power cycle the directory is already gone. Remove the key file on the bundle machine too if the test is not repeated.
 
 After any stop, still do step 8, and say in the `Done` comment what stopped and what state the unit is in.
 

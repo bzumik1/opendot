@@ -1,13 +1,11 @@
 #[cfg(feature = "satellite-ring")]
 use super::lights::{Lights, Transfer};
 use super::{
-    Built, Input, Microphone, Opened, Pace, Satellite, Slot, detector, process_exit, stderr, voice,
+    Built, Input, Microphone, Opened, Pace, Satellite, Sink, Slot, detector, process_exit, stderr,
+    voice,
 };
 #[cfg(feature = "satellite-ring")]
-use crate::{
-    hardware_ring::{self, Ceiling},
-    satellite::Sink,
-};
+use crate::hardware_ring::{self, Ceiling};
 use crate::{keys::Keys, live_voice::buttons, voice::Voice};
 use micprobe::evdev::{Syscalls, linux::Kernel};
 use opendot_peripherals::{
@@ -23,6 +21,7 @@ use std::{
     time::Duration,
 };
 use voice_input::{Clock, State, alsa::live::Ul9};
+use wake_word::Detector;
 
 pub(crate) const CPLD: &str = "/sys/bus/i2c/devices/3-0008";
 const MICROPHONE: usize = 0;
@@ -83,8 +82,10 @@ impl Microphone for Ul9Microphone {
         let keys = match buttons::open(&event) {
             Ok(keys) => keys,
             Err(e) => {
-                let _ = capture.close();
-                return Err(e);
+                return Err(match capture.close() {
+                    Ok(()) => e,
+                    Err(why) => format!("{e}; closing the capture failed: {why:?}"),
+                });
             }
         };
         let clock: Clock = Arc::new(|| Kernel.monotonic_ns().unwrap_or(0));
@@ -121,8 +122,17 @@ fn lights(ceiling: Result<Ceiling, String>, sink: &Sink) -> Option<Box<dyn Light
     }
 }
 
+fn wake(path: Option<&Path>, sink: &Sink) -> Option<Detector> {
+    detector(path).unwrap_or_else(|e| {
+        sink(&format!(
+            "wake word: off, {e}; only the button starts Assist"
+        ));
+        None
+    })
+}
+
 pub(crate) fn build(wake_word: Option<&Path>) -> Result<Built, String> {
-    let detector = detector(wake_word)?;
+    let detector = wake(wake_word, &stderr());
     let slot: Slot = Arc::new(Mutex::new(None));
     let voice = voice(&slot);
     let satellite = Satellite::new(
@@ -146,10 +156,12 @@ pub(crate) fn build(wake_word: Option<&Path>) -> Result<Built, String> {
     })
 }
 
-#[cfg(all(test, feature = "satellite-ring"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "satellite-ring")]
     use opendot_peripherals::ring::Chip;
+    #[cfg(feature = "satellite-ring")]
     use std::num::NonZeroU8;
 
     fn sink() -> (Sink, Arc<Mutex<Vec<String>>>) {
@@ -162,6 +174,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_model_leaves_the_button() {
+        let (sink, lines) = sink();
+        assert!(wake(None, &sink).is_none());
+        assert!(lines.lock().unwrap().is_empty());
+        let dir = std::env::temp_dir().join(format!("opendot-model-{}", std::process::id()));
+        std::fs::write(&dir, b"not a model").unwrap();
+        assert!(wake(Some(&dir), &sink).is_none());
+        std::fs::remove_file(&dir).unwrap();
+        assert!(wake(Some(&dir), &sink).is_none());
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| {
+            l.starts_with("wake word: off, ") && l.ends_with("; only the button starts Assist")
+        }));
+    }
+
+    #[cfg(feature = "satellite-ring")]
+    #[test]
     fn an_unverified_ceiling_runs_without_a_ring_and_says_so_once() {
         let (sink, lines) = sink();
         assert!(lights(Ok(Ceiling::Unverified), &sink).is_none());
@@ -171,6 +201,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "satellite-ring")]
     #[test]
     fn an_approved_ceiling_or_a_failed_discovery_keeps_a_ring_that_gates_listening() {
         let (sink, lines) = sink();
@@ -180,6 +211,7 @@ mod tests {
         assert!(lines.lock().unwrap().is_empty());
     }
 
+    #[cfg(feature = "satellite-ring")]
     #[test]
     fn nothing_is_approved_so_the_shipped_service_has_no_ring() {
         assert!(matches!(

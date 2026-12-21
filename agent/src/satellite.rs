@@ -356,6 +356,18 @@ fn nap(voice: &Voice, total: Duration, tick: Duration) {
     }
 }
 
+const MUTED: &str = "microphone: muted";
+const CUT: &str = "microphone: closed after a suspected cut; mute and unmute to open it again";
+const BUTTONS_ENDED: &str = "the button service ended";
+
+fn paused(state: State) -> Option<&'static str> {
+    match state {
+        State::Closed(Reason::Gate(Closed::Muted)) => Some(MUTED),
+        State::Closed(Reason::Gate(Closed::SuspectCut)) => Some(CUT),
+        _ => None,
+    }
+}
+
 fn steady(state: State) -> bool {
     matches!(
         state,
@@ -376,11 +388,12 @@ fn serve(
 ) -> Result<(), String> {
     let (clock, warmup) = timing;
     let mut last = State::Closed(Reason::Gate(Closed::NoReading));
-    let begun = Instant::now();
+    let mut begun = Instant::now();
     let mut settled = false;
+    let mut doubted: Option<Instant> = None;
     while voice.closing().is_none() {
         if worker.ended() {
-            return Err("the button service ended".into());
+            return Err(BUTTONS_ENDED.into());
         }
         let mut bad_clock = false;
         let state = input.period(&mut |samples, end_ns| {
@@ -402,10 +415,18 @@ fn serve(
         tap_voice::update(voice, listener.as_mut(), last, state);
         last = state;
         if input.suspended() {
-            reporter.note("microphone: muted");
-            healthy.get_or_insert_with(Instant::now);
+            begun = Instant::now();
+            settled = false;
+            if let Some(why) = paused(state) {
+                doubted = None;
+                reporter.note(why);
+                healthy.get_or_insert_with(Instant::now);
+            } else if doubted.get_or_insert(begun).elapsed() >= warmup {
+                return Err("the mute state is unknown".into());
+            }
             continue;
         }
+        doubted = None;
         if !steady(state) {
             let State::Closed(reason) = state else {
                 unreachable!()
@@ -481,12 +502,13 @@ fn session(ctx: &mut Context) -> Ended {
     if !fatal.is_empty() {
         return Ended::Fatal(fatal.join("; "));
     }
-    let outcome = outcome.and_then(|()| match joined {
-        Ok(Err(e)) if e.kind() != io::ErrorKind::Interrupted => {
+    let outcome = match (outcome, joined) {
+        (Err(reason), _) if reason != BUTTONS_ENDED => Err(reason),
+        (_, Ok(Err(e))) if e.kind() != io::ErrorKind::Interrupted => {
             Err(format!("the button service failed: {e}"))
         }
-        _ => Ok(()),
-    });
+        (outcome, _) => outcome,
+    };
     match outcome {
         Ok(()) => Ended::Stopped,
         Err(reason) => Ended::Failed {

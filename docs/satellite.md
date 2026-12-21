@@ -2,7 +2,7 @@
 
 `OPENDOT_SATELLITE=1` builds an image whose agent service is a permanent Home Assistant voice satellite. The default image and the other profiles are unchanged.
 
-**The microphone stays closed until the mute evidence is supplied.** The satellite agent refuses to open capture while the physical mute state is unproven, as the [dedicated UL9 agent](voice-input.md#dedicated-ul9-agent) does. Until that evidence exists ([mute diagnostics](mic.md), [mute trace](ul9-mute-trace.md)), the service runs and talks to Home Assistant, but it listens to nothing and no wake word can start a run.
+**The microphone stays closed until the mute evidence is supplied.** The satellite agent refuses to open capture while the physical mute state is unproven, as the [dedicated UL9 agent](voice-input.md#dedicated-ul9-agent) does. Until that evidence exists ([what is missing and who decides](mute-evidence.md), [mute diagnostics](mic.md), [mute trace](ul9-mute-trace.md)), the service runs and talks to Home Assistant, but it listens to nothing and no wake word can start a run.
 
 ## Build
 
@@ -38,7 +38,7 @@ An image without the option contains none of these files; the build removes stal
 opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file KEY --mdns wlan0 --name-file /etc/opendot/name --voice ul9 --wake-word /usr/share/opendot/wake-word/okay_nabu.tflite
 ```
 
-Without a key the agent runs plaintext on loopback with no voice. Without a readable model, `--wake-word` is left out. A missing or invalid name file falls back to the default name. `opendot-agent check` reads the same name file.
+Without a key the agent runs plaintext on loopback with no voice. Without a readable model, `--wake-word` is left out. A model that is readable but does not load does not stop the service: it logs `wake word: off, …; only the button starts Assist`. A missing or invalid name file falls back to the default name. `opendot-agent check` reads the same name file.
 
 ## Ring
 
@@ -77,8 +77,18 @@ tools/opendot-device-name.sh install-ram NAME root@ECHO
 
 ## Extra arguments
 
-`/etc/opendot/satellite.args` holds extra arguments, for example for the speaker. One argument per line; no shell evaluation. The supervisor ignores the file when it is a symlink, is writable by group or others, or is over 4 KiB. When the agent fails three times within 5 seconds each, the supervisor drops the extra arguments and starts the plain command. The image build removes any `satellite.args` from the target.
+`/etc/opendot/satellite.args` holds extra arguments, for example for the speaker. One argument per line; no shell evaluation. The supervisor ignores the file when it is a symlink, is writable by group or others, or is over 4 KiB. When the agent fails three times in a row within 5 seconds each, the supervisor drops the extra arguments and starts the plain command. They stay dropped until the supervisor restarts (`S60opendot-agent restart` or a reboot), also after the file was corrected. Any fast failure counts, for example an unusable key, not only one the arguments caused. An argument that lets the agent run for 5 seconds or longer before it fails is never dropped. The image build removes any `satellite.args` from the target.
 
 ## Logs
 
 The service output goes through `logger -t opendot-agent` to `/var/log/messages`. `S60opendot-agent status` and `opendot-agent check` report the state.
+
+The microphone reports each change once, and an unchanged failure again only after an hour:
+
+| Line | Meaning |
+| --- | --- |
+| `microphone: open` | capture runs |
+| `microphone: muted` | the switch reads muted, capture is stopped |
+| `microphone: closed after a suspected cut; mute and unmute to open it again` | the samples stopped as if muted while the switch read unmuted; capture does not come back by itself |
+| `microphone: refused, …; trying again` | the input could not be opened, failed, or the mute state stayed unknown for 2 seconds; the next attempt follows after 1 to 60 seconds |
+| `microphone: …; the service exits` | a worker or the input did not close cleanly; the supervisor starts the service again |
