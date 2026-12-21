@@ -17,6 +17,10 @@ on:
       - "tools/ha-core-stall-check.py"
       - "tools/ha-core-loss-check.py"
       - "tools/ha-core-reconnect-check.py"
+      - "tools/ha-core-maintenance-time-check.sh"
+      - "tools/ha-core-maintenance-time-check.py"
+      - "tools/ha-maintenance-time-check.py"
+      - "tools/ha-api-check.py"
       - "tools/ha-core-loss.patch"
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
@@ -205,6 +209,13 @@ jobs:
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Check maintenance time over an encrypted subscription in isolated Home Assistant Core
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+          export CARGO_PROFILE_TEST_DEBUG=0
+          cargo rustc --locked -p opendot-agent --profile test --bin opendot-agent --features announce-https --target x86_64-unknown-linux-gnu --message-format=json-render-diagnostics -- --cfg opendot_maintenance > "$RUNNER_TEMP/time-test.json"
+          time_test=$(python3 -I -c 'import json, sys; [exe] = [j["executable"] for j in map(json.loads, sys.stdin) if j.get("executable")]; print(exe)' < "$RUNNER_TEMP/time-test.json")
+          sh tools/ha-core-maintenance-time-check.sh "$time_test"
       - name: Check Mute during speech and input recovery on both simulated rings
         run: |
           agent=target/x86_64-unknown-linux-gnu/release/opendot-agent

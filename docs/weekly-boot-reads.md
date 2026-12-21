@@ -147,7 +147,7 @@ The ARM64 test executable ran under QEMU user emulation with only loopback avail
 
 Separate host and ARM64 tests rejected plaintext, a zero epoch, a closed connection and a sample from another boot. A fresh encrypted response after a simulated restart placed the next poll one second before the weekly deadline. The scheduler ran the scan after exactly one more second.
 
-The client library answered automatically. This does not establish that the client clock is trustworthy. The test did not run Home Assistant Core, reboot the kernel, read either FIT or access NAND. The agent depends on the UBI library only for tests. Neither ARM64 release profile includes that library or enables maintenance. Selecting a trusted source across boots and enabling a service remain open.
+The client library answered automatically. This does not establish that the client clock is trustworthy. That test did not run Home Assistant Core (see [below](#time-through-home-assistant-core)), reboot the kernel, read either FIT or access NAND. The agent depends on the UBI library only for tests. Neither ARM64 release profile includes that library or enables maintenance. Selecting a trusted source across boots and enabling a service remain open.
 
 ### Replay on a Linux host
 
@@ -162,6 +162,50 @@ python -I tools/ha-maintenance-time-check.py "$time_test"
 ```
 
 For ARM64 add `--target aarch64-unknown-linux-musl` to the Cargo command with the image cross compiler configured and pass `--runner qemu-aarch64` to the Python script.
+
+### Time through Home Assistant Core
+
+`tools/ha-core-maintenance-time-check.sh` runs the same agent test against Home Assistant Core 2026.12.2 instead of a standalone client. Core adds the device through the normal ESPHome config flow: it asks for the encryption key, refuses a wrong key, accepts the right one, loads the entry and answers the agent's time request over its state subscription. The check then unloads the entry. No voice or playback test runs.
+
+The wrapper runs a static x86-64 test executable. The host build above is a dynamically linked ELF by default, so build the static one as the CI step does, with the JSON in a local file, and pass it to the wrapper:
+
+```sh
+set -eu
+mkdir -p target
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+export CARGO_PROFILE_TEST_DEBUG=0
+cargo rustc --locked -p opendot-agent --profile test --bin opendot-agent --features announce-https --target x86_64-unknown-linux-gnu --message-format=json-render-diagnostics -- --cfg opendot_maintenance > target/time-test.json
+time_test=$(python3 -I -c 'import json, sys; [exe] = [j["executable"] for j in map(json.loads, sys.stdin) if j.get("executable")]; print(exe)' < target/time-test.json)
+sh tools/ha-core-maintenance-time-check.sh "$time_test"
+```
+
+The wrapper compiles nothing. The pinned image `ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d` must already be in the local Docker store because the container runs with `--pull never`. `HA_IMAGE` replaces the image, `HA_TIME_CHECK_SECONDS` replaces the 210 s limit on the whole container run and `HA_TIME_CHECK_CLEANUP_SECONDS` replaces the 20 s limit on the image lookup and on the container removal.
+
+The container runs with `--network none`, a read-only root file system, all capabilities dropped, `no-new-privileges`, a private 256 MiB tmpfs on `/tmp` and no devices. The executable and the `tools` directory are mounted read-only. The `docker run` command is started under `nice -n 19` and the Python process inside the container runs under `nice -n 19` through the entrypoint. The shell of the wrapper and the Docker daemon are not niced. The check fails unless the container has no route out and resolves no name. The wrapper needs `timeout`, `nice` and `realpath` from coreutils.
+
+The key and a wrong key are random for each run. Neither may appear in the output of the agent test or in any Home Assistant log record that reaches the root logger during the scenario, including formatted tracebacks. A record that cannot be formatted fails the run instead of passing unseen. A failed run prints the last 40 lines of the agent test, and an unexpected exception is reported by type and message, with both keys replaced by `<KEY>`.
+
+Three limits bound a run. The exchange must finish within 90 s. A hard timer ends the Python process after 150 s, which covers the Core start and stop, after it kills the process group of the agent test. The run of the container is limited to 210 s by default by `timeout -k 10` around `docker run`. When that limit passes, `timeout` itself sends `SIGTERM` and, 10 s later, `SIGKILL` if Docker ignored the first signal, and the wrapper exits with status 124 or 137. Only when the wrapper receives an interrupt, `SIGTERM` or `SIGHUP` while it waits for the run does it send `SIGTERM` to the `timeout` process and wait for it, so `timeout -k 10` escalates to `SIGKILL` there too, and the wrapper exits with status 130 or 143. In both cases the wrapper then reads the container ID from the `--cidfile` and runs `docker rm -f` on it. The image lookup and the removal are each bounded by `HA_TIME_CHECK_CLEANUP_SECONDS`, 20 s by default.
+
+The agent reports whole UTC seconds. The check requires the value to lie between the whole second of the flow's start minus 1 s and the end of the flow plus 1 s. The printed offset is the reported second minus the exact start time. Truncation alone puts a correct value up to 1 s before the start, and the tolerance adds one more second on each side.
+
+The executable came from `1a278a8` as a static x86-64 test build (test profile, no debug information, `announce-https`, `--cfg opendot_maintenance`) with SHA-256 `e49eb4b0e8787df8a59943866cb0903670f9415f6726042fe2ae2d6d78acb24a`. The original candidate of the two scripts passed three consecutive runs of 18 checks. Offsets were between -0.4 s and 0.0 s and each flow took 0.1 s to 0.2 s. The same unchanged test alone, with the same container flags and no client, failed as intended after 15 s with exit 101 and a `Timeout` on the client clock wait. It reported its port and no epoch, so the control fails because the client is missing and not because of its setup.
+
+The earlier reviewed scripts, whose wrapper removed the container by `--name`, ran from an archive of `1a278a8` with only these two files added, against the same executable and image under rootless Docker. Three consecutive runs passed 19 checks, the additional check being that every log record could be inspected. Each run took 10 s to 12 s and the offsets were -0.7 s, -0.7 s and +0.1 s. Separate one-off checks covered a 4 s limit (exit 124, no container left), `SIGTERM` to the wrapper (exit 143, no container left), a hard timer set to 3 s (exit 1, no agent process left) and twelve unit checks of the log watch and the redaction. They are not stored in the repository.
+
+The final wrapper, which removes the container by the ID in `--cidfile`, was verified separately against the same executable and image under rootless Docker. Stub tests ran in a rootless user, mount, PID and network namespace with a private tmpfs for `/tmp` and a fake `docker`. Each of 98 checks passed under `sh` (dash) and under `bash`. They cover a failed container creation (exit 125, nothing removed), a successful and a failing run (exactly the created ID removed), eight invalid cidfile contents (nothing removed), a 2 s limit (exit 124), a 1 s limit with `SIGTERM` ignored (exit 137), `SIGTERM`, `SIGHUP` and `SIGINT` to the wrapper, `SIGTERM` and `SIGINT` to the wrapper while Docker ignores `SIGTERM`, and a `docker rm` that hangs. After each case no scratch directory and no process was left, checked in the namespace's own `/proc`. The previous version, which killed the `timeout` process directly, left the ignoring Docker process running after `SIGTERM` to the wrapper. The stub's image lookup returns at once, so its bound was not exercised.
+
+Against real Core the final wrapper passed all 19 checks in 11 s with an offset of -0.1 s and a flow of 0.1 s. A 4 s limit exited 124 after 4 s with the failure message, and `SIGTERM` to the wrapper during a run exited 143 within a second. After each run the list of containers was the same as before it. While a run was in progress the container reported network `none`, a read-only root file system, `ALL` capabilities dropped, `no-new-privileges`, no devices, no privileged mode and two mounts, the executable and the tools directory.
+
+The `run` block of the CI step was also run unchanged outside GitHub Actions, in a clean copy of the parent commit `07324c6` with only the four files of this change added. It built the static test executable offline (`--locked`, `CARGO_NET_OFFLINE=true`, one job, nice 19, 239 MB of scratch space), ran the wrapper against the pinned image under rootless Docker and printed `PASS: 19 checks` with exit status 0. The offset was -0.4 s and the flow took 0.2 s. The executable was a statically linked x86-64 ELF. The list of containers was the same before and after the run and no scratch directory or process remained. This is a local result. The step has not run on a GitHub Actions runner.
+
+Limits of this check:
+
+- The clock is not authenticated. Core's client answers with the clock of the machine that runs the container, the container shares that clock with the host and the check compares the answer with the same clock. It shows the exchange and the projection. It does not show that the host clock is synchronised or correct, and a wrong host clock passes.
+- Only the x86-64 test build runs. The ARM64 build, an Echo, flash, either FIT and every real scan are not involved. The only scan is the empty one inside the agent test. The shipped agent still has no weekly service.
+- The log check covers only records that reach the root logger while the scenario runs. It does not rewrite the console output of Core and sees nothing from the shutdown that follows, from output that bypasses `logging`, from a logger that does not propagate to the root logger or from a record that a level filter drops. The keys exist only in a container without network access.
+- The isolation check runs inside the container. It requires every route in `/proc/net/route` to have a non-default destination and no gateway, and the lookup of `home-assistant.io` to fail. It reads no IPv6 routes and opens no connection. The other flags are those of the wrapper command and are not tested from inside.
+- Removal is best effort and goes through the ID in the `--cidfile`. If Docker is killed after the daemon creates the container and before the client writes the file, or the file holds anything other than a 64-character lowercase hex ID, nothing is removed and the container stays until removed by hand. A removal that fails or exceeds its limit is ignored.
 
 ## Encrypted time and FIT verification in one guest
 
