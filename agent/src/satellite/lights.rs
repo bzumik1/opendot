@@ -1,0 +1,636 @@
+use super::{Backoff, Latch, Pace, Reporter, Sink};
+use crate::{
+    ring_monitor::{MAX_TRANSFER, Monitor, Request, timed},
+    stop::Closing,
+    voice::Voice,
+};
+use std::{
+    mem,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) const DARK: Duration = Duration::from_millis(600);
+const TICK: Duration = Duration::from_millis(20);
+
+pub(crate) type Transfer = Box<dyn FnMut(Request) -> bool + Send>;
+
+pub(crate) trait Lights: Send {
+    fn open(&mut self) -> Result<Transfer, String>;
+}
+
+pub(crate) struct Halt {
+    stop: AtomicBool,
+    done: Latch,
+}
+
+impl Halt {
+    pub(crate) fn request(&self, limit: Duration) -> bool {
+        self.stop.store(true, Ordering::Release);
+        self.done.wait_closed(Instant::now() + limit)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+struct Open {
+    send: Transfer,
+    monitor: Monitor,
+    since: Instant,
+    noted: bool,
+}
+
+enum Link {
+    Closed(Instant),
+    Open(Box<Open>),
+}
+
+pub(crate) struct Supervisor {
+    lights: Box<dyn Lights>,
+    voice: Arc<Voice>,
+    backoff: Backoff,
+    reporter: Reporter,
+    link: Link,
+}
+
+impl Supervisor {
+    pub(crate) fn new(
+        lights: Box<dyn Lights>,
+        voice: Arc<Voice>,
+        pace: Pace,
+        sink: Sink,
+        now: Instant,
+    ) -> Self {
+        Self {
+            lights,
+            voice,
+            backoff: Backoff::new(pace),
+            reporter: Reporter::new(sink, pace.repeat),
+            link: Link::Closed(now),
+        }
+    }
+
+    pub(crate) fn step(&mut self, now: Instant) {
+        if catch_unwind(AssertUnwindSafe(|| self.tick(now))).is_err() {
+            self.fault(now, "the ring worker panicked");
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if let Link::Closed(until) = self.link {
+            if now >= until {
+                match self.lights.open() {
+                    Ok(send) => {
+                        self.link = Link::Open(Box::new(Open {
+                            send,
+                            monitor: Monitor::extended(),
+                            since: now,
+                            noted: false,
+                        }));
+                    }
+                    Err(why) => self.fault(now, &why),
+                }
+            }
+            return;
+        }
+        let Link::Open(open) = &mut self.link else {
+            return;
+        };
+        let mut failed = false;
+        let Open { send, monitor, .. } = &mut **open;
+        monitor.step(&self.voice, now, |request| {
+            let start = Instant::now();
+            let sent = send(request);
+            failed |= !sent || start.elapsed() >= MAX_TRANSFER;
+            sent
+        });
+        let announce = !failed && !open.noted && self.voice.status().ready;
+        open.noted |= announce;
+        if failed {
+            self.fault(now, "a transfer failed");
+        } else if announce {
+            self.reporter.note("ring: on");
+        }
+    }
+
+    fn fault(&mut self, now: Instant, why: &str) {
+        self.voice.set_ring(false);
+        let healthy = match &self.link {
+            Link::Open(open) => now.saturating_duration_since(open.since),
+            Link::Closed(_) => Duration::ZERO,
+        };
+        self.link = Link::Closed(now);
+        let wait = self.backoff.delay(healthy);
+        self.link = Link::Closed(now + wait);
+        self.reporter
+            .failure(&format!("ring: {why}; Assist suspended, trying again"), now);
+    }
+
+    pub(crate) fn finish(&mut self) -> bool {
+        self.voice.set_ring(false);
+        let link = mem::replace(&mut self.link, Link::Closed(Instant::now()));
+        catch_unwind(AssertUnwindSafe(|| match link {
+            Link::Open(mut open) => timed(&mut open.send, Request::Release),
+            Link::Closed(_) => true,
+        }))
+        .unwrap_or(false)
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.voice.set_ring(false);
+    }
+}
+
+struct Finished {
+    latch: Arc<Latch>,
+    halt: Arc<Halt>,
+    clean: bool,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.halt.done.finish(self.clean);
+        self.latch.finish(self.clean);
+    }
+}
+
+pub(crate) struct Fitted {
+    lights: Box<dyn Lights>,
+    halt: Arc<Halt>,
+}
+
+impl Fitted {
+    pub(crate) fn new(lights: Box<dyn Lights>) -> Self {
+        Self {
+            lights,
+            halt: Arc::new(Halt {
+                stop: AtomicBool::new(false),
+                done: Latch::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn halt(&self) -> Arc<Halt> {
+        Arc::clone(&self.halt)
+    }
+
+    pub(crate) fn launch(
+        self,
+        voice: Arc<Voice>,
+        latch: Arc<Latch>,
+        pace: Pace,
+        sink: Sink,
+    ) -> Result<(), String> {
+        let halt = self.halt;
+        let mut supervisor =
+            Supervisor::new(self.lights, Arc::clone(&voice), pace, sink, Instant::now());
+        thread::Builder::new()
+            .name("ring".into())
+            .spawn(move || {
+                let mut done = Finished {
+                    latch,
+                    halt: Arc::clone(&halt),
+                    clean: false,
+                };
+                while voice.closing().is_none() && !halt.stopped() {
+                    supervisor.step(Instant::now());
+                    thread::sleep(TICK);
+                }
+                done.clean = supervisor.finish();
+            })
+            .map(drop)
+            .map_err(|e| format!("cannot start the ring thread: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        satellite::Sink,
+        voice::{
+            AudioSource, Capture, FRAME_BYTES, MAX_FRAMES, Mute, SUBSCRIBE_REQUEST, Supply, Timing,
+        },
+    };
+    use opendot_peripherals::{health::STABLE, scene};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const STEP: Duration = Duration::from_millis(100);
+
+    #[derive(Default)]
+    struct Script {
+        requests: Mutex<Vec<Request>>,
+        capture: Mutex<Capture>,
+        fail: AtomicBool,
+        panic: AtomicBool,
+        refuse: AtomicBool,
+        opens: AtomicUsize,
+    }
+
+    impl Script {
+        fn last(&self) -> Option<Request> {
+            self.requests.lock().unwrap().last().copied()
+        }
+
+        fn shown(&self) -> Vec<scene::Voice> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|r| match r {
+                    Request::Show(scene) => Some(*scene),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn clear(&self) {
+            self.requests.lock().unwrap().clear();
+        }
+    }
+
+    struct Scripted(Arc<Script>);
+
+    impl Lights for Scripted {
+        fn open(&mut self) -> Result<Transfer, String> {
+            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            if self.0.refuse.load(Ordering::SeqCst) {
+                return Err("the ring is busy".into());
+            }
+            let script = Arc::clone(&self.0);
+            Ok(Box::new(move |request| {
+                assert!(!script.panic.load(Ordering::SeqCst), "scripted");
+                script.requests.lock().unwrap().push(request);
+                !script.fail.load(Ordering::SeqCst)
+            }))
+        }
+    }
+
+    struct Feed(Arc<Script>);
+
+    impl AudioSource for Feed {
+        fn read(&mut self, _: &mut [u8; FRAME_BYTES]) -> Supply {
+            panic!("read without a client");
+        }
+
+        fn capture(&self) -> Capture {
+            *self.0.capture.lock().unwrap()
+        }
+
+        fn discard(&mut self) {}
+    }
+
+    struct Rig {
+        voice: Arc<Voice>,
+        script: Arc<Script>,
+        lines: Arc<Mutex<Vec<String>>>,
+        supervisor: Supervisor,
+        at: Instant,
+    }
+
+    impl Rig {
+        fn run_for(&mut self, span: Duration) {
+            let end = self.at + span;
+            while self.at <= end {
+                self.supervisor.step(self.at);
+                self.at += STEP;
+            }
+        }
+
+        fn verified(&mut self) {
+            self.run_for(STABLE + Duration::from_millis(400));
+            assert!(self.voice.status().ready);
+            assert!(self.voice.listening().is_some());
+        }
+
+        fn begin(&mut self, capture: Capture) {
+            self.voice.start(MAX_FRAMES).unwrap();
+            self.capture(capture);
+        }
+
+        fn capture(&mut self, capture: Capture) {
+            *self.script.capture.lock().unwrap() = capture;
+            self.voice.captured();
+            self.run_for(Duration::from_millis(300));
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.lines.lock().unwrap().clone()
+        }
+    }
+
+    fn rig(f: impl FnOnce(&mut Rig)) {
+        let script = Arc::new(Script::default());
+        let source = Arc::clone(&script);
+        let voice = Arc::new(Voice::with_source(
+            Timing::default(),
+            Box::new(move |_| Some(Box::new(Feed(Arc::clone(&source))))),
+        ));
+        let link = voice.attach().unwrap();
+        link.receive(SUBSCRIBE_REQUEST, &[8, 1, 16, 4]).unwrap();
+        voice.set_mute(Mute::Off);
+        voice.set_switch(Mute::Off);
+        voice.set_ring(false);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        let sink: Sink = Arc::new(move |text| seen.lock().unwrap().push(text.to_string()));
+        let pace = Pace::default();
+        let at = Instant::now();
+        let supervisor = Supervisor::new(
+            Box::new(Scripted(Arc::clone(&script))),
+            Arc::clone(&voice),
+            pace,
+            sink,
+            at,
+        );
+        let mut rig = Rig {
+            voice: Arc::clone(&voice),
+            script,
+            lines,
+            supervisor,
+            at,
+        };
+        f(&mut rig);
+    }
+
+    #[test]
+    fn a_configured_ring_that_is_not_verified_or_failed_blocks_listening() {
+        rig(|rig| {
+            assert!(rig.voice.listening().is_none());
+            rig.run_for(Duration::from_secs(1));
+            assert!(rig.voice.listening().is_none());
+            rig.verified();
+            rig.script.fail.store(true, Ordering::SeqCst);
+            rig.begin(Capture::Running);
+            rig.voice.stop();
+            rig.run_for(Duration::from_millis(400));
+            assert!(rig.voice.listening().is_none());
+            assert!(!rig.voice.status().ready);
+        });
+    }
+
+    #[test]
+    fn scenes_follow_the_run_and_the_priority_order() {
+        rig(|rig| {
+            rig.verified();
+            rig.begin(Capture::Running);
+            assert_eq!(rig.script.shown(), [scene::Voice::Ready]);
+            rig.capture(Capture::Over);
+            assert_eq!(
+                rig.script.shown(),
+                [scene::Voice::Ready, scene::Voice::Waiting]
+            );
+            rig.voice.stop();
+            rig.voice.set_responding(true);
+            rig.script.clear();
+            rig.run_for(Duration::from_millis(300));
+            assert_eq!(rig.script.shown(), [scene::Voice::Speaking]);
+            rig.begin(Capture::Running);
+            assert_eq!(
+                rig.script.shown(),
+                [scene::Voice::Speaking, scene::Voice::Ready]
+            );
+            rig.script.clear();
+            rig.voice.fail_run();
+            rig.run_for(Duration::from_millis(300));
+            assert_eq!(rig.script.shown(), [scene::Voice::Error]);
+            rig.script.clear();
+            rig.run_for(ERROR_SCENE_SPAN);
+            assert_eq!(
+                rig.script.last(),
+                Some(Request::Show(scene::Voice::Speaking))
+            );
+        });
+    }
+
+    const ERROR_SCENE_SPAN: Duration = Duration::from_millis(2300);
+
+    #[test]
+    fn an_error_scene_does_not_block_a_new_run() {
+        rig(|rig| {
+            rig.verified();
+            rig.begin(Capture::Running);
+            rig.voice.fail_run();
+            rig.run_for(Duration::from_millis(300));
+            assert_eq!(rig.script.last(), Some(Request::Show(scene::Voice::Error)));
+            assert!(rig.voice.listening().is_some());
+            rig.begin(Capture::Running);
+            assert_eq!(rig.script.shown().last(), Some(&scene::Voice::Ready));
+        });
+    }
+
+    #[test]
+    fn a_cancelled_run_is_no_error() {
+        rig(|rig| {
+            rig.verified();
+            rig.begin(Capture::Running);
+            rig.voice.stop();
+            rig.run_for(Duration::from_millis(500));
+            assert_eq!(rig.script.shown(), [scene::Voice::Ready]);
+            assert_eq!(rig.script.last(), Some(Request::Release));
+        });
+    }
+
+    #[test]
+    fn mute_during_each_scene_releases_at_once() {
+        for scene_name in ["listening", "thinking", "speaking", "error"] {
+            rig(|rig| {
+                rig.verified();
+                match scene_name {
+                    "listening" => rig.begin(Capture::Running),
+                    "thinking" => rig.begin(Capture::Over),
+                    "speaking" => {
+                        rig.voice.set_responding(true);
+                        rig.run_for(Duration::from_millis(300));
+                    }
+                    _ => {
+                        rig.begin(Capture::Running);
+                        rig.voice.fail_run();
+                        rig.run_for(Duration::from_millis(300));
+                    }
+                }
+                assert!(
+                    !matches!(
+                        rig.script.last(),
+                        None | Some(Request::Release | Request::Probe)
+                    ),
+                    "{scene_name}"
+                );
+                rig.voice.set_switch(Mute::On);
+                rig.supervisor.step(rig.at);
+                assert_eq!(rig.script.last(), Some(Request::Release), "{scene_name}");
+                rig.script.clear();
+                rig.run_for(Duration::from_secs(3));
+                assert!(rig.script.shown().is_empty(), "{scene_name}");
+                assert!(rig.voice.listening().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn a_fault_suspends_assist_is_logged_once_and_retried_with_backoff() {
+        rig(|rig| {
+            rig.verified();
+            rig.script.refuse.store(true, Ordering::SeqCst);
+            rig.script.fail.store(true, Ordering::SeqCst);
+            rig.begin(Capture::Running);
+            assert!(rig.voice.listening().is_none());
+            assert!(!rig.voice.status().ready);
+            assert!(rig.voice.closing().is_none());
+            let mut opened = Vec::new();
+            let mut seen = rig.script.opens.load(Ordering::SeqCst);
+            let origin = rig.at;
+            while rig.at < origin + Duration::from_secs(200) {
+                rig.supervisor.step(rig.at);
+                let now = rig.script.opens.load(Ordering::SeqCst);
+                if now != seen {
+                    opened.push(rig.at);
+                    seen = now;
+                }
+                rig.at += STEP;
+            }
+            let gaps: Vec<u64> = opened
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).as_secs())
+                .collect();
+            assert_eq!(gaps[..4], [2, 4, 8, 16], "{gaps:?}");
+            assert!(gaps.iter().all(|gap| *gap <= 60), "{gaps:?}");
+            assert!(gaps.len() < 12);
+            let lines: Vec<String> = rig
+                .lines()
+                .into_iter()
+                .filter(|line| line.contains("Assist suspended"))
+                .collect();
+            assert!(!lines.is_empty());
+            let mut unique = lines.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(lines.len(), unique.len(), "{lines:?}");
+            rig.script.refuse.store(false, Ordering::SeqCst);
+            rig.script.fail.store(false, Ordering::SeqCst);
+            rig.run_for(Duration::from_secs(70));
+            rig.run_for(STABLE + Duration::from_millis(400));
+            assert!(rig.voice.listening().is_some());
+            assert!(rig.voice.closing().is_none());
+        });
+    }
+
+    #[test]
+    fn a_panic_in_the_transfer_suspends_assist_and_the_worker_recovers() {
+        rig(|rig| {
+            rig.verified();
+            rig.script.panic.store(true, Ordering::SeqCst);
+            rig.begin(Capture::Running);
+            assert!(rig.voice.listening().is_none());
+            assert!(!rig.voice.status().ready);
+            assert!(
+                rig.lines()
+                    .iter()
+                    .any(|line| line.contains("the ring worker panicked"))
+            );
+            rig.script.panic.store(false, Ordering::SeqCst);
+            rig.run_for(Duration::from_secs(2));
+            rig.run_for(STABLE + Duration::from_millis(400));
+            assert!(rig.voice.listening().is_some());
+        });
+    }
+
+    #[test]
+    fn losing_the_supervisor_leaves_no_listening_voice() {
+        let script = Arc::new(Script::default());
+        let voice = Arc::new(Voice::synthetic());
+        let link = voice.attach().unwrap();
+        link.receive(SUBSCRIBE_REQUEST, &[8, 1, 16, 4]).unwrap();
+        voice.set_mute(Mute::Off);
+        voice.set_switch(Mute::Off);
+        voice.set_ring(true);
+        assert!(voice.listening().is_some());
+        let sink: Sink = Arc::new(|_| {});
+        let supervisor = Supervisor::new(
+            Box::new(Scripted(script)),
+            Arc::clone(&voice),
+            Pace::default(),
+            sink,
+            Instant::now(),
+        );
+        drop(supervisor);
+        assert!(voice.listening().is_none());
+    }
+
+    #[test]
+    fn a_clean_stop_releases_the_ring_dark_and_a_failed_release_is_not_clean() {
+        for fail in [false, true] {
+            rig(|rig| {
+                rig.verified();
+                rig.begin(Capture::Running);
+                rig.script.fail.store(fail, Ordering::SeqCst);
+                rig.voice.close();
+                assert_eq!(rig.supervisor.finish(), !fail);
+                assert_eq!(rig.script.last(), Some(Request::Release));
+                assert!(rig.voice.listening().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn the_worker_thread_releases_before_the_latch_opens_and_halt_ends_it() {
+        for halted in [false, true] {
+            let script = Arc::new(Script::default());
+            let voice = Arc::new(Voice::synthetic());
+            voice.set_ring(false);
+            let latch = Arc::new(Latch::new());
+            latch.add_party();
+            let fitted = Fitted::new(Box::new(Scripted(Arc::clone(&script))));
+            let halt = fitted.halt();
+            let sink: Sink = Arc::new(|_| {});
+            fitted
+                .launch(
+                    Arc::clone(&voice),
+                    Arc::clone(&latch),
+                    Pace::default(),
+                    sink,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while script.opens.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            if halted {
+                assert!(halt.request(Duration::from_secs(3)));
+            } else {
+                voice.close();
+            }
+            let start = Instant::now();
+            latch.finish(true);
+            assert!(latch.wait_closed(start + Duration::from_secs(3)));
+            assert_eq!(script.last(), Some(Request::Release));
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn without_a_configured_ring_assist_is_available_and_the_lights_stay_closed() {
+        let script = Arc::new(Script::default());
+        let voice = Arc::new(Voice::synthetic());
+        let link = voice.attach().unwrap();
+        link.receive(SUBSCRIBE_REQUEST, &[8, 1, 16, 4]).unwrap();
+        voice.set_mute(Mute::Off);
+        voice.set_switch(Mute::Off);
+        assert!(voice.listening().is_some());
+        assert_eq!(script.opens.load(Ordering::SeqCst), 0);
+        assert!(script.requests.lock().unwrap().is_empty());
+    }
+}

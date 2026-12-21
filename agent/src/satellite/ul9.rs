@@ -1,5 +1,12 @@
+#[cfg(feature = "satellite-ring")]
+use super::lights::{Lights, Transfer};
 use super::{
     Built, Input, Microphone, Opened, Pace, Satellite, Slot, detector, process_exit, stderr, voice,
+};
+#[cfg(feature = "satellite-ring")]
+use crate::{
+    hardware_ring::{self, Ceiling},
+    satellite::Sink,
 };
 use crate::{keys::Keys, live_voice::buttons, voice::Voice};
 use micprobe::evdev::{Syscalls, linux::Kernel};
@@ -90,6 +97,30 @@ impl Microphone for Ul9Microphone {
     }
 }
 
+#[cfg(feature = "satellite-ring")]
+struct PanelLights;
+
+#[cfg(feature = "satellite-ring")]
+impl Lights for PanelLights {
+    fn open(&mut self) -> Result<Transfer, String> {
+        let mut ring = hardware_ring::open()?;
+        Ok(Box::new(move |request| {
+            hardware_ring::transfer(&mut ring, request)
+        }))
+    }
+}
+
+#[cfg(feature = "satellite-ring")]
+fn lights(ceiling: Result<Ceiling, String>, sink: &Sink) -> Option<Box<dyn Lights>> {
+    match ceiling {
+        Ok(Ceiling::Unverified) => {
+            sink(&format!("ring: off, {}", hardware_ring::UNVERIFIED));
+            None
+        }
+        Ok(Ceiling::Approved(..)) | Err(_) => Some(Box::new(PanelLights)),
+    }
+}
+
 pub(crate) fn build(wake_word: Option<&Path>) -> Result<Built, String> {
     let detector = detector(wake_word)?;
     let slot: Slot = Arc::new(Mutex::new(None));
@@ -103,9 +134,57 @@ pub(crate) fn build(wake_word: Option<&Path>) -> Result<Built, String> {
         process_exit(),
         stderr(),
     );
+    #[cfg(feature = "satellite-ring")]
+    let satellite = match lights(hardware_ring::ceiling(), &stderr()) {
+        Some(lights) => satellite.with_lights(lights),
+        None => satellite,
+    };
     Ok(Built {
         voice: Arc::clone(&satellite.voice),
         console: Box::new(|_| {}),
         satellite,
     })
+}
+
+#[cfg(all(test, feature = "satellite-ring"))]
+mod tests {
+    use super::*;
+    use opendot_peripherals::ring::Chip;
+    use std::num::NonZeroU8;
+
+    fn sink() -> (Sink, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        (
+            Arc::new(move |text| seen.lock().unwrap().push(text.to_string())),
+            lines,
+        )
+    }
+
+    #[test]
+    fn an_unverified_ceiling_runs_without_a_ring_and_says_so_once() {
+        let (sink, lines) = sink();
+        assert!(lights(Ok(Ceiling::Unverified), &sink).is_none());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["ring: off, unverified LED current limit"]
+        );
+    }
+
+    #[test]
+    fn an_approved_ceiling_or_a_failed_discovery_keeps_a_ring_that_gates_listening() {
+        let (sink, lines) = sink();
+        let approved = Ceiling::Approved(Chip::Lp5036, NonZeroU8::new(26).unwrap());
+        assert!(lights(Ok(approved), &sink).is_some());
+        assert!(lights(Err("no chip".into()), &sink).is_some());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_approved_so_the_shipped_service_has_no_ring() {
+        assert!(matches!(
+            hardware_ring::ceiling().ok(),
+            None | Some(Ceiling::Unverified)
+        ));
+    }
 }

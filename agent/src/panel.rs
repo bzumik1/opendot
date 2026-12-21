@@ -176,8 +176,10 @@ fn mute_name(mute: Mute) -> &'static str {
 fn scene_name(state: &State) -> &'static str {
     match (state.voice, state.volume) {
         (scene::Voice::Ready, _) => "ready",
+        (scene::Voice::Error, _) => "error",
         (_, Some(_)) => "volume",
         (scene::Voice::Waiting, None) => "waiting",
+        (scene::Voice::Speaking, None) => "speaking",
         (scene::Voice::Idle, None) => "idle",
     }
 }

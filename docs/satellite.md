@@ -40,6 +40,29 @@ opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-fil
 
 Without a key the agent runs plaintext on loopback with no voice. Without a readable model, `--wake-word` is left out. A missing or invalid name file falls back to the default name. `opendot-agent check` reads the same name file.
 
+## Ring
+
+The feature `satellite-ring` (it implies `satellite` and the ring writer, not `ul9-improv`) lets the service show its state on the LED ring of the LP5036 controller.
+
+| State | Scene |
+| --- | --- |
+| Listening | Ready, blue |
+| Thinking | Waiting, cyan |
+| Speaking | steady dim cyan, distinct from Waiting |
+| Error | amber (255, 96, 0) for about 2 seconds, never solid red |
+
+The priority is muted, error, listening, thinking, speaking, idle. A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
+
+Nothing waits for the ring: audio and the mute path never depend on a transfer.
+
+**The image does not build this feature yet.** `post-build.sh` builds the feature `satellite` alone, so the shipped service shows nothing on the ring. The reason is the rule below that a failed chip discovery suspends Assist: it is wanted once a ring is approved and would only cost availability before that. To turn the ring on after an approval, set the ceiling as the proposal describes and change the feature in `buildroot/board/cannoli/post-build.sh` to `satellite-ring`.
+
+**Off until a ceiling is approved.** No LED current ceiling is approved for either chip (see the [proposal](peripherals.md#measurements-still-needed)). Until then the service logs `ring: off, unverified LED current limit` once and runs without a ring: no sysfs attribute is opened for writing, the voice has no ring configured, and Assist works as before. There is no command-line or environment override.
+
+**With an approved ceiling** the ring gates listening like the [panel ring monitor](peripherals.md): the microphone opens only while the ring is verified. A ring fault, including a transfer error, a transfer over 500 ms and a panic of the ring worker, never ends the service. It suspends Assist, is logged once, and the ring is reopened with a backoff of 1 second doubling to 60 seconds. Assist resumes after the ring has been verified again. A failure to discover the chip counts as a fault, not as "no ring". If the ring worker is lost for any reason, the voice cannot listen.
+
+A clean stop releases the ring (dark) before the process ends, within the stop deadline. The fatal exit path (a lost microphone thread) also asks the ring worker to go dark for up to 600 ms, because a ring left lit blocks the next open.
+
 ## Key and name
 
 The API key is provisioned as for every image ([home-assistant.md](home-assistant.md)). The name is a separate file, `userdata/opendot/name`, which stage1 copies to `/etc/opendot/name`. The name has 1 to 31 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen.

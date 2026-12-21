@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub(crate) const CHECK: Duration = Duration::from_millis(200);
 pub(crate) const RETRY: Duration = Duration::from_millis(100);
 pub(crate) const MAX_TRANSFER: Duration = Duration::from_millis(500);
+pub(crate) const ERROR_SCENE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Request {
@@ -26,9 +27,39 @@ pub(crate) struct Monitor {
     due: Option<Instant>,
     closings: u64,
     releasing: bool,
+    extended: bool,
+    failures: Option<u64>,
+    error: Option<(u32, Instant)>,
 }
 
 impl Monitor {
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    pub(crate) fn extended() -> Self {
+        Self {
+            extended: true,
+            ..Self::default()
+        }
+    }
+
+    fn scene(&mut self, light: scene::Voice, status: &voice::Status, now: Instant) -> scene::Voice {
+        if self.failures.is_some_and(|seen| seen != status.failures) {
+            self.error = Some((status.run, now + ERROR_SCENE));
+        }
+        self.failures = Some(status.failures);
+        self.error = self
+            .error
+            .filter(|(run, until)| *run == status.run && now < *until);
+        if light != scene::Voice::Idle {
+            light
+        } else if self.error.is_some() {
+            scene::Voice::Error
+        } else if status.responding {
+            scene::Voice::Speaking
+        } else {
+            scene::Voice::Idle
+        }
+    }
+
     fn fail(&mut self, voice: &Voice, now: Instant) {
         if self.health.failed(now) {
             voice.set_ring(false);
@@ -63,7 +94,10 @@ impl Monitor {
             voice::Capture::Over => scene::Capture::Over,
             voice::Capture::Lost => scene::Capture::NotYet,
         };
-        let light = scene::Voice::from_phase(status.phase, capture).unwrap_or_default();
+        let mut light = scene::Voice::from_phase(status.phase, capture).unwrap_or_default();
+        if self.extended {
+            light = self.scene(light, &status, now);
+        }
         let active = matches!(status.phase, "starting" | "requested" | "streaming");
         let request = if self.releasing {
             if !due {
@@ -121,10 +155,10 @@ impl Monitor {
                 if current.mute != Mute::Off
                     || current.closings != status.closings
                     || current.run != status.run
-                    || !matches!(
+                    || !(matches!(
                         current.phase,
                         "starting" | "requested" | "streaming" | "awaiting the end"
-                    )
+                    ) || matches!(light, scene::Voice::Speaking | scene::Voice::Error))
                 {
                     if timed(&mut send, Request::Release) {
                         self.shown = None;

@@ -23,6 +23,8 @@ mod encrypted_loop;
 #[cfg(all(feature = "announce", opendot_aloop))]
 #[path = "../../tools/player-loop/src/guard.rs"]
 mod guest_guard;
+#[cfg(all(feature = "panel-ring", opendot_ul9))]
+mod hardware_ring;
 #[cfg(feature = "simulated-peripherals")]
 mod history;
 #[cfg(feature = "announce")]
@@ -51,7 +53,7 @@ mod panel;
 mod pcm;
 mod proto;
 #[cfg(any(
-    all(feature = "ul9-ring", opendot_ul9),
+    all(feature = "panel-ring", opendot_ul9),
     all(
         test,
         opendot_aloop,

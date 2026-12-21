@@ -1,3 +1,5 @@
+#[cfg(all(feature = "satellite-ring", opendot_ul9))]
+pub(crate) mod lights;
 #[cfg(all(feature = "satellite", opendot_ul9))]
 pub(crate) mod ul9;
 
@@ -151,20 +153,36 @@ impl Reporter {
 }
 
 pub(crate) struct Latch {
-    state: Mutex<Option<bool>>,
+    state: Mutex<Parties>,
     signal: Condvar,
+}
+
+struct Parties {
+    left: usize,
+    clean: bool,
 }
 
 impl Latch {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(None),
+            state: Mutex::new(Parties {
+                left: 1,
+                clean: true,
+            }),
             signal: Condvar::new(),
         }
     }
 
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    fn add_party(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).left += 1;
+    }
+
     fn finish(&self, clean: bool) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.left = state.left.saturating_sub(1);
+        state.clean &= clean;
+        drop(state);
         self.signal.notify_all();
     }
 }
@@ -174,7 +192,7 @@ impl Closing for Latch {
 
     fn wait_closed(&self, deadline: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while state.is_none() {
+        while state.left > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -185,7 +203,7 @@ impl Closing for Latch {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        *state == Some(true)
+        state.clean
     }
 }
 
@@ -209,12 +227,18 @@ struct Guard {
     exit: Exit,
     sink: Sink,
     armed: bool,
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    dark: Option<Arc<lights::Halt>>,
 }
 
 impl Guard {
     fn fail(&self, why: &str) {
         self.voice.set_mute(Mute::Unknown);
         self.voice.set_switch(Mute::Unknown);
+        #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+        if let Some(dark) = &self.dark {
+            dark.request(lights::DARK);
+        }
         (self.sink)(&format!("microphone: {why}; the service exits"));
         (self.exit)(1);
     }
@@ -502,6 +526,8 @@ pub(crate) struct Satellite {
     pub voice: Arc<Voice>,
     pub latch: Arc<Latch>,
     context: Context,
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    ring: Option<lights::Fitted>,
 }
 
 impl Satellite {
@@ -521,6 +547,8 @@ impl Satellite {
             exit,
             sink: Arc::clone(&sink),
             armed: false,
+            #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+            dark: None,
         };
         Self {
             voice: Arc::clone(&voice),
@@ -535,10 +563,31 @@ impl Satellite {
                 reporter: Reporter::new(sink, pace.repeat),
                 guard,
             },
+            #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+            ring: None,
         }
     }
 
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    pub(crate) fn with_lights(mut self, lights: Box<dyn lights::Lights>) -> Self {
+        self.voice.set_ring(false);
+        self.latch.add_party();
+        let fitted = lights::Fitted::new(lights);
+        self.context.guard.dark = Some(fitted.halt());
+        self.ring = Some(fitted);
+        self
+    }
+
     pub(crate) fn launch(self) -> Result<JoinHandle<()>, String> {
+        #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+        if let Some(fitted) = self.ring {
+            fitted.launch(
+                Arc::clone(&self.voice),
+                Arc::clone(&self.latch),
+                self.context.pace,
+                Arc::clone(&self.context.guard.sink),
+            )?;
+        }
         let context = self.context;
         thread::Builder::new()
             .name("capture".into())
@@ -592,5 +641,41 @@ mod tests {
         );
         drop(satellite);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    #[test]
+    fn a_satellite_with_lights_that_was_never_launched_opens_nothing() {
+        struct Counting(Arc<AtomicUsize>);
+
+        impl lights::Lights for Counting {
+            fn open(&mut self) -> Result<lights::Transfer, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err("never".into())
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exits = Arc::clone(&calls);
+        let lines = Arc::clone(&calls);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let satellite = Satellite::new(
+            Box::new(Never),
+            None,
+            &slot,
+            Voice::synthetic(),
+            Pace::default(),
+            Arc::new(move |_| {
+                exits.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(move |_| {
+                lines.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .with_lights(Box::new(Counting(Arc::clone(&opens))));
+        drop(satellite);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
     }
 }
