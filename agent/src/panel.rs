@@ -920,6 +920,15 @@ mod tests {
         colors(panel) == vec![(first.brightness, first.intensity); 12]
     }
 
+    fn ring_with(panel: &Panel, foreign: Option<(usize, (u32, [u32; 3]))>) -> Vec<(u32, [u32; 3])> {
+        let first = simulate::ring(panel.profile.chip).modules[0].state;
+        let mut ring = vec![(first.brightness, first.intensity); 12];
+        if let Some((module, state)) = foreign {
+            ring[module] = state;
+        }
+        ring
+    }
+
     fn streaming(name: &str, run: impl Fn(&mut Panel, &Link)) {
         let mut panel = panel(name);
         let voice = Arc::clone(&panel.voice);
@@ -1434,26 +1443,62 @@ mod tests {
 
     #[test]
     fn a_ring_that_cannot_show_ready_ends_the_run() {
+        const FOREIGN: (u32, [u32; 3]) = (255, [7; 3]);
+        const FREED: (u32, [u32; 3]) = (255, [0; 3]);
         for name in BOTH {
-            for command in ["fail 5 1", "take 5"] {
-                waiting_for_audio(name, |panel, link, microphone| {
-                    let run = panel.voice.status().run;
-                    act(panel, command);
-                    microphone.is(panel, voice::Capture::Running);
-                    let status = panel.voice.status();
-                    assert_eq!((status.phase, status.sent), ("aborting", 0), "{command}");
-                    assert_eq!(status.capture, voice::Capture::Waiting);
-                    assert_eq!(microphone.restarts(), 0);
-                    assert!(!status.wake());
-                    link.receive(RUN_RESPONSE, &[]).unwrap();
-                    panel.voice.step(link.id, &mut Open).unwrap();
-                    assert!(colors(panel).iter().all(|m| m.1 != [0, 0, 20]));
-                    event(link, RUN_END);
-                    act(panel, "give 5");
-                    verified(panel);
-                    let status = panel.voice.status();
-                    assert_eq!((status.run, status.phase, status.sent), (run, "idle", 0));
-                });
+            for module in 0..opendot_peripherals::ring::MODULES {
+                for taken in [false, true] {
+                    waiting_for_audio(name, |panel, link, microphone| {
+                        let run = panel.voice.status().run;
+                        let command = if taken {
+                            format!("take {module}")
+                        } else {
+                            format!("fail {module} 1")
+                        };
+                        let case = format!("{name} {command}");
+                        let foreign = taken.then_some((module, FOREIGN));
+                        let freed = taken.then_some((module, FREED));
+                        let expected = ring_with(panel, foreign);
+                        let partial = if taken || module == 0 { 0 } else { 20 };
+                        assert_eq!(colors(panel), ring_with(panel, None), "{case}");
+                        assert_eq!(panel.indicator.leds().peak(), 0, "{case}");
+                        act(panel, &command);
+                        assert_eq!(colors(panel), expected, "{case}");
+                        microphone.is(panel, voice::Capture::Running);
+                        let status = panel.voice.status();
+                        assert_eq!((status.phase, status.sent), ("aborting", 0), "{case}");
+                        assert_eq!(status.capture, voice::Capture::Waiting, "{case}");
+                        assert!(!status.wake() && !panel.voice.is_confirmed(), "{case}");
+                        assert!(!panel.health.verified(), "{case}");
+                        assert_eq!(microphone.restarts(), 0, "{case}");
+                        assert_eq!(colors(panel), expected, "{case}");
+                        assert_eq!(panel.indicator.leds().peak(), partial, "{case}");
+                        link.receive(RUN_RESPONSE, &[]).unwrap();
+                        panel.voice.step(link.id, &mut Open).unwrap();
+                        panel.step(clock());
+                        let status = panel.voice.status();
+                        assert_eq!((status.phase, status.sent), ("draining", 0), "{case}");
+                        assert!(!status.wake() && !panel.voice.is_confirmed(), "{case}");
+                        assert_eq!(microphone.restarts(), 0, "{case}");
+                        assert_eq!(colors(panel), expected, "{case}");
+                        event(link, RUN_END);
+                        panel.step(clock());
+                        assert_eq!(colors(panel), expected, "{case}");
+                        assert!(!panel.health.verified(), "{case}");
+                        if taken {
+                            act(panel, &format!("give {module}"));
+                            assert_eq!(colors(panel), ring_with(panel, freed), "{case}");
+                        }
+                        verified(panel);
+                        assert_eq!(colors(panel), ring_with(panel, freed), "{case}");
+                        let status = panel.voice.status();
+                        let idle = (status.run, status.phase, status.sent);
+                        assert_eq!(idle, (run, "idle", 0), "{case}");
+                        assert!(!panel.voice.is_confirmed(), "{case}");
+                        assert_eq!(microphone.restarts(), 0, "{case}");
+                        assert_eq!(control(panel), "ready", "{case}");
+                    });
+                }
             }
         }
     }

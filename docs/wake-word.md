@@ -138,10 +138,13 @@ In practice a command that follows without a pause loses its first half second. 
 The second part of the check uses the input's stepped clock and both simulated LED chips, with the word and a command, and compares every sample:
 
 - no run holds anything from before the blue of the ring; the 5 ms of margin are missing after it, for both recordings and all three delays. Before the rules for a faulty ring the capture began at the start of the run instead, 0–15 ms earlier on this host, and the table above is from that time;
-- `stop`, a press, a pulse, an xrun, a gap, a clock fault, lost events, an unplugged switch or a lost client 0, 0.15 and 0.6 s after the decision, while the client has not answered: the client gets no audio, then or with its late answer, and the ring goes dark. A stall is checked the same way on the host's clock;
-- the same if a write fails or an LED module is in use when the ring should show that it is ready, or if the client answers only after 2 s and the queue overflows;
+- `stop`, a press, a pulse, an xrun, a gap, a clock fault, lost events, an unplugged switch or a lost client 0, 0.15 and 0.6 s after the decision, while the client has not answered. The client gets no audio, then or with its late answer, and the ring is not left lit. The LP5036 ring runs all three moments for every cause and the IS31FL3246 ring runs one moment per cause. A stall is checked the same way on the host's clock, with no panel, so it checks no ring.
+- the same if the client answers only after 2 s and the queue overflows.
+- a ring that cannot show that it is ready, because a write fails or an LED module is in use, on each of the 12 modules. A failure line alone does not show a dark ring, because the failure may have left it partly lit. The check accepts only a release to the exact baseline between the failure and the first verified signalling, with no scene lit in between. The baseline is brightness 0 on every module of the LP5036 and 255 on the IS31FL3246, and 255 on a module the check has taken over, also after it is given back. The host test `a_ring_that_cannot_show_ready_ends_the_run` covers all 48 cases, a failed write and a taken module on each of the 12 modules in both simulated profiles. `tools/ring_release_test.py` reads the log in 94 tests that run in CI.
 - after each of these, the next run holds nothing older than its own start;
-- **the word during an abort:** while an aborted run waits for the client, the word starts nothing, also three times in a row, nothing is captured, and nothing starts once the run has ended. If the client never answered the run, the agent closes the connection after 2 s; the word starts nothing on the new connection either.
+- **the word during an abort:** while an aborted run waits for the client, the word starts nothing, also three times in a row, nothing is captured, and nothing starts once the run has ended. If the client never answered the run, the agent closes the connection after 2 s. The word starts nothing on the new connection either. The ring stays dark through all of it and is not lit even for a moment.
+
+The stepped boundary run on the simulated rings checks cancellation, not detection. On the LP5036 ring the detector missed the joined word 3 times at zero delay before the first start, so 3 of the 6 joined plays started. On the IS31FL3246 ring 3 of 3 joined plays started. No paused play missed. The harness repeats a missed word on its own, so these counts are not a rate. The logs hold 265 and 140 passing check lines, which are not detections. Both rings are simulated and no real hardware was used.
 
 With Home Assistant Core 2026.12.2 in a network without a route out, `tools/ha-core-wake-check.py` lets the word start Home Assistant's own pipeline and locates the audio **in what the test STT received**:
 
@@ -150,7 +153,7 @@ With Home Assistant Core 2026.12.2 in a network without a route out, `tools/ha-c
 | `simulated-ul9`, joined / paused | 6 / 6 | 396 (392–409) / 394 (392–397) | 489 (463–500) / 477 (463–496) |
 | `simulated-ul9:stepped`, joined / paused | 3 / 3 | 395 (395–400) / 400 (397–403) | 469 (450–489) / 490 (475–495) |
 
-A press right after the word gives the STT no audio, and the next run is whole. There is no such measurement of the old version with Home Assistant. The checks with Home Assistant are not part of CI.
+A press right after the word gives the STT no audio, and the next run is whole. There is no such measurement of the old version with Home Assistant. The wake checks with Home Assistant Core are not part of CI. The other modes of `tools/ha-core-check.sh` run in CI, for example `simulated-ul9:stepped` and `simulated-lp5036`.
 
 `tools/ha-core-wake-media-check.py` (`wake-media` and `wake-media:stepped` in `tools/ha-core-check.sh`, the same arguments as `wake`; the agent needs `--features announce,simulated-voice-input`) runs the same Home Assistant with the approved proxy and `--output simulated-dl2`, in one agent:
 

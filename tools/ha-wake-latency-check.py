@@ -106,6 +106,7 @@ class Bench(wake.Bench):
         self.samples = samples
         self.rounding = rounding
         self.panel = False
+        self.ring = ring_release.Ring(None)
         self.missed = 0
 
     async def connect(self):
@@ -201,22 +202,24 @@ async def measure(bench, repeat):
             say(f"   {key}: {spread([row[key] for row in rows])}")
 
 
-def rings(since):
-    return [line.strip() for line in LOG[since:] if line.startswith("panel: ring ")]
-
-
-def unlit(since):
-    return not rings(since) or rings(since)[-1].startswith(("panel: ring released", "panel: ring not written", "panel: ring not verified"))
-
-
-async def released(since):
+async def settled(bench, since):
     try:
         async with asyncio.timeout(RELEASE_WAIT):
-            while ring_release.verdict(LOG, since, READY) == "waiting":
+            while bench.ring.state(LOG, since) == "lit":
                 await asyncio.sleep(0.005)
     except TimeoutError:
         pass
-    check(ring_release.verdict(LOG, since, READY) == "released", "the ring is released after the run")
+    return bench.ring.state(LOG, since)
+
+
+async def released(bench, since):
+    try:
+        async with asyncio.timeout(RELEASE_WAIT):
+            while bench.ring.verdict(LOG, since, READY) == "waiting":
+                await asyncio.sleep(0.005)
+    except TimeoutError:
+        pass
+    check(bench.ring.verdict(LOG, since, READY) == "released", "the ring is released after the run")
 
 
 async def accepted(bench, name, delay):
@@ -228,7 +231,7 @@ async def accepted(bench, name, delay):
     at = [next(i for i, line in enumerate(lines) if text in line) for text in ("input: started at", " ready to speak", " streaming")]
     check(at[0] < at[1] and (not delay or at[1] < at[2]), "ready to speak comes after the start of the capture and does not wait for the client")
     await bench.finish()
-    await released(since)
+    await released(bench, since)
 
 
 async def nothing_left(bench):
@@ -240,7 +243,7 @@ async def nothing_left(bench):
     await bench.finish()
 
 
-async def abandoned(bench, since, run):
+async def abandoned(bench, run, since=None):
     assist = bench.assist
     await asyncio.wait_for(assist.ended.wait(), 5)
     check(assist.stops[0] is True and not assist.frames, "the run is aborted, the client got no audio")
@@ -248,7 +251,8 @@ async def abandoned(bench, since, run):
     await assist.client.device_info()
     await asyncio.sleep(0.3)
     check(not assist.frames, "the late answer of the client brings no audio")
-    check(unlit(since), "the ring does not say ready")
+    if since is not None:
+        check(await settled(bench, since) != "lit", "the ring is not left lit")
     assist.event("VOICE_ASSISTANT_RUN_END")
     await bench.agent.idle()
     check(await bench.runs() == run, "no other run started")
@@ -262,13 +266,13 @@ async def cancelled(bench, cause, moment):
     await asyncio.sleep(moment)
     if cause:
         await bench.agent.command(cause)
-        await abandoned(bench, since, run)
+        await abandoned(bench, run, since)
     else:
         await bench.assist.client.disconnect(force=True)
         await bench.agent.logged("voice: client gone", since)
         check(not bench.assist.frames, "the client got no audio")
         await bench.connect()
-        check(unlit(since), "the ring does not say ready")
+        check(await settled(bench, since) != "lit", "the ring is not left lit")
     if cause == "press 0":
         await bench.agent.command("release")
     await nothing_left(bench)
@@ -277,14 +281,23 @@ async def cancelled(bench, cause, moment):
 async def dark(bench, cause):
     say(f"-- {cause}, the ring cannot show that it is ready")
     bench.assist.answer.clear()
+    begin = len(LOG)
+    bench.ring.act(cause)
     bench.agent.send(cause)
     since, _, _, _ = await bench.command("paused")
     await bench.agent.logged("the signalling failed", since)
-    await abandoned(bench, since, await bench.runs())
-    check(not any(line.startswith(READY) for line in rings(since)), "the ring never said ready")
+    await abandoned(bench, await bench.runs())
+    failure = bench.ring.failure(LOG, begin)
+    check(failure is not None, "the ring says that it cannot be written or verified")
+    after = failure + 1
     if cause == "panel take 5":
+        after = len(LOG)
+        bench.ring.act("panel give 5")
         bench.agent.send("panel give 5")
-    await bench.agent.logged(VERIFIED, since)
+    await bench.agent.logged(VERIFIED, after)
+    verified = next(i for i in range(after, len(LOG)) if VERIFIED in LOG[i])
+    check(not bench.ring.scenes(LOG, begin), "the ring never said that it was lit")
+    check(bench.ring.recovered(LOG, begin, after, verified), "the ring is released at its baseline between the failure and the first verified signalling")
     await nothing_left(bench)
 
 
@@ -294,23 +307,26 @@ async def too_late(bench):
     since, _, _, _ = await bench.command("paused")
     run = await bench.runs()
     await bench.agent.logged(r"input: closed at frame (\d+), (overflow)", since)
-    await abandoned(bench, since, run)
+    await abandoned(bench, run, since)
     await nothing_left(bench)
 
 
 async def again(bench):
     say("-- the word again after an abort, the client never answered the run")
     bench.assist.answer.clear()
+    begin = len(LOG)
     await bench.command("paused")
     run, since = await bench.runs(), len(LOG)
     await bench.agent.command("stop")
     await chain.until_open(bench.agent)
+    check(await settled(bench, begin) != "lit", "the abort leaves the ring dark")
+    ring_since = len(LOG)
     await bench.say("word")
     await bench.agent.logged(r"closed \(no response to the voice request\)", since)
     await bench.connect()
     await asyncio.sleep(wake.QUIET)
     check(bench.assist.request is None, "the word starts nothing, also after the connection was closed and replaced")
-    await untouched(bench, run, since)
+    await untouched(bench, run, since, ring_since)
     await nothing_left(bench)
 
     say("-- the word again after an abort, the client answers nothing any more")
@@ -318,6 +334,7 @@ async def again(bench):
     await bench.assist.client.disconnect()
     async with link as bench.port:
         await bench.connect()
+        begin = len(LOG)
         await bench.command("paused")
         await bench.assist.received(FRAMES)
         run = await bench.runs()
@@ -325,6 +342,7 @@ async def again(bench):
         await bench.agent.command("stop")
         await asyncio.wait_for(bench.assist.ended.wait(), 5)
         await asyncio.sleep(0.1)
+        check(await settled(bench, begin) != "lit", "the abort leaves the ring dark")
         frames, since = len(bench.assist.frames), len(LOG)
         bench.assist.started.clear()
         quiet = lambda: not bench.assist.started.is_set() and len(bench.assist.frames) == frames
@@ -335,28 +353,29 @@ async def again(bench):
             await asyncio.sleep(seconds + 1)
             check(" draining," in await bench.agent.command("status"), "the aborted run is still open")
         check(quiet(), f"the word starts nothing, {AGAIN} times")
-        await untouched(bench, run, since)
+        await untouched(bench, run, since, since)
         bench.assist.event("VOICE_ASSISTANT_RUN_END")
         link.answers.set()
         await bench.agent.idle()
         await asyncio.sleep(wake.QUIET)
         check(quiet(), "and nothing once it has ended")
-        await untouched(bench, run, since)
+        await untouched(bench, run, since, since)
         await nothing_left(bench)
         await bench.assist.client.disconnect()
     bench.port = direct
     await bench.connect()
 
 
-async def untouched(bench, run, since):
+async def untouched(bench, run, since, ring_since):
     check(await bench.runs() == run, "no other run started")
     check(not any(text in line for line in LOG[since:] for text in ("wake: heard", "input: started", "ready to speak")), "nothing is captured")
-    check(unlit(since), "the ring stays dark")
+    check(bench.ring.state(LOG, ring_since) == "dark", "the ring stays dark and is not lit even for a moment")
 
 
 async def boundaries(bench, chip, only):
     wanted = lambda part: not only or part in only
     bench.panel = True
+    bench.ring = ring_release.Ring(chip)
     await bench.agent.logged(VERIFIED, 0)
     if wanted("accepted"):
         for name in ("joined", "paused"):
