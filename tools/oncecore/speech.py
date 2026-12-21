@@ -32,7 +32,12 @@ def synthesize(case):
         raise RuntimeError("length")
     if case == "reverse":
         samples.reverse()
-    audio = (bytes(8000) + samples.tobytes()).ljust(64000, b"\0")
+    padding = bytes(8000)
+    if case == "tapfast":
+        first = next(i for i, sample in enumerate(samples) if abs(sample) > 100)
+        samples = samples[first:]
+        padding = b""
+    audio = (padding + samples.tobytes()).ljust(64000, b"\0")
     Path("stimulus/input").write_bytes(bytes(64000) if case == "silence" else audio)
 
 

@@ -15,7 +15,8 @@ sys.path.insert(0, "/tools")
 spec = importlib.util.spec_from_file_location("core", "/tools/ha-core-check.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
-case = os.environ["ONCECORE_CASE"]
+immediate = os.environ["ONCECORE_CASE"] == "tapfast"
+case = "tap" if immediate else os.environ["ONCECORE_CASE"]
 positive = case in ("", "speech", "tap")
 tapped = case in ("tap", "tapmute")
 light_name = "Light" if case else "Test Lamp"
@@ -214,6 +215,14 @@ async def scenario(hass, binary, key_file, key, wrong_key):
             require(audio and offset > 0 and offset % 2 == 0 and audio != expected, "filtered")
             if positive:
                 require(len(audio) == 64000, "length")
+                if immediate:
+                    require(abs(memoryview(expected).cast("h")[0]) > 100, "immediate")
+                    before = memoryview(released[:offset]).cast("h")
+                    after = memoryview(released[offset + len(audio):]).cast("h")
+                    require(all(abs(x) <= 100 for x in before), "onset")
+                    require(all(abs(x) <= 100 for x in after), "tail")
+                    start = next(i for i, x in enumerate(memoryview(audio).cast("h")) if abs(x) > 100)
+                    print(f"seconds onset {start / 16000:.4f}", flush=True)
                 expected = released[offset:offset + 64000]
                 Path("/exchange/filtered").write_bytes(expected)
         if case == "tapmute":

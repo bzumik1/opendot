@@ -12,7 +12,7 @@ case_name=${1-}
 [[ $# -le 1 ]]
 case "$case_name" in
     "") ;;
-    speech|reverse|silence|tap|tapmute) [[ -f speech.whl ]] ;;
+    speech|reverse|silence|tap|tapfast|tapmute) [[ -f speech.whl ]] ;;
     *) exit 2 ;;
 esac
 mkdir "$run/tmp"
@@ -54,7 +54,7 @@ fi
 if [[ -n $worker ]]; then
     wait "$worker"
     worker=
-    if [[ $case_name == tap ]]; then
+    if [[ $case_name == tap || $case_name == tapfast ]]; then
         cmp -s "$run/exchange/filtered" "$run/exchange/request"
     else
         cmp -s "$run/stimulus/input" "$run/exchange/request"
