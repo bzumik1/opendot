@@ -895,9 +895,6 @@ mod tests {
             let mut closed = false;
             let mut latest = Vec::with_capacity(count);
             for n in 1..=count + 4 {
-                if n == 32 {
-                    thread::sleep(Duration::from_millis(50));
-                }
                 if stop == TimedStop::EventsLost && n == count + 1 {
                     capture.act(Action::Events);
                 }
@@ -955,6 +952,11 @@ mod tests {
                     assert_eq!(voice.status().phase, "streaming");
                     assert!(voice.status().sent >= 10);
                     assert_eq!(capture.tap.dropped(), 0);
+                }
+                if n == 31 {
+                    thread::sleep(Duration::from_nanos(
+                        (end.mono_ns + 50_000_000).saturating_sub((capture.clock)()),
+                    ));
                 }
             }
             assert!(closed);
