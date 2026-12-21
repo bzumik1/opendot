@@ -152,6 +152,18 @@ The fail counts come from the repository's host build of the U-Boot selection co
 
 No recovery service ran. `opendot-wifi-recover` was absent, so no link cycle, DHCP renewal or restart touched the injected state, and how its actions interact with the 3600 s timer is untested here. The model ends the boot at the accepted request, so the restart itself is outside this simulation. [Shutdown before the restart syscall](watchdog-restart.md#shutdown-before-the-restart-syscall) covers a restart through init and says that the daemon's own request path differs. The private [experimental shutdown marker](watchdog-restart.md#experimental-shutdown-marker) labs are separate, simulated and not in the image, and had no part in these boots.
 
+### Fallback slot restart loop
+
+A second host simulation tested what a fallback boot does when it ends in the restart request. It ran at `e3e01d8` with the supervisor C source and the U-Boot C selection code unchanged, from a private copy of the tree with one added test file under `bootctl/tests`. The patch has the SHA-256 `5064ac2685f2e610ec3b6cd0d24d4d1c445783902fa7edb8e48b3e21b2d61312` and is not part of the repository. All 11 tests passed. The real host build of the supervisor ran against a simulated board, and the U-Boot C code served as an oracle that had to agree with the Rust model on every boot decision. The test model supplied the crashes and the effect of a clean restart on the fail count.
+
+With a fail limit of 3, the committed slot X crashed before the network on three boots (fail counts 0, 1 and 2), and the fourth boot ran fallback slot Y with count 3. Y saw one sample at 10 s with the link, an address and a default route and lost the carrier at 15 s. The count was not cleared. The supervisor made its restart request at 3615 s. The model treated the request as a clean end, which resets the count to 0, so the next boot was X again as a normal boot with count 0 and the cycle began again. Three cycles of 12 boots ran with X as slot A and with X as slot B, and the boot record never changed. A variant that kept the network up for 610 s before the loss cleared the count at 610 s, made its request at 4220 s and ended the same way.
+
+Two controls stayed on Y. With no network sample at all, Y ran for 2 simulated hours, kept feeding and made no request. When the simulated kernel refused the request at 3615 s, the board stayed on Y with count 3 and the supervisor asked again no earlier than 7215 s.
+
+The supervisor wrote identical logs and events for seven boot reasons. A sweep of 39424 selector cases found that the boot reason separates a fallback boot from a chosen boot in every case except both-failing.
+
+No U-Boot, kernel, hardware watchdog, board or recovery service took part, so the count a real next boot stores and the effect of a real restart request are not shown. These boots are separate from the 36 boots above and are not added to them, and the run changed no production source. The loop is modelled behaviour and remains an unresolved risk in [release readiness](release-readiness.md#1-remote-trial-confirmation-no-loops-on-router-loss).
+
 ## Compared with WallView
 
 WallView's health supervisor (`docs/wallview-os.md`, "Unattended recovery") solved the same problem on an RTL8723DS. It has the classes `ok`, `fast`, `ap-missing` and `slow`. It restarts the network after 3 min and then every 30 min, and does an SDIO unbind and bind after 8 min for the fast class. It does nothing for `ap-missing`. Every probe has a time limit (its `iw` can hang with the driver). It holds while the panel lock is held, and reboots only from the supervisor, with long, growing delays.
