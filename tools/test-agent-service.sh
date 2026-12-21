@@ -4,6 +4,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SUPERVISE=$ROOT/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-agent-supervise
 KEYTOOL=$ROOT/tools/opendot-api-key.sh
+NAMETOOL=$ROOT/tools/opendot-device-name.sh
 SHELL_UNDER_TEST=${1:-sh}
 MAC=02:00:00:00:00:01
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/opendot-service-test.XXXXXX")
@@ -78,7 +79,7 @@ check 'grep -q "waiting for S41wifi" "$WORK/log"' "the wait is logged"
 check '[ "$(cat "$WORK/supervise.pid")" = "$supervisor" ]' "the supervisor writes its PID file"
 : > "$WORK/address-set"
 check 'wait_for "[ -s \"$WORK/calls\" ]" 30' "the agent starts once the address is settled"
-check '[ "$(calls)" = "serve --interface wlan0 --listen 127.0.0.1:6053" ]' "without a key: plaintext on loopback, no mDNS"
+check '[ "$(calls)" = "serve --interface wlan0 --listen 127.0.0.1:6053 --name-file /etc/opendot/name" ]' "without a key: plaintext on loopback, no mDNS, the default name file"
 check '! calls | grep -q -e 0.0.0.0 -e --mdns' "without a key nothing listens beyond loopback"
 agent_pid=$(cat "$WORK/agent.pid")
 stop_supervisor
@@ -86,11 +87,12 @@ check 'wait_for "grep -q terminated \"$WORK/calls\"" 30' "stopping the superviso
 check '! kill -0 "$agent_pid" 2> /dev/null' "no agent left behind"
 check '[ ! -e "$WORK/supervise.pid" ]' "the PID file is removed"
 
+export OPENDOT_NAME_FILE=$WORK/name
 rm -f "$WORK/calls"
 printf 'not a key\n' > "$WORK/api.key"
 start_supervisor
 check 'wait_for "[ -s \"$WORK/calls\" ]" 30' "the agent starts at once when the address is settled"
-check '[ "$(calls)" = "serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file $WORK/api.key --mdns wlan0" ]' "with a key file: encrypted, on the network, with mDNS"
+check '[ "$(calls)" = "serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file $WORK/api.key --mdns wlan0 --name-file $WORK/name" ]' "with a key file: encrypted, on the network, with mDNS and the name file"
 stop_supervisor
 
 rm -f "$WORK/calls" "$WORK/api.key"
@@ -155,6 +157,222 @@ done
 check '[ "$hung" -eq 0 ]' "26 stops as S60opendot-agent does them, at every point of the start and the backoff, end the supervisor within 5 s"
 check '[ "$started" -gt 0 ] && [ "$orphans" -eq 0 ]' "no agent outlives its supervisor ($started started, $orphans left)"
 check '[ ! -e "$WORK/supervise.pid" ] && [ ! -e "$WORK/supervise.child" ]' "the PID files are gone after every stop"
+
+cat > "$WORK/satellite" <<'AGENT'
+#!/bin/sh
+echo "$*" >> "$FAKE_DIR/calls"
+echo "$0" >> "$FAKE_DIR/progs"
+printf '%s\n' "$@" > "$FAKE_DIR/argv"
+echo $$ >> "$FAKE_DIR/pids"
+for arg in "$@"; do
+	[ "$arg" != --bad ] || exit 2
+	[ "$arg" != --bad-clean ] || exit 0
+done
+trap 'echo terminated >> "$FAKE_DIR/calls"; exit 0' TERM
+while :; do
+	sleep 1
+done
+AGENT
+cat > "$WORK/listener" <<'AGENT'
+#!/usr/bin/env python3
+import os
+import socket
+import sys
+import time
+
+args = sys.argv[1:]
+port = int(args[args.index("--listen") + 1].rsplit(":", 1)[1])
+with open(sys.argv[0] + ".args", "w") as handle:
+    handle.write("\n".join(args) + "\n")
+with open(os.path.join(os.environ["FAKE_DIR"], "pids"), "a") as handle:
+    handle.write("%d\n" % os.getpid())
+server = socket.socket()
+server.bind(("127.0.0.1", port))
+server.listen(1)
+while True:
+    time.sleep(1)
+AGENT
+chmod 755 "$WORK/satellite" "$WORK/listener"
+SAT_PORT=$((20000 + $$ % 20000))
+SAT_DEFAULT_ARGS="--interface wlan0"
+
+env_satellite() {
+	exec env -u OPENDOT_AGENT FAKE_DIR="$WORK" OPENDOT_AGENT_SATELLITE="${SAT_BIN:-$WORK/satellite}" OPENDOT_API_KEY="$WORK/api.key" \
+		OPENDOT_ADDRESS_SET="$WORK/address-set" OPENDOT_PIDFILE="$WORK/supervise.pid" OPENDOT_CHILDFILE="$WORK/supervise.child" \
+		OPENDOT_NAME_FILE="$WORK/name" OPENDOT_SATELLITE_ARGS="$WORK/satellite.args" OPENDOT_WAKE_MODEL="$WORK/model.tflite" \
+		OPENDOT_PORT="$SAT_PORT" "$@"
+}
+
+start_satellite() {
+	rm -f "$WORK/calls" "$WORK/progs" "$WORK/argv" "$WORK/pids"
+	env_satellite "$SHELL_UNDER_TEST" "$SUPERVISE" > "$WORK/log" 2>&1 &
+	supervisor=$!
+	wait_for "grep -q '^serve' \"$WORK/calls\" 2> /dev/null && [ -s \"$WORK/pids\" ]" 50
+}
+
+sat_run() {
+	start_satellite
+	expected=$1
+	got=$(calls | grep -m 1 "^serve")
+	stop_supervisor
+	sleep 0.3
+	[ "$got" = "$expected" ]
+}
+
+SAT_BASE="serve --interface wlan0"
+SAT_KEYED="$SAT_BASE --listen 0.0.0.0:$SAT_PORT --encryption-key-file $WORK/api.key --mdns wlan0 --name-file $WORK/name --voice ul9"
+rm -f "$WORK/api.key" "$WORK/name" "$WORK/satellite.args" "$WORK/model.tflite"
+check 'sat_run "$SAT_BASE --listen 127.0.0.1:$SAT_PORT --name-file $WORK/name"' "satellite: without a key it runs plaintext on loopback with no voice"
+check 'grep -qx "$WORK/satellite" "$WORK/progs"' "satellite: the satellite binary is the one that runs when it exists and OPENDOT_AGENT is unset"
+printf 'synthetic\n' > "$WORK/api.key"
+check 'sat_run "$SAT_KEYED"' "satellite: with a key and no model it runs with the button only"
+check 'grep -q "no readable wake word model at $WORK/model.tflite; the button only" "$WORK/log"' "satellite: the missing model is logged"
+mkdir "$WORK/model.tflite"
+check 'sat_run "$SAT_KEYED"' "satellite: a model that is a directory counts as missing"
+rmdir "$WORK/model.tflite"
+printf 'model\n' > "$WORK/model.tflite"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite"' "satellite: with a key and a model it passes the wake word"
+chmod 000 "$WORK/model.tflite"
+if [ -r "$WORK/model.tflite" ]; then
+	echo "skip satellite: the model is still readable (running as root)"
+else
+	check 'sat_run "$SAT_KEYED"' "satellite: an unreadable model counts as missing"
+fi
+chmod 644 "$WORK/model.tflite"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/notexec"
+chmod 644 "$WORK/notexec"
+SAT_BIN=$WORK/notexec
+check 'start_satellite; got=$(cat "$WORK/progs" 2> /dev/null); stop_supervisor; [ -z "$got" ]' "satellite: a satellite binary that is not executable is not used"
+SAT_BIN=
+
+printf '%s\n' '--output' '' 'alsa' '   ' '--x $(touch '"$WORK"'/pwned) "q" `id`;*' > "$WORK/satellite.args"
+printf '%s' '--last' >> "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite --output alsa --x \$(touch $WORK/pwned) \"q\" \`id\`;* --last"' "satellite: the options file is passed after the others"
+start_satellite
+check '[ "$(tail -n 2 "$WORK/argv" | head -n 1)" = "--x \$(touch $WORK/pwned) \"q\" \`id\`;*" ] && [ "$(tail -n 1 "$WORK/argv")" = --last ]' "satellite: spaces and shell syntax stay in one argument and the last line needs no newline"
+check '! grep -qx "" "$WORK/argv" && ! grep -qx "   " "$WORK/argv" && [ ! -e "$WORK/pwned" ]' "satellite: blank lines are ignored and nothing is evaluated"
+check 'grep -q "adding 4 options from $WORK/satellite.args" "$WORK/log"' "satellite: the number of added options is logged"
+stop_supervisor
+
+mv "$WORK/satellite.args" "$WORK/real.args"
+ln -s "$WORK/real.args" "$WORK/satellite.args"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && grep -q "ignoring $WORK/satellite.args: it is not a plain file" "$WORK/log"' "satellite: an options file that is a symlink is refused and logged"
+rm -f "$WORK/satellite.args"
+ln -s "$WORK/nowhere" "$WORK/satellite.args"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && grep -q "not a plain file" "$WORK/log"' "satellite: a dangling options link is refused"
+rm -f "$WORK/satellite.args"
+for mode in 620 602 660 666 664 646; do
+	printf '%s\n' --output alsa > "$WORK/satellite.args"
+	chmod "$mode" "$WORK/satellite.args"
+	check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && grep -q "writable by group or others" "$WORK/log"' "satellite: an options file with mode $mode is refused and logged"
+done
+for mode in 600 640 644 400; do
+	printf '%s\n' --output alsa > "$WORK/satellite.args"
+	chmod "$mode" "$WORK/satellite.args"
+	check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite --output alsa"' "satellite: an options file with mode $mode is accepted"
+done
+rm -f "$WORK/satellite.args"
+mkdir "$WORK/satellite.args"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && grep -q "not a plain file" "$WORK/log"' "satellite: a directory in place of the options file is refused"
+rmdir "$WORK/satellite.args"
+{ head -c 4095 /dev/zero | tr '\0' a; echo; } > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+check '[ "$(wc -c < "$WORK/satellite.args" | tr -d " ")" = 4096 ] && sat_run "$SAT_KEYED --wake-word $WORK/model.tflite $(head -c 4095 /dev/zero | tr "\0" a)"' "satellite: an options file of exactly 4096 bytes is accepted"
+{ head -c 4096 /dev/zero | tr '\0' a; echo; } > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+check '[ "$(wc -c < "$WORK/satellite.args" | tr -d " ")" = 4097 ] && sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && grep -q "larger than 4096 bytes" "$WORK/log"' "satellite: an options file of 4097 bytes is refused and logged"
+: > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+check 'sat_run "$SAT_KEYED --wake-word $WORK/model.tflite" && ! grep -q "adding" "$WORK/log"' "satellite: an empty options file adds nothing"
+
+printf '%s\n' --output alsa > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+rm -f "$WORK/api.key"
+check 'sat_run "$SAT_BASE --listen 127.0.0.1:$SAT_PORT --name-file $WORK/name"' "satellite: without a key the options file is not read"
+printf 'synthetic\n' > "$WORK/api.key"
+start_default_with_args() {
+	rm -f "$WORK/calls"
+	env FAKE_DIR="$WORK" OPENDOT_AGENT="$WORK/agent" OPENDOT_AGENT_SATELLITE="$WORK/satellite" OPENDOT_API_KEY="$WORK/api.key" \
+		OPENDOT_ADDRESS_SET="$WORK/address-set" OPENDOT_PIDFILE="$WORK/supervise.pid" OPENDOT_CHILDFILE="$WORK/supervise.child" \
+		OPENDOT_NAME_FILE="$WORK/name" OPENDOT_SATELLITE_ARGS="$WORK/satellite.args" OPENDOT_WAKE_MODEL="$WORK/model.tflite" \
+		"$SHELL_UNDER_TEST" "$SUPERVISE" > "$WORK/log" 2>&1 &
+	supervisor=$!
+	wait_for "[ -s \"$WORK/calls\" ]" 50
+}
+start_default_with_args
+got=$(calls | head -n 1)
+stop_supervisor
+check '[ "$got" = "$SAT_BASE --listen 0.0.0.0:6053 --encryption-key-file $WORK/api.key --mdns wlan0 --name-file $WORK/name" ]' "satellite: an explicit OPENDOT_AGENT overrides it and gets neither voice, model nor options"
+
+printf '%s\n' --bad > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+start_satellite
+check 'wait_for "[ \$(calls | wc -l) -ge 4 ]" 150' "satellite: a bad option does not stop the supervisor from starting the agent again"
+check '[ "$(calls | sed -n 1p | grep -c -e --bad)" = 1 ] && [ "$(calls | sed -n 2p | grep -c -e --bad)" = 1 ] && [ "$(calls | sed -n 3p | grep -c -e --bad)" = 1 ]' "satellite: three starts carry the bad option"
+check '! calls | sed -n 4p | grep -q -e --bad && [ "$(calls | sed -n 4p)" = "$SAT_KEYED --wake-word $WORK/model.tflite" ]' "satellite: the fourth start runs without the options file"
+check 'grep -q "failed 3 times in a row within 5 s with the options from $WORK/satellite.args; starting without them" "$WORK/log"' "satellite: dropping the options is logged"
+check 'wait_for "[ -s \"$WORK/argv\" ] && kill -0 \$(tail -n 1 \"$WORK/pids\")" 20' "satellite: the agent then stays up"
+stop_supervisor
+
+printf '%s\n' --bad-clean > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+start_satellite
+check 'wait_for "[ \$(calls | wc -l) -ge 4 ]" 150' "satellite: quick clean exits are restarted"
+check '[ "$(calls | grep -c -e --bad-clean)" -ge 4 ]' "satellite: quick exits with status 0 do not drop the options"
+stop_supervisor
+
+printf '%s\n' --output alsa > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+cat > "$WORK/satellite.crashing" <<'AGENT'
+#!/bin/sh
+echo "$*" >> "$FAKE_DIR/calls"
+echo "$0" >> "$FAKE_DIR/progs"
+exit 3
+AGENT
+chmod 755 "$WORK/satellite.crashing"
+SAT_BIN=$WORK/satellite.crashing
+start_satellite
+check 'wait_for "[ \$(calls | wc -l) -ge 4 ]" 150' "satellite: an agent that fails on its own is restarted"
+check '[ "$(calls | sed -n 4p)" = "$SAT_KEYED --wake-word $WORK/model.tflite" ] && [ "$(calls | sed -n 3p)" = "$SAT_KEYED --wake-word $WORK/model.tflite --output alsa" ]' "satellite: any quick failure with options counts, three in a row drop them"
+stop_supervisor
+SAT_BIN=
+rm -f "$WORK/satellite.args"
+
+printf 'synthetic\n' > "$WORK/api.key"
+SAT_BIN=$WORK/listener
+supervise_env() {
+	( env_satellite "$SHELL_UNDER_TEST" "$SUPERVISE" "$@" )
+}
+start_satellite
+wait_for "supervise_env ready > /dev/null" 100
+check 'supervise_env status && [ "$(supervise_env ready)" = encrypted ]' "satellite: status succeeds and ready reports the encrypted listener of the satellite binary"
+check 'grep -qx -e --voice "$WORK/listener.args" && grep -qx -e --encryption-key-file "$WORK/listener.args"' "satellite: the listening agent got the voice and key options"
+stop_supervisor
+rm -f "$WORK/api.key"
+start_satellite
+wait_for "supervise_env ready > /dev/null" 100
+check '[ "$(supervise_env ready)" = loopback ]' "satellite: ready reports the loopback listener without a key"
+check '! supervise_env probe' "satellite: probe fails without a key"
+agent_pid=$(tail -n 1 "$WORK/pids")
+supervise_env stop
+check 'wait_for "! kill -0 $agent_pid 2> /dev/null" 50 && [ ! -e "$WORK/supervise.pid" ] && [ ! -e "$WORK/supervise.child" ]' "satellite: stop ends the satellite agent and removes the PID files"
+check '! supervise_env status && ! supervise_env ready' "satellite: status and ready fail after the stop"
+wait "$supervisor" 2> /dev/null
+supervisor=
+
+printf 'synthetic\n' > "$WORK/api.key"
+start_satellite
+wait_for "supervise_env ready > /dev/null" 100
+agent_pid=$(tail -n 1 "$WORK/pids")
+kill -9 "$supervisor"
+wait "$supervisor" 2> /dev/null
+supervisor=
+check 'kill -0 "$agent_pid" 2> /dev/null && ! supervise_env status' "satellite: a killed supervisor leaves its agent and no status"
+( env_satellite env OPENDOT_AGENT="$WORK/agent" "$SHELL_UNDER_TEST" "$SUPERVISE" stop )
+check 'wait_for "! kill -0 $agent_pid 2> /dev/null" 50 && [ ! -e "$WORK/supervise.pid" ]' "satellite: stop ends the satellite agent of an earlier supervisor even when OPENDOT_AGENT names another path"
+SAT_BIN=
+rm -f "$WORK/api.key" "$WORK/pwned"
 
 key_dir=$WORK/keys
 mkdir "$key_dir"
@@ -233,6 +451,37 @@ check '! OPENDOT_SSH=$WORK/ram-ssh "$KEYTOOL" install-ram "$key_dir/echo.key" ro
 printf 'overlay / overlay rw,upperdir=/mnt/overlay/upper 0 0\n' > "$WORK/mounts"
 echo 02:00:00:00:00:09 > "$WORK/address"
 check '! OPENDOT_SSH=$WORK/ram-ssh "$KEYTOOL" install-ram "$key_dir/echo.key" root@echo.invalid 2> /dev/null && [ ! -e "$WORK/ram" ]' "install-ram refuses a key for another device"
+
+for good in a z0 echo-dot-5 a-b 0 abcdefghijklmnopqrstuvwxyz01234; do
+	check '"$NAMETOOL" check "$good" > /dev/null' "device name: $good is accepted"
+done
+for bad in "" -a a- A a_b "a b" abcdefghijklmnopqrstuvwxyz012345 "a.b" 'a;b' 'ä'; do
+	check '! "$NAMETOOL" check "$bad" > /dev/null 2>&1' "device name: '$bad' is refused"
+done
+rm -rf "$WORK/data"
+mkdir "$WORK/data"
+check 'OPENDOT_SSH=$WORK/ssh "$NAMETOOL" install echo-dot root@echo.invalid "$WORK/data" > /dev/null' "device name: install writes the name to userdata"
+check '[ "$(cat "$WORK/data/opendot/name")" = echo-dot ] && [ -n "$(find "$WORK/data/opendot/name" -perm 600)" ] && [ -n "$(find "$WORK/data/opendot" -prune -perm 700)" ]' "device name: the installed name is a mode 600 file in a 700 folder"
+check '! grep -q echo-dot "$WORK/remote.sh"' "device name: the name is not part of the remote command"
+check '! OPENDOT_SSH=$WORK/ssh "$NAMETOOL" install "Bad Name" root@echo.invalid "$WORK/data" 2> /dev/null' "device name: install refuses an invalid name"
+check '! OPENDOT_SSH=$WORK/ssh "$NAMETOOL" install echo-dot root@echo.invalid "data;reboot" 2> /dev/null' "device name: an unsafe data directory is refused"
+check '! OPENDOT_SSH=$WORK/ssh "$NAMETOOL" install echo-dot -oProxyCommand=true 2> /dev/null' "device name: a host that looks like an ssh option is refused"
+rm -rf "$WORK/data/opendot"
+ln -s "$WORK/elsewhere" "$WORK/data/opendot"
+check '! OPENDOT_SSH=$WORK/ssh "$NAMETOOL" install echo-dot root@echo.invalid "$WORK/data" 2> /dev/null && [ ! -e "$WORK/elsewhere" ]' "device name: a linked opendot folder is refused"
+rm -f "$WORK/data/opendot" "$WORK/service"
+rm -rf "$WORK/ram"
+check 'OPENDOT_SSH=$WORK/ram-ssh "$NAMETOOL" install-ram echo-dot root@echo.invalid > "$WORK/ram.out" 2>&1' "device name: install-ram puts the name into the RAM overlay"
+check '[ "$(cat "$WORK/ram/etc/opendot/name")" = echo-dot ] && [ -n "$(find "$WORK/ram/etc/opendot/name" -perm 644)" ]' "device name: the RAM copy is the name with mode 644"
+check '[ "$(tr "\n" , < "$WORK/service")" = "restart," ]' "device name: install-ram restarts the agent service"
+check 'grep -q ^stored "$WORK/ram.out" && grep -q ^activated "$WORK/ram.out"' "device name: install-ram reports the name as stored and activated"
+rm -rf "$WORK/ram" "$WORK/service"
+: > "$WORK/fail-restart"
+check '! OPENDOT_SSH=$WORK/ram-ssh "$NAMETOOL" install-ram echo-dot root@echo.invalid > "$WORK/ram.out" 2>&1 && grep -q "NOT ACTIVATED" "$WORK/ram.out"' "device name: a failed restart is reported as not activated"
+rm -f "$WORK/fail-restart" "$WORK/service"
+rm -rf "$WORK/ram"
+printf 'rootfs / rootfs rw 0 0\n' > "$WORK/mounts"
+check '! OPENDOT_SSH=$WORK/ram-ssh "$NAMETOOL" install-ram echo-dot root@echo.invalid 2> /dev/null && [ ! -e "$WORK/ram" ] && [ ! -e "$WORK/service" ]' "device name: install-ram refuses a root that is not an overlay"
 
 echo "$checks checks, $failures failed"
 [ "$failures" -eq 0 ]

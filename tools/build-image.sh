@@ -16,6 +16,7 @@ improv=${OPENDOT_IMPROV-0}
 ul9_ring=${OPENDOT_UL9_RING-0}
 ul9_button=${OPENDOT_UL9_BUTTON-0}
 mute_diag=${OPENDOT_MUTE_DIAG-0}
+satellite=${OPENDOT_SATELLITE-0}
 targets=${*:-all}
 
 case "$improv" in
@@ -90,6 +91,25 @@ if [ "$mute_diag" = 1 ] && [ "$stock_loader" = 1 ]; then
 	exit 1
 fi
 
+case "$satellite" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_SATELLITE must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$satellite" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_SATELLITE requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+	exit 1
+fi
+if [ "$satellite" = 1 ] && { [ "$ul9_ring" = 1 ] || [ "$ul9_button" = 1 ]; }; then
+	echo "OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1" >&2
+	exit 1
+fi
+if [ "$satellite" = 1 ]; then
+	mute_diag=1
+fi
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -115,6 +135,7 @@ docker run --rm \
 	-e OPENDOT_UL9_RING="$ul9_ring" \
 	-e OPENDOT_UL9_BUTTON="$ul9_button" \
 	-e OPENDOT_MUTE_DIAG="$mute_diag" \
+	-e OPENDOT_SATELLITE="$satellite" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then

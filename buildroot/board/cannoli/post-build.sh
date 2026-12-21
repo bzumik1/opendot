@@ -13,6 +13,11 @@ REMAP_FLAGS="--remap-path-prefix=$OPENDOT=/opendot --remap-path-prefix=${CARGO_H
 UL9_BUILD=$BUILD_DIR/opendot-agent-ul9
 UL9_BUILT=$UL9_BUILD/$RUST_TARGET/release/opendot-agent
 UL9_BIN=$TARGET/usr/bin/opendot-agent-ul9
+SATELLITE_BIN=$TARGET/usr/bin/opendot-agent-satellite
+WAKE_BUILD=$BUILD_DIR/opendot-satellite/wake-word
+WAKE_DIR=$TARGET/usr/share/opendot/wake-word
+WAKE_MODEL=$WAKE_DIR/okay_nabu.tflite
+MUTE_FRAGMENT=$OPENDOT/tools/micprobe/kernel/mute-diag.fragment
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
 IMPROV=${OPENDOT_IMPROV-0}
@@ -90,9 +95,34 @@ if [ "$UL9_BUTTON" = 1 ]; then
 	fi
 fi
 
+SATELLITE=${OPENDOT_SATELLITE-0}
+case "$SATELLITE" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_SATELLITE must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$SATELLITE" = 1 ]; then
+	if [ "$UL9_RING" = 1 ] || [ "$UL9_BUTTON" = 1 ]; then
+		echo "post-build: OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1" >&2
+		exit 1
+	fi
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_SATELLITE requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+	if ! grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.* $MUTE_FRAGMENT\"\$" "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_SATELLITE needs the kernel's mute diagnostics, but $MUTE_FRAGMENT is not in BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES; build with tools/build-image.sh" >&2
+		exit 1
+	fi
+fi
+
 UL9_PROFILE=
 UL9_FEATURE=
 UL9_OPTION=
+UL9_NAME=opendot-agent-ul9
 if [ "$UL9_RING" = 1 ]; then
 	UL9_PROFILE=ul9-ring
 	UL9_FEATURE=ul9-ring
@@ -101,6 +131,12 @@ elif [ "$UL9_BUTTON" = 1 ]; then
 	UL9_PROFILE=ul9-button
 	UL9_FEATURE=ul9-button
 	UL9_OPTION=OPENDOT_UL9_BUTTON
+elif [ "$SATELLITE" = 1 ]; then
+	UL9_PROFILE=satellite
+	UL9_FEATURE=satellite
+	UL9_OPTION=OPENDOT_SATELLITE
+	UL9_NAME=opendot-agent-satellite
+	UL9_BIN=$SATELLITE_BIN
 fi
 UL9_LOG=$UL9_BUILD/$UL9_PROFILE-cargo.json
 UL9_TXT=$UL9_BUILD/$UL9_PROFILE-crates.txt
@@ -121,7 +157,9 @@ ul9_present() {
 	[ -e "$1" ] || [ -L "$1" ]
 }
 
-rm -f "$UL9_BIN" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt
+rm -f "$TARGET/usr/bin/opendot-agent-ul9" "$SATELLITE_BIN" "$WAKE_MODEL" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt \
+	"$UL9_BUILD"/satellite-cargo.json "$UL9_BUILD"/satellite-crates.txt
+rmdir "$WAKE_DIR" "$TARGET/usr/share/opendot" 2> /dev/null || :
 if [ -n "$UL9_PROFILE" ]; then
 	UL9_CC=${HOST_DIR:-}/bin/aarch64-linux-gcc
 	UL9_AR=${HOST_DIR:-}/bin/aarch64-linux-ar
@@ -148,9 +186,9 @@ if [ -n "$UL9_PROFILE" ]; then
 	for f in usr/lib/libasound.so usr/lib/pkgconfig/alsa.pc; do
 		[ -e "$STAGING_DIR/$f" ] || ul9_fail "$STAGING_DIR/$f is missing; the ul9 build needs ALSA"
 	done
-	ul9_present "$TARGET/lib/ld-musl-aarch64.so.1" || ul9_fail "lib/ld-musl-aarch64.so.1 is missing from the target; opendot-agent-ul9 needs it"
+	ul9_present "$TARGET/lib/ld-musl-aarch64.so.1" || ul9_fail "lib/ld-musl-aarch64.so.1 is missing from the target; $UL9_NAME needs it"
 	for lib in libasound.so.2 libgcc_s.so.1; do
-		ul9_present "$TARGET/usr/lib/$lib" || ul9_present "$TARGET/lib/$lib" || ul9_fail "$lib is missing from the target; opendot-agent-ul9 needs it"
+		ul9_present "$TARGET/usr/lib/$lib" || ul9_present "$TARGET/lib/$lib" || ul9_fail "$lib is missing from the target; $UL9_NAME needs it"
 	done
 fi
 
@@ -277,6 +315,34 @@ if [ -n "$UL9_PROFILE" ]; then
 	install -T -m 0644 "$UL9_TXT" "$NOTICES/$UL9_PROFILE-crates.txt"
 	install -T -m 0755 "$UL9_BUILT" "$UL9_BIN"
 fi
+if [ "$SATELLITE" = 1 ]; then
+	for d in "$TARGET/usr/share/opendot" "$WAKE_DIR"; do
+		if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+			ul9_fail "$d is not a plain directory"
+		fi
+	done
+	sh "$OPENDOT/tools/wake-word-models.sh" --okay-nabu "$WAKE_BUILD" || ul9_fail "fetching the okay_nabu wake word model failed"
+	for f in okay_nabu.tflite LICENSE; do
+		if [ -L "$WAKE_BUILD/$f" ] || [ ! -f "$WAKE_BUILD/$f" ] || [ ! -s "$WAKE_BUILD/$f" ]; then
+			ul9_fail "$WAKE_BUILD/$f is missing, empty or a symlink; the satellite needs it"
+		fi
+	done
+	WAKE_COMMIT=$(sed -n 's/^commit=//p' "$OPENDOT/tools/wake-word-models.sh")
+	printf '%s\n' "$WAKE_COMMIT" | grep -Eq '^[0-9a-f]{40}$' || ul9_fail "tools/wake-word-models.sh names no source commit"
+	WAKE_SHA=$(sha256sum < "$WAKE_BUILD/okay_nabu.tflite" | cut -d' ' -f1)
+	install -d -m 0755 "$WAKE_DIR"
+	install -T -m 0644 "$WAKE_BUILD/okay_nabu.tflite" "$WAKE_MODEL"
+	install -T -m 0644 "$WAKE_BUILD/LICENSE" "$NOTICES/okay_nabu-LICENSE"
+	cat > "$NOTICES/okay_nabu-NOTICE" <<NOTICE
+okay_nabu.tflite (micro-wake-word model "Okay Nabu")
+Copyright (c) 2024-2026 Open Home Foundation
+Source: https://github.com/esphome/micro-wake-word-models, commit $WAKE_COMMIT, models/v2/okay_nabu.tflite
+SHA-256: $WAKE_SHA
+License: Apache-2.0 (okay_nabu-LICENSE in this directory)
+The model is installed unmodified at /usr/share/opendot/wake-word/okay_nabu.tflite.
+NOTICE
+	chmod 0644 "$NOTICES/okay_nabu-NOTICE"
+fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
 install -T -m 0644 "$OPENDOT/agent/licenses/musl-COPYRIGHT" "$NOTICES/musl-COPYRIGHT"
@@ -309,7 +375,7 @@ if [ -L "$TARGET/etc/dropbear" ]; then
 fi
 install -d -m 0700 "$TARGET/etc/dropbear"
 
-rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local" "$TARGET/etc/opendot/api.key" "$TARGET/etc/opendot/ha-ca.pem"
+rm -f "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf" "$TARGET/etc/opendot-local" "$TARGET/etc/opendot/api.key" "$TARGET/etc/opendot/ha-ca.pem" "$TARGET/etc/opendot/name" "$TARGET/etc/opendot/satellite.args"
 rm -rf "$TARGET/root/.ssh"
 install -d -m 0755 "$TARGET/etc/wpa_supplicant"
 sed -n 's/^BR2_TARGET_GENERIC_HOSTNAME="\(.*\)"$/\1/p' "$BR2_CONFIG" > "$TARGET/etc/hostname"
