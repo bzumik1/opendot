@@ -13,13 +13,16 @@ use bootctl::mem::MemStore;
 use bootctl::slot::Slot;
 use bootctl::supervisor::{Keepalive, Moment, SupervisorCheck, SupervisorError, SupervisorReport};
 use bootctl::txn::{self, CommitReport, LocalHealth, OperatorApproval, Refusal, TxnError};
+use bootctl::uboot::Key;
 use common::board::{Board, Round, eventually};
 use common::{
-    HealthyLink, boot_id, build, health_from, identity, info, proof_of, record, remote_at,
-    running_as, supervisor_text, uuid,
+    Content, Device, HealthyLink, boot_id, build, health_from, identity, info, proof_of, record,
+    remote_at, running_as, supervisor_text, uuid,
 };
 
 const SEQ: u32 = 6;
+const CRASHES: u32 = 3;
+const CLEAR: &str = "sys/bus/platform/drivers/opendot-bootstate/bootstate0/clear_fail_count";
 
 fn shm(name: &str) -> PathBuf {
     Path::new("/dev/shm").join(format!("od-supervisor-{}-{name}", std::process::id()))
@@ -1060,4 +1063,138 @@ fn a_report_from_another_boot_does_not_reach() {
         uptime: secs(200),
     };
     assert!(!report.allows_reach(&running, now));
+}
+
+fn failing_slot(x: Slot) -> Device {
+    let image = Content::Image {
+        build: build(1),
+        healthy: true,
+    };
+    Device::new(&record(SEQ, x, [build(1), build(1)]), [image, image])
+}
+
+fn wlan(at: u64, up: bool) -> Round {
+    Round {
+        address: up,
+        ..Round::at(at)
+    }
+}
+
+fn fallback_boot(dev: &mut Device, x: Slot) -> BootInfo {
+    for fail_count in 0..CRASHES {
+        let boot = dev.boot(Key::None).boot_info().unwrap();
+        let seen = (boot.slot, boot.reason, boot.fail_count);
+        assert_eq!(seen, (x, BootReason::Normal, fail_count));
+        dev.crash();
+    }
+    let boot = dev.boot(Key::None).boot_info().unwrap();
+    let seen = (boot.slot, boot.reason, boot.fail_count);
+    assert_eq!(seen, (x.other(), BootReason::Fallback, CRASHES));
+    boot
+}
+
+fn fallback_board(dev: &Device, boot: &BootInfo, name: &str, first: Round) -> Board {
+    Board::start_changed(&shm(name), boot, &boot_id(dev.boots), first, |dir| {
+        let clear = dir.join(CLEAR);
+        fs::create_dir_all(clear.parent().unwrap()).unwrap();
+        fs::write(clear, "").unwrap();
+    })
+}
+
+fn reboots(board: &Board) -> Vec<String> {
+    board
+        .events()
+        .into_iter()
+        .filter(|e| e.starts_with("reboot "))
+        .collect()
+}
+
+const CLEARED_AT: u64 = 61_000;
+
+fn clear_file(board: &Board) -> String {
+    fs::read_to_string(board.path(CLEAR)).unwrap()
+}
+
+fn fallback_loop(x: Slot, network: &[(u64, bool)], reboot_at: u64, cleared: &str) {
+    let mut dev = failing_slot(x);
+    for cycle in 1..=3 {
+        let boot = fallback_boot(&mut dev, x);
+        assert_eq!(dev.boots, 4 * cycle);
+        let name = format!("fallback-{reboot_at}");
+        let mut board = fallback_board(&dev, &boot, &name, Round::at(1000));
+        assert_eq!(clear_file(&board), "");
+        for &(at, up) in network {
+            board.round(wlan(at, up));
+            let seen = clear_file(&board);
+            assert_eq!(seen, if at >= CLEARED_AT { cleared } else { "" });
+            if !seen.is_empty() {
+                dev.clear_fail_count();
+            }
+        }
+        board.round(wlan(reboot_at - 1, false));
+        assert!(reboots(&board).is_empty());
+        board.round(wlan(reboot_at, false));
+        assert_eq!(reboots(&board), [format!("reboot {reboot_at} 0x1234567")]);
+        assert_eq!(clear_file(&board), cleared);
+        dev.reboot_orderly();
+    }
+    let rec = dev.newest().unwrap();
+    assert_eq!((rec.seq, rec.active), (SEQ, x));
+}
+
+#[test]
+#[ignore = "characterizes the restart loop through the fallback slot of docs/wifi-recovery.md"]
+fn a_fallback_boot_that_loses_the_network_restarts_into_the_failing_slot() {
+    for x in Slot::ALL {
+        fallback_loop(x, &[(1500, false)], 361_500, "");
+    }
+}
+
+#[test]
+#[ignore = "characterizes the restart loop through the fallback slot of docs/wifi-recovery.md"]
+fn a_fallback_boot_that_cleared_the_count_still_restarts_into_the_failing_slot() {
+    let network = [(61_000, true), (61_500, true), (62_000, false)];
+    for x in Slot::ALL {
+        fallback_loop(x, &network, 422_000, "1\n");
+    }
+}
+
+#[test]
+#[ignore = "characterizes the restart loop through the fallback slot of docs/wifi-recovery.md"]
+fn a_fallback_boot_without_a_network_sample_makes_no_restart_request() {
+    for x in Slot::ALL {
+        let mut dev = failing_slot(x);
+        let boot = fallback_boot(&mut dev, x);
+        let mut board = fallback_board(&dev, &boot, "fallback-offline", wlan(1000, false));
+        for at in [361_000, 720_000] {
+            board.round(wlan(at, false));
+            let report = report_of(&board, at);
+            assert!(report.alive() && report.feed() && !report.network());
+        }
+        assert!(reboots(&board).is_empty());
+    }
+}
+
+#[test]
+#[ignore = "characterizes the restart loop through the fallback slot of docs/wifi-recovery.md"]
+fn a_fallback_boot_whose_restart_is_refused_stays_and_asks_again_after_an_hour() {
+    for x in Slot::ALL {
+        let mut dev = failing_slot(x);
+        let boot = fallback_boot(&mut dev, x);
+        let mut board = fallback_board(&dev, &boot, "fallback-refused", Round::at(1000));
+        let down = |at| Round {
+            faults: "reboot=1",
+            ..wlan(at, false)
+        };
+        for at in [1500, 361_500, 721_499] {
+            board.round(down(at));
+        }
+        assert_eq!(reboots(&board), ["reboot 361500 0x1234567"]);
+        board.round(down(721_500));
+        assert_eq!(
+            reboots(&board),
+            ["reboot 361500 0x1234567", "reboot 721500 0x1234567"]
+        );
+        assert_eq!(dev.running(), x.other());
+    }
 }
