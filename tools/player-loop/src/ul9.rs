@@ -298,7 +298,8 @@ fn timed_gate() {
     };
     let clock = monotonic();
     let switch = Microphones::new(clock.clone(), 1).switch();
-    let (mut input, tap) = Input::ul9(switch.clone(), POLARITY, 0, policy(250), clock).unwrap();
+    let (mut input, tap) =
+        Input::ul9(switch.clone(), POLARITY, 0, policy(250), clock.clone()).unwrap();
     let mut buffer = vec![0; BYTES];
     let mut source = vec![0; BYTES];
     for frame in source.as_chunks_mut::<FRAME>().0 {
@@ -322,13 +323,15 @@ fn timed_gate() {
         let mut out = [0i16; 512];
 
         for n in 1..=42 {
-            if n == 12 {
-                thread::sleep(Duration::from_millis(50));
-            }
             let end = read(&mut buffer);
             assert_eq!(input.period(&buffer, end), State::Open, "period {n}");
             if n <= 17 {
                 assert_eq!(session.read(&mut out[..1]), Read::Pending);
+            }
+            if n == 11 {
+                thread::sleep(Duration::from_nanos(
+                    (end.mono_ns + 50_000_000).saturating_sub(clock()),
+                ));
             }
         }
 
