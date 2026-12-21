@@ -1,0 +1,110 @@
+# UL9 energy diagnostic
+
+`tools/ul9-energy.c` is a standalone C program for a future bench session: it opens the UL9 capture device once, discards 200 ms, measures one second and prints four numbers per channel. It follows the identity checks and the parameter read-back of the [timing diagnostic](ul9-timing.md) with stricter and direct device access (see Device access) but shares none of its code, and it is not part of the image, the agent or the voice input crate. **Nothing here has run against a real device.** Everything below was tested only against a fake ALSA (see Tests), apart from one refusal seen without hardware (see Evidence). This page approves no device run, gives no procedure for one and changes none of the permissions in [Before any device step](mic.md#before-any-device-step).
+
+It says nothing about when a sample was captured, whether anyone spoke, or whether any gate may open. The four numbers are raw evidence for analysis afterwards.
+
+## Usage
+
+```
+ul9-energy
+```
+
+There are no arguments and no options. Any argument prints `usage: ul9-energy` to stderr and exits with 2 before ALSA is touched. Exit codes: 0 for a complete run, 1 for a refusal, 2 for a usage error. A refusal prints one line `ul9-energy: refused: <reason> (<code>)` to stderr and, except for a failing write of the report (see Limits), nothing to stdout. The program never retries, never reopens the device and never changes a parameter to make it fit.
+
+## Geometry
+
+Capture only, `hw:0,9`, interleaved `S32_LE`, 6 channels, 96000 Hz, 960 frames per period (10 ms), 4 periods, so the buffer is 3840 frames. The constraints derived from the compiled driver in [PCM timing on ARM64](pcm-loopback.md) hold: a buffer of 92160 bytes is 1440 times 64 bytes and below 256 KiB, an integer period count, and an even period of at most 2730 frames. `avail_min` is the period. The values are requested exactly and read back; any difference refuses. Discarding 200 ms is 20 reads and measuring one second is 100 reads, 120 reads in all.
+
+## Device access
+
+The program never resolves a device name and never reads an ALSA configuration. It calls `snd_ctl_hw_open` (card 0, `SND_CTL_READONLY`) and `snd_pcm_hw_open` (card 0, device 9, subdevice -1, capture, `SND_PCM_NONBLOCK`, `mmap_emulation` 0, `sync_ptr_ioctl` 0) of the static alsa-lib, which open `/dev/snd/controlC0` and `/dev/snd/pcmC0D9c` themselves. `snd_ctl_open`, `snd_pcm_open` and the `snd_config` functions are not referenced, so `hw:0` and `hw:0,9` are labels in the report and on the handles, not names that are looked up. Subdevice -1 is deliberate: alsa-lib treats a subdevice of 0 or more as a request to retry the open, up to four attempts, until the kernel hands out exactly that subdevice, so the program opens once and verifies what it got.
+
+## What it does, in order
+
+1. Refuses a non-empty argument list. Sets the core file limit to 0 and clears the dumpable flag. Replaces the environment by `HOME=/nonexistent` alone. The direct open path reads no ALSA configuration, so this is a second barrier: no `ALSA_CONFIG_*` or `LIBASOUND_*` variable reaches the library and no home directory is looked up. Installs handlers for SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGALRM that wipe the scratch memory and exit 1, and arms a 5 s alarm.
+2. Identity through the control of card 0, opened read-only (no mixer element is read or written): the control reports card index 0 with the id or the name `mt-snd-card`; the capture info of device 9, subdevice 0 describes card 0, device 9, subdevice 0 and capture, its id or name is `UL9` or starts with `UL9` followed by a character that is not a letter, a digit or `_`, it has exactly one subdevice, and that subdevice is available. The control is closed before the PCM is opened.
+3. Opens the PCM directly for capture, nonblocking, and reads the info of the opened PCM before any parameter call: it must again be card 0, device 9, subdevice 0, capture, `UL9` as above and have exactly one subdevice, otherwise the PCM is closed and the run is refused. Only then does it apply the geometry, prepare and start the stream, and read the monotonic clock once before the start. The deadline is that reading plus 1.5 s and is never extended.
+4. For each of the 120 reads: a clock reading, a refusal if it is not before the deadline, `snd_pcm_wait` for at most 500 ms and at most the time left to the deadline (rounded up to whole milliseconds), one `snd_pcm_readi` of exactly one period into the scratch buffer, a state check (must be running), the accumulation of reads 20 to 119, the wipe of the scratch buffer, and a clock reading that must not be later than the deadline. The last read is checked like every other.
+5. Closes the PCM. Only if that succeeds, cancels the alarm, blocks the handled signals, formats the report, wipes the accumulators and writes the report to stdout.
+
+A wait timeout or error, an xrun, a state other than running after a read, a read that fails, returns `-EAGAIN` or returns anything but the full period, a clock that fails or goes backwards, the deadline, an identity that does not match (card, device, subdevice, stream, id or name, or a capture device that does not have exactly one subdevice, free before the open) and a failing close of the control or the PCM are refusals. `-EAGAIN` after a ready wait is a refusal on purpose: the program does not loop and never calls `snd_pcm_recover`. No sample, no per-period value and no intermediate result is ever printed.
+
+## Output
+
+```
+ul9-energy 1
+geometry card=mt-snd-card device=hw:0,9 format=S32_LE access=interleaved channels=6 rate=96000 period_frames=960 periods=4 buffer_frames=3840 discard_ms=200 measure_ms=1000 measure_frames=96000 unit=s32_count
+channel index=0 rms=… dc=… zeros=… clips=…
+…
+channel index=5 rms=… dc=… zeros=… clips=…
+complete channels=6
+```
+
+Over the 96000 measured frames of each channel, in counts of the signed 32-bit sample (full scale is 2147483648):
+
+- `dc` is the mean. It is the exact sum divided by 96000, written with three decimals and truncated towards zero. A negative value that truncates to zero is written without a sign.
+- `rms` is the root mean square after the mean is removed, that is the population standard deviation, written with three decimals and truncated. It is computed as the integer square root of `1000000 * (96000 * sum(x^2) - sum(x)^2)` divided by 96000 in 128-bit unsigned integers, so there is no floating point and no overflow: the largest intermediate value is below 2^116.
+- `zeros` is the number of samples equal to 0.
+- `clips` is the number of samples equal to -2147483648 or 2147483647.
+
+A report without the `complete` line is not a result.
+
+## Limits
+
+- Evidence, not a measurement of capture time, and not a statement about speech or about the physical mute.
+- The 960-frame period, the 4 periods, the 500 ms wait, the 1.5 s deadline and the 5 s alarm are constants in the source. The deadline and the waits are bounded by the program; a blocking ALSA call (open, prepare, start) is bounded only by the alarm.
+- Opening a PCM can enable clocks and IRQs even though no mixer control is written.
+- No ALSA configuration file, plugin, user database lookup or device name selects the device. That was checked on the `libasound.a` of the review build (alsa-lib 1.2.15.3) with a call graph built from the relocations of the archive and rooted at the ALSA functions the object file uses: it reaches no `snd_config` function, no plugin loading and no `fopen`, `opendir`, `getpw*`, `dlopen`, `socket` or `stat`, and a control run that adds `snd_ctl_open` and `snd_pcm_open` as roots does reach them. The graph over-approximates (for example it contains the hardware timer helpers that alsa-lib opens only when the period event changes, and the debug dump functions), the check is not in the repository and has to be repeated for another archive. The only environment variables the reached code reads are `LIBASOUND_DEBUG` (debug log) and `LIBASOUND_THREAD_SAFE` (locking), and the environment is empty by then.
+- `snd_ctl_hw_open` and `snd_pcm_hw_open` are internal alsa-lib interfaces; their headers say the prototype may change. The source asserts alsa-lib 1.2.15 at compile time and another release needs a new review.
+- Control fallback: when `/dev/snd/controlC0` cannot be opened, alsa-lib calls `snd_card_load` once, which opens the same node again read-only and asks it for the card info (an alsa-lib built with aload support would also try `/dev/snd/aloadC0`, the review build has none), and then retries the original open once more. A missing card therefore costs three opens of the node, as a system-call trace of the static ARM64 binary under emulation without a card showed. Nothing loads a driver, and the code in the refusal is the error of the last attempt.
+- `snd_pcm_hw_open` opens the control node of card 0 a second time, read-write and not read-only, to set the preferred subdevice (`SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE` with -1), and closes it before it returns. The control checks and the PCM open are not atomic, because the control is closed first and another process can change the card in between. The info of the opened PCM is the check that counts; it is read before the first parameter call, and `snd_pcm_hw_params` prepares the stream itself, so the first prepare comes after it.
+- The program wipes its own scratch buffer and accumulators. An independent review recorded that it cannot wipe what the driver keeps. The DMA ring of 3840 frames (92160 bytes, up to 40 ms of audio) is a preallocated buffer. It can hold the last captured audio until it is overwritten or the unit reboots. The `.copy` operation of the PCM skips the ALSA clear of that buffer, and closing the PCM does not wipe it. alsa-lib also maps the status and control pages of the PCM (`sync_ptr_ioctl` 0 falls back to an ioctl only if the mapping fails).
+- The alarm is cancelled after the capture and before the report is written, and the handled signals are blocked while it is written. A write to a stdout that never drains can therefore block with nothing in the program to end it. The program has no bound of its own for that write, so only supervision from outside can end it.
+- Exit code 0 means only that every read completed and the report was written. It does not say that any channel carries a signal.
+- alsa-lib leaks the PCM file descriptor on some early error paths of its own open (an incompatible protocol version, a failing `USER_PVERSION`, `TTSTAMP` or `TSTAMP` ioctl); the process exits right after.
+- A static build links whole archive members of libasound, so the binary contains unused ALSA functions (for example control element writes) that the program never calls. The undefined ALSA symbols of the object file are the complete list of what it uses.
+- A SIGKILL, a kernel crash or a hardware fault cannot be handled. The memory of a killed process is released by the kernel without being wiped, and core dumps are disabled.
+- If writing the report to stdout fails or is partial after a successful close, the exit code is 1 and the program makes no claim about stdout: it may hold nothing, part of the report or all of it. Only exit code 0 together with the last line `complete channels=6` is a result.
+- Running it needs the Echo lock like any other measurement that needs the Echo quiet (`CLAUDE.md`), and a risk review of the session plan, not of this program.
+
+## Build
+
+Real build, static, against the `libasound.a` and the installed headers, including `alsa/control_plugin.h` and `alsa/pcm_plugin.h`, of alsa-lib 1.2.15, the version the source asserts. The Buildroot package builds only the shared library, so the archive has to come from alsa-lib configured with `--enable-static --disable-shared`; no configuration path has to match the image because none is read:
+
+```
+$HOST/bin/aarch64-linux-gcc -std=c11 -Wall -Wextra -Werror -O2 -static -I$ALSA/usr/include -o ul9-energy tools/ul9-energy.c $ALSA/usr/lib/libasound.a -lm
+```
+
+A dynamic build is not reviewed: the two direct open functions are internal to alsa-lib.
+
+## Tests
+
+`tools/ul9-energy-test.c` includes the program with `tools/ul9-energy-fake.h` in place of the ALSA headers. The fake replaces the used ALSA calls and `clock_gettime`, so every run is deterministic and needs no libasound, no device and no root:
+
+```
+gcc -std=c11 -Wall -Wextra -Werror -O2 -DUL9_FAKE_ALSA -DUL9_TEST -o ul9-energy-test tools/ul9-energy-test.c -lm
+./ul9-energy-test
+```
+
+It prints `276 cases, 0 failures` and exits 0 when everything holds. The cases cover the exact golden report, the numerics (zero input, constants, both INT32 extremes, a DC offset with a square wave, the extremes with their neighbours, a single channel, a negative DC that truncates to zero, the first and the last measured period, and hash-generated data against a long double reference), every argument rejection, the identity checks (card index, device, subdevice, stream, id and name, subdevice count and availability, once for the control and once for the opened PCM), a failure of each setup call and each read-back mismatch, every runtime refusal at the first, the 20th and the last read, the deadline to the nanosecond including the last read and a clock jump before a wait, the wait timeouts, signals in a forked child, a failing close after a complete capture, and a failing write of the report. Each case also checks the exact arguments of the two opens (card 0 with `SND_CTL_READONLY`; card 0, device 9, subdevice -1, capture, nonblocking, no mmap emulation, no sync-ptr ioctl), that the control is read and closed before the PCM is opened, that the info of the opened PCM is read before any parameter call or prepare, that each device is opened once and the stream started once, that nothing is called after the close, that the output is written only after the close, that the scratch buffer is zero before every read and afterwards, that the core limit is 0, that the environment is `HOME=/nonexistent` alone and that no alarm is left armed. The same command with `-fsanitize=address,undefined` passes. The fake declares neither `snd_ctl_open`, `snd_pcm_open` nor any `snd_config` function, so the program does not build against it if it ever uses one.
+
+## Reading the numbers
+
+This section describes how to read a report from a run with only the four microphone routes `O26 I42` to `O29 I45` on and the playback routes off. It is not an approval of a run.
+
+- ch0 to ch2 with zero `rms`, or with every sample zero, are inconclusive. A dead converter and other causes of digital zeros look the same.
+- ch3 is expected to be the unpopulated comparison channel. A zero `rms` there means there is no usable noise reference.
+- ch4 and ch5 must be all zero, `zeros=96000`, because their routes are off. Any other value contradicts the route state.
+- Levels alone are no proof of a signal. A nonzero `rms` or `dc` can come from converter noise or an offset, and no level shows that a microphone heard anything.
+- A complete run does not show that the ADC is alive. UL9 timing can run although the ADC is dead, and `adcx140_pwr_ctrl` can ignore errors of its `PWR_CFG` write.
+
+## Evidence
+
+Hardware observations, fake tests and the emulated refusal are kept apart here.
+
+**Hardware observations.** None come from this program. On 21 December 2026 an idle read of exactly 20 mixer controls found the TI codec driver bound, the four `CHn_ASI_EN` switches off, `Digital CH1-4 Out Volume` at 201, `Analog CH1-4 Mic Gain Volume` at 0, and the routes `O26 I42` to `O29 I45`, `O30 I40`, `O31 I41`, `O04 I40` and `O05 I41` all off. Only these 20 controls were observed. The values could be cached. The PCM was closed before and after and no audio was captured. The summary is in [Microphones](mic.md#what-is-known-and-how).
+
+**Fake tests.** The test program printed `276 cases, 0 failures` on the host on 21 December 2026, in a private jail with no network, also with `-fsanitize=address,undefined`. The ARM64 build of the same fake test printed 276 cases with no failures under QEMU.
+
+**Emulated refusal.** Run 2 under QEMU used no hardware. The stripped static ARM64 binary `ul9-energy-arm64-static-stripped` has SHA-256 `d3030a49394a80d1a41278b3fec180d83eac3fe501445c468a38b91ec58f785a`. Its only real result was the refusal for a missing card. Earlier runs had failed on two faults of the harness, a missing `/usr/share` and the sign extension of an ioctl request, and both were fixed in the harness.
