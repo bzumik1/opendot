@@ -1,0 +1,100 @@
+Subject: [PATCH] gpio: amzncpld: observe mute IRQ windows in diagnostic builds
+
+Count attempts and mute bits from existing status reads. Keep observations
+even when clearing fails or a later poll sees no pending interrupt.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -143,4 +143,18 @@
+ };
+ 
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++struct amzncpld_irq_meta {
++	u64 generation;
++	u64 begin_ns;
++	u64 end_ns;
++	u64 button_count;
++	u64 delta_count;
++	bool valid;
++	bool button;
++	bool delta;
++	bool ok;
++};
++#endif
++
+ struct amzncpld_data {
+ 	struct device *dev;
+@@ -159,4 +173,5 @@
+ #ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
+ 	struct mutex irq_window_lock;
++	struct amzncpld_irq_meta irq_meta;
+ 	u64 mute_diag_seq;
+ 	u64 mute_irq_faults;
+@@ -540,8 +555,25 @@
+ static int amzncpld_irq_status_read_and_clear(struct amzncpld_data *data, u8 *status)
+ {
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	struct amzncpld_irq_meta *meta = &data->irq_meta;
++#endif
+ 	int ret;
+ 
+ 	amzncpld_irq_window_begin(data);
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	if (meta->generation != U64_MAX)
++		meta->generation++;
++	meta->begin_ns = ktime_get_ns();
++#endif
+ 	ret = i2c_smbus_read_byte_data(data->client, data->regs->reg_interrupt);
++#ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	meta->valid = ret >= 0;
++	meta->button = meta->valid && (ret & data->regs->mask_mute_int);
++	meta->delta = meta->valid && (ret & data->regs->mask_mute_state_delta);
++	if (meta->button && meta->button_count != U64_MAX)
++		meta->button_count++;
++	if (meta->delta && meta->delta_count != U64_MAX)
++		meta->delta_count++;
++#endif
+ 	if (unlikely(ret < 0))
+ 		goto out;
+@@ -555,4 +587,6 @@
+ out:
+ #ifdef CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
++	meta->end_ns = ktime_get_ns();
++	meta->ok = !ret;
+ 	if (ret < 0 && data->mute_irq_faults != U64_MAX)
+ 		data->mute_irq_faults++;
+@@ -824,4 +858,27 @@
+ static DEVICE_ATTR_ADMIN_RO(mute_irq_faults);
+ 
++static ssize_t mute_irq_meta_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct amzncpld_data *data = dev_get_drvdata(dev);
++	struct amzncpld_irq_meta meta;
++	u64 faults;
++
++	if (!mutex_trylock(&data->irq_window_lock))
++		return -EBUSY;
++
++	meta = data->irq_meta;
++	faults = data->mute_irq_faults;
++	mutex_unlock(&data->irq_window_lock);
++
++	return sysfs_emit(buf,
++			  "v1 generation=%llu begin_ns=%llu end_ns=%llu valid=%u "
++			  "button=%u delta=%u ok=%u button_count=%llu delta_count=%llu faults=%llu\n",
++			  meta.generation, meta.begin_ns, meta.end_ns, meta.valid,
++			  meta.button, meta.delta, meta.ok, meta.button_count,
++			  meta.delta_count, faults);
++}
++static DEVICE_ATTR_ADMIN_RO(mute_irq_meta);
++
+ static ssize_t mute_gpio_fault_show(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+@@ -834,4 +891,5 @@
+ 
+ static struct attribute *amzncpld_attrs[] = {
++	&dev_attr_mute_irq_meta.attr,
+ 	&dev_attr_mute_gpio_fault.attr,
+ 	&dev_attr_mute_irq_faults.attr,

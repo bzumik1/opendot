@@ -88,7 +88,7 @@ symbol=CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
 echo "# $symbol is not set" >off
 echo "$symbol=y" >on
 printf 'kernel\000' >plain
-attrs="mute_diag mute_irq_faults mute_gpio_fault"
+attrs="mute_diag mute_irq_faults mute_gpio_fault mute_irq_meta"
 printf '%s\000' $attrs >full
 sh "$image_guard" off plain
 reject sh "$image_guard" on plain

@@ -1,0 +1,12 @@
+An empty poll discards both cumulative mute counts.
+
+---
+--- a/drivers/gpio/gpio-amzncpld.c
++++ b/drivers/gpio/gpio-amzncpld.c
+@@ -575,4 +575,6 @@
+ 	if (meta->delta && meta->delta_count != U64_MAX)
+ 		meta->delta_count++;
++	if (meta->valid && !ret)
++		meta->button_count = meta->delta_count = 0;
+ #endif
+ 	if (unlikely(ret < 0))

@@ -323,6 +323,74 @@ fn isolation(report: &mut Report) {
     );
 }
 
+fn irq_meta(bus: &Bus) -> Result<[u64; 10], i32> {
+    let line = fs::read_to_string(bus.dev.join("mute_irq_meta"))
+        .map_err(|e| e.raw_os_error().unwrap_or(NOT_OBSERVED))?;
+    let mut parts = line.trim_end().split(' ');
+    assert_eq!(parts.next(), Some("v1"));
+    let values = [
+        "generation",
+        "begin_ns",
+        "end_ns",
+        "valid",
+        "button",
+        "delta",
+        "ok",
+        "button_count",
+        "delta_count",
+        "faults",
+    ]
+    .map(|key| {
+        let (name, value) = parts.next().unwrap().split_once('=').unwrap();
+        assert_eq!(name, key);
+        value.parse().unwrap()
+    });
+    assert_eq!(parts.next(), None);
+    Ok(values)
+}
+
+fn irq_observations(bus: &Bus, report: &mut Report) {
+    let path = bus.dev.join("mute_irq_meta");
+    let mode = fs::metadata(&path).unwrap();
+    let before = bus.stats();
+    let mut prev = irq_meta(bus).unwrap();
+    let after = bus.stats();
+    let mut ok = mode.mode() & 0o7777 == 0o400
+        && mode.uid() == 0
+        && fs::write(path, "0").is_err()
+        && prev[0] == 1
+        && prev[2] > prev[1]
+        && prev[3..] == [1, 0, 0, 1, 0, 0, 0]
+        && after.writes(&before) == 0
+        && ["keys_reads", "diag_reads", "driver_reads", "other_reads"]
+            .iter()
+            .all(|k| after.since(&before, k) == 0);
+    for status in [bus.other_button, 2, 1, 3, 0] {
+        let before = bus.stats();
+        bus.ctl(&format!("irq {status}"));
+        pause(400);
+        let now = irq_meta(bus).unwrap();
+        let after = bus.stats();
+        let windows = after.since(&before, "opened");
+        ok &= windows == if status == 0 { 1 } else { 2 }
+            && after.since(&before, "driver_reads") == 3 * windows
+            && after.since(&before, "driver_writes") == 2 * windows
+            && now[0] == prev[0] + windows as u64
+            && now[1] >= prev[2]
+            && now[2] > now[1]
+            && now[3..7] == [1, 0, 0, 1]
+            && now[7] == prev[7] + u64::from(status & 2 != 0)
+            && now[8] == prev[8] + u64::from(status & 1 != 0)
+            && now[9] == 0;
+        prev = now;
+    }
+    report.check(
+        &bus.name("irq-observations"),
+        ok,
+        "permissions, traffic, generation, bounds and retained counts",
+    );
+}
+
 fn identity(bus: &Bus, report: &mut Report) {
     let flag = bus.dev.join("mute_gpio_fault");
     let mode = fs::metadata(&flag).expect("GPIO fault flag");
@@ -548,6 +616,7 @@ fn held_window(bus: &Bus, report: &mut Report) {
         let held = bus.wait_held();
         let before = bus.stats();
         let faults = bus.irq_faults();
+        let meta = irq_meta(bus);
         let pending = bus.read_in_background();
         let answer = pending.recv_timeout(Duration::from_millis(1000));
         let after = bus.stats();
@@ -561,6 +630,7 @@ fn held_window(bus: &Bus, report: &mut Report) {
         report.check(
             &bus.name(&format!("busy-in-window-{point}")),
             held && faults == Err(EBUSY)
+                && meta == Err(EBUSY)
                 && matches!(&answer, Ok((Err(EBUSY), _)))
                 && after.since(&before, "diag_reads") == 0
                 && later.is_ok(),
@@ -751,9 +821,13 @@ fn irq_errors(bus: &Bus, report: &mut Report) {
         bus.reset();
         let log = kernel_log().matches("failed to clear irq").count();
         let input = bus.hold_input();
+        let prev = irq_meta(bus).unwrap();
         bus.ctl(&format!("fail driver {ETIMEDOUT} {} 1", transfer - 1));
-        bus.ctl("level 0");
+        bus.ctl("silent 0");
+        bus.ctl("irq 3");
         pause(400);
+        let now = irq_meta(bus).unwrap();
+        let valid = u64::from(transfer != 1);
         let stuck = bus.stats().register(0xf4) & 1;
         let logged = kernel_log().matches("failed to clear irq").count() - log;
         let before = bus.stats();
@@ -762,6 +836,11 @@ fn irq_errors(bus: &Bus, report: &mut Report) {
         report.check(
             &bus.name(&format!("window-transfer-{transfer}-fails")),
             p.exit == 4
+                && now[0] == prev[0] + 1
+                && now[1] >= prev[2] && now[2] >= now[1]
+                && now[3..7] == [valid, valid, valid, 0]
+                && now[7] == prev[7] + valid && now[8] == prev[8] + valid
+                && now[9] == prev[9] + 1
                 && p.last("compare").starts_with("mismatch")
                 && input.muted() == 0
                 && p.count("irq_faults") == transfer
@@ -1209,6 +1288,7 @@ fn run(report: &mut Report) {
     for bus in &buses {
         for test in [
             identity,
+            irq_observations,
             quiet_reads,
             follows_level,
             steady_and_announced,

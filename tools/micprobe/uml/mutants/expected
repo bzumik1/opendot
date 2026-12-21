@@ -11,3 +11,4 @@ gpio-forgets gpio-fault-survives-refresh
 gpio-ignores gpio-fault-before-refresh gpio-fault-survives-refresh
 gpio-hides guarded-failed-refresh
 gpio-transient micprobe-steady-health micprobe-steady-exit
+irq-empty irq-observations

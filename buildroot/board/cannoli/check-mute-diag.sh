@@ -23,7 +23,7 @@ esac
 actual=$(sed -n "/^$symbol=/p; /^# $symbol /p" "$1")
 [ "$actual" = "$expected" ] || fail "expected $expected in kernel .config"
 [ -s "$2" ] || fail "missing kernel Image"
-for attr in mute_diag mute_irq_faults mute_gpio_fault; do
+for attr in mute_diag mute_irq_faults mute_gpio_fault mute_irq_meta; do
 	if grep -azxF "$attr" "$2" >/dev/null; then
 		found=1
 	else
