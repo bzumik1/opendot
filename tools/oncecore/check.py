@@ -89,10 +89,15 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         expected = core.synthetic(63)[:64000]
         hass.data["opendot_test_recognize"] = lambda audio: command if audio == expected else None
 
+    control = os.environ.get("ONCECORE_CONTROL") == "1"
+    order = []
+    removers = []
     errors = []
     process_event = PipelineRun.process_event
 
     def observe(run, event):
+        if case == "tapmute" and str(event.type) == "run-end":
+            order.append("ended")
         if str(event.type) == "error":
             client = entry.runtime_data.client
             errors.append((event.data["code"], client.is_connected and client.noise_psk == key))
@@ -194,6 +199,24 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         require(timing("tap", start) < 60, "deadline")
         if not positive:
             PipelineRun.process_event = observe
+        if case == "tapmute":
+            from aioesphomeapi.api_pb2 import VoiceAssistantRequest
+
+            client = entry.runtime_data.client
+            require(client.is_connected and client.noise_psk == key, "encrypted")
+            connection = client._get_connection()
+
+            def request(msg):
+                if not client.is_connected or client._get_connection() is not connection:
+                    order.append("stale")
+                order.append("start" if msg.start else "stop")
+                if control and not msg.start:
+                    (work / "observed").touch()
+
+            if control:
+                (work / "hold").touch()
+            removers.append(connection.add_message_callback(request, (VoiceAssistantRequest,)))
+            removers.append(client.add_connection_closed_callback(lambda _: order.append("closed")))
         tapped_at = clock()
         (work / "tap").touch()
         async with asyncio.timeout(45):
@@ -259,6 +282,10 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         timing("actionexit", start)
         await core.until(lambda: hass.states.is_state(uptime, "unavailable")
                          and hass.states.is_state(satellite.entity_id, "unavailable"), "disconnected")
+        if case == "tapmute":
+            require(order == ["start", "stop", "ended", "closed"], "stoporder")
+            while removers:
+                removers.pop()()
         restart = clock()
         plain = await start_plain()
         await core.until(available, "restored", 90)
@@ -277,6 +304,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await stop(plain)
         require(plain.returncode == 0, "clean")
     finally:
+        while removers:
+            removers.pop()()
         PipelineRun.process_event = process_event
         await stop(child)
         await stop(plain)

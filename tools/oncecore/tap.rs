@@ -179,6 +179,14 @@ pub(super) fn speech(
     assert!(status.sent > 0);
     assert_eq!(control.finished, !interrupt);
     assert!(!interrupt || !control.active);
+    if interrupt && Path::new("hold").exists() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !Path::new("observed").exists() {
+            assert!(Instant::now() < deadline);
+            channel.check()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     voice.close();
     let delivery = voice.wait_supervised(|| channel.check());
     fs::write("skip", tap.skipped_samples_since(20_000_000).to_string()).unwrap();

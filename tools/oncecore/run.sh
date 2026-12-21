@@ -9,6 +9,8 @@ docker info --format '{{.SecurityOptions}}' | grep -qw name=rootless
 run=$(mktemp -d "$PWD/trial.XXXXXXXX")
 [[ $(realpath "$run") == "$run" ]]
 case_name=${1-}
+control=0
+if [[ $case_name == tapstop ]]; then control=1; case_name=tapmute; fi
 [[ $# -le 1 ]]
 case "$case_name" in
     "") ;;
@@ -36,7 +38,7 @@ if [[ -n $case_name ]]; then
 fi
 rc=0
 nice -n 19 docker run --stop-timeout 5 --rm --init --pull never --cidfile "$run/cid" --network none --dns 127.0.0.1 \
-    -e ONCECORE_CASE="$case_name" "${mounts[@]}" \
+    -e ONCECORE_CONTROL="$control" -e ONCECORE_CASE="$case_name" "${mounts[@]}" \
     --read-only --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 --log-driver none \
     --mount "type=bind,src=$run/tmp,dst=/tmp" --mount "type=bind,src=$PWD/fixture,dst=/fixture,readonly" \
     --mount "type=bind,src=$PWD/src/tools,dst=/tools,readonly" \
