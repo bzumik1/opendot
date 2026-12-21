@@ -1581,24 +1581,65 @@ pub(crate) mod tests {
             client
         };
         let checkpoint = root.join("service/weekly");
-        let mut report = |epoch, expected| {
+        let weekly_line = |mut lines: &mut dyn Iterator<Item = String>| {
+            Iterator::find(&mut lines, |line| line.starts_with("weekly:")).unwrap()
+        };
+        let report = |lines: &mut dyn Iterator<Item = String>, epoch, expected| {
             let mut client = subscribe();
             client.send(
                 session_time::RESPONSE as u16,
                 &session_time::tests::response(epoch),
             );
-            let result = lines.find(|line| line.starts_with("weekly:")).unwrap();
-            assert_eq!(result, expected);
+            assert_eq!(weekly_line(lines), expected);
+            client
         };
+        let mut older = None;
         match phase {
-            "service" => report(1_800_000_000, "weekly: verified both boot volumes"),
-            "after-success" => report(1_800_000_060, "weekly: not due"),
-            "after-attempt" => report(1_800_604_860, "weekly: not due"),
+            "service" => {
+                older = Some(report(
+                    &mut lines,
+                    1_800_000_000,
+                    "weekly: verified both boot volumes",
+                ));
+            }
+            "after-success" => drop(report(&mut lines, 1_800_000_060, "weekly: not due")),
+            "after-attempt" => drop(report(&mut lines, 1_800_604_860, "weekly: not due")),
             "remounted" => (),
             _ => panic!("unknown weekly service phase"),
         }
         let saved = fs::read(&checkpoint).unwrap();
-        report(1_900_000_000, "weekly: not due");
+        let _silent = older.as_mut().map(|older| {
+            let silent = subscribe();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let requested = panic::catch_unwind(AssertUnwindSafe(|| {
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "no time request reached the older client");
+                    older.stream.set_read_timeout(Some(left)).unwrap();
+                    let (kind, _) = older.receive().expect("older client closed");
+                    if kind == session_time::REQUEST {
+                        break;
+                    }
+                    assert_eq!(kind, SENSOR_STATE_RESPONSE);
+                }
+            }));
+            if requested.is_err() {
+                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+                let status = child.wait().unwrap();
+                panic!(
+                    "no fallback time request {status} {:?}",
+                    lines.by_ref().collect::<Vec<_>>()
+                );
+            }
+            older.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(1_800_000_060),
+            );
+            assert_eq!(weekly_line(&mut lines), "weekly: not due");
+            assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+            silent
+        });
+        drop(report(&mut lines, 1_900_000_000, "weekly: not due"));
         assert_eq!(fs::read(&checkpoint).unwrap(), saved);
         let pending = subscribe();
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);

@@ -99,6 +99,14 @@ impl Clock {
     }
 
     pub fn sample(&self, cancel: &AtomicBool) -> Result<Sample, Missing> {
+        self.await_sample(cancel, false)
+    }
+
+    fn await_sample(
+        &self,
+        cancel: &AtomicBool,
+        invalid_outlives_close: bool,
+    ) -> Result<Sample, Missing> {
         let deadline = Instant::now() + self.patience;
         let mut joined = None;
         let mut state = self.lock();
@@ -106,12 +114,17 @@ impl Clock {
             if cancel.load(Ordering::SeqCst) {
                 return Err(Missing::Cancelled);
             }
+            let answer = state
+                .answer
+                .filter(|(round, _)| joined.is_some_and(|joined| *round >= joined))
+                .map(|(_, sample)| sample);
             if state.closed {
-                return Err(Missing::Unanswered);
+                return Err(match answer {
+                    Some(None) if invalid_outlives_close => Missing::Invalid,
+                    _ => Missing::Unanswered,
+                });
             }
-            if let Some((round, sample)) = state.answer
-                && joined.is_some_and(|joined| round >= joined)
-            {
+            if let Some(sample) = answer {
                 return sample.ok_or(Missing::Invalid);
             }
             let now = Instant::now();
@@ -145,7 +158,7 @@ impl Clock {
         uptime: impl FnOnce() -> Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<bootctl_ubi::maintenance::TimeSample, Missing> {
-        let sample = self.sample(cancel)?;
+        let sample = self.await_sample(cancel, true)?;
         let uptime = uptime().ok_or(Missing::Invalid)?;
         let epoch_seconds = sample
             .now()
@@ -166,6 +179,42 @@ impl Clock {
     }
 
     #[cfg(any(all(test, opendot_maintenance), feature = "weekly-lab"))]
+    fn prepare(
+        &self,
+        boot_id: [u8; 16],
+        uptime: &impl Fn() -> Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<(bootctl_ubi::maintenance::TimeSample, Duration), Missing> {
+        let sample = self.maintenance_sample(boot_id, uptime, cancel)?;
+        let now = uptime().ok_or(Missing::Invalid)?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Missing::Cancelled);
+        }
+        if self.lock().closed {
+            return Err(Missing::Unanswered);
+        }
+        Ok((sample, now))
+    }
+
+    #[cfg(any(all(test, opendot_maintenance), feature = "weekly-lab"))]
+    pub fn maintain_first<'a, T>(
+        clocks: impl IntoIterator<Item = &'a Clock>,
+        boot_id: [u8; 16],
+        uptime: impl Fn() -> Option<Duration>,
+        cancel: &AtomicBool,
+        settle: impl FnOnce(bootctl_ubi::maintenance::TimeSample, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        for clock in clocks {
+            match clock.prepare(boot_id, &uptime, cancel) {
+                Ok((sample, now)) => return settle(sample, now),
+                Err(Missing::Unanswered) => {}
+                Err(why) => return Err(io::ErrorKind::from(why).into()),
+            }
+        }
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    #[cfg(all(test, opendot_maintenance))]
     pub fn maintain(
         &self,
         running: &bootctl::RunningSystem,
@@ -174,23 +223,9 @@ impl Clock {
         uptime: impl Fn() -> Option<Duration>,
         cancel: &AtomicBool,
     ) -> io::Result<bool> {
-        let sample = self
-            .maintenance_sample(*running.boot_id(), &uptime, cancel)
-            .map_err(|why| {
-                io::Error::from(match why {
-                    Missing::Cancelled => io::ErrorKind::Interrupted,
-                    Missing::Invalid => io::ErrorKind::InvalidData,
-                    Missing::Unanswered => io::ErrorKind::NotConnected,
-                })
-            })?;
-        let now = uptime().ok_or(io::ErrorKind::InvalidData)?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if self.lock().closed {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        approvals.poll(dir, sample, now, running)
+        Self::maintain_first([self], *running.boot_id(), uptime, cancel, |sample, now| {
+            approvals.poll(dir, sample, now, running)
+        })
     }
 
     pub fn take_request(&self) -> bool {
@@ -223,6 +258,17 @@ impl Clock {
     pub fn close(&self) {
         self.lock().closed = true;
         self.changed.notify_all();
+    }
+}
+
+#[cfg(any(all(test, opendot_maintenance), feature = "weekly-lab"))]
+impl From<Missing> for io::ErrorKind {
+    fn from(why: Missing) -> Self {
+        match why {
+            Missing::Cancelled => Self::Interrupted,
+            Missing::Invalid => Self::InvalidData,
+            Missing::Unanswered => Self::NotConnected,
+        }
     }
 }
 
@@ -275,6 +321,35 @@ pub mod tests {
 
     fn clock(patience: u64) -> Arc<Clock> {
         Arc::new(Clock::pair(Duration::from_millis(patience)).unwrap().0)
+    }
+
+    pub fn answer_then_close(clock: &Clock, payload: &[u8]) {
+        let mut state = clock.lock();
+        state.phase = Phase::Idle;
+        state.answer = Some((state.round, Sample::parse(payload, Instant::now())));
+        state.closed = true;
+        drop(state);
+        clock.changed.notify_all();
+    }
+
+    fn wait_joined(clock: &Clock, round: u64) {
+        let started = Instant::now();
+        while clock.lock().round < round {
+            assert!(started.elapsed() < Duration::from_secs(2), "not joined");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn ask_maintenance(
+        clock: &Arc<Clock>,
+        cancel: &Arc<AtomicBool>,
+    ) -> thread::JoinHandle<Result<(), Missing>> {
+        let (clock, cancel) = (Arc::clone(clock), Arc::clone(cancel));
+        thread::spawn(move || {
+            clock
+                .maintenance_sample([0; 16], || Some(Duration::from_secs(1)), &cancel)
+                .map(|_| ())
+        })
     }
 
     #[test]
@@ -360,5 +435,69 @@ pub mod tests {
         let after = clock.sample(&AtomicBool::new(false));
         assert_eq!(after.unwrap_err(), Missing::Unanswered);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_answer_published_with_the_close_is_judged_by_its_reader() {
+        let cases = [
+            (response(7), Missing::Invalid),
+            (response(NOW as u32), Missing::Unanswered),
+        ];
+        for (payload, maintenance) in cases {
+            let public = clock(1000);
+            let asked = ask(&public);
+            wait_joined(&public, 1);
+            answer_then_close(&public, &payload);
+            assert_eq!(asked.join().unwrap().unwrap_err(), Missing::Unanswered);
+
+            let weekly = clock(1000);
+            let asked = ask_maintenance(&weekly, &Arc::default());
+            wait_joined(&weekly, 1);
+            answer_then_close(&weekly, &payload);
+            assert_eq!(asked.join().unwrap().unwrap_err(), maintenance);
+        }
+    }
+
+    #[test]
+    fn a_stale_invalid_answer_never_reaches_a_later_round() {
+        let clock = clock(1000);
+        let first = ask_maintenance(&clock, &Arc::default());
+        wait_request(&clock);
+        clock.receive(&response(7));
+        assert_eq!(first.join().unwrap().unwrap_err(), Missing::Invalid);
+        let second = ask_maintenance(&clock, &Arc::default());
+        wait_joined(&clock, 2);
+        clock.close();
+        assert_eq!(second.join().unwrap().unwrap_err(), Missing::Unanswered);
+        let after = ask_maintenance(&clock, &Arc::default());
+        assert_eq!(after.join().unwrap().unwrap_err(), Missing::Unanswered);
+    }
+
+    #[test]
+    fn cancellation_outranks_an_answer_published_with_the_close() {
+        let clock = clock(1000);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let asked = ask_maintenance(&clock, &cancel);
+        wait_joined(&clock, 1);
+        let mut state = clock.lock();
+        cancel.store(true, Ordering::SeqCst);
+        state.answer = Some((state.round, None));
+        state.closed = true;
+        drop(state);
+        clock.changed.notify_all();
+        assert_eq!(asked.join().unwrap().unwrap_err(), Missing::Cancelled);
+    }
+
+    #[test]
+    fn a_late_invalid_answer_is_still_discarded_before_the_close() {
+        let clock = clock(3000);
+        let asked = ask_maintenance(&clock, &Arc::default());
+        wait_request(&clock);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        clock.lock().phase = Phase::Sent(long_ago);
+        clock.receive(&response(7));
+        assert!(clock.lock().answer.is_none());
+        clock.close();
+        assert_eq!(asked.join().unwrap().unwrap_err(), Missing::Unanswered);
     }
 }
