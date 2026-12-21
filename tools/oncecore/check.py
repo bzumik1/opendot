@@ -4,6 +4,9 @@ import os
 import pathlib
 import shutil
 import sys
+import time
+
+from homeassistant.components.assist_pipeline.run import PipelineRun
 
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 
@@ -12,6 +15,9 @@ sys.path.insert(0, "/tools")
 spec = importlib.util.spec_from_file_location("core", "/tools/ha-core-check.py")
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)
+case = os.environ["ONCECORE_CASE"]
+positive = case in ("", "speech")
+light_name = "Light" if case else "Test Lamp"
 core.CONFIGURATION += """
 intent:
 input_boolean:
@@ -19,7 +25,7 @@ input_boolean:
     initial: false
 template:
   - light:
-      - name: Test Lamp
+      - name: LIGHT_NAME
         unique_id: opendot_test_lamp
         state: "{{ is_state('input_boolean.lamp_power', 'on') }}"
         turn_on:
@@ -30,9 +36,9 @@ template:
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.lamp_power
-"""
-lamp = "light.test_lamp"
-command = "turn on test lamp"
+""".replace("LIGHT_NAME", light_name)
+lamp = "light.light" if case else "light.test_lamp"
+command = "turn on the light" if case else "turn on test lamp"
 
 
 def require(condition, label):
@@ -58,9 +64,40 @@ async def scenario(hass, binary, key_file, key, wrong_key):
     TestTextToSpeech.async_get_tts_audio = record
     async_expose_entity(hass, "conversation", lamp, True)
     calls = hass.data["opendot_test"]
-    expected = core.synthetic(63)[:64000]
-    hass.data["opendot_test_recognize"] = lambda audio: command if audio == expected else None
+    transcripts = []
+
+    def recognize(audio):
+        partial = Path("/exchange/audio")
+        partial.write_bytes(audio)
+        partial.rename("/exchange/request")
+        deadline = time.monotonic() + 15
+        result = Path("/exchange/result")
+        while not result.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            time.sleep(0.02)
+        text = result.read_text()
+        transcripts.append(text)
+        return text if text == command else None
+
+    if case:
+        expected = Path("/stimulus/input").read_bytes()
+        hass.data["opendot_test_recognize"] = recognize
+    else:
+        expected = core.synthetic(63)[:64000]
+        hass.data["opendot_test_recognize"] = lambda audio: command if audio == expected else None
+
+    errors = []
+    process_event = PipelineRun.process_event
+
+    def observe(run, event):
+        if str(event.type) == "error":
+            client = entry.runtime_data.client
+            errors.append((event.data["code"], client.is_connected and client.noise_psk == key))
+        return process_event(run, event)
+
     work = key_file.parent
+    (work / "case").write_text(case)
     key_file.rename(work / "api.key")
     shutil.copy(binary, work / "opendot-agent-ul9")
     from homeassistant.helpers import device_registry as dr
@@ -136,7 +173,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         require(plain.returncode == 0, "clean")
         await core.until(lambda: hass.states.is_state(uptime, "unavailable"), "offline")
         start = clock()
-        child = await asyncio.create_subprocess_exec("/fixture/check", "normal", cwd=work)
+        child = await asyncio.create_subprocess_exec("/fixture/check", "normal" if positive else "disconnect", cwd=work)
         await core.until(lambda: (work / "bound").exists(), "bound", 5)
         timing("bind", start)
         await core.until(lambda: (work / "subscribed").exists() or child.returncode is not None,
@@ -153,6 +190,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                 and light.state == "off" and not (work / "opened").exists()
                 and "Speak now." not in (work / "diag").read_text(), "quiet")
         require(timing("tap", start) < 60, "deadline")
+        if not positive:
+            PipelineRun.process_event = observe
         (work / "tap").touch()
         async with asyncio.timeout(45):
             result = await child.wait()
@@ -163,13 +202,21 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                 and calls[0].audio == expected and frames >= 63, "audio")
         print("frames", frames, flush=True)
         run, = core.pipeline_runs(hass)
-        require([name for name in core.event_names(run) if name not in core.OPTIONAL_STAGES] == core.STAGES, "stages")
-        data = {str(event.type): event.data for event in run.events}
-        answer = data["intent-end"]["intent_output"]["response"]
-        require(data["stt-end"]["stt_output"]["text"] == command and answer["response_type"] == "action_done"
-                and light.states == ["on"] and light.state == "on", "intent")
-        require(replies == [answer["speech"]["plain"]["speech"]] and replies[0], "tts")
-        require(satellite.states[:4] == ["listening", "processing", "responding", "idle"], "idle")
+        if case:
+            require(len(transcripts) == 1 and (transcripts[0] == command) == positive, "transcript")
+        if positive:
+            require([name for name in core.event_names(run) if name not in core.OPTIONAL_STAGES] == core.STAGES, "stages")
+            data = {str(event.type): event.data for event in run.events}
+            answer = data["intent-end"]["intent_output"]["response"]
+            require(data["stt-end"]["stt_output"]["text"] == command and answer["response_type"] == "action_done"
+                    and light.states == ["on"] and light.state == "on", "intent")
+            require(replies == [answer["speech"]["plain"]["speech"]] and replies[0], "tts")
+            require(satellite.states[:4] == ["listening", "processing", "responding", "idle"], "idle")
+        else:
+            stages = [name for name in core.event_names(run) if name not in ("stt-vad-start", "stt-vad-end")]
+            require(stages == ["run-start", "stt-start", "error", "run-end"], "rejection")
+            require(errors == [("stt-stream-failed", True)], "connected")
+            require(not replies and not light.states and light.state == "off", "unchanged")
         timing("actionexit", start)
         await core.until(lambda: hass.states.is_state(uptime, "unavailable")
                          and hass.states.is_state(satellite.entity_id, "unavailable"), "disconnected")
@@ -186,11 +233,12 @@ async def scenario(hass, binary, key_file, key, wrong_key):
               "unavailable" if state.state == "unavailable" else "available", flush=True)
         require(identity() == device_id and available() and plain.returncode is None
                 and state is None and len(rows) == 1 and rows[0].id == uptime_id, "restored")
-        require(len(calls) == len(replies) == len(core.pipeline_runs(hass)) == 1
-                and light.states == ["on"], "single")
+        require(len(calls) == len(core.pipeline_runs(hass)) == 1 and len(replies) == int(positive)
+                and light.states == (["on"] if positive else []), "single")
         await stop(plain)
         require(plain.returncode == 0, "clean")
     finally:
+        PipelineRun.process_event = process_event
         await stop(child)
         await stop(plain)
         (work / "api.key").unlink(missing_ok=True)
