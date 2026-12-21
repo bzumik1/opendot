@@ -56,11 +56,11 @@
     },
     "abandon": {
       "name": "Abandon trial",
-      "description": "Gives up on an open trial of a device that stays silent. The trial counts as failed; nothing is committed."
+      "description": "Gives up on an open trial, for example of a device that stays silent or cannot settle its boot record. The controller records the failure and blocks that build on all devices until a retry is allowed. Abandoning cannot undo writes or recall a confirmation that is already on its way. The device may already run the new build, or confirm it later after repairing its boot record, so check the reported version and whether it is committed."
     }
   },
   "exceptions": {
-    "abandoned": { "message": "The trial of {version} was abandoned and counts as failed." },
+    "abandoned": { "message": "The trial of {version} was abandoned. The controller recorded the failure and blocks this build on all devices until a retry is allowed. Abandoning cannot undo writes or recall a confirmation, so the device may already run {version} or confirm it later after repairing its boot record. Check the reported version and whether it is committed." },
     "already_running": { "message": "The device already runs {version}." },
     "approval_not_available": { "message": "The controller could not verify approval for {version}. Check the signed build list before retrying." },
     "attempt_open": { "message": "A trial of this device is still open." },

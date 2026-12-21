@@ -12,6 +12,35 @@ fn note(s: &DeviceStatus, text: &str) -> bool {
     s.note.as_deref().is_some_and(|n| n.contains(text))
 }
 
+fn abandoned_and_blocked(b: &Bench, request: &str) {
+    let s = b.status("one");
+    assert!(!s.trial_open && s.job.is_none(), "{s:?}");
+    assert_eq!(s.blocked, ["1.1"]);
+    let last = s.last.unwrap();
+    assert_eq!(last.request, request);
+    assert_eq!(last.version, "1.1");
+    assert_eq!(last.error, some("abandoned"));
+    assert_eq!(
+        b.service().progress(request),
+        Some(Progress::Finished(some("abandoned")))
+    );
+    assert_eq!(b.outcomes(), [Outcome::Failed]);
+}
+
+fn fault_text(b: &Bench) -> Option<String> {
+    match fs::read_to_string(b.dir.join("one/fault")) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn replies_left_to_lose(text: &str) -> u32 {
+    text.strip_prefix("lose-reply confirm ")
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{text:?}"))
+}
+
 #[test]
 fn one_new_copy_is_neither_committed_nor_failed_nor_written_again() {
     let b = Bench::new(&["one"]);
@@ -41,6 +70,89 @@ fn one_new_copy_is_neither_committed_nor_failed_nor_written_again() {
     assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 2);
     assert_eq!(b.outcomes(), [Outcome::Committed]);
     assert_eq!(b.pair("one", Slot::A), kept);
+}
+
+#[test]
+fn an_abandoned_trial_with_one_new_copy_is_still_repaired_to_the_new_build() {
+    for lost in [false, true] {
+        let mut b = Bench::new(&["one"]);
+        let kept = b.pair("one", Slot::A);
+        b.conditions("one", &[("speed", "20")]);
+        b.record_faults("one", "commit 9 4 write-fails\n");
+        if lost {
+            b.fault("one", "lose-reply confirm 1000");
+        }
+        let r = begin(&b);
+        b.wait("one", "undecided", |s| note(s, "commit_undecided"));
+        let halves = b.named("one");
+        assert!(
+            matches!(
+                halves,
+                [Some(Slot::A), Some(Slot::B)] | [Some(Slot::B), Some(Slot::A)]
+            ),
+            "{lost} {halves:?}"
+        );
+        let sent = b.pair("one", Slot::B);
+        let newest = b.record("one");
+        let seen = b.status("one").seen.unwrap();
+        assert!(seen.undecided && !seen.committed, "{lost}");
+        assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 1, "{lost}");
+        assert_eq!(b.outcomes(), [Outcome::Started], "{lost}");
+
+        assert_eq!(b.service().abandon(&id(), "one", &r), Ok(()), "{lost}");
+        assert_eq!(b.finish(&r), some("abandoned"), "{lost}");
+        abandoned_and_blocked(&b, &r);
+        let dropped = fault_text(&b);
+        if lost {
+            let left = replies_left_to_lose(dropped.as_deref().unwrap_or_default());
+            assert!((1..1000).contains(&left), "{dropped:?}");
+        } else {
+            assert_eq!(dropped, None);
+        }
+        assert_eq!(b.named("one"), halves, "{lost}");
+        assert_eq!(b.pair("one", Slot::B), sent, "{lost}");
+        assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 1, "{lost}");
+
+        b.conditions("one", &[("speed", "500")]);
+        b.wait("one", "repaired", |s| {
+            s.running.as_deref() == Some("1.1") && s.seen.is_some_and(|s| s.committed)
+        });
+        b.runs("one", "1.1");
+        assert_eq!(b.named("one"), [Some(Slot::B); 2], "{lost}");
+        assert_eq!(b.record("one").seq, newest.seq, "{lost}");
+        assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 2, "{lost}");
+        assert_eq!(
+            b.trials("one"),
+            ["boot 2 uptime 925.00 fed 895.00 committed no"],
+            "{lost}"
+        );
+        assert_eq!(
+            b.record_faults_left("one"),
+            "commit 8 4 write-fails\n",
+            "{lost}"
+        );
+        assert_eq!(b.pair("one", Slot::A), kept, "{lost}");
+        assert_eq!(b.pair("one", Slot::B), sent, "{lost}");
+        abandoned_and_blocked(&b, &r);
+
+        b.stop();
+        b.start();
+        b.wait("one", "observed again", |s| {
+            s.running.as_deref() == Some("1.1") && s.seen.is_some_and(|s| s.committed)
+        });
+        b.runs("one", "1.1");
+        abandoned_and_blocked(&b, &r);
+        assert_eq!(
+            b.service().install(&id(), "one", "1.1"),
+            Err(Denied::BuildFailed),
+            "{lost}"
+        );
+        assert_eq!(b.named("one"), [Some(Slot::B); 2], "{lost}");
+        assert_eq!(b.pair("one", Slot::A), kept, "{lost}");
+        assert_eq!(b.pair("one", Slot::B), sent, "{lost}");
+        assert_eq!(fault_text(&b), dropped, "{lost}");
+        assert_eq!(b.boots("one"), BOOTS_AT_FIRST + 2, "{lost}");
+    }
 }
 
 #[test]

@@ -24,7 +24,7 @@ For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor),
 
 - **Install** is the standard `update.install` on an `UpdateEntity`, with progress and the optional `version`. The normal update dialog works, and no new concept has to be learnt.
 - **Rollback** is a separate service, `opendot_ota.rollback`. Home Assistant has no rollback for update entities. Installing an older version would hide the intent, and a button entity could be pressed by assistants and automations that know nothing of updates.
-- **`opendot_ota.allow_retry`** (with `version`) and **`opendot_ota.abandon`** are the operator's decisions that `bootctl` requires after a failed build and for a device that stays silent in a trial.
+- **`opendot_ota.allow_retry`** (with `version`) and **`opendot_ota.abandon`** are the operator's decisions that `bootctl` requires after a failed build and for a trial that stays open. The device may stay silent, or it may be reachable with an undecided boot record. `abandon` records the failure and blocks the build until `allow_retry`. It cannot undo writes or recall a confirmation.
 - There is no auto-update and no confirm or commit action.
 
 The entity offers the registry's version whenever it differs from the running one, so it also shows an update after a rollback. `skip` in the dialog hides it.
@@ -221,7 +221,7 @@ A commit writes two copies of the record. The device can lose its power between 
 - A new request starts from the beginning: it names the present boot (`same_boot`), needs a statement that is not `record_undecided`, and transfers the whole build again.
 - If the repair fails too, the request ends with `device_undecided` and nothing is sent. The next boot tries the repair once more.
 
-A temporary read error can clear at the next observation. If the record stays undecided, review the copies and the available [recovery path](recovery-limits.md) before considering a restart. A restart cannot guarantee repair. The controller does not restart the device for this reason alone. A job waits, and the operator may `abandon` it, which counts as a failed trial even if the repair later finds the new build committed. A new request ends with `device_undecided`.
+A temporary read error can clear at the next observation. If the record stays undecided, review the copies and the available [recovery path](recovery-limits.md) before considering a restart. A restart cannot guarantee repair. The controller does not restart the device for this reason alone. A job waits, and the operator may `abandon` it, also while the device is reachable. The build then counts as failed and is blocked on all devices until `allow_retry`, even if the repair later finds the new build committed. Abandoning cannot undo writes or recall a confirmation that is already on its way, so a device that repairs its record may run the new build or confirm it afterwards. Check the reported version and whether it is committed before deciding what to do next. An intact old pair does not mean that a rollback is available, because `abandon` does not restore the offer that the install removed. A new request ends with `device_undecided`.
 
 To reproduce the cases, `record-faults` in the device's directory holds lines `STAGE TIMES OPERATION FAULT`. The stages are `boot` (U-Boot's reading), `repair`, `commit`, `settle` (`settle_trial`, which only reads), `statement`, `begin`, `clear-fit`, `write-system`, `write-fit` and `mark`; the operation counts the reads and writes of copies from the start of the stage; the faults are `cut-before`, `cut-torn`, `cut-after`, `write-fails`, `write-fails-landed`, `write-lands-corrupt`, `read-fails` and `read-corrupt`. After a cut the process ends, and starting it again is the power coming back. `TIMES` goes down only when the operation was reached, so the rest shows how often a commit was really tried.
 
@@ -279,7 +279,7 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Commit without a clear result | The job stays open, `record_undecided` while the copies do not agree; see [above](#when-the-result-of-a-commit-is-unclear) |
 | Boot record undecided when an update is requested | `device_undecided` after the preparation limit; nothing is sent and the build is not blocked |
 | Device silent before the trial | `device_silent` after the preparation limit; the build is not blocked |
-| Device silent in the trial | The job stays open without a limit. The device ends it when it returns, or the operator with `abandon`, which counts as a failure |
+| Device silent in the trial, or reachable with an undecided record | The job stays open without a limit. The device ends it when it returns and settles its record, or the operator with `abandon`, which counts as a failure and blocks the build until `allow_retry`. A confirmation already sent is not recalled, so the device may still run or confirm the new build after a repair |
 | Approved files missing, changed or swapped in the controller | `build_not_available`; the device is not contacted and the earlier build stays available for a rollback |
 | Transfer interrupted, or its answer lost | `transfer_unknown`; nothing is sent again, no trial |
 | The controller cannot verify its approval list before a transfer | `approval_not_available`. Check the signed list, registry and configured sequence. |
@@ -297,7 +297,7 @@ The attributes show `job`, `job_version`, `job_phase` (`preparing`, `trial`), `r
 | Committed build falls back later | `reverted`, and the build is blocked |
 | Controller cannot write its state | It stops; after a restart it resumes from the last durable state |
 
-**Rollback** explicitly tries the build retained in the opposite slot. Normally this is the version that ran before the last successful update. An install removes that offer before writing the target. An interrupted transfer does not restore it.
+**Rollback** explicitly tries the build retained in the opposite slot. Normally this is the version that ran before the last successful update. An install removes that offer before writing the target. An interrupted transfer does not restore it, and neither does `abandon`. An intact old pair therefore does not mean that a rollback is offered.
 
 If transfer and registration succeeded but the device refused to start the trial, the controller can finish with `trial_not_started`. It offers the newly installed version as the retained candidate. This gives the operator a way out if the running files went bad after the transfer started. The offer is not evidence that the files are intact. The device checks the retained pair against the signed list before ordering and again before restart. A damaged target cannot be tried. There is no automatic transition to a retained boot.
 
