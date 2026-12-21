@@ -124,6 +124,7 @@ struct Inner {
     journal: Journal,
     live: BTreeMap<String, Live>,
     fatal: Option<String>,
+    started: bool,
     stop: bool,
     flights: BTreeSet<String>,
 }
@@ -247,6 +248,7 @@ impl Service {
                 journal,
                 live,
                 fatal: None,
+                started: false,
                 stop: false,
                 flights: BTreeSet::new(),
             }),
@@ -316,6 +318,13 @@ impl Service {
     }
 
     pub fn start(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        {
+            let mut inner = self.lock();
+            if inner.started || inner.stop || inner.fatal.is_some() {
+                return Vec::new();
+            }
+            inner.started = true;
+        }
         self.registry
             .devices()
             .iter()
@@ -1186,7 +1195,7 @@ mod tests {
     use std::fs;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Barrier, mpsc};
 
     use bootctl::confirm::SigningKey;
     use bootctl::identity::{SystemId, hex};
@@ -1213,11 +1222,15 @@ mod tests {
 
     struct Fixture {
         dir: PathBuf,
-        service: Service,
+        service: Arc<Service>,
     }
 
     impl Fixture {
         fn new() -> Fixture {
+            Fixture::with_devices("")
+        }
+
+        fn with_devices(more: &str) -> Fixture {
             let dir =
                 env::temp_dir().join(format!("ota-flight-{}-{}", std::process::id(), request()));
             fs::create_dir(&dir).unwrap();
@@ -1232,14 +1245,17 @@ mod tests {
                 )
             };
             let text = format!(
-                "{HEADER}\n{}{}device one {key} simulation:/flights/one 1.1 1.0,1.1\n",
+                "{HEADER}\n{}{}device one {key} simulation:/flights/one 1.1 1.0,1.1\n{more}",
                 build("1.0", 1),
                 build("1.1", 3),
             );
             let registry = Registry::parse(&text).unwrap();
             let key = SigningKey::from_bytes(&[7; 32]);
             let service = Service::open(&dir, registry, key, Settings::default()).unwrap();
-            Fixture { dir, service }
+            Fixture {
+                dir,
+                service: Arc::new(service),
+            }
         }
 
         fn trial(&self) -> (&Device, Order, Job) {
@@ -1310,6 +1326,67 @@ mod tests {
             let _released = resumed.recv_timeout(Duration::from_secs(30));
         };
         (park, Held { arrived, resume })
+    }
+
+    fn two_devices() -> Fixture {
+        let key = hex(&SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes());
+        Fixture::with_devices(&format!(
+            "device two {key} simulation:/flights/two 1.1 1.0,1.1\n"
+        ))
+    }
+
+    fn joined(workers: Vec<JoinHandle<()>>) -> usize {
+        let count = workers.len();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        count
+    }
+
+    #[test]
+    fn concurrent_starts_spawn_one_worker_per_device() {
+        const CALLERS: usize = 8;
+        let f = two_devices();
+        let barrier = Barrier::new(CALLERS);
+        let started: Vec<Vec<JoinHandle<()>>> = thread::scope(|s| {
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        f.service.start()
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        f.service.stop();
+        assert_eq!(joined(started.into_iter().flatten().collect()), 2);
+    }
+
+    #[test]
+    fn a_second_start_spawns_nothing() {
+        let f = two_devices();
+        let first = f.service.start();
+        let second = f.service.start();
+        f.service.stop();
+        assert_eq!(joined(first), 2);
+        assert_eq!(joined(second), 0);
+    }
+
+    #[test]
+    fn a_never_started_service_spawns_nothing_after_a_stop() {
+        let f = two_devices();
+        f.service.stop();
+        assert_eq!(joined(f.service.start()), 0);
+    }
+
+    #[test]
+    fn nothing_is_spawned_after_a_fatal_error() {
+        let f = two_devices();
+        let mut inner = f.service.lock();
+        f.service.fail(&mut inner, "the journal failed".to_owned());
+        drop(inner);
+        assert_eq!(joined(f.service.start()), 0);
     }
 
     #[test]
