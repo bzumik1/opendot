@@ -158,7 +158,7 @@ static int monitor_agent(struct session *s, pid_t pid)
 {
 	struct pollfd fds[] = { { s->sfd, POLLIN, 0 }, { 1, 0, 0 }, { 2, 0, 0 },
 		{ ul9_kmsg_fd(&s->km), POLLIN, 0 }, { s->channel, POLLIN | POLLRDHUP, 0 } };
-	int granted = 0, speak_ready = 0, failed = 0, stage = 0, status = 0;
+	int speak_ready = 0, failed = 0, stage = 0, status = 0;
 	long long now, next, settle_until = 0;
 
 	for (;;) {
@@ -173,7 +173,7 @@ static int monitor_agent(struct session *s, pid_t pid)
 		}
 		if (fds[3].revents & (POLLERR | POLLHUP | POLLNVAL))
 			kmsg_fail(s, UL9_KMSG_IO);
-		if (kmsg_drain(s, granted ? UL9_KMSG_TRIAL : UL9_KMSG_QUIET) < 0) {
+		if (kmsg_drain(s, s->granted ? UL9_KMSG_TRIAL : UL9_KMSG_QUIET) < 0) {
 			fds[3].fd = -1;
 			failed = 1;
 		}
@@ -188,8 +188,8 @@ static int monitor_agent(struct session *s, pid_t pid)
 		if (fds[4].revents & (POLLERR | POLLNVAL))
 			failed = 1;
 		if (r == pid) {
-			if (kmsg_drain(s, granted ? UL9_KMSG_TRIAL : UL9_KMSG_QUIET) < 0 ||
-			    failed || !granted || !WIFEXITED(status) || WEXITSTATUS(status))
+			if (kmsg_drain(s, s->granted ? UL9_KMSG_TRIAL : UL9_KMSG_QUIET) < 0 ||
+			    failed || !s->granted || !WIFEXITED(status) || WEXITSTATUS(status))
 				return -1;
 			if (!speak_ready && receive_packet(s->channel, pid) != SPEAK)
 				return -1;
@@ -200,12 +200,12 @@ static int monitor_agent(struct session *s, pid_t pid)
 			failed = 1;
 		if (!failed && fds[4].fd >= 0) {
 			packet = receive_packet(s->channel, pid);
-			if (packet == REQUEST && !granted) {
+			if (packet == REQUEST && !s->granted) {
 				if (grant(s) < 0)
 					failed = 1;
 				else
-					granted = 1;
-			} else if (packet == SPEAK && granted && !speak_ready) {
+					s->granted = 1;
+			} else if (packet == SPEAK && s->granted && !speak_ready) {
 				speak_ready = 1;
 				if (channel_clear(s))
 					say("Speak now.");

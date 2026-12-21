@@ -31,6 +31,8 @@ Failures including output disconnect, stop signals and sticky kernel faults lead
 
 Success also requires clean exit, the four ordered kernel events during the granted phase, quiet checks outside it and verified restoration. Exit codes are 0 for success, 2 for usage, 10 for startup refusal, 11 for failed sessions and 12 for failed or unconfirmed restoration. Diagnostics retain the shared ul9-session prefix and omit raw records, audio and agent output.
 
+After sending the route grant, the supervisor warns on any unsuccessful return that Home Assistant may have acted. Check the target state before repeating the command. A failed session can include a completed action followed by a lost response or a failed mixer restore. A verified mixer restore says nothing about the remote action. The supervisor cannot always tell whether audio reached Home Assistant, even if no speech cue was printed. The warning is conservative and may appear after a refusal. A disconnected or blocked diagnostic output can also lose the warning. Treat a missing result as unknown and never retry automatically.
+
 Run `tools/test-ul9-assist.sh` with a private absolute TMPDIR. It uses a fake backend, shortened test deadlines and a synthetic child. CROSS_CC selects an optional static ARM64 compile. With qemu-aarch64-static available the script also runs the credential packet checks under emulation.
 
 ## Capture timing test
@@ -51,7 +53,7 @@ The production binary must refuse unverified mute evidence before opening a netw
 
 Use a trusted Linux checkout, Python 3.9 or newer, glibc with renameat2, GNU readelf, unsquashfs with -cat support and an installed ARM64 GCC with static libc. CROSS_CC selects a compiler executable and defaults to aarch64-linux-gnu-gcc. Use the same toolchain and source for reproducible supervisor bytes. Run in an offline environment with a private absolute TMPDIR. Use canonical absolute paths without symlinks and a trusted output parent owned by the caller without group or other write access. Allow room for a temporary image copy.
 
-To reproduce the reviewed stripped supervisor (SHA-256 `7bd0dfbb146fea97e5ab1cf10dcedd68d232bcab469da6f7ec34ff7951ff46b3`), set `CROSS_CC` to the absolute path of `out/build/host/bin/aarch64-linux-gcc` in the matching Buildroot tree (GCC 14.3.0). The default GNU compiler may produce a different hash.
+To reproduce the reviewed stripped supervisor (SHA-256 `c7fe58674381b4cd1cc9ae7376583b767dddf83f6442f13bffe819872faff561`), set `CROSS_CC` to the absolute path of `out/build/host/bin/aarch64-linux-gcc` in the matching Buildroot tree (GCC 14.3.0). The default GNU compiler may produce a different hash.
 
 The builder accepts only the reviewed TI button image and installed agent below. Supply both pins independently of the input file. A new image requires a separate review and an update to both the builder and tests. The exact pins exclude ring, ordinary and test builds. ELF and flag checks alone cannot prove the mode.
 

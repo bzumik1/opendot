@@ -86,6 +86,7 @@ struct session {
 	char *listen_arg, *mac_arg, *name_arg;
 	long long deadline;
 	int channel;
+	int granted;
 #endif
 	const struct backend *be;
 	struct control controls[CONTROLS];
@@ -870,6 +871,10 @@ int ul9_session_main(int argc, char **argv, const struct backend *be)
 		rc = RC_OK;
 	} else {
 		rc = run_trial(&s);
+#ifdef UL9_ASSIST
+		if (rc != RC_OK && s.granted)
+			say("Home Assistant may have acted. Check the result before repeating the command.");
+#endif
 	}
 	ul9_kmsg_close(&s.km);
 	diag_close();

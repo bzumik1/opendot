@@ -85,6 +85,7 @@ int main(int argc, char **argv)
         slurp("proof", proof, sizeof proof);
     int ready = !!strstr(diag, "Speak now.");
     bad |= rejected && (!strstr(msg, "refused by the client") || strstr(msg, "ready to speak"));
+    bad |= !!strstr(diag, "Home Assistant may have acted.") != (!refusal && rc != 0);
     int restored = !!strstr(diag, "restore=verified");
     printf("%s supervisor=%d child=%d writes=%d evidence_refusal=%d kernel=%d ready=%d restored=%d order=%d\n",
         argv[1], rc, child, fk.writes, evidence, kernel, ready, restored, !bad && !strcmp(writes, want));

@@ -286,6 +286,10 @@ static int scenario(const char *name, int expected, int attempts, int reply)
 		ft.reap_hold_ms = ACTIVE_MS + TERM_GRACE_MS + KILL_WAIT_MS + 300;
 	rc = ul9_session_main(4, args, &be);
 	slurp("diag", actual, sizeof actual);
+	const char *warning = "Home Assistant may have acted. Check the result before repeating the command.";
+	const char *notice = strstr(actual, warning);
+	if (!!notice != (reply && expected != 0) || (notice && strstr(notice + 1, warning)))
+		return 5;
 	if ((is_mode("signal") && !strstr(actual, "result=failed restore=verified writes=16 signal=15\n")) ||
 	    (is_mode("unknown") && (!strstr(actual, "cannot be reaped") ||
 	    !strstr(actual, "restore=unknown"))) ||
