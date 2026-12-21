@@ -376,7 +376,32 @@ async def unapproved(place):
     check(place.satellite.states == WHOLE, f"{label}: the satellite still comes to idle")
 
 
-async def scenario(hass, binary, key_file, key, wrong_key):
+async def spoken_answer(place, path):
+    import flite_answer
+
+    speech = await asyncio.to_thread(flite_answer.samples, path)
+    hass = place.hass
+    hass.data["opendot_test_recognize"] = lambda audio: flite_answer.QUESTION
+    hass.data["opendot_test_replies"] = {flite_answer.REPLY: speech.tobytes()}
+    await place.player.level(100)
+    runs = core.pipeline_runs(hass)
+    place.begin()
+    await place.run()
+    await place.reported(True, "Flite")
+    [run] = core.new_runs(hass, runs)
+    stages = [name for name in core.event_names(run) if name not in core.OPTIONAL_STAGES]
+    check(stages == core.STAGES, "Assist completes the speech pipeline")
+    data = {str(event.type): event.data for event in run.events}
+    check(data["stt-end"]["stt_output"]["text"] == flite_answer.QUESTION, "Assist receives the garden question")
+    answer = data["intent-end"]["intent_output"]["response"]["speech"]["plain"]["speech"]
+    check(answer == data["tts-start"]["tts_input"] == flite_answer.REPLY, "Assist sends the garden answer to TTS")
+    check(place.satellite.states == WHOLE, "The satellite completes one response cycle")
+    check(len(place.heard()) == 1, "The agent decodes one reply")
+    await place.exact(speech, "Flite")
+    check(answer not in "".join(core.Agent.log), "The agent log omits the spoken answer")
+
+
+async def scenario(hass, binary, key_file, key, wrong_key, flite=None):
     port = core.free_port()
     directory = pathlib.Path(tempfile.mkdtemp())
     agents = []
@@ -411,18 +436,21 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await core.quiet_start(hass, agent)
         await agent.command("mute off")
         place = Place(hass, agent, satellite, player)
-        await answers(place)
-        await cancelled(place)
-        await new_run(place)
-        await failing(place)
-        await announcements(place)
-        await announcement_conflicts(place)
-        await reconnection(place, entry)
-        await restarted(place, make_agent, (SPEECH, MEDIA), "agent killed in the answer")
-        await player.level(70)
-        await place.whole_answer("the answer after the restart")
-        await restarted(place, make_agent, (MEDIA,), "agent restarted without the speech source")
-        await unapproved(place)
+        if flite:
+            await spoken_answer(place, flite)
+        else:
+            await answers(place)
+            await cancelled(place)
+            await new_run(place)
+            await failing(place)
+            await announcements(place)
+            await announcement_conflicts(place)
+            await reconnection(place, entry)
+            await restarted(place, make_agent, (SPEECH, MEDIA), "agent killed in the answer")
+            await player.level(70)
+            await place.whole_answer("the answer after the restart")
+            await restarted(place, make_agent, (MEDIA,), "agent restarted without the speech source")
+            await unapproved(place)
     finally:
         for agent in agents:
             await agent.kill()
@@ -435,4 +463,19 @@ async def scenario(hass, binary, key_file, key, wrong_key):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("agent")
-    core.run(parser.parse_args().agent, scenario)
+    parser.add_argument("--flite", type=pathlib.Path)
+    args = parser.parse_args()
+    if args.flite:
+        import flite_answer
+
+        core.CONFIGURATION += f"""
+conversation:
+  intents:
+    GardenWeather:
+      - "{flite_answer.QUESTION}"
+intent_script:
+  GardenWeather:
+    speech:
+      text: "{flite_answer.REPLY}"
+"""
+    core.run(args.agent, lambda *params: scenario(*params, flite=args.flite))
