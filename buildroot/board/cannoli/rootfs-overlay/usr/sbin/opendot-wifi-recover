@@ -258,12 +258,16 @@ save_state() {
 	done > "$STATE.new" && mv "$STATE.new" "$STATE"
 }
 
+defer_if_held() {
+	held || return 1
+	log "hold: would $1"
+	return 0
+}
+
 act() {
-	if held; then
-		log "hold: would $1"
-		return 0
-	fi
+	defer_if_held "$1" && return 1
 	perform "$@"
+	return 0
 }
 
 perform() {
@@ -611,12 +615,19 @@ associated_step() {
 		fi
 		return 0
 	fi
-	if [ "$assoc" = 0 ]; then
-		act "renewing the lease after reassociation" signal_dhcp USR1
+	if held; then
+		[ "$assoc" = 0 ] && log "hold: would renew the lease after reassociation"
 		reset_dhcp
-		renew_done=1
-		lease_since=$now
 		assoc=1
+		return 0
+	fi
+	if [ "$assoc" = 0 ]; then
+		if act "renewing the lease after reassociation" signal_dhcp USR1; then
+			reset_dhcp
+			renew_done=1
+			lease_since=$now
+			assoc=1
+		fi
 		return 0
 	fi
 	assoc=1
@@ -628,15 +639,14 @@ associated_step() {
 	[ "$lease_since" -lt 0 ] && lease_since=$now
 	t=$((now - lease_since))
 	if [ "$renew_done" = 0 ] && [ "$t" -ge "$RENEW_AFTER" ]; then
-		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1
-		renew_done=1
+		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1 && renew_done=1
 	elif [ "$renew_done" = 1 ] && [ "$rebind_done" = 0 ] && [ "$t" -ge "$REBIND_AFTER" ]; then
-		act "associated without a usable lease for $t s, releasing and renewing" signal_dhcp USR2 USR1
-		rebind_done=1
-		next_dhcp=$((now + DHCP_SPACING))
+		if act "associated without a usable lease for $t s, releasing and renewing" signal_dhcp USR2 USR1; then
+			rebind_done=1
+			next_dhcp=$((now + DHCP_SPACING))
+		fi
 	elif [ "$rebind_done" = 1 ] && [ "$now" -ge "$next_dhcp" ]; then
-		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1
-		next_dhcp=$((now + DHCP_SPACING))
+		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1 && next_dhcp=$((now + DHCP_SPACING))
 	fi
 }
 
@@ -672,6 +682,15 @@ try_restart() {
 	fi
 }
 
+start_cycle() {
+	what="$1 for $t s, cycling $IFACE down and up ($((cycles + 1)) of $EPISODE_CYCLES)"
+	next_cycle=$((now + CYCLE_SPACING))
+	defer_if_held "$what" && return 0
+	cycles=$((cycles + 1))
+	save_state
+	perform "$what" cycle_link
+}
+
 disassociated_step() {
 	assoc=0
 	reset_dhcp
@@ -694,10 +713,7 @@ disassociated_step() {
 	elif [ "$1" = no-answer ]; then
 		return 0
 	elif [ "$now" -ge "$next_cycle" ] && [ "$cycles" -lt "$EPISODE_CYCLES" ]; then
-		cycles=$((cycles + 1))
-		next_cycle=$((now + CYCLE_SPACING))
-		save_state
-		act "$1 for $t s, cycling $IFACE down and up ($cycles of $EPISODE_CYCLES)" cycle_link
+		start_cycle "$1"
 	elif [ "$now" -ge "$next_reassociate" ] && [ "$1" != no-aps ]; then
 		act "$1 for $t s, reassociating" reassociate
 		next_reassociate=$((now + REASSOCIATE_SPACING))

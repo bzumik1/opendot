@@ -105,6 +105,7 @@ EOF
 	cat > "$WORK/bin/arping" << 'EOF'
 #!/bin/sh
 echo "arping $*" >> "$T/calls"
+[ -e "$T/hook_arping" ] && . "$T/hook_arping"
 [ -e "$T/gateway_answers" ]
 EOF
 	cat > "$WORK/bin/sleep" << 'EOF'
@@ -187,10 +188,16 @@ associate() {
 	printf '00:11:22:33:44:55\t2412\t-50\t[WPA2-PSK-CCMP][ESS]\t%s\n' "$SSID" > "$T/wpa/scan"
 }
 
-run_step() {
-	PATH="$1:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL="$T/ctrl" OPENDOT_PROC="$T/proc" \
+with_step_env() {
+	step_path=$1
+	shift
+	PATH="$step_path:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL="$T/ctrl" OPENDOT_PROC="$T/proc" \
 		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" OPENDOT_KILL="$WORK/bin/fakekill" \
-		OPENDOT_WIFI_CALL_SECONDS="${CALL_SECONDS:-10}" $SHELL_UNDER_TEST "$SCRIPT" step
+		OPENDOT_WIFI_CALL_SECONDS="${CALL_SECONDS:-10}" "$@"
+}
+
+run_step() {
+	with_step_env "$1" $SHELL_UNDER_TEST "$SCRIPT" step
 }
 
 at() {
@@ -200,6 +207,35 @@ at() {
 
 hook() {
 	printf '%s\n' "$2" > "$T/hook_$1"
+}
+
+hold_at_gate() {
+	hook arping "rm -f '$T/hook_arping'; touch '$T/run/recover-hold'"
+	at "$1"
+	rm "$T/run/recover-hold"
+}
+
+kill_step_at_handshake() {
+	with_step_env "$1" $SHELL_UNDER_TEST -c 'echo $$ > "$T/step.pid"; exec "$@"' sh $SHELL_UNDER_TEST "$SCRIPT" step 2> /dev/null &
+	launcher=$!
+	waited=0
+	while [ ! -e "$T/at_decision" ] && [ "$waited" -lt 100 ]; do
+		"$REAL_SLEEP" 0.1
+		waited=$((waited + 1))
+	done
+	step_pid=$(cat "$T/step.pid" 2> /dev/null)
+	case "$step_pid" in
+	"" | *[!0-9]* | "$$" | "$launcher") ;;
+	*) [ -e "$T/at_decision" ] && kill -9 "$step_pid" ;;
+	esac
+	wait "$launcher"
+	step_rc=$?
+	touch "$T/decision_ack"
+	waited=0
+	until flock -n "$T/run/recover.lock" true || [ "$waited" -ge 100 ]; do
+		"$REAL_SLEEP" 0.1
+		waited=$((waited + 1))
+	done
 }
 
 link() {
@@ -247,6 +283,18 @@ count() {
 
 logged() {
 	grep -c -- "$1" "$T/run/recover.log"
+}
+
+logged_at() {
+	grep -- "$1" "$T/run/recover.log" | grep -v 'hold: would' | head -n 1 | cut -d' ' -f1
+}
+
+state_value() {
+	sed -n "s/^$1=//p" "$T/run/recover.state"
+}
+
+first_kill() {
+	grep '^kill' "$T/calls" | head -n 1
 }
 
 markers() {
@@ -484,6 +532,280 @@ check_le "decisions logged" 5 "$(logged 'hold: would')"
 rm "$T/run/recover-hold"
 run_until 1315 1500 15
 check "restart budget kept under hold" "$(count '^wpa_supplicant ')" 1
+common_checks
+
+CASE=hold-keeps-cycle-budget
+setup
+at 600
+scans_stuck
+at 615
+touch "$T/run/recover-hold"
+run_until 630 4500 15
+check "no link cycle under hold" "$(count '^ip link set wlan0 down')" 0
+check "cycle budget kept under hold" "$(state_value cycles)" 0
+rm "$T/run/recover-hold"
+run_until 4515 5400 15
+check_le "link cycles resume after the hold" 2 "$(count '^ip link set wlan0 down')"
+check_le "link cycles stay under the cap" "$(count '^ip link set wlan0 down')" 12
+common_checks
+
+CASE=hold-over-reassociation-then-unusable-lease
+setup
+at 600
+scans_stuck
+run_until 615 645 15
+touch "$T/run/recover-hold"
+rm "$T/gateway_answers"
+at 660
+associate
+run_until 675 1560 15
+check "no DHCP signal under hold" "$(count '^kill -USR')" 0
+check "reassociation renewal logged once" "$(logged 'hold: would renew the lease after reassociation')" 1
+check "DHCP progress kept under hold" "$(state_value renew_done)$(state_value rebind_done)$(state_value next_dhcp)" 000
+rm "$T/run/recover-hold"
+run_until 1575 1800 15
+check "renew 60 s after the hold" "$(logged_at 'usable lease for 60 s, renewing')" 1635
+check "release 180 s after the hold" "$(logged_at 'releasing and renewing')" 1755
+check "renew comes first" "$(first_kill)" "kill -USR1 200"
+common_checks
+
+CASE=short-hold-over-reassociation
+setup
+at 600
+scans_stuck
+run_until 615 645 15
+rm "$T/gateway_answers"
+touch "$T/run/recover-hold"
+at 660
+associate
+run_until 675 750 15
+check "no DHCP signal under hold" "$(count '^kill -USR')" 0
+check "reassociation renewal logged once" "$(logged 'hold: would renew the lease after reassociation')" 1
+rm "$T/run/recover-hold"
+run_until 765 1100 15
+check "renew 60 s after the hold" "$(logged_at 'usable lease for 60 s, renewing')" 825
+check "release 180 s after the hold" "$(logged_at 'releasing and renewing')" 945
+check "renew comes first" "$(first_kill)" "kill -USR1 200"
+common_checks
+
+CASE=hold-over-unusable-lease
+setup
+at 600
+rm "$T/gateway_answers"
+at 615
+touch "$T/run/recover-hold"
+probes=$(grep -cE '^(arping|ip -4 addr)' "$T/calls")
+run_until 630 1515 15
+check "no address or gateway probe under hold" "$(grep -cE '^(arping|ip -4 addr)' "$T/calls")" "$probes"
+check "no DHCP signal under hold" "$(count '^kill -USR')" 0
+check "DHCP progress kept under hold" "$(state_value renew_done)$(state_value rebind_done)$(state_value next_dhcp)" 000
+rm "$T/run/recover-hold"
+run_until 1530 2700 15
+check "renew 60 s after the hold" "$(logged_at 'usable lease for 60 s, renewing')" 1590
+check "release 180 s after the hold" "$(logged_at 'releasing and renewing')" 1710
+check "renew comes first" "$(first_kill)" "kill -USR1 200"
+common_checks
+
+CASE=hold-over-reassociation-with-usable-lease
+setup
+at 600
+scans_stuck
+run_until 615 645 15
+touch "$T/run/recover-hold"
+at 660
+associate
+run_until 675 1560 15
+check "reassociation renewal logged once" "$(logged 'hold: would renew the lease after reassociation')" 1
+rm "$T/run/recover-hold"
+run_until 1575 2475 15
+check "no late renew or release" "$(count '^kill -USR')" 0
+check "no late action" "$(actions)" 0
+common_checks
+
+CASE=hold-over-natural-recovery-while-associated
+setup
+at 600
+rm "$T/gateway_answers"
+at 615
+touch "$T/run/recover-hold"
+run_until 630 885 15
+touch "$T/gateway_answers"
+run_until 900 1515 15
+check "no reassociation renewal logged" "$(logged 'hold: would renew the lease after reassociation')" 0
+rm "$T/run/recover-hold"
+run_until 1530 2430 15
+check "no late renew or release" "$(count '^kill -USR')" 0
+check "no late action" "$(actions)" 0
+common_checks
+
+CASE=hold-over-natural-recovery-from-disassociated
+setup
+at 600
+scans_stuck
+at 615
+touch "$T/run/recover-hold"
+run_until 630 1185 15
+associate
+run_until 1200 1485 15
+check "reassociation renewal logged once" "$(logged 'hold: would renew the lease after reassociation')" 1
+rm "$T/run/recover-hold"
+run_until 1500 2400 15
+check "no late renew or release" "$(count '^kill -USR')" 0
+check "no late action" "$(actions)" 0
+common_checks
+
+CASE=hold-defers-improv-renew
+setup
+at 600
+: > "$T/run/improv-renew"
+touch "$T/run/recover-hold"
+run_until 615 675 15
+check "no renew under hold" "$(count '^kill -USR1') $(markers)" "0 improv-renew"
+rm "$T/run/recover-hold"
+run_until 690 1200 15
+check "one renew once the hold ends" "$(count '^kill -USR1 200$') $(markers)" "1 "
+common_checks
+
+CASE=hold-after-a-killed-cycle
+to_first_cycle
+hook window "kill -9 \$PPID"
+at 915 2> /dev/null
+rm -f "$T/hook_window" "$T/run/act.out"
+touch "$T/run/recover-hold"
+at 930
+check "own down undone under hold" "$(link) $(ups)" "0x1003 1"
+check "nothing reassociated" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli reassociate$')" 0
+check "the killed cycle stays counted" "$(state_value cycles)" 1
+run_until 945 1500 15
+check "no further cycle under hold" "$(count '^ip link set wlan0 down')" 1
+common_checks
+
+CASE=hold-defers-improv-renew-across-reassociation
+setup
+at 600
+scans_stuck
+run_until 615 645 15
+: > "$T/run/improv-renew"
+touch "$T/run/recover-hold"
+run_until 660 705 15
+check "marker kept and no signal while disassociated" "$(count '^kill -USR') $(markers)" "0 improv-renew"
+associate
+run_until 720 1200 15
+check "marker kept and no signal while associated" "$(count '^kill -USR') $(markers)" "0 improv-renew"
+check "ordinary renewal not logged under the Improv marker" "$(logged 'hold: would renew the lease after reassociation')" 0
+rm "$T/run/recover-hold"
+run_until 1215 1800 15
+check "one renewal and the marker gone" "$(count '^kill -USR1 200$') $(markers)" "1 "
+check "no release or further signal" "$(count '^kill -USR')" 1
+common_checks
+
+CASE=hold-in-the-window-then-associated-under-hold
+to_first_cycle
+rm "$T/gateway_answers"
+touch "$T/ap_back"
+hook window "touch '$T/run/recover-hold'"
+at 915
+rm -f "$T/hook_window"
+check "link up with the route gone" "$(link) $(grep -c '^wlan0' "$T/proc/net/route")" "0x1003 0"
+check "nothing reassociated" "$(sed -n '/wlan0 up/,$p' "$T/calls" | grep -c '^wpa_cli reassociate$')" 0
+run_until 930 1500 15
+check "no DHCP signal under hold" "$(count '^kill -USR')" 0
+check "reassociation renewal logged once" "$(logged 'hold: would renew the lease after reassociation')" 1
+check "DHCP progress kept under hold" "$(state_value renew_done)$(state_value rebind_done)$(state_value next_dhcp)" 000
+rm "$T/run/recover-hold"
+run_until 1515 1560 15
+check "no signal before 60 s without the hold" "$(count '^kill -USR')" 0
+run_until 1575 1710 15
+check "renew 60 s after the first check without the hold" "$(logged_at 'usable lease for 60 s, renewing')" 1575
+check "release 180 s after the first check without the hold" "$(logged_at 'releasing and renewing')" 1695
+check "renew comes first" "$(first_kill)" "kill -USR1 200"
+common_checks
+
+CASE=hold-keeps-old-lease-timers-over-pending-improv-restore
+setup
+at 600
+rm "$T/gateway_answers"
+run_until 615 810 15
+check "renewed and released before the hold" "$(count '^kill -USR1 200$') $(count '^kill -USR2 200$') $(state_value renew_done)$(state_value rebind_done) $(state_value lease_since)" "2 1 11 615"
+: > "$T/run/improv-restore"
+touch "$T/run/recover-hold"
+run_until 825 1500 15
+check "no reload and no signal under hold" "$(count '^wpa_cli reconfigure$') $(count '^kill -USR') $(markers)" "0 3 improv-restore"
+check "old lease timers kept" "$(state_value renew_done)$(state_value rebind_done) $(state_value lease_since)" "11 615"
+rm "$T/run/recover-hold"
+run_until 1515 1530 15
+check "one reload and one more renewal" "$(count '^wpa_cli reconfigure$') $(count '^kill -USR1 200$') $(markers)" "1 3 "
+check "no release right after the renewal" "$(count '^kill -USR2')" 1
+run_until 1545 1695 15
+check "no release 165 s after the renewal" "$(count '^kill -USR2')" 1
+run_until 1710 1725 15
+check "release 180 s after the renewal" "$(grep 'releasing and renewing' "$T/run/recover.log" | grep -v 'hold: would' | tail -n 1 | cut -d' ' -f1)" 1710
+common_checks 1
+
+CASE=hold-at-the-gate-before-renew
+setup
+at 600
+rm "$T/gateway_answers"
+run_until 615 660 15
+hold_at_gate 675
+check "no DHCP signal" "$(count '^kill -USR')" 0
+check "decision logged" "$(logged 'hold: would associated without a usable lease for 60 s, renewing')" 1
+check "renew progress kept" "$(state_value renew_done)" 0
+run_until 690 900 15
+check "renew comes first" "$(first_kill)" "kill -USR1 200"
+check "one release follows" "$(count '^kill -USR2 200$')" 1
+common_checks
+
+CASE=hold-at-the-gate-before-release
+setup
+at 600
+rm "$T/gateway_answers"
+run_until 615 780 15
+hold_at_gate 795
+check "no release" "$(count '^kill -USR2')" 0
+check "release progress kept" "$(state_value rebind_done)" 0
+run_until 810 900 15
+check "release and renew once the hold is gone" "$(count '^kill -USR2 200$') $(count '^kill -USR1 200$')" "1 2"
+common_checks
+
+CASE=hold-at-the-gate-before-a-spaced-renew
+setup
+at 600
+rm "$T/gateway_answers"
+run_until 615 2580 15
+renews=$(count '^kill -USR1')
+hold_at_gate 2595
+check "no signal at the gate" "$(count '^kill -USR1')" "$renews"
+at 2610
+check "spaced renew once the hold is gone" "$(count '^kill -USR1')" "$((renews + 1))"
+common_checks
+
+CASE=hold-at-a-due-link-cycle
+to_first_cycle
+mkdir -p "$T/tracebin"
+cat > "$T/tracebin/cut" << EOS
+#!/bin/sh
+if [ -e "\$T/hook_hold_log" ] && tail -n 1 "\$T/kmsg" | grep -q 'hold: would.*cycling'; then
+	mv "\$T/hook_hold_log" "\$T/hook_hold_log.fired"
+	. "\$T/hook_hold_log.fired"
+fi
+exec $(command -v cut) "\$@"
+EOS
+chmod +x "$T/tracebin/cut"
+touch "$T/run/recover-hold"
+hook hold_log "cp '$T/run/recover.state' '$T/state_at_hold_log'; : > '$T/at_decision'; waited=0; while [ ! -e '$T/decision_ack' ] && [ \$waited -lt 100 ]; do '$REAL_SLEEP' 0.1; waited=\$((waited + 1)); done"
+echo "915.42 9999.00" > "$T/proc/uptime"
+kill_step_at_handshake "$T/tracebin:$WORK/bin"
+rm -f "$T/run/act.out"
+check "hold decision reached" "$([ -e "$T/at_decision" ] && echo yes)" yes
+check "step ended by SIGKILL" "$step_rc" 137
+check "no cycle saved before the decision" "$(sed -n 's/^cycles=//p' "$T/state_at_hold_log")" 0
+check "interrupted step left the saved state alone" "$(cksum < "$T/run/recover.state")" "$(cksum < "$T/state_at_hold_log")"
+check "no link change" "$(count '^ip link set')" 0
+rm "$T/run/recover-hold"
+at 930
+check "first cycle counted once" "$(state_value cycles) $(count '^ip link set wlan0 down')" "1 1"
+check "first cycle numbered 1" "$(logged 'cycling wlan0 down and up (1 of 12)')" 1
 common_checks
 
 CASE=daemon-missing
