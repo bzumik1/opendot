@@ -1,9 +1,58 @@
 #!/bin/sh
 set -eu
 dir=$(dirname "$0")
-file=$(mktemp)
-trap 'rm -f "$file"' EXIT
-sh "$dir/check.sh" "$1"
+mode=
+if [ "${1-}" = --split ]; then
+    mode=--split
+    shift
+fi
+count=$#
+for report; do
+    case $report in -*) exit 2 ;; esac
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+check_set() { sh "$dir/check.sh" ${mode:+"$mode"} "$@" >/dev/null 2>&1; }
+accepts() {
+    altered=$1
+    slot=0
+    set --
+    while [ "$slot" -lt "$count" ]; do
+        slot=$((slot + 1))
+        if [ "$slot" -eq "$altered" ]; then
+            set -- "$@" "$tmp/work"
+        else
+            set -- "$@" "$tmp/orig.$slot"
+        fi
+    done
+    check_set "$@"
+}
+rejects() {
+    if check_set "$@"; then
+        echo "accepted malformed report set" >&2
+        exit 1
+    fi
+}
+sh "$dir/check.sh" ${mode:+"$mode"} "$@"
+index=0
+for report; do
+    index=$((index + 1))
+    cp "$report" "$tmp/orig.$index"
+done
+if ! accepts 0; then
+    echo "intact copied reports rejected" >&2
+    exit 1
+fi
+index=0
+while [ "$index" -lt "$count" ]; do
+    index=$((index + 1))
+    cp "$tmp/orig.$index" "$tmp/work"
+    if ! accepts "$index"; then
+        echo "intact work copy of report $index rejected" >&2
+        exit 1
+    fi
+done
+rejected=0
 for change in \
     '/^ALOOP-CLOSED .*missing_mute_evidence_never_opens_alsa$/d' \
     '/^test result:/d' \
@@ -23,10 +72,75 @@ for change in \
     '/^reboot: Power down$/d' \
     's/ALOOP-PASS/ALOOP-FAIL/'
 do
-    sed "$change" "$1" >"$file"
-    if sh "$dir/check.sh" "$file" >/dev/null; then
-        echo "accepted altered report: $change" >&2
+    effective=0
+    index=0
+    while [ "$index" -lt "$count" ]; do
+        index=$((index + 1))
+        sed "$change" "$tmp/orig.$index" >"$tmp/work"
+        if cmp -s "$tmp/orig.$index" "$tmp/work"; then
+            continue
+        fi
+        effective=$((effective + 1))
+        if accepts "$index"; then
+            echo "accepted altered report $index: $change" >&2
+            exit 1
+        fi
+    done
+    if [ "$effective" -eq 0 ]; then
+        echo "mutation changed no report: $change" >&2
         exit 1
     fi
+    rejected=$((rejected + effective))
 done
-echo "Rejected seventeen altered ALSA reports"
+structural=0
+for kind in inject drop; do
+    index=0
+    while [ "$index" -lt "$count" ]; do
+        index=$((index + 1))
+        report=$tmp/orig.$index
+        case $kind in
+            inject)
+                awk '/^ALOOP-PASS$/ { print "ALOOP-FAIL" } { print }' "$report" >"$tmp/work"
+                delta=1
+                ;;
+            drop)
+                awk 'NR == FNR { if (/^test result:/) result = FNR; if (/^ALOOP-CLOSED/) closed = FNR; next } FNR != result && FNR != closed' "$report" "$report" >"$tmp/work"
+                delta=-2
+                ;;
+        esac
+        if [ "$(wc -l <"$tmp/work")" -ne "$(($(wc -l <"$report") + delta))" ]; then
+            echo "structural mutation $kind changed report $index unexpectedly" >&2
+            exit 1
+        fi
+        if accepts "$index"; then
+            echo "accepted $kind-altered report $index" >&2
+            exit 1
+        fi
+        structural=$((structural + 1))
+    done
+done
+if [ -n "$mode" ]; then
+    expected=29
+    rejects "$tmp/orig.2" "$tmp/orig.1" "$tmp/orig.3"
+    rejects "$tmp/orig.1" "$tmp/orig.3" "$tmp/orig.2"
+    rejects "$tmp/orig.3" "$tmp/orig.2" "$tmp/orig.1"
+    rejects "$tmp/orig.2" "$tmp/orig.3" "$tmp/orig.1"
+    rejects "$tmp/orig.3" "$tmp/orig.1" "$tmp/orig.2"
+    rejects "$tmp/orig.1" "$tmp/orig.2"
+    rejects "$tmp/orig.1" "$tmp/orig.3"
+    rejects "$tmp/orig.2" "$tmp/orig.3"
+    rejects "$tmp/orig.1" "$tmp/orig.2" "$tmp/orig.3" "$tmp/orig.3"
+else
+    expected=17
+    rejects
+    rejects "$tmp/orig.1" "$tmp/orig.1"
+fi
+if [ "$rejected" -ne "$expected" ]; then
+    echo "rejected $rejected altered reports, expected $expected" >&2
+    exit 1
+fi
+if [ -n "$mode" ]; then
+    echo "Rejected $rejected altered and $structural structurally altered ALSA split reports"
+else
+    echo "Rejected seventeen altered ALSA reports"
+fi
