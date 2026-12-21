@@ -39,7 +39,7 @@ build VERSION FIT_BYTES FIT_SHA256 SYSTEM_BYTES SYSTEM_SHA256
 device ID PUBLIC_KEY simulation:/SOCKET OFFER VERSION[,VERSION...]
 ```
 
-The socket has mode 0600. A request is one line and the answer one line of JSON: `status`, `result R`, `install R DEVICE VERSION`, `rollback R DEVICE`, `abandon R DEVICE JOB`, `allow-retry R DEVICE VERSION`. `R` is a request id of 32 lowercase hexadecimal digits. Repeating a request with the same id never starts it twice; the integration resends with the same id when an answer is lost.
+The socket has mode 0600. A request is one line and the answer one line of JSON: `status`, `result R`, `install R DEVICE VERSION`, `rollback R DEVICE`, `abandon R DEVICE JOB`, `allow-retry R DEVICE VERSION`. `R` is a request id of 32 lowercase hexadecimal digits. Repeating a request with the same id never starts it twice while its job is open or among the last 64 results of that device. These results include failed jobs and completed `abandon` and `allow-retry` requests. The integration resends with the same id when an answer is lost. Once 64 later results of the device exist the id is forgotten and a repeat starts a new job, so an old `rollback` must not be replayed because it would aim at the build retained at that moment and not at its original target.
 
 ## Transfer of a build
 
