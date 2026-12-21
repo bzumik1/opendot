@@ -14,6 +14,9 @@ HEADER = "input=/dev/input/event0 polarity=unverified source=events-once state=k
 FOOTER = "opens=1 failures=0"
 START = "bench-supervise: child 4242 of supervisor 4240, lifetime {} s, then TERM, KILL after 5 s"
 END = "bench-supervise: child 4242 reaped: exit status: 0"
+BASELINE = "[ 1.0] watchdog enabled private\n"
+READY = BASELINE + "[ 2.0] ready private\n"
+DEADLINES = {"quiet": 20, "presses": 50}
 
 
 def sample(n, raw, status=None, readings="[Unknown]", name="gpio-keys"):
@@ -446,6 +449,175 @@ class Command(unittest.TestCase):
                 self.assertNotIn("private", out)
         after = self.path("after", baseline + "[ 5.0] unrelated notice\n")
         self.assertEqual(self.run_main(args + [after])[0], 0)
+
+    def cases(self):
+        return [("quiet", quiet(0)), ("quiet", quiet(1)), ("presses", presses(0)), ("presses", presses(1))]
+
+    def supervised(self, mode, lines, stderr=None, before=BASELINE, after=READY, exit_code=0):
+        if stderr is None:
+            stderr = START.format(DEADLINES[mode]) + "\n" + END + "\n"
+        return self.run_main([mode, self.path("log", text(lines)), "--exit-code", str(exit_code),
+                              "--stderr", self.path("err", stderr),
+                              "--kernel", self.path("before", before), self.path("after", after)])
+
+    def assert_rejected(self, result, needle):
+        code, out = result
+        self.assertEqual(code, 1)
+        self.assertIn(needle, out)
+        self.assertNotIn("PASS", out)
+        self.assertNotIn("private", out)
+
+    def test_supervised_runs_accept_valid_snapshots(self):
+        for index, (mode, lines) in enumerate(self.cases()):
+            with self.subTest(case=index):
+                code, out = self.supervised(mode, lines)
+                self.assertEqual(code, 0)
+                self.assertTrue(out.startswith(f"PASS: {mode}:"))
+                self.assertNotIn("unchecked", out)
+                self.assertNotIn("private", out)
+
+    def test_supervised_runs_require_both_kernel_snapshots(self):
+        before = self.path("before", BASELINE)
+        after = self.path("after", READY)
+        missing = os.path.join(self.dir.name, "none")
+        for index, (mode, lines) in enumerate(self.cases()):
+            log = self.path("log", text(lines))
+            err = self.path("err", START.format(DEADLINES[mode]) + "\n" + END + "\n")
+            args = [mode, log, "--exit-code", "0", "--stderr", err]
+            with self.subTest(case=index, kernel="absent"):
+                self.assert_rejected(self.run_main(args), "needs --kernel BEFORE AFTER")
+            for pair in ([missing, after], [before, missing], [missing, missing]):
+                with self.subTest(case=index, kernel=len(pair), missing=pair.count(missing)):
+                    self.assert_rejected(self.run_main(args + ["--kernel"] + pair), "cannot read")
+            with self.subTest(case=index, kernel="one path"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                    self.run_main(args + ["--kernel", before])
+                self.assertEqual(raised.exception.code, 2)
+
+    def test_supervised_presses_reject_an_invalid_baseline(self):
+        incomplete = "missing, incomplete or rotated kernel log baseline"
+        fault = "kernel baseline already contains"
+        for before, needle in (
+            ("", incomplete),
+            ("\n", incomplete),
+            (" \n", incomplete),
+            ("[ 1.0] watchdog enabled private", incomplete),
+            ("[ 2.0] failed to clear irq -110 private\n", fault),
+            ("[ 2.0] failed to get GPIO state private\n", fault),
+        ):
+            for start in (0, 1):
+                with self.subTest(before=before, start=start):
+                    result = self.supervised("presses", presses(start), before=before, after=before + "[ 3.0] ready private\n")
+                    self.assert_rejected(result, needle)
+
+    def test_supervised_presses_reject_truncated_or_rotated_snapshots(self):
+        for after in (
+            "",
+            BASELINE[:-1],
+            BASELINE[:10],
+            "[ 9.0] rotated private\n",
+            "[ 9.0] rotated private\n" + BASELINE,
+            BASELINE + "[ 2.0] incomplete private",
+        ):
+            for start in (0, 1):
+                with self.subTest(after=after, start=start):
+                    result = self.supervised("presses", presses(start), after=after)
+                    self.assert_rejected(result, "missing, incomplete or rotated kernel log baseline")
+
+    def test_supervised_presses_reject_one_file_for_both_snapshots(self):
+        before = self.path("before", BASELINE)
+        hard = os.path.join(self.dir.name, "hard")
+        soft = os.path.join(self.dir.name, "soft")
+        os.link(before, hard)
+        os.symlink(before, soft)
+        err = self.path("err", START.format(50) + "\n" + END + "\n")
+        for start in (0, 1):
+            log = self.path("log", text(presses(start)))
+            for other in (before, hard, soft):
+                with self.subTest(start=start, other=os.path.basename(other)):
+                    result = self.run_main(["presses", log, "--exit-code", "0", "--stderr", err, "--kernel", before, other])
+                    self.assert_rejected(result, "separate files")
+
+    def test_supervised_presses_reject_new_kernel_warnings(self):
+        for message in (
+            "gpio-keys keys0: failed to get gpio state: -110",
+            "failed to clear irq -110",
+            "i2c i2c-1: timeout waiting for bus ready",
+            "CPLD status read failed",
+            "WARNING: CPU: 0 PID: 1 at drivers/gpio/gpiolib.c:1234",
+            "BUG: scheduling while atomic",
+        ):
+            for start in (0, 1):
+                with self.subTest(message=message, start=start):
+                    result = self.supervised("presses", presses(start), after=BASELINE + "[ 5.0] " + message + " private\n")
+                    self.assert_rejected(result, "new kernel message")
+        after = BASELINE + "[ 4.0] ready private\n[ 5.0] i2c timeout private\n"
+        self.assert_rejected(self.supervised("presses", presses(), after=after), "delta line 2")
+        after = BASELINE + "[ 5.0] unrelated notice private\n"
+        self.assertEqual(self.supervised("presses", presses(), after=after)[0], 0)
+
+    def test_supervised_runs_reject_a_mismatched_supervisor(self):
+        good = START.format(50) + "\n" + END + "\n"
+        for seconds in (0, 20, 49, 51, 300):
+            with self.subTest(seconds=seconds):
+                result = self.supervised("presses", presses(), stderr=START.format(seconds) + "\n" + END + "\n")
+                self.assert_rejected(result, "lifetime")
+        self.assert_rejected(self.supervised("quiet", quiet(), stderr=START.format(50) + "\n" + END + "\n"), "lifetime")
+        for stderr, needle in (
+            (START.format(50) + "\n" + END.replace("4242", "4243") + "\n", "another child"),
+            (START.format(50) + "\n" + END.replace("status: 0", "status: 4") + "\n", "supervisor end line"),
+            (START.format(50) + "\n" + END.replace("4242 reaped", "4242 killed") + "\n", "supervisor end line"),
+            (START.format(50) + "\n", "exactly two lines"),
+            (START.format(50) + "\n" + END, "exactly two lines"),
+            (good + "micprobe: boom\n", "exactly two lines"),
+            ("micprobe: boom\n" + good, "exactly two lines"),
+            ("", "exactly two lines"),
+        ):
+            for start in (0, 1):
+                with self.subTest(stderr=stderr, start=start):
+                    self.assert_rejected(self.supervised("presses", presses(start), stderr=stderr), needle)
+        for code in (1, 4, 124, 125, 143):
+            with self.subTest(code=code):
+                self.assert_rejected(self.supervised("presses", presses(), exit_code=code), f"exit status {code}")
+
+    def test_supervised_presses_keep_the_probe_limits(self):
+        footer = presses()
+        footer[-1] = "opens=2 failures=0"
+        for lines, needle in (
+            (presses(count=299), "299 samples"),
+            (presses(count=301), "301 samples"),
+            (quiet(), "50 samples"),
+            (make(300), "0 edges"),
+            (make(300, 0, {10: [1]}), "1 edges"),
+            (make(300, 0, {10: [1], 20: [0], 30: [1]}), "3 edges"),
+            (presses(0, 4, 20), "stable samples must come first"),
+            (presses(0, 10, 298), "samples after the second edge"),
+            (footer, "is missing"),
+        ):
+            with self.subTest(needle=needle):
+                self.assert_rejected(self.supervised("presses", lines), needle)
+
+    def test_probe_only_runs_keep_their_warnings(self):
+        before = self.path("before", BASELINE)
+        after = self.path("after", READY)
+        rotated = self.path("rotated", "[ 9.0] rotated private\n")
+        for index, (mode, lines) in enumerate(self.cases()):
+            log = self.path("log", text(lines))
+            with self.subTest(case=index):
+                code, out = self.run_main([mode, log, "--exit-code", "0"])
+                self.assertEqual(code, 0)
+                self.assertEqual(out.splitlines()[1:], [
+                    "probe output only, supervisor unchecked",
+                    "kernel log unchecked",
+                    "raw levels only: this says nothing about which level is muted",
+                ])
+                code, out = self.run_main([mode, log, "--exit-code", "0", "--kernel", before, after])
+                self.assertEqual(code, 0)
+                self.assertEqual(out.splitlines()[1:], [
+                    "probe output only, supervisor unchecked",
+                    "raw levels only: this says nothing about which level is muted",
+                ])
+                self.assert_rejected(self.run_main([mode, log, "--exit-code", "0", "--kernel", before, rotated]), "rotated")
 
     def test_output_is_capped(self):
         lines = [HEADER] + [f"junk {n}" for n in range(100)] + [FOOTER]

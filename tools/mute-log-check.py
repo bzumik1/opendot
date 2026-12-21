@@ -216,8 +216,8 @@ def main(argv):
     errors = []
     if args.kernel:
         check_kernel(args.kernel, errors)
-    elif args.mode == "quiet" and args.stderr is not None:
-        errors.append("supervised quiet needs --kernel BEFORE AFTER")
+    elif args.stderr is not None:
+        errors.append("a supervised run needs --kernel BEFORE AFTER")
     text = read_text(args.log, errors, "the log")
     stderr = read_text(args.stderr, errors, "the stderr file") if args.stderr is not None else None
     summary = None
