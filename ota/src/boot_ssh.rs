@@ -1,6 +1,8 @@
 use bootctl::confirm::{DeviceKey, SigningKey};
 use bootctl::identity::{BootId, hex};
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown};
@@ -11,6 +13,34 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+const LAB_CONTROL: &str = "/usr/bin/opendot-lab-control --stdio";
+const DEVICE_CONTROL: &str = "/usr/bin/opendot-ota-control --stdio";
+
+const LAST_WORDS: Duration = Duration::from_secs(1);
+const MAX_SAID: u64 = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallFailure {
+    NotStarted(Option<String>),
+    Unknown,
+}
+
+impl fmt::Display for InstallFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstallFailure::NotStarted(Some(why)) => {
+                write!(f, "the installer refused before any data: {why}")
+            }
+            InstallFailure::NotStarted(None) => {
+                f.write_str("the installer did not answer before any data")
+            }
+            InstallFailure::Unknown => f.write_str("the outcome of the install is unknown"),
+        }
+    }
+}
+
+impl std::error::Error for InstallFailure {}
 
 #[derive(Debug)]
 pub struct Endpoint {
@@ -229,6 +259,19 @@ impl Endpoint {
             && fs::read(control.dir.join("identity"))? != fs::read(self.dir.join("identity"))?)
     }
 
+    pub(crate) fn is_at(&self, host: Ipv4Addr, port: u16) -> bool {
+        self.host == host && self.port == port
+    }
+
+    pub(crate) fn paired(&self, control: &Self) -> io::Result<bool> {
+        Ok(control.host == self.host
+            && control.port == self.port
+            && control.user == self.user
+            && control.known == self.known
+            && control.dir != self.dir
+            && fs::read(control.dir.join("identity"))? != fs::read(self.dir.join("identity"))?)
+    }
+
     pub(crate) fn control(&self, request: &[u8], timeout: Duration) -> io::Result<String> {
         let line = request.strip_suffix(b"\n").ok_or_else(invalid)?;
         let verb = line.split(|b| *b == b' ').next().ok_or_else(invalid)?;
@@ -244,6 +287,37 @@ impl Endpoint {
         control_reply(verb, &self.control_exchange(request, timeout)?)
     }
 
+    pub(crate) fn device_control(&self, request: &[u8], timeout: Duration) -> io::Result<String> {
+        let verb = device_verb(request)?;
+        let answer = self.exchange_with(DEVICE_CONTROL, request, timeout)?;
+        control_reply(verb, &plain_ok(answer))
+    }
+
+    pub(crate) fn device_approve(
+        &self,
+        list: &[u8],
+        sequence: u64,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        if list.is_empty() || list.len() > bootctl::approved::MAX_LIST_BYTES {
+            return Err(invalid());
+        }
+        let request = [format!("approve {}\n", list.len()).as_bytes(), list].concat();
+        let answer = self.exchange_with(DEVICE_CONTROL, &request, timeout)?;
+        let reply = control_reply(b"approve", &plain_ok(answer))?;
+        if reply.starts_with("ok") && reply != format!("ok {sequence}") {
+            return Err(invalid());
+        }
+        Ok(reply)
+    }
+
+    pub(crate) fn device_reach(&self, boot_id: &BootId, timeout: Duration) -> io::Result<()> {
+        let id = hex(boot_id);
+        let request = format!("reach {id}\n");
+        let answer = self.exchange_with(DEVICE_CONTROL, request.as_bytes(), timeout)?;
+        reach_reply(&id, &answer)
+    }
+
     pub(crate) fn reach(&self, boot_id: &BootId, timeout: Duration) -> io::Result<()> {
         let id = hex(boot_id);
         let request = format!("reach {id}\n");
@@ -254,34 +328,66 @@ impl Endpoint {
         if !self.is_loopback() {
             return Err(invalid());
         }
-        let deadline = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
-        self.session(
-            "/usr/bin/opendot-lab-control --stdio",
-            deadline,
-            |mut stream| {
-                stream.write_all(request)?;
-                stream.finish()?;
-                let mut answer = Vec::new();
-                stream
-                    .take(crate::link::MAX_LINE + 1)
-                    .read_to_end(&mut answer)?;
-                Ok(answer)
-            },
-        )
+        self.exchange_with(LAB_CONTROL, request, timeout)
     }
 
-    pub fn install(&self, prepared: crate::install_stream::Prepared) -> io::Result<u32> {
-        self.session(
+    fn exchange_with(
+        &self,
+        command: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
+        self.session(command, deadline, |mut stream| {
+            stream.write_all(request)?;
+            stream.finish()?;
+            let mut answer = Vec::new();
+            stream
+                .take(crate::link::MAX_LINE + 1)
+                .read_to_end(&mut answer)?;
+            Ok(answer)
+        })
+    }
+
+    pub fn install(
+        &self,
+        prepared: crate::install_stream::Prepared,
+    ) -> Result<u32, InstallFailure> {
+        let started = Cell::new(false);
+        let mut said = Vec::new();
+        self.session_heard(
             "/usr/bin/opendot-ubi-install --receive",
             Instant::now() + Duration::from_secs(600),
-            |stream| prepared.send(stream, stream, || stream.finish()),
+            Some(&mut said),
+            |stream| {
+                let ready = prepared.start(stream, stream)?;
+                started.set(true);
+                ready.send(stream, stream, || stream.finish())
+            },
         )
+        .map_err(|_| {
+            if started.get() {
+                InstallFailure::Unknown
+            } else {
+                InstallFailure::NotStarted(installer_reason(&said))
+            }
+        })
     }
 
     fn session<T>(
         &self,
         command: &str,
         deadline: Instant,
+        exchange: impl FnOnce(&Channel) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.session_heard(command, deadline, None, exchange)
+    }
+
+    fn session_heard<T>(
+        &self,
+        command: &str,
+        deadline: Instant,
+        heard: Option<&mut Vec<u8>>,
         exchange: impl FnOnce(&Channel) -> io::Result<T>,
     ) -> io::Result<T> {
         if self.host_pin()? != self.known {
@@ -320,7 +426,11 @@ impl Endpoint {
             .arg(command)
             .stdin(OwnedFd::from(peer.try_clone()?))
             .stdout(OwnedFd::from(peer))
-            .stderr(Stdio::null())
+            .stderr(if heard.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()?;
         let channel = Channel { stream, deadline };
         let result = (|| {
@@ -338,11 +448,30 @@ impl Endpoint {
             }
         })();
         if result.is_err() {
+            if heard.is_some() {
+                let end = Instant::now() + LAST_WORDS;
+                while Instant::now() < end && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
+            if let (Some(heard), Some(errors)) = (heard, child.stderr.take()) {
+                let _ = errors.take(MAX_SAID).read_to_end(heard);
+            }
         }
         result
     }
+}
+
+fn installer_reason(said: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(said);
+    let why = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("opendot-ubi-install: "))?;
+    let why = crate::link::plain(&why.trim().replace(' ', "-"));
+    (!why.is_empty()).then_some(why)
 }
 
 fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
@@ -364,12 +493,38 @@ fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
             b"retained" => body
                 .parse::<u32>()
                 .is_ok_and(|seq| seq != 0 && seq != u32::MAX && seq.to_string() == body),
+            b"approve" => body
+                .parse::<u64>()
+                .is_ok_and(|seq| seq != 0 && seq.to_string() == body),
             b"try" | b"try-retained" | b"confirm" | b"reboot" => body.is_empty(),
             _ => false,
         },
         _ => false,
     };
     valid.then(|| text.to_owned()).ok_or_else(invalid)
+}
+
+fn device_verb(request: &[u8]) -> io::Result<&[u8]> {
+    let line = request.strip_suffix(b"\n").ok_or_else(invalid)?;
+    let verb = line.split(|b| *b == b' ').next().ok_or_else(invalid)?;
+    if request.len() > crate::link::MAX_LINE as usize
+        || !line.iter().all(|b| matches!(b, b' '..=b'~'))
+        || !matches!(
+            verb,
+            b"statement" | b"try" | b"try-retained" | b"confirm" | b"reboot" | b"retained"
+        )
+    {
+        return Err(invalid());
+    }
+    Ok(verb)
+}
+
+fn plain_ok(answer: Vec<u8>) -> Vec<u8> {
+    if answer == b"ok\n" {
+        b"ok \n".to_vec()
+    } else {
+        answer
+    }
 }
 
 fn reach_reply(id: &str, answer: &[u8]) -> io::Result<()> {
@@ -382,8 +537,141 @@ fn reach_reply(id: &str, answer: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{control_reply, reach_reply};
+    use super::*;
     use bootctl::confirm::SIGNED_STATEMENT_BYTES;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    const PIN: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn only_the_installers_last_line_becomes_a_reason() {
+        assert_eq!(
+            installer_reason(
+                b"Warning: added\nopendot-ubi-install: installs are refused in this boot\n"
+            )
+            .as_deref(),
+            Some("installs-are-refused-in-this-boot")
+        );
+        for quiet in [
+            &b""[..],
+            b"ssh: connect to host 192.0.2.7 port 22: Connection refused\n",
+            b"opendot-ubi-install: \n",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(installer_reason(quiet), None);
+        }
+        let long = [&b"opendot-ubi-install: "[..], &[b'a'; 4000]].concat();
+        assert_eq!(installer_reason(&long).unwrap().len(), 96);
+    }
+
+    fn endpoint(name: &str) -> Endpoint {
+        let dir = std::env::temp_dir().join(format!("boot-ssh-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        for (file, text) in [
+            ("identity", "key".to_owned()),
+            ("known_hosts", format!("opendot ssh-ed25519 {PIN}\n")),
+        ] {
+            fs::write(dir.join(file), text).unwrap();
+            fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        Endpoint::address(dir, "root", "192.0.2.7", 22).unwrap()
+    }
+
+    #[test]
+    fn a_device_route_may_leave_loopback_and_the_lab_route_may_not() {
+        let remote = endpoint("route");
+        assert!(!remote.is_loopback());
+        let request = format!("reach {}\n", "ab".repeat(16));
+        assert!(
+            remote
+                .control_exchange(request.as_bytes(), Duration::from_secs(1))
+                .is_err()
+        );
+        fs::remove_dir_all(&remote.dir).unwrap();
+    }
+
+    #[test]
+    fn device_control_refuses_malformed_requests_before_any_connection() {
+        let remote = endpoint("verbs");
+        let long = format!("statement {}\n", "a".repeat(1024));
+        for bad in [
+            "statement\n".replace('\n', ""),
+            "approve 5\nabcde\n".to_owned(),
+            "reach ab\n".to_owned(),
+            "install a b c\n".to_owned(),
+            "statement a\nstatement b\n".to_owned(),
+            "statement a\r\n".to_owned(),
+            "statement \u{e9}\n".to_owned(),
+            long,
+        ] {
+            assert!(
+                remote
+                    .device_control(bad.as_bytes(), Duration::from_secs(1))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        fs::remove_dir_all(&remote.dir).unwrap();
+    }
+
+    #[test]
+    fn device_approve_refuses_an_empty_or_oversized_list() {
+        let remote = endpoint("approve");
+        let limit = bootctl::approved::MAX_LIST_BYTES;
+        for list in [Vec::new(), vec![b'a'; limit + 1]] {
+            assert!(
+                remote
+                    .device_approve(&list, 1, Duration::from_secs(1))
+                    .is_err()
+            );
+        }
+        fs::remove_dir_all(&remote.dir).unwrap();
+    }
+
+    #[test]
+    fn approve_replies_carry_a_canonical_positive_sequence() {
+        let reply = |body: &str| format!("ok {body}\n").into_bytes();
+        for seq in ["1", "18446744073709551615"] {
+            assert_eq!(
+                control_reply(b"approve", &reply(seq)).unwrap(),
+                format!("ok {seq}")
+            );
+        }
+        for seq in ["0", "01", "+1", "-1", "1 ", "", "18446744073709551616"] {
+            assert!(control_reply(b"approve", &reply(seq)).is_err(), "{seq:?}");
+        }
+        assert!(control_reply(b"approve", b"refused busy\n").is_ok());
+        assert!(control_reply(b"approve", b"uncertain x\n").is_ok());
+        assert_eq!(plain_ok(b"ok\n".to_vec()), b"ok \n");
+        assert_eq!(plain_ok(b"ok 1\n".to_vec()), b"ok 1\n");
+    }
+
+    #[test]
+    fn a_pair_needs_one_address_user_and_pin_but_two_identities() {
+        let (a, b) = (endpoint("pair-a"), endpoint("pair-b"));
+        assert!(!a.paired(&b).unwrap());
+        fs::write(b.dir.join("identity"), "other").unwrap();
+        assert!(a.paired(&b).unwrap());
+        assert!(!a.paired(&a).unwrap());
+        let moved = Endpoint::address(b.dir.clone(), "root", "192.0.2.7", 2222).unwrap();
+        assert!(!a.paired(&moved).unwrap());
+        let host = Endpoint::address(b.dir.clone(), "root", "192.0.2.8", 22).unwrap();
+        assert!(!a.paired(&host).unwrap());
+        let user = Endpoint::address(b.dir.clone(), "other", "192.0.2.7", 22).unwrap();
+        assert!(!a.paired(&user).unwrap());
+        fs::write(
+            b.dir.join("known_hosts"),
+            format!("opendot ssh-ed25519 {}\n", PIN.replace("AAAAI", "AAAAJ")),
+        )
+        .unwrap();
+        let repinned = Endpoint::address(b.dir.clone(), "root", "192.0.2.7", 22).unwrap();
+        assert!(!a.paired(&repinned).unwrap());
+        for e in [a, b] {
+            fs::remove_dir_all(&e.dir).unwrap();
+        }
+    }
 
     #[test]
     fn control_requires_one_complete_reply() {

@@ -6,6 +6,7 @@ from uuid import uuid4
 from .const import (
     ANSWER_LIMIT,
     ANSWER_TIMEOUT,
+    EVIDENCE,
     JOB_PAUSE,
     SEND_ATTEMPTS,
     SEND_PAUSE,
@@ -75,7 +76,14 @@ class ControllerClient:
 
     async def devices(self) -> dict[str, dict[str, Any]]:
         answer = await self.ask("status")
-        return {device["id"]: device for device in answer["devices"]}
+        try:
+            devices = {device["id"]: device for device in answer["devices"]}
+            known = all(device["evidence"] in EVIDENCE for device in devices.values())
+        except (KeyError, TypeError) as err:
+            raise Unavailable("unreadable answer") from err
+        if not known:
+            raise Unavailable("unreadable answer")
+        return devices
 
     async def send(self, operation: str, *fields: str) -> str:
         request = uuid4().hex

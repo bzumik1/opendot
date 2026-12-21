@@ -929,6 +929,12 @@ def last_report_summary():
             check(got == f"{refused} Offer blocked. {silent}" and len(got) <= 255,
                   f"a refused approval for a 64 character {op} on a silent device after {heard} keeps room for the silence")
 
+    real = described(build("1.1", False, "trial", True), "install", "1.1", evidence="device")
+    check(real == "Last install of 1.1 was abandoned. " + unconfirmed,
+          "a real device is not called simulated in the summary")
+    check(described(build("1.1", True), "install", "1.1").startswith(simulated),
+          "a simulated device is still called simulated in the summary")
+
 
 async def unclear(home):
     last_report_summary()

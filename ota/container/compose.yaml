@@ -1,0 +1,23 @@
+services:
+  opendot-ota:
+    build:
+      context: ${OPENDOT_OTA_CONTEXT:?directory holding opendot-ota-controller and a copy of the Containerfile}
+      dockerfile: Containerfile
+      args:
+        OTA_UID: "${OPENDOT_OTA_UID:-10001}"
+    image: opendot-ota-controller:local
+    user: "${OPENDOT_OTA_UID:-10001}:${OPENDOT_OTA_UID:-10001}"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    restart: unless-stopped
+    volumes:
+      - opendot-ota-state:/state
+      - ${HA_CONFIG:?Home Assistant config directory}/opendot_ota:/ha
+volumes:
+  opendot-ota-state:

@@ -82,8 +82,9 @@ fn device_json(d: &DeviceStatus) -> String {
         },
     );
     format!(
-        "{{\"id\":{},\"evidence\":\"simulated\",\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"last_trial_refusal\":{},\"note\":{}}}",
+        "{{\"id\":{},\"evidence\":{},\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"last_trial_refusal\":{},\"note\":{}}}",
         quoted(&d.id),
+        quoted(d.evidence),
         d.reachable,
         quoted(&d.offer),
         list(&d.versions),
@@ -167,4 +168,35 @@ pub fn serve(service: &Arc<Service>, listener: UnixListener) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    fn status(evidence: &'static str) -> DeviceStatus {
+        DeviceStatus {
+            id: "one".to_owned(),
+            evidence,
+            reachable: true,
+            seen: None,
+            running: None,
+            offer: "1.1".to_owned(),
+            versions: vec!["1.1".to_owned()],
+            blocked: Vec::new(),
+            previous: None,
+            job: None,
+            trial_open: false,
+            last_trial_refusal: None,
+            note: None,
+            last: None,
+            reverted: false,
+        }
+    }
+
+    #[test]
+    fn the_evidence_follows_the_status() {
+        assert!(device_json(&status("simulated")).contains("\"evidence\":\"simulated\""));
+        assert!(device_json(&status("device")).contains("\"evidence\":\"device\""));
+    }
 }
