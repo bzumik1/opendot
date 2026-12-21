@@ -95,11 +95,13 @@ mod tests {
     fn job(attempts_before: usize) -> Job {
         Job {
             device: "one".to_owned(),
+            key: [1; 32],
             request: format!("{:032x}", 2),
             op: Op::Install,
             version: "1.2".to_owned(),
+            build: identity(2),
             attempts_before,
-            from: Some("1.1".to_owned()),
+            from: Some(("1.1".to_owned(), identity(1))),
             sent: true,
         }
     }

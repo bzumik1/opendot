@@ -22,12 +22,15 @@ fn finished(op: Op, version: &str, error: Option<&str>) -> Done {
     }
 }
 
-fn open_job(op: Op, version: &str, attempts_before: usize) -> Job {
+fn open_job(b: &Bench, op: Op, version: &str, attempts_before: usize) -> Job {
+    let registry = Registry::load(&b.dir.join("registry")).unwrap();
     Job {
         device: "one".to_owned(),
+        key: registry.device("one").unwrap().key,
         request: id(),
         op,
         version: version.to_owned(),
+        build: b.package(version).identity,
         attempts_before,
         from: None,
         sent: false,
@@ -96,9 +99,10 @@ fn a_postcommit_fallback_reports_the_update_as_reverted() {
 #[test]
 fn a_newer_job_that_owns_the_failed_attempt_leaves_the_last_update_unreverted() {
     let mut b = Bench::new(&["one"]);
+    let job = open_job(&b, Op::Install, "1.2", 1);
     let service = idle_service(&mut b, &["1.1", "1.2"], |e| {
         e.finish(finished(Op::Install, "1.1", None));
-        e.jobs.push(open_job(Op::Install, "1.2", 1));
+        e.jobs.push(job);
     });
     let s = only(&service);
     assert_eq!(s.blocked, ["1.1", "1.2"]);
@@ -111,9 +115,10 @@ fn a_newer_job_that_owns_the_failed_attempt_leaves_the_last_update_unreverted() 
 #[test]
 fn a_fallback_stays_reverted_while_a_newer_job_has_no_attempt() {
     let mut b = Bench::new(&["one"]);
+    let job = open_job(&b, Op::Install, "1.2", 1);
     let service = idle_service(&mut b, &["1.1"], |e| {
         e.finish(finished(Op::Install, "1.1", None));
-        e.jobs.push(open_job(Op::Install, "1.2", 1));
+        e.jobs.push(job);
     });
     let s = only(&service);
     assert_eq!(s.blocked, ["1.1"]);

@@ -457,6 +457,17 @@ def accept_local(listener):
     return connection
 
 
+def restart_journals(journal, registry):
+    builds = {m[1]: m[2] for m in re.finditer(rb"(?m)^build (1\.[01]) \d+ ([0-9a-f]{64} \d+ [0-9a-f]{64})$", registry)}
+    change = {b"1.0": b"1.1", b"1.1": b"1.0"}
+    open_job = re.compile(rb"(?m)^(job one [0-9a-f]{32} (?:install|rollback) )(1\.[01])"
+                          rb"( \d+ \S+ \S+ [0-9a-f]{64} )([0-9a-f]{64} \d+ [0-9a-f]{64})((?: [0-9a-f]{64} \d+ [0-9a-f]{64})?)$")
+    named, count = open_job.subn(lambda m: m[1] + change[m[2]] + m[3] + m[4] + m[5], journal)
+    rebound, rebound_count = open_job.subn(lambda m: m[1] + change[m[2]] + m[3] + builds[change[m[2]]] + m[5], journal)
+    check(count == 1 and rebound_count == 1, "expected exactly one open job at restart")
+    return named, rebound
+
+
 def core(guest, controller, root, private, state, packages, rounds):
     guest.deadline = time.monotonic() + (ROUNDS_SECONDS if rounds else CORE_SECONDS)
     device, approver, approved = core_request(guest)
@@ -541,18 +552,16 @@ def core(guest, controller, root, private, state, packages, rounds):
             journal = state / "journal"
             original = journal.read_bytes()
             other = root / "refused.sock"
-            change = {b"1.0": b"1.1", b"1.1": b"1.0"}
-            altered, count = re.subn(rb"(?m)^(job one [0-9a-f]+ (?:install|rollback) )(1\.[01]) ",
-                                     lambda m: m[1] + change[m[2]] + b" ", original)
-            check(count == 1, "expected exactly one open job at restart")
-            try:
-                journal.write_bytes(altered)
-                result = subprocess.run([controller, "serve", state, other, "--simulation", *lab, *control_args],
-                                        capture_output=True, timeout=5, env=environment, cwd=root)
-                check(result.returncode == 1 and reason in result.stderr and not other.exists(),
-                      "restart accepted a different signed version for the recorded trial")
-            finally:
-                journal.write_bytes(original)
+            named, rebound = restart_journals(original, registry.read_bytes())
+            for altered, expected in ((named, b"another build"), (rebound, reason)):
+                try:
+                    journal.write_bytes(altered)
+                    result = subprocess.run([controller, "serve", state, other, "--simulation", *lab, *control_args],
+                                            capture_output=True, timeout=5, env=environment, cwd=root)
+                    check(result.returncode == 1 and expected in result.stderr and not other.exists(),
+                          "restart accepted a different signed version for the recorded trial")
+                finally:
+                    journal.write_bytes(original)
             print("ok: restart refused a job inconsistent with its recorded trial", flush=True)
 
         def start():

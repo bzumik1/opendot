@@ -212,6 +212,47 @@ fn storage(e: &ControlError) -> bool {
     )
 }
 
+fn bound(registry: &Registry, jobs: &[Job]) -> Result<(), StartError> {
+    for job in jobs {
+        let listed = registry
+            .device(&job.device)
+            .and_then(|d| registry.build(d, &job.version).map(|b| (d, b)));
+        let Some((device, build)) = listed else {
+            return Err(StartError(format!(
+                "the registry lacks {} or its version {}, which an open job needs",
+                job.device, job.version
+            )));
+        };
+        if device.key != job.key {
+            return Err(StartError(format!(
+                "the registry lists another public key for {} than the one its open job was accepted for, restore that registry entry or finish the job under the original registry",
+                job.device
+            )));
+        }
+        if build.package.identity != job.build {
+            return Err(StartError(format!(
+                "the registry names another build for version {} of {} than the one its open job was accepted for, restore that build line or finish the job under the original registry",
+                job.version, job.device
+            )));
+        }
+        if let Some((version, identity)) = &job.from {
+            let Some(source) = registry.build(device, version) else {
+                return Err(StartError(format!(
+                    "the registry lacks version {version} of {}, the build that its open job departed from",
+                    job.device
+                )));
+            };
+            if source.package.identity != *identity {
+                return Err(StartError(format!(
+                    "the registry names another build for version {version} of {} than the one its open job departed from, restore that build line or finish the job under the original registry",
+                    job.device
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Service {
     pub fn open(
         state: &Path,
@@ -223,17 +264,7 @@ impl Service {
             Ledger::open(&state.join("ledger")).map_err(|e| StartError(format!("ledger: {e}")))?;
         let journal =
             Journal::open(&state.join("journal")).map_err(|e| StartError(e.to_string()))?;
-        for job in &journal.entries().jobs {
-            let known = registry
-                .device(&job.device)
-                .is_some_and(|d| registry.build(d, &job.version).is_some());
-            if !known {
-                return Err(StartError(format!(
-                    "the registry lacks {} or its version {}, which an open job needs",
-                    job.device, job.version
-                )));
-            }
-        }
+        bound(&registry, &journal.entries().jobs)?;
         let live = registry
             .devices()
             .iter()
@@ -437,9 +468,11 @@ impl Service {
         }
         let job = Job {
             device: device.id.clone(),
+            key: device.key,
             request: request.to_owned(),
             op,
             version: version.to_owned(),
+            build: build.package.identity,
             attempts_before: attempts(&inner.control, device).count(),
             from: None,
             sent: false,
@@ -816,7 +849,9 @@ impl Service {
             error,
         };
         self.lock().journal.update(|e| {
-            let from = e.job(&device.id).and_then(|j| j.from.clone());
+            let from = e
+                .job(&device.id)
+                .and_then(|j| j.from.as_ref().map(|(version, _)| version.clone()));
             let mut done = done;
             let abandoned = e
                 .done
@@ -1016,7 +1051,10 @@ impl Service {
         if inner.control.build_failed(target) {
             return Ok(Departure::Blocked);
         }
-        let from = self.registry.version_of(device, running).map(str::to_owned);
+        let from = self
+            .registry
+            .version_of(device, running)
+            .map(|version| (version.to_owned(), *running));
         let mut kept = None;
         inner.journal.update(|e| {
             let sends = job.op == Op::Install;
@@ -1290,9 +1328,11 @@ mod tests {
             };
             let job = Job {
                 device: "one".to_owned(),
+                key: device.key,
                 request: request(),
                 op: Op::Install,
                 version: "1.1".to_owned(),
+                build: identity(3),
                 attempts_before: 0,
                 from: None,
                 sent: true,

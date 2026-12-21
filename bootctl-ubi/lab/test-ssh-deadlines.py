@@ -17,6 +17,7 @@ _module = _load()
 deadlines = _module.deadlines
 Failure = _module.Failure
 reconnects = _module.reconnects
+restart_journals = _module.restart_journals
 
 A_TIMEOUT = "LAB SSH timeout slot=a expired=300 late=refused active=b records=unchanged"
 A_COMMIT = "LAB SSH commit-timeout slot=a marked=yes expired=900 reserve=refused replay=refused active=b records=unchanged"
@@ -217,6 +218,56 @@ class RejectsReconnect(unittest.TestCase):
 
     def test_required_line_present_only_with_prefix(self):
         self._reject(["ERROR " + A_RECONNECT, B_RECONNECT])
+
+
+KEY = "ab" * 32
+BUILDS = {
+    "1.0": ("11" * 32, 131072, "22" * 32),
+    "1.1": ("33" * 32, 131072, "44" * 32),
+}
+IDENTITIES = {version: f"{fit} {size} {system}" for version, (fit, size, system) in BUILDS.items()}
+OTHER = {"1.0": "1.1", "1.1": "1.0"}
+REGISTRY = (
+    "opendot-ota-registry 2\n"
+    f"device one {KEY} simulation:/lab/one.sock 1.1 1.0,1.1\n"
+    + "".join(f"build {version} 70001 {fit} {size} {system}\n" for version, (fit, size, system) in BUILDS.items())
+).encode()
+
+
+def journal_job(device, request, op, version, source, identity=None):
+    line = f"job {device} {request:032x} {op} {version} 4 {source or '-'} sent {KEY} {identity or IDENTITIES[version]}"
+    if source:
+        line += f" {IDENTITIES[source]}"
+    return line + "\n"
+
+
+def journal(*jobs):
+    return ("opendot-ota-journal 3\nprevious one 1.0\n" + "".join(jobs) + f"done two {9:032x} install 1.1 -\n").encode()
+
+
+class RestartJournals(unittest.TestCase):
+    CASES = (("install", "1.1", "1.0"), ("rollback", "1.0", "1.1"), ("install", "1.1", None), ("rollback", "1.0", None))
+
+    def test_only_the_target_of_the_open_job_changes(self):
+        for op, version, source in self.CASES:
+            for others in ((), (journal_job("two", 5, "install", "1.0", "1.1"),)):
+                named, rebound = restart_journals(journal(journal_job("one", 3, op, version, source), *others), REGISTRY)
+                other = OTHER[version]
+                self.assertEqual(named, journal(journal_job("one", 3, op, other, source, IDENTITIES[version]), *others))
+                self.assertEqual(rebound, journal(journal_job("one", 3, op, other, source), *others))
+
+    def test_exactly_one_open_job_of_the_device_is_required(self):
+        line = journal_job("one", 3, "install", "1.1", "1.0")
+        for damaged in (
+            journal(),
+            journal(journal_job("two", 5, "install", "1.1", None)),
+            journal(line.replace(KEY, KEY[:-2])),
+            journal(line.replace(" sent ", " sent sent ")),
+            journal(line.replace(" 4 ", " x ")),
+            journal(line.rstrip("\n").rsplit(" ", 1)[0] + "\n"),
+        ):
+            with self.assertRaises(Failure):
+                restart_journals(damaged, REGISTRY)
 
 
 if __name__ == "__main__":
