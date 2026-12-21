@@ -45,6 +45,19 @@ case $sequence in
 '' | 0* | *[!0-9]*) fail "the sequence is not a whole number from 1" ;;
 esac
 [ ${#sequence} -le 19 ] || fail "the sequence is too long"
+builds=${OPENDOT_BUILD_COMMITS-$TOOLS_COMMIT}
+case $builds in
+'' | *[!0-9a-f\ ]*) fail "OPENDOT_BUILD_COMMITS is not a list of commits in lower-case hex" ;;
+esac
+set -f
+listed=
+for commit in $builds; do
+	hex40 "$commit" || fail "OPENDOT_BUILD_COMMITS holds '$commit', which is not 40 lower-case hex digits"
+	listed="$listed $commit"
+done
+set +f
+[ -n "$listed" ] || fail "OPENDOT_BUILD_COMMITS names no commit"
+builds=${listed# }
 
 work=$(mktemp -d)
 stage=
@@ -64,7 +77,7 @@ docker run --rm -i --init --pull=never --network none --read-only \
 	--mount "type=bind,src=$package,dst=/package,readonly" \
 	--mount "type=bind,src=$crt,dst=/trust/$name.crt,readonly" \
 	--mount "type=bind,src=$stage,dst=/out" \
-	--env "COMMIT=$TOOLS_COMMIT" --env "NAME=$name" --env "WANT=$want" \
+	--env "COMMIT=$TOOLS_COMMIT" --env "BUILDS=$builds" --env "NAME=$name" --env "WANT=$want" \
 	--env "SEQUENCE=$sequence" --env PYTHONDONTWRITEBYTECODE=1 \
 	--entrypoint nice "$FIT_IMAGE" -n 19 taskset -c "$cpu" sh -eu <<'CHECK' || fail "nothing was approved"
 refuse() {
@@ -136,7 +149,17 @@ fits=
 for version in $versions; do
 	fit=$version/cannoli-612.itb
 	system=$version/system-cannoli-base.sqfs
-	grep -qx "commit $COMMIT" "$version/ORIGIN" || refuse "$version is not of commit $COMMIT"
+	[ "$(grep -c '^commit ' "$version/ORIGIN")" = 1 ] || refuse "$version has not exactly one commit line in ORIGIN"
+	built=$(sed -n 's/^commit //p' "$version/ORIGIN")
+	case $built in
+	*[!0-9a-f]*) refuse "$version has a commit line that is not 40 lower-case hex digits" ;;
+	esac
+	[ ${#built} -eq 40 ] || refuse "$version has a commit line that is not 40 lower-case hex digits"
+	case " $BUILDS " in
+	*" $built "*) ;;
+	*) refuse "$version is not of commit $BUILDS" ;;
+	esac
+	echo "commit $version $built"
 	fit_bytes=$(stat -c %s "$fit")
 	system_bytes=$(stat -c %s "$system")
 	[ "$fit_bytes" -le 12697600 ] && [ "$system_bytes" -le 131088384 ] || refuse "$version does not fit the slot"
