@@ -1,0 +1,17 @@
+[package]
+name = "opendot-datastore"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "opendot_datastore"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opendot-data-save"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
