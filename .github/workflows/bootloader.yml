@@ -140,7 +140,7 @@ jobs:
           OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader-nokey.log
           [ "$(grep -c '^reused verified ' bootloader-nokey.log)" -eq 2 ]
           test ! -e out/bootloader/production
-          if find out/bootloader -maxdepth 1 -name '*signed*' | grep -q .; then exit 1; fi
+          if find out/bootloader -maxdepth 1 -name '*signed*' | grep .; then exit 1; fi
           cmp "$RUNNER_TEMP/SHA256SUMS.first" out/bootloader/SHA256SUMS
       - name: Check the artifacts
         run: |
