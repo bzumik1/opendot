@@ -18,6 +18,7 @@ use std::{
 
 pub(crate) const DARK: Duration = Duration::from_millis(600);
 const TICK: Duration = Duration::from_millis(20);
+const FINISH: Duration = Duration::from_millis(400);
 const MAX_RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) type Transfer = Box<dyn FnMut(Request) -> bool + Send>;
@@ -180,7 +181,7 @@ impl Supervisor {
             .failure(&format!("ring: {why}; Assist suspended, trying again"), now);
     }
 
-    pub(crate) fn finish(&mut self) -> bool {
+    pub(crate) fn finish(&mut self, limit: Duration) -> bool {
         if matches!(self.link, Link::Off) {
             return true;
         }
@@ -189,7 +190,18 @@ impl Supervisor {
             Link::Open(open) => Some(open.send),
             _ => self.lit.take().map(|lit| lit.send),
         };
-        lit.is_none_or(|mut send| release(&mut send))
+        let until = Instant::now() + limit;
+        lit.is_none_or(|mut send| {
+            loop {
+                if release(&mut send) {
+                    return true;
+                }
+                if Instant::now() + TICK >= until {
+                    return false;
+                }
+                thread::sleep(TICK);
+            }
+        })
     }
 }
 
@@ -256,7 +268,7 @@ impl Fitted {
                     supervisor.step(Instant::now());
                     thread::sleep(TICK);
                 }
-                done.clean = supervisor.finish();
+                done.clean = supervisor.finish(FINISH);
             })
             .map(drop)
             .map_err(|e| format!("cannot start the ring thread: {e}"))
@@ -285,6 +297,7 @@ mod tests {
         requests: Mutex<Vec<Request>>,
         capture: Mutex<Capture>,
         fail: AtomicBool,
+        failing: AtomicUsize,
         panic: AtomicBool,
         refuse: AtomicBool,
         unverified: AtomicBool,
@@ -328,7 +341,11 @@ mod tests {
             Ok(Box::new(move |request| {
                 assert!(!script.panic.load(Ordering::SeqCst), "scripted");
                 script.requests.lock().unwrap().push(request);
-                !script.fail.load(Ordering::SeqCst)
+                let failing = script.failing.load(Ordering::SeqCst);
+                script
+                    .failing
+                    .store(failing.saturating_sub(1), Ordering::SeqCst);
+                failing == 0 && !script.fail.load(Ordering::SeqCst)
             }))
         }
     }
@@ -619,8 +636,27 @@ mod tests {
                 rig.script.clear();
                 rig.script.fail.store(fail, Ordering::SeqCst);
                 rig.voice.close();
-                assert_eq!(rig.supervisor.finish(), !fail);
+                assert_eq!(rig.supervisor.finish(Duration::ZERO), !fail);
                 assert_eq!(rig.script.last(), Some(Request::Release));
+            });
+        }
+    }
+
+    #[test]
+    fn a_stop_retries_a_failed_release_within_its_limit() {
+        for (failing, clean) in [(3, true), (usize::MAX, false)] {
+            rig(|rig| {
+                rig.verified();
+                rig.begin(Capture::Running);
+                rig.script.clear();
+                rig.script.failing.store(failing, Ordering::SeqCst);
+                rig.voice.close();
+                let start = Instant::now();
+                assert_eq!(rig.supervisor.finish(FINISH), clean);
+                assert!(start.elapsed() < DARK);
+                let tries = rig.script.requests.lock().unwrap().clone();
+                assert!(tries.len() > 3);
+                assert!(tries.iter().all(|r| *r == Request::Release));
             });
         }
     }
@@ -646,7 +682,7 @@ mod tests {
                 1
             );
             assert!(rig.script.requests.lock().unwrap().is_empty());
-            assert!(rig.supervisor.finish());
+            assert!(rig.supervisor.finish(Duration::ZERO));
         });
     }
 
@@ -700,7 +736,7 @@ mod tests {
                 rig.begin(Capture::Running);
                 rig.script.fail.store(fail, Ordering::SeqCst);
                 rig.voice.close();
-                assert_eq!(rig.supervisor.finish(), !fail);
+                assert_eq!(rig.supervisor.finish(Duration::ZERO), !fail);
                 assert_eq!(rig.script.last(), Some(Request::Release));
                 assert!(rig.voice.listening().is_none());
             });

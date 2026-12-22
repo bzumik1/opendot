@@ -61,7 +61,7 @@ Nothing waits for the ring: audio and the mute path never depend on a transfer.
 
 **With an approved ceiling** the ring gates listening like the [panel ring monitor](peripherals.md): the microphone opens only while the ring is verified. A ring fault, including a transfer error, a transfer over 500 ms and a panic of the ring worker, never ends the service. It suspends Assist, is logged once, and the ring is reopened with a backoff of 1 second doubling to 60 seconds. Until then the service keeps its handle and sends the release again, after 100 ms and then at growing gaps of up to 1 second, until the ring has confirmed it is dark, because a lit ring cannot be reopened. Assist resumes after the ring has been verified again. A stop that could not confirm the ring dark is not a clean stop. A failure to discover the chip counts as a fault, not as "no ring". If a later attempt finds the chip and its ceiling is not approved, the service logs `ring: off, unverified LED current limit`, stops trying and Assist works without a ring. If the ring worker is lost for any reason, the voice cannot listen.
 
-A clean stop releases the ring (dark) before the process ends, within the stop deadline. The fatal exit path (a lost microphone thread) also asks the ring worker to go dark for up to 600 ms, because a ring left lit blocks the next open.
+A clean stop releases the ring (dark) before the process ends, within the stop deadline. It tries again for up to 400 ms if the transfer fails. The fatal exit path (a lost microphone thread) also asks the ring worker to go dark for up to 600 ms, because a ring left lit blocks the next open.
 
 ## Key and name
 
