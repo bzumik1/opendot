@@ -38,6 +38,7 @@ status_nonzero() {
 mkdir -p "$WORK/bin" "$WORK/out/build/images"
 : > "$WORK/out/build/images/cannoli-612-Image"
 : > "$WORK/out/build/images/mt8519-amazon-cannoli-ro.dtb"
+: > "$WORK/out/build/images/mt8519-amazon-cannoli-ram.dtb"
 : > "$WORK/out/build/images/system-cannoli-base.sqfs"
 
 cat > "$WORK/bin/docker" <<'STUB'
