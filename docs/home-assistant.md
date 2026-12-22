@@ -1,6 +1,6 @@
 # Home Assistant: the ESPHome native API
 
-`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) so Home Assistant can use its ESPHome integration. The image service provides device identity and uptime. The agent can also report sensors from sysfs when explicitly configured. The [voice satellite](voice-satellite.md), [media player](announcements.md) and [panel](voice-peripherals.md) have separate simulation modes. See [recovery limits](recovery-limits.md) for what has run on hardware.
+`opendot-agent serve` speaks the [ESPHome native API](https://esphome.io/components/api/) so Home Assistant can use its ESPHome integration. The image service provides device identity and uptime. The agent can also report sensors from sysfs when explicitly configured. The [voice satellite](voice-satellite.md), [announcements](announcements.md), [media player](media-player.md) and [panel](voice-peripherals.md) have separate simulation modes. See [recovery limits](recovery-limits.md) for what has run on hardware.
 
 To see the options compiled into a particular binary, use one of these commands.
 

@@ -160,7 +160,7 @@ A press right after the word gives the STT no audio, and the next run is whole. 
 - the word without music starts one run, and the STT audio is located in the synthetic UL9 capture;
 - the word while a 30 s MP3 plays is checked for any wake decision, input, request, STT call or pipeline run, and the word is not heard after `media_stop` either;
 - the next whole word starts a run again with located PCM;
-- a manual start while plain media plays ends the playback with `interrupted by the voice input` before `voice: run N requested`. If logged, the wait must refer to the same run and precede the request. Then the STT audio matches the capture with no frame before `input: started at frame` (the tap can start later than that command instant, so the check searches the following seconds), and media sent during the run is refused with `output: refused, the voice input is open`.
+- a manual start while plain media plays silences it before `voice: run N requested`, and it continues after the run. If logged, the wait must refer to the same run and precede the request. Then the STT audio matches the capture with no frame before `input: started at frame` (the tap can start later than that command instant, so the check searches the following seconds), and media sent during the run starts only after it.
 
 Both modes passed on the merged build at 2be3d5e. See [measurements and limitations](voice-quiet.md). These checks run outside CI.
 

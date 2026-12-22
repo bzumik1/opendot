@@ -1,0 +1,253 @@
+# Media player and Music Assistant (software output)
+
+The agent's one media player entity, `Announcer`, plays media from Home Assistant and Music Assistant: play, pause, stop, volume, mute, a queue and repeat. Media steps aside for the microphone, for spoken answers and for [announcements](announcements.md), and continues afterwards.
+
+Nothing here makes a sound. Media reaches a **software output** only, no hardware output can be selected on this branch, and nothing below was run on an Echo. The player needs the Cargo feature `announce`, `--encryption-key-file`, a simulated `--output` and an approved source; the image service sets none of them.
+
+## Setup
+
+### Home Assistant
+
+```sh
+cargo build --locked -p opendot-agent --features announce
+opendot-agent serve --encryption-key-file PATH --output simulated-speaker \
+  --announce-source http://127.0.0.1:8123/api/esphome/ffmpeg_proxy/ \
+  --announce-source http://127.0.0.1:8123/api/tts_proxy/
+```
+
+This is for a Home Assistant on the same machine. A Home Assistant elsewhere needs [HTTPS](announcements.md#home-assistant-on-another-machine). The entity appears with the ESPHome device. `media_player.play_media`, the media browser and the transport controls work on it without more configuration, and Home Assistant converts any format it can read to the WAV the agent takes.
+
+| `--output` | Order of the stages |
+|---|---|
+| `simulated` | fade, volume, output clock |
+| `simulated-dl2` | fade, volume, [DL2 conversion](announcements.md#the-dl2-format), output clock |
+| `simulated-speaker` | fade, volume, DL2 conversion, −31 dBFS ceiling, output clock |
+
+### Music Assistant
+
+Music Assistant plays through Home Assistant's entity (its provider for Home Assistant media players, `hass_players`), but the audio comes straight from its own stream server, by default plain HTTP on port 8097, not through Home Assistant's proxy. That server needs its own approval:
+
+```sh
+  --media-source http://10.0.0.2:8097/flow/ \
+  --media-source http://10.0.0.2:8097/single/ \
+  --media-source http://10.0.0.2:8097/source/
+```
+
+1. Add the Echo to Home Assistant and check that `play_media` works on it.
+2. In Music Assistant, add the Home Assistant connection and its media player provider, and select the entity.
+3. Set the *publish IP address* in Music Assistant's stream settings to one fixed address, and give exactly that address and port to the agent. A URL with another address is refused as `source not approved`.
+4. Keep the pause timeout of the queue below 240 s, the agent's own limit (Music Assistant 2.11.1 uses 30 s by default).
+
+`/flow/` carries queues, `/single/` radio stations and queues without flow mode, `/source/` live inputs. These paths were read in Music Assistant 2.11.1 and may change in another version. Leave out `/announcement/`: announcements of Music Assistant arrive as Home Assistant announcements and must not come through this option.
+
+| Rule for `--media-source` | Why |
+|---|---|
+| `http://`, a literal RFC 1918 or `fc00::/7` address, an explicit port, a path that is not `/` and ends in `/` | the operator names one server; no DNS |
+| up to four times, always the same address and port, each time another path | one media server, not a list of hosts |
+| needs `--announce-source` | the player exists only with it |
+| refused: loopback, link-local and cloud metadata, shared address space (100.64.0.0/10), mapped IPv4, multicast, unspecified and public addresses | no request to the device itself, its neighbours by accident, or the internet |
+| a peer that has the device's own address is refused before the request is sent | the same for the device's address in the private network |
+| media only | answers and announcements cannot reach this source |
+
+There is no encryption or authentication on that path: anyone who can change traffic in the home network can change the music. They cannot make the agent contact another address, play it louder than the ceiling, or keep the microphone open.
+
+## The entity
+
+The object id, name and key are those of the volume-only entity ([voice-peripherals.md](voice-peripherals.md)), so Home Assistant keeps its settings. With a player the feature flags are `0x36760d`: pause, volume, mute, play media, volume steps, stop, clear playlist, play, browse media, announce, enqueue, repeat. `supported_formats` lists WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose.
+
+`BROWSE_MEDIA` only makes Home Assistant show its media browser. The agent has no code for it, and a chosen item arrives as a normal URL.
+
+| Command | Effect |
+|---|---|
+| a media URL | replaces the playing item and the queue |
+| a media URL with `ENQUEUE` | goes to the end of the queue; starts when nothing plays; stays paused when paused |
+| `PLAY`, `PAUSE`, `TOGGLE` | change what the user wants. During a voice run or an announcement they decide what happens afterwards |
+| `STOP` | ends the media, the queue and a sounding answer or announcement. It does not end a recording |
+| `MUTE`, `UNMUTE`, volume | as before, at once |
+| `REPEAT_ONE`, `REPEAT_OFF` | repeat the current item; kept until changed, also across `STOP` |
+| `CLEAR_PLAYLIST` | drops what waits, not what plays |
+
+A media URL mixed with a volume or another command is refused whole. `TURN_ON`, `TURN_OFF` and unknown commands are refused.
+
+| Situation | Reported state |
+|---|---|
+| media plays, connects, changes items or is held for Assist | `PLAYING` |
+| the user paused, also while an answer or announcement sounds | `PAUSED` |
+| an announcement or answer from idle | `PLAYING`, then `IDLE` |
+| nothing left to play, stopped, failed or paused for too long | `IDLE` |
+
+There is no `IDLE` between two items or during a hold, because Music Assistant takes `IDLE` as the end of its session. A volume or transport command, a decoder error or a stalled stream never changes volume or mute, and an unmute never comes from the media code.
+
+### The queue
+
+- 16 waiting items with at most 2,048 bytes each. A longer URL or a 17th item is refused.
+- A failed item is skipped after 1 s. Three failures in a row drop the queue.
+- Repeat fetches the URL again after a clean end with at least 1 s of audio, never more than once a second. A failed fetch goes on to the next item. Items from `--media-source` are not repeated: Music Assistant repeats its own queue.
+- Home Assistant's `enqueue: next` and `enqueue: play` are refused by Home Assistant itself.
+
+**Queue one item at a time through Home Assistant's proxy.** Home Assistant 2026.12.2 runs at most two conversions for a device and kills the oldest when a third is requested. The killed stream ends like a complete file. Its proxy starts a conversion when the agent fetches, and a newer proxied URL can also make an older one invalid. So with several proxied items waiting, or an announcement on top, a track can end early, and a repeated one can fail with HTTP 400. The agent cannot detect the short track. A Music Assistant queue is one stream and is not affected. See [upstream.md](upstream.md).
+
+## Assist, announcements and mute
+
+The agent has no echo cancellation, so it never plays into an open microphone. It pauses instead of ducking: quieter music in the microphone would still reach speech recognition.
+
+| Event | Media | Afterwards |
+|---|---|---|
+| button or console start | 20 ms fade out, the output plays out and is released, then the microphone opens | continues 500 ms after the run and its answer are over, 200 ms fade in |
+| spoken answer | stays held | the same |
+| announcement | 20 ms fade out, then the cue and the announcement | the same |
+| a run that fails, is cancelled or loses its client | held | continues in the same way |
+| new media during a run | accepted, nothing is fetched | starts after the run |
+| `PAUSE` or `STOP` during a run | noted | stays paused or stopped |
+| an announcement while the microphone is open | refused, as before | |
+
+- **While media sounds, the wake word is not listened for.** The agent would hear itself. Use the button, or pause first: with paused media the wake word works.
+- The fade takes the full 20 ms: when less audio is at hand, the media thread waits up to 20 ms for the next block. When the source stalls there is nothing to fade and the output is released after that wait, so a dead stream cannot delay the microphone further. The start of a run waits for the release as [described for announcements](announcements.md#together-with-assist).
+- **One limit of 240 s** covers user pauses and holds, counted from the moment the media stopped. After it the item ends, the queue is dropped and the state is `IDLE`; during an announcement this follows its end.
+- A paused stream keeps its connection and stops reading. If the server has closed it meanwhile, the rest in the buffer still plays. Nothing is fetched again.
+- **The hardware mute switch has nothing to do with the player.** No playback, decoder, stall or time-out path reads or writes the microphone's mute state. Muting the microphone does not stop music, and muting the output does not open the microphone. The unit tests and the checks below compare both states before and after failing, stalled and stopped media.
+
+Media goes on when the API client disconnects, as before. One limit applies to `https` URLs in an `announce-https` build: the clock that checks the certificate comes from the API connection that sent the command and closes with it. The item that is playing goes on, but items it left in the queue, and a repeat, fail with a time error once that connection has closed; Home Assistant or Music Assistant has to send them again. Plain `http` items are not affected.
+
+## How a stream is played
+
+```text
+URL ─ source policy ─ media thread ─┬─ reader thread: HTTP ─ WAV ─ 4 KiB blocks ─ channel of one block
+                                    └─ claim ─ fade ─ volume/mute ─ DL2 ─ ceiling ─ output
+```
+
+- The **media thread** lives as long as there is media. It alone holds the output for media, and takes it only when no speech is current, no voice run is engaged and the user has not paused. It marks its claim first and then asks the voice input once more; if a run began in between, it gives the claim back without a sample.
+- The **reader thread** belongs to one item. It blocks on the full channel while the media is held, TCP then stops the server, and the decoder keeps its position. An error or the end of the stream counts only when playback reaches it. The next reader starts after the previous one has ended.
+- **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After an underrun it does not wait again, because the output does not report one.
+
+### Formats
+
+The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, FLAC, Opus and raw PCM fail as one item with a fixed reason. Home Assistant converts everything to the advertised WAV, and Music Assistant chooses its codec from the same list, so another decoder would add code that parses data from the network without adding a source that works. The Rust decoders considered were symphonia, claxon, nanomp3, ropus, opus-decoder and unsafe-libopus. Uncompressed stereo needs 192 kB/s (1.5 Mbit/s) over Wi-Fi; if that proves too much on the Echo, FLAC is the first candidate.
+
+### Limits and memory
+
+| Limit | Value |
+|---|---|
+| connect | 3 s |
+| first audio | 25 s from the request for response head, WAV header and first block together |
+| response head | 8 KiB, status 200 only, no redirect |
+| stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
+| length of one stream | 24 h, then a normal end |
+| pause or hold | 240 s |
+| media streams | one open; the queue holds URLs, not data |
+
+Music Assistant answers before it opens its source and gives itself up to 20 s, hence the 25 s.
+
+| Memory | Bound |
+|---|---|
+| receive buffer in the kernel, set before the connection | 192 KiB for media, 64 KiB for speech; the log says when the kernel gives less |
+| audio in the agent | the decoder's 4 KiB, one block being collected, one in the channel, and at most two in the media thread; a block is 4 KiB plus at most one read, never more than 8 KiB |
+| response head and WAV header | 8 KiB; other chunks before the audio are skipped up to 64 KiB without being kept |
+| queue | 16 × 2 KiB |
+| threads | two for media, two at most for speech |
+
+The design budget for all of it is 1 MiB. The checks measured 184 to 200 KiB more peak resident memory in the agent over a run with aioesphomeapi and 516 to 592 KiB over the longer run with Home Assistant, both with an endless stream, and no thread left over. The receive buffer is kernel memory and not in that number. An endless, fast source cannot raise it: the reader takes a block only when the previous one was taken for playback.
+
+### Logs
+
+`media: first block … ms after the request, … ms held back for … bytes`, and `media: ended (finished | stopped | failed: reason | paused for too long)`. As for announcements, no URL, path, query, token or session id is logged.
+
+## Loudness
+
+- `simulated-speaker` ends in a fixed ceiling of −31 dBFS: gain 1847/65536 (−31.0 dB) after everything else, so the largest sample is 923. There is no option, variable or command to change it. A sample above it would latch the output as failed, silence it and set `Output problem`.
+- It is the last stage on purpose: a mistake in the volume, the fade or the conversion before it cannot get past it.
+- No option of this branch selects an amplifier or an ALSA device. Speaker playback stays off until its calibration is approved ([audio.md](audio.md)).
+
+### Joining the speaker output and the speaker DSP
+
+`pcm::Sink` (`begin`, `write`, `drain`, `discard`, `healthy`) is the boundary. The branches `t3-hp/speaker-output` and `t3-hp/rust-speaker-dsp` attach there. When they are joined:
+
+1. Order: fade → `Attenuated` → DSP engine (volume ramp, equaliser, 100 Hz high-pass, limiters, ceiling) → ALSA. The engine takes 48 or 96 kHz and adds 7 ms.
+2. **One volume.** The DSP branch adds `Sink::owns_volume`, which tells `Attenuated` to stop scaling. The wrappers of this branch (`Capture`, `Dl2`, `Ceiling` and the `Box` that holds them) must forward it. A wrapper that does not makes the output quieter, not louder.
+3. **Keep −31 dBFS for media.** `speaker-output` alone allows up to −12 dBFS and has no such stage. Media must not be selectable on the hardware route before the DSP's safe ceiling or `Ceiling` is in front of it. Without a valid profile the DSP itself is flat and at most −31 dBFS.
+4. The fade must stay in front of the volume and `drain` must play the DSP's tail, because the microphone opens after `drain`.
+5. A real output needs a measured lead and an underrun report; then a new wait after an underrun becomes possible.
+6. One engine per process, `begin` when the queue has played or was dropped, and the volume of the engine starts at 0.
+
+## Multi-room: Snapcast and Sendspin
+
+Neither is part of this version. The decision was taken by two independent reviews, which both chose Sendspin for later.
+
+| | URL player (now) | Snapcast | Sendspin |
+|---|---|---|---|
+| Synchronous rooms | no | yes | yes |
+| Transport | HTTP from an approved server | TCP 1704, no encryption or authentication in the classic protocol | WebSocket with mandatory Noise (`KKpsk2`) and paired keys |
+| Who decides about playback | Home Assistant, over the encrypted API | the server | the server, within the roles the client offers |
+| Data that arrives | only what the agent reads | pushed | pushed, within the client's `buffer_capacity` |
+| Clock | none | server clock | server clock with a specified Kalman filter |
+| Formats | WAV | PCM, FLAC, Opus, Vorbis | PCM and FLAC required of servers, Opus optional |
+| Music Assistant 2.11.1 | through Home Assistant | provider | native server |
+| Client for this agent | done | a second daemon in C++ or an own one | an own one on `snow`, which the agent already has; the Rust library is work in progress, the C++ one is active (Apache-2.0) |
+
+**Snapcast** would add an unauthenticated network path that may start sound at any time, and a second process that has to be kept away from the output and the microphone.
+
+**Sendspin** fits the agent: encrypted, paired, a bounded buffer and one connection. What must exist first:
+
+1. an approved speaker calibration and a hardware output;
+2. a measured output latency and clock drift on the Echo: synchronous playback corrects single frames, and a software clock cannot show whether that works;
+3. persistent storage for the identity key and the pairing record, with a way to delete them;
+4. a stable client library, or an own client with its own tests against the specification;
+5. a fixed `buffer_capacity` inside the memory budget above;
+6. the same claim, hold and ceiling as here. A Sendspin player is another source in front of the fade, not another output. A hold becomes silence with a running clock, and playback joins the group again instead of continuing where it stopped.
+
+The transport code would be new; the claim, the fades, the volume, the ceiling and the entity stay.
+
+## Tests
+
+```sh
+cargo test --locked -p opendot-agent --features announce-https,simulated-voice-input
+cargo build --locked -p opendot-agent --features announce-https,simulated-voice-input
+python -B tools/ha-player-check.py target/debug/opendot-agent
+tools/ha-core-check.sh STATIC_AGENT player
+```
+
+The **unit tests** (`agent/src/announce/deck_tests.rs`, `ceiling.rs`, `http_source.rs`, `output.rs`) cover the entity's bytes, commands and states; pause, hold and resume without a lost or repeated sample; a run or an announcement that begins before, during and right after a claim; stalled, dripping, endless, truncated and refused streams; the pause limit; queue and repeat; the source rules; the ceiling with every sample value; and level and mute after each failure.
+
+**`ha-player-check.py`** drives the agent with aioesphomeapi over Noise on loopback and compares the captured samples. It includes a chunked stream like Music Assistant's (endless, stereo, sent faster than real time), a voice run and an announcement over media, and refused sources. With `--media-address` it uses `--media-source`. The agent refuses its own address, so a private address needs a network namespace with two of them and no other network:
+
+```sh
+unshare -Urn sh -c "ip link set lo up
+ip addr add 10.77.0.1/32 dev lo
+ip addr add 10.77.0.2/32 dev lo
+ip route replace local 10.77.0.1 dev lo src 10.77.0.2 table local
+python -B tools/ha-player-check.py AGENT --port 16274 --media-address 10.77.0.1"
+```
+
+**`ha-core-check.sh … player`** runs the same flow through a real Home Assistant Core 2026.12.2 in a container with `--network none`: its own actions, its entity state and its ffmpeg proxy, and `bypass_proxy` with a simulated Music Assistant stream. There Home Assistant and the source share the container's loopback, so `--media-source` is not part of it.
+
+### Results
+
+Measured on 22 December 2026 on x86-64 Linux with Rust 1.100.0. Clippy with `-D warnings` and `--all-targets` is clean for the workspace and for each feature set below.
+
+| Test | Passed |
+|---|---|
+| `cargo test --locked` for the workspace | 874, 7 ignored |
+| the agent with `announce` | 437 |
+| the agent with `simulated-output` | 202 |
+| the agent with `simulated-peripherals` | 286 |
+| the agent with `announce-https` | 466 |
+| the agent with `weekly-lab` | 480 |
+| the agent with `announce-https,simulated-voice-input` | 500, 7 ignored |
+| `ha-player-check.py` on loopback, and with `--media-source` in a namespace | 62 and 61 checks |
+| `announce-check.py --runs 1` | 232 checks |
+| `ha-core-check.sh … player` | 313 checks |
+| `announcements`, `media`, `answers`, `stop`, `stall` | 305, 147, 263, 332 and 852 checks |
+| `loss`, `reconnect`, `synthetic`, `simulated-dl2` | 199, 118, 175 and 175 checks |
+| `wake-media`, `satellite`, `https` | 111, 543 and 165 checks |
+| `tools/test-ha-output-failure.sh` | 70 checks |
+
+The release binary for `aarch64-unknown-linux-musl` stays at 625,440 bytes without features, because the player is part of `announce`. With `announce` it grows from 729,952 to 775,592 bytes, by 45,640.
+
+
+## Not covered
+
+- Anything on an Echo: sound, CPU, Wi-Fi throughput, the kernel's limit for the receive buffer (`net.core.rmem_max`), and a long run.
+- A real Music Assistant. Its URLs, commands and timing were read in the source of 2.11.1 and simulated.
+- Seeking, position, titles and covers: the ESPHome media player has no field for them.
+- Listening for the wake word while media sounds, which needs echo cancellation.
+- `tools/player-loop` with ALSA loopback devices was not run with the media player: its test programs need the ALSA library, which the test machine does not have. Its Clippy check passes.

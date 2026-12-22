@@ -48,7 +48,8 @@ a wake word in them ([docs/wake-word.md](docs/wake-word.md)). Another adds
 simulated buttons, mute switch, LED ring and output volume
 ([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third plays Home
 Assistant's announcements to a software output that makes no sound
-([docs/announcements.md](docs/announcements.md)). The image service enables none of
+([docs/announcements.md](docs/announcements.md)) and music from Home Assistant or
+Music Assistant ([docs/media-player.md](docs/media-player.md)). The image service enables none of
 these options or the optional sensor export. Its keyed listener uses Noise
 on all IPv4 interfaces on port 6053. Tests with containerized Home Assistant
 Core and the [virtual player](docs/player-loop.md) do not establish live
