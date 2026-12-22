@@ -38,6 +38,7 @@ status_nonzero() {
 mkdir -p "$WORK/bin" "$WORK/out/build/images"
 : > "$WORK/out/build/images/cannoli-612-Image"
 : > "$WORK/out/build/images/mt8519-amazon-cannoli-ro.dtb"
+: > "$WORK/out/build/images/mt8519-amazon-cannoli-ram.dtb"
 : > "$WORK/out/build/images/system-cannoli-base.sqfs"
 
 cat > "$WORK/bin/docker" <<'STUB'
@@ -65,7 +66,7 @@ for arg in "$@"; do
 	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
 	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
 	[ "$arg" != ul9-button ] || { kind=ul9; content=opendot-agent-ul9; }
-	[ "$arg" != satellite ] || { kind=ul9; content=opendot-agent-satellite; }
+	[ "$arg" != satellite,announce-https,speaker-output ] || { kind=ul9; content=opendot-agent-satellite; }
 done
 : "${content:=$binary}"
 echo "$kind" >> "@WORK@/cargo.order"
@@ -1809,7 +1810,7 @@ satellite_config_restore() {
 }
 
 satellite_args() {
-	ul9_args | sed 's/^ul9-ring$/satellite/'
+	ul9_args | sed 's/^ul9-ring$/satellite,announce-https,speaker-output/'
 }
 
 rm -f "$WORK/wake.calls"
@@ -1823,7 +1824,7 @@ post_satellite_toolchain 1
 status=$?
 check 'status_zero' "satellite: post-build with the option succeeds"
 satellite_args > "$WORK/expected"
-check 'cmp -s "$WORK/expected" "$WORK/ul9.args"' "satellite: it uses the ul9 cargo command with the feature satellite"
+check 'cmp -s "$WORK/expected" "$WORK/ul9.args"' "satellite: it uses the ul9 cargo command with the features satellite, announce-https and speaker-output"
 check '[ "$(ul9_env RUSTFLAGS)" = "$UL9_FLAGS" ]' "satellite: it builds with the ul9 cfg and links dynamically like the ul9 profiles"
 check '[ "$(ul9_env CARGO_TARGET_DIR)" = "$UL9_DIR" ]' "satellite: it builds in the ul9 build directory"
 check '[ "$(cat "$WORK/ul9-gen.args")" = "$(printf "satellite\n%s\n%s" "$UL9_DIR/satellite-cargo.json" "$UL9_DIR/satellite-crates.txt")" ]' "satellite: the notices generator gets the profile satellite and its own log and text"

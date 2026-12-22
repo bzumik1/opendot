@@ -305,8 +305,19 @@ class Ul9ButtonFixture(Ul9RingFixture):
     features = ["ul9-button", "ul9-input"]
 
 
+SATELLITE_FEATURES = [
+    "announce",
+    "announce-https",
+    "media-output",
+    "satellite",
+    "speaker-output",
+    "ul9-button",
+    "ul9-input",
+]
+
+
 class SatelliteFixture(Ul9RingFixture):
-    features = ["satellite", "ul9-button", "ul9-input"]
+    features = SATELLITE_FEATURES
 
 
 FIXTURES = {
@@ -1313,16 +1324,14 @@ class Ul9Button(Base):
 
 
 class Satellite(Base):
-    def test_lists_the_button_packages_and_the_wake_word_notices(self):
+    def test_lists_the_https_packages_and_the_wake_word_notices(self):
         satellite = self.fixture("satellite").generate()
-        button = self.fixture("ul9-button").generate()
-        self.assertEqual(notices.PROFILES["satellite"], notices.PROFILES["0"])
-        self.assertIn("25 crates.io packages", satellite)
+        self.assertEqual(notices.PROFILES["satellite"], notices.PROFILES["1"])
+        self.assertIn("36 crates.io packages", satellite)
         self.assertIn("profile satellite", satellite)
-        for name in ("ring", "cc", "shlex", "untrusted", "find-msvc-tools"):
-            self.assertNotIn(f"Package: {name}\n", satellite)
+        for name in ("ring", "rustls", "rustls-webpki", "untrusted"):
+            self.assertIn(f"Package: {name}\n", satellite)
         self.assertIn("File: wake-word/NOTICE", satellite)
-        self.assertEqual(satellite.replace("profile satellite", "profile ul9-button"), button)
 
     def test_rejects_other_feature_sets_and_other_profiles_logs(self):
         self.refuse(self.fixture("ul9-button"), "features", "satellite")
@@ -1330,21 +1339,28 @@ class Satellite(Base):
         self.refuse(self.fixture("ul9-ring"), "features", "satellite")
         for features in (
             ["ul9-button", "ul9-input"],
-            ["satellite"],
-            ["satellite", "ul9-button"],
-            ["satellite", "ul9-button", "ul9-improv", "ul9-input"],
-            ["satellite", "ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
+            ["satellite", "ul9-button", "ul9-input"],
+            [name for name in SATELLITE_FEATURES if name != "speaker-output"],
+            [name for name in SATELLITE_FEATURES if name != "announce-https"],
+            sorted([*SATELLITE_FEATURES, "simulated-output"]),
+            sorted([*SATELLITE_FEATURES, "panel-ring", "satellite-ring"]),
+            sorted([*SATELLITE_FEATURES, "ul9-improv", "ul9-ring"]),
             [],
         ):
             fixture = self.fixture("satellite")
             fixture.bin_entry()["features"] = features
             self.refuse(fixture, "features")
 
-    def test_rejects_the_package_graph_of_the_improv_writer(self):
+    def test_rejects_the_package_graph_without_https(self):
         fixture = self.fixture("satellite")
-        ring = self.fixture("ul9-ring").registry_entries()
-        fixture.entries.insert(0, next(entry for entry in ring if "#ring@" in entry["package_id"]))
-        self.refuse(fixture, "differs from profile satellite: missing \\[\\], extra .*ring")
+        fixture.drop("rustls 0.23.49")
+        self.refuse(fixture, "differs from profile satellite: missing .*rustls")
+
+    def test_rejects_an_extra_package(self):
+        fixture = self.fixture("satellite")
+        extra = self.fixture("observer").registry_entries()
+        fixture.entries.insert(0, next(entry for entry in extra if "#ed25519-dalek@" in entry["package_id"]))
+        self.refuse(fixture, "differs from profile satellite: missing \\[\\], extra .*ed25519-dalek")
 
     def test_rejects_a_missing_package(self):
         fixture = self.fixture("satellite")

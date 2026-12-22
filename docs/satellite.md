@@ -21,7 +21,7 @@ OPENDOT_SATELLITE=1 tools/build-image.sh
 | Path | Content |
 | --- | --- |
 | `/usr/bin/opendot-agent` | the default static agent, as in every image |
-| `/usr/bin/opendot-agent-satellite` | the agent built with cargo feature `satellite`, dynamically linked with libasound |
+| `/usr/bin/opendot-agent-satellite` | the agent built with the cargo features `satellite`, `announce-https` and `speaker-output`, dynamically linked with libasound |
 | `/usr/share/opendot/wake-word/okay_nabu.tflite` | the wake word model (0644) |
 | `/usr/share/licenses/opendot-agent/okay_nabu-LICENSE`, `okay_nabu-NOTICE` | Apache-2.0 text and the notice: © 2024-2026 Open Home Foundation, source and commit, SHA-256, unmodified |
 | `/usr/share/licenses/opendot-agent/satellite-crates.txt` | [agent notices](agent-notices.md) for the satellite profile |
@@ -55,7 +55,7 @@ The priority is muted, error, listening, thinking, speaking, idle. A new run rep
 
 Nothing waits for the ring: audio and the mute path never depend on a transfer.
 
-**The image does not build this feature yet.** `post-build.sh` builds the feature `satellite` alone, so the shipped service shows nothing on the ring. The reason is the rule below that a failed chip discovery suspends Assist: it is wanted once a ring is approved and would only cost availability before that. To turn the ring on after an approval, set the ceiling as the proposal describes and change the feature in `buildroot/board/cannoli/post-build.sh` to `satellite-ring`.
+**The image does not build this feature yet.** `post-build.sh` builds `satellite` without the ring, so the shipped service shows nothing on the ring. The reason is the rule below that a failed chip discovery suspends Assist: it is wanted once a ring is approved and would only cost availability before that. To turn the ring on after an approval, set the ceiling as the proposal describes and change `satellite` to `satellite-ring` in the feature list in `buildroot/board/cannoli/post-build.sh`, together with the satellite profile in `tools/agent-notices.py`.
 
 **Off until a ceiling is approved.** No LED current ceiling is approved for either chip (see the [proposal](peripherals.md#measurements-still-needed)). Until then the service logs `ring: off, unverified LED current limit` once and runs without a ring: no sysfs attribute is opened for writing, the voice has no ring configured, and Assist works as before. There is no command-line or environment override.
 
@@ -75,9 +75,31 @@ tools/opendot-device-name.sh install-ram NAME root@ECHO
 
 `install` writes the userdata file (directory 0700, file 0600) and stays for the next boots. `install-ram` writes `/etc/opendot/name` in the running system, restarts the service and reports `NOT ACTIVATED` when that fails. Both change an Echo, so they run under the Echo lock.
 
+## Speaker
+
+The satellite binary contains [the speaker output](announcements.md#the-speaker-output) and HTTPS sources, because a Home Assistant on another machine is reached only over HTTPS. **Nothing plays by default**, for two independent reasons:
+
+- The service passes no `--output`, so the agent offers no media player and opens no playback device. Without extra arguments it behaves like a build with `satellite` alone.
+- The device tree has no `opendot,playback-enabled`, so the kernel refuses speaker PCM, and `check-sound-dtb.sh` stops a build that has it. [Whether an image may have it](audio.md#decision-for-jakub) is Jakub's decision.
+
+After that decision the speaker is turned on for each device with [extra arguments](#extra-arguments), one per line:
+
+```
+--output
+speaker
+--announce-source
+https://HOST[:PORT]/api/esphome/ffmpeg_proxy/
+--announce-source
+https://HOST[:PORT]/api/tts_proxy/
+--announce-ca
+/etc/opendot/ha-ca.pem
+```
+
+With these arguments on an image that does not allow playback, or while the amplifier reports a fault, `serve` exits and names the reason. The supervisor drops the arguments after three such starts and the satellite runs without spoken answers. The dedicated button-only mode of `serve-ul9` refuses all speaker options before it opens a device.
+
 ## Extra arguments
 
-`/etc/opendot/satellite.args` holds extra arguments, for example for the speaker. One argument per line; no shell evaluation. The supervisor ignores the file when it is a symlink, is writable by group or others, or is over 4 KiB. When the agent fails three times in a row within 5 seconds each, the supervisor drops the extra arguments and starts the plain command. They stay dropped until the supervisor restarts (`S60opendot-agent restart` or a reboot), also after the file was corrected. Any fast failure counts, for example an unusable key, not only one the arguments caused. An argument that lets the agent run for 5 seconds or longer before it fails is never dropped. The image build removes any `satellite.args` from the target.
+Stage 1 copies `userdata/opendot/satellite.args` to `/etc/opendot/satellite.args` (0600). It must be a plain file of at most 4 KiB that group and others cannot write, in a directory they cannot write. The file holds extra arguments, for example for the speaker. One argument per line; no shell evaluation. The supervisor ignores the file when it is a symlink, is writable by group or others, or is over 4 KiB. When the agent fails three times in a row within 5 seconds each, the supervisor drops the extra arguments and starts the plain command. They stay dropped until the supervisor restarts (`S60opendot-agent restart` or a reboot), also after the file was corrected. Any fast failure counts, for example an unusable key, not only one the arguments caused. An argument that lets the agent run for 5 seconds or longer before it fails is never dropped. The image build removes any `satellite.args` from the target.
 
 ## Logs
 

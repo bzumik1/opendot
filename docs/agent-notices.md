@@ -1,6 +1,6 @@
 # Notices for the ARM64 agent
 
-At `00353e9a` the Cannoli image installs the agent's third-party notices under `/usr/share/licenses/opendot-agent/` in both profiles. The satellite profile (`OPENDOT_SATELLITE=1`, [satellite.md](satellite.md)) adds `satellite-crates.txt` and the wake word model notices. Keep this directory with the binary when copying it out of an image. For profile selection see [the HTTPS build](agent-image-https.md).
+At `00353e9a` the Cannoli image installs the agent's third-party notices under `/usr/share/licenses/opendot-agent/` in both profiles. The satellite profile (`OPENDOT_SATELLITE=1`, [satellite.md](satellite.md)) adds `satellite-crates.txt` and the wake word model notices. Its binary has the features `satellite`, `announce-https` and `speaker-output`, so it lists the 36 registry packages of the HTTPS profile and the [wake-word NOTICE](../wake-word/NOTICE). Keep this directory with the binary when copying it out of an image. For profile selection see [the HTTPS build](agent-image-https.md).
 
 | File | Contents |
 | --- | --- |

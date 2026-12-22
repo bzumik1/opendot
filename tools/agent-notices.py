@@ -135,7 +135,7 @@ PROFILES = {
     "improv": IMPROV,
     "ul9-ring": UL9_RING,
     "ul9-button": BASE,
-    "satellite": BASE,
+    "satellite": {**BASE, **HTTPS},
 }
 AGENT_BUILD = {
     "title": "OpenDot agent",
@@ -178,7 +178,10 @@ UL9_RING_BUILD = {
     "target": RUST_TARGET,
 }
 UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
-SATELLITE_BUILD = {**UL9_RING_BUILD, "features": ["satellite", "ul9-button", "ul9-input"]}
+SATELLITE_BUILD = {
+    **UL9_RING_BUILD,
+    "features": ["announce", "announce-https", "media-output", "satellite", "speaker-output", "ul9-button", "ul9-input"],
+}
 BUILDS = {
     "0": AGENT_BUILD,
     "1": AGENT_BUILD,
