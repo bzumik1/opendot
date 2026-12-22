@@ -12,3 +12,7 @@ boot.seed
 /local/
 /backups/
 /out/
+/web-flasher/node_modules/
+/web-flasher/dist/
+/web-flasher/test-results/
+/tools/opendot-flasher/target/
