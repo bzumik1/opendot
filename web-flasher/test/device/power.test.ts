@@ -28,6 +28,8 @@ describe('power cuts', () => {
       const engine = await bench.engine()
       await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
       const again = await bench.engine()
+      await again.act({ type: 'rollback', at: `forward/${at}`, input: { phrase: 'GO BACK' } })
+      expect(again.snapshot().started).toBe(true)
       await bench.goBack(again)
       expect(again.snapshot().rollback).toBe('done')
       isOld(bench)

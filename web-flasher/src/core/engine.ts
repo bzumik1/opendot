@@ -45,6 +45,7 @@ export class Engine implements Backend {
   private readonly host: Host
   private readonly tuning: Partial<Tuning>
   private readonly journal: Journal
+  private saved: Journal
   private readonly listeners = new Set<() => void>()
   private link: { kind: 'none' } | { kind: 'fastboot'; device: Fastboot } | { kind: 'serial'; device: Od1 } = { kind: 'none' }
   private busy: Busy | null = null
@@ -60,6 +61,7 @@ export class Engine implements Backend {
   private constructor(host: Host, journal: Journal, tuning: Partial<Tuning>) {
     this.host = host
     this.journal = journal
+    this.saved = structuredClone(journal)
     this.tuning = tuning
     this.current = this.build()
   }
@@ -149,7 +151,13 @@ export class Engine implements Backend {
 
   private async persist(): Promise<void> {
     this.journal.revision++
-    await writeJournal(this.host.store, this.journal)
+    try {
+      await writeJournal(this.host.store, this.journal)
+    } catch (error) {
+      Object.assign(this.journal, structuredClone(this.saved))
+      throw error
+    }
+    this.saved = structuredClone(this.journal)
     await this.twice((second) => writeJournal(second, this.journal))
   }
 
@@ -1052,7 +1060,6 @@ export class Engine implements Backend {
       if (input.phrase !== 'GO BACK') throw new Stop('E_CONFIRM', 'Type GO BACK to bring the old software back.')
       journal.mode = 'rollback'
       journal.rollback = 'write'
-      journal.started = false
       await this.persist()
       return
     }

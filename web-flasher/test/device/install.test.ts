@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { plan } from '../../src/core/plan'
@@ -32,6 +32,14 @@ describe('the installation', () => {
     const seed = readFileSync(join(bench.root, 'session/keys/stage/ota/device.seed'))
     for (const secret of [key as string, seed.toString('hex'), bench.mac(), bench.mac().toLowerCase()]) expect(text.includes(secret)).toBe(false)
     expect(existsSync(join(bench.base, 'root/run/od1/files/stage'))).toBe(false)
+  })
+
+  test.runIf(process.env.OPENDOT_EXPORT)('leaves a session that the companion can open', async () => {
+    const bench = make()
+    await bench.drive(await bench.engine(), 'uboot-b')
+    const target = process.env.OPENDOT_EXPORT as string
+    cpSync(join(bench.root, 'session'), join(target, 'session'), { recursive: true })
+    copyFileSync(join(bench.base, 'plan.json'), join(target, 'plan.json'))
   })
 
   test('continues from session.json after every single action', async () => {

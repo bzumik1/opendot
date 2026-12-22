@@ -1,5 +1,5 @@
 import type { JSX } from 'preact'
-import { useEffect, useState } from 'preact/hooks'
+import { useLayoutEffect, useState } from 'preact/hooks'
 import { Button, Copy, Field, Heading } from './kit'
 import { errorOf } from './format'
 import { useApp, type Problem } from './hooks'
@@ -8,7 +8,7 @@ import { t } from './text'
 const Reveal = (): JSX.Element => {
   const { run, busy, session } = useApp()
   const [key, setKey] = useState<string | null>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (key === null) return undefined
     const timer = window.setTimeout(() => setKey(null), 120000)
     const hide = (): void => setKey(null)

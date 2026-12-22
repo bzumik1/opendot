@@ -257,6 +257,8 @@ class Sim:
         return (self.root / "sys/class/ubi/ubi0").is_dir()
 
     def power(self):
+        down = self.base / "down"
+        down.touch()
         count = self.base / "generation"
         after = self.base / "generation.new"
         after.write_text(str(int(count.read_text()) + 1))
@@ -265,6 +267,7 @@ class Sim:
         self.detach()
         shutil.rmtree(self.root / "run", ignore_errors=True)
         (self.root / "run").mkdir()
+        down.unlink()
 
 
 def wrapper(path, body):
@@ -658,6 +661,8 @@ def boot(sim, nonce, trial=None):
 
 
 def shell(sim):
+    while (sim.base / "down").exists():
+        time.sleep(0.01)
     master, slave = pty.openpty()
     environment = {
         "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": "~ # ", "TERM": "vt100", "HOME": "/", "LC_ALL": "C",

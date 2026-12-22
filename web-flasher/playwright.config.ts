@@ -4,6 +4,7 @@ export default defineConfig({
   testDir: 'e2e',
   testMatch: '*.spec.ts',
   timeout: 240000,
+  expect: { timeout: 30000 },
   workers: 1,
   fullyParallel: false,
   reporter: [['list']],

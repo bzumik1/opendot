@@ -397,3 +397,46 @@ describe('a repeated backup', () => {
     expect(engine.snapshot().at).toBe('forward/backup')
   })
 })
+
+describe('a disk without room', () => {
+  test('stops the keys before the Echo is changed', async () => {
+    const bench = from('attach-1')
+    let full = true
+    const { store } = bench
+    const weak: Store = {
+      label: 'weak',
+      open: (path) => store.open(path),
+      remove: (path) => store.remove(path),
+      create: async (path) => {
+        const writer = await store.create(path)
+        return {
+          write: async (data) => {
+            if (full && path === 'session.json' && /"provision":\s*"started"/.test(Buffer.from(data).toString())) throw new Error('no space')
+            await writer.write(data)
+          },
+          close: () => writer.close(),
+        }
+      },
+    }
+    const before = bench.userdata()
+    const engine = await Engine.open(host(bench, { store: weak }), bench.tuning())
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toThrow('no space')
+    await expect(engine.act({ type: 'step', at: 'forward/provision', input: {} })).rejects.toThrow('no space')
+    expect(engine.snapshot().started).toBe(false)
+    expect(bench.userdata()).toEqual(before)
+    full = false
+    await engine.act({ type: 'step', at: 'forward/provision', input: {} })
+    expect(engine.snapshot().at).toBe('forward/cold-a')
+  })
+})
+
+describe('flash with uncorrectable bits', () => {
+  test('is noted in the backup', async () => {
+    const bench = make()
+    bench.faults({ ecc: [[0, 4096]] })
+    await bench.drive(await bench.engine(), 'extract')
+    const list = JSON.parse(readFileSync(join(bench.store.root, 'backup/manifest.json'), 'utf8')) as { parts: { ecc: number[] }[] }
+    expect(list.parts[0]?.ecc).toEqual([4096])
+  })
+})
