@@ -45,7 +45,7 @@ pub mod wav;
 
 use alsa::{AlsaSink, Fault, Pcm, Report, Reported, State};
 use announce::Player;
-use http_source::{Limits, Origin};
+use http_source::{Limits, Origin, SPEECH_RECEIVE_BYTES};
 use loopback::{BUFFER, CANCEL, Device};
 use output::{Level, Order, Output, Playback};
 use pcm::{Format, Sink};
@@ -805,6 +805,7 @@ pub fn session<P: Pcm + Send + 'static>(
         connect: Duration::from_secs(2),
         response: Duration::from_secs(3),
         stall: Duration::from_secs(2),
+        receive: SPEECH_RECEIVE_BYTES,
     };
     let origin = Origin::parse(&format!("http://{addr}{SOURCE_PATH}"))?;
     let player = Player::new(
@@ -821,7 +822,9 @@ pub fn session<P: Pcm + Send + 'static>(
         Mode::PairDelay => player
             .speak(&[&url, &url], Order::now(), ticket.completion())
             .map(|_| ()),
-        _ => player.play(&url, Order::now()),
+        _ => player
+            .speak(&[&url], Order::now(), ticket.completion())
+            .map(|_| ()),
     };
     let (mut stopped, mut timed_out, mut cancelled) = (None, false, false);
     let mut probe = HaltProbe::default();

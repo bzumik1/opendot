@@ -84,8 +84,8 @@ class Stage:
         mark, size = agent.mark(), player.capture.size
         player.states = []
         await player.play(self.source.url, announce=None)
-        line = await agent.wait_for(mark, "announce: first block")
-        check("(cue " not in line, f"{label}: the log has no cue time")
+        line = await agent.wait_for(mark, "media: first block")
+        check("(cue " not in line and not agent.since(mark, "announce: first block"), f"{label}: the log has no cue time")
         await until(lambda: player.state == "playing", f"{label}: Home Assistant shows playing")
         await until(lambda: player.capture.size > size, f"{label}: the output gets the media")
         self.remember()
@@ -132,7 +132,7 @@ class Stage:
         check(player.state == "playing", f"{label}: the media still plays when the word has ended")
         await self.untouched(f"{label}, while it plays", mark, count, runs, 0)
         await player.call("media_stop")
-        await announcer.ended(agent, mark, "stopped", label)
+        await announcer.ended(agent, mark, "stopped", label, plain=True)
         await until(lambda: player.state == "idle", f"{label}: the player is idle after media_stop")
         await self.untouched(f"{label}, {HOLD} s after media_stop", mark, count, runs, HOLD)
 
@@ -163,18 +163,20 @@ class Stage:
         await asyncio.sleep(1)
         before = agent.mark()
         call = await core.streaming(self.hass, agent, label)
-        await agent.wait_for(before, "announce: ended")
         await agent.wait_for(before, "requested")
         lines = agent.lines[before:]
-        ended = next(i for i, line in enumerate(lines) if line.startswith("announce: ended"))
         asked = [(i, int(match[1])) for i, line in enumerate(lines) if (match := REQUESTED.search(line))]
         check(len(asked) == 1, f"{label}: one run is requested")
         [(requested, number)] = asked
         check(
-            lines[ended].startswith("announce: ended (interrupted by the voice input)"),
-            f"{label}: the playback ends because of the voice input",
+            not agent.since(before, "media: ended") and not agent.since(before, "announce: ended"),
+            f"{label}: the media is held, nothing ends",
         )
-        check(ended < requested, f"{label}: the interruption is logged before the request of run {number}")
+        await asyncio.sleep(0.3)
+        held = player.capture.size
+        await asyncio.sleep(0.5)
+        check(player.capture.size == held, f"{label}: no media sample reaches the output while the run is open")
+        check(player.state == "playing", f"{label}: Home Assistant still shows playing")
         waits = [(i, int(match[1])) for i, line in enumerate(lines) if (match := WAITS.search(line))]
         check(
             all(i < requested and found == number for i, found in waits),
@@ -184,19 +186,17 @@ class Stage:
         await until(lambda: len(call.audio) >= wake.COMPARED, f"{label}: enough audio reaches the test STT")
         oldest = await self.first_tap(bytes(call.audio[: wake.COMPARED]), started, label)
         say(f"   {label}: the first frame at the STT is {chain.milliseconds(oldest - started):.1f} ms after the start")
-        await until(lambda: player.state == "idle", f"{label}: the player is idle")
         mark, size, received = agent.mark(), player.capture.size, len(call.audio)
         player.states = []
         await player.play(self.source.url, announce=None)
         self.remember()
-        await agent.wait_for(mark, "output: refused, the voice input is open")
         await until(
-            lambda: len(call.audio) > received + 10 * core.FRAME_BYTES, f"{label}: the STT still gets audio after the refusal"
+            lambda: len(call.audio) > received + 10 * core.FRAME_BYTES, f"{label}: the STT still gets audio after the new media"
         )
-        check(not agent.since(mark, "announce:"), f"{label}: the refused media starts no stream and ends nothing")
+        check(not agent.since(mark, "output: refused"), f"{label}: the new media is accepted and held, not refused")
         check(
-            (player.capture.size, player.state) == (size, "idle") and "playing" not in player.states,
-            f"{label}: the refused media is not played",
+            not agent.since(mark, "media: first block") and player.capture.size == size and player.state == "playing",
+            f"{label}: the new media is not played while the run is open",
         )
         mark = agent.mark()
         await agent.command("stop")
@@ -205,7 +205,14 @@ class Stage:
         )
         await until(lambda: call.outcome != "listening", f"{label}: the STT call ends")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle")
+        stopped = mark
+        await agent.wait_for(stopped, "media: first block", 20)
+        await until(lambda: player.capture.size > size, f"{label}: the held media plays after the run")
+        check(player.state == "playing", f"{label}: Home Assistant shows playing again")
         await core.quiet(self.hass, agent, f"{label}, after stop")
+        await player.call("media_stop")
+        await announcer.ended(agent, stopped, "stopped", label, plain=True)
+        await until(lambda: player.state == "idle", f"{label}: the player is idle after media_stop")
 
 
 async def scenario(arguments, spoken, hass, binary, key_file, key, wrong_key):

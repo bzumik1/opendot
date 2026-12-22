@@ -199,11 +199,11 @@ class Place:
         known = set(media.conversions(self.hass))
         player.states, player.sizes = [], []
         await player.play(source.url, announce=None)
-        line = await agent.wait_for(mark, "announce: first block", 20)
-        check("(cue " not in line, f"{label}: the log has no cue time")
+        line = await agent.wait_for(mark, "media: first block", 20)
+        check("(cue " not in line and not agent.since(mark, "announce: first block"), f"{label}: the log has no cue time")
         found = media.STREAM_FORMAT.search(line)
         check(found and tuple(map(int, found.groups())) == media.STREAM, f"{label}: the stream is 48 kHz mono")
-        await announcer.ended(agent, mark, "finished", label)
+        await announcer.ended(agent, mark, "finished", label, plain=True)
         await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
         seen = announcer.streams(agent, mark)
         check(len(seen) == 1, f"{label}: one sound and no cue")
@@ -237,7 +237,7 @@ class Place:
         agent, player, source = self.agent, self.player, self.source
         mark, size, requests = agent.mark(), player.capture.size, len(source.requests)
         await player.play(source.url, announce=None)
-        line = await agent.wait_for(mark, "announce: ended", 20)
+        line = await agent.wait_for(mark, "media: ended", 20)
         check(f"({REFUSAL})" in line, f"{label}: the agent refuses it, the certificate is not from the chosen CA")
         await until(lambda: player.state == "idle", f"{label}: the player is idle")
         await asyncio.sleep(0.5)
@@ -306,7 +306,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
         player = satellite.player = media.Player(hass, entity_id, audio.Capture(directory / "capture-0"))
         check(player.state == "idle", "the announcer is idle")
-        check(player.attributes["supported_features"] & announcer.FEATURES == announcer.FEATURES, "it plays media")
+        check(player.attributes["supported_features"] == announcer.FEATURES, "it has exactly the features of the media player")
         await core.quiet_start(hass, agent)
         check((await agent.command("mute off")).startswith("voice: mute off"), "the owner unmutes")
         place = Place(hass, agent, satellite, player, source)

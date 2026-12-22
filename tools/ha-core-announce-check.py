@@ -32,7 +32,7 @@ TTS = "tts.opendot_test_tts"
 RATE = audio.RATE
 WAV = {"preferred_format": "wav"}
 RAMP = int(RATE * audio.RAMP_S)
-FEATURES = 0x10160C
+FEATURES = 0x36760D
 SECRETS = ("http:", "https:", "/api/", "ffmpeg", "192.0.2.1", "media-source", "tone")
 
 
@@ -121,8 +121,8 @@ def streams(agent, mark):
 
 async def stream_start(agent, mark, label, cue=True):
     if not cue:
-        line = await agent.wait_for(mark, "announce: first block", 20)
-        check("(cue " not in line, f"{label}: the log has no cue time")
+        line = await agent.wait_for(mark, "media: first block", 20)
+        check("(cue " not in line and not agent.since(mark, "announce: first block"), f"{label}: the log has no cue time and no announcement")
         await until(lambda: streams(agent, mark), f"{label}: the stream starts")
         [(stream, rate, channels)] = streams(agent, mark)
         check((rate, channels) == (RATE, 1), f"{label}: 48 kHz mono and no cue")
@@ -133,9 +133,11 @@ async def stream_start(agent, mark, label, cue=True):
     return stream
 
 
-async def ended(agent, mark, outcome, label, seconds=20):
-    line = await agent.wait_for(mark, "announce: ended", seconds)
-    check(line.startswith(f"announce: ended ({outcome})"), f"{label}: {line.removeprefix('announce: ')}")
+async def ended(agent, mark, outcome, label, seconds=20, plain=False):
+    prefix = "media" if plain else "announce"
+    line = await agent.wait_for(mark, f"{prefix}: ended", seconds)
+    check(line.startswith(f"{prefix}: ended ({outcome})"), f"{label}: {line.removeprefix(prefix + ': ')}")
+    check(not agent.since(mark, "announce: ended" if plain else "media: ended"), f"{label}: only the {prefix} line ends it")
 
 
 async def interrupted(agent, mark, label, seconds=20):
@@ -151,7 +153,7 @@ async def whole(agent, player, start, percent, muted, label, frequency=440, cue=
     mark = agent.mark()
     player.states = []
     await start()
-    await ended(agent, mark, "finished", label)
+    await ended(agent, mark, "finished", label, plain=not cue)
     await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
     await until(lambda: player.problem.state == "off", f"{label}: the output problem is off")
     begins = await stream_start(agent, mark, label, cue)
@@ -208,7 +210,7 @@ async def changes(agent, player, plain=False):
         check(found[1] - found[0] <= RAMP, f"{label}: exact before and after a ramp of at most 20 ms")
         position, level = position + found[1], (percent, muted)
     await player.call("media_stop")
-    await ended(agent, mark, "stopped", "media_stop")
+    await ended(agent, mark, "stopped", "media_stop", plain=plain)
     await until(lambda: player.state == "idle", "media_stop: Home Assistant shows idle")
     size = player.capture.size
     await asyncio.sleep(0.5)
@@ -218,7 +220,7 @@ async def changes(agent, player, plain=False):
 async def failures(agent, player):
     mark = agent.mark()
     await player.play("http://127.0.0.1:1/none.wav", announce=False)
-    await ended(agent, mark, "failed: WAV header truncated", "plain media that Home Assistant cannot read")
+    await ended(agent, mark, "failed: WAV header truncated", "plain media that Home Assistant cannot read", plain=True)
     await until(lambda: player.state == "idle", "plain media that Home Assistant cannot read: idle")
     check(not streams(agent, mark), "plain media that Home Assistant cannot read: no cue and no sample")
     mark = agent.mark()
@@ -249,15 +251,28 @@ async def conflict(hass, agent, satellite, player):
     mark = agent.mark()
     await player.play(speech("tone 440 30"), announce=False)
     await stream_start(agent, mark, "plain media before the run", cue=False)
+    await until(lambda: player.capture.size > 0, "plain media before the run: samples reach the output")
     await core.streaming(hass, agent, "run during plain media")
-    await interrupted(agent, mark, "run during plain media")
-    await until(lambda: player.state == "idle", "run during plain media: the player is idle")
-    mark, size = agent.mark(), player.capture.size
+    await agent.wait_for(mark, "requested")
+    await asyncio.sleep(0.5)
+    size = player.capture.size
+    await asyncio.sleep(0.3)
+    check(player.capture.size == size, "run during plain media: no sample is played while the run is open")
+    check(not agent.since(mark, "media: ended") and not agent.since(mark, "announce: ended"), "run during plain media: the media is held, not ended")
+    check(player.state == "playing", "run during plain media: Home Assistant still shows playing")
+    mark_held = agent.mark()
     await player.play(speech("tone 440 1"), announce=False)
-    await agent.wait_for(mark, "output: refused, the voice input is open")
-    check((player.capture.size, player.state) == (size, "idle"), "plain media during the run: nothing is played")
+    await ended(agent, mark_held, "stopped", "plain media during the run: it replaces the held media", plain=True)
+    await asyncio.sleep(0.5)
+    check(len(agent.since(mark_held, "media: ended")) == 1, "plain media during the run: the new media is held, not ended")
+    check(not agent.since(mark_held, "output: refused"), "plain media during the run: accepted and held, not refused")
+    mark_held = agent.mark()
+    check(player.capture.size == size and player.state == "playing", "plain media during the run: nothing is played yet")
     await agent.command("stop")
     await until(lambda: satellite.state == "idle", "stop: the satellite is idle after plain media")
+    await ended(agent, mark_held, "finished", "the held plain media plays after the run", plain=True)
+    await until(lambda: player.state == "idle", "the held plain media: idle at its end")
+    check(player.capture.size > size, "the held plain media: played after the run")
     await core.quiet(hass, agent, "after the run with plain media")
     mark, size = agent.mark(), player.capture.size
     await core.full_run(hass, agent, satellite, core.FRAMES, "whole Assist run")
@@ -343,7 +358,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         await until(lambda: player.problem.state == "off", "the output problem is off before any playback")
         player.problem.verify("before any playback")
         identity = player.problem.identity()
-        check(player.attributes["supported_features"] & FEATURES == FEATURES, "it has the volume, the mute, play media, stop and announce")
+        check(player.attributes["supported_features"] == FEATURES, "it has exactly the features of the media player")
         await core.quiet_start(hass, agent)
         await volumes(agent, player)
         await changes(agent, player)
