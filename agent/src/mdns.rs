@@ -184,7 +184,7 @@ impl Record {
 
 fn name_bytes(name: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(name.len() + 2);
-    for label in name.split('.') {
+    for label in name.split('.').filter(|label| !label.is_empty()) {
         out.push(label.len() as u8);
         out.extend_from_slice(label.as_bytes());
     }
@@ -830,6 +830,18 @@ mod tests {
         assert_eq!((parsed.id, parsed.questions), (0x1234, 1));
         assert_eq!(parsed.records[0].2, CLASS_IN);
         assert_eq!(parsed.records[0].3, LEGACY_TTL);
+    }
+
+    #[test]
+    fn a_question_for_the_root_is_echoed_with_a_single_zero() {
+        assert_eq!(name_bytes(""), [0]);
+        let mut packet = query(7, &[("opendot-abcdef.local", TYPE_A, CLASS_IN)]);
+        packet[5] = 2;
+        packet.extend([0, 0, 2, 0, 1]);
+        let reply = answer(&advert(), ADDRESS, &parse_query(&packet).unwrap(), true).unwrap();
+        let parsed = parse_response(&reply);
+        assert_eq!((parsed.questions, parsed.records.len()), (2, 1));
+        assert_eq!(parsed.records[0].4, ADDRESS.octets());
     }
 
     #[test]
