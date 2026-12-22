@@ -46,6 +46,7 @@ for cfg in CONFIG_MTD_BLOCK CONFIG_MTD_BLOCK_RO CONFIG_MTD_UBI_GLUEBI CONFIG_MTD
 	CONFIG_MTD_UBI_FAULT_INJECTION CONFIG_MODULES CONFIG_KEXEC CONFIG_KEXEC_FILE; do
 	! grep -Eq "^${cfg}=[ym]$" "$KCONFIG" || fail "$cfg is set in the kernel .config, which the OpenDot write guard does not allow"
 done
+sh "$BOARD_DIR/check-writable-data.sh" "$KCONFIG" "$BINARIES_DIR/Image"
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
 case " $cmdline " in *" rdinit=/init "*) ;; *) fail "the forced kernel command line lacks rdinit=/init" ;; esac
 case " $cmdline " in *" panic=5 "*) ;; *) fail "the forced kernel command line lacks panic=5" ;; esac

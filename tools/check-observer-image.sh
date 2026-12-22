@@ -86,6 +86,9 @@ if [ "$improv" = 1 ]; then
 	qemu-aarch64 "$root/usr/bin/opendot-improv" --invalid || status=$?
 	[ "$status" = 2 ] || fail "invalid Improv argument returned $status"
 fi
+for f in usr/bin/opendot-data-save etc/init.d/S42opendot-data etc/opendot/writable-data usr/share/licenses/opendot-agent/datastore-crates.txt; do
+	[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f in an image without OPENDOT_WRITABLE_DATA"
+done
 ul9_bin=usr/bin/opendot-agent-ul9
 ul9_notice=usr/share/licenses/opendot-agent/ul9-ring-crates.txt
 if [ "$ul9_ring" = 0 ]; then

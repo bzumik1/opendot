@@ -60,7 +60,7 @@ base_tree() {
 		"$BASE/sys/firmware/devicetree/base/chosen" "$BASE/nand" "$BASE/tmp"
 	cp "$BUSYBOX" "$BASE/bin/busybox"
 	libs "$BUSYBOX" "$BASE"
-	for a in sh awk cat chmod dirname grep mkdir rm sort tr touch cp ln kill head; do
+	for a in sh awk cat chmod dirname grep mkdir rm sort tr touch cp ln kill head od readlink; do
 		ln -s busybox "$BASE/bin/$a"
 	done
 	printf 'dev:    size   erasesize  name\nmtd7: 1f000000 00020000 "ubi0"\n' > "$BASE/proc/mtd"
@@ -229,6 +229,7 @@ case "$*" in
 	chmod 0755 /newroot/sbin/init
 	;;
 *"-t ubifs"*)
+	[ ! -e /nand/no_userdata ] || exit 32
 	mkdir -p /mnt/data/techo5-linux
 	echo network > /mnt/data/techo5-linux/wpa_supplicant.conf
 	echo key > /mnt/data/techo5-linux/authorized_keys
@@ -249,7 +250,8 @@ exit 0
 S
 	stub umount <<'S'
 #!/bin/sh
-exit 0
+echo "umount $*" >> /events
+[ "$*" != /mnt/data ] || [ ! -e /nand/busy_userdata ]
 S
 	stub switch_root <<'S'
 #!/bin/sh
@@ -1104,6 +1106,114 @@ wifi_took() {
 	verdict $? "no Wi-Fi key reaches the log, the events or the output, $2"
 }
 
+data_case() {
+	case_tree b 0
+	D=$T/mnt/data/opendot
+	N=$T/newroot/etc/opendot
+	mkdir -p "$D"
+	chmod 0700 "$D"
+	echo Kitchen > "$D/name"
+	echo "--volume 3" > "$D/satellite.args"
+	echo "offset 1.5" > "$D/room-temp.conf"
+	: > "$T/nand/at_overlay"
+	eval "$2"
+	boots "$1" 5
+}
+
+image_has() {
+	for part in "$@"; do
+		case "$part" in
+		marker) echo 'mkdir -p /newroot/etc/opendot; echo 1 > /newroot/etc/opendot/writable-data' ;;
+		wifi) echo 'echo own > /newroot/etc/wpa_supplicant/wpa_supplicant.conf' ;;
+		keys) echo 'mkdir -p /newroot/root/.ssh; echo own > /newroot/root/.ssh/authorized_keys' ;;
+		esac
+	done >> "$T/nand/at_overlay"
+}
+
+data_taken() {
+	cmp -s "$N/$1" "$D/$1" && [ ! -L "$N/$1" ] && [ "$(stat -c %a "$N/$1")" = "$2" ] && grep -q "copied /mnt/data/opendot/$1" "$T/log"
+	verdict $? "stage 1 imports $1 with mode $2, $3"
+}
+
+data_refused() {
+	[ ! -e "$N/$1" ] && [ ! -L "$N/$1" ] && [ -z "$(find "$N" -name "$1.*")" ]
+	verdict $? "stage 1 does not import $1, $2"
+}
+
+data_used() {
+	grep -q '^mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata /mnt/data$' "$T/events" && [ ! -e "$N/data-skipped" ]
+	verdict $? "stage 1 reads userdata: $1"
+}
+
+data_left() {
+	! grep -q ubifs "$T/events" && [ -f "$N/data-skipped" ] && [ "$(cat "$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf")" = own ] &&
+		[ "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own ] && grep -q "leaving userdata alone" "$T/log"
+	verdict $? "stage 1 leaves userdata alone and tells the system: $1"
+}
+
+data_tests() {
+	data_case "settings in userdata" ":"
+	data_used "plain settings"
+	data_taken name 644 "plain settings"
+	data_taken satellite.args 600 "plain settings"
+	data_taken room-temp.conf 644 "plain settings"
+	for file in name:64 satellite.args:4096 room-temp.conf:4096; do
+		limit=${file#*:}
+		file=${file%:*}
+		data_case "$file one byte over its limit" "head -c $((limit + 1)) /dev/zero | tr '\\000' x > \$D/$file"
+		data_refused "$file" "one byte over the limit"
+		data_case "$file of exactly $limit bytes" "head -c $limit /dev/zero | tr '\\000' x > \$D/$file"
+		expect_test "stage 1 imports $file of exactly $limit bytes" "$(wc -c < "$N/$file")" = "$limit"
+		data_case "$file that is a link" "mv \$D/$file \$D/real; ln -s real \$D/$file"
+		data_refused "$file" "a link"
+		data_case "$file that is a link to a device" "ln -sf /dev/zero \$D/$file"
+		data_refused "$file" "a link to a device"
+		data_case "$file that is a named pipe" "rm \$D/$file; mkfifo \$D/$file"
+		data_refused "$file" "a named pipe"
+		data_case "$file that others may write" "chmod 666 \$D/$file"
+		data_refused "$file" "writable by others"
+		data_case "$file in a folder that is a link" 'mv $D $T/mnt/data/elsewhere; ln -s elsewhere $D'
+		data_refused "$file" "the folder is a link"
+	done
+
+	data_case "a TECHO5 folder that leads out of userdata" \
+		'image_has wifi keys; mkdir -p $T/outside; echo stolen > $T/outside/wpa_supplicant.conf; echo stolen > $T/outside/authorized_keys; echo "rm -r /mnt/data/techo5-linux; ln -s /outside /mnt/data/techo5-linux" > $T/nand/at_userdata'
+	[ "$(cat "$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf")" = own ] && [ "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own ] &&
+		grep -q "not copying /mnt/data/techo5-linux/authorized_keys" "$T/log"
+	verdict $? "nothing outside userdata is copied through a folder link"
+	data_case "an SSH key file over the limit" \
+		'image_has keys; echo "head -c 65537 /dev/zero | tr \"\\\\000\" x > /mnt/data/techo5-linux/authorized_keys" > $T/nand/at_userdata'
+	expect_test "an oversized SSH key file is left out and the image's key stays" "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own
+
+	for want in both-failing:000 normal:006 normal:017; do
+		reason="chosen opendot,boot-reason '${want%:*}\\000'; chosen opendot,fail-count '\\000\\000\\000\\${want#*:}'"
+		data_case "reason and count $want" "image_has marker wifi keys; $reason"
+		data_left "reason and count $want"
+		data_case "reason and count $want, image without the switch" "image_has wifi keys; $reason"
+		data_used "reason and count $want, image without the switch"
+		for part in wifi keys; do
+			data_case "reason and count $want, image with only its own $part" "image_has marker $part; $reason"
+			data_used "reason and count $want, image with only its own $part"
+		done
+	done
+	for want in "zero:\\000\\000\\000\\000" "five:\\000\\000\\000\\005" "of three bytes:\\000\\000\\006" "of no bytes:"; do
+		data_case "a fail count ${want%%:*}" "image_has marker wifi keys; chosen opendot,fail-count '${want#*:}'"
+		data_used "a fail count ${want%%:*}"
+	done
+
+	data_case "userdata that does not mount" 'image_has marker wifi keys; : > $T/nand/no_userdata'
+	[ ! -e "$N/data-skipped" ] && [ "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own ] && grep -q "userdata did not mount read-only" "$T/log"
+	verdict $? "the settings of the image stay when userdata does not mount"
+	data_case "userdata that does not unmount" 'image_has marker wifi keys; : > $T/nand/busy_userdata'
+	grep -qx 'umount -l /mnt/data' "$T/events" && [ -f "$N/data-skipped" ]
+	verdict $? "userdata that does not unmount is detached and the system leaves it alone"
+	case_tree b 0
+	: > "$T/nand/busy_userdata"
+	run
+	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && grep -q "userdata did not unmount; resetting" "$T/log" && ! grep -q switch_root "$T/events"
+	verdict $? "without the switch, userdata that does not unmount still resets"
+}
+
 wifi_tests() {
 	if [ ! -f "$WIFI_AGENT" ] || [ ! -x "$WIFI_AGENT" ]; then
 		echo "WIFI_AGENT is not an executable file" >&2
@@ -1173,6 +1283,7 @@ init_tests() {
 
 	api_key_tests
 	ca_tests
+	data_tests
 	[ -z "${WIFI_AGENT:-}" ] || wifi_tests
 
 	for trial in 0 1; do
@@ -1272,7 +1383,11 @@ mount --move /dev /newroot/dev"
 		case_tree "$slot" 1; writable_tree "cache"; boots "writable MTD, trial slot $slot, guard 'cache'" "$n"
 		case_tree "$slot" 0; writable_tree "cache"; boots "writable MTD, committed slot $slot, guard 'cache'" "$n"
 		case_tree "$slot" 0; writable_tree "cache boot_$other system_$other"; boots "writable MTD, committed slot $slot, guard with the slot $other volumes" "$n"
+		case_tree "$slot" 0; writable_tree "cache boot_$other system_$other userdata"; boots "writable MTD, committed slot $slot, guard with the slot $other volumes and userdata" "$n"
 		case_tree "$slot" 1; writable_tree "cache boot_$other system_$other"; refuses_unattached "trial slot $slot with a slot list" "refusing to attach UBI"
+		case_tree "$slot" 1; writable_tree "cache boot_$other system_$other userdata"; refuses_unattached "trial slot $slot with a slot list and userdata" "refusing to attach UBI"
+		case_tree "$slot" 1; writable_tree "cache userdata"; refuses_unattached "trial slot $slot with userdata" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "cache userdata"; refuses_unattached "committed slot $slot with userdata alone" "refusing to attach UBI"
 		case_tree "$slot" 0; writable_tree "cache boot_$slot system_$slot"; refuses_unattached "guard naming the running slot $slot" "refusing to attach UBI"
 		case_tree "$slot" 0; writable_tree "cache boot_$other"; refuses_unattached "guard naming only boot_$other" "refusing to attach UBI"
 		case_tree "$slot" 0; writable_tree "cache system_$other boot_$other"; refuses_unattached "guard with the volumes in another order" "refusing to attach UBI"

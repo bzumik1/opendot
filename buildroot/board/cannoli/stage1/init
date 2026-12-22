@@ -11,6 +11,9 @@ GUARD=/sys/class/ubi/opendot_guard
 BLOCK_BYTES=4096
 CA_LIMIT=65536
 MAX_KEY_FILE=256
+COPY_BLOCKS=16
+WRITABLE=etc/opendot/writable-data
+SKIPPED=etc/opendot/data-skipped
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -29,10 +32,54 @@ fail() {
 	exit 1
 }
 
+inside_data() {
+	case "$(readlink -f "$1")" in
+	"$DATA"/*) ;;
+	*) return 1 ;;
+	esac
+}
+
+take_copy() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] && inside_data "$1" || return 1
+	[ ! -d "$2" ] && mkdir -p "$(dirname "$2")" || return 1
+	rm -f "$2.new" "$2.probe" || return 1
+	dd if="$1" of="$2.probe" bs="$BLOCK_BYTES" skip="$COPY_BLOCKS" count=1 2> /dev/null && [ ! -s "$2.probe" ] || return 1
+	dd if="$1" of="$2.new" bs="$BLOCK_BYTES" count="$COPY_BLOCKS" 2> /dev/null && [ -s "$2.new" ] || return 1
+	chmod "$3" "$2.new" && mv "$2.new" "$2"
+}
+
 take() {
-	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
-	mkdir -p "$(dirname "$2")"
-	cat "$1" > "$2" && chmod "$3" "$2" && log "copied $1"
+	[ -e "$1" ] || [ -L "$1" ] || return 1
+	take_status=0
+	take_copy "$@" || take_status=1
+	rm -f "$2.new" "$2.probe" 2> /dev/null
+	if [ "$take_status" -eq 0 ]; then
+		log "copied $1"
+	else
+		log "not copying $1: it is not a plain file of 1 to $((COPY_BLOCKS * BLOCK_BYTES)) bytes inside userdata, or it could not be copied"
+	fi
+	return "$take_status"
+}
+
+take_keys() {
+	keys=$NEWROOT/root/.ssh/authorized_keys
+	mkdir -p "$NEWROOT/root/.ssh"
+	chmod 0700 "$NEWROOT/root/.ssh"
+	{
+		[ ! -f "$keys" ] || [ -L "$keys" ] || cat "$keys"
+		for k in "$DATA/misc/echolocal/ssh/authorized_keys" "$DATA/techo5-linux/authorized_keys" "$DATA/techo5-linux/ssh/authorized_keys"; do
+			take "$k" "$keys.part" 0600 || continue
+			echo
+			cat "$keys.part"
+		done
+	} | grep -v '^[[:space:]]*$' | sort -u > "$keys.all"
+	rm -f "$keys.part"
+	if [ -s "$keys.all" ]; then
+		mv "$keys.all" "$keys"
+		chmod 0600 "$keys"
+	else
+		rm -f "$keys.all"
+	fi
 }
 
 take_wifi() {
@@ -214,6 +261,26 @@ verify_system() {
 	log "$SYSTEM_VOLUME matches the system manifest, SHA-256 $sha256"
 }
 
+own_access() {
+	for own in etc/wpa_supplicant/wpa_supplicant.conf root/.ssh/authorized_keys; do
+		[ -f "$NEWROOT/$own" ] && [ ! -L "$NEWROOT/$own" ] && [ -s "$NEWROOT/$own" ] || return 1
+	done
+}
+
+both_failing() {
+	[ -e "$CHOSEN/opendot,boot-reason" ] && [ "$(property opendot,boot-reason)" = 'both-failing!.' ] && return 0
+	[ -e "$CHOSEN/opendot,fail-count" ] || return 1
+	case "$(od -An -v -tx1 "$CHOSEN/opendot,fail-count" | tr -d ' \n')" in
+	0000000[6-9a-f]) return 0 ;;
+	esac
+	return 1
+}
+
+skip_data() {
+	mkdir -p "$NEWROOT/${SKIPPED%/*}"
+	: > "$NEWROOT/$SKIPPED"
+}
+
 publish_identity() {
 	mkdir -p "${IDENTITY%/*}" &&
 		rm -rf "$IDENTITY" "$IDENTITY.new" &&
@@ -242,7 +309,7 @@ if [ $((flags & 0x400)) -ne 0 ]; then
 	other=b
 	[ "$slot" = a ] || other=a
 	case "$handoff:$guard" in
-	trial:cache | untried:cache | committed:cache | "committed:cache boot_$other system_$other") ;;
+	trial:cache | untried:cache | committed:cache | "committed:cache boot_$other system_$other" | "committed:cache boot_$other system_$other userdata") ;;
 	*) fail "mtd$mtd is writable and the write guard allows '$guard', wrong for slot $slot in a $slot_source, refusing to attach UBI" ;;
 	esac
 	log "mtd$mtd is writable; the write guard allows: $guard"
@@ -284,24 +351,28 @@ mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,work
 [ -x "$NEWROOT/sbin/init" ] || fail "$SYSTEM_VOLUME has no /sbin/init"
 
 umask 077
-if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
+writable=0
+[ "$handoff" = unmanaged ] || [ ! -f "$NEWROOT/$WRITABLE" ] || writable=1
+if [ "$writable" = 1 ] && both_failing && own_access; then
+	log "both slots keep failing; leaving userdata alone and using the image's own settings"
+	skip_data
+elif mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
 	take_wifi
-	mkdir -p "$NEWROOT/root/.ssh"
-	chmod 0700 "$NEWROOT/root/.ssh"
-	keys=$NEWROOT/root/.ssh/authorized_keys
-	for k in "$keys" "$DATA/misc/echolocal/ssh/authorized_keys" "$DATA/techo5-linux/authorized_keys" "$DATA/techo5-linux/ssh/authorized_keys"; do
-		[ -f "$k" ] && [ ! -L "$k" ] || continue
-		cat "$k"
-		echo
-		[ "$k" = "$keys" ] || log "copied $k"
-	done | grep -v '^[[:space:]]*$' | sort -u > "$keys.new"
-	mv "$keys.new" "$keys"
-	chmod 0600 "$keys"
+	take_keys
 	take "$DATA/techo5-linux/dropbear/dropbear_ed25519_host_key" "$NEWROOT/etc/dropbear/dropbear_ed25519_host_key" 0600
 	take "$DATA/techo5-linux/wlan-mac" "$NEWROOT/etc/opendot/wlan-mac" 0644
 	[ -L "$DATA/opendot" ] || take_key "$DATA/opendot/api.key" "$NEWROOT/etc/opendot/api.key"
 	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/ha-ca.pem" "$NEWROOT/etc/opendot/ha-ca.pem" 0600 "$CA_LIMIT"
-	umount "$DATA" || fail "userdata did not unmount"
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/name" "$NEWROOT/etc/opendot/name" 0644 64
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/satellite.args" "$NEWROOT/etc/opendot/satellite.args" 0600 4096
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/room-temp.conf" "$NEWROOT/etc/opendot/room-temp.conf" 0644 4096
+	if ! umount "$DATA"; then
+		if [ "$writable" != 1 ] || ! umount -l "$DATA"; then
+			fail "userdata did not unmount"
+		fi
+		log "userdata did not unmount; it was detached and stays unused in this boot"
+		skip_data
+	fi
 else
 	log "userdata did not mount read-only; using the image's own settings"
 fi

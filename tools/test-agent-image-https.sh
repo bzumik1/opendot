@@ -64,6 +64,7 @@ content=
 for arg in "$@"; do
 	[ "$arg" != opendot-boot-observe ] || { kind=observer; binary=opendot-boot-observe; }
 	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
+	[ "$arg" != opendot-data-save ] || { kind=datastore; binary=opendot-data-save; }
 	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
 	[ "$arg" != ul9-button ] || { kind=ul9; content=opendot-agent-ul9; }
 done
@@ -104,7 +105,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_WRITABLE_DATA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -149,6 +150,8 @@ OPENDOT_UL9_RING=${6:-0}
 OPENDOT_UL9_BUTTON=${7:-0}
 -e
 OPENDOT_MUTE_DIAG=${8:-0}
+-e
+OPENDOT_WRITABLE_DATA=${9:-0}
 opendot-buildroot
 sh
 -euc
@@ -374,6 +377,35 @@ run_build_image env OPENDOT_MUTE_DIAG=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TES
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_MUTE_DIAG requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses mute diagnostics with the stock loader"
 
+mkdir -p "$WORK/access"
+echo wifi > "$WORK/access/wpa_supplicant.conf"
+echo key > "$WORK/access/authorized_keys"
+for data in 0 1; do
+	run_build_image env OPENDOT_WRITABLE_DATA="$data" OPENDOT_LOCAL_DIR="$WORK/access" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	expected_run all 0 0 0 0 0 0 0 "$data" | sed "s#^$WORK/out:/out\$#&\n-v\n$WORK/access:/local:ro#" > "$WORK/expected"
+	run_logged > "$WORK/actual"
+	check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_WRITABLE_DATA=$data"
+done
+for value in "" 2 yes 01; do
+	run_build_image env OPENDOT_WRITABLE_DATA="$value" OPENDOT_LOCAL_DIR="$WORK/access" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_WRITABLE_DATA must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_WRITABLE_DATA='$value' before any docker call"
+done
+run_build_image env OPENDOT_WRITABLE_DATA=1 OPENDOT_LOCAL_DIR="$WORK/access" OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_WRITABLE_DATA requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses writable data with the stock loader"
+for file in wpa_supplicant.conf authorized_keys; do
+	mv "$WORK/access/$file" "$WORK/access.keep"
+	for state in missing empty; do
+		[ "$state" = missing ] || : > "$WORK/access/$file"
+		run_build_image env OPENDOT_WRITABLE_DATA=1 OPENDOT_LOCAL_DIR="$WORK/access" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+		status=$?
+		check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_WRITABLE_DATA needs $WORK/access/$file" "$WORK/image.out"' "build-image refuses writable data with $state $file"
+	done
+	mv "$WORK/access.keep" "$WORK/access/$file"
+done
+
 mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 echo "stub library" > "$WORK/staging/usr/lib/libasound.so"
 echo "stub pkg-config" > "$WORK/staging/usr/lib/pkgconfig/alsa.pc"
@@ -418,7 +450,7 @@ import os
 import sys
 
 work = "@WORK@"
-prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen", "ul9-button": "/ul9-gen"}.get(sys.argv[1], "/gen")
+prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "datastore": "/datastore-gen", "ul9-ring": "/ul9-gen", "ul9-button": "/ul9-gen"}.get(sys.argv[1], "/gen")
 with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
 with open(work + prefix + ".state", "w") as handle:
@@ -449,13 +481,19 @@ done
 echo "licence extra" > "$WORK/sysroot/share/doc/rust/licenses/EXTRA-LICENSE.txt"
 echo "not a licence" > "$WORK/sysroot/share/doc/rust/licenses/README.md"
 
+DATA_INIT_SRC=$WORK/opendot/buildroot/board/cannoli/writable-data/S42opendot-data
+mkdir -p "$(dirname "$DATA_INIT_SRC")"
+printf '#!/bin/sh\necho data init stub\n' > "$DATA_INIT_SRC"
+chmod 755 "$DATA_INIT_SRC"
+
 KEEP_TARGET=
 
 prepare_target() {
 	rm -f "$WORK/cargo.order" "$WORK/observer.env" "$WORK/observer.args" "$WORK/observer.cwd" \
 		"$WORK/observer-gen.args" "$WORK/observer-gen.state" "$WORK/improv.env" "$WORK/improv.args" "$WORK/improv.cwd" \
 		"$WORK/improv-gen.args" "$WORK/improv-gen.state" "$WORK/ul9.env" "$WORK/ul9.args" "$WORK/ul9.cwd" \
-		"$WORK/ul9-gen.args" "$WORK/ul9-gen.state"
+		"$WORK/ul9-gen.args" "$WORK/ul9-gen.state" "$WORK/datastore.env" "$WORK/datastore.args" "$WORK/datastore.cwd" \
+		"$WORK/datastore-gen.args" "$WORK/datastore-gen.state"
 	if [ -n "$KEEP_TARGET" ]; then
 		rm -f "$WORK/cargo.env" "$WORK/cargo.args" "$WORK/cargo.cwd" "$WORK/gen.args" "$WORK/gen.state"
 		return 0
@@ -1732,6 +1770,81 @@ rm -f "$WORK/ul9.nobinary"
 post_button_toolchain 1 0 1 1 1
 status=$?
 check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -s "$WORK/target/$BUTTON_TXT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 19 ]' "button: the build passes again after the failures with every option enabled"
+
+DATA_FILES="usr/bin/opendot-data-save etc/init.d/S42opendot-data etc/opendot/writable-data $NOTICE_DIR/datastore-crates.txt"
+
+post_data() {
+	value=$1
+	shift
+	run_post_build OPENDOT_WRITABLE_DATA="$value" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging" OPENDOT_LOCAL_DIR="$WORK/access" "$@" \
+		"$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+data_not_installed() {
+	for f in $DATA_FILES; do
+		[ ! -e "$WORK/target/$f" ] && [ ! -L "$WORK/target/$f" ] || return 1
+	done
+}
+
+data_installed() {
+	for f in $DATA_FILES; do
+		mode=755
+		case "$f" in etc/opendot/* | *.txt) mode=644 ;; esac
+		[ ! -L "$WORK/target/$f" ] && [ -s "$WORK/target/$f" ] && [ "$(stat -c %a "$WORK/target/$f")" = "$mode" ] || return 1
+	done
+	cmp -s "$DATA_INIT_SRC" "$WORK/target/etc/init.d/S42opendot-data" && [ "$(cat "$WORK/target/usr/bin/opendot-data-save")" = opendot-data-save ]
+}
+
+post_default
+status=$?
+check 'status_zero && [ ! -e "$WORK/datastore.args" ] && data_not_installed' "data: without the variable nothing is built or installed"
+post_data 0
+status=$?
+plain_notices=$(notice_count)
+check 'status_zero && [ ! -e "$WORK/datastore.args" ] && data_not_installed' "data: with 0 nothing is built or installed"
+
+post_data 1
+status=$?
+printf 'datastore\ncargo\n' > "$WORK/expected"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/cargo.order" && data_installed && [ "$(notice_count)" -eq $((plain_notices + 1)) ]' "data: 1 builds the helper before the agent and installs the four files"
+check 'grep -qx datastore/Cargo.toml "$WORK/datastore.args" && grep -qx -- --locked "$WORK/datastore.args" && [ "$(head -1 "$WORK/datastore-gen.args")" = datastore ] && grep -qx "stub notices profile datastore, 3 log lines" "$WORK/target/$NOTICE_DIR/datastore-crates.txt"' "data: the helper is built locked and has its own notices"
+check '[ -s "$WORK/target/etc/wpa_supplicant/wpa_supplicant.conf" ] && [ -s "$WORK/target/root/.ssh/authorized_keys" ]' "data: the image carries its own access files"
+KEEP_TARGET=1
+post_data 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ ! -e "$WORK/datastore.args" ] && data_not_installed && [ ! -e "$WORK/cargo-build/opendot-agent/datastore-cargo.json" ] && [ ! -e "$WORK/cargo-build/opendot-agent/datastore-crates.txt" ]' "data: a reused target with 0 loses all of it"
+
+for value in "" 2 yes 01; do
+	post_data "$value"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && data_not_installed && grep -q "OPENDOT_WRITABLE_DATA must be 0 or 1" "$WORK/post.out"' "data: post-build refuses OPENDOT_WRITABLE_DATA='$value' before cargo"
+done
+for file in wpa_supplicant.conf authorized_keys; do
+	mv "$WORK/access/$file" "$WORK/access.keep"
+	post_data 1
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && data_not_installed && grep -q "OPENDOT_WRITABLE_DATA needs $WORK/access/$file" "$WORK/post.out"' "data: post-build refuses 1 without $file before cargo"
+	mv "$WORK/access.keep" "$WORK/access/$file"
+done
+cp "$WORK/br2-config" "$WORK/br2-config.data"
+echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >> "$WORK/br2-config"
+post_data 1
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.order" ] && data_not_installed && grep -qi "stock.loader" "$WORK/post.out"' "data: the stock loader configuration is refused before cargo"
+mv "$WORK/br2-config.data" "$WORK/br2-config"
+for what in datastore datastore-gen; do
+	touch "$WORK/$what.fail"
+	post_data 1
+	status=$?
+	check 'status_nonzero && data_not_installed' "data: a failing $what installs nothing"
+	rm -f "$WORK/$what.fail"
+done
+mv "$DATA_INIT_SRC" "$DATA_INIT_SRC.keep"
+post_data 1
+status=$?
+check 'status_nonzero && data_not_installed && grep -q "S42opendot-data is missing or empty" "$WORK/post.out"' "data: a missing start script prevents the installation"
+mv "$DATA_INIT_SRC.keep" "$DATA_INIT_SRC"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]
