@@ -9,6 +9,7 @@ import pathlib
 import resource
 import time
 
+from homeassistant.components.http.config import async_get_and_load_store
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry, entity_registry
 
@@ -361,6 +362,7 @@ async def combined(hass, entry, agents, agent, tree, procfs, report, directory):
 
 
 async def scenario(hass, directory, agents, key, wrong_key):
+    await (await async_get_and_load_store(hass)).async_promote_pending()
     tree, procfs = Sys(directory / "sysfs"), Proc(directory / "proc")
     tree.bench()
     procfs.bench()
