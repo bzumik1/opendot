@@ -533,13 +533,17 @@ impl State {
             self.melody = None;
         } else if self.open && self.melody.is_none() {
             self.cue = None;
+            self.refused = false;
             self.melody = Some(Melody {
                 since: now,
                 pass: 0,
                 next: now,
             });
         }
-        self.cue = self.cue.filter(|cue| now < cue.until);
+        if self.cue.is_some_and(|cue| cue.until <= now) {
+            self.cue = None;
+            self.refused = false;
+        }
         ticked
     }
 
@@ -625,8 +629,8 @@ impl Timers {
             eprintln!(
                 "timers: restored {running} running, {paused} paused and {ringing} ringing timers, {missed} ended too long ago"
             );
-            if elapsed.is_none() && running > 0 {
-                eprintln!("timers: no clock tells how long the device was off, the running timers may end late");
+            if elapsed.is_none() && running + ringing > 0 {
+                eprintln!("timers: no clock tells how long the device was off, the timers may end late");
             }
             book
         });
