@@ -17,8 +17,9 @@ RAM = 0x40000000
 RAMOOPS, RAMOOPS_SIZE = 0x44410000, 0xE0000
 CONSOLE, CONSOLE_SIZE = 0x4449F000, 0x40000
 NAND_MEMORY = 1088
-PHASES = """prepare slot_b cut_cache record_b forward_a uboot_first uboot_cut uboot_second
-rollback_cut rollback_again""".split()
+PHASES = """prepare provision_early provision_late slot_b cut_cache record_b forward_a uboot_first uboot_cut uboot_second
+rollback_cut rollback_cache rollback_swap rollback_end no_files no_files_end rollback_again""".split()
+SAVE_BEFORE, RESTORE_BEFORE = "rollback_cache", "rollback_again"
 
 
 def require(condition, reason):
@@ -127,9 +128,13 @@ def nand(work, sqfs, oracle):
     fixtures = tree(kit, "kit")
     init = (HERE / "guest-nand.sh").read_bytes()
     base = b"".join((work / "parts" / name).read_bytes() for name in ("base.cpio", "overlay.cpio"))
-    memory = work / "nand.mem"
+    memory, copy = work / "nand.mem", work / "nand.copy"
     memory.unlink(missing_ok=True)
     for phase in PHASES:
+        if phase == SAVE_BEFORE:
+            shutil.copyfile(memory, copy)
+        if phase == RESTORE_BEFORE:
+            os.replace(copy, memory)
         initrd = work / "nand.cpio"
         initrd.write_bytes(base + archive(init, {**fixtures, **tree(saved, "kit/saved")}))
         log = work / f"nand-{phase}.txt"
@@ -153,8 +158,8 @@ def nand(work, sqfs, oracle):
                 name, body = line.split()[1], []
             elif name:
                 body.append(line)
-        counts = [sum(line.startswith(word) for line in lines) for word in ("RUN ", "REFUSE ", "CUT ")]
-        print(f"PASSED {phase}: {counts[0]} commands, {counts[1]} refusals, {counts[2]} power cuts")
+        counts = [sum(line.startswith(word) for line in lines) for word in ("RUN ", "REFUSE ", "FAIL ", "CUT ")]
+        print(f"PASSED {phase}: {counts[0]} commands, {counts[1]} refusals, {counts[2]} expected failures, {counts[3]} power cuts")
     for name in (memory, work / "nand.cpio"):
         os.unlink(name)
 

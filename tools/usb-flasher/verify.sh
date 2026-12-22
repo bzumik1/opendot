@@ -36,6 +36,9 @@ rm -rf "$work/parts"
 python3 "$here/check_fit.py" --extract "$work/parts" "$fit" "$build" "$kit/reboot_arg"
 OPENDOT_KIT_BUILD=$build OPENDOT_KIT_DIR=$kit python3 "$here/test_check_fit.py"
 
+step "U-Boot containers"
+python3 "$here/test_check_uboot.py"
+
 step "slot records"
 set -- -std=c11 -O2 -Wall -Wextra -Werror -I "$abi" "$repo/bootctl/tests/oracle/driver.c" "$abi/opendot_ab.c"
 gcc "$@" -o "$work/oracle-host"

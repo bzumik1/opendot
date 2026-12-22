@@ -9,6 +9,8 @@ UBI=/sys/class/ubi
 RUN=/run/opendot-flash
 STATE=$RUN/rollback
 MNT=$RUN/userdata
+UNIT=$RUN/unit
+BASELINE=$MNT/opendot.before.tar
 LEB=258048
 RECORD_BYTES=$((2 * LEB))
 CACHE_BYTES=$((20 * LEB))
@@ -33,14 +35,15 @@ broken() {
 
 usage() {
 	cat >&2 << 'EOF'
-usage: opendot-flash attach
+usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash status
        opendot-flash write VOLUME FILE SHA256
        opendot-flash verify VOLUME BYTES SHA256
        opendot-flash rollback begin
        opendot-flash rollback VOLUME FILE SHA256
        opendot-flash rollback userdata BACKUP_TAR SHA256
-       opendot-flash provision STAGE_DIR NEW_BACKUP_TAR
+       opendot-flash provision STAGE_DIR BACKUP_TAR
+       opendot-flash baseline NEW_BACKUP_TAR
        opendot-flash detach
 EOF
 	exit 2
@@ -107,6 +110,18 @@ locate() {
 	node=/dev/ubi0_$id
 	dir=$UBI/ubi0_$id
 	[ -c "$node" ] || die "$node is missing"
+}
+
+unit_now() {
+	locate idme_nand
+	[ "$(busybox wc -c < "$node" 2> /dev/null)" = "$capacity" ] || die "idme_nand cannot be read in full"
+	digest < "$node"
+}
+
+unit_gate() {
+	[ -f "$UNIT" ] || die "the unit is not confirmed, detach and run: opendot-flash attach UNIT_SHA256"
+	unit=$(unit_now)
+	[ "$(value "$UNIT")" = "$unit" ] || die "this is not the unit that was confirmed at attach"
 }
 
 clean() {
@@ -237,6 +252,95 @@ system_build() {
 	busybox head -c "$used" "$node" | digest | busybox cut -c1-16
 }
 
+words() {
+	busybox dd if="$1" bs=4 skip="$2" count="$3" 2> /dev/null | busybox hexdump -v -e '"0x" 4/1 "%02x" " "'
+}
+
+text_at() {
+	busybox dd if="$1" bs=1 skip="$2" count="$3" 2> /dev/null | busybox tr '\0\n' '\n?' | busybox head -n 1
+}
+
+fdt_header() {
+	fdt=$1
+	fdt_bytes=$2
+	fdt_words=$(words "$fdt" 0 10)
+	set -- $fdt_words
+	[ $# -eq 10 ] && [ "$1" = 0xd00dfeed ] || die "$fdt is not a FIT"
+	fdt_total=$(($2))
+	fdt_at=$(($3))
+	fdt_end=$(($3 + ${10}))
+	fdt_names=$(($4))
+	fdt_names_end=$(($4 + $9))
+	[ $(($6)) -eq 17 ] || die "$fdt is a FIT of version $(($6)), not 17"
+	[ "$fdt_total" -le "$fdt_bytes" ] || die "$fdt is cut, its FIT has $fdt_total bytes"
+	[ "$fdt_at" -ge 40 ] && [ $((fdt_at % 4)) -eq 0 ] && [ "$fdt_end" -le "$fdt_total" ] &&
+		[ "$fdt_names" -ge 40 ] && [ "$fdt_names_end" -le "$fdt_total" ] || die "$fdt has a damaged FIT header"
+}
+
+check_container() {
+	fdt_header "$1" "$2"
+	[ "$(busybox tail -c "+$((fdt_total + 1))" "$fdt" | busybox tr -d '\0' | busybox head -c 1 | busybox wc -c)" -eq 0 ] ||
+		die "$fdt has data behind its FIT"
+	fdt_path='' fdt_depth=0 fdt_steps=0 fdt_declared=0 fdt_found=0 fdt_closed=0
+	while :; do
+		fdt_steps=$((fdt_steps + 1))
+		[ "$fdt_steps" -le 500 ] && [ $((fdt_at + 4)) -le "$fdt_end" ] || die "$fdt has a damaged FIT structure"
+		fdt_words=$(words "$fdt" $((fdt_at / 4)) 3)
+		set -- $fdt_words
+		case ${1:-} in
+		0x00000001)
+			fdt_name=$(text_at "$fdt" $((fdt_at + 4)) 64)
+			[ "${#fdt_name}" -lt 64 ] || die "$fdt has a node name of 64 characters or more"
+			fdt_at=$((fdt_at + 4 + (${#fdt_name} + 4) / 4 * 4))
+			[ "$fdt_depth" -eq 0 ] || fdt_path=$fdt_path/$fdt_name
+			fdt_depth=$((fdt_depth + 1))
+			fdt_closed=0
+			[ "$fdt_depth" -ne 3 ] || fdt_declared=0
+			;;
+		0x00000002)
+			if [ "$fdt_depth" -eq 3 ]; then
+				case $fdt_path in
+				/configurations/*)
+					[ "$fdt_declared" -eq 1 ] || die "$fdt has no anti-rollback-version in $fdt_path"
+					[ "$fdt_path" != /configurations/conf-1 ] || fdt_found=1
+					;;
+				esac
+			fi
+			fdt_path=${fdt_path%/*}
+			fdt_depth=$((fdt_depth - 1))
+			fdt_closed=1
+			fdt_at=$((fdt_at + 4))
+			[ "$fdt_depth" -gt 0 ] || break
+			;;
+		0x00000003)
+			[ $# -eq 3 ] && [ "$fdt_depth" -gt 0 ] && [ "$fdt_closed" -eq 0 ] && [ $((fdt_at + 12 + $2)) -le "$fdt_end" ] &&
+				[ $((fdt_names + $3)) -lt "$fdt_names_end" ] || die "$fdt has a damaged FIT property"
+			if [ "$(text_at "$fdt" $((fdt_names + $3)) 22)" = anti-rollback-version ]; then
+				[ $(($2)) -eq 4 ] || die "$fdt has an anti-rollback-version of $(($2)) bytes in $fdt_path"
+				fdt_value=$(words "$fdt" $((fdt_at / 4 + 3)) 1)
+				[ "$fdt_value" = "0x00000002 " ] ||
+					die "$fdt declares anti-rollback-version $(($fdt_value)) in $fdt_path, only 2 may ever be written"
+				[ "$fdt_depth" -ne 3 ] || fdt_declared=1
+			fi
+			fdt_at=$((fdt_at + 12 + ($2 + 3) / 4 * 4))
+			;;
+		0x00000004) fdt_at=$((fdt_at + 4)) ;;
+		*) die "$fdt has a damaged FIT structure" ;;
+		esac
+	done
+	[ $((fdt_at + 4)) -le "$fdt_end" ] && [ "$(words "$fdt" $((fdt_at / 4)) 1)" = "0x00000009 " ] || die "$fdt has a damaged FIT structure"
+	[ "$fdt_found" -eq 1 ] || die "$fdt has no /configurations/conf-1 with an anti-rollback-version"
+	say "container: anti-rollback-version 2 in every configuration"
+}
+
+check_system() {
+	[ "$(magic "$1")" = 68737173 ] || die "$1 is not a SquashFS"
+	[ "$2" -ge 96 ] || die "$1 is cut"
+	used=$(busybox head -c 48 "$1" | busybox tail -c 8 | busybox hexdump -v -e '1/1 "%u "')
+	set -- "$1" "$2" $used
+	[ $(($7 | $8 | $9 | ${10})) -eq 0 ] && [ $(($3 | $4 << 8 | $5 << 16 | $6 << 24)) -le "$2" ] || die "$1 is cut"
+}
+
 check_file() {
 	[ -f "$2" ] && [ ! -L "$2" ] && [ -s "$2" ] || die "$2 is not a regular file with content"
 	sha_ok "$3"
@@ -247,10 +351,13 @@ check_file() {
 	case $1 in
 	uboot_a | uboot_b)
 		[ "$bytes" -eq "$capacity" ] || die "$2 is not a packed container of $capacity bytes"
-		[ "$(magic "$2")" = d00dfeed ] || die "$2 is not a FIT"
+		check_container "$2" "$bytes"
 		;;
-	boot_a | boot_b) [ "$(magic "$2")" = d00dfeed ] || die "$2 is not a FIT" ;;
-	system_a | system_b) [ "$(magic "$2")" != d00dfeed ] || die "$2 is a FIT, not a system" ;;
+	boot_a | boot_b)
+		[ "$bytes" -ne $((4 * LEB)) ] || die "$2 has the size of a U-Boot container, not of a kernel FIT"
+		fdt_header "$2" "$bytes"
+		;;
+	system_a | system_b) check_system "$2" "$bytes" ;;
 	cache)
 		[ "$bytes" -eq "$RECORD_BYTES" ] || [ "$bytes" -eq "$CACHE_BYTES" ] ||
 			die "a cache image has $RECORD_BYTES or $CACHE_BYTES bytes"
@@ -340,13 +447,32 @@ store() {
 	say "VERIFIED $1 $bytes bytes $3, upd_marker 0, corrupted 0"
 }
 
+let_go() {
+	rm -f "$UNIT"
+	[ "$1" -eq 0 ] || ubidetach -d 0 || broken "$2, and ubidetach failed: UBI is still attached"
+	[ "$1" -eq 0 ] || broken "$2; UBI was attached for this check, which may move or erase blocks, and is detached again"
+	broken "$2; UBI stays attached"
+}
+
 do_attach() {
+	[ $# -le 1 ] || usage
+	[ $# -eq 0 ] || sha_ok "$1"
 	mtd_gate
+	mkdir -p "$RUN"
+	rm -f "$UNIT"
+	attached=0
 	if [ ! -d "$UBI/ubi0" ]; then
 		ubiattach -m 7 -d 0 || broken "ubiattach"
+		attached=1
 	fi
-	ubi_gate
+	reason=$( (ubi_gate) 2>&1) || let_go "$attached" "${reason#*REFUSED: }"
+	if [ $# -eq 1 ]; then
+		reason=$(unit_now 2>&1) || let_go "$attached" "${reason#*REFUSED: }"
+		[ "$reason" = "$1" ] || let_go "$attached" "this is another unit, its fingerprint is $reason"
+		echo "$1" > "$UNIT"
+	fi
 	do_status
+	[ -f "$UNIT" ] || say "the unit is not confirmed, nothing can be written"
 }
 
 do_status() {
@@ -357,6 +483,7 @@ do_status() {
 		locate "${entry%%:*}"
 		say "volume $id ${entry%%:*} upd_marker $(value "$dir/upd_marker") corrupted $(value "$dir/corrupted")"
 	done
+	say "unit $(unit_now)"
 	read_cache
 	describe "cache"
 }
@@ -365,6 +492,7 @@ do_write() {
 	[ $# -eq 3 ] || usage
 	[ ! -e "$STATE" ] || die "a rollback is in progress, use: opendot-flash rollback"
 	ubi_gate
+	unit_gate
 	check_file "$@"
 	slot_gate "$1" strict
 	uboot_gate "$1" "$bytes" "$3"
@@ -399,6 +527,7 @@ do_verify() {
 	locate "$1"
 	[ "$2" -le "$capacity" ] || die "$1 has only $capacity bytes"
 	holds "$1" "$2" "$3" || broken "$1 does not hold this content, or its upd_marker is not 0"
+	blank_after "$1" "$2" || broken "$1 holds more than these $2 bytes"
 	say "VERIFIED $1 $2 bytes $3, upd_marker 0, corrupted 0"
 }
 
@@ -420,6 +549,7 @@ finish_step() {
 rollback_begin() {
 	[ ! -e "$STATE" ] || die "a rollback is already in progress, the next step is $(next_step)"
 	ubi_gate
+	unit_gate
 	uboot_pair_gate
 	read_cache
 	describe "cache"
@@ -444,6 +574,7 @@ do_rollback() {
 	step=$(next_step)
 	[ "${step%% *}" = "$1" ] || die "the next rollback step is $step"
 	ubi_gate
+	unit_gate
 	if [ "$1" = userdata ]; then
 		restore_userdata "$2" "$3"
 		finish_step
@@ -484,15 +615,48 @@ leave_userdata() {
 }
 
 fingerprint() {
-	(
-		cd "$MNT"
-		busybox find . -path ./opendot -prune -o -path './techo5-linux*' -print | busybox sort | while IFS= read -r name; do
-			busybox ls -ldn "$name"
-			if [ -f "$name" ] && [ ! -L "$name" ]; then
-				busybox sha256sum < "$name"
-			fi
-		done
-	) | digest
+	(cd "$MNT" && busybox find . -path ./opendot -prune -o -path './techo5-linux*' -print) > "$RUN/found" || return 1
+	busybox sort "$RUN/found" > "$RUN/names" || return 1
+	: > "$RUN/prints"
+	while IFS= read -r entry; do
+		busybox ls -ldn "$MNT/$entry" >> "$RUN/prints" || return 1
+		if [ -f "$MNT/$entry" ] && [ ! -L "$MNT/$entry" ]; then
+			busybox sha256sum < "$MNT/$entry" >> "$RUN/prints" || return 1
+		fi
+	done < "$RUN/names"
+	digest < "$RUN/prints"
+}
+
+unchanged() {
+	after=$(fingerprint) || broken "techo5-linux cannot be read in full"
+	[ "$after" = "$1" ] || broken "techo5-linux changed"
+}
+
+has_baseline() {
+	[ -e "$BASELINE" ] || [ -L "$BASELINE" ] || return 1
+	[ -f "$BASELINE" ] && [ ! -L "$BASELINE" ] && [ -s "$BASELINE" ] || die "the first backup on userdata is not a regular file"
+}
+
+copy_out() {
+	busybox cat "$BASELINE" > "$1" && busybox cmp -s "$BASELINE" "$1" || broken "copying the first backup to $1"
+	say "first backup of userdata/opendot: SHA-256 $(digest < "$1") $1"
+}
+
+save_baseline() {
+	if [ -d "$MNT/opendot" ]; then
+		busybox tar -cf "$1" -C "$MNT" opendot || broken "saving userdata/opendot"
+	else
+		busybox head -c 1024 /dev/zero > "$1"
+	fi
+	unmount_userdata
+	mount_userdata rw
+	busybox cat "$1" > "$BASELINE.new" || broken "writing the first backup to userdata"
+	busybox sync
+	mv "$BASELINE.new" "$BASELINE" || broken "writing the first backup to userdata"
+	unmount_userdata
+	mount_userdata ro
+	busybox cmp -s "$1" "$BASELINE" || broken "the first backup on userdata differs"
+	say "saved the first backup of userdata/opendot, also on userdata: SHA-256 $(digest < "$1") $1"
 }
 
 plain() {
@@ -525,7 +689,11 @@ check_stage() {
 			[ "$(busybox wc -l < "$path")" -eq 1 ] && busybox grep -qxE '[a-z0-9]([a-z0-9-]*[a-z0-9])?' "$path" ||
 				die "name is not 1 to 31 lowercase letters, digits and hyphens on one line"
 			;;
-		satellite.args) plain "$path" 1 4096 ;;
+		satellite.args)
+			plain "$path" 1 4096
+			! busybox grep -qiE '^[[:space:]]*--output|speaker' "$path" ||
+				die "satellite.args sets an output, and playback is on hold"
+			;;
 		ota) [ -d "$path" ] && [ ! -L "$path" ] || die "$path is not a directory" ;;
 		*) die "$path does not belong into userdata/opendot" ;;
 		esac
@@ -554,9 +722,10 @@ not_authorized() {
 }
 
 copy_in() {
-	busybox cat "$1" > "$2.new"
-	chmod 0600 "$2.new"
-	mv "$2.new" "$2"
+	busybox cat "$1" > "$2.new" && chmod 0600 "$2.new" || broken "writing $2"
+	busybox sync
+	mv "$2.new" "$2" || broken "writing $2"
+	busybox sync
 }
 
 compare_in() {
@@ -569,8 +738,8 @@ do_provision() {
 	stage=${1%/}
 	backup=$2
 	[ ! -e "$STATE" ] || die "a rollback is in progress"
-	[ ! -e "$backup" ] && [ ! -L "$backup" ] || die "$backup already exists"
 	ubi_gate
+	unit_gate
 	locate userdata
 	clean || die "userdata has an upd_marker or is corrupted"
 	check_stage "$stage"
@@ -578,30 +747,33 @@ do_provision() {
 	trap leave_userdata EXIT
 	not_authorized "$stage"
 	[ ! -L "$MNT/opendot" ] || die "userdata/opendot is a symbolic link"
+	[ ! -e "$MNT/opendot" ] || [ -d "$MNT/opendot" ] || die "userdata/opendot is not a directory"
 	[ -d "$MNT/techo5-linux" ] || die "userdata has no techo5-linux"
-	before=$(fingerprint)
-	if [ -d "$MNT/opendot" ]; then
-		busybox tar -cf "$backup" -C "$MNT" opendot || broken "saving userdata/opendot"
+	before=$(fingerprint) || die "techo5-linux cannot be read in full"
+	if has_baseline; then
+		if [ -e "$backup" ] || [ -L "$backup" ]; then
+			busybox cmp -s "$BASELINE" "$backup" || die "$backup is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR"
+		else
+			copy_out "$backup"
+		fi
+		say "an earlier provision may have changed userdata/opendot, the first backup is kept and no other is made"
 	else
-		busybox head -c 1024 /dev/zero > "$backup"
+		[ ! -e "$backup" ] && [ ! -L "$backup" ] || die "$backup already exists"
+		save_baseline "$backup"
 	fi
-	say "saved the previous userdata/opendot: SHA-256 $(digest < "$backup") $backup"
 	unmount_userdata
 	mount_userdata rw
-	mkdir -p "$MNT/opendot"
-	chmod 0700 "$MNT/opendot"
+	mkdir -p "$MNT/opendot" && chmod 0700 "$MNT/opendot" || broken "writing userdata/opendot"
 	for name in api.key ha-ca.pem name satellite.args; do
 		[ -f "$stage/$name" ] || continue
 		copy_in "$stage/$name" "$MNT/opendot/$name"
 	done
 	if [ -d "$stage/ota" ]; then
-		rm -rf "$MNT/opendot/ota.new"
-		mkdir "$MNT/opendot/ota.new"
+		rm -rf "$MNT/opendot/ota.new" && mkdir "$MNT/opendot/ota.new" || broken "writing userdata/opendot/ota"
 		for name in $OTA_FILES; do
 			copy_in "$stage/ota/$name" "$MNT/opendot/ota.new/$name"
 		done
-		rm -rf "$MNT/opendot/ota"
-		mv "$MNT/opendot/ota.new" "$MNT/opendot/ota"
+		rm -rf "$MNT/opendot/ota" && mv "$MNT/opendot/ota.new" "$MNT/opendot/ota" || broken "writing userdata/opendot/ota"
 	fi
 	unmount_userdata
 	mount_userdata ro
@@ -619,10 +791,30 @@ do_provision() {
 			say "VERIFIED userdata/opendot/ota/$name"
 		done
 	fi
-	[ "$(fingerprint)" = "$before" ] || broken "techo5-linux changed"
+	unchanged "$before"
 	say "VERIFIED techo5-linux unchanged"
 	unmount_userdata
 	trap - EXIT
+}
+
+do_baseline() {
+	[ $# -eq 1 ] || usage
+	[ ! -e "$1" ] && [ ! -L "$1" ] || die "$1 already exists"
+	ubi_gate
+	mount_userdata ro
+	trap leave_userdata EXIT
+	has_baseline || die "userdata holds no first backup, provision has changed nothing"
+	copy_out "$1"
+	unmount_userdata
+	trap - EXIT
+}
+
+restored() {
+	if [ -d "$check/opendot" ]; then
+		[ -d "$MNT/opendot" ] && [ ! -L "$MNT/opendot" ] && busybox diff -r "$check/opendot" "$MNT/opendot" > /dev/null
+	else
+		[ ! -e "$MNT/opendot" ] && [ ! -L "$MNT/opendot" ]
+	fi
 }
 
 restore_userdata() {
@@ -638,19 +830,35 @@ restore_userdata() {
 		[ "$(busybox ls -A "$check")" = opendot ] && [ -d "$check/opendot" ] && [ ! -L "$check/opendot" ] ||
 			die "$backup does not hold exactly the directory opendot"
 	fi
-	mount_userdata rw
-	trap leave_userdata EXIT
-	before=$(fingerprint)
-	rm -rf "$MNT/opendot"
-	[ ! -d "$check/opendot" ] || busybox tar -xpf "$backup" -C "$MNT" || broken "restoring userdata/opendot"
-	unmount_userdata
 	mount_userdata ro
-	if [ -d "$check/opendot" ]; then
-		busybox diff -r "$check/opendot" "$MNT/opendot" > /dev/null || broken "userdata/opendot differs from the backup"
-	else
-		[ ! -e "$MNT/opendot" ] || broken "userdata/opendot is still there"
+	trap leave_userdata EXIT
+	before=$(fingerprint) || die "techo5-linux cannot be read in full"
+	if has_baseline; then
+		busybox cmp -s "$backup" "$BASELINE" || die "$backup is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR"
+		unmount_userdata
+		mount_userdata rw
+		rm -rf "$MNT/opendot" || broken "removing userdata/opendot"
+		[ ! -d "$check/opendot" ] || busybox tar -xpf "$backup" -C "$MNT" || broken "restoring userdata/opendot"
+		unmount_userdata
+		mount_userdata ro
+		restored || broken "userdata/opendot differs from the backup"
+		unchanged "$before"
+		unmount_userdata
+		mount_userdata rw
+		rm -f "$BASELINE" "$BASELINE.new" || broken "removing the first backup from userdata"
+		unmount_userdata
+		mount_userdata ro
+		! has_baseline || broken "the first backup is still on userdata"
 	fi
-	[ "$(fingerprint)" = "$before" ] || broken "techo5-linux changed"
+	restored || die "userdata holds no first backup, and userdata/opendot differs from $backup"
+	if [ -e "$BASELINE.new" ]; then
+		unmount_userdata
+		mount_userdata rw
+		rm -f "$BASELINE.new" || broken "removing an unfinished backup from userdata"
+		unmount_userdata
+		mount_userdata ro
+	fi
+	unchanged "$before"
 	unmount_userdata
 	trap - EXIT
 	rm -rf "$check"
@@ -658,8 +866,13 @@ restore_userdata() {
 }
 
 do_detach() {
-	busybox sync
-	[ ! -d "$UBI/ubi0" ] || ubidetach -d 0 || broken "ubidetach"
+	mtd_gate
+	if [ -d "$UBI/ubi0" ]; then
+		[ "$(value "$UBI/ubi0/mtd_num")" = 7 ] || die "ubi0 is not on mtd7"
+		busybox sync
+		ubidetach -d 0 || broken "ubidetach"
+	fi
+	rm -f "$UNIT"
 	[ ! -d "$UBI/ubi0" ] || broken "ubi0 is still attached"
 	busybox sync
 	say "ubi0 is detached, now: reboot -f, then cut the power for 10 s"
@@ -668,12 +881,13 @@ do_detach() {
 command=${1:-}
 [ $# -eq 0 ] || shift
 case $command in
-attach) [ $# -eq 0 ] || usage; do_attach ;;
+attach) do_attach "$@" ;;
 status) [ $# -eq 0 ] || usage; do_status ;;
 write) do_write "$@" ;;
 verify) do_verify "$@" ;;
 rollback) do_rollback "$@" ;;
 provision) do_provision "$@" ;;
+baseline) do_baseline "$@" ;;
 detach) [ $# -eq 0 ] || usage; do_detach ;;
 *) usage ;;
 esac
