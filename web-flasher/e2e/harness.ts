@@ -243,7 +243,8 @@ export const watch = (page: Page, rig: Rig): void => {
   void page.addInitScript(() => {
     document.addEventListener('securitypolicyviolation', (event) => {
       const list = ((window as unknown as { __csp?: string[] }).__csp ??= [])
-      list.push(`${event.violatedDirective} ${event.blockedURI}`)
+      const tag = event.target instanceof Element ? ` ${event.target.tagName}` : ''
+      list.push(`${event.violatedDirective} ${event.blockedURI}${tag}`)
     })
   })
 }

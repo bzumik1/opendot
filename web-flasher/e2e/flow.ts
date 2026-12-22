@@ -88,13 +88,17 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByRole('button', { name: 'Start the backup' }).click()
     } else if (heading === 'Prepare the way back') {
       await page.getByRole('button', { name: 'Check the backup and prepare the way back' }).click()
-    } else if (heading === 'Second copy of the backup' && !(await present(page, 'Choose a folder on another disk'))) {
-      await page.getByText('Without a second copy').click()
-      await page.getByLabel(/ONE COPY/).fill('ONE COPY')
-      await page.getByRole('button', { name: 'Go on with one copy' }).click()
     } else if (heading === 'Second copy of the backup') {
-      await page.getByRole('button', { name: 'Choose a folder on another disk' }).click()
-      await page.getByRole('button', { name: 'Make and check the second copy' }).click()
+      const choose = page.getByRole('button', { name: 'Choose a folder on another disk' })
+      if ((await choose.count()) > 0) await choose.click()
+      const make = page.getByRole('button', { name: 'Make and check the second copy' })
+      if ((await choose.count()) > 0 || (await make.isEnabled())) {
+        await make.click()
+      } else {
+        await page.getByText('Without a second copy').click()
+        await page.getByLabel(/ONE COPY/).fill('ONE COPY')
+        await page.getByRole('button', { name: 'Go on with one copy' }).click()
+      }
     } else if (heading === 'Choose the release') {
       const [a, b] = bench.versions()
       await page.getByLabel('Choose the release folder').setInputFiles(bench.packageDir())
@@ -124,7 +128,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByRole('button', { name: 'Run the dry run' }).click()
     } else if (await present(page, 'Connect to U-Boot', true)) {
       bench.usb = new MockFastboot()
-      if (rig.firstReport) bench.usb.dry = `rec=${bench.baselineSeq(rig.firstReport) + 3} fc=0 slot=b act=BOOT fit=ok`
+      if (rig.firstReport) bench.decide(`rec=${bench.baselineSeq(rig.firstReport) + 3} fc=0 slot=b act=BOOT fit=ok`)
       await page.getByRole('button', { name: 'Connect to U-Boot', exact: true }).click()
     } else if (await present(page, 'Connect to the flasher', true)) {
       await page.getByRole('button', { name: 'Connect to the flasher', exact: true }).first().click()
