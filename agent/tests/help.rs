@@ -25,6 +25,14 @@ fn help_is_available_without_configuration() {
         usage.contains("--announce-ca PATH"),
         cfg!(feature = "announce-https")
     );
+    assert_eq!(
+        usage.contains("--media-source http://PRIVATE-IP:PORT/PATH/"),
+        cfg!(feature = "announce")
+    );
+    assert_eq!(
+        usage.contains("simulated-speaker"),
+        cfg!(feature = "announce")
+    );
     for flag in ["-h", "--help"] {
         assert_eq!(run(&[flag], 0), usage);
         assert_eq!(run(&["serve", flag], 0), usage);

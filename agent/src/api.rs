@@ -2233,6 +2233,12 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn enqueue(&self, _: &str, _: output::Order) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transport(&self, _: output::Transport) {}
+
         fn stop(&self) {}
     }
 
