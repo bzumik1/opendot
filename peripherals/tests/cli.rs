@@ -138,6 +138,10 @@ fn refuses_incomplete_options() {
         &["simulate", "--ceiling", "9", "--volume", "101"],
         &["inventory", "--ceiling", "9"],
         &["inventory", "--sysfs"],
+        &["inventory", "--proc", "/proc"],
+        &["telemetry", "--proc"],
+        &["telemetry", "--seconds", "1"],
+        &["telemetry", "--interface", "../wlan0"],
         &["inputs", "--seconds", "x"],
         &["mute-ring", "--sysfs", "/tmp"],
         &["mute-ring", "--mute", "off"],
@@ -194,4 +198,50 @@ fn inventory_requires_uniform_transfer_support() {
             inventory(false, "unexpected transfer capability");
         }
     }
+}
+
+#[test]
+fn telemetry_prints_every_value_and_changes_no_file() {
+    let root = Sysfs::new();
+    root.telemetry();
+    let sys = root.0.join("sys");
+    let proc = root.0.join("proc");
+    let args = [
+        "telemetry",
+        "--sysfs",
+        sys.to_str().unwrap(),
+        "--proc",
+        proc.to_str().unwrap(),
+    ];
+    let mut before = BTreeMap::new();
+    snapshot(&root.0, &mut before);
+    let out = run(&args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        concat!(
+            r#"{"cpu":{"millidegrees":33789,"passive_trip_millidegrees":85000,"#,
+            r#""headroom_millidegrees":51211,"current_khz":1100000,"minimum_khz":500000,"#,
+            r#""maximum_khz":2000000,"hardware_minimum_khz":500000,"#,
+            r#""hardware_maximum_khz":2000000,"cooling_state":0,"governor":"schedutil","#,
+            r#""throttled":false},"load":[0.07,1.23,12.00],"#,
+            r#""memory":{"total_kib":500000,"free_kib":200000,"available_kib":320000},"#,
+            r#""uptime_seconds":4321,"wifi":{"signal_dbm":-52,"link_quality":58,"#,
+            r#""link_quality_maximum":70,"runtime_status":"active","power_save":null}}"#,
+            "\n"
+        )
+    );
+    let mut after = BTreeMap::new();
+    snapshot(&root.0, &mut after);
+    assert_eq!(before, after);
+
+    root.remove("sys/class/net");
+    root.put("proc/meminfo", "private text");
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(r#""memory":{"error":"malformed"}"#));
+    assert!(text.contains(r#""runtime_status":{"error":"absent"}"#));
+    assert!(!text.contains("private"));
+    assert!(out.stderr.is_empty());
 }

@@ -16,7 +16,7 @@ fn numbered(name: &str, prefix: &str, suffix: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn worse(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+pub fn worse(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     match (a, b) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (None, _) | (_, None) => None,

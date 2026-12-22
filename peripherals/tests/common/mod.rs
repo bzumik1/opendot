@@ -119,6 +119,45 @@ impl Sysfs {
         self.put(&format!("class/thermal/thermal_zone{index}/temp"), temp);
     }
 
+    pub fn telemetry(&self) {
+        let trip = "sys/class/thermal/thermal_zone0/trip_point";
+        let policy = "sys/devices/system/cpu/cpufreq/policy0";
+        for (path, value) in [
+            ("sys/class/thermal/thermal_zone0/type", "cpu-thermal"),
+            ("sys/class/thermal/thermal_zone0/temp", "33391"),
+            (
+                "sys/class/thermal/thermal_zone0/opendot_temperatures",
+                "30123 32100 33789 32456 31500 31222",
+            ),
+            (&format!("{trip}_0_type"), "passive"),
+            (&format!("{trip}_0_temp"), "85000"),
+            (&format!("{trip}_1_type"), "critical"),
+            (&format!("{trip}_1_temp"), "105000"),
+            ("sys/class/thermal/thermal_zone1/type", "ap-ntc1"),
+            ("sys/class/thermal/cooling_device0/type", "cpufreq-cpu0"),
+            ("sys/class/thermal/cooling_device0/cur_state", "0"),
+            (&format!("{policy}/scaling_cur_freq"), "1100000"),
+            (&format!("{policy}/scaling_min_freq"), "500000"),
+            (&format!("{policy}/scaling_max_freq"), "2000000"),
+            (&format!("{policy}/cpuinfo_min_freq"), "500000"),
+            (&format!("{policy}/cpuinfo_max_freq"), "2000000"),
+            (&format!("{policy}/scaling_governor"), "schedutil"),
+            ("sys/class/net/wlan0/device/power/runtime_status", "active"),
+            ("proc/loadavg", "0.07 1.23 12.00 1/83 412"),
+            (
+                "proc/meminfo",
+                "MemTotal:         500000 kB\nMemFree:          200000 kB\nMemAvailable:     320000 kB",
+            ),
+            ("proc/uptime", "4321.98 17000.10"),
+            (
+                "proc/net/wireless",
+                &wireless("wlan0: 0000   58.  -52.  -256"),
+            ),
+        ] {
+            self.put(path, value);
+        }
+    }
+
     pub fn input(&self, index: u32, phys: &str, keys: &str, switches: &str) {
         let base = format!("class/input/event{index}");
         self.put(&format!("{base}/dev"), &format!("13:{}", 64 + index));
@@ -145,6 +184,14 @@ impl Drop for Sysfs {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+pub fn wireless(row: &str) -> String {
+    format!(
+        "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n \
+         face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n \
+         {row}        0      0      0      0      0        0"
+    )
 }
 
 pub struct Faulty {
