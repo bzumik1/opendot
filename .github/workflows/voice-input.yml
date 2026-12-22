@@ -236,6 +236,12 @@ jobs:
           for mode in simulated-lp5036 simulated-is31fl3246; do
             HA_PULL=never sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Check timers, their sounds and the ring countdown with stock Core
+        run: |
+          agent=target/x86_64-unknown-linux-gnu/release/opendot-agent
+          for mode in timers timers-unattended; do
+            HA_PULL=never sh tools/ha-core-check.sh "$agent" "$mode"
+          done
       - name: Check immediate voice reconnection with stock Core
         run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent reconnect
       - name: Cancel interrupted speech in a disposable patched Home Assistant Core
