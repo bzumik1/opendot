@@ -8,7 +8,7 @@
 |---|---|
 | What is it? | Two instances of Amazon Lab126's own "ACE NNA" (`amazon,nna-1.0`, driver `acenna`). It is not MediaTek's APUSYS, MDLA or VPU |
 | Is there GPL source? | Yes for power, clocks, bus protection and a thin kernel driver. The driver only passes register accesses and buffers to a closed Amazon library |
-| Is it locked? | The kernel source shows no firmware load, signature, secure call or IOMMU step. The policy of the closed firmware (DevAPC, EMI MPU) is not visible in source and is **unknown** |
+| Is it locked? | The driver for the core has no firmware load, signature, secure call or IOMMU step. The policy of the closed firmware (DevAPC, EMI MPU) is not visible in source and is **unknown** |
 | Can OpenDot power it? | Probably: the power domains, PLLs and muxes are already in our kernel and match the vendor's values. Never tried |
 | Can OpenDot run a model on it? | **No, not today.** The instruction format, the register programming model, the start sequence and the compiler are published nowhere we found |
 | Does OpenDot need it? | Not for the wake word, which costs about 0.8 million multiplications a second. Only a much larger model would gain |
@@ -32,6 +32,7 @@ Citations use these prefixes:
 - `V:` is `kernel/mediatek/5.4/` in `platform.tar` of the first archive, the vendor's Linux 5.4.
 - `E:` is `buildroot/board/cannoli/echo64/patches/mt8519-612/` in this repository.
 - `D:` is `buildroot/board/cannoli/echo64/dts/` in this repository.
+- `O:` is the same vendor kernel path in the second archive, 6.5.5.5.
 - `L:` is Linux 6.12.120 with the echo64 and OpenDot patches.
 
 The three driver files in the vendor kernel are identical in all four archives.
@@ -46,7 +47,7 @@ Each statement has one of three grades. **Source** means that the cited line say
 - It matches `amazon,nna-1.0` (`acenna_kmod.c:192-196`) and creates `/dev/acenna0` and `/dev/acenna1` (`acenna_kmod.h:13-14`).
 - The vendor kernel builds it for this chip and leaves all of APUSYS off (`V:arch/arm/configs/mt8519_defconfig:1874-1875`, `1686-1692`).
 - The same driver has branches for Amlogic chips (`acenna_kmod.c:47-48`). A second copy, version 1.6.13 in `vendor/amazon/acenna/kmod/` of the 6.5.5.5 archives, also includes headers for MT8512, MT8696 and MT8169 (`acenna_kmod.c:77-81` there). Those headers are not in the archives.
-- That second copy can run a power-on self test, `nna_post(reg_base, &nna_halt)` (`159-163`, `404-406`, `1559-1561` there). Its body is in none of the four archives. Inferred from its arguments, it waits for HALT and so has to load a program. That makes it **the best lead to the missing format**.
+- That second copy can run a power-on self test, `nna_post(reg_base, &nna_halt)` (`159-163`, `404-406`, `1559-1561` there). Its body is in none of the four archives. Its arguments, a register base and a HALT state, suggest that it runs something and waits for the end. It probably loads a small program, though a test built into the core would fit too. That makes it **the best lead to the missing format**.
 - Public copies of Amazon's MT8169 tablet kernel, for example [this one](https://github.com/vendor-mtk-sources/Amazon-Fire_HD8_12th_Gen/tree/00eb73765b806aeede280ba42e0386132d3405ab/src/kernel/mediatek/mt8169/5.4/drivers/misc/amazon), contain the driver without `mt8169_acenna.h` and without the self test. A public [MT8512 kernel](https://github.com/npnet/android_kernel_mt8512_echo4thgen/tree/9eabe01520f023ec0bb1f8fade2e6f8576360900/drivers/misc/amazon) has the Makefile entry but not the driver.
 - Public Amlogic device trees describe the same compatible: `mesont7.dtsi:386-483` in [khadas/common_drivers](https://github.com/khadas/common_drivers/blob/3a11a86a02e759fc57fc79410215f7c0c3a0d8e0/arch/arm64/boot/dts/amlogic/mesont7.dtsi) has four enabled nodes, `amazon,nna-1.0` to `-1.3`.
 
@@ -94,7 +95,7 @@ The sequence for IP0 is the generic MediaTek one, run by `scpsys_power_on()` (`L
 
 **The core clock is not part of this sequence.** The vendor's driver enables the core's mux in `nna_runtime_resume()` after the domain is on and before the first register access (`acenna_kmod.c:366-374`, `mt8519_acenna.h:87-91`). A domain that reports "on" is therefore not enough to touch the core.
 
-If the status bits never come, `scpsys_power_on()` switches the clocks off again but leaves `PWR_ON` and `PWR_ON_2ND` set (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:262-269`, `312-316`). Only a reset can be expected to clean that up.
+If the status bits never come, `scpsys_power_on()` switches the clocks off again but leaves `PWR_ON` and `PWR_ON_2ND` set (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:262-269`, `312-316`). Plan for a power cut to clean that up; whether a reset is enough is unknown.
 
 | | IP0 | IP1 |
 |---|---|---|
@@ -122,20 +123,20 @@ OpenDot has the muxes, the PLLs and the binding numbers (`E:include/dt-bindings/
 
 - The core is a bus master that gets **physical** addresses. The driver allocates with `dma_alloc_coherent()` and hands the physical address to userspace (`acenna_kmod.c:746-772`). The mask is 32 bits (`127`).
 - Names for three IOMMU ports of the NNA exist (`V:include/dt-bindings/memory/mt8519-memory-port.h:11-13`), but the IOMMU nodes are disabled, no driver in the vendor's tree matches `mediatek,mt8519-iommu-infra`, and `CONFIG_MTK_IOMMU` is off (`mt8519_defconfig:4178-4179`).
-- **Inferred:** under Fire OS nothing in Linux limits what the core reads or writes. Only the EMI MPU could, and its regions are not set in the source we have.
+- **Inferred:** under Fire OS nothing in Linux limits what the core reads or writes. Only the EMI MPU could. In release 6.5.5.5 Linux itself asks the firmware for a region over all of the DRAM without protection, for all 16 domains (`O:arch/arm/boot/dts/mediatek/mt8519.dtsi:906-910`, `O:drivers/memory/mediatek/emi-mpu.c:228-247`, `424`). Release 6.5.7.1 has neither the region nor the call, and OpenDot has none either. So the memory that the core may reach under OpenDot can differ from Fire OS.
 
 ## Gates
 
 | Gate | What the source shows | What stays open |
 |---|---|---|
 | Firmware signature for the NNA | None. `acenna_kmod.c`, `acenna_kmod.h` and `mt8519_acenna.h` contain no firmware request, secure call, signature or TEE use | Whether the closed library or the core itself checks its program |
-| Secure calls | The vendor's list of SiP services has numbers for the EMI MPU (`V:include/linux/soc/mediatek/mtk_sip_svc.h:29-39`), DevMPU and DevAPC permissions (`72-84`), M4U and APUSYS, none for the NNA. We found no caller of the EMI MPU, `DEVMPU_PERM_GET` or `DAPC_PERM_GET` numbers in the vendor's drivers | Whether BL31 sets up the core before Linux, and whether it answers the two `PERM_GET` calls, which could tell the policy without touching the core |
+| Secure calls | The vendor's list of SiP services has numbers for the EMI MPU (`V:include/linux/soc/mediatek/mtk_sip_svc.h:29-39`), DevMPU and DevAPC permissions (`72-84`), M4U and APUSYS, none for the NNA. Release 6.5.5.5 sets an EMI MPU region through them (`O:drivers/memory/mediatek/emi-mpu.c:424`) and has drivers that query permissions, both off for this chip: `DAPC_PERM_GET` (`O:drivers/soc/mediatek/devapc/devapc-mtk-multi-ao.c:527-540`) and `DEVMPU_PERM_GET` (`O:drivers/soc/mediatek/devmpu/devmpu.c:133-142`) | Whether BL31 sets up the core before Linux, and whether it answers the two `PERM_GET` calls, which could tell the policy without touching the core |
 | DevAPC, which says who may touch a peripheral | The vendor's Linux reads and clears violations (`V:drivers/soc/mediatek/mtk-devapc.c:72-84`, `125-233`) and switches their reporting on and off (`238-253`). It sets no permission and makes no secure call, so earlier firmware sets the policy. **OpenDot cannot see violations at all**: the mainline driver knows only MT6779 and MT8186 (`L:drivers/soc/mediatek/mtk-devapc.c:244-247`) and our device tree has no DevAPC node | The policy for `0x10200000`–`0x10202fff` |
-| EMI MPU, which says who may touch memory | A driver with 32 regions and 16 domains exists (`mt8519.dtsi:898-905`) | Regions, and the domain of the NNA |
+| EMI MPU, which says who may touch memory | 32 regions and 16 domains (`mt8519.dtsi:898-905`). Release 6.5.5.5 opens all of the DRAM from Linux, see [memory access](#memory-access) | Regions, and the domain of the NNA |
 | BL2, BL31, OP-TEE | Closed and stock on our units ([boot chain](mainline-uboot.md)). Nothing published connects them with the NNA | State of IP0 and IP1 at handover |
 | Vendor U-Boot | Clock tables only: NNAPLL, IPPLL and both muxes (`drivers/clk/mediatek/clk-mt8519.c:53-56`, `396-425`, `556-561` under `bootable/bootloader/mediatek/u-boot/`). No power-up of IP0 or IP1 and no access to the core | Which rate and parent it leaves behind |
 
-The vendor's driver is ordinary non-secure Linux that switches the power, writes the registers and takes the interrupt. That is good evidence that non-secure access is allowed **under Fire OS**. OpenDot boots with the same BL2, BL31 and OP-TEE, so the same policy is likely, but Fire OS's own U-Boot is not in our chain and nobody has tried.
+The vendor's driver is ordinary non-secure Linux that switches the power, writes the registers and takes the interrupt. That is good evidence that non-secure access is allowed **under Fire OS**. OpenDot boots with the same BL2, BL31 and OP-TEE, so the same policy for the registers is likely, but Fire OS's own U-Boot is not in our chain and nobody has tried.
 
 A gate that is ours, not Amazon's: a core that masters the bus without an IOMMU can overwrite the kernel. A driver that lets userspace write its registers, as Amazon's does, gives that userspace the whole machine.
 
@@ -150,7 +151,7 @@ A gate that is ours, not Amazon's: a core that masters the bus without an IOMMU 
 Adding nodes for domain 5 and 6 looks passive. It is not:
 
 - The power controller turns every declared domain **on** when it probes, unless the domain has `MTK_SCPD_KEEP_DEFAULT_OFF` (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:485-500`). IP0 and IP1 do not have it. Unused domains go off again late in the boot, but by then the sequence has run.
-- `clk_ignore_unused` in our boot arguments (`D:mt8519-amazon-common.dtsi:20`) keeps unused PLLs and muxes as the firmware left them.
+- `clk_ignore_unused` in our boot arguments (`CONFIG_CMDLINE`, forced, in `buildroot/board/cannoli/echo64/configs/mt8519-612-base.config:77-78`) keeps unused PLLs and muxes as the firmware left them.
 - If one domain fails, for example because the NNA gates have no driver or the status bit never comes, the probe removes **all** domains (`mtk-pm-domains.c:712-744`). USB and the audio DSP use the same controller.
 - `status = "disabled"` is honoured for direct children (`712`), but not for nested ones (`546`).
 
@@ -236,7 +237,7 @@ Nothing below is approved. Each stage needs the one before it, Jakub's approval 
 
 **Stage 0, no hardware**
 
-- [ ] Look for the body of `nna_post` in Amazon's own source archives for devices with MT8512, MT8696 and MT8169. Only third-party copies were checked, by file name and code search. If it exists under the GPL, it changes the verdict.
+- [ ] Look for the body of `nna_post` in Amazon's own source archives for devices with MT8512, MT8696 and MT8169. Only third-party copies were checked, by file name and code search. If it exists under the GPL, it could give a start sequence and one sample program. That would help, but it is neither an instruction set nor a compiler.
 - [ ] Ask whether anyone has published the format. The web searches of 22 December 2026 found nothing; that is not proof.
 - [ ] Decide the legal question above.
 - [ ] Measure the CPU cost of a real sound event model. If one core suffices, stop here.
@@ -247,13 +248,17 @@ Nothing below is approved. Each stage needs the one before it, Jakub's approval 
 - [ ] A tested automatic way back from a hung bus: a hardware watchdog that is running before the first access, a trial boot of the lab image, and a fall back to the committed slot. The test must include one CPU that hangs in a bus access while another still runs, because the second one could keep feeding the watchdog.
 - [ ] A way to see DevAPC violations, reviewed on its own. Without it, a blocked access may look like a register that reads zero.
 - [ ] A lab kernel for one boot at a time. No stage may leave anything in the committed slot.
+- [ ] Jakub is at the unit for every hardware stage, able to cut the power.
+- Way back: the watchdog test hangs a CPU on purpose, so a power cut is part of the plan.
 - [ ] Alternatively, a development board with an Amlogic T7 that can be reflashed. Whether its core is present, usable and close enough to ours is unknown.
 
 **Stage 2, look without touching the block**
 
+- [ ] Leave the driver for the NNA gates out of the kernels of stages 2 and 3. Even reading `clk_summary` asks every registered gate for its state (`L:drivers/clk/clk.c:3320-3321`) and would touch the shared block.
 - [ ] Read the status registers `0xEEC` and `0xEF0` of SCPSYS through a small built-in diagnostic, not `/dev/mem`. SCPSYS is always on and the kernel uses it already. Record bits 9 and 10 at boot.
 - [ ] If either bit is set, stop and plan again. With `KEEP_DEFAULT_OFF` the kernel would only warn and treat the running domain as off (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:491-494`, `524-525`).
 - [ ] Record the rates of IPPLL and NNAPLL and the parents of both muxes from the clock framework.
+- [ ] Optional, with a review of its own: ask BL31 for the DevAPC permission with `DAPC_PERM_GET`. It is a call into closed firmware with unknown support on this chip, so an error or a zero proves nothing.
 - Way back: nothing was written; reboot into the committed slot.
 
 **Stage 3, first access: the shared block**
@@ -273,6 +278,7 @@ Nothing below is approved. Each stage needs the one before it, Jakub's approval 
 
 - [ ] Confirm four things in this order: the domain is on, the three gates are on, the bus protection is released, and the core's mux is enabled with a running parent (bit 7 or 15 of `CLK_CFG_8` is 0). Then read core `0x18` once. The stop rules of stage 3 apply.
 - [ ] Do not read or write `0x44` before its meaning is known, and never write an address register: the core could then write anywhere in memory.
+- [ ] Afterwards switch the mux off, then the domain, and check the status bit.
 - Way back: as in stage 4.
 
 **Stage 6, programs.** Only with a specification, isolation and a new plan.
@@ -281,7 +287,8 @@ Nothing below is approved. Each stage needs the one before it, Jakub's approval 
 
 - Does the firmware allow access from Linux under OpenDot's boot chain?
 - In what state do BL2, BL31 and U-Boot leave IP0, IP1, the two PLLs and the muxes?
-- Does BL31 answer `DAPC_PERM_GET` or `DEVMPU_PERM_GET`, and in which format?
+- Does BL31 on this chip answer `DAPC_PERM_GET` or `DEVMPU_PERM_GET`? Which slave index is the NNA?
+- Which memory may the core reach when Linux does not open an EMI MPU region?
 - Does a warm watchdog reset switch a half-powered domain off?
 - Is the body of `nna_post` published anywhere, and does it contain a program?
 - What do `0x18`, `0x44` and `0x710` really do, and which other registers exist?
