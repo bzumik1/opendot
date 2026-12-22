@@ -145,3 +145,24 @@ The guest has no U-Boot, fail count, reboot-mode register or second slot, so the
 The page stores writes. It has no countdown, write-key enforcement, interrupt delivery or reset output. The lab checks the values the kernel writes, including the slot request and preserved fail-count bits. The host runs the selection code only. The test does not boot the U-Boot binary, prove retention across a reset or measure how long the board takes to shut down.
 
 A live feeder could extend a stalled restart indefinitely, including a supervisor still running when another process requests a restart. In the inspected BusyBox build, the regular init path runs the shutdown actions, sends TERM and KILL and syncs before a child requests the restart. A direct syscall from another process bypasses this sequence. The supervisor's own recovery syscall blocks its feeding loop. Separate pauses cover the userspace feeder and the kernel worker on one CPU. The two-CPU cases cover a single userspace feeder racing a restart in QEMU. They do not measure actual CPU scheduling or timer expiry on the MT8519. Shutdown could still exceed the reloaded period. The experiment assumes nowayout. With nowayout disabled a refused stop can leave the core running flag inconsistent with hardware. A reset after the normal-mode notifier has written C0 could hide an abnormal end from boot accounting. Both the normal shutdown order and the actual reset path need review before a hardware trial. A dedicated recoverable USB bench would need to demonstrate a normal restart, both trial orders and a deliberately stalled shutdown with independent evidence of the timer expiry and next boot. Keep this experiment off units without tested recovery.
+
+## Evaluation for the v1.0 candidate
+
+On 22 December 2026 the lab ran again on the integrated tree at `889e9e0`, with the tools image from `bootctl-ubi/lab/ci.Dockerfile`. All 39 boots and four selection passes passed. The kernel hashes were `f9ca545d…` for the baseline, `c8e168ab…` for the restart policy alone and `3e555b07…` for the candidate. The patches are still **not** in `buildroot/patches/linux/`, and the image keeps the original driver.
+
+**What the image does without them.** The kernel turns the watchdog off at the start of every restart. If a driver then hangs in `device_shutdown()`, the unit stays down until the power is cut. This also applies to the restart into a trial slot. The power cut also clears the trial request in the reboot-mode register, so U-Boot is expected to start the committed slot; this has not been tried after a real hang. The failure costs a visit to the unit and does not damage a slot or its boot record.
+
+**What the patches would change.** The timer stays armed with one last reload and nothing can feed it again. A hang ends in a reset without a visit. The cost is a fixed limit on a shutdown that works: one that takes longer than the reload gets cut off by a reset, which today it does not.
+
+**Why they stay out.** Four facts decide whether that limit is safe, and the lab models none of them.
+
+| Open question | Why it matters | What would answer it |
+|---|---|---|
+| Whether DUAL is set at handover | U-Boot does not clear it. In dual mode the first expiry is an interrupt and the time to the reset doubles; without it the limit is about 15 s | Read `WDT_MODE` on a running unit after a U-Boot boot |
+| Width of the length field | Linux can write 1024 counts and U-Boot caps at 1023. If 1024 wraps, the last reload may leave almost no time | Read the register back and time an expiry |
+| Real time from the notifier to the reset | It has to stay well below the shortest possible limit, including the amplifier, Wi-Fi and UBI shutdown | Kernel log over repeated restarts and trial restarts |
+| Register contents after an expiry during a requested restart | The request word is written before the hang. A trial that expires here must count as a failed trial and must not repeat | Hang a test driver on a restart into a trial slot |
+
+Each of the last three needs a deliberate hang or expiry. If the timer behaves differently from the model, only recovery over USB is certain to repair the result, and no unit has USB now. A driver that is wrong here also fails in both slots in turn, because every update restarts through it. The present behaviour has a known way back, so the candidate for v1.0 keeps it.
+
+**To integrate later.** Move both patches into the Linux patch series, rebuild from clean Linux sources, run this lab and the UBI guard lab against the new series, and answer the four questions on a unit with USB recovery. The last reload should then be shown to exceed the longest measured shutdown by a clear margin.
