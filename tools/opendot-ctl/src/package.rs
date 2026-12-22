@@ -110,7 +110,10 @@ pub fn parse_sums(text: &str, known: fn(&str) -> bool) -> Check<BTreeMap<String,
 }
 
 pub fn parse_origin(text: &str) -> Check<String> {
-    let mut commits = text.lines().filter_map(|l| l.strip_prefix("commit "));
+    let mut commits = text
+        .split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
+        .filter_map(|l| l.strip_prefix("commit "));
     commits
         .next()
         .filter(|c| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -531,9 +534,10 @@ fn single(dir: &Path, top: &BTreeMap<String, bool>) -> Report {
             report.add(Level::Problem, "digest", message);
         }
     }
-    let unlisted: Vec<_> = VERSION_FILES
-        .into_iter()
-        .filter(|f| top.contains_key(*f) && !sums.contains_key(*f))
+    let unlisted: Vec<_> = top
+        .iter()
+        .filter(|(f, is_dir)| !**is_dir && f.as_str() != SUMS && !sums.contains_key(*f))
+        .map(|(f, _)| f.as_str())
         .collect();
     if !unlisted.is_empty() {
         let message = format!("not in {SUMS}, so not checked: {}", unlisted.join(", "));
@@ -785,7 +789,15 @@ mod tests {
         for good in [one.clone(), format!("source x\n{one}lab-profile y\n")] {
             assert_eq!(parse_origin(&good), Ok(commit.clone()));
         }
-        for bad in ["", "commit a1\n", &one.to_uppercase(), &one.repeat(2)] {
+        let crlf = one.replace('\n', "\r\n");
+        for bad in [
+            "",
+            "commit a1\n",
+            one.trim_end(),
+            &crlf,
+            &one.to_uppercase(),
+            &one.repeat(2),
+        ] {
             assert!(parse_origin(bad).is_err(), "{bad}");
         }
     }

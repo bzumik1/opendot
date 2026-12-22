@@ -166,7 +166,7 @@ Merge this branch **after** the branches that it describes:
 1. `t3-hp/integrated-v1-candidate`: updates, write guard, Improv
 2. `t3-hp/ota-ubi-ebch-hardening`: the block writer that never changes the volume table. The candidate does not have it
 3. `t3-hp/usb-flasher-kit` and `t3-hp/web-flasher`
-4. `t3-hp/speaker-output`
+4. `t3-hp/speaker-output`: the candidate has everything except the commit "Allow speaker playback". That one needs the decision of the owner first
 
 It adds new files and two rows at the end of `docs/upstream.md`; if that table conflicts, keep both sides. The guides already describe the other parts and mark them "Integration 2/2".
 
@@ -215,8 +215,8 @@ If the other workflows pin their actions to a commit by then, pin this one too.
 1. Run `tools/test-onboarding-docs.sh`. It fails when a link points nowhere. Empty its list `OTHER_BRANCH` when `docs/non-usb-update-plan.md` has arrived.
 2. Search the guides for `Integration 2/2`. For each part that has arrived, remove the label and turn the file name into a link.
 3. Compare the package format with `tools/make-ota-package.sh`. `tools/opendot-ctl/src/package.rs` was written from the scripts on this branch and on `t3-hp/integrated-v1-candidate`.
-4. Compare the recovery checklist with `docs/non-usb-update-plan.md`, section 3.6, and the speaker test in the guide with `docs/speaker-first-test.md`. Those are the source; `tools/opendot-ctl/src/recovery.rs` and the guide follow them. No test compares them.
-5. With the block writer, define a safe signal for the power cut in step 16 of the session. Until then the checklist says STOP there.
+4. Compare the recovery checklist with `docs/non-usb-update-plan.md`, section 3.6, and the speaker test in the guide with `docs/speaker-first-test.md`. Those are the source; `tools/opendot-ctl/src/recovery.rs` and the guide follow them. No test compares them. One known difference: the plan rolls U-Boot back "if either copy was changed", but `opendot-flash rollback begin` always asks for `uboot_a` and `uboot_b` first. The checklist follows the program; correct the plan.
+5. With the block writer, define a safe signal for the power cut in step 16 of the session. Until then the checklist leaves the power cut out.
 6. Keep the sentence "There is no supported installation yet" until [release readiness](release-readiness.md) says otherwise.
 
 ### Decisions made here

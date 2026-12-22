@@ -338,6 +338,7 @@ fn a_build_directory_is_checked_against_its_flat_list() {
         (code(&output), json(&output)["result"]["kind"].clone())
     };
     assert_eq!(check(), (0, "build".into()));
+    assert!(stdout(&run(&["verify-package", temp.text()])).contains("rootfs.tar"));
     temp.write("mt8519-amazon-cannoli-ram.dtb", "changed");
     assert_eq!(check(), (1, "build".into()));
     fs::remove_file(temp.path("mt8519-amazon-cannoli-ram.dtb")).unwrap();

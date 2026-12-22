@@ -61,7 +61,7 @@ flowchart TD
 | `Permission denied` for a USB or serial device on Linux | No USB rule | `opendot-ctl doctor --udev-rules`, see [Getting started](getting-started.md#1-prepare-the-computer) |
 | The serial port exists for less than a second | Normal. The Echo shows its first loader only briefly after power-on | Start the waiting program first, then connect the power |
 | The browser shows no device | Firefox, Safari, or a phone | Use Chrome, Chromium or Edge on a computer |
-| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you [noted in the USB session](getting-started.md#note-the-ssh-host-key). If it is missing in `known_hosts`, add it there. Never delete the old entry just to make the message disappear |
+| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you [noted before the USB session](getting-started.md#check-the-ssh-host-key). If it is missing in `known_hosts`, add it there. Never delete the old entry just to make the message disappear |
 
 **An Echo with a closed case and no wires never appears on USB.** Use `--ssh`.
 
@@ -82,7 +82,7 @@ flowchart TD
   H -->|"yes"| R
   H -->|"no"| I["Last resort, case closed and no wires: Volume Up during the start"]
   I --> J{"Back?"}
-  J -->|"yes"| K["The other slot runs for about 5 minutes. Save a report at once"]
+  J -->|"yes"| K["The other slot runs, usually for about 5 minutes. Save a report at once"]
   J -->|"no"| L["USB is needed. Stop here and change nothing"]
 ```
 
@@ -90,7 +90,7 @@ Why these steps:
 
 - **20 minutes:** a trial that nobody reaches ends after about 5 minutes, and one that is not committed after about 15. Then the old slot starts.
 - **Unplug:** a cold start always uses the committed slot, never a trial. It also sets the count of failed starts back to zero, so if the Echo restarts by itself, first let it try three times.
-- **Volume Up, never tested on a real Echo:** press it alone during the start and release it after one or two seconds. It starts the other slot **once**, and only if that slot is marked bootable. This start ends after about 5 minutes, and it can never become permanent. Holding the button for 5 seconds selects the committed slot instead. A read error or a second button may count as a release.
+- **Volume Up, never tested on a real Echo:** press it alone during the start and release it after one or two seconds. It starts the other slot **once**, and only if that slot is marked bootable. Unless contact from outside is confirmed, this start ends after about 5 minutes. It can never become permanent. Holding the button for 5 seconds selects the committed slot instead. The first development boot loader may also take a read error or a second button as a release.
 - **Same Wi-Fi in both slots:** both read the same settings. If the settings are wrong, changing the slot does not help.
 
 The address may also have changed. Look it up in the router by the name of the Echo.
@@ -101,7 +101,7 @@ After it is back, `opendot-ctl status` tells you why it started this slot:
 |---|---|---|
 | `normal` | All is well | None |
 | `trial` | The other slot runs once | Leave the power on. Without a commit the Echo returns to the committed slot |
-| `key` | Volume Up started the other slot | Save a report at once. The Echo restarts after about 5 minutes, and this start can never be committed |
+| `key` | Volume Up started the other slot | Save a report at once. Unless contact is confirmed, the Echo restarts after about 5 minutes. This start can never be committed |
 | `trial-failed`, `trial-load-failed` | The new system did not pass | Keep the old one. Find the cause before you try the same build again |
 | `fallback` | The committed slot failed three times | Save a report. Updates are refused until the running slot is adopted, and Home Assistant has no action for that |
 | `fallback-load-failed`, `both-failing` | Neither slot is reliable | Do not restart. Save a report and prepare USB |
@@ -216,6 +216,7 @@ flowchart TD
   E -->|"device_refused, build_not_available"| F["Nothing was started. Fix the package or its approval"]
   E -->|"transfer_unknown, device_silent"| G["The connection broke. Start the update again"]
   E -->|"trial_failed"| H["The new system was not healthy. The build is blocked"]
+  E -->|"device_not_committed"| J["Wait for a trial to end. After fallback, save a report"]
   H --> I["Find the cause, then opendot_ota.allow_retry"]
 ```
 

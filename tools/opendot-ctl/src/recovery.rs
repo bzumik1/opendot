@@ -140,7 +140,7 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         id: "session",
         title: "The session (Option B)",
-        intro: "Slot B first, then slot A, U-Boot last. STOP means: write nothing more, keep the power on and go to the way back.",
+        intro: "Slot B first, then slot A, U-Boot last. STOP means: write nothing more and keep the power on. In steps 3 to 9 then go to the way back. In all other steps find the cause first and keep the wires.",
         steps: &[
             gate(
                 "1",
@@ -210,8 +210,8 @@ pub const SECTIONS: [Section; 6] = [
             ),
             gate(
                 "16",
-                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. With the volume-update installer that is only while upd_marker of this volume is 1. The active slot must start and a new attempt must work.",
-                "the installer writes single blocks (branch t3-hp/ota-ubi-ebch-hardening): there upd_marker stays 0 and no safe signal is defined yet, so do not cut the power",
+                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. With the volume-update installer that is only while upd_marker of this volume is 1. If the installer writes single blocks (branch t3-hp/ota-ubi-ebch-hardening), leave the power cut out: upd_marker stays 0 there and no safe signal is defined yet. After each cut the active slot must start and a new attempt must work.",
+                "the active slot does not start",
             ),
             step(
                 "17",
@@ -235,13 +235,10 @@ pub const SECTIONS: [Section; 6] = [
             ),
             gate(
                 "2",
-                "Only if U-Boot was changed: write the container of the old U-Boot to uboot_a and read it back.",
+                "Write the container of the old U-Boot to uboot_a and read it back. The flasher asks for this step and the next one even if U-Boot was never changed; a volume that already holds the file is only checked.",
                 "it is not VERIFIED; do not touch uboot_b",
             ),
-            step(
-                "3",
-                "Only if U-Boot was changed: write the same container to uboot_b and read it back.",
-            ),
+            step("3", "Write the same container to uboot_b and read it back."),
             step(
                 "4",
                 "Restore the slot that cache does NOT name: its system_ and boot_ volumes as one pair.",
@@ -457,7 +454,7 @@ mod tests {
     fn every_step_before_the_boot_loader_can_stop_the_session() {
         let session = section("session");
         assert!(session.steps[..9].iter().all(|s| s.stop.is_some()));
-        assert!(session.steps[15].stop.unwrap().contains("do not cut"));
+        assert!(session.steps[15].text.contains("leave the power cut out"));
     }
 
     #[test]

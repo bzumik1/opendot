@@ -318,7 +318,7 @@ json 0 improv identify
 json 0 improv parse state 02
 json 0 improv wifi --ssid Home --password-file "$work/password"
 hex=$(od -An -tx1 "$work/password" | tr -d ' \n')
-tr -d ' :\n' <"$work/out.json" | grep -qi "$hex" && fail "improv wifi printed the password in hexadecimal"
+cat "$work/out.json" "$work/err" | tr -d ' :\n' | grep -qi "$hex" && fail "improv wifi printed the password in hexadecimal"
 grep -q 'invented' "$work/out.json" "$work/err" && fail "improv wifi printed the password"
 json 0 recovery-guide
 json 0 recovery-guide --list

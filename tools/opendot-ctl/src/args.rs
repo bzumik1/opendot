@@ -32,18 +32,26 @@ impl Args {
         let mut found = false;
         let mut i = 0;
         while i < self.0.len() {
-            if names.contains(&self.0[i].as_str()) && !self.is_value(i) {
-                self.0.remove(i);
-                found = true;
-            } else {
+            if !names.contains(&self.0[i].as_str()) || self.is_value(i) {
                 i += 1;
+                continue;
+            }
+            found = true;
+            if self.follows_option(i) {
+                i += 1;
+            } else {
+                self.0.remove(i);
             }
         }
         found
     }
 
+    fn follows_option(&self, at: usize) -> bool {
+        at > 0 && VALUE_OPTIONS.contains(&self.0[at - 1].as_str())
+    }
+
     fn is_value(&self, at: usize) -> bool {
-        at > 0 && VALUE_OPTIONS.contains(&self.0[at - 1].as_str()) && !self.0[at].starts_with("--")
+        self.follows_option(at) && !self.0[at].starts_with("--")
     }
 
     pub fn value(&mut self, name: &str) -> Result<Option<String>, Failure> {
@@ -130,6 +138,14 @@ mod tests {
         assert_eq!(a.value("--ssid").unwrap().as_deref(), Some("-V"));
         assert_eq!(a.value("--out").unwrap().as_deref(), Some("x"));
         a.finish().unwrap();
+    }
+
+    #[test]
+    fn a_flag_in_the_place_of_a_value_is_reported() {
+        let mut a = args(&["--out", "--json", "wifi"]);
+        assert!(a.flag(&["--json"]));
+        assert_eq!(a.positional().as_deref(), Some("wifi"));
+        assert!(a.value("--out").is_err());
     }
 
     #[test]

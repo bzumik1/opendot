@@ -120,6 +120,16 @@ The session only writes files that are ready. Have all of these first:
 
 `opendot-ctl recovery-guide --section before` prints the complete list. The tools for it arrive with Integration 2/2.
 
+### Check the SSH host key
+
+The session uses SSH, and it must not change the host key of the Echo. You can already reach slot A over SSH, so your computer knows this key. Show it and write the fingerprint down:
+
+```sh
+ssh-keygen -F ADDRESS -l
+```
+
+Replace `ADDRESS` with the name or address that you use for the Echo. If the command prints nothing, connect once with `ssh root@ADDRESS` in your own network and check again. Later a different key means a different device, or somebody in between.
+
 ## 3. The USB session
 
 **Integration 2/2. Nobody has run this session on an Echo.** The plan is called "Option B": it replaces the boot loader and both slots in one supervised session, so that later updates need no wires.
@@ -157,7 +167,7 @@ flowchart TD
   SA -->|"a check fails"| R
   UA -->|"a check fails"| R
   UB -->|"a check fails"| R
-  W -->|"a check fails"| R
+  W -->|"a check fails"| K2["Keep the wires, find the cause first"]
 ```
 
 **Wi-Fi and SSH settings must already be on the Echo.** The session does not store them. It only checks that they stay unchanged.
@@ -196,11 +206,7 @@ Read its answer literally:
 
 The kit is described in `docs/usb-flasher-kit.md` on the branch `t3-hp/usb-flasher-kit`. It ran only in QEMU. Send scripts as files: its console cuts long pasted lines.
 
-### Note the SSH host key
-
-While you still have the serial console, write down the public SSH host key of the Echo (the `ssh-ed25519 …` line). Put it into `~/.ssh/known_hosts` on your computer, with the address of the Echo in front. Only then can `opendot-ctl … --ssh` and you know later that you are talking to this Echo.
-
-**You are done when** steps 1 to 17 of the checklist have passed, including two updates over Wi-Fi. Step 18 then removes the wires. If one of the steps 11 to 17 fails, do not remove the wires and do not close the case.
+**You are done when** steps 1 to 17 of the checklist have passed, including two updates over Wi-Fi. With the block writer, step 16 runs without the power cut. Step 18 then removes the wires. If one of the steps 11 to 17 fails, do not remove the wires and do not close the case.
 
 ## 4. Wi-Fi
 
@@ -280,7 +286,7 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 |---|---|---|
 | 1 | Nothing. The script checks the amplifier | The check passes |
 | 2 | Nothing. The silence switch is tested | The next check refuses, as it should. Then restart |
-| 3 | A silent file | You hear nothing, and the supply voltages are steady |
+| 3 | A silent file | You hear nothing, the supply voltages are steady, and the amplifier supply (PVDD) is near 12 V or 15 V |
 | 4 | Two quiet tones at the lowest volume | You hear nothing, or a clean faint tone |
 | 5 | The same tones at the highest volume the driver allows | Every tone is clean |
 | 6 | Left and right on their own | Both are clean |
@@ -294,7 +300,7 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 - a sound that goes on after the script has ended,
 - a smell or warmth.
 
-**If you hear nothing in any step, stop.** Write it down. Do not raise the level.
+**If you hear no tone in steps 5 to 7, stop.** That is a result too. Write it down. Do not raise the level.
 
 If the script reports a speaker fault, the amplifier stays off until the next restart. Do not repeat the test. Save a report with `opendot-ctl diagnostics` first. [Audio and speaker safety](architecture.md#audio-and-speaker-safety) explains the limits.
 
@@ -362,16 +368,16 @@ This ran only in simulation:
 | Volume Up, Volume Down | Volume |
 | Action, short | Start or stop the voice assistant, or allow an open Improv setup |
 | Action, 5 to 15 s | Open or close the Improv window, only in images with Improv |
-| Volume Up **while the Echo starts**, short | Start the other slot for about 5 minutes, never tested on a real Echo. See below |
+| Volume Up **while the Echo starts**, short | Start the other slot once, usually for about 5 minutes, never tested on a real Echo. See below |
 
 ## If something goes wrong
 
 Look up the symptom in [troubleshooting](troubleshooting.md). For a lost Echo, start with patience:
 
-1. **Leave the power on and wait 20 minutes.** Every trial ends by itself and returns to the old slot.
+1. **Leave the power on and wait 20 minutes.** A trial ends by itself and returns to the old slot. Only a kernel that hangs after the watchdog was stopped needs a power cut.
 2. **Pull the plug for 10 seconds, then wait 5 minutes.** A cold start always uses the committed slot.
 3. **If the Echo restarts by itself again and again, let it.** After three failed starts the boot loader tries the other slot. Pulling the plug sets this count back to zero.
-4. **Last resort, never tested on a real Echo: Volume Up.** Press it alone while the Echo starts and release it after one or two seconds. The other slot then runs for about 5 minutes and can never become permanent, so save a report at once. Do this only with the case closed and no wires connected.
+4. **Last resort, never tested on a real Echo: Volume Up.** Press it alone while the Echo starts and release it after one or two seconds. The other slot then runs, and it can never become permanent. Unless contact from outside is confirmed, the Echo restarts after about 5 minutes, so save a report at once. Do this only with the case closed and no wires connected.
 5. **Still nothing?** It needs USB. Wrong Wi-Fi settings, lost keys or a broken boot loader cannot be repaired over Wi-Fi.
 
 Steps 3 and 4 work only if the other slot is marked as bootable. During an update it is not, and after a failed update it stays that way until the next good one.

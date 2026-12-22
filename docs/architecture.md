@@ -131,7 +131,7 @@ stateDiagram-v2
   Fallback --> Both : the other slot fails too
 ```
 
-The important property: **a trial needs no action to end.** If nobody confirms it, the hardware watchdog restarts the Echo and the old slot starts. Nothing has to be undone, because the record still names the old slot.
+The important property: **a trial needs no action to end.** If nobody confirms it, the hardware watchdog restarts the Echo and the old slot starts. Nothing has to be undone, because the record still names the old slot. Only a kernel that hangs after the watchdog was stopped needs a power cut.
 
 U-Boot tells Linux why it chose a slot. `opendot-ctl status` shows this reason in words.
 
@@ -219,7 +219,7 @@ The order is there so that a cut never touches the old slot. The new slot is not
 
 **In the lab, every tested cut left the old slot startable. This was not tested on an Echo.** A cut can still leave a half-written block, and nobody knows how Amazon's BL2 reacts to one.
 
-This writer never sets the UBI update marker (`upd_marker`). The kernel therefore does not refuse a half-written volume; only the slot record and the checksums do. It also means that the power cut in step 16 of the [USB session](getting-started.md#3-the-usb-session) must not run with this writer until another safe signal is defined.
+This writer never sets the UBI update marker (`upd_marker`). The kernel therefore does not refuse a half-written volume; only the slot record and the checksums do. It also means that the power cut in step 16 of the [USB session](getting-started.md#3-the-usb-session) is left out with this writer until another safe signal is defined.
 
 | | Usual volume update (`UBI_IOCVOLUP`) | Block writer (`UBI_IOCEBCH`) |
 |---|---|---|
