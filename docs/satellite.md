@@ -95,7 +95,7 @@ https://HOST[:PORT]/api/tts_proxy/
 /etc/opendot/ha-ca.pem
 ```
 
-With these arguments on an image that does not allow playback, or while the amplifier reports a fault, `serve` exits and names the reason. The supervisor drops the arguments after three such starts and the satellite runs without spoken answers. The dedicated button-only mode of `serve-ul9` refuses all speaker options before it opens a device.
+With these arguments on an image that does not allow playback, or while the amplifier reports a fault, `serve` exits and names the reason. The supervisor drops the arguments after three such starts and the satellite runs without spoken answers. The dedicated button-only mode of `serve-ul9`, which the installed service does not use, refuses all speaker options before it opens a device. The installed `serve` accepts them with and without a wake word, so only the empty default of `satellite.args` and the device tree keep it silent.
 
 ## Extra arguments
 

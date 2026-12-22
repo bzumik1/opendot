@@ -84,7 +84,10 @@ pub fn reach(id: BootId) -> io::Result<()> {
     let run = directory(Path::new("/run"))?;
     let state = directory(&pinned(&run).join("opendot"))?;
     let mut link = DeviceLink::default();
-    let report = link.health(&running).map_err(|_| refused())?.supervisor;
+    let report = link
+        .health(&running)
+        .map_err(|e| io::Error::other(format!("{}: {e:?}", refused())))?
+        .supervisor;
     let live = fs::symlink_metadata("/run/opendot")?;
     let held = state.metadata()?;
     if !live.is_dir()

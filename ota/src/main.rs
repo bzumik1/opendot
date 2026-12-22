@@ -188,10 +188,16 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     };
     eprintln!("opendot-ota-controller: {ready}");
     let why = service.wait_for_stop();
+    let mut panicked = false;
     for worker in workers {
-        worker.join().map_err(|_| "a worker panicked")?;
+        panicked |= worker.join().is_err();
     }
-    Err(why.unwrap_or_else(|| "stopped".to_owned()).into())
+    let otherwise = if panicked {
+        "a worker panicked"
+    } else {
+        "stopped"
+    };
+    Err(why.unwrap_or_else(|| otherwise.to_owned()).into())
 }
 
 fn enrol(args: &[&str]) -> Result<(), Box<dyn Error>> {
