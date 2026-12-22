@@ -1,0 +1,167 @@
+# Licensing
+
+Status: 22 December 2026, measured at `d6509d4`. This is an engineering analysis, not legal advice. Where it says "compatible", it follows the published positions of the [FSF](https://www.gnu.org/licenses/license-list.html#apache2) and the [ASF](https://www.apache.org/licenses/GPL-compatibility.html).
+
+## The decision
+
+OpenDot has no licence for a large part of its own code: there is no root `LICENSE`, and `agent`, `peripherals`, `voice-input`, `tools/micprobe` and `tools/player-loop` declare none. Without one, nobody else may copy, change or redistribute that code. Only Jakub can choose.
+
+**Suggested answer: `MIT OR Apache-2.0` for everything that declares no licence today, with the declared licences left as they are.** It keeps every technical path in the table below open. `MIT` and `GPL-2.0-or-later` do too; this one adds a patent grant and asks nothing more of others than the notice. The steps are in [After the choice](#after-the-choice).
+
+A second decision is separate, and no root licence settles it: **echo64's audio processing (GPL-2.0-only) must not be linked into an agent that contains the wake word or `ring` (Apache-2.0).** Run it in its own process, or get other terms from echo64's author. See [The GPL-2.0-only boundary](#the-gpl-20-only-boundary).
+
+## Options for the root licence
+
+| Choice | With the crates and the wake word (Apache-2.0 parts) | With OpenDot's GPL-2.0-or-later crates in one binary | With GPL-2.0-only code in one binary, wake word and `ring` left out | What others may do | Assessment |
+|---|---|---|---|---|---|
+| **`MIT OR Apache-2.0`** | yes | yes, the binary is GPL | yes, through MIT | Anything, with the notice; Apache-2.0 adds a patent grant | **Suggested.** The usual choice for Rust. Code can move to the kernel, U-Boot, echo64, ESPHome or WallView |
+| `MIT` | yes | yes, the binary is GPL | yes | Anything, with the notice | Good. The same as WallView and TECHO5. No explicit patent grant |
+| `Apache-2.0` | yes | yes, the binary is GPL-3.0 | **no** | Anything, with the notice; patent grant | Avoid. It would put the agent's own code on the wrong side of the GPL-2.0-only boundary |
+| `GPL-2.0-or-later` | yes, the binary is GPL-3.0 | yes | yes, the binary is GPL-2.0 | Changes that are distributed must be published under the GPL | Good when copyleft is the goal. The same as `bootctl` and `ota` today |
+| `GPL-3.0-or-later` | yes | yes, the binary is GPL-3.0 | **no** | As above, and a device sold with a signed image needs the information to install a changed one | Possible, but no code can go to Linux or U-Boot, and echo64's processing cannot be linked under its present licence |
+| `GPL-2.0-only` | **no** | yes | yes | As GPL-2.0-or-later | Not possible with the wake word or `ring` |
+
+No row changes the wake word (a rewrite of Apache-2.0 code) or echo64 (GPL-2.0-only). Neither belongs to OpenDot, so neither can be relicensed here.
+
+The choice also does not have to be the same for all parts. The GPL-2.0-or-later crates can keep their licence under every row. Jakub can also relicense them later, as far as Jakub is their only author.
+
+## After the choice
+
+For `MIT OR Apache-2.0`; the last column has the difference for the others.
+
+| # | Change | Otherwise |
+|---|---|---|
+| 1 | Copy `LICENSES/MIT.txt` to `LICENSE-MIT` with the year and the holder's name, and `LICENSES/Apache-2.0.txt` to `LICENSE-APACHE` | One licence: a single `LICENSE`. For GPL-3.0-or-later add `LICENSES/GPL-3.0-or-later.txt` |
+| 2 | Add `license = "MIT OR Apache-2.0"` to `agent/Cargo.toml`, `peripherals/Cargo.toml`, `voice-input/Cargo.toml`, `tools/micprobe/Cargo.toml`, `tools/player-loop/Cargo.toml`, and to `improv-ble/Cargo.toml` and `tools/room-temp/Cargo.toml` once those branches are merged | The chosen identifier |
+| 3 | Add a `REUSE.toml` that gives the choice as the default for files without an SPDX line and names the exceptions: `buildroot/board/cannoli/echo64/**`, `bootloader/u-boot/**`, `buildroot/patches/**`, `bootctl/**`, `bootctl-ubi/**`, `ota/**`, `ota-sim/**`, `wake-word/**`, `agent/licenses/**`, every `*.patch` in `tools/`, `buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts`, the parts adapted from echo64's scripts in `buildroot/board/cannoli/` ([upstream.md](upstream.md)), and the kernel modules in `tools/` ([own crates](#own-crates)). No header lines in source files are needed | Same |
+| 4 | Replace the licence section of [README.md](../README.md#licence) and the sentence in [CONTRIBUTING.md](../CONTRIBUTING.md#licence-of-contributions) | Same |
+| 5 | Change "The local packages have no licence declaration" in [agent-notices.md](agent-notices.md) and add OpenDot's own licence text to the notices in the image | Same |
+| 6 | Say in `docs/upstream.md` that patches to Linux, U-Boot and echo64 stay under the licence of the patched file | Same |
+| 7 | Run `python3 -IB tools/check-repo.py` | Same |
+
+Before publishing an image, whatever the choice:
+
+1. Run Buildroot's `make legal-info` for the exact build and publish the result with the corresponding source of every GPL and LGPL part: Linux with all patches, U-Boot, BusyBox, `mtd-utils`, alsa-lib, alsa-utils and the rest. The build configuration and signing instructions belong to it; the private key does not.
+2. Ship `LICENCE.mediatek` with the Wi-Fi firmware and check its redistribution terms.
+3. Ship the notices of the agent and of the observer ([agent-notices.md](agent-notices.md)).
+4. Decide whether to ship the wake word models or let the owner download them. Their licence is Apache-2.0, but [some training data has non-commercial terms](wake-word.md).
+5. For a binary under GPL-3.0, look at section 6 (installation information). It matters when a device is sold or handed over with the image, because production images start only with OpenDot's signature.
+
+## The GPL-2.0-only boundary
+
+The branch `t3-hp/audio-dsp-aec` brings echo64's `dsp/` (speaker equalizer, compressor, limiter) and `mic/` (echo cancellation). Both are GPL-2.0-only; files without an SPDX line fall under echo64's `NOTICE`, which says GPL version 2. That branch's document recommends compiling them into the agent.
+
+GPL-2.0-only allows no added conditions. Apache-2.0 has some, among them its patent clause, so one program cannot satisfy both. GPL-3.0 accepts them, which is why "or later" is safe and "only" is not. The Apache-2.0-only parts are:
+
+| Part | Where it is linked | Can it be replaced? |
+|---|---|---|
+| `wake-word/src/frontend.rs`, a rewrite of the TensorFlow microfrontend | Every agent that captures: `simulated-voice-input`, `ul9-input`, `ul9-button`, `ul9-improv`, `ul9-ring` | Only by a front end written without that source, which the models may not accept |
+| `ring` 0.17.14, `Apache-2.0 AND ISC` | `announce-https`, `weekly-lab`, `ul9-improv`, `ul9-ring` and the program `opendot-improv` | `rustls` takes other providers; the Improv store would need another cipher crate |
+
+Every other Rust package in an agent can be taken under MIT, BSD-3-Clause or ISC. The UL9 agents also load alsa-lib (LGPL-2.1-or-later) and GCC's runtime (GPL-3.0-or-later with the runtime library exception) as shared libraries, which is allowed on both sides. The LLVM parts of the Rust runtime carry an exception made for GPL-2.0.
+
+| How the processing runs | One program? | Result |
+|---|---|---|
+| Compiled into the agent through FFI | yes | **Not distributable** with the wake word or `ring`. The default agent without them could do it, and the whole binary would then be GPL-2.0-only |
+| As an ALSA plugin that the agent opens (`libasound_module_pcm_*.so`) | yes: `libasound` loads the plugin into the agent | **The same problem.** An ALSA name in between does not separate the programs. A static agent cannot load it anyway |
+| As an ALSA plugin that only `aplay` or `echo-dsp-play` opens | yes, but without agent code | Fine |
+| As a separate program with a pipe, a socket, shared memory or an ALSA loopback card in between, exchanging plain audio blocks and simple settings | no | **Fine.** Each program keeps its licence, and both can be in one image |
+
+The FSF [draws the line](https://www.gnu.org/licenses/gpl-faq.html#MereAggregation) at separate programs that exchange simple data, not at the mechanism alone. Sharing echo64's headers or complex internal structures over shared memory would weaken the separation, so OpenDot should define the format itself.
+
+**Suggested design.** It keeps the technical advantages for which the other document prefers the library:
+
+1. The agent keeps the microphone device, the Mute gate and the speaker device.
+2. A small helper, `GPL-2.0-only` with echo64's code, gets only audio that the gate has released, over a pipe, and returns the cleaned channel. A second one, or the same one, does this between the agent's mixer and its speaker output.
+3. The helper opens no device and needs no privileges. When the gate closes, the agent stops sending, discards what comes back and restarts or resets the helper. When the helper dies or is late, the agent sends silence.
+4. The added delay and CPU time have to be measured; nothing about them is known yet.
+
+Other ways, in order: ask echo64's author for "GPL-2.0-or-later" or an exception for the files in `dsp/` and `mic/` (Jakub has to ask), or write the processing independently. With "or later", the library could be linked and the agent binary would be GPL-3.0.
+
+Lab binaries that never leave the machine are not distributed, so they are not affected. That includes tests that link both sides. A published CI artifact is a distribution.
+
+## Licences in the repository
+
+[LICENSES/](../LICENSES) has the text for every identifier used in a file or a `Cargo.toml`, taken from the [SPDX list](https://github.com/spdx/license-list-data) 3.27.0. `tools/check-repo.py` fails when one is missing. The texts there show which licences occur. They do not license OpenDot's own code.
+
+### Own crates
+
+| Crate | Declared licence | Links GPL code | Links Apache-2.0-only code |
+|---|---|---|---|
+| `agent` | **none** | `bootctl` and `bootctl-ubi`, only with `weekly-lab` and in tests | `ring` and the wake word, by feature |
+| `peripherals` | **none** | no | `ring`, only with `improv-store` |
+| `voice-input` | **none** | no | no |
+| `tools/micprobe` | **none** | no | no |
+| `tools/player-loop` | **none** | no | no |
+| `wake-word` | `Apache-2.0 AND BSD-3-Clause` | no | is itself |
+| `bootctl`, `ota`, `ota-sim` | `GPL-2.0-or-later` | is itself | no |
+| `bootctl-ubi`, `bootctl-ubi/pair` and its four members | `GPL-2.0-or-later` | is itself | no |
+
+The feature `weekly-lab` puts GPL-2.0-or-later code and `ring` into one binary. That is allowed, and the binary is then GPL-3.0. If a production agent links `bootctl` one day, the same holds for it. Asking the `opendot-bootctl` program or the controller socket keeps the agent under its own licence.
+
+Outside the crates, `custom_components/`, the scripts in `tools/`, the init scripts, the Buildroot files and the documentation declare nothing, except files with an SPDX line. Kernel and U-Boot patches change or add files that carry one. 27 C, header and device tree files outside echo64's folder have none, and for some of them the choice is not free:
+
+- `buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts` includes echo64's GPL-2.0-only device tree, so it has to be GPL-2.0-only.
+- Test code built into a Linux kernel needs a licence that GPL-2.0 accepts, which MIT is: `tools/amp-probe/workqueue.c`, `tools/input-probe/keys.c`, `tools/led-probe/{bus,probe,ring}.c`, `tools/light-probe/bus.c` and `tools/watchdog-restart/monitor.c`.
+- `stage1/init`, `stage1/assemble.sh` and `post-image.sh` in `buildroot/board/cannoli/` contain parts adapted from echo64's GPL-2.0-only scripts and follow that licence. The package `opendot-stage1` already says so.
+- The rest are test programs in `tools/`, `bootloader/u-boot/tests/test_opendot_key.c` and `tools/micprobe/uml/board.dts`, and take the root licence.
+
+### Third-party parts
+
+| Part | Licence | What OpenDot has of it | Notice |
+|---|---|---|---|
+| echo64 `c5a3c40e`: kernel patches, drivers, device trees, kernel config | GPL-2.0-only; some files GPL-2.0-or-later, `GPL-2.0 OR MIT` or ISC | Copied to `buildroot/board/cannoli/echo64/`; hardware data rewritten for U-Boot; the Stage 1 `init` and image checks adapted from its scripts | `LICENSE`, `NOTICE` and `LICENSES/MIT` there; complete |
+| echo64 `f42fe4ed`: `dsp/`, `mic/` | GPL-2.0-only | Copied, on `t3-hp/audio-dsp-aec` only | Covered by the same `NOTICE` |
+| Linux 6.12.120 | GPL-2.0-only | Patches in `buildroot/patches/linux/`; source fetched | In each file |
+| U-Boot v2026.10 | GPL-2.0-or-later as a whole. Nine OpenDot files and parts of `mtk-snand` are GPL-2.0-only, so the built loader is too | Patches and new files in `bootloader/u-boot/`; source fetched | SPDX lines |
+| mtk-openwrt/u-boot `99042fe2`, `mtk-snand` | `GPL-2.0 OR BSD-3-Clause` for five files, GPL-2.0 for the others | Patches; source fetched at build time | In the fetched files |
+| TensorFlow v2.19.0 microfrontend | Apache-2.0 | Rewritten in `wake-word/src/frontend.rs` | `wake-word/NOTICE` with the changes named, and the text; complete |
+| KISS FFT | BSD-3-Clause | Its fixed-point transform, rewritten in the same file | The same; complete |
+| micro-wake-word-models `40ff33f5` | Apache-2.0 | Nothing in Git; three models downloaded with SHA-256 checks | Needed as soon as an image contains a model |
+| musl 1.2.5 | MIT, with BSD parts | Linked into the static agent | `agent/licenses/musl-COPYRIGHT`; complete |
+| Rust 1.100.0 standard library | `MIT OR Apache-2.0`, LLVM parts with exception | Linked into every Rust binary | Installed by the image build |
+| alsa-lib and GCC's runtime | LGPL-2.1-or-later; GPL-3.0-or-later with the runtime library exception | Shared libraries of the UL9 agents; fetched or from the toolchain | Buildroot `legal-info`; check the toolchain's part by hand |
+| MediaTek MT7663 firmware | `LICENCE.mediatek` | Nothing in Git; fetched at build time | Buildroot `legal-info` |
+| Buildroot 2026.02.3 and its packages | Each its own; Buildroot itself GPL-2.0-or-later | Fetched | Buildroot `legal-info` |
+| WallView | MIT, also Jakub's | Agent rules, `tools/echo-lock.sh` and `tools/coord-digest.sh`, adapted | The same holder, so nothing more is needed |
+| TECHO5 and TECHO5 Dot | MIT | Facts and behaviour, no code | None needed; credited in the README |
+| ESPHome | GPL-3.0 for the C++ runtime, MIT for the rest | Protocol behaviour, no code | None needed |
+| aioesphomeapi, Home Assistant | MIT; Apache-2.0 | Behaviour, no code; used by the tests | None needed. `tools/ha-core-loss.patch` changes a Home Assistant file and stays under Apache-2.0 |
+
+[upstream.md](upstream.md) is the register with commits, files and what was sent upstream.
+
+### Registry crates
+
+The five lockfiles contain 89 packages from crates.io. All declare a licence, and none is under the GPL, LGPL or MPL without another choice. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
+
+| Licence | Linked into | Packages |
+|---|---|---|
+| (MIT OR Apache-2.0) AND Unicode-3.0 | build, test or other target | unicode-ident 1.0.27 |
+| Apache-2.0 AND ISC | HTTPS, Improv | ring 0.17.14 |
+| Apache-2.0 OR ISC OR MIT | HTTPS | rustls 0.23.49 |
+| Apache-2.0 OR MIT | HTTPS | zeroize 1.9.2 |
+| Apache-2.0 OR MIT | agent | chacha20poly1305 0.11.0, cmov 0.5.4, ctutils 0.4.9, poly1305 0.9.1, snow 0.10.3 |
+| Apache-2.0 OR MIT | build, test or other target | autocfg 1.5.2, base16ct 1.0.0, base64ct 1.8.3, const-oid 0.10.3, crypto-bigint 0.7.12, der 0.8.3, ecdsa 0.17.1, elliptic-curve 0.14.3, p256 0.14.0, pkcs8 0.11.0, primefield 0.14.0, primeorder 0.14.0, sec1 0.8.1, serdect 0.4.3, spki 0.8.1, wnaf 0.14.1 |
+| Apache-2.0 OR MIT | observer | ed25519 3.0.0, signature 3.0.0 |
+| Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | build, test or other target | wasi 0.11.1+wasi-snapshot-preview1 |
+| BSD-3-Clause | agent, observer | curve25519-dalek 5.1.0, subtle 2.6.1 |
+| BSD-3-Clause | observer | ed25519-dalek 3.0.0 |
+| CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | build, test or other target | blake3 1.8.9 |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | build, test or other target | constant_time_eq 0.6.2 |
+| ISC | HTTPS | rustls-webpki 0.103.17 |
+| ISC | HTTPS, Improv | untrusted 0.9.0 |
+| MIT OR Apache-2.0 | HTTPS | once_cell 1.21.4, rustls-pki-types 1.16.0 |
+| MIT OR Apache-2.0 | HTTPS, Improv | getrandom 0.2.17 |
+| MIT OR Apache-2.0 | agent | aead 0.6.1, base64 0.22.1, chacha20 0.10.2, cipher 0.5.2, inout 0.2.6, universal-hash 0.6.1 |
+| MIT OR Apache-2.0 | agent, observer | block-buffer 0.12.3, cfg-if 1.0.5, cpufeatures 0.3.2, crypto-common 0.2.2, digest 0.11.3, getrandom 0.4.4, hybrid-array 0.4.16, libc 0.2.191, sha2 0.11.3, typenum 1.20.1 |
+| MIT OR Apache-2.0 | build, test or other target | arrayvec 0.7.9, blake2 0.11.0, cc 1.15.0, cpubits 0.1.1, curve25519-dalek-derive 0.1.1, ff 0.14.0, find-msvc-tools 0.1.18, group 0.14.0, hkdf 0.13.0, hmac 0.13.0, num-traits 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rand_core 0.10.1, rustc_version 0.4.1, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, shlex 2.0.1, syn 2.0.119, syn 3.0.10, windows-sys 0.52.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6 |
+| MIT OR Apache-2.0 OR BSD-1-Clause | build, test or other target | fiat-crypto 0.3.0 |
+| MIT OR Apache-2.0 OR LGPL-2.1-or-later | build, test or other target | r-efi 7.2.0 |
+
+Three points to know:
+
+- `ring` is the only package in an agent that forces Apache-2.0 on the binary. Its ISC part needs its own notice.
+- `unicode-ident` adds Unicode-3.0, but only the compiler uses it.
+- The notices for the agent and the observer come from the packages that Cargo really compiled ([agent-notices.md](agent-notices.md)), not from this table.
+
+`tools/player-loop` has only `libc`, and `tools/micprobe` has no registry package. To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. After the choice of licence, [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.
