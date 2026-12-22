@@ -42,11 +42,11 @@ The host reads the synthetic NAND before and after the update and compares the c
 
 ## Results
 
-On 22 December 2026 all eight cases passed in one run on a local machine. The kernel had the guard patch with the SHA-256 `c07ecf8f29b06e7643394afaec643c7a80f644816bdef65f539400e479c7c517`. A later version of the patch (`c7d955be28754f48ec5091fb06bfe46e6ab70d5774113abaf9500f6600479439`) differs only in which eraseblocks wear levelling may move. It was compared but not run here. If the patch changes again, build the kernel anew and repeat the run.
+On 22 December 2026 all eight cases passed in one run each on a local machine, first with the guard patch with the SHA-256 `c07ecf8f29b06e7643394afaec643c7a80f644816bdef65f539400e479c7c517` and then with its later version `c7d955be28754f48ec5091fb06bfe46e6ab70d5774113abaf9500f6600479439`, which also keeps wear levelling away from the volume table. If the patch changes again, build the kernel anew and repeat the run.
 
-- In `s2` the watchdog ended the unconfirmed trial 328 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
+- In `s2` the watchdog ended the unconfirmed trial 328 s and 329 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
 - `s1`, `s2`, `s2b`, `s3` and `s7` changed exactly `boot_b`, `system_b` and `cache`. So did the flipped image in `s4`. The controller's refusals in `s4` and the cases `s5` and `s6` changed no volume.
-- `s1` also passed with a system image of 7831552 bytes (`LAB_BLOCKS=1912`), the size of the first image built with `OPENDOT_OTA=1`. The FIT stayed at 8192 bytes in every run.
+- With the first version `s1` also passed with a system image of 7831552 bytes (`LAB_BLOCKS=1912`), the size of the first image built with `OPENDOT_OTA=1`. The FIT stayed at 8192 bytes in every run.
 - With the wrong host key in `s5` the job stays open and the Echo shows as unreachable. It does not turn into a failure by itself.
 
 ## What is simulated
