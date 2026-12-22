@@ -135,7 +135,68 @@ pub fn deaf(data: &[u8]) {
     client
         .shutdown(std::net::Shutdown::Write)
         .expect("a connected socket");
+    let started = Instant::now();
+    let _ = Connection::new(server, &config, started).run();
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+pub fn slow(data: &[u8]) {
+    let mut source = Source::new(data);
+    let config = config(source.byte() | 1);
+    let pause = Duration::from_millis(u64::from(source.byte() % 4));
+    let step = 1 << (9 + source.byte() % 8);
+    let times = usize::from(source.byte());
+    let mut asked = Vec::new();
+    while !source.is_empty() {
+        let kind = match source_kind(source.byte()) {
+            5 | 6 => PING_RESPONSE,
+            kind => kind,
+        };
+        let payload = if source.bool() { source.block() } else { &[] };
+        asked.extend(encode_frame(kind, payload));
+    }
+    let times = times.min(16 * 1024 / asked.len().max(1));
+    let mut sent = encode_frame(HELLO_REQUEST, &[]);
+    sent.extend(asked.repeat(times));
+    sent.extend(encode_frame(PING_REQUEST, &[]));
+    let pings = asked_pings(&sent);
+    let (client, server) = pair();
+    let reading = thread::spawn(move || {
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a connected socket");
+        if (&client).write_all(&sent).is_err() {
+            return;
+        }
+        let mut heard = Vec::new();
+        let mut chunk = vec![0; step];
+        let mut answered = 0;
+        while answered < pings {
+            thread::sleep(pause);
+            let read = match (&client).read(&mut chunk) {
+                Ok(0) => return,
+                Ok(read) => read,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return,
+                Err(e) => panic!("no answer in time: {e}"),
+            };
+            heard.extend_from_slice(&chunk[..read]);
+            while let Ok(Some((frame, used))) = parse_frame(&heard) {
+                heard.drain(..used);
+                answered += usize::from(frame.kind == PING_RESPONSE);
+            }
+        }
+    });
     let _ = Connection::new(server, &config, Instant::now()).run();
+    reading.join().expect("every request is answered");
+}
+
+fn asked_pings(mut sent: &[u8]) -> usize {
+    let mut pings = 0;
+    while let Ok(Some((frame, used))) = parse_frame(sent) {
+        pings += usize::from(frame.kind == PING_REQUEST);
+        sent = &sent[used..];
+    }
+    pings
 }
 
 pub fn messages(data: &[u8]) {

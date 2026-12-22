@@ -134,6 +134,7 @@ pub const TARGETS: &[Target] = &[
     target("api_raw", api::probe::raw, 256 * KIB, 2 * KIB),
     target("api_messages", api::probe::messages, 256 * KIB, 2 * KIB),
     target("api_deaf", api::probe::deaf, 64 * KIB, KIB),
+    target("api_slow", api::probe::slow, 64 * KIB, 256),
     target("api_identity", api::probe::identity, 256 * KIB, 64),
     target("ota_link", link::probe::answers, 256 * KIB, 2 * KIB),
     target("ota_replies", boot_ssh::probe::replies, 256 * KIB, 2 * KIB),

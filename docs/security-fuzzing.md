@@ -1,6 +1,6 @@
 # Security fuzzing
 
-Status: [security-fuzz/](../security-fuzz) runs 70 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware.
+Status: [security-fuzz/](../security-fuzz) runs 71 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware.
 
 The inventory describes the tree at `b2609b8`.
 
@@ -55,7 +55,7 @@ Put the input into `corpus/TARGET.txt` as `<name> <hex>` with a name that says w
 | [properties.rs](../security-fuzz/tests/properties.rs) | `proptest` with a fixed seed: varints, messages, frames, DNS names, WAV chunks, HTTP heads, DER, text that is not UTF-8, any bytes for every target |
 | [attacks.rs](../security-fuzz/tests/attacks.rs) | every cut and every flipped bit of a seed, varint bombs, declared lengths that allocate nothing, requests that multiply the answer, DNS pointer loops |
 
-The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 70 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
+The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 71 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
 
 The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and the `api_*` targets use loopback sockets with short timeouts.
 
@@ -74,14 +74,14 @@ The inputs are deterministic, the runs are not fully so. A Noise handshake uses 
 |---|---|---|---|---|
 | ESPHome frames, varints, protobuf fields | anyone who reaches the API port; with a key, a peer that holds it | [proto.rs](../agent/src/proto.rs) | 16 KiB payload | `proto_*` |
 | Noise frames, handshake and transport | anyone who reaches the API port | [noise.rs](../agent/src/noise.rs) | 128-byte handshake frame, 256-byte key file | `noise_*` |
-| API sessions | an API client | [api.rs](../agent/src/api.rs) | 4 clients, 4 KiB of waiting replies | `api_*` |
+| API sessions | an API client | [api.rs](../agent/src/api.rs) | 4 clients; per client one incomplete frame plus a 1 KiB read, and no new frame is handled past 4 KiB of waiting replies | `api_*` |
 | Media player and voice messages | Home Assistant | [output.rs](../agent/src/output.rs), [voice.rs](../agent/src/voice.rs) | one run at a time, 937 audio frames | `output_*`, `voice_*` |
 | Time answer | Home Assistant | [session_time.rs](../agent/src/session_time.rs) | 5 s, not before December 2026 | `time_*` |
 | mDNS queries | any host on the LAN | [mdns.rs](../agent/src/mdns.rs) | 32 questions, 16 pointers, 255-byte name | `mdns_*` |
 | Media URL, HTTP head, chunked body | Home Assistant and the media server | [http_source.rs](../agent/src/http_source.rs) | 2 KiB URL, 8 KiB head, 256-byte chunk line | `http_*` |
 | HTTPS origin, CA file, certificate dates | the media server; the CA file is local | [https_source.rs](../agent/src/https_source.rs) | 64 KiB file, 16 authorities | `https_*` |
 | WAV header and samples | the media server | [wav.rs](../agent/src/wav.rs) | 64 KiB before the samples | `wav_*` |
-| Volume and resampling of those samples | the media server picks rate, channels and content | [pcm.rs](../agent/src/pcm.rs), [dl2.rs](../agent/src/dl2.rs) | 8–192 kHz, 1 or 2 channels | `pcm_*` |
+| Volume and resampling of those samples | the media server picks rate, channels and content | [pcm.rs](../agent/src/pcm.rs), [dl2.rs](../agent/src/dl2.rs) | 8–96 kHz, 1 or 2 channels | `pcm_*` |
 
 The agent has no MP3 decoder at `b2609b8`; it plays WAV only. TLS itself is `rustls`, and the Noise primitives are `snow`; both are only used here, not fuzzed.
 
@@ -144,7 +144,7 @@ These were read, or only searched where the table says so.
 
 | Bug | Effect | Found by |
 |---|---|---|
-| Replies to about 340 list requests in one read went into the outbox before its limit was checked | a client that does not read made the agent hold about 140 KiB instead of 4 KiB | `api_deaf` |
+| Replies to about 340 list requests in one read went into the outbox before its limit was checked | a client that does not read made the agent hold about 140 KiB instead of 4 KiB. The first fix moved the growth to the receive buffer and could leave held requests unanswered until the next report; the review found both | `api_deaf`, then the review; now also `api_slow` |
 | `+200`, `+5` and a signed chunk size were accepted in an HTTP head; malformed header names were skipped | the agent and a proxy could disagree on where a body ends | `http_shaped` |
 | A legacy mDNS answer wrote the root name as two zero bytes | a malformed answer to a valid question | `mdns_questions` |
 | 31 April was a valid certificate date | a date in the next month | `https_dates` |

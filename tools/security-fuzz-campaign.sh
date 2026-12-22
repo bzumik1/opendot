@@ -31,6 +31,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 STATE=${SECURITY_FUZZ_STATE:-$ROOT/security-fuzz/fuzz/target/campaign}
 mkdir -p "$STATE"
+STATE=$(cd "$STATE" && pwd)
 
 cd "$ROOT/security-fuzz"
 cargo build --quiet --locked --release --bin corpus
@@ -67,9 +68,12 @@ one() {
 	if [ "$MODE" = keep ]; then
 		rm -rf small
 		mkdir small
-		"$FUZZER" -set_cover_merge=1 -use_counters=0 "-max_len=$longest" -timeout=20 \
-			-rss_limit_mb=1024 small seeds corpus >merge.log 2>&1
-		"$CORPUS" pack "$name" small
+		if ! { "$FUZZER" -set_cover_merge=1 -use_counters=0 "-max_len=$longest" \
+			-timeout=20 -rss_limit_mb=1024 small seeds corpus >merge.log 2>&1 &&
+			"$CORPUS" pack "$name" small; }; then
+			echo "FAIL $name: $work/merge.log"
+			return 1
+		fi
 	fi
 	echo "ok   $name $(sed -n 's/^\(Done.*\)$/\1/p' log | tail -1)"
 }
@@ -84,11 +88,13 @@ if [ "$#" -eq 0 ]; then
 	done <"$STATE/targets"
 fi
 for name in "$@"; do
-	longest=$(sed -n "s/^$name //p" "$STATE/targets")
-	if [ -z "$longest" ]; then
+	if ! cut -d ' ' -f 1 "$STATE/targets" | grep -Fqx -- "$name"; then
 		echo "no target $name" >&2
 		exit 2
 	fi
+done
+for name in "$@"; do
+	longest=$(sed -n "s/^$name //p" "$STATE/targets")
 	if [ "$running" -ge "$JOBS" ]; then
 		first=${pids%% *}
 		pids=${pids#* }
