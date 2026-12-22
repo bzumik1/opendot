@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+umask 077
+exe=/usr/bin/opendot-improv-ble
+dir=/run/opendot-improv-ble
+chosen=/sys/firmware/devicetree/base/chosen
+
+normal() {
+	printf 'normal\000' | cmp -s - "$chosen/opendot,boot-reason" &&
+	printf '\000\000\000\000' | cmp -s - "$chosen/opendot,trial" &&
+	{ printf 'a\000' | cmp -s - "$chosen/opendot,slot" ||
+	  printf 'b\000' | cmp -s - "$chosen/opendot,slot"; }
+}
+
+running() {
+	pid=$(cat "$dir/pid" 2>/dev/null) || return 1
+	case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$(readlink "/proc/$pid/exe")" = "$exe" ] &&
+	printf '%s\000--managed\000' "$exe" | cmp -s - "/proc/$pid/cmdline"
+}
+
+ready() {
+	running && [ "$(cat "$dir/ready" 2>/dev/null)" = "$pid" ] && [ ! -e "$dir/stop" ]
+}
+
+stop() {
+	: > "$dir/stop"
+	i=0
+	while running; do
+		[ "$i" -lt 100 ] || return 1
+		usleep 50000
+		i=$((i + 1))
+	done
+	rm -f "$dir/ready" "$dir/pid"
+}
+
+start() {
+	if running; then ready; return; fi
+	normal || return 0
+	"$exe" --check-store || return 0
+	rm -f "$dir/ready" "$dir/stop"
+	"$exe" --managed 9>&- </dev/null &
+	child=$!
+	echo "$child" > "$dir/pid"
+	i=0
+	while [ "$i" -lt 60 ]; do
+		if ready; then return 0; fi
+		kill -0 "$child" 2>/dev/null || break
+		usleep 50000
+		i=$((i + 1))
+	done
+	stop
+	return 1
+}
+
+mkdir -p "$dir"
+exec 9>>"$dir/lock"
+flock -n 9
+case "$*" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	status) ready ;;
+	*) exit 2 ;;
+esac
