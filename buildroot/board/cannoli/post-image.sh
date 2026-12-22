@@ -63,8 +63,8 @@ done
 	fail "the built-in initramfs is not zstd"
 
 for symbol in ubi_opendot_guard_allows ubi_opendot_guard_allows_change ubi_opendot_guard_movable \
-	mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
-	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor \
+	mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_latch_off \
+	max98396_speaker_visible max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor \
 	opendot_sync_show opendot_temperatures_show tsl2540_read_raw; do
 	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
 		fail "missing $symbol in System.map, rebuild Linux from clean sources"
