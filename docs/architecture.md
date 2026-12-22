@@ -17,7 +17,7 @@ How OpenDot starts, updates itself, protects the speaker and talks to Home Assis
 ## The parts
 
 ```mermaid
-flowchart LR
+flowchart TD
   subgraph PC["Your computer"]
     CTL["opendot-ctl: checks and guides"]
     WEB["Web flasher in the browser"]
@@ -138,11 +138,14 @@ U-Boot tells Linux why it chose a slot. `opendot-ctl status` shows this reason i
 | Reason | Meaning | Updates allowed |
 |---|---|---|
 | `normal` | Committed slot | Yes |
-| `trial`, `key` | One-time trial, asked by software or with Volume Up | No, the trial has to end first |
+| `trial` | One-time trial, asked by software | No, the trial has to end first |
+| `key` | One-time trial, asked with Volume Up. It can never be committed | No, the trial has to end first |
 | `trial-failed`, `trial-load-failed` | The trial ended without a commit | Yes, but not the failed build |
-| `fallback` | The committed slot failed too often | Yes |
+| `fallback` | The committed slot failed too often | No, refused with `device_not_committed` until the running slot is adopted. Home Assistant has no action for that |
 | `fallback-load-failed`, `both-failing`, `manual` | Something needs a person | No |
 | `no-record` | No valid record. U-Boot started slot A | No |
+
+The fallback and Volume Up start the other slot only if the record marks it bootable. An update takes this mark away before it writes and gives it back at the end. The count of failed starts is lost when the power is cut.
 
 **State.** Trials, the 300 s limit and the fallback ran on a development unit. The commit from Linux ran only on synthetic flash. A [restart loop through the fallback slot](wifi-recovery.md#fallback-slot-restart-loop) is a known open problem, found in simulation.
 
@@ -178,13 +181,15 @@ sequenceDiagram
 
 ### Writing a slot without touching the volume table
 
-UBI, the flash layer, keeps a **volume table**. The usual command for a volume update changes this table. A power cut at a bad moment then puts the whole flash at risk, including the good slot. OpenDot's installer therefore writes single erase blocks with `UBI_IOCEBER` and `UBI_IOCEBCH` and never changes the table.
+UBI, the flash layer, keeps a **volume table**. The usual command for a volume update changes this table. A power cut at a bad moment then puts the whole flash at risk, including the good slot. The block writer therefore writes single erase blocks with `UBI_IOCEBER` and `UBI_IOCEBCH` and never changes the table.
+
+It is on the branch `t3-hp/ota-ubi-ebch-hardening`. The candidate `t3-hp/integrated-v1-candidate` still has the usual volume update.
 
 ```mermaid
 stateDiagram-v2
   state "Check package, health and free slot" as Check
   state "Mark the inactive slot not bootable" as Mark
-  state "Unmap all blocks of boot_X, block 0 first" as Erase
+  state "Empty boot_X, block 0 first, then system_X" as Erase
   state "Write system_X with UBI_IOCEBCH" as System
   state "Compare SHA-256, then write the last block" as Last
   state "Write boot_X, block 0 last" as Boot
@@ -210,9 +215,13 @@ stateDiagram-v2
   Ready --> [*]
 ```
 
-The order makes every cut harmless. The slot is not bootable until both volumes were read back. The FIT gets its first block last, so half a FIT is never mistaken for a whole one.
+The order is there so that a cut never touches the old slot. The new slot is not bootable until both volumes were read back. The FIT gets its first block last, so half a FIT is never mistaken for a whole one.
 
-| | Usual volume update (`UBI_IOCVOLUP`) | OpenDot (`UBI_IOCEBCH`) |
+**In the lab, every tested cut left the old slot startable. This was not tested on an Echo.** A cut can still leave a half-written block, and nobody knows how Amazon's BL2 reacts to one.
+
+This writer never sets the UBI update marker (`upd_marker`). The kernel therefore does not refuse a half-written volume; only the slot record and the checksums do. It also means that the power cut in step 16 of the [USB session](getting-started.md#3-the-usb-session) must not run with this writer until another safe signal is defined.
+
+| | Usual volume update (`UBI_IOCVOLUP`) | Block writer (`UBI_IOCEBCH`) |
 |---|---|---|
 | Volume table changes per installation | 6 | **0** |
 | Lab result | Baseline for the comparison | 55 complete installations and 44 power cuts, 0 table writes |
@@ -223,10 +232,10 @@ A build that failed its trial is **blocked** until you allow it again in Home As
 
 ## Audio and speaker safety
 
-The speaker of the Echo can be damaged by a wrong amplifier setting. So several limits stand in a row, and none of them depends on another one.
+The speaker of the Echo can be damaged by a wrong amplifier setting. So several limits stand in a row. They are not all independent: in Safe Mode the amplifier may ignore both volume controls, and then the digital ceiling and Safe Mode carry the load.
 
 ```mermaid
-flowchart LR
+flowchart TD
   SRC["Answer or announcement from Home Assistant"]
   LIM["Agent: last step limits to -31 dBFS"]
   ALSA["ALSA playback"]
@@ -251,20 +260,20 @@ flowchart LR
 
 | Limit | Where | Value |
 |---|---|---|
-| Digital ceiling | Agent, last step before ALSA | -31 dBFS |
-| Volume caps | Driver | Digital -30 dB, amplifier +5 dB |
+| Digital ceiling | Agent, last step before ALSA | -31 dBFS by default. An option can raise it, up to -12 dBFS |
+| Volume caps | Driver | Digital -30 dB, amplifier +5 dB. Safe Mode may ignore both |
 | Safe Mode | Amplifier chip | -18 dB |
-| Data monitor | Driver and chip | Trips at -30.1 dBFS |
+| Data monitor | Driver and chip | Trips when every sample stays above -30.1 dBFS for 256 ms. This is our reading of the datasheet. A short peak or normal music does not trip it |
 | Register check | Driver, at start, before playback and every 100 ms | Any difference turns the amplifier off until a restart |
 
-The calculated worst case with all limits in place is about 3 mW at the speaker.
+The calculated worst case is about 3 mW at the speaker with the default ceiling, and 184 mW with the highest one. That switching off really cuts the output has not been checked on hardware.
 
 **State.** On this branch playback is disabled ([audio.md](audio.md)). The chain above arrives with Integration 2/2. **It has never made a sound on an Echo.** The first test is a supervised procedure of its own ([Getting started](getting-started.md#6-first-quiet-speaker-test)).
 
 ## Microphones and mute
 
 ```mermaid
-flowchart LR
+flowchart TD
   MIC["Three microphone channels"] --> ADC["Converter TLV320ADC5140"]
   ADC --> KERN["ALSA capture, six channels"]
   REF["Copy of the speaker signal, two channels"] --> KERN

@@ -83,7 +83,12 @@ pub fn parse_manifest(text: &str) -> Check<Manifest> {
     })
 }
 
-pub fn parse_sums(text: &str) -> Check<BTreeMap<String, String>> {
+fn release_file(name: &str) -> bool {
+    name.split_once('/')
+        .is_some_and(|(version, file)| version_name(version) && VERSION_FILES.contains(&file))
+}
+
+pub fn parse_sums(text: &str, known: fn(&str) -> bool) -> Check<BTreeMap<String, String>> {
     let body = text
         .strip_suffix('\n')
         .ok_or("SHA256SUMS does not end with a newline")?;
@@ -94,10 +99,7 @@ pub fn parse_sums(text: &str) -> Check<BTreeMap<String, String>> {
             .filter(|(sum, _)| sha256_hex(sum))
             .ok_or_else(|| format!("SHA256SUMS line {} is malformed", i + 1))?;
         let name = name.strip_prefix("./").unwrap_or(name);
-        let known = name
-            .split_once('/')
-            .is_some_and(|(version, file)| version_name(version) && VERSION_FILES.contains(&file));
-        if !known {
+        if !known(name) {
             return Err(format!("SHA256SUMS names an unexpected file: {name}"));
         }
         if out.insert(name.to_owned(), sum.to_owned()).is_some() {
@@ -108,11 +110,13 @@ pub fn parse_sums(text: &str) -> Check<BTreeMap<String, String>> {
 }
 
 pub fn parse_origin(text: &str) -> Check<String> {
-    text.strip_prefix("commit ")
-        .and_then(|t| t.strip_suffix('\n'))
+    let mut commits = text.lines().filter_map(|l| l.strip_prefix("commit "));
+    commits
+        .next()
         .filter(|c| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .filter(|_| commits.next().is_none())
         .map(str::to_owned)
-        .ok_or_else(|| "ORIGIN is not one line with a full commit hash".into())
+        .ok_or_else(|| "ORIGIN does not have exactly one line with a full commit hash".into())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -366,10 +370,10 @@ pub fn verify(dir: &Path, key: Option<&[u8; 32]>) -> Result<Report, Failure> {
     let top = entries(dir).map_err(Failure::failed)?;
     let mut report = if top.contains_key(APPROVED) {
         approved(dir, &top, key)
+    } else if top.contains_key(MANIFEST) {
+        single(dir, &top)
     } else if top.contains_key(SUMS) {
         release(dir, &top)
-    } else if top.contains_key(MANIFEST) {
-        single(dir)
     } else {
         return Err(Failure::failed(format!(
             "{} is no OpenDot package: it has no {SUMS}, {APPROVED} or {MANIFEST}",
@@ -450,7 +454,7 @@ fn version(report: &mut Report, dir: &Path, name: &str, sums: Option<&BTreeMap<S
 
 fn release(dir: &Path, top: &BTreeMap<String, bool>) -> Report {
     let mut report = Report::new(Kind::Release);
-    let sums = text(&dir.join(SUMS), TEXT_LIMIT).and_then(|t| parse_sums(&t));
+    let sums = text(&dir.join(SUMS), TEXT_LIMIT).and_then(|t| parse_sums(&t, release_file));
     let sums = report.check("sums", sums).unwrap_or_default();
     let mut versions = Vec::new();
     for (name, is_dir) in top {
@@ -501,17 +505,40 @@ fn release(dir: &Path, top: &BTreeMap<String, bool>) -> Report {
     report
 }
 
-fn single(dir: &Path) -> Report {
+fn single(dir: &Path, top: &BTreeMap<String, bool>) -> Report {
     let mut report = Report::new(Kind::Build);
     let name = dir
         .file_name()
         .map_or_else(|| "build".into(), |n| n.to_string_lossy().into_owned());
     version(&mut report, dir, &name, None);
-    report.add(
-        Level::Warning,
-        "digest",
-        format!("no {SUMS}: only the system image is bound to a digest, by its manifest"),
-    );
+    if !top.contains_key(SUMS) {
+        report.add(
+            Level::Warning,
+            "digest",
+            format!("no {SUMS}: only the system image is bound to a digest, by its manifest"),
+        );
+        return report;
+    }
+    let sums = text(&dir.join(SUMS), TEXT_LIMIT).and_then(|t| parse_sums(&t, version_name));
+    let Some(sums) = report.check("sums", sums) else {
+        return report;
+    };
+    for (file, sum) in &sums {
+        if let Some(hashed) = report.check("files", hash(&dir.join(file)))
+            && hashed.sha256 != *sum
+        {
+            let message = format!("{name}/{file} does not match its SHA-256");
+            report.add(Level::Problem, "digest", message);
+        }
+    }
+    let unlisted: Vec<_> = VERSION_FILES
+        .into_iter()
+        .filter(|f| top.contains_key(*f) && !sums.contains_key(*f))
+        .collect();
+    if !unlisted.is_empty() {
+        let message = format!("not in {SUMS}, so not checked: {}", unlisted.join(", "));
+        report.add(Level::Warning, "digest", message);
+    }
     report
 }
 
@@ -737,7 +764,7 @@ mod tests {
     fn sums() {
         let line = |name: &str| format!("{}  {name}\n", sum('0'));
         let both = line("./1.0/ORIGIN") + &line("1.0/cannoli-612.itb");
-        assert_eq!(parse_sums(&both).unwrap().len(), 2);
+        assert_eq!(parse_sums(&both, release_file).unwrap().len(), 2);
         for bad in [
             String::new(),
             line("./1.0/ORIGIN") + &line("1.0/ORIGIN"),
@@ -747,7 +774,19 @@ mod tests {
             line("1.0/ORIGIN").trim_end().to_owned(),
             line("1.0/ORIGIN").replace("  ", " "),
         ] {
-            assert!(parse_sums(&bad).is_err(), "{bad}");
+            assert!(parse_sums(&bad, release_file).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn origins() {
+        let commit = "a1".repeat(20);
+        let one = format!("commit {commit}\n");
+        for good in [one.clone(), format!("source x\n{one}lab-profile y\n")] {
+            assert_eq!(parse_origin(&good), Ok(commit.clone()));
+        }
+        for bad in ["", "commit a1\n", &one.to_uppercase(), &one.repeat(2)] {
+            assert!(parse_origin(bad).is_err(), "{bad}");
         }
     }
 

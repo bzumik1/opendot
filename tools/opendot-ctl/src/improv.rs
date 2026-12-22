@@ -393,8 +393,8 @@ fn parse_command_line(mut args: Args, stdin: &mut dyn Read) -> Result<Outcome, F
         text
     };
     let digits: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !":-,".contains(*c))
+        .split(|c: char| c.is_whitespace() || ":-,".contains(c))
+        .map(|part| part.trim_start_matches("0x").trim_start_matches("0X"))
         .collect();
     let bytes = unhex(&digits)
         .filter(|b| !b.is_empty())

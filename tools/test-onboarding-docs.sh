@@ -15,6 +15,7 @@ from urllib.parse import unquote
 GUIDES = ("getting-started", "architecture", "troubleshooting", "hardware-variants", "opendot-ctl")
 SOURCES = "tools/opendot-ctl/src"
 SNIPPET = "docs/opendot-ctl.md"
+OTHER_BRANCH = {"docs/non-usb-update-plan.md"}
 LINK = re.compile(r"\[[^\]]*\]\(<?([^)\s>]+)>?\)")
 SPAN = re.compile(r"`[^`]*`")
 KINDS = {"flowchart", "sequenceDiagram", "stateDiagram-v2"}
@@ -99,6 +100,8 @@ def check_mermaid(start, lines):
             yield number, "HTML tag in a diagram"
         if word not in {"classDef", "style", "linkStyle"} and re.search(r"[;#]", line):
             yield number, "character that Mermaid treats as syntax"
+        if re.search(r'"\s*(?:\d+[.)]|[-*+])\s', line):
+            yield number, "label that Mermaid renders as a list"
         if line.startswith("%%"):
             yield number, "comment in a diagram"
         if kind == "flowchart":
@@ -178,6 +181,8 @@ def check_sources(root):
                 yield path, number, "private address"
             for name, section in re.findall(r"(docs/[\w-]+\.md)(?:, section: ([^\"\\]+))?", line):
                 if not (root / name).is_file():
+                    if name in OTHER_BRANCH:
+                        continue
                     yield path, number, f"names a missing guide: {name}"
                 elif section and section not in headings((root / name).read_text()).values():
                     yield path, number, f"names a missing section: {section}"
@@ -198,6 +203,9 @@ def self_test(root):
         'flowchart TD\n A[("x")] --> B(["y"])\n classDef c fill:#eeeeee': 0,
         'flowchart TD\n A["x"] -->|z| B': 1,
         'flowchart TD\n A["x<br>y"]': 1,
+        'flowchart TD\n A["1. x"]': 1,
+        'flowchart TD\n A["- x"]': 1,
+        'flowchart TD\n A["Step 1: x"] --> B["1.5 V"]': 0,
         'flowchart TD\n A["x"': 1,
         'flowchart TD\n subgraph S["x"]\n A': 1,
         "flowchart\n A --> B": 1,
@@ -251,7 +259,7 @@ if [ -n "${OPENDOT_CTL:-}" ]; then
 	bin=$(realpath "$OPENDOT_CTL")
 else
 	(cd "$root/tools/opendot-ctl" && cargo build --quiet --locked --offline)
-	bin=${CARGO_TARGET_DIR:-$root/tools/opendot-ctl/target}/debug/opendot-ctl
+	bin=$(cd "$root/tools/opendot-ctl" && realpath "${CARGO_TARGET_DIR:-target}/debug/opendot-ctl")
 fi
 
 if unshare -rn true 2>/dev/null; then
@@ -309,6 +317,8 @@ json 0 improv info
 json 0 improv identify
 json 0 improv parse state 02
 json 0 improv wifi --ssid Home --password-file "$work/password"
+hex=$(od -An -tx1 "$work/password" | tr -d ' \n')
+tr -d ' :\n' <"$work/out.json" | grep -qi "$hex" && fail "improv wifi printed the password in hexadecimal"
 grep -q 'invented' "$work/out.json" "$work/err" && fail "improv wifi printed the password"
 json 0 recovery-guide
 json 0 recovery-guide --list

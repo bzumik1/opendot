@@ -2,6 +2,19 @@
 use crate::Failure;
 use std::ffi::OsString;
 
+const VALUE_OPTIONS: [&str; 10] = [
+    "--approver-key",
+    "--approver-key-file",
+    "--file",
+    "--http",
+    "--out",
+    "--password-file",
+    "--section",
+    "--serial",
+    "--ssh",
+    "--ssid",
+];
+
 pub struct Args(Vec<String>);
 
 impl Args {
@@ -16,9 +29,21 @@ impl Args {
     }
 
     pub fn flag(&mut self, names: &[&str]) -> bool {
-        let before = self.0.len();
-        self.0.retain(|a| !names.contains(&a.as_str()));
-        self.0.len() != before
+        let mut found = false;
+        let mut i = 0;
+        while i < self.0.len() {
+            if names.contains(&self.0[i].as_str()) && !self.is_value(i) {
+                self.0.remove(i);
+                found = true;
+            } else {
+                i += 1;
+            }
+        }
+        found
+    }
+
+    fn is_value(&self, at: usize) -> bool {
+        at > 0 && VALUE_OPTIONS.contains(&self.0[at - 1].as_str()) && !self.0[at].starts_with("--")
     }
 
     pub fn value(&mut self, name: &str) -> Result<Option<String>, Failure> {
@@ -52,10 +77,10 @@ impl Args {
     }
 
     pub fn positional(&mut self) -> Option<String> {
-        let at = self
-            .0
-            .iter()
-            .position(|a| a == "-" || !a.starts_with('-'))?;
+        let at = (0..self.0.len()).find(|&i| {
+            let a = &self.0[i];
+            (a == "-" || !a.starts_with('-')) && !self.is_value(i)
+        })?;
         Some(self.0.remove(at))
     }
 
@@ -95,6 +120,16 @@ mod tests {
         assert!(args(&["--file", "a", "--file=b"]).value("--file").is_err());
         assert!(args(&["--nope"]).finish().is_err());
         assert!(args(&["more"]).finish().is_err());
+    }
+
+    #[test]
+    fn the_value_of_an_option_is_no_flag_and_no_positional() {
+        let mut a = args(&["--ssid", "-V", "--out", "x", "wifi", "-V"]);
+        assert!(a.flag(&["--version", "-V"]));
+        assert_eq!(a.positional().as_deref(), Some("wifi"));
+        assert_eq!(a.value("--ssid").unwrap().as_deref(), Some("-V"));
+        assert_eq!(a.value("--out").unwrap().as_deref(), Some("x"));
+        a.finish().unwrap();
     }
 
     #[test]

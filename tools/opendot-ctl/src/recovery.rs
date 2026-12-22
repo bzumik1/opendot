@@ -31,7 +31,7 @@ const fn gate(label: &'static str, text: &'static str, stop: &'static str) -> St
     }
 }
 
-pub const NOTICE: &str = "This is a checklist, not a permission. No supported installation exists, and nobody has run this session on an Echo yet. It describes a unit that already starts OpenDot's U-Boot from flash, has slot A committed, and has a tested way to start the USB flasher in RAM.";
+pub const NOTICE: &str = "This is a checklist, not a permission. No supported installation exists, and nobody has run this session on an Echo yet. It covers only a unit that already starts OpenDot's U-Boot from flash, has slot A committed, and has a tested way to start the USB flasher in RAM. There is no path from Amazon's original software. The full plan is docs/non-usb-update-plan.md on the branch t3-hp/usb-flasher-kit; it wins if this list differs.";
 
 pub const SECTIONS: [Section; 6] = [
     Section {
@@ -45,7 +45,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "b",
-                "Never cut the power during a write to uboot_a, uboot_b or userdata.",
+                "Never cut the power while the flasher writes anything. The only planned cut during a write is the one in step 16.",
             ),
             step(
                 "c",
@@ -57,7 +57,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "e",
-                "Always write boot_X and system_X as one pair of the same build, and read every write back.",
+                "Always write system_X and boot_X as one pair of the same build, and read every write back.",
             ),
             step(
                 "f",
@@ -69,14 +69,14 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "h",
-                "Cold start means: unmount, ubidetach, sync, reboot -f into the RAM U-Boot, power off for 10 s, then power on with no loader waiting on the computer.",
+                "Cold start means: unmount, opendot-flash detach, sync, reboot -f into the RAM U-Boot, power off for 10 s, then power on with no loader waiting on the computer.",
             ),
         ],
     },
     Section {
         id: "before",
         title: "Before you connect the USB wires",
-        intro: "The session should only write and check files that are ready.",
+        intro: "The session should only write and check files that are ready. Do not start while one box is open.",
         steps: &[
             step(
                 "a",
@@ -84,7 +84,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "b",
-                "Prepare four good builds A, B, C and D that differ from each other, and one build F that fails on purpose. Note the size and SHA-256 of every file.",
+                "Prepare four good builds A, B, C and D and one build F that fails on purpose. Each needs its own commit that changes a marker file; the same commit built twice gives identical files. Note the size and SHA-256 of every file.",
             ),
             step(
                 "c",
@@ -100,26 +100,39 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "f",
-                "Prepare the new U-Boot as a packed container, never a bare u-boot.bin, and a RAM build of the same source.",
+                "Prepare the new U-Boot as a packed container, never a bare u-boot.bin, and a RAM build of the same source. Have the container of the old U-Boot ready for the way back.",
             ),
             step(
                 "g",
-                "Prepare the flasher: a kernel without the write guard, only mtd7 writable, with ubiupdatevol, ubidetach, ubinfo and nanddump.",
+                "Build and check the flasher: tools/verify-option-b-kit.sh --build. Use exactly the out/kit/opendot-usb-flasher.itb whose SHA-256 it printed. The normal kernel cannot be the flasher.",
             ),
             step(
                 "h",
-                "Prepare the slot records with build ids, the reboot helper for the old system, and the per-device files. Keep per-device files outside the repository.",
+                "Have the reboot helper out/kit/reboot_arg ready. The old system in slot A cannot ask for a trial without it.",
             ),
             step(
                 "i",
-                "Install and enrol the update controller of Home Assistant, and try it in the QEMU lab.",
+                "Make all slot records in advance with tools/usb-flasher/make_record.py: first (sequence 8), b-only (9), both (10), and back-a and back-b (1000) for the way back.",
             ),
             step(
                 "j",
-                "Send scripts as files. The flasher's serial shell cuts pasted lines at about 1024 characters.",
+                "Prepare the files of this Echo outside the repository: API key and update keys. The SSH host key must stay the one that the Echo already has.",
+            ),
+            gate(
+                "k",
+                "Test a way to move files over the serial console of the flasher: 7 MB to the Echo, about 565 MB back in parts, SHA-256 compared on both sides. Send scripts as files too; the console cuts pasted lines at about 1024 characters.",
+                "you have no such tool; the repository does not contain one yet",
             ),
             step(
-                "k",
+                "l",
+                "Install and enrol the update controller of Home Assistant, and try it in the QEMU lab.",
+            ),
+            step(
+                "m",
+                "Decide about the volume table of UBI. Each volume update rewrites it, and nobody knows what BL2 does after a power cut there. Test that first or accept the risk in writing.",
+            ),
+            step(
+                "n",
                 "Have the whole sequence reviewed, and get the owner's written approval for the uboot_a and uboot_b writes.",
             ),
         ],
@@ -127,43 +140,47 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         id: "session",
         title: "The session (Option B)",
-        intro: "Slot B first, then slot A, U-Boot last. Stop means: write nothing more and go to the way back.",
+        intro: "Slot B first, then slot A, U-Boot last. STOP means: write nothing more, keep the power on and go to the way back.",
         steps: &[
             gate(
                 "1",
-                "Test the recovery path again: BL2 RAM boot, RAM U-Boot, flasher.",
-                "it is not reliable",
+                "Test the recovery path again: BL2 RAM boot, RAM U-Boot, flasher. The console must say: no deadman.",
+                "it is not reliable or the line is missing",
             ),
-            step(
+            gate(
                 "2",
-                "Read a full raw dump of the flash with OOB (about 565 MB, in parts). Check each part's SHA-256 on both sides, and store it off the repository.",
+                "BEFORE opendot-flash attach, read a full raw dump of the flash with OOB (nanddump, about 565 MB, in parts). Attaching may already move blocks. Then attach and save boot_a, boot_b, system_a, system_b, uboot_a, uboot_b and cache as files too. Check every SHA-256 on both sides and against the known values, and store all of it off the repository.",
+                "a hash differs, or opendot-flash status does not show upd_marker 0 for every volume",
             ),
             gate(
                 "3",
-                "Change only opendot/ in userdata. Hash techo5-linux/ before and after; it holds Wi-Fi, SSH and host keys for both slots.",
+                "opendot-flash provision changes only opendot/ in userdata. Fetch the backup it writes and note its SHA-256. Hash techo5-linux/ before and after; it holds Wi-Fi, SSH and host keys for both slots.",
                 "any hash in techo5-linux/ changed",
             ),
-            step(
+            gate(
                 "4",
-                "Write system_b and boot_b of build B, read both back and compare them with SHA256SUMS. Cold start into slot A.",
+                "Write system_b, then boot_b of build B, and compare both with SHA256SUMS. Then, before the first start of a guarded system, write the record first to cache (sequence 8, A active, both bootable). Cold start into slot A.",
+                "a file differs, or upd_marker of cache is not 0",
             ),
             gate(
                 "5",
-                "Start a trial of slot B with the reboot helper (try-b). Check kernel, sound card, Wi-Fi, SSH, API and write guard. Create /run/opendot/reachable before 300 s. The Echo must return to slot A by itself after 900 s at the latest.",
-                "slot B does not start, or the Echo does not return to slot A",
+                "Copy reboot_arg to the Echo, check its SHA-256 and start a trial of slot B with try-b. Check kernel, sound card with microphones, Wi-Fi, SSH, API and write guard. Create /run/opendot/reachable before 300 s. The Echo must return to slot A by itself after 900 s at the latest.",
+                "slot B does not start, a check fails, or the Echo does not return to slot A",
             ),
-            step(
+            gate(
                 "6",
-                "In the flasher write a record with a higher sequence: B active, only B bootable. Read it back. Cold start into slot B and check it.",
+                "In the flasher write the record b-only to cache (sequence 9, B active, only B bootable) and read it back. Cold start into slot B and repeat the checks of step 5.",
+                "slot B does not start, a check fails, or upd_marker of cache is not 0",
             ),
-            step(
+            gate(
                 "7",
-                "In the flasher write system_a and boot_a of build A and read them back. Write a higher record: B active, both bootable. Cold start into B, try A once with opendot-ota-restart try-a, and let it return to B.",
+                "In the flasher write system_a, then boot_a of build A, and compare both with SHA256SUMS. Write the record both (sequence 10, B active, both bootable). Cold start into slot B. There run opendot-ota-restart try-a, repeat the checks of step 5, create /run/opendot/reachable before 300 s, and let the Echo return to slot B.",
+                "slot A did not start and pass; it is the only fallback when U-Boot is written",
             ),
             gate(
                 "8",
-                "Start the RAM build of the new U-Boot. oem board:ab-dryrun must show slot B and fit=ok. Read boot_a and boot_b back once more and compare both with the checked FITs.",
-                "the dry run or one comparison fails",
+                "Start the RAM build of the new U-Boot. oem board:ab-dryrun must show slot B and fit=ok. It checks only that slot and no signature, so read boot_a and boot_b back in the flasher and compare both with the FITs that passed the offline signature check.",
+                "the dry run or one comparison fails; do not write uboot_a",
             ),
             gate(
                 "9",
@@ -172,7 +189,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "10",
-                "After repeated good cold starts write uboot_b and read it back. Do not count it as a proven fallback.",
+                "After repeated good cold starts write uboot_b and read it back. If the power fails here, write uboot_b again before anything else. Do not count it as a proven fallback.",
             ),
             step(
                 "11",
@@ -185,15 +202,16 @@ pub const SECTIONS: [Section; 6] = [
             step("13", "Install build D into slot B in the same way."),
             step(
                 "14",
-                "Test the 900 s fallback: stop the controller with no open job, start a trial of slot A, create /run/opendot/reachable before 300 s and do not commit. The Echo must return to slot B with the reason trial-failed.",
+                "Test the 900 s fallback: check that no job is open and stop the controller. Start a trial of slot A with opendot-ota-restart try-a, create /run/opendot/reachable before 300 s and do not commit. The Echo must return to slot B with the reason trial-failed. Start the controller again.",
             ),
             step(
                 "15",
-                "Test the 300 s fallback: install build F. The Echo must return to the old slot, and build F must stay blocked until opendot_ota.allow_retry.",
+                "Test the 300 s fallback: install build F and do not create the file by hand. The Echo must return to the old slot, and build F must stay blocked until opendot_ota.allow_retry.",
             ),
-            step(
+            gate(
                 "16",
-                "Cut Wi-Fi during a transfer. In another run cut the power, but only while upd_marker of the inactive system_ volume is 1. The active slot must start and a new attempt must work.",
+                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. With the volume-update installer that is only while upd_marker of this volume is 1. The active slot must start and a new attempt must work.",
+                "the installer writes single blocks (branch t3-hp/ota-ubi-ebch-hardening): there upd_marker stays 0 and no safe signal is defined yet, so do not cut the power",
             ),
             step(
                 "17",
@@ -202,33 +220,41 @@ pub const SECTIONS: [Section; 6] = [
             gate(
                 "18",
                 "Remove the wires with the power off, or keep a connector. Cold start, then do one last update without USB.",
-                "one of the steps 11 to 17 failed; do not close the case",
+                "one of the steps 11 to 17 failed; do not remove the wires or close the case",
             ),
         ],
     },
     Section {
         id: "way-back",
         title: "The way back while USB works",
-        intro: "Start the flasher from RAM. Read both copies in cache and hash uboot_a and uboot_b first. Read back after every write. Keep this order.",
+        intro: "STOP if no pair of system_ and boot_ is known to be good, or if a write of uboot_a or uboot_b failed: stay in the flasher and keep the power on until it is repaired. Otherwise start the flasher from RAM and use the files of step 2. Read back after every write and keep this order.",
         steps: &[
             step(
                 "1",
-                "Only if U-Boot was changed: write the archived container to uboot_a, read it back, then to uboot_b, and read it back.",
+                "Read both copies in cache, hash uboot_a and uboot_b, then run opendot-flash rollback begin. After a power cut start again here and repeat all steps; volumes that already hold their file are not written again. If the cut hit uboot_b, first write uboot_b with the file that uboot_a holds.",
             ),
-            step(
+            gate(
                 "2",
-                "Restore the slot that cache does NOT name: its boot_ and system_ volumes as one pair from the dump of step 2.",
+                "Only if U-Boot was changed: write the container of the old U-Boot to uboot_a and read it back.",
+                "it is not VERIFIED; do not touch uboot_b",
             ),
             step(
                 "3",
-                "Write a record to cache that names this restored slot and marks only it bootable.",
+                "Only if U-Boot was changed: write the same container to uboot_b and read it back.",
             ),
-            step("4", "Restore the other slot as one pair."),
-            step("5", "Write the saved content of cache."),
-            gate(
-                "6",
-                "Restore the previous files in userdata.",
-                "no pair is known to be good or a U-Boot write failed; then stay in the flasher and keep the power on until it is repaired",
+            step(
+                "4",
+                "Restore the slot that cache does NOT name: its system_ and boot_ volumes as one pair.",
+            ),
+            step(
+                "5",
+                "Write the record that names this restored slot and marks only it bootable: back-a for slot A, back-b for slot B. Have both ready, because the slots change places if the power fails after this step.",
+            ),
+            step("6", "Restore the other slot as one pair."),
+            step("7", "Write the saved content of cache."),
+            step(
+                "8",
+                "Restore the previous files in userdata from the backup of step 3.",
             ),
         ],
     },
@@ -237,7 +263,7 @@ pub const SECTIONS: [Section; 6] = [
         title: "Commands of the flasher",
         intro: "opendot-flash runs inside the flasher on the Echo. It is part of the USB flasher kit, not of this program. REFUSED means that nothing was written. FAILED means: stay in the flasher and repeat or go back. Only VERIFIED means that a volume was read back in full.",
         steps: &[
-            step("a", "opendot-flash attach"),
+            step("a", "opendot-flash attach (only after the raw dump)"),
             step("b", "opendot-flash status"),
             step("c", "opendot-flash write VOLUME FILE SHA256"),
             step("d", "opendot-flash verify VOLUME BYTES SHA256"),
@@ -251,27 +277,27 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         id: "no-usb",
         title: "Without USB: what the Echo repairs itself",
-        intro: "After the wires are gone only the automatic fallback between the slots remains.",
+        intro: "After the wires are gone only the automatic fallback between the slots remains. It works only if the other slot is marked bootable. During an update it is not, and after a failed update it stays that way.",
         steps: &[
             step(
                 "a",
-                "A trial that nobody reaches ends after about 300 s, and one that is not committed ends after about 900 s. Both return to the old slot. Leave the power on and wait 20 minutes.",
+                "Leave the power on and wait 20 minutes. A trial that nobody reaches ends after about 300 s, and one that is not committed ends after about 900 s. Both return to the old slot.",
             ),
             step(
                 "b",
-                "Cut the power for 10 s and wait 5 minutes. A cold start always uses the committed slot, never a trial.",
+                "Cut the power for 10 s and wait 5 minutes. This ends a trial: the Echo starts the committed slot.",
             ),
             step(
                 "c",
-                "If the committed slot fails to start three times, U-Boot tries the other slot.",
+                "If the committed slot crashes three times in a row, U-Boot starts the other slot, if that one is marked bootable. Cutting the power sets this count back to zero, so let the Echo restart by itself.",
             ),
             step(
                 "d",
-                "Volume Up, pressed briefly during the start and released within 5 s, starts the other slot once. Use it only with the case closed and no wires connected.",
+                "If you can still reach the Echo, save its state before you change anything: opendot-ctl diagnostics --ssh root@ECHO --json",
             ),
             step(
                 "e",
-                "Save the state before you install anything again: opendot-ctl diagnostics --ssh root@ECHO --json",
+                "Last resort, never tested on a real Echo: press Volume Up alone while the Echo starts and release it after one or two seconds. It starts the other slot, if that one is marked bootable, for about 5 minutes. This start can never become permanent. Holding it for 5 s after it was detected starts the committed slot instead. The first development boot loader may also take a read error or a second button as a release. Use it only with the case closed and no wires connected.",
             ),
             gate(
                 "f",
@@ -400,9 +426,10 @@ mod tests {
         assert_eq!(labels, numbers);
         let order = [
             "raw dump",
-            "Write system_b and boot_b",
-            "Start a trial of slot B",
-            "write system_a and boot_a",
+            "Write system_b, then boot_b",
+            "start a trial of slot B",
+            "record b-only",
+            "write system_a, then boot_a",
             "RAM build of the new U-Boot",
             "Write uboot_a only",
             "write uboot_b",
@@ -414,12 +441,42 @@ mod tests {
     }
 
     #[test]
+    fn the_dump_comes_before_attach_and_the_record_before_guarded_linux() {
+        let session = section("session");
+        let dump = session.steps[1].text;
+        assert!(dump.starts_with("BEFORE opendot-flash attach"));
+        assert!(dump.find("raw dump") < dump.find("Then attach"));
+        let first = session.steps[3].text;
+        assert!(first.find("record first") < first.find("Cold start"));
+        for (step, record) in [(3, "sequence 8"), (5, "sequence 9"), (6, "sequence 10")] {
+            assert!(session.steps[step].text.contains(record), "{record}");
+        }
+    }
+
+    #[test]
+    fn every_step_before_the_boot_loader_can_stop_the_session() {
+        let session = section("session");
+        assert!(session.steps[..9].iter().all(|s| s.stop.is_some()));
+        assert!(session.steps[15].stop.unwrap().contains("do not cut"));
+    }
+
+    #[test]
     fn the_way_back_restores_the_boot_loader_first_and_userdata_last() {
         let back = section("way-back");
-        assert_eq!(position(back, "uboot_a"), 0);
-        assert_eq!(position(back, "does NOT name"), 1);
-        assert_eq!(position(back, "marks only it bootable"), 2);
-        assert_eq!(position(back, "userdata"), back.steps.len() - 1);
+        assert!(back.intro.starts_with("STOP if no pair"));
+        let order = [
+            "rollback begin",
+            "to uboot_a and read",
+            "to uboot_b and read",
+            "does NOT name",
+            "marks only it bootable",
+            "other slot as one pair",
+            "saved content of cache",
+            "userdata",
+        ];
+        let found: Vec<_> = order.iter().map(|n| position(back, n)).collect();
+        assert_eq!(found, (0..back.steps.len()).collect::<Vec<_>>());
+        assert!(back.steps[1].stop.unwrap().contains("uboot_b"));
     }
 
     #[test]

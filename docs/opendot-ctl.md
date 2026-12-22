@@ -63,9 +63,11 @@ It recognises three kinds of directory:
 
 | Kind | Recognised by | What is checked |
 |---|---|---|
-| Release | `SHA256SUMS` | The list, every file in it, both slots and their manifests |
 | Approved | A file named `approved` | The files that the approval names, and its Ed25519 signature if you give a key |
-| Build | `system-cannoli-base.manifest` | The system image against its manifest. Nothing binds the other files to a digest |
+| Build | `system-cannoli-base.manifest` next to the other files, as in `out/build/images` | The system image against its manifest, and every file in `SHA256SUMS`. Without that list nothing binds the other files to a digest |
+| Release | `SHA256SUMS` and one directory for each version | The list, every file in it, both slots and their manifests |
+
+The first row that fits decides.
 
 Without a key the result says that the files are complete. It does not say who made them. Get the public key from somewhere other than the package.
 
@@ -88,6 +90,10 @@ ssh root@ECHO sh -s < probe.sh > report.txt
 opendot-ctl diagnostics --file report.txt
 ```
 
+**The report has to come from an Echo Dot 5.** If it does not name the board `amazon,cannoli`, `result.identified` is `false` and the exit code is 1. `--ssh` gives up after 60 seconds.
+
+The write guard of the kernel is compared with the boot reason. If it allows more than this start should have, that is a `[problem]`.
+
 The report has no password, no API key and no MAC address. Read it before you publish it anyway.
 
 The microphone state is always `unknown`. The polarity of the mute switch is not proven, so the tool never says that the microphone is off ([mute evidence](mute-evidence.md)).
@@ -104,6 +110,8 @@ The command has no Bluetooth. It builds the bytes for another program and explai
 
 An Improv packet holds the Wi-Fi password in readable form. So the command takes the password only from standard input or a file, never as an argument, and prints the packet only with `--show-packet`. Delete the packet file after use.
 
+`improv parse` accepts hexadecimal bytes with or without `0x`, spaces, colons and commas. Give a **command** packet with `-` from standard input: as an argument it would leave the password in the history of your shell.
+
 ### recovery-guide
 
 ```sh
@@ -111,7 +119,7 @@ opendot-ctl recovery-guide
 opendot-ctl recovery-guide --section way-back
 ```
 
-It prints the checklist for the one USB session and the way back. The same checklist is explained in [getting started](getting-started.md#3-the-usb-session).
+It prints the checklist for the one USB session and the way back. It is a short form of `docs/non-usb-update-plan.md` on the branch `t3-hp/usb-flasher-kit`; if they differ, the plan is right. The same checklist is explained in [getting started](getting-started.md#3-the-usb-session).
 
 ## Exit codes and JSON
 
@@ -153,7 +161,14 @@ These notes are for the person who merges this branch with the other finished br
 
 ### Order
 
-Merge this branch **after** the branches with the updates, the flashers, Improv and the speaker. It adds new files and two rows at the end of `docs/upstream.md`; if that table conflicts, keep both sides. The guides already describe the other parts and mark them "Integration 2/2".
+Merge this branch **after** the branches that it describes:
+
+1. `t3-hp/integrated-v1-candidate`: updates, write guard, Improv
+2. `t3-hp/ota-ubi-ebch-hardening`: the block writer that never changes the volume table. The candidate does not have it
+3. `t3-hp/usb-flasher-kit` and `t3-hp/web-flasher`
+4. `t3-hp/speaker-output`
+
+It adds new files and two rows at the end of `docs/upstream.md`; if that table conflicts, keep both sides. The guides already describe the other parts and mark them "Integration 2/2".
 
 ### Link in the README
 
@@ -197,11 +212,12 @@ If the other workflows pin their actions to a commit by then, pin this one too.
 
 ### After the merge
 
-1. Run `tools/test-onboarding-docs.sh`. It fails when a link points nowhere.
+1. Run `tools/test-onboarding-docs.sh`. It fails when a link points nowhere. Empty its list `OTHER_BRANCH` when `docs/non-usb-update-plan.md` has arrived.
 2. Search the guides for `Integration 2/2`. For each part that has arrived, remove the label and turn the file name into a link.
 3. Compare the package format with `tools/make-ota-package.sh`. `tools/opendot-ctl/src/package.rs` was written from the scripts on this branch and on `t3-hp/integrated-v1-candidate`.
-4. Compare the recovery checklist with `docs/speaker-first-test.md` and `docs/non-usb-update-plan.md`. Those are the source; `tools/opendot-ctl/src/recovery.rs` and the guide follow them.
-5. Keep the sentence "There is no supported installation yet" until [release readiness](release-readiness.md) says otherwise.
+4. Compare the recovery checklist with `docs/non-usb-update-plan.md`, section 3.6, and the speaker test in the guide with `docs/speaker-first-test.md`. Those are the source; `tools/opendot-ctl/src/recovery.rs` and the guide follow them. No test compares them.
+5. With the block writer, define a safe signal for the power cut in step 16 of the session. Until then the checklist says STOP there.
+6. Keep the sentence "There is no supported installation yet" until [release readiness](release-readiness.md) says otherwise.
 
 ### Decisions made here
 

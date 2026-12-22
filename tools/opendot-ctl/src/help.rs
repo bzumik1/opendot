@@ -58,9 +58,10 @@ opendot-ctl verify-package - check an update package offline
 
 Usage: opendot-ctl verify-package DIR [OPTIONS]
 
-DIR is a release package (with SHA256SUMS), the output of approve-package.sh
-(with a file named approved), or one unpacked build. The command checks names,
-sizes, manifests and SHA-256 digests.
+DIR is a release package (one directory per version and SHA256SUMS), the
+output of approve-package.sh (with a file named approved), or one build, such
+as out/build/images. The command checks names, sizes, manifests and SHA-256
+digests.
 
 It does not check the RSA signature inside a FIT. Without an approver key the
 result only means that the files are complete, not who made them.
@@ -89,6 +90,7 @@ SOURCE is exactly one of:
 Or:
   --print-probe   Print the probe, to read it or to run it yourself
 
+Exit code 1 also means that the report is not from an Echo Dot 5 (cannoli).
 The probe only reads. A muted microphone is reported as unknown, because the
 polarity of the mute switch is not proven yet.
 
@@ -138,13 +140,15 @@ Actions:
              --out writes it to a new file that only you can read.
   identify   Build the packet that asks the device to show itself
   parse      Explain a packet. KIND is state, error, capabilities,
-             service-data, command or result
+             service-data, command or result. A command packet holds the
+             password: give it with -, so it stays out of the shell history
   info       Show the UUIDs, states, errors and the steps on the device
 
 Examples:
   opendot-ctl improv info
   opendot-ctl improv wifi --ssid Home --password-stdin --out packet.bin
   opendot-ctl improv parse state 02
+  opendot-ctl improv parse command - < packet.hex
 ";
 
 const RECOVERY: &str = "\

@@ -13,7 +13,7 @@ done
 done < /etc/opendot/running-system
 one guard /sys/class/ubi/opendot_guard
 printf 'i2c %s\n' "$(cat /sys/bus/i2c/devices/*/name 2> /dev/null | sort -u | tr '\n' ' ')"
-one wifi /sys/class/net/wlan0/operstate
+if [ -r /sys/class/net/wlan0/operstate ]; then one wifi /sys/class/net/wlan0/operstate; else echo wifi absent; fi
 if [ -s /etc/opendot/api.key ]; then echo key present; else echo key absent; fi
 if [ -e /run/opendot/reachable ]; then echo reachable yes; else echo reachable no; fi
 [ -x /usr/sbin/opendot-agent-supervise ] && printf 'service %s\n' "$(/usr/sbin/opendot-agent-supervise ready 2> /dev/null || echo down)"

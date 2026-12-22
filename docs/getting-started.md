@@ -4,6 +4,8 @@ From an Echo Dot (5th generation) with service wires to a device in Home Assista
 
 > **Do not install OpenDot from this page yet. No supported installation exists.**
 > This guide shows the planned way, so you can prepare, read along and test the parts that run on your computer. A mistake in the USB session can leave the Echo unusable for good. The current state is in [recovery limits](recovery-limits.md).
+>
+> **There is no path from Amazon's original software yet.** These steps assume a unit that already runs OpenDot's boot loader from its flash.
 
 Each step has one of these labels:
 
@@ -16,18 +18,19 @@ Each step has one of these labels:
 ## The way in one picture
 
 ```mermaid
-flowchart LR
-  A["1. Prepare the computer"] --> B["2. Check the package"]
-  B --> C["3. One USB session"]
-  C --> D["4. Wi-Fi"]
-  D --> E["5. Home Assistant"]
-  E --> F["6. Quiet speaker test"]
-  F --> G["7. Updates over Wi-Fi"]
+flowchart TD
+  A["Step 1: prepare the computer"] --> B["Step 2: check the package"]
+  B --> P["Prepare keys, records and the controller"]
+  P --> C["Step 3: one USB session"]
+  C --> D["Step 4: Wi-Fi"]
+  D --> E["Step 5: Home Assistant"]
+  E --> F["Step 6: quiet speaker test"]
+  F --> G["Step 7: updates over Wi-Fi"]
   C -.->|"a check fails"| R["Go back over USB"]
   G -.->|"a trial fails"| S["Echo returns to the old slot by itself"]
 ```
 
-USB is needed **once**. It writes OpenDot into both slots and installs the boot loader. After that, updates use Wi-Fi.
+USB is needed **once**. It writes OpenDot into both slots and replaces the boot loader with the new one. After that, updates use Wi-Fi.
 
 | Step | Label |
 |---|---|
@@ -41,8 +44,9 @@ USB is needed **once**. It writes OpenDot into both slots and installs the boot 
 
 ## What you need
 
-- **The right Echo.** Echo Dot, 5th generation. Its board name must be `cannoli`; fastboot and `opendot-ctl status` show it. Units with this name still differ inside, so compare [hardware variants](hardware-variants.md).
-- **A way into the Echo over USB that you have tested on this unit.** The case has to be opened and wires connected to test pads. The Echo must already be able to start OpenDot's U-Boot from RAM. **OpenDot contains no unlock method and does not explain one.**
+- **The right Echo.** Echo Dot, 5th generation. Its board name must be `cannoli`; fastboot and `opendot-ctl status` show it. Units with this name still differ inside, so compare [hardware variants](hardware-variants.md). A closed Echo with Amazon's software does not show which chips it has, so do not buy or open one for this.
+- **OpenDot's boot loader already on it**, with a working system in slot A that has your Wi-Fi settings and your SSH key. Nothing here gets you from Amazon's software to that point.
+- **A way into the Echo over USB that you have tested on this unit.** The case has to be opened and wires connected to test pads. The unit must also be able to start OpenDot's U-Boot from RAM. **OpenDot contains no unlock method and does not explain one.**
 - **The Echo's own power supply.** The USB cable does not power it.
 - **A USB data cable.** Many charging cables have no data wires.
 - **A computer with Linux or macOS** that stays awake and is connected to power for the whole session. Windows can run `opendot-ctl`, except for its serial connection.
@@ -54,15 +58,17 @@ If one of these is missing, stop here. Everything up to step 2 is still safe to 
 
 ## 1. Prepare the computer
 
-**Works today.** You need [Rust](https://rustup.rs) 1.90 or newer.
+**Works today.** You need Git and [Rust](https://rustup.rs) 1.90 or newer.
 
 ```sh
-cd tools/opendot-ctl
+git clone https://github.com/bzumik1/opendot.git
+cd opendot/tools/opendot-ctl
 cargo build --release --locked
-./target/release/opendot-ctl doctor
+cd ../..
+tools/opendot-ctl/target/release/opendot-ctl doctor
 ```
 
-The examples below write only `opendot-ctl`. Use the full path, or copy the program to a folder in your `PATH`.
+You are now in the main folder of the repository. All later commands start there. The examples write only `opendot-ctl`. Use the full path, or copy the program to a folder in your `PATH`.
 
 `doctor` looks for `fastboot`, SSH, a browser with WebUSB, serial ports and USB rules. It opens no device. Each problem comes with the command that fixes it:
 
@@ -78,7 +84,9 @@ opendot-ctl doctor --udev-rules | sudo tee /etc/udev/rules.d/70-opendot.rules
 sudo udevadm control --reload
 ```
 
-**You are done when** `doctor` shows no line with `[problem]`.
+The rule applies when a device is connected, so unplug the USB cable and plug it in again.
+
+**You are done when** `doctor` shows no line with `[problem]`, and on Linux no `[warning]` about the USB rule.
 
 ## 2. Check the package
 
@@ -92,12 +100,25 @@ opendot-ctl verify-package ./package
 |---|---|
 | Release package | All files are complete and unchanged since they were built |
 | Approved package, with `--approver-key-file approver.pub` | Also: the owner of this key approved exactly these builds |
+| Your own build, for example `out/build/images` | The files match the checksums of the build. Nobody has approved it, and it is not ready to install |
 
 The command does not check the RSA signature inside the FIT. `tools/approve-package.sh` does that during approval ([FIT signatures](fit-signatures.md)). Get the approver key from a trusted source, never from the same download as the package.
 
 **You are done when** the command ends with exit code 0. On any problem, download or build the package again. Never use a package that fails.
 
 There is no public download. You can [build an image yourself](buildroot.md).
+
+### Prepare before the USB session
+
+The session only writes files that are ready. Have all of these first:
+
+- [ ] **The API key** of this Echo ([how to create it](#create-the-key)).
+- [ ] **The signed and approved builds**: four good ones and one that fails on purpose.
+- [ ] **The slot records**, made in advance with `tools/usb-flasher/make_record.py` from the flasher kit.
+- [ ] **The update keys** and the update service next to Home Assistant, tried in the lab.
+- [ ] **A tested way to move large files** over the serial console, or the web flasher.
+
+`opendot-ctl recovery-guide --section before` prints the complete list. The tools for it arrive with Integration 2/2.
 
 ## 3. The USB session
 
@@ -113,7 +134,7 @@ opendot-ctl recovery-guide
 
 1. **Test the way back first.** If the flasher does not start reliably from RAM today, do not write anything.
 2. **Keep one good slot at all times.** Slot B first, then slot A, the boot loader last.
-3. **Never cut the power during a write to `uboot_a`, `uboot_b` or `userdata`.** If something fails, leave the Echo in the flasher with the power on.
+3. **Never cut the power while the flasher writes anything.** The only planned cut during a write is the one in step 16. If something fails, leave the Echo in the flasher with the power on.
 
 And while the service wires are connected, **press no button on the Echo.**
 
@@ -123,10 +144,12 @@ And while the service wires are connected, **press no button on the Echo.**
 flowchart TD
   T["Test the recovery path"] -->|"works"| B["Save the whole flash to the computer"]
   T -->|"does not work"| X["Stop, nothing was written"]
-  B --> K["Store Wi-Fi, SSH and API keys of this Echo"]
+  B --> K["Store the API key and the update keys"]
   K --> SB["Write slot B, read it back, start it once"]
   SB --> SA["Write slot A, read it back, start it once"]
-  SA --> UA["Write U-Boot to uboot_a, cold start"]
+  SA --> DRY["Start the new U-Boot from RAM as a dry run"]
+  DRY -->|"passed"| UA["Write U-Boot to uboot_a, cold start"]
+  DRY -->|"a check fails"| R
   UA --> UB["Write U-Boot to uboot_b, cold start"]
   UB --> W["Test two updates and both fallbacks over Wi-Fi"]
   W -->|"all passed"| C["Remove the wires, close the case"]
@@ -136,6 +159,8 @@ flowchart TD
   UB -->|"a check fails"| R
   W -->|"a check fails"| R
 ```
+
+**Wi-Fi and SSH settings must already be on the Echo.** The session does not store them. It only checks that they stay unchanged.
 
 ### Way 1: the web flasher
 
@@ -149,6 +174,8 @@ The web flasher guides you through the session in eight stages: Check hardware a
 It ran only against a simulated Echo. The source is in `web-flasher/` on the branch `t3-hp/web-flasher`.
 
 ### Way 2: the command line
+
+**Not usable by a beginner yet:** there is no tool to move the files to the Echo and the backup back to the computer.
 
 Here you start the flasher in RAM and work in its serial console. It has one tool, `opendot-flash`:
 
@@ -169,13 +196,17 @@ Read its answer literally:
 
 The kit is described in `docs/usb-flasher-kit.md` on the branch `t3-hp/usb-flasher-kit`. It ran only in QEMU. Send scripts as files: its console cuts long pasted lines.
 
-**You are done when** all 18 steps of the checklist are ticked, including two updates over Wi-Fi. Only then close the case.
+### Note the SSH host key
+
+While you still have the serial console, write down the public SSH host key of the Echo (the `ssh-ed25519 …` line). Put it into `~/.ssh/known_hosts` on your computer, with the address of the Echo in front. Only then can `opendot-ctl … --ssh` and you know later that you are talking to this Echo.
+
+**You are done when** steps 1 to 17 of the checklist have passed, including two updates over Wi-Fi. Step 18 then removes the wires. If one of the steps 11 to 17 fails, do not remove the wires and do not close the case.
 
 ## 4. Wi-Fi
 
 ### First time: from a file
 
-The USB session stores your Wi-Fi settings on the Echo. This is required: an Echo without Wi-Fi settings or without an SSH key restarts on purpose, because nobody could ever reach it. Both slots use the same settings, so updates keep them.
+The Wi-Fi settings are in a file on the Echo, and they have to be there before the USB session. An Echo without Wi-Fi settings or without an SSH key restarts on purpose, because nobody could ever reach it. Both slots use the same settings, so updates keep them.
 
 ### Later: Improv over Bluetooth
 
@@ -201,21 +232,28 @@ To look at the packets yourself, use `opendot-ctl improv info`.
 
 The Echo behaves like an ESPHome device. You need its **encryption key**, which is not the Wi-Fi password.
 
-1. Create a key for this Echo. Use the MAC address of its Wi-Fi, for example from your router:
+### Create the key
 
-   ```sh
-   tools/opendot-api-key.sh new AA:BB:CC:DD:EE:FF ~/.local/share/opendot/keys/kitchen.key
-   ```
+Do this before the USB session. Use the MAC address of the Echo's Wi-Fi, for example from your router:
 
-2. The USB session installs it together with the other settings.
-3. In Home Assistant open **Settings → Devices & services**. The Echo appears under **Discovered** as an ESPHome device. Select **Add**.
-4. Show the key and paste it when Home Assistant asks for the encryption key:
+```sh
+mkdir -p ~/.local/share/opendot/keys
+chmod 700 ~/.local/share/opendot/keys
+tools/opendot-api-key.sh new AA:BB:CC:DD:EE:FF ~/.local/share/opendot/keys/kitchen.key
+```
+
+The USB session installs it on the Echo.
+
+### Add the Echo
+
+1. In Home Assistant open **Settings → Devices & services**. The Echo appears under **Discovered** as an ESPHome device. Select **Add**.
+2. Show the key and paste it when Home Assistant asks for the encryption key:
 
    ```sh
    tools/opendot-api-key.sh show ~/.local/share/opendot/keys/kitchen.key
    ```
 
-5. Choose an area. You should see the entity **Uptime**.
+3. Choose an area. You should see the entity **Uptime**.
 
 **Nothing discovered?** Choose **Add integration → ESPHome**, then enter the address of the Echo and port `6053`. If that fails too, see [troubleshooting](troubleshooting.md#home-assistant-does-not-find-the-echo).
 
@@ -231,9 +269,10 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 
 **Before you start**
 
-- One person stays at the **power plug** the whole time. Unplugging is the emergency stop.
-- Keep your ear at least 30 cm away from the speaker.
-- Only one person and one program use the Echo.
+- The owner of the project has approved the test, and the image contains the change that allows playback.
+- One person sits next to the Echo with a hand at the **power plug** the whole time. Unplugging is the emergency stop.
+- The room is quiet. Keep your ear at least 30 cm away from the speaker.
+- Stop the agent on the Echo, so that nothing else uses the speaker.
 
 **The order**
 
@@ -247,7 +286,15 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 | 6 | Left and right on their own | Both are clean |
 | 7 | A tone that you stop in the middle | It stops at once. Then restart |
 
-**Pull the plug at once** if you hear a loud click, a buzz or distortion, if something smells or gets warm, or if the script prints `UNPLUG THE ECHO NOW`.
+**Pull the plug at once** for any of these:
+
+- the script prints `UNPLUG THE ECHO NOW`,
+- a loud click or bang, a buzz, a constant tone or distortion,
+- any sound during silence other than a faint hiss,
+- a sound that goes on after the script has ended,
+- a smell or warmth.
+
+**If you hear nothing in any step, stop.** Write it down. Do not raise the level.
 
 If the script reports a speaker fault, the amplifier stays off until the next restart. Do not repeat the test. Save a report with `opendot-ctl diagnostics` first. [Audio and speaker safety](architecture.md#audio-and-speaker-safety) explains the limits.
 
@@ -264,7 +311,7 @@ If the script reports a speaker fault, the amplifier stays off until the next re
 
 Good to know:
 
-- A power cut during an update does not harm the running system. Start the update again.
+- In the lab, every tested power cut during an update left the old system startable. This was not tested on an Echo, so do not cut the power on purpose.
 - A build that failed its trial is blocked. After you know why, allow it again with the action `opendot_ota.allow_retry`.
 - The first update needs preparation in the USB session: a signed and approved package, a slot record and the update keys. It also needs a small update service next to Home Assistant. On this branch, [Updates from Home Assistant](ota-home-assistant.md) describes the design.
 - **Wi-Fi updates never change** the boot loader, Wi-Fi settings, SSH keys or the API key.
@@ -296,6 +343,8 @@ Press the Mute button to mute, press it again to unmute.
 | Light in the Mute button off | The microphone delivered sound |
 | LED ring | Dark in both cases |
 
+An earlier check on the same kind of unit saw no light in the button at all, and the reason is not known ([record](peripherals.md#comparing-mute-with-the-led-ring)). So do not rely on the light alone.
+
 **One observation is not a proof.** OpenDot has to know for certain which position is "muted" before it opens a microphone. The evidence is not accepted yet, so:
 
 - OpenDot reports the mute state as **unknown**,
@@ -306,14 +355,14 @@ This is the safe side, not a defect. [Mute evidence](mute-evidence.md) lists wha
 
 ### The other buttons
 
-Except for Volume Up at the start, this ran only in simulation:
+This ran only in simulation:
 
 | Button | Action |
 |---|---|
 | Volume Up, Volume Down | Volume |
 | Action, short | Start or stop the voice assistant, or allow an open Improv setup |
 | Action, 5 to 15 s | Open or close the Improv window, only in images with Improv |
-| Volume Up **while the Echo starts**, short | Start the other slot once. See below |
+| Volume Up **while the Echo starts**, short | Start the other slot for about 5 minutes, never tested on a real Echo. See below |
 
 ## If something goes wrong
 
@@ -321,11 +370,11 @@ Look up the symptom in [troubleshooting](troubleshooting.md). For a lost Echo, s
 
 1. **Leave the power on and wait 20 minutes.** Every trial ends by itself and returns to the old slot.
 2. **Pull the plug for 10 seconds, then wait 5 minutes.** A cold start always uses the committed slot.
-3. **After three failed starts** the boot loader tries the other slot.
-4. **Volume Up:** press it briefly while the Echo starts and release it within 5 seconds. The other slot starts once. Do this only with the case closed and no wires connected.
+3. **If the Echo restarts by itself again and again, let it.** After three failed starts the boot loader tries the other slot. Pulling the plug sets this count back to zero.
+4. **Last resort, never tested on a real Echo: Volume Up.** Press it alone while the Echo starts and release it after one or two seconds. The other slot then runs for about 5 minutes and can never become permanent, so save a report at once. Do this only with the case closed and no wires connected.
 5. **Still nothing?** It needs USB. Wrong Wi-Fi settings, lost keys or a broken boot loader cannot be repaired over Wi-Fi.
 
-Steps 3 and 4 need OpenDot's boot loader from the USB session.
+Steps 3 and 4 work only if the other slot is marked as bootable. During an update it is not, and after a failed update it stays that way until the next good one.
 
 If you can still reach the Echo, save its state **before** you change anything:
 

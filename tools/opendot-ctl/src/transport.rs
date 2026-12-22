@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ pub const END: &str = "end opendot-report";
 pub const LIMIT: u64 = 256 << 10;
 
 const PATIENCE: Duration = Duration::from_secs(20);
+const SSH_PATIENCE: Duration = Duration::from_secs(60);
 const HEREDOC: &str = "OPENDOT_PROBE";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,46 +187,70 @@ pub fn ssh_target(target: &str) -> bool {
 }
 
 fn ssh(target: &str) -> io::Result<Vec<u8>> {
-    let mut child = Command::new("ssh")
-        .args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=3",
-            "--",
-            target,
-            "sh -s",
-        ])
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        target,
+        "sh -s",
+    ]);
+    converse(command, SSH_PATIENCE)
+}
+
+fn converse(mut command: Command, patience: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + patience;
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| io::Error::other(format!("cannot start ssh: {e}")))?;
-    let sent = child
-        .stdin
-        .take()
-        .map_or(Ok(()), |mut input| input.write_all(PROBE.as_bytes()));
-    let output = child
-        .stdout
-        .take()
-        .map_or(Ok(Vec::new()), |out| read_limited(out, LIMIT));
-    if output.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
+    let (input, output) = (child.stdin.take(), child.stdout.take());
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let sent = input.map_or(Ok(()), |mut input| input.write_all(PROBE.as_bytes()));
+        let read = output.map_or(Ok(Vec::new()), |out| read_limited(out, LIMIT));
+        let _ = send.send((sent, read));
+    });
+    let talk = receive.recv_timeout(patience);
+    let too_long = matches!(&talk, Ok((_, Err(_))));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if talk.is_err() || too_long || Instant::now() > deadline {
+            let _ = child.kill();
+            child.wait()?;
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let (sent, read) = talk.map_err(|_| {
+        io::Error::other(format!(
+            "no complete answer within {} s",
+            patience.as_secs()
+        ))
+    })?;
+    let read = read?;
+    match status {
+        Some(status) if status.success() => sent.map(|()| read),
+        Some(status) => Err(io::Error::other(format!(
             "ssh failed ({status}); its own message is above"
-        )));
+        ))),
+        None => Err(io::Error::other(format!(
+            "ssh did not end within {} s",
+            patience.as_secs()
+        ))),
     }
-    sent?;
-    output
 }
 
 #[cfg(unix)]
@@ -461,6 +487,19 @@ mod tests {
         assert_eq!(extract(text.as_bytes()).as_deref(), Some("a 2"));
         assert_eq!(extract(b"opendot-report 1\na 1\n"), None);
         assert_eq!(extract(b"end opendot-report\nopendot-report 1\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_ssh_is_stopped() {
+        for script in ["exec sleep 30", "exec >&-; exec sleep 30"] {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let start = Instant::now();
+            let error = converse(command, Duration::from_millis(300)).unwrap_err();
+            assert!(error.to_string().contains("within"), "{error}");
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
     }
 
     #[test]

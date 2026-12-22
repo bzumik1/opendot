@@ -114,7 +114,9 @@ pub const REASONS: [Reason; 10] = [
         name: "key",
         level: Level::Info,
         meaning: "a one-time trial that was asked for with Volume Up",
-        fix: Some("Restart the Echo to return to the committed slot"),
+        fix: Some(
+            "Save a report now: without a contact from outside this start ends after about 5 minutes, and it can never become permanent",
+        ),
     },
     Reason {
         name: "trial-failed",
@@ -132,7 +134,9 @@ pub const REASONS: [Reason; 10] = [
         name: "fallback",
         level: Level::Warning,
         meaning: "the committed slot failed too often, so the other slot was started",
-        fix: Some("Save a diagnostics report before you install anything"),
+        fix: Some(
+            "Save a diagnostics report. Updates are refused until the running slot is adopted, and Home Assistant has no action for that",
+        ),
     },
     Reason {
         name: "fallback-load-failed",
@@ -166,13 +170,31 @@ pub const REASONS: [Reason; 10] = [
 
 struct Boot {
     slot: Option<char>,
+    committed: bool,
     json: Value,
     line: String,
+}
+
+fn identify(fields: &Fields, findings: &mut Vec<Finding>) -> bool {
+    let board = fields.get("board");
+    let known = board.is_some_and(|b| b.split_whitespace().any(|w| w == "amazon,cannoli"));
+    if !known {
+        let message = board.map_or_else(
+            || "the report does not name a board, so it may not come from an Echo".into(),
+            |b| format!("this is no Echo Dot 5 (cannoli); the board is {b}"),
+        );
+        findings.push(
+            Finding::new(Level::Problem, "device", message)
+                .fix("Check the address, the port or the file"),
+        );
+    }
+    known
 }
 
 fn boot(fields: &Fields, findings: &mut Vec<Finding>) -> Boot {
     let absent = Boot {
         slot: None,
+        committed: false,
         json: Value::Null,
         line: "unknown".into(),
     };
@@ -265,6 +287,7 @@ fn boot(fields: &Fields, findings: &mut Vec<Finding>) -> Boot {
     let count = failures.map_or_else(|| "unknown".into(), |n| n.to_string());
     Boot {
         slot: Some(slot),
+        committed: ["normal", "trial-failed", "trial-load-failed"].contains(&reason.name),
         line: format!(
             "slot {}, {}, failed starts: {count}",
             slot.to_ascii_uppercase(),
@@ -283,7 +306,7 @@ fn boot(fields: &Fields, findings: &mut Vec<Finding>) -> Boot {
     }
 }
 
-fn guard(fields: &Fields, slot: Option<char>, findings: &mut Vec<Finding>) {
+fn guard(fields: &Fields, boot: &Boot, findings: &mut Vec<Finding>) {
     let Some(allowed) = fields.get("guard") else {
         findings.push(Finding::new(
             Level::Info,
@@ -292,33 +315,39 @@ fn guard(fields: &Fields, slot: Option<char>, findings: &mut Vec<Finding>) {
         ));
         return;
     };
-    let volumes: Vec<_> = allowed
-        .split_whitespace()
-        .filter(|v| *v != "none")
-        .collect();
-    let active =
-        |v: &str| slot.is_some_and(|s| v == format!("boot_{s}") || v == format!("system_{s}"));
-    let forbidden = |v: &str| v != "cache" && !v.starts_with("boot_") && !v.starts_with("system_");
-    if volumes.iter().any(|v| active(v) || forbidden(v)) {
-        findings.push(
-            Finding::new(
-                Level::Problem,
-                "guard",
-                format!("the write guard allows a volume that it must protect: {allowed}"),
-            )
-            .fix("Do not start an update; report this as a bug"),
-        );
+    let slots = match (boot.slot, boot.committed) {
+        (Some('a'), true) => "cache boot_b system_b",
+        (Some('b'), true) => "cache boot_a system_a",
+        (Some(_), _) => "cache",
+        (None, _) => "none",
+    };
+    findings.push(if allowed == slots {
+        Finding::new(
+            Level::Ok,
+            "guard",
+            format!("the write guard fits this start; it allows: {allowed}"),
+        )
+    } else if ["none", "cache"].contains(&allowed) && boot.slot.is_some() {
+        Finding::new(
+            Level::Warning,
+            "guard",
+            format!("the write guard allows less than this start should: {allowed}"),
+        )
+        .fix("Updates cannot work in this state; restart the Echo and look again")
+    } else if boot.committed && allowed.strip_suffix(" userdata") == Some(slots) {
+        Finding::new(
+            Level::Warning,
+            "guard",
+            "the write guard also allows userdata, as only an experimental image does",
+        )
     } else {
-        let text = if volumes.is_empty() {
-            "the write guard allows no flash writes".into()
-        } else {
-            format!(
-                "the write guard allows writes only to: {}",
-                volumes.join(", ")
-            )
-        };
-        findings.push(Finding::new(Level::Ok, "guard", text));
-    }
+        Finding::new(
+            Level::Problem,
+            "guard",
+            format!("the write guard should allow only: {slots}; it allows: {allowed}"),
+        )
+        .fix("Do not start an update; report this as a bug")
+    });
 }
 
 fn service(fields: &Fields, findings: &mut Vec<Finding>) {
@@ -358,6 +387,13 @@ fn service(fields: &Fields, findings: &mut Vec<Finding>) {
             Finding::new(Level::Warning, "wifi", format!("Wi-Fi is {state}"))
                 .fix("docs/troubleshooting.md, section: The Echo is gone"),
         );
+    }
+    if fields.get("wifi").is_none() {
+        findings.push(Finding::new(
+            Level::Warning,
+            "wifi",
+            "the report does not say whether Wi-Fi works",
+        ));
     }
 }
 
@@ -485,9 +521,10 @@ const MUTE_NOTE: &str = "The polarity of the mute switch is not proven yet, so t
 
 pub fn interpret(fields: &Fields, source: &str, full: bool) -> Outcome {
     let mut findings = Vec::new();
+    let identified = identify(fields, &mut findings);
     let boot = boot(fields, &mut findings);
     let system = system(fields, boot.slot, &mut findings);
-    guard(fields, boot.slot, &mut findings);
+    guard(fields, &boot, &mut findings);
     service(fields, &mut findings);
     let agent = embedded(fields, "agent", &mut findings);
     let inventory = embedded(fields, "inventory", &mut findings);
@@ -588,6 +625,7 @@ pub fn interpret(fields: &Fields, source: &str, full: bool) -> Outcome {
     }
     let mut out = json!({
         "source": source,
+        "identified": identified,
         "kernel": fields.get("kernel"),
         "board": fields.get("board"),
         "boot": boot.json,
@@ -678,7 +716,7 @@ pub(crate) fn command(mut args: Args, system: &mut System, full: bool) -> Result
 mod tests {
     use super::*;
 
-    const GOOD: &str = "kernel 6.12.120\nboot.slot 6200\nboot.boot-reason 6e6f726d616c00\nboot.trial 00000000\nboot.fail-count 00000000\nboot.record-seq 0000000c\nguard cache boot_a system_a\nservice encrypted\nkey present\nwifi up\nsystem.slot b\nsystem.sha256 ab\n";
+    const GOOD: &str = "kernel 6.12.120\nboard amazon,cannoli mediatek,mt8519\nboot.slot 6200\nboot.boot-reason 6e6f726d616c00\nboot.trial 00000000\nboot.fail-count 00000000\nboot.record-seq 0000000c\nguard cache boot_a system_a\nservice encrypted\nkey present\nwifi up\nsystem.slot b\nsystem.sha256 ab\n";
 
     fn run(text: &str) -> Outcome {
         interpret(&Fields::parse(text).unwrap(), "file", true)
@@ -717,10 +755,15 @@ mod tests {
             } else {
                 "0c"
             };
+            let guard = match reason.name {
+                "normal" | "trial-failed" | "trial-load-failed" => "cache boot_a system_a",
+                _ => "cache",
+            };
             let text = GOOD
                 .replace("6e6f726d616c00", &encoded(reason.name))
                 .replace("trial 00000000", &format!("trial 0000000{trial}"))
-                .replace("0000000c", &format!("000000{sequence}"));
+                .replace("0000000c", &format!("000000{sequence}"))
+                .replace("guard cache boot_a system_a", &format!("guard {guard}"));
             let out = run(&text);
             assert_eq!(
                 levels(&out, "boot"),
@@ -752,11 +795,55 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_system_is_not_a_failure() {
-        let out = run("kernel 6.1\n");
+    fn only_a_cannoli_is_identified() {
+        for foreign in [
+            "",
+            "kernel 6.1\n",
+            "board other\n",
+            "board amazon,cannoli2\n",
+        ] {
+            let out = run(foreign);
+            assert!(!out.ok);
+            assert_eq!(out.json["identified"], false);
+            assert_eq!(levels(&out, "device"), ["problem"]);
+        }
+        let out = run("board amazon,cannoli mediatek,mt8519\nkernel 6.1\n");
         assert!(out.ok);
+        assert_eq!(out.json["identified"], true);
         assert_eq!(out.json["boot"], Value::Null);
         assert_eq!(levels(&out, "boot"), ["warning"]);
+    }
+
+    #[test]
+    fn the_guard_must_match_the_boot() {
+        let guard = "guard cache boot_a system_a";
+        let trial = GOOD
+            .replace("6e6f726d616c00", &encoded("trial"))
+            .replace("trial 00000000", "trial 00000001");
+        for (text, allowed, level) in [
+            (GOOD, "cache", "warning"),
+            (GOOD, "none", "warning"),
+            (GOOD, "cache boot_a system_a userdata", "warning"),
+            (GOOD, "cache boot_a", "problem"),
+            (GOOD, "cache boot_a system_a cache", "problem"),
+            (&trial, "cache", "ok"),
+            (&trial, "cache boot_a system_a", "problem"),
+        ] {
+            let out = run(&text.replace(guard, &format!("guard {allowed}")));
+            assert_eq!(levels(&out, "guard"), [level], "{allowed}");
+        }
+        let unknown = "board amazon,cannoli\nguard";
+        assert_eq!(levels(&run(&format!("{unknown} none")), "guard"), ["ok"]);
+        assert!(!run(&format!("{unknown} cache")).ok);
+    }
+
+    #[test]
+    fn missing_wifi_is_a_warning() {
+        for to in ["", "wifi absent\n", "wifi down\n"] {
+            let out = run(&GOOD.replace("wifi up\n", to));
+            assert_eq!(levels(&out, "wifi"), ["warning"], "{to}");
+        }
+        assert!(levels(&run(GOOD), "wifi").is_empty());
     }
 
     #[test]

@@ -61,7 +61,7 @@ flowchart TD
 | `Permission denied` for a USB or serial device on Linux | No USB rule | `opendot-ctl doctor --udev-rules`, see [Getting started](getting-started.md#1-prepare-the-computer) |
 | The serial port exists for less than a second | Normal. The Echo shows its first loader only briefly after power-on | Start the waiting program first, then connect the power |
 | The browser shows no device | Firefox, Safari, or a phone | Use Chrome, Chromium or Edge on a computer |
-| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you noted in the USB session. Never delete the old entry just to make the message disappear |
+| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you [noted in the USB session](getting-started.md#note-the-ssh-host-key). If it is missing in `known_hosts`, add it there. Never delete the old entry just to make the message disappear |
 
 **An Echo with a closed case and no wires never appears on USB.** Use `--ssh`.
 
@@ -80,17 +80,17 @@ flowchart TD
   E -->|"no"| G["Unplug for 10 s, plug in, wait 5 minutes"]
   G --> H{"Back?"}
   H -->|"yes"| R
-  H -->|"no"| I["Case closed, no wires: Volume Up briefly during the start"]
+  H -->|"no"| I["Last resort, case closed and no wires: Volume Up during the start"]
   I --> J{"Back?"}
-  J -->|"yes"| K["The other slot runs. Save a report, do not restart yet"]
+  J -->|"yes"| K["The other slot runs for about 5 minutes. Save a report at once"]
   J -->|"no"| L["USB is needed. Stop here and change nothing"]
 ```
 
 Why these steps:
 
 - **20 minutes:** a trial that nobody reaches ends after about 5 minutes, and one that is not committed after about 15. Then the old slot starts.
-- **Unplug:** a cold start always uses the committed slot, never a trial.
-- **Volume Up:** press it during the start and release it within 5 seconds. It starts the other slot **once**. Holding it longer selects a manual mode instead. The Echo needs OpenDot's boot loader for this.
+- **Unplug:** a cold start always uses the committed slot, never a trial. It also sets the count of failed starts back to zero, so if the Echo restarts by itself, first let it try three times.
+- **Volume Up, never tested on a real Echo:** press it alone during the start and release it after one or two seconds. It starts the other slot **once**, and only if that slot is marked bootable. This start ends after about 5 minutes, and it can never become permanent. Holding the button for 5 seconds selects the committed slot instead. A read error or a second button may count as a release.
 - **Same Wi-Fi in both slots:** both read the same settings. If the settings are wrong, changing the slot does not help.
 
 The address may also have changed. Look it up in the router by the name of the Echo.
@@ -100,9 +100,10 @@ After it is back, `opendot-ctl status` tells you why it started this slot:
 | Boot reason | Meaning | Next step |
 |---|---|---|
 | `normal` | All is well | None |
-| `trial`, `key` | The other slot runs once | Check it. The next restart returns to the committed slot |
+| `trial` | The other slot runs once | Leave the power on. Without a commit the Echo returns to the committed slot |
+| `key` | Volume Up started the other slot | Save a report at once. The Echo restarts after about 5 minutes, and this start can never be committed |
 | `trial-failed`, `trial-load-failed` | The new system did not pass | Keep the old one. Find the cause before you try the same build again |
-| `fallback` | The committed slot failed three times | Save a report. Install a good build into the failed slot |
+| `fallback` | The committed slot failed three times | Save a report. Updates are refused until the running slot is adopted, and Home Assistant has no action for that |
 | `fallback-load-failed`, `both-failing` | Neither slot is reliable | Do not restart. Save a report and prepare USB |
 | `manual` | Volume Up was held too long | Restart without pressing a button |
 | `no-record` | The record of the slots cannot be read | Updates are refused. Save a report and prepare USB |
@@ -161,12 +162,14 @@ opendot-ctl improv parse error 03
 
 ```mermaid
 flowchart TD
-  A["The ring is dark"] --> B{"Is a ring current approved in this build?"}
-  B -->|"no, true for every build today"| C["Normal. The log says: ring: off, unverified LED current limit"]
-  B -->|"yes"| D{"Is the light in the Mute button on?"}
+  A["The ring is dark"] --> B{"Does the image have the satellite ring?"}
+  B -->|"no, true for every image today"| C["Normal. Nothing is logged about it"]
+  B -->|"yes, a later image"| D{"Is the light in the Mute button on?"}
   D -->|"yes"| E["Normal. A muted Echo shows nothing"]
-  D -->|"no"| F["Look at Ring problem in Home Assistant, save a report"]
+  D -->|"no"| F["Save a report"]
 ```
+
+The entity **Ring problem** exists only with simulated peripherals, so do not look for it on an Echo.
 
 A ring that is lit without a reason is more interesting than a dark one: save a report with `opendot-ctl diagnostics`.
 
@@ -193,7 +196,7 @@ With the speaker driver of **2/2**:
 
 | Symptom | Do this |
 |---|---|
-| Loud click, buzz, distortion, smell or warmth | **Pull the plug.** Do not switch it on again. Write down what you did last |
+| Loud click, buzz, constant tone, distortion, sound that does not end, smell or warmth | **Pull the plug.** Do not switch it on again. Write down what you did last |
 | Sound stops and does not come back | The protection has switched the amplifier off. It stays off until a restart. Save a report **before** you restart |
 | It stops again after the restart | Do not repeat it. Report it |
 | Very quiet | On purpose. The first images are limited to a few milliwatts |
@@ -220,7 +223,8 @@ flowchart TD
 |---|---|---|
 | `busy` | Another update is open | Wait for it |
 | `device_refused:…` | The Echo refused the build. The word after the colon is its reason | Check the package: `opendot-ctl verify-package DIR` |
-| `device_refused:approval-…` | The approval list is not valid for this Echo, or older than the last one | Approve the package again with a higher sequence |
+| `device_refused:approval-…` | The approval list is not valid for this Echo, or older than the last one | Approve the package again with a higher sequence. The Echo forgets the highest number at a restart, so an old list can be accepted again after one |
+| `device_not_committed` | The Echo runs its fallback or another start that is not committed | After a trial, wait until it ends. After `fallback`, save a report: Home Assistant has no action to adopt the running slot |
 | `build_not_available`, `approval_not_available` | Files on the update service are missing or changed | Copy the approved package again |
 | `device_silent` | The Echo did not answer | Check Wi-Fi, then try again |
 | `transfer_unknown` | The transfer broke | Try again |
@@ -240,7 +244,7 @@ A job that stays open because the Echo never came back can be closed with `opend
 
 ## The USB session
 
-**2/2.** Keep the power on, and read the last word of `opendot-flash`.
+**2/2.** Keep the power on, and read the last word of `opendot-flash`. **Never cut the power while it writes.**
 
 | Answer | Meaning | Do this |
 |---|---|---|

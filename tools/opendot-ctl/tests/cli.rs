@@ -313,6 +313,40 @@ fn an_approved_package_needs_the_right_key() {
 }
 
 #[test]
+fn a_build_directory_is_checked_against_its_flat_list() {
+    let temp = Temp::new();
+    let system = squashfs(1);
+    let manifest = format!(
+        "format 1\nslot-policy uboot\nbytes 4096\nsha256 {}\n",
+        sha(&system)
+    );
+    let mut sums = String::new();
+    for (name, bytes) in [
+        ("cannoli-612-Image", vec![1; 64]),
+        ("mt8519-amazon-cannoli-ro.dtb", vec![2; 64]),
+        ("mt8519-amazon-cannoli-ram.dtb", vec![3; 64]),
+        ("system-cannoli-base.sqfs", system),
+        ("system-cannoli-base.manifest", manifest.into_bytes()),
+    ] {
+        sums += &format!("{}  {name}\n", sha(&bytes));
+        temp.write(name, bytes);
+    }
+    temp.write("SHA256SUMS", &sums);
+    temp.write("rootfs.tar", "other output");
+    let check = || {
+        let output = run(&["verify-package", temp.text(), "--json"]);
+        (code(&output), json(&output)["result"]["kind"].clone())
+    };
+    assert_eq!(check(), (0, "build".into()));
+    temp.write("mt8519-amazon-cannoli-ram.dtb", "changed");
+    assert_eq!(check(), (1, "build".into()));
+    fs::remove_file(temp.path("mt8519-amazon-cannoli-ram.dtb")).unwrap();
+    assert_eq!(check(), (1, "build".into()));
+    temp.write("SHA256SUMS", sums.replace("cannoli-612-Image", "../x"));
+    assert_eq!(check(), (1, "build".into()));
+}
+
+#[test]
 fn a_directory_that_is_no_package_is_an_error() {
     let temp = Temp::new();
     let output = run(&["verify-package", temp.text(), "--json"]);
@@ -354,10 +388,10 @@ fn a_bad_report_never_looks_healthy() {
 
 #[test]
 fn a_report_cannot_send_escape_codes_to_the_terminal() {
-    let evil = REPORT.replace("log.ring ", "log.ring \u{1b}[2J");
+    let evil = REPORT.replace("log.ring ", "log.ring \u{1b}[2J\u{202e}");
     let output = run_with(&["diagnostics", "--file", "-"], &evil);
     assert_eq!(code(&output), 0);
-    assert!(!stdout(&output).contains('\u{1b}'));
+    assert!(!stdout(&output).contains(['\u{1b}', '\u{202e}']));
 }
 
 #[test]
@@ -440,7 +474,8 @@ fn the_probe_is_a_valid_script_and_makes_a_readable_report() {
     assert!(made.stderr.is_empty(), "{}", stderr(&made));
     let report = temp.write("report", &made.stdout);
     let output = run(&["status", "--file", &report, "--json"]);
-    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    assert_eq!(code(&output), 1, "{}", stdout(&output));
+    assert_eq!(json(&output)["result"]["identified"], false);
     assert_eq!(json(&output)["result"]["boot"], Value::Null);
 }
 
@@ -469,6 +504,11 @@ fn improv_never_shows_the_password_unasked() {
             assert!(!stderr(&output).contains(hidden));
         }
     }
+    let odd = run_with(
+        &["improv", "wifi", "--ssid", "-V", "--password-stdin"],
+        "correct horse",
+    );
+    assert!(stdout(&odd).contains("network   -V"), "{}", stdout(&odd));
     let packet = opendot_ctl::hex(&fs::read(out).unwrap());
     assert_eq!(code(&run_with(&args, "correct horse\n")), 3);
     let parsed = run(&["improv", "parse", "command", &packet, "--json"]);
@@ -489,6 +529,11 @@ fn improv_never_shows_the_password_unasked() {
 fn improv_explains_packets() {
     let state = json(&run(&["improv", "parse", "state", "02", "--json"]));
     assert_eq!(state["result"]["valid"], true);
+    for same in ["0x02", "0X02", " 02 "] {
+        assert_eq!(code(&run(&["improv", "parse", "state", same])), 0);
+    }
+    let list = run(&["improv", "parse", "service-data", "0x02 0x01,0:0 00-00 00"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
     let bad = run(&["improv", "parse", "command", "0100ff", "--json"]);
     assert_eq!(code(&bad), 1);
     assert_eq!(json(&bad)["result"]["valid"], false);
