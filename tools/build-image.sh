@@ -17,6 +17,7 @@ ul9_ring=${OPENDOT_UL9_RING-0}
 ul9_button=${OPENDOT_UL9_BUTTON-0}
 mute_diag=${OPENDOT_MUTE_DIAG-0}
 satellite=${OPENDOT_SATELLITE-0}
+wake_word=${OPENDOT_WAKE_WORD-stock}
 targets=${*:-all}
 
 case "$improv" in
@@ -110,6 +111,24 @@ if [ "$satellite" = 1 ]; then
 	mute_diag=1
 fi
 
+case "$wake_word" in
+stock) ;;
+local)
+	if [ "$satellite" != 1 ]; then
+		echo "OPENDOT_WAKE_WORD=local needs OPENDOT_SATELLITE=1" >&2
+		exit 1
+	fi
+	if [ ! -f "$local_dir/wake-word-local/provenance.json" ]; then
+		echo "OPENDOT_WAKE_WORD=local needs a trained model in $local_dir/wake-word-local; see docs/wake-word-training.md" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "OPENDOT_WAKE_WORD must be stock or local" >&2
+	exit 1
+	;;
+esac
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -136,6 +155,7 @@ docker run --rm \
 	-e OPENDOT_UL9_BUTTON="$ul9_button" \
 	-e OPENDOT_MUTE_DIAG="$mute_diag" \
 	-e OPENDOT_SATELLITE="$satellite" \
+	-e OPENDOT_WAKE_WORD="$wake_word" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then

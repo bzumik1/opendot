@@ -12,7 +12,14 @@ else
 fi
 NAME_FILE=${OPENDOT_NAME_FILE:-/etc/opendot/name}
 ARGS_FILE=${OPENDOT_SATELLITE_ARGS:-/etc/opendot/satellite.args}
-WAKE_MODEL=${OPENDOT_WAKE_MODEL:-/usr/share/opendot/wake-word/okay_nabu.tflite}
+WAKE_DIR=${OPENDOT_WAKE_DIR:-/usr/share/opendot/wake-word}
+if [ -n "${OPENDOT_WAKE_MODEL:-}" ]; then
+	WAKE_MODEL=$OPENDOT_WAKE_MODEL
+elif [ -f "$WAKE_DIR/local.tflite" ]; then
+	WAKE_MODEL=$WAKE_DIR/local.tflite
+else
+	WAKE_MODEL=$WAKE_DIR/okay_nabu.tflite
+fi
 ARGS_LIMIT=4096
 FAST_SECONDS=5
 FAST_LIMIT=3

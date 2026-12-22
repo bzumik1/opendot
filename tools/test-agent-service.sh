@@ -239,6 +239,25 @@ else
 	check 'sat_run "$SAT_KEYED"' "satellite: an unreadable model counts as missing"
 fi
 chmod 644 "$WORK/model.tflite"
+mkdir "$WORK/wake-word"
+env_wake_dir() {
+	env_satellite env -u OPENDOT_WAKE_MODEL OPENDOT_WAKE_DIR="$WORK/wake-word" "$@"
+}
+wake_dir_run() {
+	rm -f "$WORK/calls" "$WORK/pids"
+	env_wake_dir "$SHELL_UNDER_TEST" "$SUPERVISE" > "$WORK/log" 2>&1 &
+	supervisor=$!
+	wait_for "grep -q '^serve' \"$WORK/calls\" 2> /dev/null && [ -s \"$WORK/pids\" ]" 50
+	got=$(calls | grep -m 1 "^serve")
+	stop_supervisor
+	sleep 0.3
+	[ "$got" = "$1" ]
+}
+check 'wake_dir_run "$SAT_KEYED"' "satellite: an empty model directory means the button only"
+printf 'model\n' > "$WORK/wake-word/okay_nabu.tflite"
+check 'wake_dir_run "$SAT_KEYED --wake-word $WORK/wake-word/okay_nabu.tflite"' "satellite: the stock model is used when it is the only one"
+printf 'model\n' > "$WORK/wake-word/local.tflite"
+check 'wake_dir_run "$SAT_KEYED --wake-word $WORK/wake-word/local.tflite"' "satellite: a locally trained model is preferred"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/notexec"
 chmod 644 "$WORK/notexec"
 SAT_BIN=$WORK/notexec

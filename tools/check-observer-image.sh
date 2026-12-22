@@ -15,12 +15,20 @@ else
 	improv=${3-0}
 	ul9_ring=${4-0}
 	satellite=${5-0}
-	if [ "$#" -lt 2 ] || [ "$#" -gt 5 ] || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-		echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1] [0|1] [0|1] or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
+	if [ "$#" -lt 2 ] || [ "$#" -gt 5 ] || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ] && [ "$satellite" != local ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+		echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1] [0|1] [0|1|local] or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
 		exit 2
 	fi
 	build=$1
 	observer=$2
+	wake_word=none
+	case "$satellite" in
+	1) wake_word=stock ;;
+	local)
+		wake_word=local
+		satellite=1
+		;;
+	esac
 fi
 image=$build/images/system-cannoli-base.sqfs
 reader=$build/host/bin/unsquashfs
@@ -125,16 +133,13 @@ else
 fi
 sat_bin=usr/bin/opendot-agent-satellite
 sat_notice=usr/share/licenses/opendot-agent/satellite-crates.txt
-sat_model=usr/share/opendot/wake-word/okay_nabu.tflite
-sat_nabu_notice=usr/share/licenses/opendot-agent/okay_nabu-NOTICE
-sat_nabu_license=usr/share/licenses/opendot-agent/okay_nabu-LICENSE
+sh "$(dirname "$0")/check-wake-word-image.sh" "$root" "$wake_word"
 if [ "$satellite" = 0 ]; then
-	for f in "$sat_bin" "$sat_notice" "$sat_model" "$sat_nabu_notice" "$sat_nabu_license"; do
+	for f in "$sat_bin" "$sat_notice"; do
 		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f"
 	done
-	[ ! -e "$root/usr/share/opendot/wake-word" ] || fail "unexpected wake word directory"
 else
-	for f in "$sat_bin" "$sat_notice" "$sat_model" "$sat_nabu_notice" "$sat_nabu_license"; do
+	for f in "$sat_bin" "$sat_notice"; do
 		mode=644
 		if [ "$f" = "$sat_bin" ]; then mode=755; fi
 		[ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
@@ -145,12 +150,6 @@ else
 	for f in wake-word/NOTICE wake-word/LICENSES/Apache-2.0.txt wake-word/LICENSES/BSD-3-Clause.txt; do
 		grep -Fxq "File: $f" "$root/$sat_notice" || fail "missing attribution for $f"
 	done
-	[ "$(sha256sum < "$root/$sat_model" | cut -d' ' -f1)" = 0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891 ] || fail "wrong wake word model"
-	[ "$(sha256sum < "$root/$sat_nabu_license" | cut -d' ' -f1)" = c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 ] || fail "wrong wake word model licence"
-	for text in 'Open Home Foundation' 'github.com/esphome/micro-wake-word-models' 40ff33f57f8fc6ad71a75ef085abbf742495b225 0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891 Apache-2.0 unmodified; do
-		grep -Fq "$text" "$root/$sat_nabu_notice" || fail "the model notice lacks $text"
-	done
-	[ "$(find "$root/usr/share/opendot" -type f | wc -l | tr -d ' ')" = 1 ] || fail "unexpected files under usr/share/opendot"
 	loader=/lib/ld-musl-aarch64.so.1
 	readelf -h "$root/$sat_bin" > "$work/header"
 	grep -Eq 'Machine: +AArch64' "$work/header" || fail "expected an ARM64 satellite agent"

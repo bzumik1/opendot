@@ -1,4 +1,9 @@
 /target/
+/tools/*/target/
+/tools/wake-word-train/harness/target/
+__pycache__/
+.venv/
+.ruff_cache/
 .DS_Store
 .env
 .env.*
@@ -9,6 +14,14 @@ boot.seed
 *.img
 *.bin
 *.dump
+*.flac
+*.h5
+*.keras
+*.npy
+*.npz
+*.onnx
+*.tflite
+*.wav
 /local/
 /backups/
 /out/
