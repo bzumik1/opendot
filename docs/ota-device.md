@@ -15,7 +15,7 @@ The states, the approvals and the Home Assistant side are the same as for the si
 | `/usr/sbin/opendot-ota-restart` | Stops the services and restarts, with `try-a` or `try-b` for a trial |
 | `/usr/sbin/opendot-watchdogd` | The existing supervisor. It decides whether a trial is healthy and ends one that nobody confirms |
 
-The programs are built from `bootctl-ubi` with the feature `cannoli-install`. The laboratory installer is the separate feature `lab-install`; a build with both does not compile, and the lab check for synthetic NAND is unchanged.
+The programs are built from `bootctl-ubi` with the feature `cannoli-install`. The additional feature `volume-update-writer` selects the earlier writer, which uses volume updates and exists for comparison in the labs; `opendot-ubi-install --writer` prints `leb-change` or `volume-update`. The laboratory installer is the separate feature `lab-install`; a build with both does not compile, and the lab check for synthetic NAND is unchanged.
 
 ## What the installer checks before it writes
 
@@ -29,13 +29,13 @@ Every check below must pass, otherwise it writes nothing:
 - the running pair, read back in full from NAND, is the build that booted;
 - the offered build is in the list that the pinned approver signed, with its lengths and hashes.
 
-It opens `cache` for exclusive writing first and keeps it open. UBI allows one writer per volume, so a second installer or the control service gets `busy`. It then marks the inactive slot not bootable in both record copies, writes `system_` and `boot_` of that slot with the atomic volume update of UBI, reads both back in full and only then marks the slot bootable. A cut at any point leaves the running slot committed and bootable.
+It opens `cache` for exclusive writing first and keeps it open. UBI allows one writer per volume, so a second installer or the control service gets `busy`. It then marks the inactive slot not bootable in both record copies, empties `boot_` and `system_` of that slot one eraseblock at a time, writes the system and then the FIT with atomic eraseblock changes, the first eraseblock of the FIT last, reads both back in full and only then marks the slot bootable. It never starts a volume update, so it never rewrites UBI's volume table; [the reasons, the order and the tests](ota-ebch-hardening.md) have their own page. A slot volume with a pending update marker is refused. A cut at any point leaves the running slot committed and bootable.
 
 It never creates, removes, resizes or renames a volume, never attaches or detaches UBI and never opens a raw MTD device for writing.
 
 ## The kernel guard
 
-The kernel guard is a separate change to the kernel. It allows the atomic change of the first two eraseblocks of `cache`, which hold the record, and volume updates of `boot_` and `system_` of the other slot when the boot is no trial and its reason is one of the three above. The file `/sys/class/ubi/opendot_guard` names the allowed volumes. The installer refuses when the file is missing or disagrees with the slot it wants to write, and the control service does not open `cache` for writing without it. An image built with `OPENDOT_OTA=1` for a kernel without the guard therefore runs but accepts no update.
+The kernel guard is a separate change to the kernel. It allows the atomic change of the first two eraseblocks of `cache`, which hold the record, and writes to `boot_` and `system_` of the other slot when the boot is no trial and its reason is one of the three above. The file `/sys/class/ubi/opendot_guard` names the allowed volumes. The installer refuses when the file is missing or disagrees with the slot it wants to write, and the control service does not open `cache` for writing without it. An image built with `OPENDOT_OTA=1` for a kernel without the guard therefore runs but accepts no update.
 
 ## The first image
 

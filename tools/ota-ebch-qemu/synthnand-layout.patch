@@ -1,0 +1,28 @@
+--- a/drivers/mtd/synthnand.c
++++ b/drivers/mtd/synthnand.c
+@@ -38,6 +38,7 @@
+ 	u8 bad[ALL_PEBS];
+ 	u8 half[HALVES];
+ 	u8 state[STATE];
++	u32 layout[3];
+ };
+ 
+ struct vol {
+@@ -186,6 +187,8 @@
+ 	if (nlog < LOGS)
+ 		logbuf[nlog] = (struct entry){ class, peb, page, len, vol, lnum };
+ 	nlog++;
++	if (vol == LAYOUT)
++		ps->layout[class == C_ERASE ? 2 : class == C_VID ? 0 : 1]++;
+ }
+ 
+ static void park(void)
+@@ -586,6 +589,8 @@
+ 		   dead, parked, fired, overwrites, nlog);
+ 	for (i = 0; i < CLASSES; i++)
+ 		seq_printf(s, "%s %d\n", classes[i], total[i]);
++	seq_printf(s, "layout-vid %u\nlayout-data %u\nlayout-erase %u\n",
++		   ps->layout[0], ps->layout[1], ps->layout[2]);
+ 	return 0;
+ }
+ 
