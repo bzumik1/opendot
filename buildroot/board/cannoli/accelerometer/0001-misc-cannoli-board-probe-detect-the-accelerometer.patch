@@ -1,0 +1,158 @@
+Subject: [PATCH] misc: cannoli-board-probe: detect the accelerometer
+
+The Echo Dot 5th Gen has an accelerometer on i2c2. One unit answered at
+0x19 with the WHO_AM_I of the ST LIS2DH12, and the DSP firmware of that
+unit is reported to know the LIS2DW12 too (HuskerMinion/techo5 issue
+1060). The two have different register layouts. st_accel only warns when
+WHO_AM_I differs from the compatible, so a wrong node would bind and
+report wrong values.
+
+Read WHO_AM_I and enable the matching disabled node. Do this last and in
+a changeset of its own, and treat every failure as a missing optional
+part. The LED ring and sound are already up by then. Do not defer when
+i2c2 is absent: it has the same suppliers as i2c0 and precedes it in the
+device tree, so it is bound once the ring's bus is.
+
+---
+--- a/drivers/misc/cannoli-board-probe.c
++++ b/drivers/misc/cannoli-board-probe.c
+@@ -25,6 +25,8 @@
+ #define LP5036_DEV_CFG1		0x01
+ #define LP5036_LED_CFG1		0x03
+ 
++#define ST_ACCEL_WHO_AM_I	0x0f
++
+ struct board_amp_cand {
+ 	const char *phandle;
+ 	const char *dai_name;
+@@ -39,6 +41,12 @@ struct board_adc_cand {
+ 	bool hold_reset_reg;
+ };
+ 
++struct board_accel_cand {
++	const char *phandle;
++	const char *label;
++	u8 who_am_i;
++};
++
+ struct board_spec {
+ 	const char *ring_lp_phandle;
+ 	const char *ring_lp_label;
+@@ -53,13 +61,16 @@ struct board_spec {
+ 	bool adc_fallback_first;
+ 
+ 	const char *opt_sensors[2];
++	struct board_accel_cand accel[2];
+ };
+ 
+ struct cannoli_board_priv {
+ 	struct of_changeset cset_i2c;
+ 	struct of_changeset cset_snd;
++	struct of_changeset cset_accel;
+ 	bool cset_i2c_applied;
+ 	bool cset_snd_applied;
++	bool cset_accel_applied;
+ };
+ 
+ static const struct board_spec cannoli_spec = {
+@@ -78,6 +89,10 @@ static const struct board_spec cannoli_spec = {
+ 		{ "adc-tlv320adc5140", NULL, "tlv320adcx140-codec", "TI TLV320ADC5140", true },
+ 	},
+ 	.adc_fallback_first = true,
++	.accel = {
++		{ "accel-lis2dh12", "ST LIS2DH12", 0x33 },
++		{ "accel-lis2dw12", "ST LIS2DW12", 0x44 },
++	},
+ };
+ 
+ static const struct board_spec churro_spec = {
+@@ -298,6 +313,69 @@ static int set_sound_capture(struct of_changeset *ocs, struct device_node *sound
+ 	return ret;
+ }
+ 
++static int i2c_node_read_reg(struct device_node *np, u8 reg)
++{
++	struct i2c_adapter *adap;
++	u32 addr;
++	int ret;
++
++	ret = of_property_read_u32(np, "reg", &addr);
++	if (ret)
++		return ret;
++	adap = adapter_of_child(np);
++	if (!adap)
++		return -ENODEV;
++	ret = smbus_read_reg(adap, addr, reg);
++	i2c_put_adapter(adap);
++	return ret;
++}
++
++static void board_detect_accel(struct device *dev, const struct board_spec *spec,
++			       struct cannoli_board_priv *priv)
++{
++	struct device_node *np[ARRAY_SIZE(spec->accel)] = { };
++	int i, id = -ENODEV, match = -1, ret;
++
++	for (i = 0; i < ARRAY_SIZE(np); i++) {
++		if (!spec->accel[i].phandle)
++			goto out_put;
++		np[i] = of_parse_phandle(dev->of_node, spec->accel[i].phandle, 0);
++		if (!np[i] || of_device_is_available(np[i]))
++			goto out_put;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(np) && match < 0; i++) {
++		id = i2c_node_read_reg(np[i], ST_ACCEL_WHO_AM_I);
++		if (id < 0)
++			break;
++		if (id == spec->accel[i].who_am_i)
++			match = i;
++	}
++	if (match < 0) {
++		if (id < 0)
++			dev_info(dev, "no accelerometer detected: %d\n", id);
++		else
++			dev_info(dev, "unknown accelerometer, WHO_AM_I 0x%02x\n", id);
++		goto out_put;
++	}
++
++	of_changeset_init(&priv->cset_accel);
++	ret = cset_enable_node(&priv->cset_accel, np[match]);
++	if (!ret)
++		ret = of_changeset_apply(&priv->cset_accel);
++	if (ret) {
++		dev_warn(dev, "failed to enable accelerometer: %d\n", ret);
++		of_changeset_destroy(&priv->cset_accel);
++		goto out_put;
++	}
++	priv->cset_accel_applied = true;
++	dev_info(dev, "detected accelerometer: %s\n", spec->accel[match].label);
++
++out_put:
++	for (i = 0; i < ARRAY_SIZE(np); i++)
++		of_node_put(np[i]);
++}
++
+ static int mt8519_board_probe(struct platform_device *pdev)
+ {
+ 	const struct board_spec *spec = device_get_match_data(&pdev->dev);
+@@ -548,6 +626,8 @@ static int mt8519_board_probe(struct platform_device *pdev)
+ 		priv->cset_snd_applied = true;
+ 	}
+ 
++	board_detect_accel(dev, spec, priv);
++
+ out_cleanup:
+ 	if (amp_reset)
+ 		gpiod_put(amp_reset);
+@@ -572,6 +652,10 @@ static void cannoli_board_remove(struct platform_device *pdev)
+ {
+ 	struct cannoli_board_priv *priv = platform_get_drvdata(pdev);
+ 
++	if (priv->cset_accel_applied) {
++		of_changeset_revert(&priv->cset_accel);
++		of_changeset_destroy(&priv->cset_accel);
++	}
+ 	if (priv->cset_snd_applied) {
+ 		of_changeset_revert(&priv->cset_snd);
+ 		of_changeset_destroy(&priv->cset_snd);
