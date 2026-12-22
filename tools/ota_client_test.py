@@ -433,7 +433,14 @@ class StatusTest(Isolated):
 
     @staticmethod
     def status(*evidence):
-        devices = [{"id": f"d{n}", "evidence": e} for n, e in enumerate(evidence)]
+        devices = [
+            {
+                "id": f"d{n}", "evidence": e, "reachable": False, "running": None,
+                "offer": "1.0", "versions": ["1.0"], "blocked": [], "previous": None,
+                "job": None, "last": None, "reverted": False, "note": None,
+            }
+            for n, e in enumerate(evidence)
+        ]
         return line({"ok": True, "devices": devices})
 
     async def test_simulated_and_real_devices_are_accepted(self):

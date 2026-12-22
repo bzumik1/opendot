@@ -1,11 +1,11 @@
 from collections.abc import Mapping
 from functools import partial
+import logging
 from typing import Any
 
 import probatio
 
 from homeassistant.components.update import DOMAIN as UPDATE_DOMAIN
-from homeassistant.components.update.const import DATA_COMPONENT
 from homeassistant.const import (
     ATTR_DOMAIN,
     ATTR_ENTITY_ID,
@@ -18,18 +18,23 @@ from homeassistant.core import Context, Event, HomeAssistant, ServiceCall, callb
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import (
     config_validation as cv,
+    entity_platform,
     entity_registry as er,
     service,
     target,
 )
 from homeassistant.helpers.chat_session import current_session
+from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.script import script_stack_cv
+from homeassistant.helpers.typing import VolDictType
 
 from . import reports
 from .const import DOMAIN
 
+_LOGGER = logging.getLogger(__name__)
+
 DIRECT_ACTION = "websocket_api."
-SERVICES = {
+SERVICES: dict[str, VolDictType | None] = {
     "rollback": None,
     "allow_retry": {probatio.Required("version"): cv.string},
     "abandon": None,
@@ -48,38 +53,67 @@ def is_direct_operator(context: Context | None) -> bool:
 
 
 @callback
-def _unavailable_targets(hass: HomeAssistant, data: Mapping[str, Any]) -> list[er.RegistryEntry]:
-    ours = {
+def _registered(hass: HomeAssistant) -> dict[str, er.RegistryEntry]:
+    return {
         entry.entity_id: entry
         for entry in er.async_get(hass).entities.values()
         if entry.platform == DOMAIN and entry.domain == UPDATE_DOMAIN and not entry.disabled
     }
-    selection = target.TargetSelection(data)
+
+
+@callback
+def _loaded(hass: HomeAssistant) -> dict[str, Entity]:
+    return {
+        entity_id: entity
+        for platform in entity_platform.async_get_platforms(hass, DOMAIN)
+        if platform.domain == UPDATE_DOMAIN
+        for entity_id, entity in platform.entities.items()
+    }
+
+
+@callback
+def _targets(
+    hass: HomeAssistant, ours: Mapping[str, er.RegistryEntry], data: Mapping[str, Any]
+) -> tuple[list[er.RegistryEntry], set[str]]:
+    selection = target.TargetSelection(dict(data))
     if data.get(ATTR_ENTITY_ID) == ENTITY_MATCH_ALL:
+        named: set[str] = set()
         wanted = set(ours) - target.async_extract_excluded_entity_ids(hass, selection)
     else:
         selected = target.async_extract_referenced_entity_ids(hass, selection)
-        wanted = selected.referenced | selected.indirectly_referenced
-    component = hass.data[DATA_COMPONENT]
+        named = selected.referenced
+        wanted = named | selected.indirectly_referenced
+    chosen = [entry for entity_id, entry in ours.items() if entity_id in wanted]
+    return chosen, named - ours.keys()
+
+
+@callback
+def _unavailable(hass: HomeAssistant, chosen: list[er.RegistryEntry]) -> list[er.RegistryEntry]:
+    loaded = _loaded(hass)
     return [
         entry
-        for entity_id, entry in ours.items()
-        if entity_id in wanted
-        and ((entity := component.get_entity(entity_id)) is None or not entity.available)
+        for entry in chosen
+        if (entity := loaded.get(entry.entity_id)) is None or not entity.available
     ]
 
 
 @callback
 def _is_install(data: Mapping[str, Any]) -> bool:
-    return data[ATTR_DOMAIN] == UPDATE_DOMAIN and data[ATTR_SERVICE] == "install"
+    return bool(data.get(ATTR_DOMAIN) == UPDATE_DOMAIN and data.get(ATTR_SERVICE) == "install")
 
 
 async def _async_report_skipped_install(hass: HomeAssistant, event: Event) -> None:
-    data = TARGET_SCHEMA(event.data[ATTR_SERVICE_DATA])
-    skipped = _unavailable_targets(hass, data)
-    if not skipped or not is_direct_operator(event.context):
+    try:
+        data = TARGET_SCHEMA(event.data.get(ATTR_SERVICE_DATA))
+    except probatio.Invalid:
+        _LOGGER.debug("Ignoring an install event without a valid target")
         return
-    user = await hass.auth.async_get_user(event.context.user_id)
+    chosen, _ = _targets(hass, _registered(hass), data)
+    skipped = _unavailable(hass, chosen)
+    user_id = event.context.user_id
+    if not skipped or user_id is None or not is_direct_operator(event.context):
+        return
+    user = await hass.auth.async_get_user(user_id)
     if user is None or not user.is_admin:
         return
     for entry in skipped:
@@ -91,21 +125,17 @@ async def _async_report_skipped_install(hass: HomeAssistant, event: Event) -> No
 async def _async_handle(hass: HomeAssistant, call: ServiceCall) -> None:
     if not is_direct_operator(call.context):
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="operator_only")
-    if skipped := _unavailable_targets(hass, call.data):
+    chosen, strangers = _targets(hass, _registered(hass), call.data)
+    if strangers or not chosen:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unknown_target")
+    if skipped := _unavailable(hass, chosen):
         for entry in skipped:
             reports.async_report_not_sent(
                 hass, entry.config_entry_id, entry.unique_id, call.service, call.data.get("version")
             )
-        raise HomeAssistantError(
-            translation_domain=DOMAIN, translation_key=reports.NOT_SENT
-        )
-    entities = {
-        entity.entity_id: entity
-        for entity in hass.data[DATA_COMPONENT].entities
-        if entity.platform.platform_name == DOMAIN
-    }
+        raise HomeAssistantError(translation_domain=DOMAIN, translation_key=reports.NOT_SENT)
     await service.entity_service_call(
-        hass, entities, f"async_{call.service}", call, admin_only=True
+        hass, _loaded(hass), f"async_{call.service}", call, admin_only=True
     )
 
 

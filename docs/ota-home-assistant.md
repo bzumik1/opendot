@@ -20,6 +20,48 @@ For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor),
 | `tools/make-ota-test-approvals.sh` | Five signed lists of the test package for the test with Home Assistant, made by `approve-package.sh` with throwaway keys |
 | `tools/ha-ota-check.sh`, `.py` | The test with real Home Assistant Core |
 
+## Setting up the integration
+
+**What it is for.** An administrator installs an approved build on an OpenDot device, returns to the previous one, and sees in Home Assistant whether the trial was confirmed. It supports the devices in the registry of one controller: simulated ones and, over SSH, an enrolled Echo Dot 5th gen ([ota-device.md](ota-device.md)).
+
+**Install.** The controller must already run on the same machine, as the same user ([Place](#remaining-limitations)). Home Assistant 2026.12.2 is the tested version.
+
+1. Copy `custom_components/opendot_ota` into `custom_components/` of the configuration directory and restart Home Assistant. HACS does not install this integration from this repository ([why](ha-integrations-quality.md#hacs)).
+2. Start the controller so that its socket is `opendot_ota/control.sock` in the configuration directory.
+3. In Settings, Devices & services, add **OpenDot OTA**. There is nothing to enter and there are no options. The form ends with `cannot_connect` while the controller does not answer, and can be sent again.
+
+**Data.** Home Assistant asks the controller every 10 s, and every second while a job is open. A device that is added to the registry of the controller appears by itself. A device that is no longer in it is removed from Home Assistant with its entities at the next answer. An outage or an unreadable answer removes nothing. Reports in Repairs about a removed device stay.
+
+**Entities.** Per device an update entity, which shows the running build and the offered one, and the diagnostic sensor "Last request" with the states `ok`, `request_not_sent` and `outcome_unknown`.
+
+**Actions.** Besides `update.install`, with an optional `version`:
+
+| Action | Field | What it does |
+|---|---|---|
+| `opendot_ota.rollback` | | Tries the build shown as `rollback_version` |
+| `opendot_ota.allow_retry` | `version`, required | Unblocks a build that failed a trial, on all devices |
+| `opendot_ota.abandon` | | Ends an open trial as failed |
+
+For example, in the developer tools, as an administrator:
+
+```yaml
+action: opendot_ota.allow_retry
+target:
+  entity_id: update.kitchen
+data:
+  version: "1.2.0"
+```
+
+Name the update entity itself, a group of update entities, a label or `all`. Home Assistant leaves configuration entities out of a device or area target. An entity named directly or through a group must be an enabled update entity of this integration; otherwise the call is refused as `unknown_target` before anything is sent to any device. So is a target that contains no such entity at all. Other entities behind a label are ignored.
+
+**Reconfigure.** The menu of the entry offers it. It has no fields: it checks the controller again and reloads the devices.
+
+**Diagnostics.** The download holds the status of each device under a number instead of its name, the versions, the slot, the hashes, known error codes, and the number of open reports. Request ids and the free part of an error text that could hold an address are replaced by `**REDACTED**`. Home Assistant adds the open Repairs reports of the integration on its own, and those contain the device name, the requested version and the request id. The request id gives no access: only the owner of the socket can use it. Never use a serial number, a MAC address or an IP address as the name of a device in the registry of the controller.
+
+**Remove.** Delete the entry in Settings, Devices & services. This also deletes its open reports in Repairs, so read them first. Then delete `custom_components/opendot_ota` and restart. The controller, its journal and the devices are not changed.
+
+**If something does not work:** the entity is `unavailable` or the form says `cannot_connect` when the controller does not run, listens elsewhere, runs as another user, or sends an answer that is not a complete status. Its log says which. A request with an error: see [below](#when-the-controller-does-not-answer). For more detail, turn on debug logging in the menu of the integration.
+
 ## Decision: update entity plus services
 
 - **Install** is the standard `update.install` on an `UpdateEntity`, with progress and the optional `version`. The normal update dialog works, and no new concept has to be learnt.
@@ -289,13 +331,17 @@ The update entity is then `unavailable`, as Home Assistant expects of an entity 
 
 Both are raised to the caller and shown as a warning in Repairs. The sensor `Last request` shows `ok`, `request_not_sent` or `outcome_unknown` and stays available while the controller is down. The reports survive a restart of Home Assistant.
 
-A `request_not_sent` report is closed in Repairs or by the next request for the device that the controller answers. There is one per device, for the latest request.
+A `request_not_sent` report is closed in Repairs or by the next request for the device that the controller answers. There is one per device, for the latest request that was not sent. The late answer to an older request does not close it.
 
-An `outcome_unknown` report stays until the controller knows the request in any state, including `open`, or until the operator closes it in Repairs. The controller keeps only the last 64 results of a device, so the request may never have arrived or may have been forgotten. The report cannot tell which. Closing the report only removes the message. It does not start, repeat, stop or undo anything. After a request was written, the integration sends nothing new for it and only asks for the result of the same request id. It never converts the report to `request_not_sent`.
+An `outcome_unknown` report stays until the controller knows the request in any state, including `open`, or until the operator closes it in Repairs. The controller keeps only the last 64 results of a device, so the request may never have arrived or may have been forgotten. The report cannot tell which. Closing the report only removes the message. It does not start, repeat, stop or undo anything. After a request was written, the integration sends nothing new for it and only asks for the result of the same request id. A request that was written never becomes `request_not_sent`.
 
 A report from an earlier version can differ. An `outcome_unknown` report that was stored as not closable becomes closable when the integration is set up. A `request_not_sent` notice from that version may be ambiguous, because it replaced an unknown request 10 s after the report when the controller did not know the request, and the controller may only have forgotten it.
 
 **`update.install` on an unavailable entity still reports success.** Home Assistant Core drops unavailable entities from a service call before any code of the integration runs (`homeassistant/helpers/service.py`), writes a line in its log and returns success. The integration does not patch this. It listens for the call and reports the skipped install in Repairs and in the sensor. The services of the integration itself do raise `request_not_sent`, because it resolves their targets first.
+
+A call that is cancelled while its request is being sent, for example because the client disconnected, is reported as `outcome_unknown`. So is every request that still waits for its answer when Home Assistant stops, because Home Assistant saves its reports before it cancels such calls. The report is cautious: the request may never have left. If the connection then fails, `request_not_sent` replaces the report. If the answer still comes, the report is removed, and with it a `request_not_sent` report that was open when the request started. A request made while Home Assistant is stopping is not sent and is reported as `request_not_sent`.
+
+A name with a character the protocol cannot carry is refused in Home Assistant as `malformed`. Nothing is sent, and an earlier `request_not_sent` report stays.
 
 The report is made only for a direct call of an administrator. An install from an automation, a script or an assistant is refused anyway ("No voice"), so when Home Assistant skips it, only its log says so.
 
@@ -505,7 +551,7 @@ On 21 December 2026 `all`, `real` and `real-rounds` ran once each on `aaea78c`, 
 - **Unavailable entity.** `update.install` while the controller is down reports success to its caller, and only Repairs, the sensor and Home Assistant's log say that nothing was sent (see "When the controller does not answer"). A client that looks only at the answer of the call is misled.
 - **Unknown results.** The controller keeps only the last 64 results of a device, so Home Assistant may be unable to tell a request that never arrived from one that was forgotten. A report of `outcome_unknown` stays until the controller knows the request or the operator closes it in Repairs, and closing it says nothing about what happened. A `request_not_sent` notice from an earlier version may be ambiguous.
 - **Controller down when Home Assistant starts.** The integration is not loaded until the controller answers, so the sensor is unavailable too. Repairs and the errors of the services work.
-- **Home Assistant killed while it sends.** A request cut off in those seconds leaves no report. The controller still has it if it arrived, and the entity shows the job.
-- **Targets.** Home Assistant leaves update entities out of a device or area target, available or not, so such an install does nothing and is not reported. An entity, a label or `all` works.
-- **Language.** The texts are only in English.
+- **Home Assistant killed while it sends.** A normal stop leaves a report, but a request cut off by a crash or a power cut leaves none. The controller still has it if it arrived, and the entity shows the job.
+- **Targets.** Home Assistant leaves update entities out of a device or area target, available or not, so such an install does nothing and is not reported. The actions of this integration refuse such a target with `unknown_target`. An entity, a label or `all` works.
+- **Language.** All texts, including the release summary, are translatable, but only the English ones exist. Codes of the controller inside a text stay as they are.
 - **CI** runs the Rust tests. The separate [OTA lab workflow](ota-rounds.md#automated-coverage) uses isolated Home Assistant Core with simulated data. Production enrollment, physical slot writes and rollback on a board remain untested by these jobs.
