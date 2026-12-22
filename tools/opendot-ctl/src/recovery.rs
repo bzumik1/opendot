@@ -140,7 +140,7 @@ pub const SECTIONS: [Section; 6] = [
     Section {
         id: "session",
         title: "The session (Option B)",
-        intro: "Slot B first, then slot A, U-Boot last. STOP means: write nothing more and keep the power on. In steps 3 to 9 then go to the way back. In all other steps find the cause first and keep the wires.",
+        intro: "Slot B first, then slot A, U-Boot last. STOP means: write nothing more and keep the power on. In steps 3 to 10 then go to the way back. In all other steps find the cause first and keep the wires.",
         steps: &[
             gate(
                 "1",
@@ -187,9 +187,10 @@ pub const SECTIONS: [Section; 6] = [
                 "Write uboot_a only and read it back. Cold start and compare /chosen/opendot,fit-sha256 with the FIT.",
                 "the property is absent or different; do not write uboot_b",
             ),
-            step(
+            gate(
                 "10",
-                "After repeated good cold starts write uboot_b and read it back. If the power fails here, write uboot_b again before anything else. Do not count it as a proven fallback.",
+                "After repeated good cold starts write uboot_b, read it back and start cold again. Do not count it as a proven fallback.",
+                "the cold start fails. If the write itself failed or was cut, stay in the flasher and write uboot_b again before anything else",
             ),
             step(
                 "11",
@@ -294,7 +295,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             step(
                 "e",
-                "Last resort, never tested on a real Echo: press Volume Up alone while the Echo starts and release it after one or two seconds. It starts the other slot, if that one is marked bootable, for about 5 minutes. This start can never become permanent. Holding it for 5 s after it was detected starts the committed slot instead. The first development boot loader may also take a read error or a second button as a release. Use it only with the case closed and no wires connected.",
+                "Last resort, never tested on a real Echo: press Volume Up alone while the Echo starts and release it after one or two seconds. It starts the other slot, if that one is marked bootable. Unless contact from outside is confirmed, this start ends after about 5 minutes. It can never become permanent. Holding it for 5 s after it was detected starts the committed slot instead. The first development boot loader may also take a read error or a second button as a release. Use it only with the case closed and no wires connected.",
             ),
             gate(
                 "f",
@@ -453,7 +454,7 @@ mod tests {
     #[test]
     fn every_step_before_the_boot_loader_can_stop_the_session() {
         let session = section("session");
-        assert!(session.steps[..9].iter().all(|s| s.stop.is_some()));
+        assert!(session.steps[..10].iter().all(|s| s.stop.is_some()));
         assert!(session.steps[15].text.contains("leave the power cut out"));
     }
 

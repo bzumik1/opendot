@@ -110,10 +110,7 @@ pub fn parse_sums(text: &str, known: fn(&str) -> bool) -> Check<BTreeMap<String,
 }
 
 pub fn parse_origin(text: &str) -> Check<String> {
-    let mut commits = text
-        .split_inclusive('\n')
-        .filter_map(|l| l.strip_suffix('\n'))
-        .filter_map(|l| l.strip_prefix("commit "));
+    let mut commits = text.split('\n').filter_map(|l| l.strip_prefix("commit "));
     commits
         .next()
         .filter(|c| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -786,14 +783,15 @@ mod tests {
     fn origins() {
         let commit = "a1".repeat(20);
         let one = format!("commit {commit}\n");
-        for good in [one.clone(), format!("source x\n{one}lab-profile y\n")] {
-            assert_eq!(parse_origin(&good), Ok(commit.clone()));
+        let cut = one.trim_end();
+        for good in [cut, &one, &format!("source x\n{one}lab-profile y\n")] {
+            assert_eq!(parse_origin(good), Ok(commit.clone()));
         }
         let crlf = one.replace('\n', "\r\n");
         for bad in [
             "",
             "commit a1\n",
-            one.trim_end(),
+            &format!("{one}{cut}"),
             &crlf,
             &one.to_uppercase(),
             &one.repeat(2),

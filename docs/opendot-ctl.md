@@ -119,7 +119,7 @@ opendot-ctl recovery-guide
 opendot-ctl recovery-guide --section way-back
 ```
 
-It prints the checklist for the one USB session and the way back. It is a short form of `docs/non-usb-update-plan.md` on the branch `t3-hp/usb-flasher-kit`; if they differ, the plan is right. The same checklist is explained in [getting started](getting-started.md#3-the-usb-session).
+It prints the checklist for the one USB session and the way back. It is a short form of `docs/non-usb-update-plan.md` on the branch `t3-hp/usb-flasher-kit`; if they differ, the plan is right, except for the U-Boot steps of the way back: `opendot-flash` always asks for them. The same checklist is explained in [getting started](getting-started.md#3-the-usb-session).
 
 ## Exit codes and JSON
 

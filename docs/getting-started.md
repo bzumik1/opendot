@@ -289,7 +289,7 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 | 3 | A silent file | You hear nothing, the supply voltages are steady, and the amplifier supply (PVDD) is near 12 V or 15 V |
 | 4 | Two quiet tones at the lowest volume | You hear nothing, or a clean faint tone |
 | 5 | The same tones at the highest volume the driver allows | Every tone is clean |
-| 6 | Left and right on their own | Both are clean |
+| 6 | Left and right on their own | What you hear is clean. Write down which side you heard; one silent side is a valid result |
 | 7 | A tone that you stop in the middle | It stops at once. Then restart |
 
 **Pull the plug at once** for any of these:
@@ -300,7 +300,7 @@ A wrong amplifier setting can destroy the speaker or make it dangerously loud. S
 - a sound that goes on after the script has ended,
 - a smell or warmth.
 
-**If you hear no tone in steps 5 to 7, stop.** That is a result too. Write it down. Do not raise the level.
+**If you hear nothing at all in step 5, 6 or 7, stop.** That is a result too. Write it down. Do not raise the level.
 
 If the script reports a speaker fault, the amplifier stays off until the next restart. Do not repeat the test. Save a report with `opendot-ctl diagnostics` first. [Audio and speaker safety](architecture.md#audio-and-speaker-safety) explains the limits.
 

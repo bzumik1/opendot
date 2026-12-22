@@ -61,7 +61,7 @@ flowchart TD
 | `Permission denied` for a USB or serial device on Linux | No USB rule | `opendot-ctl doctor --udev-rules`, see [Getting started](getting-started.md#1-prepare-the-computer) |
 | The serial port exists for less than a second | Normal. The Echo shows its first loader only briefly after power-on | Start the waiting program first, then connect the power |
 | The browser shows no device | Firefox, Safari, or a phone | Use Chrome, Chromium or Edge on a computer |
-| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you [noted before the USB session](getting-started.md#check-the-ssh-host-key). If it is missing in `known_hosts`, add it there. Never delete the old entry just to make the message disappear |
+| `Host key verification failed` with `--ssh` | The computer does not know this Echo yet, or it is a different one | Compare the key with the one you [noted before the USB session](getting-started.md#check-the-ssh-host-key). If it is missing in `known_hosts`, run `ssh root@ADDRESS` once and answer yes only if it shows the fingerprint you noted. Never delete the old entry just to make the message disappear |
 
 **An Echo with a closed case and no wires never appears on USB.** Use `--ssh`.
 
