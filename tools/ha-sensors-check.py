@@ -11,7 +11,17 @@ import tempfile
 import time
 from importlib.metadata import version
 
-from aioesphomeapi import ReconnectLogic, SensorInfo, SensorState, SensorStateClass
+from aioesphomeapi import (
+    BinarySensorInfo,
+    BinarySensorState,
+    EntityCategory,
+    Event,
+    EventInfo,
+    ReconnectLogic,
+    SensorInfo,
+    SensorState,
+    SensorStateClass,
+)
 
 spec = importlib.util.spec_from_file_location("ha_voice_check", pathlib.Path(__file__).with_name("ha-voice-check.py"))
 voice = importlib.util.module_from_spec(spec)
@@ -21,6 +31,15 @@ check = api.check
 
 CPU, CHANNEL_0, CHANNEL_1 = NAMES = ("cpu_temperature", "light_channel_0_raw", "light_channel_1_raw")
 LIGHT = (CHANNEL_0, CHANNEL_1)
+ROOM, TRUSTWORTHY, AVAILABLE, MOVEMENT, TAP = AMBIENT = (
+    "room_temperature",
+    "room_temperature_trustworthy",
+    "accelerometer_available",
+    "movement",
+    "tap",
+)
+STATES = (ROOM, TRUSTWORTHY, AVAILABLE, MOVEMENT)
+NO_AMBIENT = {ROOM: None, TRUSTWORTHY: None, AVAILABLE: False, MOVEMENT: None}
 ZONE = "class/thermal/thermal_zone0"
 IIO = "bus/iio/devices/iio:device1"
 BENCH = {
@@ -94,17 +113,34 @@ class Watch:
         self.keys = {}
         self.now = {}
         self.seen = []
+        self.ambient = {}
+        self.events = []
         self.changed = asyncio.Event()
 
     async def attach(self, client):
         entities, _ = await client.list_entities_services()
-        self.entities = {e.object_id: e for e in entities if isinstance(e, SensorInfo)}
+        self.all = {e.object_id: e for e in entities}
+        self.entities = {name: e for name, e in self.all.items() if isinstance(e, SensorInfo)}
         self.keys = {e.key: name for name, e in self.entities.items()}
+        self.others = {e.key: name for name, e in self.all.items() if name in AMBIENT}
         self.now = {}
         self.seen = []
+        self.ambient = {}
+        self.events = []
         client.subscribe_states(self.state)
 
     def state(self, state):
+        other = self.others.get(state.key)
+        if other == TAP:
+            assert isinstance(state, Event)
+            self.events.append(state.event_type)
+            self.changed.set()
+            return
+        if other is not None:
+            assert isinstance(state, (SensorState, BinarySensorState))
+            self.ambient[other] = None if state.missing_state else state.state
+            self.changed.set()
+            return
         name = self.keys.get(state.key)
         if name not in NAMES:
             return
@@ -125,6 +161,18 @@ class Watch:
         check(True, f"{message} ({time.monotonic() - started:.1f} s)")
 
 
+    async def until_ambient(self, wanted, seconds, message):
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(seconds):
+                while self.ambient != wanted:
+                    self.changed.clear()
+                    await self.changed.wait()
+        except TimeoutError:
+            raise SystemExit(f"FAIL: {message}: {self.ambient}, not {wanted}") from None
+        check(True, f"{message} ({time.monotonic() - started:.1f} s)")
+
+
 def matches(now, wanted):
     return all(
         name in now and (now[name] is None if value is None else now[name] is not None and abs(now[name] - value) < 0.0005)
@@ -136,14 +184,35 @@ def light(value):
     return dict.fromkeys(LIGHT, value)
 
 
-def metadata(entities):
-    check(len(entities) == 4 and "uptime" in entities, "uptime and the three sensors, nothing else")
+def metadata(watch):
+    entities = watch.entities
+    check(len(entities) == 5 and {"uptime", ROOM} <= entities.keys(), "uptime, the room temperature and the three sensors, nothing else")
+    check(set(watch.all) == {"uptime", "voice_notice", *NAMES, *AMBIENT}, "with the voice notice, the three diagnostics and the tap event, these are all entities")
     cpu = entities[CPU]
     check((cpu.unit_of_measurement, cpu.device_class, cpu.accuracy_decimals) == ("°C", "temperature", 1), f"{cpu.name}: °C, temperature")
     for name in LIGHT:
         info = entities[name]
         check((info.unit_of_measurement, info.device_class, info.accuracy_decimals) == ("", "", 0), f"{info.name}: no unit and no device class")
     check(all(entities[name].state_class is SensorStateClass.MEASUREMENT for name in NAMES), "all three are measurements")
+    room = entities[ROOM]
+    check(room.name == "Room temperature", "the room temperature has its name")
+    check(
+        (room.unit_of_measurement, room.device_class, room.accuracy_decimals, room.state_class, room.entity_category)
+        == ("°C", "temperature", 1, SensorStateClass.MEASUREMENT, EntityCategory.NONE),
+        "the room temperature: °C, temperature, one decimal, a measurement, no category",
+    )
+    wanted = {
+        TRUSTWORTHY: ("Room temperature trustworthy", "", EntityCategory.DIAGNOSTIC),
+        AVAILABLE: ("Accelerometer available", "", EntityCategory.DIAGNOSTIC),
+        MOVEMENT: ("Movement", "moving", EntityCategory.NONE),
+    }
+    for name, (title, device_class, category) in wanted.items():
+        info = watch.all[name]
+        check(isinstance(info, BinarySensorInfo), f"{title}: a binary sensor")
+        check((info.name, info.device_class, info.entity_category) == (title, device_class, category), f"{title}: device class {device_class or 'none'}, category {category.name.lower()}")
+    tap = watch.all[TAP]
+    check(isinstance(tap, EventInfo), "Tap: an event")
+    check((tap.name, tap.device_class, tap.entity_category, tap.event_types) == ("Tap", "", EntityCategory.NONE, ["single", "double"]), "Tap: types single and double, no category")
 
 
 async def faults(sysfs, watch):
@@ -207,9 +276,11 @@ async def suite(binary, port, directory):
         await agent.wait_for("commands on stdin")
         await logic.start()
         await asyncio.wait_for(connected.wait(), 15)
-        metadata(watch.entities)
+        metadata(watch)
         keys = watch.keys
         await watch.until({CPU: 33.12, **light(0)}, SLACK, "the bench values arrive")
+        await watch.until_ambient(NO_AMBIENT, SLACK, "without a calibration and an accelerometer: room unknown, trustworthy unknown, available off, movement unknown")
+        check(not watch.events, "no tap event")
         await agent.command("mute off")
         await faults(sysfs, watch)
         await hung_reads(sysfs, watch, agent, sessions[-1])
@@ -222,6 +293,7 @@ async def suite(binary, port, directory):
         await asyncio.wait_for(connected.wait(), 60)
         check(watch.keys == keys, "the entities keep their keys after an agent restart")
         await watch.until({CPU: 32.984, **light(None)}, SLACK, "after the reconnect a missing sensor has no value")
+        await watch.until_ambient(NO_AMBIENT, SLACK, "after the reconnect the new entities have their states")
         check(not any(value is not None for name, value in watch.seen if name in LIGHT), "no value from before the restart is repeated")
         sysfs.move("gone", IIO)
         await watch.until({CPU: 32.984, **light(0)}, SAMPLE_SECONDS + SLACK, "and gets one when it appears")
@@ -231,6 +303,8 @@ async def suite(binary, port, directory):
         again = await voice.connect(port, key)
         await watch.attach(again)
         await watch.until({CPU: 32.984, **light(0)}, 2, "a new session gets the present values at once")
+        await watch.until_ambient(NO_AMBIENT, 2, "a new session gets the new entities' states at once")
+        check(not watch.events, "a new session gets no tap event")
         await again.disconnect()
     finally:
         await logic.stop()

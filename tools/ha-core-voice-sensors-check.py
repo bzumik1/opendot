@@ -382,5 +382,5 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     check(not any(pathlib.Path("/sys").iterdir()), "/sys of the host is not there")
     core.Agent.source = SOURCE
-    core.ENTITIES |= {f"0/sensor/{name}" for name in NAMES}
+    core.ENTITIES |= {f"0/sensor/{name}" for name in NAMES} | set(climate.AMBIENT_UNIQUE.values())
     core.run(arguments.agent, scenario)

@@ -43,6 +43,21 @@ CPU, CHANNEL_0, CHANNEL_1 = NAMES = ("CPU temperature", "Light channel 0 raw", "
 LIGHT = (CHANNEL_0, CHANNEL_1)
 ZONE, IIO = sensors.ZONE, sensors.IIO
 UNKNOWN, UNAVAILABLE = "unknown", "unavailable"
+ROOM, TRUSTWORTHY, AVAILABLE, MOVEMENT, TAP = AMBIENT = (
+    "Room temperature",
+    "Room temperature trustworthy",
+    "Accelerometer available",
+    "Movement",
+    "Tap",
+)
+AMBIENT_UNIQUE = {
+    ROOM: "0/sensor/Room temperature",
+    TRUSTWORTHY: "0/binary_sensor/Room temperature trustworthy",
+    AVAILABLE: "0/binary_sensor/Accelerometer available",
+    MOVEMENT: "0/binary_sensor/Movement",
+    TAP: "0/event/Tap",
+}
+AMBIENT_QUIET = {ROOM: UNKNOWN, TRUSTWORTHY: UNKNOWN, AVAILABLE: "off", MOVEMENT: UNKNOWN, TAP: UNKNOWN}
 SAMPLE = sensors.SAMPLE_SECONDS
 STALE = sensors.STALE_SECONDS
 SLACK = 15
@@ -116,7 +131,8 @@ class Agent(core.Agent):
 def registered(hass, entry):
     registry = entity_registry.async_get(hass)
     items = entity_registry.async_entries_for_config_entry(registry, entry.entry_id)
-    found = {item.unique_id.removeprefix(f"{core.MAC}/0/sensor/"): item for item in items}
+    prefixes = tuple(f"{core.MAC}/0/{platform}/" for platform in ("sensor", "binary_sensor", "event"))
+    found = {item.unique_id.removeprefix(next((p for p in prefixes if item.unique_id.startswith(p)), "")): item for item in items}
     check(len(found) == len(items), "no two entities of the device share a name")
     return found
 
@@ -196,8 +212,12 @@ async def without_sensors(hass, entry, label):
     await hass.async_block_till_done()
     check(registered(hass, entry).keys() == {"Uptime"}, f"{label}: the registry has Uptime only")
     check(
-        not [state.entity_id for state in hass.states.async_all("sensor") if "cpu_temp" in state.entity_id or "light_channel" in state.entity_id],
-        f"{label}: the state machine has no CPU temperature and no light channel",
+        not [
+            state.entity_id
+            for state in hass.states.async_all()
+            if any(part in state.entity_id for part in ("cpu_temp", "light_channel", "room_temp", "accelerometer", "movement", "_tap"))
+        ],
+        f"{label}: the state machine has no CPU temperature, light channel, room temperature, accelerometer, movement or tap",
     )
 
 
@@ -205,7 +225,7 @@ def check_registry(hass, entry):
     items = registered(hass, entry)
     for name, item in sorted(items.items()):
         say(f"  entity: {item.entity_id} = {hass.states.get(item.entity_id).state} ({item.unique_id})")
-    check(items.keys() == {"Uptime", *NAMES}, "the registry has Uptime and the three sensors, nothing else")
+    check(items.keys() == {"Uptime", *NAMES, *AMBIENT}, "the registry has Uptime, the three sensors, the room temperature, its three binary sensors and the tap event, nothing else")
     devices = device_registry.async_entries_for_config_entry(device_registry.async_get(hass), entry.entry_id)
     check(len(devices) == 1 and {item.device_id for item in items.values()} == {devices[0].id}, "all belong to one device")
     for name in NAMES:
@@ -222,7 +242,39 @@ def check_registry(hass, entry):
             (attributes.get("device_class"), attributes.get("unit_of_measurement"), attributes.get("state_class")) == (*wanted[:2], "measurement"),
             f"{name}: its state has the same device class and unit",
         )
+    check_ambient(hass, items)
     return items
+
+
+def check_ambient(hass, items):
+    wanted = {
+        ROOM: ("sensor", "temperature", "°C", None),
+        TRUSTWORTHY: ("binary_sensor", None, None, "diagnostic"),
+        AVAILABLE: ("binary_sensor", None, None, "diagnostic"),
+        MOVEMENT: ("binary_sensor", "moving", None, None),
+        TAP: ("event", None, None, None),
+    }
+    for name, (domain, device_class, unit, category) in wanted.items():
+        item = items[name]
+        check(item.unique_id == f"{core.MAC}/{AMBIENT_UNIQUE[name]}", f"{name}: unique id {item.unique_id.removeprefix(core.MAC)}")
+        check(item.disabled_by is None and item.hidden_by is None, f"{name}: enabled and visible")
+        found = (item.domain, item.original_device_class, item.unit_of_measurement, item.entity_category)
+        check(found == (domain, device_class, unit, category), f"{name}: platform, device class, unit and category are {found}")
+        attributes = hass.states.get(item.entity_id).attributes
+        check(
+            (attributes.get("device_class"), attributes.get("unit_of_measurement")) == (device_class, unit),
+            f"{name}: its state has the same device class and unit",
+        )
+    room = items[ROOM]
+    check(room.capabilities == {"state_class": "measurement"}, f"{ROOM}: a measurement")
+    check(room.options["sensor"]["suggested_display_precision"] == 1, f"{ROOM}: one decimal")
+    check(items[TAP].capabilities == {"event_types": ["single", "double"]}, f"{TAP}: types single and double")
+    check(hass.states.get(items[TAP].entity_id).attributes["event_types"] == ["single", "double"], f"{TAP}: its state lists the same types")
+    check(not any(items[name].capabilities for name in (TRUSTWORTHY, AVAILABLE, MOVEMENT)), "the binary sensors have no capabilities")
+
+
+def ambient_now(hass, items):
+    return {name: hass.states.get(items[name].entity_id).state for name in AMBIENT}
 
 
 async def replayed(sysfs, watch, second):
@@ -331,7 +383,7 @@ async def first_part(hass, directory, agents, key, wrong_key, first, second):
     await agent.kill()
     agent = agents.start(sysfs.root)
     await core.until(
-        lambda: len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)) == 4,
+        lambda: len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)) == 9,
         "option on: the sensors appear after a reconnect",
         RECONNECT,
     )
@@ -340,9 +392,10 @@ async def first_part(hass, directory, agents, key, wrong_key, first, second):
     known = identity(items)
     watch = Watch(hass, items)
     await watch.until(values(33.12, 0, 0), SAMPLE + SLACK, "first snapshot")
+    await core.until(lambda: ambient_now(hass, items) == AMBIENT_QUIET, "without a calibration and an accelerometer: room unknown, trustworthy unknown, available off, movement unknown, no tap", SLACK)
 
     def unchanged(label):
-        check(identity(registered(hass, entry)) == known, f"{label}: the same four registry entries")
+        check(identity(registered(hass, entry)) == known, f"{label}: the same nine registry entries")
 
     await replayed(sysfs, watch, second)
     await invalid(sysfs, watch)
@@ -360,7 +413,7 @@ async def first_part(hass, directory, agents, key, wrong_key, first, second):
 async def second_part(hass, directory, agents, known):
     sysfs = Replay(directory / "sysfs")
     [entry] = hass.config_entries.async_entries("esphome")
-    check(identity(registered(hass, entry)) == known, "Home Assistant restarted: the same four registry entries")
+    check(identity(registered(hass, entry)) == known, "Home Assistant restarted: the same nine registry entries")
     watch = Watch(hass, registered(hass, entry))
     await watch.until(GONE, SLACK, "Home Assistant restarted without the agent: unavailable")
     sysfs.put(f"{ZONE}/temp", "46500")
@@ -368,7 +421,7 @@ async def second_part(hass, directory, agents, known):
     agent = agents.start(sysfs.root)
     await watch.until(values(46.5, 5, 3), RECONNECT, "Home Assistant restarted, the agent is there")
     watch.only(0, allowed(values(46.5, 5, 3), NOTHING, GONE), "Home Assistant restarted")
-    check(identity(check_registry(hass, entry)) == known, "Home Assistant restarted and connected: the same four registry entries")
+    check(identity(check_registry(hass, entry)) == known, "Home Assistant restarted and connected: the same nine registry entries")
 
     path = f"{ZONE}/opendot_temperatures"
     sysfs.put(path, "31400 40200 38900 50200 37800 48100")

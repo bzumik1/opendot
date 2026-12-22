@@ -361,7 +361,7 @@ async def defaults(bench, default_binary):
         check(await surface(bench, binary, []) == ({"uptime"}, False, 0), f"{name} with the options of the service: the uptime sensor and nothing else")
     lone = {
         "--voice synthetic": ({"uptime", "voice_notice"}, True, 0),
-        f"--sensors {bench.sysfs.root}": ({"uptime", *sensors.NAMES}, False, 0),
+        f"--sensors {bench.sysfs.root}": ({"uptime", *sensors.NAMES, *sensors.AMBIENT}, False, 0),
         "--output simulated": ({"uptime", panels.OBJECT_ID}, False, 0),
         f"--output simulated --announce-source {bench.media.approved}": ({"uptime", panels.OBJECT_ID, "output_problem"}, False, 0),
     }
