@@ -328,6 +328,8 @@ The agent is the server; Home Assistant reconnects. On the agent's side:
 7. A real Core restart in the same process (`hass.async_stop`, then a second boot on the same configuration folder): the entry persists, the agent reconnects with no action, and a wake run and an Action run work. The same with the restart during an active run.
 8. `SIGTERM` ends the agent with exit code 0 within 4 s, and neither key is in its log.
 
+The simulator runs in real time and the input closes with `input: closed, clock` when a switch reading is 100 ms old. On a busy host that cuts a run and fails the check. It happened twice on 21 and 22 December 2026, both times at the first wake run after a mute, while other builds ran on the host. Three later scenarios run side by side during a build did not repeat it. A stall of the host is the likely cause, not a proven one.
+
 The agent restarts its microphone with a backoff that doubles while a session lasts less than 60 s, so many failures in a row make the next reopen wait longer. The check starts a fresh agent before the step that depends on a quick reopen, and the soak injects a failure at most once in 70 s.
 
 Not covered: audio captured between a Mute press and the cut (the check compares the STT's bytes with the frames the agent counted; `tools/ha-core-input-check.py` looks for sound recorded after the press), a wake word spoken while the input is refused (the simulator plays it only into an open input), mDNS discovery (a container with only `lo` has no second address; the address is given by hand, `tools/ha-core-service-check.sh` covers discovery), a speaker, and where in the audio a wake run starts (the log has no `input: started at frame` for wake runs, so `Content.locate` cannot be used).
