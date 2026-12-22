@@ -1,0 +1,300 @@
+# Web flasher and local companion
+
+A guided host side for the USB installation of OpenDot on an Echo Dot 5th generation (`cannoli`). It drives `opendot-flash`, the tool that runs in the RAM flasher on the Echo, and adds what that tool leaves to the operator: the file transfer, the backup, the order of the session and the proof between the steps.
+
+**Status: nothing here has run on a physical Echo.** All results come from a simulator that runs the device script and either a stand-in or the real `opendot-flash.sh` under BusyBox. A session on a unit writes `uboot_a` and `uboot_b`, so it needs the `risk-reviewer` pass and Jakub's written approval that `CLAUDE.md` asks for.
+
+There are two ways to use it, with one page and one plan:
+
+| | Program | Who talks to the Echo |
+|---|---|---|
+| Direct mode | `web-flasher/`, a static page | Chrome or Edge, through WebUSB, Web Serial and Web Bluetooth |
+| Companion | `tools/opendot-flasher/`, one Rust program | the program; any browser shows the same page from `http://127.0.0.1` |
+
+## Before you start
+
+You need all of this. The tool cannot do any of it for you.
+
+- An Echo Dot 5th generation, opened, with its service USB pads wired to a USB data cable. This is a one-time hardware job.
+- A unit that is **already unlocked** and can start the OpenDot U-Boot from RAM with your own method. That U-Boot shows up as fastboot `18d1:4ee0` ([mainline U-Boot](mainline-uboot.md)).
+- A working OpenDot baseline in slot A with SSH, and OpenDot U-Boot in both copies. A unit with stock software gets "not supported" and no write.
+- The flasher image of the USB flasher kit, the U-Boot file, a release folder with `SHA256SUMS`, and the signed list `approved`.
+- A computer on mains power with sleep switched off, and about 2 GB of free space; better also a second disk for a copy of the backup.
+
+### No bypass
+
+The tool contains no BootROM exploit, no secure boot bypass, no vendor download agent and no SLA code, and it does not point to any. It uses open interfaces only: fastboot of our own U-Boot, a serial console of our own flasher, and Bluetooth LE. If your Echo is not unlocked yet, stop: this tool does not help you.
+
+## Quick start
+
+### Companion (recommended, every browser)
+
+```sh
+tools/opendot-flasher/install.sh
+```
+
+The script builds the page and the program from this checkout with your own `cargo` and `npm`, starts the program and opens the page. The build downloads the libraries and build tools that `Cargo.lock` and `package-lock.json` name, with their checksums, but runs no install script of an npm package. When the sources have changed, the next start builds again; `--rebuild` does it at once. The script never uses `sudo`. On Linux, `install.sh --udev` prints the udev rule that lets your account use the Echo, and the commands to install it.
+
+For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
+
+### Direct mode (Chrome or Edge on a computer)
+
+```sh
+cd web-flasher
+npm ci
+npm run build
+```
+
+Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A hosted copy needs an origin of its own: any other page on the same origin could reach the granted USB and serial devices.
+
+### Terminal only
+
+```sh
+tools/opendot-flasher/install.sh --cli --session DIR --copy-to OTHER_DISK_DIR \
+  --flasher FILE --package DIR --approved FILE --uboot FILE --keys DIR
+```
+
+`status --session DIR` shows where a session stands, `verify-backup --session DIR` hashes the backup again, and `record` writes a slot record file. `--help` lists every option.
+
+Some answers have to be typed in full, so that Enter alone never does something you did not mean:
+
+| Word | When it is asked | What it does |
+|---|---|---|
+| `RUNNING` | before the RAM start | the flasher already runs; connect to it and do not start it again |
+| `RESTARTED` | after a lost cable | only if the Echo has lost its power or has restarted |
+| `OFF` | a running write lost its connection | only if the Echo is switched off |
+| `ONE COPY` | copy of the backup | go on without a second copy |
+| `NO CONTROLLER` | keys | make every key here |
+| `GO BACK` | way back | bring the old software back |
+
+While `serve` runs, Enter in its terminal shows a new link with a fresh code, for example for another browser.
+
+### The session
+
+1. **Hardware and safety.** Checklist, browser check, and a first report from the running Echo.
+2. **Connect.** Read-only fastboot checks, then the flasher image starts from RAM.
+3. **Backup.** The whole NAND with OOB. It cannot be skipped.
+4. **Release.** Every file is checked against `SHA256SUMS` and the signed list.
+5. **Keys.** Keys for this Echo are made on your computer.
+6. **Install.** Slot B, proof, slot A, proof, first U-Boot copy, proof, second U-Boot copy.
+7. **Go back.** One button starts it, at any time after the flash was first opened. Before that nothing was written, so there is nothing to bring back.
+8. **Wi-Fi and Home Assistant.**
+
+You can stop at any point where no write runs. The state is in the session folder; open the same folder to go on.
+
+If the flasher already runs, for example after a pulled cable or a lost tab, choose "Connect to the running flasher" in step 2. Fastboot is not needed then.
+
+### Sessions in the downloads folder
+
+A browser without folder access can only offer downloads, and it does not tell the page whether a file reached the disk. The tool therefore asks for every file again, hashes it and counts it only then. Files are offered at most four per second, because Chrome silently drops a faster burst; "Download these files again" repeats the ones that are missing. To open such a session again after the flash was opened, choose all its files together: the session file, the whole backup, the old volumes, the records, the saved settings and the new U-Boot. The keys are among the downloads as plain files; move them to a private place and keep them out of a folder that is copied to a cloud service.
+
+The journal is kept in the storage of this browser (IndexedDB) after every change. It holds hashes and the position in the plan, no keys. It is also a file: before the first command that can write to the Echo, and again before `provision`, the current `opendot--session-NNNN.json` must be on the disk and chosen again. To go on later, choose all `opendot--…` files under "Files of an earlier session". The highest number wins, and a newer journal in the browser wins over an older file. If the browser has lost its data, the file alone leads back to the way back.
+
+## What works where
+
+| | Chrome, Edge (computer) | Safari, Firefox | Companion on Linux | Companion on macOS | Companion on Windows |
+|---|---|---|---|---|---|
+| Fastboot over USB | yes; Windows needs the WinUSB driver, Linux the udev rule | no | yes, with the udev rule | built for it, not run | not supported |
+| Serial console | yes | no | yes | built for it, not run | not supported |
+| Backup to a folder | yes | no | yes, with `fsync` | yes | not supported |
+| Backup by downloads | yes, each file must be chosen again and is hashed | no | not needed | not needed | not supported |
+| Wi-Fi over Bluetooth | yes; on Linux it depends on the Chrome build | no | yes, tested with a simulated radio only | built for it, not run | not supported |
+| Goes on when the tab closes | the write on the Echo does, the session waits | – | yes | yes | – |
+
+Phones are not supported in either mode. "Built for it, not run" means that no macOS machine was available for a test.
+
+The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step is optional and says so.
+
+## The plan
+
+[`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json) is the only place that holds the order. The TypeScript engine (direct mode) and the Rust engine (companion) both read it. A session is one position in that list; only the step at that position can run, and neither engine has a way to skip one. Every request names the position it was made for, so a late click or a second tab cannot run the next step.
+
+| Steps | What happens | What must hold to go on |
+|---|---|---|
+| `preflight`, `baseline` | Checklist; report of the running Echo | Slot A, no trial, a known record sequence *N* |
+| `backup`, `extract`, `copy` | Backup, files for the way back, second copy | All parts hashed; every file that a rollback needs exists |
+| `package`, `keys` | Release and keys | Signed list, hashes, anti-rollback version 2 |
+| `attach-1`, `presave`, `provision` | First command that can write; settings saved; keys written | All 17 volumes equal to the backup |
+| `system-b`, `boot-b`, `record-first` | Slot B; record *N*+1: A active, B allowed | `VERIFIED` for each |
+| `cold-a`, `trial-b`, `back-a` | Cold start in A, trial of B, automatic return | Three reports |
+| `record-b-only`, `cold-b` | Record *N*+2: only B | Report from B |
+| `system-a`, `boot-a`, `record-both` | Slot A; record *N*+3: B active, both allowed | `VERIFIED` for each |
+| `cold-both`, `trial-a`, `back-b`, `dryrun` | Both slots start; the new U-Boot decides right from RAM | Reports and `opendot-ab` |
+| `uboot-a` | First U-Boot copy, alone | Both slots verified again just before; `VERIFIED` |
+| `fit-1` … `fit-3` | Three cold starts and one trial of A | `/chosen/opendot,fit-sha256` equal to the FIT that was written |
+| `uboot-b`, `final` | Second U-Boot copy; last cold start | `VERIFIED`; report |
+
+The shorter order "slot B, cold start, slot A, cold start, `uboot_a`, `fit-sha256`, `uboot_b`" is kept. The extra records, trials and cold starts are those of [the update plan](non-usb-update-plan.md) and stand inside the checkpoints.
+
+Steps that need nothing from you follow each other after one click. They always stop before a `uboot_*` write.
+
+### Reports
+
+A checkpoint is passed with evidence, not with a click. The page shows one read-only command for the SSH session of the running Echo. It prints one line `OPENDOT-REPORT 1 …` with the slot, trial, record sequence, boot reason, FIT hash, boot id, uptime and a hash of the MAC address with a nonce of the session, plus a check sum. The engine compares every field with what the plan expects. A boot id counts only once, so an old report cannot pass a new checkpoint. The MAC address itself is not in the line, but treat the report as private anyway.
+
+What a report cannot prove:
+
+- **That the power was off.** It proves a new boot of the expected slot, not that you pulled the plug instead of restarting. The page asks for ten seconds without power, and that part is your word.
+- **That the new U-Boot build starts from NAND.** The `dryrun` step starts a U-Boot from RAM and reads its slot decision. It shows that the decision is right for the present record; it does not show that the RAM copy is the same build as the container that is written next. The proof for the written copy is `fit-1` to `fit-3`, and until they pass `uboot_b` keeps the old build.
+
+### What can never be written
+
+The engines can write `uboot_a`, `uboot_b`, `boot_a`, `boot_b`, `system_a`, `system_b` and `cache`, each only at its step. `userdata` changes only through `opendot-flash provision` and `rollback userdata`. No command names `tee*`, `idme_nand`, `persist`, `misc`, `mcupm_*`, `scp_*` or `brhgptlk_*`, and `opendot-flash` refuses them too.
+
+### U-Boot files and the anti-rollback version
+
+A U-Boot container is accepted only if its FIT carries `anti-rollback-version` and every such property is exactly 2. Missing, lower, higher or of the wrong length: refused. A higher number would burn an eFuse, which has no way back. The check runs when the release is chosen and once more directly before each `uboot_a` and `uboot_b` write, on the same bytes that are sent.
+
+## Backup and way back
+
+The flasher reads `mtd0` to `mtd7` with `nanddump --bb=padbad --oob` in pieces of 4 MiB, about 565 MB in total. The Echo hashes each piece in its RAM, the computer hashes what it received and what it wrote, and only then the piece is deleted on the Echo. A piece with a wrong hash is read again. When the flasher was restarted, or another Echo was connected, the Echo hashes every piece once more, and only the pieces that differ are transferred. The manifest lists every piece with size and SHA-256, and the offsets that `nanddump` could not correct. In the UBI partition such an erase block is not used for the way back. In the boot partitions `mtd0` to `mtd6` it is only recorded, because no step writes there.
+
+One session belongs to one unit. A backup that is started again with another Echo in the same session is refused before the earlier files are replaced.
+
+The gate is not a flag. Before the first device command that can write, and at every new start of the program, the whole backup is hashed again. A changed or missing byte locks every write.
+
+Next, the tool takes the UBI volumes out of the raw dump on the computer and builds all files of a rollback: both U-Boots, both boot images, both systems, the saved `cache` and two records. If `opendot-flash rollback` would refuse one of them, nothing is ever written. After the first attach, all 17 volumes on the Echo must equal those files, before anything is mounted. This also proves that the backup belongs to this unit. After every new connection the identity volume is read again before the first command that writes, also in a rollback, so a swapped cable cannot send files to another Echo.
+
+You are asked for a second copy on another disk. To go on without one, type `ONE COPY`. The second folder also receives the session file, the new U-Boot and the saved settings as they come, so that it can be opened as a session of its own and go back if the first disk fails. A browser forgets the second folder when the page is reloaded, and the companion knows only the folder given with `--copy-to`. Until the keys are written the installation therefore stops with `E_COPY` when the second folder is missing or cannot be written: choose it again, or type `ONE COPY`. The tool first checks that the folder belongs to this session and holds the same backup, and writes nothing into any other folder. Later steps and the way back go on without it.
+
+### Your settings
+
+The directory `opendot/` is saved from a read-only mount before `provision`, once per session. That first copy never changes: if `provision` is repeated after a cut, the later copies get other names, and a rollback uses the first one. `techo5-linux/` is hashed before and after by `opendot-flash provision` and must not change.
+
+### Going back
+
+The order is that of `opendot-flash rollback`: `rollback begin`, `uboot_a`, `uboot_b`, then the spare slot, its record, the other slot, the saved `cache` and at last `userdata`. Each step is read back. The Echo itself says which step is next and the page follows; after a restart the sequence begins again from the first step. To start it, type `GO BACK`. After the last step the page asks for a report of the old software. If the Echo does not start, type `GO BACK` again there: the whole sequence is written once more.
+
+If a U-Boot copy is torn, the page says **keep the power on** and offers only the step that repairs it:
+
+- `uboot_b` torn, `uboot_a` whole: `uboot_b` is written with the file that `uboot_a` holds, then the session goes on.
+- Both torn: the old file goes to `uboot_a` first, then to `uboot_b`. Cutting the power in this state can leave the Echo without a U-Boot that starts.
+
+## Keys
+
+| Way | What is made here | Updates over Wi-Fi |
+|---|---|---|
+| Import (recommended) | `api.key`, `ota/device.seed`; the four public files come from the `enrol` command of the Home Assistant controller | yes |
+| Without updates | `api.key` only | no; a later change needs USB again |
+| Make every key | all pairs; type `NO CONTROLLER` | not with today's controller, which always makes its own keys |
+
+Random bytes come from `crypto.getRandomValues` or from the operating system. In the companion, key files have mode `0600` in directories of mode `0700`. No key is in a log, an error text, the journal or a report, and no key leaves your computer except to the Echo over USB. The session folder must not be inside a git work tree.
+
+The Noise key for Home Assistant is shown once you ask for it on the last page, with a copy button. In every mode the release needs a signed list `approved` that names exactly the bytes to be written.
+
+## Serial protocol `od1`
+
+The flasher offers a root shell on `/dev/ttyGS0` (`0525:a4a7`). A line longer than 1024 characters is cut there, a pulled cable sends a hang-up to the foreground job, and no file transfer exists. `od1` solves these three things with a small script for the BusyBox shell, [`od1.sh`](../web-flasher/shared/od1.sh), which the host puts into the RAM of the flasher at each connection.
+
+### Framing
+
+Every host line has at most **512 bytes** including the line feed. Both engines check this before a byte is sent and refuse a longer line.
+
+```
+host    od1 NONCE SUM COMMAND ARGUMENTS
+device  OD1 NONCE TYPE FIELDS
+```
+
+`NONCE` is new for each request, so an answer to an older request is ignored. `SUM` is the first 8 hex digits of the SHA-256 of the command with its arguments; a damaged line is refused with `E_LINE` and changes nothing. The last answer line is `OK …` or `ERR CODE …`. Everything else on the line, such as kernel messages, is ignored.
+
+Start: the host sends Ctrl-C and resets the terminal, writes the script in short `printf` lines, compares its SHA-256 and only then uses it.
+
+| Command | Answer | Purpose |
+|---|---|---|
+| `hello` | `OK boot= mem= flash= attached= rolling= job=` | Boot id, free memory, hash of `opendot-flash`, state |
+| `mtd` | `MTD …` lines, `OK` | Partition table from sysfs |
+| `nand MTD OFFSET LENGTH` | `ECC OFFSET` lines, `OK SIZE SHA256` | Read one piece into RAM |
+| `get FILE OFFSET LENGTH` | `DATA SIZE SHA256`, base64 lines, `OK` | Device to host, up to 1 MiB |
+| `put FILE OFFSET LENGTH SHA256` | `READY`, then `OK SIZE` | Host to device, 256 KiB |
+| `stat FILE [LENGTH]` | `OK SIZE SHA256` | Size, and hash of the first bytes |
+| `rm FILE` | `OK` | Delete a RAM file |
+| `flash ARGUMENTS` | `OK` | Start `opendot-flash` as a job |
+| `poll` | `LOG LINE`, `OK STATE EXIT SIZE` | State of the job |
+| `log`, `reap` | `OK …` | Full log as a file; clear the job |
+| `presave`, `helper` | `OK SIZE SHA256 …` | Save `opendot/`; copy `reboot_arg` |
+| `reboot` | `OK` | Restart, only when detached |
+
+### Upload
+
+After `READY` the terminal does not echo. The host sends base64 lines that start with `:` and ends with a line `.`. The Echo decodes into a part file, checks length and SHA-256, and only then appends it. `OFFSET` must equal the present size of the file, so nothing can be written twice or left out. After the last piece the whole file is hashed on the Echo and compared.
+
+A wrong hash or a silent line repeats the piece, up to 5 times. After a lost cable the host connects again, asks `stat` for the size and the hash of what is there, and goes on behind it if the hash fits; otherwise it starts the file again. Files are deleted on the Echo when their step ends.
+
+### Jobs
+
+`opendot-flash` runs in its own session through `setsid`, with a log and an exit code in files. A lost cable or a closed tab does not stop a write that has begun. After reconnecting, the host finds the job, waits for its end and judges the result. Only one job can exist. A write counts only with exit code 0 **and** the line `VERIFIED VOLUME BYTES bytes SHA256, upd_marker 0, corrupted 0` with exactly the expected values.
+
+After a power cut the flasher is gone. The host first checks which content the volume of the present step has, and repeats the write if it is not the new one.
+
+### Codes
+
+| From | Codes |
+|---|---|
+| Transfer and device | `E_LINE` damaged line, `E_ARGS`, `E_OFFSET` wrong position, `E_SIZE`, `E_HASH`, `E_SPACE` not enough RAM, `E_NOFILE`, `E_READ`, `E_TOOL` tool missing, `E_BUSY`, `E_NOJOB`, `E_TIMEOUT`, `E_LINK` link lost, `E_SHELL` no shell |
+| Session | `E_STATE` not this step, `E_AGAIN` try the step again, `E_CONFIRM` confirmation missing, `E_SESSION`, `E_FILE`, `E_DISK`, `E_COPY` the second folder is missing or not of this session |
+| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE` |
+| Flashing | `E_FLASH` `opendot-flash` failed, `E_UBOOT` a U-Boot copy is not whole: keep the power on, `E_POWER` |
+| Other links | `E_USB`, `E_SERIAL`, `E_FASTBOOT`, `E_WIFI`, `E_COMPANION`, `E_CODE` |
+
+## Fastboot
+
+Before `fastboot boot` the tool reads `product`, `opendot-build`, `opendot-el` and `max-download-size` and stops unless they are those of our U-Boot on `cannoli`. The flasher image is started only if its SHA-256 is in `plan.json`; there is no override. The tool sends no `flash`, `erase` or `oem` command, with one exception: `oem board:ab-dryrun`, which only computes the slot decision and prints it.
+
+## Security of the companion
+
+- **Address.** It listens on `127.0.0.1` only, on a free port or the one given with `--port`. There is no option for another address.
+- **Token.** The page opens with a code of 256 random bits in the URL fragment, which browsers do not send. The page removes it from the address bar and exchanges it once, within 60 seconds, for a session token of 256 bits that stays in the memory of the page. A used or wrong code locks the exchange until you press Enter in the terminal for a new one. The code reaches the browser through `open.html`, a file with mode `0600` in a directory with mode `0700`, not through a command line that other users could read. The file is deleted after 60 seconds, or earlier when the companion ends.
+- **Where the token goes.** In the `Authorization` header or in the first WebSocket message, compared in constant time. A request with a query string is refused. There are no cookies, and the token is never logged.
+- **DNS rebinding.** Every request, also for static files, must carry exactly `Host: 127.0.0.1:PORT`.
+- **Other web sites.** `Origin` must be exactly the own address when it is present, and it must be present on every `POST` and WebSocket. A foreign `Sec-Fetch-Site` is refused, except for opening the page itself, which the launcher does from a local file. No CORS header is ever sent.
+- **Page.** `Content-Security-Policy` with `default-src 'self'` and `connect-src 'self' ws://127.0.0.1:PORT`, no frames, no inline code, trusted types; `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store`.
+- **One page at a time.** A second page with the token takes over; the first one says so.
+
+A program that runs as you on the same computer is outside of this protection: it could use the USB device without us.
+
+**No telemetry.** Neither mode sends anything to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
+
+The Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
+
+## Tests
+
+```sh
+cd web-flasher
+npm ci
+npx tsc --noEmit
+npx vitest run --project unit
+npx vitest run --project device
+npx playwright test
+npm run build
+
+cd ../tools/opendot-flasher
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+cargo build --locked --example simulated_echo
+cd ../../web-flasher
+npx playwright install chromium firefox webkit
+npx playwright test -c playwright.companion.config.ts
+```
+
+The last command drives the companion's own page in three browsers. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each.
+
+Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the second opens it with the Rust engine:
+
+```sh
+cd web-flasher
+OPENDOT_EXPORT=DIR npx vitest run --project device test/device/install.test.ts
+cd ../tools/opendot-flasher
+OPENDOT_TS_SESSION=DIR/session OPENDOT_TS_PLAN=DIR/plan.json cargo test --locked --test core_interop -- --ignored
+```
+
+`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and `unshare -rm` must work for the browser tests. Run only one of the simulator suites at a time in one checkout.
+
+With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher kit, the same suites use its real `opendot-flash.sh` and compare the slot records with `make_record.py`. Without it those comparisons are skipped, and golden bytes from `bootctl/src/record.rs` are used alone.
+
+## Tie to the flasher kit
+
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `786b1a4`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+
+The kit is being changed after `786b1a4`: `attach` takes the SHA-256 of the unit's `idme_nand` volume, a new command `baseline` hands over the saved settings, and `detach` has more conditions. This tool does not send those forms yet. When that kit is final, `shared/plan.json`, both engines and `testkit/device.py` must be changed together. The identity of the unit and the saved settings are already in the session, so no new step is needed.
