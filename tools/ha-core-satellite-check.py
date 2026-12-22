@@ -506,7 +506,7 @@ async def soak(home, binary, key_file, key, wrong_key):
                 samples.append((now - started, *sample(agent)))
                 elapsed, rss, fds, threads = samples[-1]
                 original(
-                    f"soak minute {len(samples) - 1}: rss {rss} kB, fds {fds}, threads {threads}, runs {dict(counts)}, "
+                    f"soak minute {elapsed / 60:.1f}: rss {rss} kB, fds {fds}, threads {threads}, runs {dict(counts)}, "
                     f"missed {unit.missed}, leaked {leaks}, failures {len(failures)}"
                 )
                 next_sample = now + SAMPLE_SECONDS
