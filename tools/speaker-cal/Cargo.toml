@@ -1,0 +1,20 @@
+[package]
+name = "speaker-cal"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+opendot-speaker-dsp = { path = "../../speaker-dsp" }
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = 3
