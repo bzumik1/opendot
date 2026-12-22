@@ -7,7 +7,9 @@ pub mod input;
 #[cfg(target_os = "linux")]
 pub mod kernel;
 pub mod light;
+pub mod load;
 pub mod ring;
+pub mod room;
 pub mod scene;
 pub mod simulate;
 #[cfg(all(target_os = "linux", feature = "ring-write"))]
