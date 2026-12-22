@@ -1,1 +1,8 @@
 empty 
+switch-after-a-dropped-packet 000021000000004928
+clock-backwards 0097fb0017566bfb00000000
+short-answer 000000c8
+torn-record 0000a600008567fd29
+switch-before-its-report b6000300a4bfbf069f0000a356
+switch-value-out-of-range 0000a20000cc2500ee1fd1d6
+switch-in-the-batch-of-a-drop 530033000218d365

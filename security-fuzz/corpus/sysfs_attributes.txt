@@ -1,1 +1,7 @@
 empty 
+one-sensor-too-hot 0000a3e3004c007035
+one-of-six-too-hot 0001008b00a3000000630d53
+longest-exposure 0000000104030800
+exposure-over-the-range 0000000104030900
+exposure-under-the-range 0000000104030a00
+exposure-between-steps 0000000104030700

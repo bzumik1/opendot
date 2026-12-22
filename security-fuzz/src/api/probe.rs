@@ -153,6 +153,8 @@ pub fn deaf(data: &[u8]) {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+const NAPS: usize = 500;
+
 pub fn slow(data: &[u8]) {
     let mut source = Source::new(data);
     let mut config = config(source.byte() | 1);
@@ -188,8 +190,12 @@ pub fn slow(data: &[u8]) {
         let mut heard = Vec::new();
         let mut chunk = vec![0; step];
         let mut answered = 0;
+        let mut naps = 0;
         while answered < pings {
-            thread::sleep(pause);
+            if naps < NAPS {
+                thread::sleep(pause);
+                naps += 1;
+            }
             let read = match (&client).read(&mut chunk) {
                 Ok(0) if !plain => return,
                 Ok(0) => panic!("closed after {answered} of {pings} answers"),

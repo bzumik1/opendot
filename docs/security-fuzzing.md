@@ -57,7 +57,7 @@ Put the input into `corpus/TARGET.txt` as `<name> <hex>` with a name that says w
 
 The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 71 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
 
-The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and the `api_*` targets use loopback sockets with short timeouts. When the ports to one loopback address run out, the probe moves to the next address.
+The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and the `api_*` targets use loopback sockets with short timeouts. When the ports to one loopback address run out, the probe moves to the next address, so all of `127.0.0.0/8` has to be local, as it is on Linux.
 
 ### Add a target
 

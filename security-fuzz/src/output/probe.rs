@@ -24,7 +24,7 @@ fn obeyed(request: &Request, before: Level) -> Level {
     let percent = match request.volume {
         Some(volume) => {
             assert!((0.0..=1.0).contains(&volume), "a volume out of range");
-            (f64::from(volume) * 100.0).round() as i32
+            (volume * 100.0).round() as i32
         }
         None => i32::from(before.percent),
     };

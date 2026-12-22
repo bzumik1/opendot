@@ -15,11 +15,16 @@ pub use target::probe::identity;
 use volumes::scrub;
 
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
+const RETRY: Duration = Duration::from_secs(3600);
+const LATEST: u64 = u32::MAX as u64;
 
+type Boot = Option<([u8; 16], Duration)>;
+
+#[derive(Clone, Default)]
 struct Entry {
     success: Option<Duration>,
     attempt: Option<Duration>,
-    boot: Option<([u8; 16], Duration)>,
+    boot: Boot,
     elapsed: Duration,
 }
 
@@ -48,6 +53,64 @@ impl Entry {
         out.extend(crc32(&out).to_le_bytes());
         out
     }
+
+    fn last(&self) -> Option<Duration> {
+        self.attempt.or(self.success)
+    }
+
+    fn wait(&self) -> Duration {
+        match self.attempt {
+            Some(_) => RETRY,
+            None => WEEK,
+        }
+    }
+
+    fn usable(&self) -> bool {
+        let Some(last) = self.last() else {
+            return false;
+        };
+        let seen = last.checked_add(self.elapsed);
+        let anchored = self.boot.is_some() && !self.elapsed.is_zero();
+        self.success.is_none_or(|success| success <= last)
+            && (!anchored
+                || self.elapsed < self.wait() && seen.is_some_and(|seen| seen.as_secs() <= LATEST))
+    }
+
+    fn time(&self, now: Duration, boot: Boot) -> Option<Duration> {
+        let Some((saved, start)) = self.boot else {
+            return Some(now);
+        };
+        let (id, uptime) = boot?;
+        let seen = self.last()?.checked_add(self.elapsed)?;
+        if now < seen {
+            return None;
+        }
+        if id != saved {
+            return Some(now);
+        }
+        let time = seen.checked_add(uptime.checked_sub(start)?)?;
+        (time.as_secs() <= LATEST).then_some(time)
+    }
+
+    fn next(&self, now: Duration, boot: Boot, fails: bool) -> Option<(bool, Entry)> {
+        let time = self.time(now, boot)?;
+        let mut next = self.clone();
+        if let Some(last) = self.last() {
+            let passed = time.checked_sub(last)?;
+            if passed < self.wait() {
+                if boot.map(|(id, _)| id) != self.boot.map(|(id, _)| id) {
+                    (next.boot, next.elapsed) = (boot, passed);
+                }
+                return Some((false, next));
+            }
+        }
+        (next.boot, next.elapsed) = (boot, Duration::ZERO);
+        match fails {
+            true => next.attempt = Some(time),
+            false => (next.success, next.attempt) = (Some(time), None),
+        }
+        Some((true, next))
+    }
 }
 
 fn instant(source: &mut Source) -> Duration {
@@ -69,16 +132,19 @@ fn span(source: &mut Source) -> Duration {
 
 pub fn schedule(data: &[u8]) {
     let mut source = Source::new(data);
-    let boot = source
-        .bool()
-        .then(|| ([source.byte() % 2; 16], span(&mut source)));
+    let [boot, saved] = [(); 2].map(|()| {
+        source
+            .bool()
+            .then(|| ([source.byte() % 2; 16], span(&mut source)))
+    });
     let entry = Entry {
         success: source.bool().then(|| instant(&mut source)),
         attempt: source.bool().then(|| instant(&mut source)),
-        boot: boot.map(|(id, _)| (id, span(&mut source))),
+        boot: saved,
         elapsed: span(&mut source),
     };
     let mut state = entry.encode();
+    let clean = state.clone();
     let intact = match source.below(4) {
         0 => {
             let length = state.len();
@@ -107,7 +173,18 @@ pub fn schedule(data: &[u8]) {
         fs::write(&path, &state).unwrap();
     }
     let existed = path.exists();
-    let now = instant(&mut source);
+    let now = match (source.below(4), entry.last()) {
+        (0, _) | (_, None) => instant(&mut source),
+        (_, Some(last)) => {
+            let near = [Duration::ZERO, RETRY, WEEK, entry.elapsed];
+            let later = last.saturating_add(source.pick(&near));
+            match source.below(4) {
+                0 => later.saturating_sub(Duration::from_nanos(1)),
+                1 => later.saturating_add(span(&mut source)),
+                _ => later,
+            }
+        }
+    };
     let scans = Cell::new(0);
     let fails = source.bool();
     let poll = |now, boot, fails: bool| {
@@ -129,6 +206,25 @@ pub fn schedule(data: &[u8]) {
             "damaged state ran a scan"
         );
         assert_eq!(fs::read(&path).unwrap(), state);
+    }
+    if !existed || state == clean {
+        let entry = if existed { entry } else { Entry::default() };
+        let next = match !existed || entry.usable() {
+            true => entry.next(now, boot, fails),
+            false => None,
+        };
+        let kept = fs::read(&path).ok();
+        match next {
+            None => {
+                assert!(result.is_err() && scans.get() == 0, "a refused scan ran");
+                assert_eq!(kept, existed.then_some(state));
+            }
+            Some((due, next)) => {
+                assert_eq!(scans.get(), i32::from(due), "a scan at the wrong time");
+                assert_eq!(result.as_ref().ok(), (!due || !fails).then_some(&due));
+                assert_eq!(kept, Some(next.encode()));
+            }
+        }
     }
     if result.is_ok() || scans.get() == 1 {
         let before = scans.get();

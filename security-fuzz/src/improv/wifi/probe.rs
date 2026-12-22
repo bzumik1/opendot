@@ -54,6 +54,15 @@ enum Fault {
     Garbled,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Meddling {
+    Adds,
+    Renames,
+    Toggles,
+    Selects,
+    Disconnects,
+}
+
 struct Supplicant {
     saved: Vec<Profile>,
     now: Vec<Profile>,
@@ -63,6 +72,10 @@ struct Supplicant {
     reloaded: bool,
     secret: Vec<u8>,
     ssid: Vec<u8>,
+    meddling: Option<(usize, Meddling)>,
+    stranger: Option<u32>,
+    ours: Option<u32>,
+    unseen: bool,
 }
 
 fn copy(list: &[Profile]) -> Vec<Profile> {
@@ -77,6 +90,42 @@ fn copy(list: &[Profile]) -> Vec<Profile> {
 }
 
 impl Supplicant {
+    fn meddle(&mut self, meddling: Meddling) {
+        self.unseen = true;
+        match (meddling, self.now.first_mut()) {
+            (Meddling::Adds, _) => {
+                self.stranger = Some(self.next);
+                self.add();
+            }
+            (_, None) => {}
+            (Meddling::Disconnects, _) => {
+                for profile in &mut self.now {
+                    profile.current = false;
+                }
+            }
+            (Meddling::Renames, Some(first)) => first.name = "renamed".into(),
+            (Meddling::Toggles, Some(first)) => first.enabled ^= !first.current,
+            (Meddling::Selects, Some(_)) => self.choose(0),
+        }
+    }
+
+    fn add(&mut self) {
+        self.now.push(Profile {
+            id: self.next,
+            name: String::new(),
+            enabled: false,
+            current: false,
+        });
+        self.next += 1;
+    }
+
+    fn choose(&mut self, chosen: usize) {
+        for (at, profile) in self.now.iter_mut().enumerate() {
+            profile.enabled = at == chosen;
+            profile.current = at == chosen;
+        }
+    }
+
     fn apply(&mut self, command: &str) -> Option<String> {
         let words: Vec<&str> = command.splitn(4, ' ').collect();
         let id = words.get(1).and_then(|id| id.parse::<u32>().ok());
@@ -96,16 +145,11 @@ impl Supplicant {
             }
             "ADD_NETWORK" => {
                 let id = self.next;
-                self.next += 1;
-                self.now.push(Profile {
-                    id,
-                    name: String::new(),
-                    enabled: false,
-                    current: false,
-                });
+                self.add();
                 return Some(format!("{id}\n"));
             }
             "SET_NETWORK" => {
+                assert_eq!(id, self.ours, "a network of somebody else was written");
                 let profile = &mut self.now[known?];
                 let value = words[3];
                 match words[2] {
@@ -123,13 +167,10 @@ impl Supplicant {
                 }
             }
             "SELECT_NETWORK" => {
-                let known = known?;
-                for (at, profile) in self.now.iter_mut().enumerate() {
-                    profile.enabled = at == known;
-                    profile.current = at == known;
-                }
+                self.choose(known?);
             }
             "REMOVE_NETWORK" => {
+                assert!(id != self.stranger, "a network of somebody else was removed");
                 self.now.remove(known?);
             }
             "ENABLE_NETWORK" => {
@@ -140,6 +181,7 @@ impl Supplicant {
             "RECONFIGURE" => {
                 self.now = copy(&self.saved);
                 self.reloaded = true;
+                self.unseen = false;
             }
             other => panic!("unexpected command {other}"),
         }
@@ -161,7 +203,16 @@ impl Control for Shared {
         if fault == Some(Fault::Refused) {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        if let Some((_, meddling)) = state.meddling.filter(|(at, _)| *at == turn) {
+            state.meddle(meddling);
+        }
         let reply = state.apply(std::str::from_utf8(command).unwrap());
+        if fault.is_none() {
+            state.unseen &= command != b"LIST_NETWORKS";
+            if command == b"ADD_NETWORK" {
+                state.ours = Some(state.next - 1);
+            }
+        }
         match fault {
             Some(Fault::Lost) => Err(io::ErrorKind::TimedOut.into()),
             Some(_) => Ok(b"FAIL-BUSY\n".to_vec()),
@@ -192,6 +243,10 @@ pub fn selection(data: &[u8]) {
     let cancel = AtomicBool::new(source.below(8) == 0);
     let (ssid, key) = (source.block(), source.block());
     let settings = Settings { ssid, passphrase: key };
+    let meddling = source.bool().then(|| {
+        let ways = [Meddling::Adds, Meddling::Renames, Meddling::Toggles, Meddling::Selects, Meddling::Disconnects];
+        (1 + source.below(40), source.pick(&ways))
+    });
     let settings = match Credentials::new(settings) {
         Ok(settings) => settings,
         Err(_) => Credentials::new(Settings {
@@ -210,6 +265,10 @@ pub fn selection(data: &[u8]) {
         reloaded: false,
         secret,
         ssid: settings.ssid.clone(),
+        meddling,
+        stranger: None,
+        ours: None,
+        unseen: false,
     }));
     let run = Scratch::new().unwrap();
     let marker = |name: &str| run.path().join(name).exists();
@@ -217,6 +276,11 @@ pub fn selection(data: &[u8]) {
     let mut selected = false;
     if let Ok(mut selection) = Selection::begin(Shared(state.clone()), run.path()) {
         assert!(marker("improv-restore"));
+        {
+            let state = state.borrow();
+            let (_, rest) = state.now.split_last().unwrap();
+            assert!(rest == state.saved, "begun on changed networks");
+        }
         selected = selection.select(&settings, &cancel).is_ok();
         assert!(!selected || !cancel.load(Ordering::Acquire));
         if publish {
@@ -228,15 +292,19 @@ pub fn selection(data: &[u8]) {
     let state = state.borrow();
     let same = same_profiles(&state.now, &state.saved);
     if kept {
-        assert!(state.now.len() == 1 && state.now[0].current && state.now[0].name == "candidate");
+        let [only] = state.now.as_slice() else {
+            panic!("an old network was kept");
+        };
+        assert!(only.current && Some(only.id) == state.ours);
+        assert!(only.name == "candidate" || meddling.is_some());
         assert!(!marker("improv-restore") && !marker("improv-renew"));
-    } else if !marker("improv-restore") {
+    } else if !marker("improv-restore") && !state.unseen {
         assert!(same, "the old networks are not back and nothing says so");
         let lost = state.now.iter().zip(&state.saved).any(|(a, b)| a.current != b.current);
-        assert!(!lost || state.reloaded);
+        assert!(!lost || state.reloaded || meddling.is_some());
         assert!(marker("improv-renew") || (!selected && !state.reloaded));
     }
-    if faults == [None, None] && !publish && !stop {
+    if faults == [None, None] && meddling.is_none() && !publish && !stop {
         assert_eq!(kept, selected);
         assert!(kept || same);
     }

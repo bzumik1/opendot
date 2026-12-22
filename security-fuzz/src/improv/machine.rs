@@ -60,7 +60,7 @@ impl Hand {
     fn approved(&self, now: Duration) -> bool {
         self.open(now)
             && self.tapped.is_some_and(|tapped| {
-                now < tapped + APPROVAL && self.held.is_some_and(|held| tapped > held)
+                now < tapped + APPROVAL && self.held.is_some_and(|held| tapped >= held)
             })
     }
 

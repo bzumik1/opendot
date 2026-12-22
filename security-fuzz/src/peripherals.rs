@@ -18,6 +18,21 @@ use std::{
     time::Duration,
 };
 
+const VALUES: [&str; 12] = [
+    "-20001\n",
+    "-20000\n",
+    "150000\n",
+    "150001\n",
+    "4\n",
+    "2\n",
+    "0.002729\n",
+    "0.002731\n",
+    "0.709358\n",
+    "0.712140\n",
+    "0.001096\n",
+    "41000 42000 -5 150001 40000 39000\n",
+];
+
 const NUMBERS: [&str; 16] = [
     "0",
     "1",
@@ -42,6 +57,7 @@ struct Tree {
     after: BTreeMap<String, String>,
     turn: usize,
     reads: Cell<usize>,
+    log: RefCell<Vec<(String, String)>>,
 }
 
 impl Tree {
@@ -57,6 +73,10 @@ impl Files for Tree {
     fn read(&self, path: &str) -> io::Result<String> {
         let text = self.now().get(path).cloned();
         self.reads.set(self.reads.get() + 1);
+        if let Some(text) = &text {
+            let entry = (path.to_owned(), text.trim_end_matches('\n').to_owned());
+            self.log.borrow_mut().push(entry);
+        }
         text.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
@@ -138,6 +158,41 @@ fn valid(chip: ring::Chip, six: bool, sync: bool) -> BTreeMap<String, String> {
     files
 }
 
+fn last<'a>(log: &'a [(String, String)], path: &str) -> (usize, &'a str) {
+    let at = log.iter().rposition(|(read, _)| read == path).unwrap();
+    (at, &log[at].1)
+}
+
+fn micros(text: &str) -> u64 {
+    text.replacen('.', "", 1).parse().unwrap()
+}
+
+fn steady(log: &[(String, String)], seen: &light::Light) {
+    let at = |name: &str| last(log, &format!("{}/{name}", seen.device));
+    let raw = at("in_intensity0_raw").0.max(at("in_intensity1_raw").0);
+    let [scale, time] = [
+        ("in_intensity_calibscale", seen.settings.calibscale),
+        (
+            "in_intensity_integration_time",
+            seen.settings.integration_us,
+        ),
+    ]
+    .map(|(name, value)| {
+        let (again, text) = at(name);
+        assert!(again > raw, "{name} was not read again");
+        assert_eq!(micros(text), u64::from(value));
+        at(&format!("{name}_available")).1
+    });
+    let scale: Vec<_> = scale.split_whitespace().collect();
+    assert!(scale.contains(&seen.settings.calibscale.to_string().as_str()));
+    let range: Vec<_> = time.trim_matches(['[', ']']).split_whitespace().collect();
+    let [least, step, most] = [0, 1, 2].map(|at| micros(range[at]));
+    let chosen = u64::from(seen.settings.integration_us);
+    assert!((least..=most).contains(&chosen) && (chosen - least).is_multiple_of(step));
+    let (again, name) = at("name");
+    assert!(again > raw && name == "tsl2540");
+}
+
 pub fn attributes(data: &[u8]) {
     let mut source = Source::new(data);
     let chip = source.pick(&ring::Chip::ALL);
@@ -147,7 +202,7 @@ pub fn attributes(data: &[u8]) {
     let changes = source.below(4);
     for _ in 0..changes {
         let key = after.keys().nth(source.below(after.len())).unwrap().clone();
-        match source.below(4) {
+        match source.below(5) {
             0 => {
                 after.remove(&key);
             }
@@ -155,6 +210,9 @@ pub fn attributes(data: &[u8]) {
                 let text = after.remove(&key).unwrap();
                 let end = key.rsplit_once('/').unwrap().0.to_owned();
                 after.insert(format!("{end}{}/x", source.byte()), text);
+            }
+            3 => {
+                after.insert(key, source.pick(&VALUES).to_owned());
             }
             2 => after
                 .get_mut(&key)
@@ -170,20 +228,23 @@ pub fn attributes(data: &[u8]) {
         after,
         turn: source.below(64),
         reads: Cell::new(0),
+        log: RefCell::default(),
     };
     let mut reader = thermal::Reader::default();
     for _ in 0..3 {
         let heat = reader.read(&tree);
-        assert!(
-            !heat
-                .as_ref()
-                .is_ok_and(|heat| !(-20_000..=150_000).contains(&heat.millidegrees))
-        );
+        let log = tree.log.take();
+        if let Ok(heat) = &heat {
+            assert!((-20_000..=150_000).contains(&heat.millidegrees));
+            let (path, kind) = log.last().unwrap();
+            assert_eq!(*path, format!("{}/type", heat.device));
+            assert_eq!(kind, "cpu-thermal");
+        }
         assert!(changes > 0 || heat.unwrap().millidegrees == if six { 43_000 } else { 41_234 });
     }
     let seen = light::read(&tree);
     if let Ok(seen) = &seen {
-        assert!((2_730..=u32::MAX).contains(&seen.settings.integration_us) || changes > 0);
+        steady(&tree.log.take(), seen);
     }
     let found = ring::discover(&tree);
     if let Ok(found) = &found {
@@ -253,6 +314,10 @@ struct Panel {
     chunk: usize,
     short: Option<(u32, usize)>,
     torn: usize,
+    timed: bool,
+    refused: Cell<bool>,
+    pending: Cell<bool>,
+    last: Duration,
 }
 
 fn info() -> InputInfo {
@@ -307,6 +372,7 @@ impl EventDevice for Panel {
                     set(buf, SW_MUTE_DEVICE);
                 }
                 if request == EVIOCGSW {
+                    self.pending.set(false);
                     self.queue.borrow_mut().retain(|record| record.kind != 5);
                 }
                 buf.len()
@@ -314,8 +380,18 @@ impl EventDevice for Panel {
             EVIOCSCLOCKID => 0,
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
+        let least = match request {
+            EVIOCGID => 0,
+            EVIOCGBIT_KEY | EVIOCGKEY => 18,
+            EVIOCGBIT_SW | EVIOCGSW => 2,
+            _ => 1,
+        };
         Ok(match self.short {
-            Some((which, length)) if which == request => length,
+            Some((which, length)) if which == request => {
+                let fits = request == EVIOCGID || (least..=buf.len()).contains(&length);
+                self.refused.set(self.refused.get() || !fits);
+                length
+            }
             _ => answer,
         })
     }
@@ -328,13 +404,22 @@ impl EventDevice for Panel {
         }
         for slot in buf.as_chunks_mut::<EVENT_BYTES>().0[..count].iter_mut() {
             let record = queue.pop_front().unwrap();
+            let switch = (record.kind, record.code) == (5, SW_MUTE_DEVICE);
+            let wrong = switch && !matches!(record.value, 0 | 1);
+            let late = self.timed && record.at < self.last;
+            self.refused.set(self.refused.get() || wrong || late);
+            self.last = record.at;
+            self.pending
+                .set((self.pending.get() || switch) && record.kind != 0);
             slot[..8].copy_from_slice(&(record.at.as_secs() as i64).to_ne_bytes());
             slot[8..16].copy_from_slice(&i64::from(record.at.subsec_micros()).to_ne_bytes());
             slot[16..18].copy_from_slice(&record.kind.to_ne_bytes());
             slot[18..20].copy_from_slice(&record.code.to_ne_bytes());
             slot[20..].copy_from_slice(&record.value.to_ne_bytes());
         }
-        Ok(count * EVENT_BYTES - std::mem::take(&mut self.torn))
+        let torn = std::mem::take(&mut self.torn);
+        self.refused.set(self.refused.get() || torn > 0);
+        Ok(count * EVENT_BYTES - torn)
     }
 }
 
@@ -377,6 +462,10 @@ pub fn keys(data: &[u8]) {
         chunk: 1 + source.below(80),
         short,
         torn: 0,
+        timed,
+        refused: Cell::default(),
+        pending: Cell::default(),
+        last: Duration::ZERO,
     };
     let open = if timed {
         Inputs::new_monotonic
@@ -384,10 +473,16 @@ pub fn keys(data: &[u8]) {
         Inputs::new
     };
     let Ok(mut inputs) = open(panel, &info(), polarity) else {
-        assert!(short.is_some());
+        assert!(short.is_some_and(|(request, length)| match request {
+            EVIOCGID => false,
+            EVIOCGBIT_KEY | EVIOCGKEY => !(18..=96).contains(&length),
+            EVIOCGBIT_SW | EVIOCGSW => !(2..=8).contains(&length),
+            _ => !(1..=256).contains(&length) || length <= info().phys.len(),
+        }));
         return;
     };
-    let mut honest = short.is_none();
+    assert!(!inputs.device().refused.get(), "a short answer was taken");
+    let mut honest = true;
     let mut held = Some([false; 4]);
     let mut now = Duration::from_secs(1);
     while !source.is_empty() {
@@ -469,8 +564,8 @@ pub fn keys(data: &[u8]) {
                 }),
                 false => inputs.read(),
             };
+            assert_eq!(events.is_err(), inputs.device().refused.get());
             let Ok(events) = events else {
-                assert!(!honest);
                 assert!(inputs.read().is_err() && inputs.switch().is_none());
                 assert!(Button::ALL.into_iter().all(|button| !inputs.held(button)));
                 assert!(inputs.mute() == Mute::Unknown && !inputs.at_report_boundary());
@@ -483,6 +578,8 @@ pub fn keys(data: &[u8]) {
             if held.is_none() && inputs.at_report_boundary() {
                 held = Some(Button::ALL.map(|button| inputs.held(button)));
             }
+            assert!(held.is_some() || inputs.switch().is_none());
+            assert!(!inputs.device().pending.get() || inputs.mute() != Mute::Off);
         }
         if polarity == Polarity::Unverified || inputs.switch().is_none() {
             assert_eq!(inputs.mute(), Mute::Unknown);
