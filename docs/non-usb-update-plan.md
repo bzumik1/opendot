@@ -1,6 +1,6 @@
 # Updating the bench Echo without USB
 
-Status: 22 December 2026, 00:35 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches. Section 2.2 and section 3.6 (Option B) were brought in line with the committed state of those branches later the same night. The tools for the USB session are in [usb-flasher-kit.md](usb-flasher-kit.md).
+Status: 22 December 2026, 00:35 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches. Section 2.2 and section 3.6 (Option B) were brought in line with the committed state of those branches later the same night. The tools for the USB session are in [usb-flasher-kit.md](usb-flasher-kit.md). On 22 December the gate before the case is closed was tightened after an internal audit: section 3.6, "Before closing the case".
 
 ## Result
 
@@ -9,7 +9,7 @@ Status: 22 December 2026, 00:35 CET. This is a desk review of source code, build
 | Persistent NAND update of the installed build over Wi-Fi | **NO-GO.** Every documented flash-write and kernel-replacement interface is closed, and the parts that close them are in the same image that would have to be replaced |
 | Running new userspace from RAM over SSH | **GO** for the agent with uptime and sensors, which has been done before on this unit. **Not yet** for voice: the software refuses the microphone until the mute evidence exists |
 | Playing sound on the Echo's own speaker with the installed kernel | **NO-GO.** The installed kernel has none of the amplifier caps and guards |
-| What ends the need for USB | One USB session that writes a kernel with the slot-write guard, its matching root file system, a U-Boot that passes `opendot,fit-sha256`, and all per-device files. After it, kernel and system updates go over Wi-Fi. U-Boot and per-device files still would not (section 3.6) |
+| What ends the need for USB | One USB session that writes a kernel with the slot-write guard, its matching root file system, a U-Boot that passes `opendot,fit-sha256`, and all per-device files. After it, kernel and system updates go over Wi-Fi, **but on a unit without USB only once steps 0 to 7 of "Writes to NAND" have passed** (section 3.6, "Before closing the case"). U-Boot and per-device files still would not (section 3.6) |
 
 NO-GO means that there is no documented, supported way. Only standard U-Boot and Linux interfaces were reviewed. `/dev/mem` exists in the installed kernel (`CONFIG_DEVMEM=y` with `CONFIG_STRICT_DEVMEM=y`). It is not a flash update interface, and driving the controller behind the running driver would bypass ECC, bad-block and UBI handling and the deliberate read-only protection. It was not evaluated and is not proposed.
 
@@ -468,7 +468,7 @@ Neither route has been written or tested. The chosen speaker must be able to rea
 
 ### 3.6 Option B: one USB session
 
-**What it buys.** Afterwards kernel, device tree and root file system update over Wi-Fi with automatic fallback.
+**What it buys.** Afterwards kernel, device tree and root file system update over Wi-Fi with automatic fallback, once the gate "Before closing the case" below has passed.
 
 **What it does not buy.** The guard deliberately keeps `uboot_*` and `userdata` closed. With the present design these still need USB:
 
@@ -484,7 +484,7 @@ Do all of this first. The session should only write and check files that are rea
 
 - [ ] The four branches are merged into one integrated commit. CI is green and the QEMU guard, OTA and fallback tests pass on that commit.
 - [ ] **Signing decision made.** Either a development U-Boot that accepts unsigned FITs, or an enforced key with its key handling ([fit-signatures.md](fit-signatures.md), [fit-key-lifecycle.md](fit-key-lifecycle.md)). No release key exists yet.
-- [ ] `anti-rollback-version` in the U-Boot container is unchanged at 2.
+- [ ] **`anti-rollback-version` is 2 in every configuration** of the new U-Boot container, of its RAM build's container if it has one, and of the archived container for the way back. BL2 refuses a lower value and burns the eFuse up to a higher one, which nothing can undo. Run `tools/usb-flasher/check_uboot.py CONTAINER...`; it prints the SHA-256 of each container that passed. It needs `fdtget`, which the kit's Docker image has. `opendot-flash` checks the same again before every write of `uboot_a` and `uboot_b`, also on the way back, and refuses a missing, lower or higher value.
 - [ ] Four good builds, A to D: complete, distinguishable FIT + SquashFS pairs of the integrated commit. A and B are flashed over USB, C and D are the first Wi-Fi updates (steps 12 and 13). Each kernel starts only its own SquashFS. SHA-256 and size recorded for every file.
   - Building one commit four times is not enough. The builds are reproducible (`BR2_REPRODUCIBLE=y`), so the FITs come out identical and `tools/approve-package.sh` refuses the package (`two versions have the same FIT`). A different `SOURCE_DATE_EPOCH` when packing changes only the FIT, and all four would share one SquashFS.
   - Give B, C and D one small commit each on top of the integrated commit, which changes a harmless marker file in the root file system. The SquashFS then differs, and so does the kernel that is bound to it.
@@ -497,12 +497,13 @@ Do all of this first. The session should only write and check files that are rea
 - [ ] **The reboot helper for step 5.** The old system in slot A has only BusyBox `reboot`, which cannot ask for a trial. `out/kit/reboot_arg` is a static arm64 program of 1,200 bytes, built from `tools/usb-flasher/reboot_arg.c`. It accepts only `try-a`, `try-b` and `bootloader`, calls `sync` and then `LINUX_REBOOT_CMD_RESTART2`. It replaces December's helper, which exists only on the Mac. New builds have `/usr/sbin/opendot-ota-restart` instead.
 - [ ] **All slot records of the session, made in advance** with `tools/usb-flasher/make_record.py`, which takes the build ids from the SquashFS files. Without build ids the later commit refuses ([bootctl.md](bootctl.md)). `opendot-ota-controller first-record` is not enough: it always writes sequence 1, slot A active, slot B not bootable. The list with the commands is in [usb-flasher-kit.md](usb-flasher-kit.md#slot-records). It includes two records for the way back.
 - [ ] **A way to move files over the flasher's serial console.** The flasher has only a USB serial shell, no network. The program on the host that did this in December is not in the repository. It must send files of about 7 MB, fetch the raw NAND dump in parts (about 565 MB with OOB, more than the unit's RAM) and compare SHA-256 on both sides. Test it before the session.
-- [ ] Per-device files staged outside the repository: `opendot/api.key`, `opendot/ha-ca.pem` if used, `opendot/name` (1 to 31 lowercase letters, digits and inner hyphens, one line), `opendot/satellite.args` if extra arguments are wanted (one per line, at most 4 KiB, no speaker argument while playback is on hold), and the five files of `opendot/ota/` from `tools/ota-keys.sh bundle`. The enrolment must use the SSH host key that the unit already has. Wi-Fi and SSH files stay as they are on the unit.
+- [ ] Per-device files staged outside the repository: `opendot/api.key`, `opendot/ha-ca.pem` if used, `opendot/name` (1 to 31 lowercase letters, digits and inner hyphens, one line), `opendot/satellite.args` if extra arguments are wanted (one per line, at most 4 KiB, no speaker argument while playback is on hold: `opendot-flash provision` refuses any `--output` and anything with `speaker`), and the five files of `opendot/ota/` from `tools/ota-keys.sh bundle`. The enrolment must use the SSH host key that the unit already has. Wi-Fi and SSH files stay as they are on the unit.
 - [ ] **Signatures checked offline.** For all five builds, run `fit_check_sign` on every configuration against `production/u-boot-signed.dtb`, and the real slot loader in the sandbox ([fit-signatures.md](fit-signatures.md) section 6.2). For a development U-Boot use the public development key in a scratch device tree.
 - [ ] **Stage 1 of the integrated commit copies `name` and `satellite.args`** to `/etc/opendot/`. `289591c` does, `b2609b8` alone does not. Without it the two files have no effect, and later they can be changed only over USB.
 - [ ] **`653141b` is not in the integrated commit**, and the device tree has no `opendot,playback-enabled`, unless Jakub has decided otherwise in writing.
-- [ ] **Decision about the volume table.** Each `ubiupdatevol` rewrites both blocks of UBI's volume table. A power cut there can leave two copies of one of them, and what BL2 then does is unknown. Step 7 of "Writes to NAND" in `docs/buildroot.md` (`t3-hp/ota-nand-write`) tests it by making the four states on purpose. That test writes the raw partition, needs its own reviewed procedure and `risk-reviewer`, and is **not** part of this kit. Either prepare it for this session, or Jakub accepts in writing that every later Wi-Fi update carries this risk.
-- [ ] Writes only through `opendot-flash` in the flasher. It checks MTD flags, volume names, sizes and SHA-256, the slot that U-Boot starts and the order, then reads back.
+- [ ] **Procedures for steps 0 to 7 of "Writes to NAND"** in `docs/buildroot.md` (`t3-hp/ota-nand-write`) are written and reviewed. They are the condition for closing the case, see "Before closing the case". Step 7 needs the most work: each `ubiupdatevol` rewrites both blocks of UBI's volume table, a power cut there can leave two copies of one of them, and what BL2 then does is unknown. The test makes the four states on purpose by writing the raw partition. It needs its own procedure and `risk-reviewer`, and is **not** part of this kit.
+- [ ] **The fingerprint of the unit**, the SHA-256 of its whole `idme_nand` volume. Read it from the running unit over SSH, with the pinned host key: `sha256sum` of the `/dev/ubi0_*` node whose `/sys/class/ubi/ubi0_*/name` is `idme_nand`. Keep it with the unit's backup. It identifies the unit, so never commit or post it. `opendot-flash` writes nothing before it has been given this value and has found it on the NAND.
+- [ ] Writes only through `opendot-flash` in the flasher. It checks MTD flags, volume names, sizes and SHA-256, the unit, the kind of file, the slot that U-Boot starts and the order, then reads back.
 - [ ] Reviews: `risk-reviewer` for the whole sequence. Jakub's written approval for the `uboot_*` writes in the executing thread ([mainline-uboot.md](mainline-uboot.md) section 7.1).
 
 **A shorter variant** is described in the installer branch (`docs/ota-device.md`, "The first image"): flash only slot A, write the `first-record` output and leave slot B not bootable. It needs no record tool and no reboot helper. Until the first OTA succeeds it has no second slot to fall back to, so this plan does not use it.
@@ -516,11 +517,12 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 **Baseline**
 
 - [ ] 1. Test the RAM recovery path again: BL2 RAM boot, RAM U-Boot, flasher Linux. The console must say `no deadman`. Stop here if it is not reliable.
-- [ ] 2. **Before attaching UBI**, take a full raw NAND dump including OOB with `nanddump`, in parts, and store it off the repository. Attaching writable UBI may already move or erase blocks. Then run `opendot-flash attach`, save `boot_*`, `system_*`, `uboot_*` and `cache` as files too and compare them with the known hashes. `opendot-flash status` must show `upd_marker 0` for every volume.
+- [ ] 2. **Before attaching UBI**, take a full raw NAND dump including OOB with `nanddump`, in parts, and store it off the repository. Attaching writable UBI may already move or erase blocks. Then run `opendot-flash attach UNIT_SHA256` with the fingerprint from "Before soldering". If it reports another unit, stop: the wrong Echo is on the bench. Repeat the command after every start of the flasher. Save `boot_*`, `system_*`, `uboot_*` and `cache` as files too and compare them with the known hashes. `opendot-flash status` must show `upd_marker 0` for every volume.
 
 **Per-device files**
 
 - [ ] 3. `opendot-flash provision STAGE_DIR BACKUP_TAR` changes only `opendot/` in `userdata`. Fetch the backup it writes and keep its SHA-256 for the way back. The rules it checks:
+  - **The first backup is the only way back.** `provision` stores it on the NAND as `userdata/opendot.before.tar` before it changes anything, and never makes a second one. A repeated run, also after a power cut or a restart of the flasher, hands out that first backup again. `opendot-flash baseline NEW_BACKUP_TAR` fetches it at any time.
   - **Leave `techo5-linux/` untouched.** It holds the working Wi-Fi configuration, `authorized_keys`, `wlan-mac` and `dropbear/dropbear_ed25519_host_key`. Hash all of it before and after. A lost Wi-Fi file affects both slots. A new host key breaks the SSH pin and the controller's enrolment.
   - **`opendot/ota/`** is a plain directory, root, mode 0700, with exactly five regular files of mode 0600 and nothing else: `device.seed` (32 bytes), `approver.pub` and `controller.pub` (64 lowercase hex digits and a newline), `install.pub` and `control.pub` (one `ssh-ed25519` line without comment, 81 bytes, two different keys). `S45opendot-ota` refuses to start OTA on any deviation, and also if one of the two SSH keys is already in `authorized_keys` without its forced command.
   - **`opendot/name` and `opendot/satellite.args`** are plain files of mode 0600. Do not write a name that differs from the ESPHome entry in Home Assistant by accident: Home Assistant would see another device.
@@ -570,11 +572,20 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
   - **How to see it:** find the `system_` volume of the inactive slot by `/sys/class/ubi/ubi0_*/name` and read its `upd_marker` over SSH. It is 1 only while that volume is being written, so the first `cache` write is over. Cut the power at the first 1. If it is back at 0, do not cut: let the installation finish and repeat the test.
 - [ ] 17. Three cold boots of each slot. Compare a final read of all volumes with the records.
 
+**Before closing the case**
+
+This gate is not a step that can be skipped or accepted as a risk. Closing the case removes the only repair for a failed NAND write, and every later Wi-Fi update is one.
+
+- [ ] **Steps 0 to 7 of "Writes to NAND"** in `docs/buildroot.md` (`t3-hp/ota-nand-write`) have **all passed**, on a unit with the same BL2 as this one and with USB recovery that was proven on that unit. While USB is connected, the bench unit itself can be that unit. The steps cover the backup, installation and cold start, `cache` and the inactive slot, a forced move of blocks, power cuts during `ubiupdatevol`, the `cache` write and the move, a comparison of raw dumps, and the four states of the volume table. Steps 11 to 17 above do not replace them.
+- [ ] The results are recorded, with the commit of the installer and the guard that passed. The builds on the unit, and the one for the last OTA in step 18, contain exactly these.
+
+**While any of them has failed or was not done, no update is installed over Wi-Fi on a unit without USB.** This is decision H4b of the audit of 22 December. If step 7 fails, the way out is an installer that writes the dynamic volumes with `UBI_IOCEBCH` and leaves the volume table alone. That is a new version of the installer and the guard. It must pass steps 0 to 6 itself, and raw dumps of the two volume-table blocks before, during and after an update must show that it never writes them. Only that proof, checked by `risk-reviewer`, stands in for step 7. The rule also holds for `echo1`, whose case is closed already, and it replaces the sentence in `docs/buildroot.md` that leaves the risk to a decision.
+
 **Finish**
 
-- [ ] 18. Remove the wiring with the power off, or keep a connector. Cold boot once more and run one last OTA without USB. Release the lock and post `Done`.
+- [ ] 18. **Only if every box of "Before closing the case" is ticked and none of 11 to 17 failed:** remove the wiring with the power off, or keep a connector. Cold boot once more and run one last OTA without USB. Release the lock and post `Done`.
 
-**Do not close the case if any of 11 to 17 fails.** Closing it then recreates today's situation.
+**Do not close the case, and run no OTA without USB, in any other situation.** Closing it then recreates today's situation, with a unit that can also be lost.
 
 #### Way back during the session
 
@@ -585,9 +596,9 @@ While USB is connected, start the flasher from RAM. Read both `cache` copies and
 3. `cache`: a record that names this slot and marks only it bootable.
 4. The other slot, as one pair.
 5. `cache`: the content saved in step 2.
-6. `userdata`: the previous files. The old system reads them too.
+6. `userdata`: the first backup from step 3, whatever happened later. `opendot-flash` refuses any other tar, and removes its own copy from `userdata` only after the restored files have been compared. If `opendot-flash baseline` says `userdata holds no first backup`, nothing was changed there, or an earlier way back has restored it already: leave this step out, the way back is complete after the fifth. A power cut during the very first `provision` can leave an unfinished `opendot.before.tar.new` there. It is readable by root only, holds the files the unit uses anyway, and a later `provision` replaces it. The old system reads these files too.
 
-After a power cut run `rollback begin` again and repeat all steps. If the cut hit `uboot_b`, `begin` refuses until `write uboot_b` has given it the file that `uboot_a` holds. Volumes that already hold their file are checked and not written again. If the cut came after step 3, the two slots change places, so have both records of step 3 ready: one for slot A, one for slot B.
+After a power cut run `rollback begin` again and repeat all steps. If the cut hit `uboot_b`, `begin` refuses until `write uboot_b` has given it the file that `uboot_a` holds. Volumes that already hold their file are checked and not written again, except `cache`, which is always emptied and written. If the cut came after step 3, the two slots change places, so have both records of step 3 ready: one for slot A, one for slot B.
 
 This way the named slot always has a complete pair that the installed U-Boot accepts. If neither pair is known to be good, or a U-Boot write failed, stay in the flasher until it is repaired. After USB is removed only automatic slot fallback remains.
 
@@ -595,13 +606,15 @@ This way the named slot always has a complete pair that the installed U-Boot acc
 
 | Risk | Mitigation |
 |---|---|
+| A U-Boot container with a higher `anti-rollback-version` burns the eFuse for good | `check_uboot.py` before the session, `opendot-flash` before every write of `uboot_*`: only 2 is accepted |
+| The wrong Echo is on the bench | `opendot-flash attach` compares the fingerprint of the unit and writes nothing without it |
 | U-Boot write leaves a unit that BL2 cannot start | USB recovery tested in step 1, one copy at a time, stop rule in step 9. The RAM test in step 8 covers slot selection only |
 | An enforcing U-Boot meets an unsigned or gzip FIT and refuses it | both slots hold signed FITs before step 9, checked offline and by readback. The way back restores U-Boot first |
 | A flashed file differs from the approved package | the Echo refuses every update and only USB repairs it. Steps 4 and 7 compare with `SHA256SUMS` |
 | Amplifier limits fail to apply, the new kernel registers no sound card and the microphones disappear too | step 5 checks the card in a trial, before slot A changes |
 | New U-Boot applies stricter slot eligibility (`d5ade45`) and rejects a record that the old one accepted | the record from step 7 marks both slots bootable, and the dry run in step 8 reads it with the new code |
 | Wi-Fi settings damaged in `userdata` | both slots read the same file, so fallback does not help. Step 3 leaves `techo5-linux/` untouched, step 5 checks it |
-| A power cut during a `ubiupdatevol` hits the volume table and BL2 no longer finds `uboot_*` | during the session USB repairs it. Afterwards only step 7 of "Writes to NAND" can rule it out, or Jakub accepts it |
+| A power cut during a `ubiupdatevol` hits the volume table and BL2 no longer finds `uboot_*` | during the session USB repairs it. Afterwards nothing repairs it, so the case stays open and no OTA runs without USB until steps 0 to 7 of "Writes to NAND" have passed |
 | `cache` still has an update marker when guarded Linux starts | the guard refuses `ubiupdatevol`, so no update could ever be committed. Steps 4, 6 and 7 require `upd_marker` 0 in the flasher |
 | Unfinished branch goes in under time pressure | speaker and voice can come later over Wi-Fi. Steps 3 to 17 need only the guard, the installer and U-Boot |
 
@@ -618,7 +631,7 @@ This way the named slot always has a complete pair that the installed U-Boot acc
 | 7 | When to solder? | Only when every item in "Before soldering" is ticked |
 | 8 | Development or signed U-Boot? | Decide before the session. Changing it later needs USB again. The FITs are signed in both cases |
 | 9 | Writable store for Wi-Fi and keys? | Design it before the session, or accept USB for every such change |
-| 10 | Leave a USB connector on the unit? | Yes. It covers everything the guard keeps closed |
+| 10 | Leave a USB connector on the unit? | Yes. It covers everything the guard keeps closed. Without it, steps 0 to 7 of "Writes to NAND" are required before the case is closed |
 | 11 | Measure BL2's choice between `uboot_a` and `uboot_b` (Q5) during the session? | Only if a later U-Boot update over Wi-Fi is wanted. It adds risk and time |
 | 12 | End the agent of 21 December before A0, if it still runs? | Yes, under the Echo lock. It blocks port 6053, and Home Assistant loses its values until A0 runs |
 
