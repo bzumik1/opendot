@@ -1,0 +1,22 @@
+[package]
+name = "opendot-speaker-dsp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = { version = "0.2.191", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"

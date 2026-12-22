@@ -1,0 +1,811 @@
+diff --git a/.github/workflows/speaker-dsp.yml b/.github/workflows/speaker-dsp.yml
+index b174108..a264c22 100644
+--- a/.github/workflows/speaker-dsp.yml
++++ b/.github/workflows/speaker-dsp.yml
+@@ -4,6 +4,8 @@ on:
+     paths: &paths
+       - "speaker-dsp/**"
+       - "tools/speaker-cal/**"
++      - "Cargo.toml"
++      - "Cargo.lock"
+       - ".cargo/config.toml"
+       - ".github/workflows/speaker-dsp.yml"
+   pull_request:
+@@ -51,7 +53,7 @@ jobs:
+       - run: |
+           for rate in 48000 96000; do
+             for channels in 1 2; do
+-              qemu-aarch64-static target/aarch64-unknown-linux-musl/release/examples/bench full "$rate" "$channels" 100
++              qemu-aarch64-static ../target/aarch64-unknown-linux-musl/release/examples/bench full "$rate" "$channels" 100
+             done
+           done
+       - run: cargo test --locked --release --target aarch64-unknown-linux-musl
+diff --git a/Cargo.toml b/Cargo.toml
+index d9088b4..e62db06 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,5 @@
+ [workspace]
+-members = ["agent", "bootctl", "ota", "ota-sim", "peripherals", "voice-input", "wake-word"]
++members = ["agent", "bootctl", "ota", "ota-sim", "peripherals", "speaker-dsp", "voice-input", "wake-word"]
+ exclude = ["tools/micprobe", "bootctl-ubi"]
+ resolver = "3"
+ 
+@@ -19,5 +19,11 @@ codegen-units = 1
+ opt-level = "s"
+ panic = "abort"
+ 
++[profile.dev.package.opendot-speaker-dsp]
++opt-level = 2
++
++[profile.release.package.opendot-speaker-dsp]
++opt-level = 3
++
+ [profile.dev.package.curve25519-dalek]
+ opt-level = 3
+diff --git a/agent/Cargo.toml b/agent/Cargo.toml
+index 335664e..6087469 100644
+--- a/agent/Cargo.toml
++++ b/agent/Cargo.toml
+@@ -14,7 +14,7 @@ ul9-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
+ media-output = []
+ simulated-output = ["media-output"]
+ announce = ["media-output"]
+-speaker-output = ["announce"]
++speaker-output = ["announce", "dep:opendot-speaker-dsp"]
+ announce-https = ["announce", "dep:rustls"]
+ simulated-peripherals = ["simulated-output"]
+ 
+@@ -27,6 +27,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "ri
+ snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+ micprobe = { path = "../tools/micprobe", optional = true }
+ voice-input = { path = "../voice-input", optional = true }
++opendot-speaker-dsp = { path = "../speaker-dsp", optional = true }
+ opendot-peripherals = { path = "../peripherals", features = ["improv-read"] }
+ wake-word = { path = "../wake-word", optional = true }
+ 
+diff --git a/agent/src/dl2.rs b/agent/src/dl2.rs
+index 8571d9e..88794b1 100644
+--- a/agent/src/dl2.rs
++++ b/agent/src/dl2.rs
+@@ -313,6 +313,10 @@ impl<S: Sink> Sink for Dl2<S> {
+     fn healthy(&self) -> bool {
+         self.sink.healthy()
+     }
++
++    fn owns_volume(&self) -> bool {
++        self.sink.owns_volume()
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/agent/src/main.rs b/agent/src/main.rs
+index 89b97e8..084f057 100644
+--- a/agent/src/main.rs
++++ b/agent/src/main.rs
+@@ -83,6 +83,8 @@ mod speaker_board;
+ mod speaker_cli;
+ #[cfg(all(test, feature = "speaker-output", opendot_aloop))]
+ mod speaker_guest;
++#[cfg(feature = "speaker-output")]
++mod speaker_tone;
+ #[cfg(feature = "announce")]
+ mod speech;
+ #[cfg(all(
+@@ -451,7 +453,7 @@ fn announcer(
+                 Some(ceiling) => ceiling,
+                 None => speaker::Ceiling::new(speaker::DEFAULT_CEILING)?,
+             };
+-            speaker_cli::build(sources, ceiling, output, voice)
++            speaker_cli::build(sources, ceiling, speaker_cli::flat(), output, voice)
+                 .map_err(speaker_cli::Failure::into_message)
+         }
+         #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
+diff --git a/agent/src/output.rs b/agent/src/output.rs
+index c58a498..c690d87 100644
+--- a/agent/src/output.rs
++++ b/agent/src/output.rs
+@@ -160,6 +160,11 @@ impl Output {
+         self.observer.set(Box::new(observer)).is_ok()
+     }
+ 
++    #[cfg(feature = "speaker-output")]
++    pub fn failed(&self) -> bool {
++        self.lock().failed
++    }
++
+     pub fn level(&self) -> Level {
+         self.lock().level
+     }
+diff --git a/agent/src/pcm.rs b/agent/src/pcm.rs
+index 4a48ea0..1c61576 100644
+--- a/agent/src/pcm.rs
++++ b/agent/src/pcm.rs
+@@ -36,6 +36,9 @@ pub trait Sink {
+     fn healthy(&self) -> bool {
+         true
+     }
++    fn owns_volume(&self) -> bool {
++        false
++    }
+ }
+ 
+ #[cfg(feature = "announce")]
+@@ -59,6 +62,10 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
+     fn healthy(&self) -> bool {
+         (**self).healthy()
+     }
++
++    fn owns_volume(&self) -> bool {
++        (**self).owns_volume()
++    }
+ }
+ 
+ fn target(level: Level) -> i64 {
+@@ -162,11 +169,13 @@ impl<S: Sink> Sink for Attenuated<S> {
+             if bytes.is_empty() {
+                 return true;
+             }
+-            stream.ramp.follow(self.output.level());
+-            for frame in bytes.chunks_exact_mut(frame) {
+-                let gain = stream.ramp.next();
+-                for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {
+-                    *sample = scale(i16::from_le_bytes(*sample), gain).to_le_bytes();
++            if !self.sink.owns_volume() {
++                stream.ramp.follow(self.output.level());
++                for frame in bytes.chunks_exact_mut(frame) {
++                    let gain = stream.ramp.next();
++                    for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {
++                        *sample = scale(i16::from_le_bytes(*sample), gain).to_le_bytes();
++                    }
+                 }
+             }
+             if !self.sink.write(&bytes, cancel) {
+diff --git a/agent/src/speaker.rs b/agent/src/speaker.rs
+index aa28028..007d565 100644
+--- a/agent/src/speaker.rs
++++ b/agent/src/speaker.rs
+@@ -2,6 +2,7 @@ use crate::{
+     alsa::{AlsaSink, Fault, Pcm},
+     dl2,
+     pcm::{Format, Sink},
++    speaker_tone::Voicing,
+ };
+ use std::{
+     fs,
+@@ -66,10 +67,12 @@ impl Ceiling {
+         self.dbfs
+     }
+ 
++    #[cfg(test)]
+     pub fn scale(self, sample: i16) -> i16 {
+         (i64::from(sample) * self.gain / GAIN_ONE) as i16
+     }
+ 
++    #[cfg(test)]
+     pub fn apply(self, pcm: &[u8]) -> Vec<u8> {
+         pcm.as_chunks::<2>()
+             .0
+@@ -102,9 +105,9 @@ struct Stream<P> {
+     sink: AlsaSink<P>,
+ }
+ 
+-pub struct Speaker<B: Board> {
++pub struct Speaker<B: Board, V: Voicing> {
+     board: B,
+-    ceiling: Ceiling,
++    voicing: V,
+     stream: Option<Stream<B::Pcm>>,
+     pending: Option<Format>,
+     latched: bool,
+@@ -112,13 +115,13 @@ pub struct Speaker<B: Board> {
+     restarts: u32,
+ }
+ 
+-impl<B: Board> Speaker<B> {
+-    pub fn new(mut board: B, ceiling: Ceiling) -> Result<Self, String> {
++impl<B: Board, V: Voicing> Speaker<B, V> {
++    pub fn new(mut board: B, voicing: V) -> Result<Self, String> {
+         board.disarm()?;
+         board.verify()?;
+         Ok(Self {
+             board,
+-            ceiling,
++            voicing,
+             stream: None,
+             pending: None,
+             latched: false,
+@@ -241,6 +244,15 @@ impl<B: Board> Speaker<B> {
+         self.restarts as usize
+     }
+ 
++    fn shaped(&mut self, mut pcm: Vec<u8>, cancel: &AtomicBool) -> bool {
++        if !self.voicing.shape(&mut pcm) {
++            self.latch("the speaker engine failed or passed its ceiling");
++            self.finish();
++            return false;
++        }
++        self.feed(&pcm, cancel, true)
++    }
++
+     fn feed(&mut self, pcm: &[u8], cancel: &AtomicBool, restart: bool) -> bool {
+         loop {
+             if self.board.fault() {
+@@ -286,10 +298,11 @@ impl<B: Board> Speaker<B> {
+     }
+ }
+ 
+-impl<B: Board> Sink for Speaker<B> {
++impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
+     fn begin(&mut self, format: Format) {
+         self.pending = Some(format);
+         self.restarts = 0;
++        self.voicing.begin();
+         if let Some(stream) = self.stream.as_mut() {
+             stream.sink.begin(format);
+             if stream.sink.fault().is_some() {
+@@ -317,8 +330,7 @@ impl<B: Board> Sink for Speaker<B> {
+                 return false;
+             }
+         }
+-        let scaled = self.ceiling.apply(pcm);
+-        self.feed(&scaled, cancel, true)
++        self.shaped(pcm.to_vec(), cancel)
+     }
+ 
+     fn drain(&mut self, cancel: &AtomicBool) -> bool {
+@@ -328,6 +340,11 @@ impl<B: Board> Sink for Speaker<B> {
+         if self.stream.is_none() {
+             return true;
+         }
++        let ringing = self.voicing.tail_frames() * dl2::FORMAT.frame_bytes();
++        if ringing > 0 && !self.shaped(vec![0; ringing], cancel) {
++            self.finish();
++            return false;
++        }
+         let tail = vec![0u8; BUFFER_FRAMES as usize * dl2::FORMAT.frame_bytes()];
+         let drained = self.feed(&tail, cancel, false)
+             && self
+@@ -345,9 +362,13 @@ impl<B: Board> Sink for Speaker<B> {
+     fn healthy(&self) -> bool {
+         !self.latched
+     }
++
++    fn owns_volume(&self) -> bool {
++        V::OWNS_VOLUME
++    }
+ }
+ 
+-impl<B: Board> Drop for Speaker<B> {
++impl<B: Board, V: Voicing> Drop for Speaker<B, V> {
+     fn drop(&mut self) {
+         self.finish();
+     }
+@@ -795,7 +816,7 @@ pub(crate) mod tests {
+         }
+     }
+ 
+-    pub(crate) fn fixture(ceiling: i32) -> (Speaker<FakeBoard>, Handle) {
++    pub(crate) fn fixture(ceiling: i32) -> (Speaker<FakeBoard, Ceiling>, Handle) {
+         let handle = Handle::default();
+         let speaker = Speaker::new(
+             FakeBoard(Arc::clone(&handle)),
+@@ -840,7 +861,11 @@ pub(crate) mod tests {
+         }
+     }
+ 
+-    fn stream(speaker: &mut Speaker<FakeBoard>, frames: usize, cancel: &AtomicBool) -> bool {
++    fn stream(
++        speaker: &mut Speaker<FakeBoard, Ceiling>,
++        frames: usize,
++        cancel: &AtomicBool,
++    ) -> bool {
+         speaker.begin(dl2::FORMAT);
+         speaker.write(&data(frames, 1000), cancel) && speaker.drain(cancel)
+     }
+@@ -1018,7 +1043,7 @@ pub(crate) mod tests {
+         assert!(speaker.healthy());
+     }
+ 
+-    fn latched(speaker: &mut Speaker<FakeBoard>, handle: &Handle, reason: &str) {
++    fn latched(speaker: &mut Speaker<FakeBoard, Ceiling>, handle: &Handle, reason: &str) {
+         assert_eq!(count(handle, "silence"), 1, "{reason}");
+         assert!(!speaker.healthy(), "{reason}");
+         let opens = lock(handle).opens;
+@@ -1075,7 +1100,7 @@ pub(crate) mod tests {
+         latched(&mut speaker, &handle, "disarm");
+     }
+ 
+-    fn has(speaker: &Speaker<FakeBoard>, reason: &str) -> bool {
++    fn has(speaker: &Speaker<FakeBoard, Ceiling>, reason: &str) -> bool {
+         speaker.reasons().iter().any(|known| known.contains(reason))
+     }
+ 
+@@ -1149,7 +1174,7 @@ pub(crate) mod tests {
+         assert_eq!(lock(&handle).off_calls, 2);
+     }
+ 
+-    fn mid_answer(speaker: &mut Speaker<FakeBoard>, cancel: &AtomicBool) -> (bool, bool) {
++    fn mid_answer(speaker: &mut Speaker<FakeBoard, Ceiling>, cancel: &AtomicBool) -> (bool, bool) {
+         speaker.begin(dl2::FORMAT);
+         let first = speaker.write(&data(500, 1000), cancel);
+         (first, speaker.write(&data(500, 2000), cancel))
+diff --git a/agent/src/speaker_cli.rs b/agent/src/speaker_cli.rs
+index 744fe33..6b9e665 100644
+--- a/agent/src/speaker_cli.rs
++++ b/agent/src/speaker_cli.rs
+@@ -8,14 +8,18 @@ use crate::{
+     stop::Closing,
+     voice::Voice,
+ };
++use opendot_speaker_dsp::{Rate, Refusal, Tuning, store::Marker};
+ use std::{
+     ffi::OsString,
+-    sync::Arc,
++    path::Path,
++    sync::{Arc, Mutex, PoisonError},
+     time::{Duration, Instant},
+ };
+ 
+ pub const OUTPUT_FLAG: &str = "--output";
+ pub const CEILING_FLAG: &str = "--speaker-ceiling-dbfs";
++const PROFILE: &str = "/mnt/data/opendot/speaker/profile";
++const MARKER: &str = "/run/opendot-speaker-profile-in-use";
+ const SETTLE: Duration = Duration::from_millis(3500);
+ 
+ pub struct Setup {
+@@ -27,6 +31,38 @@ pub struct Installed {
+     pub playback: Arc<dyn Playback>,
+     pub player: Option<Arc<Player>>,
+     pub output: Arc<Output>,
++    in_use: InUse,
++}
++
++type InUse = Arc<Mutex<Option<Marker>>>;
++
++pub fn flat() -> Tuning {
++    Tuning::flat(Rate::Hz96000, Refusal::Missing)
++}
++
++fn load() -> (Tuning, InUse) {
++    let owner = unsafe { libc::geteuid() };
++    let (bytes, marker) =
++        opendot_speaker_dsp::store::open(Path::new(PROFILE), Path::new(MARKER), owner);
++    (
++        Tuning::load(bytes, Rate::Hz96000),
++        Arc::new(Mutex::new(marker)),
++    )
++}
++
++fn stopped_cleanly(in_use: &InUse) {
++    let marker = in_use.lock().unwrap_or_else(PoisonError::into_inner).take();
++    if let Some(Err(error)) = marker.map(Marker::stopped_cleanly) {
++        eprintln!("output: the next start plays flat: {error}");
++    }
++}
++
++fn closed_cleanly(in_use: &InUse, output: &Output) {
++    if output.failed() {
++        eprintln!("output: the speaker failed, the next start plays flat");
++    } else {
++        stopped_cleanly(in_use);
++    }
+ }
+ 
+ pub enum Failure {
+@@ -118,14 +154,19 @@ pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
+ pub fn build(
+     sources: Vec<Origin>,
+     ceiling: Ceiling,
++    tuning: Tuning,
+     output: Arc<Output>,
+     voice: Option<Arc<Voice>>,
+ ) -> Result<Arc<Player>, Failure> {
+-    use crate::{speaker::Speaker, speaker_board::Hardware};
+-    let speaker = Hardware::production()
+-        .and_then(|board| Speaker::new(board, ceiling))
++    use crate::{
++        speaker::Speaker,
++        speaker_board::Hardware,
++        speaker_tone::{Tone, processor},
++    };
++    output.set_percent(0, "the speaker start");
++    let speaker = Tone::new(tuning, ceiling, Arc::clone(&output), processor())
++        .and_then(|tone| Speaker::new(Hardware::production()?, tone))
+         .map_err(Failure::Unavailable)?;
+-    eprintln!("output: speaker, ceiling {} dBFS", ceiling.dbfs());
+     crate::player_with_sink(sources, Box::new(speaker), output, voice, true)
+         .map_err(Failure::Unbuildable)
+ }
+@@ -134,6 +175,7 @@ pub fn build(
+ pub fn build(
+     _sources: Vec<Origin>,
+     _ceiling: Ceiling,
++    _tuning: Tuning,
+     _output: Arc<Output>,
+     _voice: Option<Arc<Voice>>,
+ ) -> Result<Arc<Player>, Failure> {
+@@ -144,33 +186,39 @@ pub fn build(
+ 
+ pub fn install(setup: Setup, voice: &Arc<Voice>) -> Result<Installed, String> {
+     let output = Arc::new(Output::default());
++    let (tuning, in_use) = load();
+     let built = build(
+         setup.sources,
+         setup.ceiling,
++        tuning,
+         Arc::clone(&output),
+         Some(Arc::clone(voice)),
+     );
+-    installed(built, output)
++    installed(built, output, in_use)
+ }
+ 
+ fn installed(
+     built: Result<Arc<Player>, Failure>,
+     output: Arc<Output>,
++    in_use: InUse,
+ ) -> Result<Installed, String> {
+     match built {
+         Ok(player) => Ok(Installed {
+             playback: player.clone(),
+             player: Some(player),
+             output,
++            in_use,
+         }),
+         Err(Failure::Unbuildable(reason)) => Err(reason),
+         Err(Failure::Unavailable(reason)) => {
+             eprintln!("output: speaker unavailable, continuing without playback: {reason}");
+             output.fail();
++            stopped_cleanly(&in_use);
+             Ok(Installed {
+                 playback: Arc::new(Unavailable),
+                 player: None,
+                 output,
++                in_use,
+             })
+         }
+     }
+@@ -180,14 +228,19 @@ impl Drop for Installed {
+     fn drop(&mut self) {
+         if let Some(player) = &self.player {
+             player.close();
+-            player.wait_closed(Instant::now() + SETTLE);
++            if !player.wait_closed(Instant::now() + SETTLE) {
++                return;
++            }
+         }
++        closed_cleanly(&self.in_use, &self.output);
+     }
+ }
+ 
+ pub struct Both {
+     player: Arc<Player>,
+     other: Arc<dyn Closing>,
++    output: Arc<Output>,
++    in_use: InUse,
+ }
+ 
+ impl Closing for Both {
+@@ -198,15 +251,21 @@ impl Closing for Both {
+ 
+     fn wait_closed(&self, deadline: Instant) -> bool {
+         let player = self.player.wait_closed(deadline);
+-        self.other.wait_closed(deadline) && player
++        let closed = self.other.wait_closed(deadline) && player;
++        if closed {
++            closed_cleanly(&self.in_use, &self.output);
++        }
++        closed
+     }
+ }
+ 
+ pub fn closing(other: Arc<dyn Closing>, installed: Option<&Installed>) -> Arc<dyn Closing> {
+-    match installed.and_then(|installed| installed.player.as_ref()) {
+-        Some(player) => Arc::new(Both {
++    match installed.and_then(|installed| Some((installed.player.as_ref()?, installed))) {
++        Some((player, installed)) => Arc::new(Both {
+             player: Arc::clone(player),
+             other,
++            output: Arc::clone(&installed.output),
++            in_use: Arc::clone(&installed.in_use),
+         }),
+         None => other,
+     }
+@@ -360,7 +419,7 @@ mod tests {
+         let output = Arc::new(Output::default());
+         let built = Err(Failure::Unbuildable("no backend".into()));
+         assert_eq!(
+-            installed(built, output).err().as_deref(),
++            installed(built, output, InUse::default()).err().as_deref(),
+             Some("no backend")
+         );
+     }
+@@ -402,7 +461,7 @@ mod tests {
+         link.problem_reported(false);
+         let voice = Arc::new(Voice::synthetic());
+         let built = Err(Failure::Unavailable("no amplifier".into()));
+-        let installed = installed(built, Arc::clone(&output)).unwrap();
++        let installed = installed(built, Arc::clone(&output), InUse::default()).unwrap();
+         assert!(installed.player.is_none());
+         let refusal = Err("the speaker is unavailable".to_string());
+         assert_eq!(installed.playback.announce("u", Order::now()), refusal);
+@@ -416,4 +475,22 @@ mod tests {
+         assert!(closing.wait_closed(Instant::now()));
+         drop(installed);
+     }
++
++    #[test]
++    fn a_failed_speaker_keeps_its_marker_and_a_clean_stop_removes_it() {
++        let base = std::env::temp_dir().join(format!("opendot-marker-{}", std::process::id()));
++        std::fs::create_dir(&base).unwrap();
++        let path = base.join("in-use");
++        for failed in [true, false] {
++            let (_, marker) = opendot_speaker_dsp::store::open(&base.join("none"), &path, 0);
++            let in_use = Arc::new(Mutex::new(marker));
++            let output = Output::default();
++            if failed {
++                output.fail();
++            }
++            closed_cleanly(&in_use, &output);
++            assert_eq!(path.exists(), failed);
++        }
++        std::fs::remove_dir(&base).unwrap();
++    }
+ }
+diff --git a/agent/src/speaker_guest.rs b/agent/src/speaker_guest.rs
+index 90a3032..7b59dc4 100644
+--- a/agent/src/speaker_guest.rs
++++ b/agent/src/speaker_guest.rs
+@@ -235,7 +235,7 @@ impl Fixture {
+         }
+     }
+ 
+-    fn speaker(&self, dbfs: i32) -> Speaker<Guest> {
++    fn speaker(&self, dbfs: i32) -> Speaker<Guest, Ceiling> {
+         Speaker::new(self.board(), Ceiling::new(dbfs).unwrap()).unwrap()
+     }
+ 
+diff --git a/agent/src/speaker_tone.rs b/agent/src/speaker_tone.rs
+new file mode 100644
+index 0000000..4116e33
+--- /dev/null
++++ b/agent/src/speaker_tone.rs
+@@ -0,0 +1,214 @@
++use crate::output::Output;
++use opendot_peripherals::{files::Tree, thermal};
++use opendot_speaker_dsp::{Ceiling, Engine, Layout, Rate, Start, Tuning};
++use std::{
++    sync::Arc,
++    time::{Duration, Instant},
++};
++
++const TEMPERATURE_EVERY: Duration = Duration::from_secs(10);
++
++pub trait Voicing {
++    const OWNS_VOLUME: bool;
++
++    fn begin(&mut self);
++    fn shape(&mut self, pcm: &mut [u8]) -> bool;
++    fn tail_frames(&self) -> usize;
++}
++
++type Thermometer = Box<dyn FnMut() -> Option<f64> + Send>;
++
++pub struct Tone {
++    engine: Engine,
++    output: Arc<Output>,
++    thermometer: Thermometer,
++    measured: Option<Instant>,
++}
++
++pub fn processor() -> Thermometer {
++    let mut reader = thermal::Reader::default();
++    let files = Tree::new("/");
++    Box::new(move || {
++        let temperature = reader.read(&files).ok()?;
++        Some(f64::from(temperature.millidegrees) / 1000.0)
++    })
++}
++
++impl Tone {
++    pub fn new(
++        tuning: Tuning,
++        requested: super::speaker::Ceiling,
++        output: Arc<Output>,
++        thermometer: Thermometer,
++    ) -> Result<Self, String> {
++        if tuning.rate() != Rate::Hz96000 {
++            return Err("the speaker tuning is not for 96 kHz".into());
++        }
++        let ceiling = Ceiling::new(requested.dbfs()).ok_or("the speaker ceiling is refused")?;
++        let engine = Engine::new(tuning, ceiling);
++        match engine.tuning().outcome() {
++            Ok(source) => eprintln!("output: speaker profile loaded, source {source:?}"),
++            Err(reason) => eprintln!("output: speaker plays flat: {reason}"),
++        }
++        eprintln!("output: speaker ceiling {} dBFS", engine.ceiling().dbfs());
++        Ok(Self {
++            engine,
++            output,
++            thermometer,
++            measured: None,
++        })
++    }
++
++    fn measure(&mut self, now: Instant) {
++        let due = self
++            .measured
++            .is_none_or(|at| now.saturating_duration_since(at) >= TEMPERATURE_EVERY);
++        if due {
++            self.measured = Some(now);
++            self.engine.set_temperature((self.thermometer)(), now);
++        }
++    }
++}
++
++impl Voicing for Tone {
++    const OWNS_VOLUME: bool = true;
++
++    fn begin(&mut self) {
++        let now = Instant::now();
++        self.measure(now);
++        let level = self.output.level();
++        self.engine.begin(
++            Start {
++                percent: level.percent,
++                muted: level.muted,
++                bypass: false,
++            },
++            now,
++        );
++    }
++
++    fn shape(&mut self, pcm: &mut [u8]) -> bool {
++        let now = Instant::now();
++        self.measure(now);
++        let level = self.output.level();
++        self.engine.set_level(level.percent, level.muted);
++        let limit = self.engine.ceiling().limit().unsigned_abs();
++        self.engine.process_s16le(pcm, Layout::Stereo, now).is_ok()
++            && pcm
++                .as_chunks::<2>()
++                .0
++                .iter()
++                .all(|pair| i16::from_le_bytes(*pair).unsigned_abs() <= limit)
++    }
++
++    fn tail_frames(&self) -> usize {
++        self.engine.tail_frames()
++    }
++}
++
++#[cfg(test)]
++impl Voicing for super::speaker::Ceiling {
++    const OWNS_VOLUME: bool = false;
++
++    fn begin(&mut self) {}
++
++    fn shape(&mut self, pcm: &mut [u8]) -> bool {
++        let scaled = self.apply(pcm);
++        pcm.copy_from_slice(&scaled);
++        true
++    }
++
++    fn tail_frames(&self) -> usize {
++        0
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{
++        dl2::Dl2,
++        pcm::{Attenuated, Format, Sink},
++        speaker::{
++            Speaker,
++            tests::{FakeBoard, Handle, lock},
++        },
++    };
++    use opendot_speaker_dsp::Refusal;
++    use std::sync::atomic::AtomicBool;
++
++    fn play(percent: u8, muted: bool, requested: i32, celsius: Option<f64>) -> (Vec<i16>, usize) {
++        let output = Arc::new(Output::default());
++        output.set_percent(percent, "test");
++        output.set_muted(muted, "test");
++        let tone = Tone::new(
++            Tuning::flat(Rate::Hz96000, Refusal::Missing),
++            crate::speaker::Ceiling::new(requested).unwrap(),
++            Arc::clone(&output),
++            Box::new(move || celsius),
++        )
++        .unwrap();
++        let tail = tone.tail_frames();
++        let handle = Handle::default();
++        let speaker = Speaker::new(FakeBoard(Arc::clone(&handle)), tone).unwrap();
++        let mut chain = Attenuated::new(Dl2::new(speaker, Arc::clone(&output)), output);
++        let wave: Vec<u8> = (0..48_000usize)
++            .flat_map(|frame| {
++                let sample = if (frame / 24) % 2 == 0 {
++                    i16::MAX
++                } else {
++                    i16::MIN
++                };
++                let bytes = sample.to_le_bytes();
++                [bytes[0], bytes[1], bytes[0], bytes[1]]
++            })
++            .collect();
++        let cancel = AtomicBool::new(false);
++        chain.begin(Format {
++            rate: 48_000,
++            channels: 2,
++        });
++        assert!(chain.write(&wave, &cancel));
++        assert!(chain.drain(&cancel));
++        assert!(chain.healthy());
++        let played = lock(&handle)
++            .played
++            .as_chunks::<2>()
++            .0
++            .iter()
++            .map(|pair| i16::from_le_bytes(*pair))
++            .collect();
++        (played, tail)
++    }
++
++    fn peak(pcm: &[i16]) -> f64 {
++        f64::from(pcm.iter().map(|s| s.unsigned_abs()).max().unwrap())
++    }
++
++    #[test]
++    fn the_whole_chain_stays_under_the_flat_ceiling_and_plays_its_tail() {
++        let limit = 32_768.0 * 10f64.powf(-31.0 / 20.0);
++        for requested in [-12, -31] {
++            let (played, tail) = play(100, false, requested, Some(30.0));
++            assert!(peak(&played) <= limit);
++            assert!(peak(&played) > limit * 0.6);
++            assert!(played.len() >= (96_000 + tail) * 2);
++        }
++    }
++
++    #[test]
++    fn the_volume_is_applied_once_and_zero_and_mute_are_exact_silence() {
++        let quiet = peak(&play(10, false, -31, Some(30.0)).0);
++        let limit = 32_768.0 * 10f64.powf(-31.0 / 20.0);
++        assert!(quiet > limit * 0.08 && quiet < limit * 0.2, "{quiet}");
++        assert_eq!(peak(&play(0, false, -31, Some(30.0)).0), 0.0);
++        assert_eq!(peak(&play(100, true, -31, Some(30.0)).0), 0.0);
++    }
++
++    #[test]
++    fn an_unreadable_temperature_plays_twelve_decibels_quieter() {
++        let warm = peak(&play(100, false, -31, Some(30.0)).0);
++        let unknown = peak(&play(100, false, -31, None).0);
++        assert!((20.0 * (unknown / warm).log10() + 12.0).abs() < 0.2);
++    }
++}
+diff --git a/speaker-dsp/Cargo.toml b/speaker-dsp/Cargo.toml
+index 72e5549..98ff8fb 100644
+--- a/speaker-dsp/Cargo.toml
++++ b/speaker-dsp/Cargo.toml
+@@ -5,18 +5,6 @@ edition = "2024"
+ license = "MIT OR Apache-2.0"
+ publish = false
+ 
+-[workspace]
+-
+ [dependencies]
+ libc = { version = "0.2.191", default-features = false }
+ sha2 = { version = "0.11", default-features = false }
+-
+-[profile.dev]
+-opt-level = 2
+-
+-[profile.release]
+-strip = true
+-lto = true
+-codegen-units = 1
+-opt-level = 3
+-panic = "abort"
