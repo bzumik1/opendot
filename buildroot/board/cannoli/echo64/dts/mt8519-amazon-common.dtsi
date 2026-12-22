@@ -60,7 +60,7 @@
 		adsp@50000000 { reg = <0 0x50000000 0 0xf00000>; no-map; };
 	};
 
-	led_power: fixedregulator@6 {
+	led_power: regulator-led-power {
 		compatible = "regulator-fixed";
 		regulator-name = "led_power";
 		gpio = <&pio 64 0>;
@@ -71,7 +71,7 @@
 		pinctrl-0 = <&led_power_pins>;
 	};
 
-	sdio_fixed_3v3: fixedregulator@0 {
+	sdio_fixed_3v3: regulator-sdio-3v3 {
 		compatible = "regulator-fixed";
 		regulator-name = "sdio_power";
 		regulator-min-microvolt = <3300000>;
@@ -79,7 +79,7 @@
 		enable-active-high;
 	};
 
-	sdio_fixed_1v8_io: fixedregulator@1 {
+	sdio_fixed_1v8_io: regulator-sdio-1v8 {
 		compatible = "regulator-fixed";
 		regulator-name = "sdio_io";
 		regulator-min-microvolt = <1800000>;
@@ -99,7 +99,7 @@
 		compatible = "gpio-keys";
 		autorepeat;
 
-		volumeup_button: button@0 {
+		volumeup_button: button-volume-up {
 			debounce-interval = <50>;
 			label = "volumeup";
 			linux,input-type = <1>;
@@ -107,7 +107,7 @@
 			gpios = <&cpld 1 1>;
 		};
 
-		volumedown_button: button@1 {
+		volumedown_button: button-volume-down {
 			debounce-interval = <50>;
 			label = "volumedown";
 			linux,input-type = <1>;

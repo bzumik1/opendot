@@ -7,9 +7,9 @@
 	compatible = "amazon,cannoli", "mediatek,mt8519";
 
 	/* Defined in mt8519-amazon-common.dtsi; listed first only to fix its place in the tree. */
-	fixedregulator@6 { };
+	regulator-led-power { };
 
-	reset_adc: fixedregulator@7 {
+	reset_adc: regulator-reset-adc {
 		compatible = "regulator-fixed";
 		regulator-name = "reset_adc";
 		gpio = <&cpld 9 0>;
@@ -65,7 +65,7 @@
 /delete-node/ &pwm;
 
 &gpio_keys {
-	action_button: button@2 {
+	action_button: button-action {
 		debounce-interval = <50>;
 		label = "action";
 		linux,input-type = <1>;
@@ -73,7 +73,7 @@
 		gpios = <&pio 41 1>;
 	};
 
-	mute_button: button@3 {
+	mute_button: button-mute {
 		debounce-interval = <50>;
 		label = "mute";
 		linux,input-type = <1>;
@@ -81,7 +81,7 @@
 		gpios = <&cpld 3 1>;
 	};
 
-	mute_switch: button@4 {
+	mute_switch: switch-mute {
 		debounce-interval = <50>;
 		label = "mute_state";
 		linux,input-type = <5>;
