@@ -968,6 +968,57 @@ mod tests {
         }
     }
 
+    fn timer_event(timers: &timers::Timers, kind: u64, id: &str, left: u64) {
+        let payload = timers::tests::message(kind, id, "", left, left, kind < 2);
+        timers.receive(timers::decode(&payload).unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_timer_lights_the_ring_below_the_ceiling_and_action_silences_it() {
+        for (name, ceiling) in [
+            ("simulated-lp5036:26:set-is-muted", 26),
+            ("simulated-lp5036:1:set-is-muted", 1),
+            (BOTH[1], 20),
+        ] {
+            let mut panel = panel(name);
+            let (timers, _) = timers::tests::service(timers::RING_LIMIT);
+            assert!(panel.voice.set_timers(Arc::clone(&timers)));
+            panel.voice.set_mute(voice::Mute::Off);
+            verified(&mut panel);
+            let voice = Arc::clone(&panel.voice);
+            let link = voice.attach().unwrap();
+            subscribe(&link);
+            timer_event(&timers, 0, "a", 600);
+            panel.step(clock());
+            let full = colors(&panel);
+            assert_eq!(full, vec![full[0]; 12]);
+            assert_eq!(full[0].1.iter().max(), Some(&ceiling));
+            timer_event(&timers, 3, "b", 0);
+            let mut seen = std::collections::BTreeSet::new();
+            let end = Instant::now() + timers::LIGHT_STEP * 9;
+            while Instant::now() < end {
+                let wait = panel.step(clock()).unwrap();
+                assert!(wait <= clock() + timers::LIGHT_STEP);
+                assert_eq!(scene_name(panel.shown.as_ref().unwrap()), "ringing");
+                let ring = colors(&panel);
+                assert_eq!(ring, vec![ring[0]; 12]);
+                assert!(ring[0].1.iter().all(|value| *value <= ceiling));
+                seen.insert(ring[0].1);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(seen.len(), if ceiling == 1 { 1 } else { 5 });
+            act(&mut panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "idle");
+            assert_eq!(scene_name(panel.shown.as_ref().unwrap()), "countdown");
+            act(&mut panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "starting");
+            panel.voice.stop();
+            panel.voice.set_mute(voice::Mute::On);
+            panel.step(clock());
+            assert!(dark(&panel) || colors(&panel).iter().all(|c| c.1 == [0; 3]));
+        }
+    }
+
     #[test]
     fn only_simulated_peripherals_exist() {
         for (name, chip, polarity) in [

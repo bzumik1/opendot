@@ -3116,6 +3116,137 @@ pub(crate) mod tests {
         assert_eq!(voice.status().run, 2);
     }
 
+    fn timed(
+        voice: &Voice,
+    ) -> (
+        Arc<crate::timers::Timers>,
+        Arc<crate::timers::tests::FakeChimer>,
+    ) {
+        let (timers, chimer) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(voice.set_timers(Arc::clone(&timers)));
+        assert!(!voice.set_timers(Arc::clone(&timers)));
+        (timers, chimer)
+    }
+
+    fn timer_event(client: &mut NoiseClient, kind: u64, id: &str, left: u64) {
+        let payload = crate::timers::tests::message(kind, id, "", left, left, kind < 2);
+        client.send(crate::timers::EVENT as u16, &payload);
+        sync(client);
+    }
+
+    #[test]
+    fn timers_are_offered_only_when_they_are_kept() {
+        let (voice, _, mut client) = ready(timing());
+        assert_eq!(voice.features(), 5);
+        timer_event(&mut client, 3, "a", 0);
+        assert_eq!(command(&voice, "timers"), Err("the timers are off".into()));
+        timed(&voice);
+        assert_eq!(voice.features(), 13);
+        client.send(DEVICE_INFO, &[]);
+        let info = client.expect(10);
+        assert!(Fields::new(&info).any(|f| matches!(f, Ok((17, Value::Varint(13))))));
+    }
+
+    #[test]
+    fn a_timer_is_kept_while_the_client_is_away() {
+        let (voice, addr, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 0, "a", 600);
+        timer_event(&mut client, 0, "b", 1);
+        assert!(timers.describe().starts_with("2 running"));
+        drop(client);
+        crate::timers::tests::wait("the end", || {
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 1 ringing")
+        });
+        let mut client = connect(addr);
+        timer_event(&mut client, 2, "a", 0);
+        assert!(timers.describe().starts_with("1 running"));
+        subscribe(&mut client, 4);
+        timer_event(&mut client, 2, "a", 0);
+        timer_event(&mut client, 3, "b", 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("0 running, 0 paused, 1 ringing")
+        );
+        assert_eq!(command(&voice, "dismiss"), Ok(()));
+        assert_eq!(command(&voice, "dismiss"), Err("no timer rings".into()));
+    }
+
+    #[test]
+    fn a_bad_timer_event_does_not_end_the_connection_and_a_broken_one_does() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 9, "a", 5);
+        timer_event(&mut client, 0, "", 5);
+        assert!(timers.describe().starts_with("0 running"));
+        full_run(&voice, &mut client, 2);
+        client.send(crate::timers::EVENT as u16, &[0x12, 200]);
+        assert!(client.receive().is_none());
+    }
+
+    #[test]
+    fn a_ringing_timer_follows_the_microphone_mute() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, chimer) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        crate::timers::tests::wait("the melody", || !chimer.sounds().is_empty());
+        for mute in [Mute::On, Mute::Unknown] {
+            voice.set_mute(mute);
+            assert_eq!(timers.light(Instant::now()), crate::timers::Light::None);
+            voice.set_mute(Mute::Off);
+            assert_ne!(timers.light(Instant::now()), crate::timers::Light::None);
+        }
+        voice.set_mute(Mute::On);
+        assert_eq!(command(&voice, "stop"), Ok(()));
+        assert!(timers.describe().contains("0 ringing"));
+    }
+
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
+        all(feature = "ul9-button", opendot_ul9)
+    ))]
+    #[test]
+    fn the_action_button_silences_a_timer_before_it_starts_a_run() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 0, "a", 600);
+        timer_event(&mut client, 3, "b", 0);
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Err(Refused::Dismissed));
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        expect_silence(&mut client);
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Ok(()));
+        accept(&mut client);
+        let payload = crate::timers::tests::message(3, "c", "", 0, 0, false);
+        timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+        assert!(voice.occupied());
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Ok(()));
+        assert!(timers.describe().contains("1 ringing"));
+    }
+
+    #[cfg(feature = "simulated-voice-input")]
+    #[test]
+    fn the_wake_word_silences_a_timer_before_it_starts_a_run() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        let heard = voice.listening().unwrap();
+        assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Dismissed));
+        assert!(timers.describe().contains("0 ringing"));
+        assert_eq!(voice.wake(heard, "okay nabu"), Ok(()));
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some("okay nabu")));
+    }
+
     #[test]
     fn slow_cancellation_keeps_the_next_run_out_of_the_old_pipeline() {
         for before_answer in [true, false] {

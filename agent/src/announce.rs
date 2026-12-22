@@ -1961,6 +1961,143 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_timer_sound_plays_whole_and_follows_the_volume() {
+        for percent in [100, 50] {
+            let h = harness(dead_origin());
+            h.plain();
+            h.output.set_percent(percent, "test");
+            let started = h.player.chime(Sound::Finished(9), false).unwrap();
+            assert!(h.player.playing());
+            let report = settle(&h.player);
+            assert_eq!(report.outcome, Outcome::Finished);
+            assert_eq!(report.format, Some(chime::FORMAT));
+            assert!((report.seconds - started.length.as_secs_f64()).abs() < 1e-3);
+            let whole = chime::samples(Sound::Finished(9));
+            assert_eq!(report.frames, whole.len() as u64);
+            let played = h.samples();
+            assert_eq!(played.len(), whole.len());
+            assert!(
+                played
+                    .iter()
+                    .all(|s| s.unsigned_abs() <= chime::CEILING as u16)
+            );
+            let record = h.record.lock().unwrap();
+            assert_eq!(record.formats, [chime::FORMAT]);
+            assert!(record.largest_block <= CHIME_BLOCK);
+            let peak = |samples: &[i16]| samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            if percent == 100 {
+                assert_eq!(played, whole);
+            } else {
+                assert!(peak(&played) < peak(&whole));
+            }
+        }
+    }
+
+    #[test]
+    fn a_muted_output_plays_a_timer_sound_as_silence() {
+        let h = harness(dead_origin());
+        h.plain();
+        h.output.set_muted(true, "test");
+        h.player.chime(Sound::Finished(9), true).unwrap();
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+        assert!(h.samples().iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn a_timer_sound_never_plays_into_an_open_voice_input() {
+        let h = harness(dead_origin());
+        h.listening.store(true, Ordering::SeqCst);
+        for insist in [false, true] {
+            assert_eq!(
+                h.player.chime(Sound::Finished(0), insist),
+                Err("the voice input is open".into())
+            );
+        }
+        assert!(!h.player.playing());
+        assert!(h.record.lock().unwrap().formats.is_empty());
+    }
+
+    #[test]
+    fn only_a_finished_timer_replaces_media() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
+            assert_eq!(
+                h.player.chime(sound, false),
+                Err("the output is in use".into())
+            );
+        }
+        h.player.chime(Sound::Finished(0), false).unwrap();
+        assert!(h.player.chime(Sound::Finished(0), true).is_err());
+        let report = settle(&h.player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.format, Some(chime::FORMAT));
+        drop(hold);
+    }
+
+    #[test]
+    fn a_finished_timer_waits_for_speech_until_it_insists() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        let spoken = ticket();
+        h.player
+            .speak(&[&url(script.addr)], Order::now(), spoken.completion())
+            .unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            h.player.chime(Sound::Finished(0), false),
+            Err("the output is in use".into())
+        );
+        assert_eq!(spoken.played(), None);
+        h.player.chime(Sound::Finished(0), true).unwrap();
+        assert!(!played(&spoken));
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+        drop(hold);
+    }
+
+    #[test]
+    fn silence_ends_the_timer_sound_and_nothing_else() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        let sound = h.player.chime(Sound::Finished(9), false).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.silence(sound.id + 1);
+        assert!(h.player.playing());
+        h.player.silence(sound.id);
+        assert!(!h.player.playing());
+        settle(&h.player);
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        h.player.silence(sound.id);
+        assert!(h.player.playing());
+        h.player.stop();
+        settle(&h.player);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_media_stop_reaches_the_timers() {
+        let h = harness(dead_origin());
+        let stops = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&stops);
+        let observer = move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        };
+        assert!(h.player.on_stop(Box::new(observer)));
+        assert!(!h.player.on_stop(Box::new(|| {})));
+        h.player.interrupt();
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        h.player.stop();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        h.player.close();
+        assert!(h.player.chime(Sound::Finished(0), true).is_err());
+    }
+
+    #[test]
     fn plain_media_plays_without_a_cue() {
         let audio = pcm(9600);
         let script = wav(audio.clone());

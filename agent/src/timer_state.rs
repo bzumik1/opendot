@@ -598,3 +598,299 @@ impl Store {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timers::{Book, Parts, RING_LIMIT, Timers, tests as timers_tests};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "opendot-timers-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("timers.json")
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    fn stamp() -> Stamp {
+        Stamp {
+            boot: "0a1b-2c".into(),
+            clock_ms: 5000,
+            wall_ms: Some(PLAUSIBLE_MS + 7),
+        }
+    }
+
+    fn saved(id: &str, name: &str) -> Saved {
+        Saved {
+            id: id.into(),
+            name: name.into(),
+            total_seconds: 300,
+            remaining_ms: 299_500,
+            active: true,
+        }
+    }
+
+    fn sample() -> Snapshot {
+        Snapshot {
+            timers: vec![
+                saved("a", "Čaj \"zelený\" \\ 🍵"),
+                Saved {
+                    active: false,
+                    ..saved("b", "")
+                },
+            ],
+            ringing: vec![Rang {
+                id: "c".into(),
+                name: "pizza".into(),
+                left_ms: 1,
+            }],
+        }
+    }
+
+    const PLAIN: &str = r#"{"version":1,"boot":"","clock_ms":0,"wall_ms":null,"timers":[{"id":"a","name":"","total_seconds":2,"remaining_ms":2000,"active":true}],"ringing":[]}"#;
+
+    #[test]
+    fn the_documented_text_is_what_is_written_and_read() {
+        let (stamp, snapshot) = decode(PLAIN.as_bytes()).unwrap();
+        assert_eq!(encode(&stamp, &snapshot).trim_end(), PLAIN);
+        let text = encode(&self::stamp(), &sample());
+        assert_eq!(decode(text.as_bytes()), Ok((self::stamp(), sample())));
+        let spaced = PLAIN.replace(',', " ,\n ").replace(':', " : ");
+        assert_eq!(decode(spaced.as_bytes()), Ok((stamp, snapshot)));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let changed = [
+            ("\"version\":1", "\"version\":2"),
+            ("\"version\":1,", ""),
+            ("\"version\":1,", "\"version\":1,\"version\":1,"),
+            ("\"ringing\":[]", "\"ringing\":[],\"more\":1"),
+            ("\"ringing\"", "\"ranging\""),
+            ("\"boot\":\"\"", "\"boot\":\"../x\""),
+            ("\"clock_ms\":0", "\"clock_ms\":-1"),
+            ("\"clock_ms\":0", "\"clock_ms\":1.5"),
+            ("\"clock_ms\":0", "\"clock_ms\":00"),
+            ("\"clock_ms\":0", "\"clock_ms\":18446744073709551616"),
+            ("\"wall_ms\":null", "\"wall_ms\":\"now\""),
+            ("\"id\":\"a\"", "\"id\":\"\""),
+            ("\"id\":\"a\"", "\"id\":\"\\u0007\""),
+            ("\"name\":\"\"", "\"name\":\"\\u000a\""),
+            ("\"name\":\"\"", "\"name\":\"\\ud800\""),
+            ("\"name\":\"\"", "\"name\":\"\\q\""),
+            ("\"total_seconds\":2", "\"total_seconds\":4294967296"),
+            ("\"remaining_ms\":2000", "\"remaining_ms\":2001"),
+            ("\"active\":true", "\"active\":1"),
+            ("\"active\":true", "\"active\":[[[[[]]]]]"),
+            (
+                "\"ringing\":[]",
+                "\"ringing\":[{\"id\":\"a\",\"name\":\"\",\"left_ms\":1}]",
+            ),
+        ];
+        for (from, to) in changed {
+            assert!(PLAIN.contains(from));
+            let text = PLAIN.replacen(from, to, 1);
+            assert!(decode(text.as_bytes()).is_err(), "{text}");
+        }
+        assert!(decode(b"").is_err());
+        assert!(decode(&[0xff]).is_err());
+        assert!(decode(format!("{PLAIN}x").as_bytes()).is_err());
+        assert!(decode("[".repeat(MAX_BYTES).as_bytes()).is_err());
+        assert!(decode(format!("{PLAIN}{}", " ".repeat(MAX_BYTES)).as_bytes()).is_err());
+        for end in 0..PLAIN.len() {
+            assert!(decode(&PLAIN.as_bytes()[..end]).is_err());
+        }
+        let text = encode(&stamp(), &sample()).into_bytes();
+        for index in 0..text.len() {
+            for byte in [0, b'"', b'\\', b'9', b'{', 0xc3] {
+                let mut broken = text.clone();
+                broken[index] = byte;
+                let _ = decode(&broken);
+            }
+        }
+        let many = Snapshot {
+            timers: (0..=MAX_TIMERS)
+                .map(|n| saved(&n.to_string(), ""))
+                .collect(),
+            ringing: Vec::new(),
+        };
+        assert!(decode(encode(&stamp(), &many).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_largest_state_fits() {
+        for name in ["\"", "\\", "\u{10ffff}"] {
+            let name = name.repeat(crate::timers::MAX_NAME_CHARS);
+            let id = |n: usize| format!("{}{n:02}", "\"".repeat(62));
+            let stamp = Stamp {
+                boot: "a".repeat(MAX_BOOT),
+                clock_ms: u64::MAX,
+                wall_ms: Some(u64::MAX),
+            };
+            let snapshot = Snapshot {
+                timers: (0..MAX_TIMERS)
+                    .map(|n| Saved {
+                        total_seconds: u32::MAX,
+                        remaining_ms: u64::from(u32::MAX) * 1000,
+                        active: false,
+                        ..saved(&id(n), &name)
+                    })
+                    .collect(),
+                ringing: (0..MAX_RINGING)
+                    .map(|n| Rang {
+                        id: id(MAX_TIMERS + n),
+                        name: name.clone(),
+                        left_ms: RING_LIMIT.as_millis() as u64,
+                    })
+                    .collect(),
+            };
+            let text = encode(&stamp, &snapshot);
+            assert!(text.len() <= MAX_BYTES, "{}", text.len());
+            assert_eq!(decode(text.as_bytes()), Ok((stamp, snapshot)));
+        }
+    }
+
+    #[test]
+    fn the_time_away_comes_from_the_best_clock_there_is() {
+        let ms = Duration::from_millis;
+        let then = stamp();
+        let same_boot = Stamp {
+            clock_ms: 8000,
+            wall_ms: Some(PLAUSIBLE_MS + 900_000),
+            ..stamp()
+        };
+        assert_eq!(same_boot.since(&then), ms(3000));
+        let other_boot = Stamp {
+            boot: "ff".into(),
+            ..same_boot.clone()
+        };
+        assert_eq!(other_boot.since(&then), ms(899_993));
+        let no_wall = Stamp {
+            wall_ms: None,
+            ..other_boot.clone()
+        };
+        assert_eq!(no_wall.since(&then), Duration::ZERO);
+        let earlier = Stamp {
+            wall_ms: Some(PLAUSIBLE_MS),
+            ..other_boot
+        };
+        assert_eq!(earlier.since(&then), Duration::ZERO);
+        let unknown = Stamp {
+            boot: String::new(),
+            wall_ms: None,
+            ..same_boot
+        };
+        assert_eq!(unknown.since(&unknown), Duration::ZERO);
+        let (first, second) = (Stamp::now(), Stamp::now());
+        assert!(second.since(&first) < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_state_is_written_whole_private_and_read_back() {
+        let directory = Directory::new();
+        let store = Store::open(directory.file()).unwrap();
+        assert!(store.load().is_none());
+        for _ in 0..50 {
+            store.put(&Snapshot::default());
+        }
+        store.put(&sample());
+        store.close(soon());
+        let mode = fs::metadata(directory.file()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+        let (snapshot, elapsed) = Store::open(directory.file()).unwrap().load().unwrap();
+        assert_eq!(snapshot, sample());
+        assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_link_a_directory_and_a_damaged_file_are_ignored() {
+        let directory = Directory::new();
+        let real = directory.0.join("real");
+        fs::write(&real, PLAIN).unwrap();
+        symlink(&real, directory.file()).unwrap();
+        let store = Store::open(directory.file()).unwrap();
+        assert!(store.load().is_none());
+        store.put(&sample());
+        store.close(soon());
+        assert_eq!(fs::read_to_string(&real).unwrap(), PLAIN);
+        assert_eq!(store.load().unwrap().0, sample());
+        fs::write(directory.file(), "{").unwrap();
+        assert!(store.load().is_none());
+        fs::remove_file(directory.file()).unwrap();
+        fs::create_dir(directory.file()).unwrap();
+        assert!(store.load().is_none());
+        assert!(Store::open(PathBuf::from("/")).is_err());
+    }
+
+    fn timers(path: PathBuf) -> Arc<Timers> {
+        Timers::start(Parts {
+            chimer: None,
+            busy: Box::new(|| false),
+            store: Some(Store::open(path).unwrap()),
+            limit: RING_LIMIT,
+        })
+        .unwrap()
+    }
+
+    fn started(timers: &Timers, id: &str, seconds: u64) {
+        let payload = timers_tests::message(0, id, "tea", seconds, seconds, true);
+        timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+    }
+
+    #[test]
+    fn timers_go_on_after_a_restart() {
+        let directory = Directory::new();
+        let first = timers(directory.file());
+        started(&first, "a", 600);
+        started(&first, "b", 700);
+        first.close();
+        assert!(first.wait_closed(soon()));
+        let second = timers(directory.file());
+        assert!(second.describe().starts_with("2 running, 0 paused"));
+        second.close();
+        assert!(second.wait_closed(soon()));
+        let (_, kept) = decode(&fs::read(directory.file()).unwrap()).unwrap();
+        assert!(kept.timers[0].remaining_ms > 590_000);
+        let book = Book::restore(RING_LIMIT, kept, Duration::ZERO, Instant::now());
+        assert_eq!(book.counts(), (2, 0, 0));
+    }
+
+    #[test]
+    fn timers_run_in_memory_when_nothing_can_be_written() {
+        let directory = Directory::new();
+        let timers = timers(directory.0.join("absent").join("timers.json"));
+        timers.gate(true);
+        started(&timers, "a", 600);
+        started(&timers, "b", 0);
+        timers_tests::wait("the end", || timers.describe().contains("1 ringing"));
+        timers.close();
+        assert!(timers.wait_closed(soon()));
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+}

@@ -1129,6 +1129,8 @@ mod tests {
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
+            ("--timers", true),
+            ("--playback-disabled", true),
             ("--output", output),
             ("--announce-source", announce),
             ("--announce-ca", https),
@@ -1144,7 +1146,10 @@ mod tests {
             .collect();
         assert_eq!(listed, supported);
         for (flag, supported) in options {
-            let refused = refusal(&[flag, "x", "--end", "x"]);
+            let refused = match flag {
+                "--playback-disabled" => refusal(&[flag, "--end", "x"]),
+                _ => refusal(&[flag, "x", "--end", "x"]),
+            };
             let known = refused != format!("unknown option {flag}");
             let unusable = !voice_input
                 && !(wake && flag == "--wake-word")
@@ -1159,7 +1164,7 @@ mod tests {
         }
         let text = usage();
         assert!(text.starts_with(
-            "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n       opendot-agent check\n"
+            "Usage: opendot-agent status\n       opendot-agent serve [OPTION [VALUE]]...\n       opendot-agent check\n"
         ));
         for (option, meaning) in OPTIONS {
             assert!(text.contains(&format!("\n  {option}\n      {meaning}")));
@@ -1246,6 +1251,8 @@ mod tests {
             ("--announce-capture", "needs --announce-source"),
             ("--peripherals", "needs --voice and --ring-history"),
             ("--ring-history", "needs --peripherals"),
+            ("--timers", "needs --voice"),
+            ("--playback-disabled", "takes no value"),
         ] {
             if let Some((_, text)) = meaning(flag) {
                 assert!(
@@ -1255,6 +1262,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn timers_need_a_voice_and_a_place() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let memory = [&device[..], &["--timers", "memory"]].concat();
+        assert_eq!(refusal(&memory), "--timers needs --voice");
+        let (voice, _) = synthetic_voice();
+        assert!(keep_timers("/", &voice, None).is_err());
+        let timers = keep_timers("memory", &voice, None).unwrap();
+        assert_eq!(voice.features() & timers::FEATURE, timers::FEATURE);
+        assert!(keep_timers("memory", &voice, None).is_err());
+        stop::Closing::close(&*timers);
+    }
+
+    #[test]
+    fn the_playback_switch_takes_no_value() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let refused =
+            refusal(&[&["--playback-disabled"], &device[..], &["--timers", "x"]].concat());
+        assert_eq!(refused, "--timers needs --voice");
+        assert_eq!(
+            refusal(&["--playback-disabled", "yes", "x"]),
+            "unknown option yes"
+        );
     }
 
     #[test]
