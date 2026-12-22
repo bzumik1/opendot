@@ -1,6 +1,6 @@
 # Wi-Fi from Home Assistant over Bluetooth (Improv via BLE)
 
-Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a Rust ATT/GATT implementation, a button state machine and an optional standalone service. The shipping image does not include that service.
+Status: [Improv via BLE](https://www.home-assistant.io/integrations/improv_ble/) has a Rust ATT/GATT implementation, a button state machine and two builds of an optional standalone service: `opendot-improv` in `peripherals/` and the separately packaged [`opendot-improv-ble`](#the-opendot-improv-ble-package). The shipping image includes neither. Everything here is checked offline or in a guest. No phone or Home Assistant has provisioned a physical Echo with it, and [what still needs the bench](#verified-offline-and-still-open) is listed below.
 
 On 20 December 2026 a [read-only check of the bench](https://github.com/bzumik1/opendot/issues/1#issuecomment-7888849449) found `hci0` bound to `btmtksdio`, with both Bluetooth rfkill flags clear. Neither `bluetoothd` nor `opendot-improv` was installed on the command path or running. The check did not change radio power or test advertising, GATT or a connection. The [combined build](audio.md#combined-build-through-patch-0016) enables `CONFIG_BT_LE` and `CONFIG_BT_MTKSDIO` and omits BlueZ. It has not booted on this bench.
 
@@ -78,6 +78,7 @@ The scripts and saved outputs are private local files and are not part of the re
 |---|---|
 | Button input | a key event from the Echo's buttons (`/dev/input/event*`): long press opens or closes the window, short press authorizes. Owned by one small input service; nothing else opens the window |
 | [`opendot-improv`](../peripherals/src/improv_service.rs) | Owns the button reader and drives one BLE controller during the window. Returns to waiting for the next physical gesture after the window closes. |
+| [`opendot-improv-ble`](../improv-ble/src/service.rs) | The same contract behind a replaceable BLE backend, as its own crate and Buildroot package. Only one button owner can run. |
 | [WifiTrial](../peripherals/src/improv/wifi.rs) | Takes credentials in memory and requires a storage callback. Only a successful callback cancels restoration. The `saved_trial` factory supplies the callback with the `improv-store` feature. The optional service calls it during an authorized trial. |
 | Persistent Wi-Fi settings | a file OpenDot owns, preferred at boot when valid (`/data/opendot/wpa_supplicant.conf` next to `/data/opendot/api.key`) |
 | Agent | The boot helper imports the saved profile. The running server follows address changes. |
@@ -102,6 +103,110 @@ Build with `cargo build --locked --release -p opendot-peripherals --features imp
 If the binary is present at `/usr/bin/opendot-improv` and the normal configuration is absent, [S41wifi](../buildroot/board/cannoli/rootfs-overlay/etc/init.d/S41wifi) invokes `--prepare-empty`. The helper creates only a private runtime supplicant configuration without networks and takes the recovery lock during preparation. It refuses to overwrite an existing runtime file or ignore a saved, staged or previous profile. DHCP starts without waiting for association so a later trial can request a lease. An interrupted preparation that leaves a file in RAM prevents a second preparation until the runtime state is cleared. Installing this binary alone does not start the service or change the stage 1 boot requirements.
 
 The ARM64 lab uses RAM-backed UBIFS, a virtual input device and the real service executable. With synthetic boot properties it checks both slots, duplicate starts, restart, stop and refusal of missing, malformed or non-normal handoffs. It checks empty preparation, refusal of a second owner, a long gesture without a Bluetooth controller, SIGTERM and device removal. The isolated supplicant lab separately starts with no networks and checks cancellation and commit. Neither lab tests physical Bluetooth, obtains a real wireless lease or changes a physical Echo.
+
+## The `opendot-improv-ble` package
+
+The [`improv-ble`](../improv-ble/src/lib.rs) crate is a thin service over the protocol, radio, Wi-Fi trial and storage code in `peripherals/`. It adds no second protocol stack and no crates.io dependency that `opendot-improv` does not already have. What it adds is a seam between the service and the radio, and a test suite on both sides of it.
+
+- **[Backend](../improv-ble/src/backend.rs).** `BleBackend` opens a window and `BleWindow` steps it. `KernelBackend` implements both with the Linux management socket and the ATT listener described below. The tests supply a simulated radio.
+- **[Gate](../improv-ble/src/gate.rs).** Reads the buttons without `EVIOCGRAB`, so other readers still see every short press. It takes the advisory lock on the evdev inode that the other two button owners take, so a second owner refuses to start. A mute press without a following switch report blocks Action.
+- **[Service](../improv-ble/src/service.rs).** Waits for the gesture, checks the store, opens the radio and drives it every 20 ms at most. Bluetooth is not touched before the gesture. A failed window is reported and the service waits for the next gesture. The radio stays off if more than 250 ms pass between the button release and the end of the store check. Loss of the button device ends the process, and nothing restarts it before the next boot or a manual `start`.
+- **[Notices](../improv-ble/src/notice.rs).** The log has a fixed set of messages with an error kind at most. A failed save has its own message, because an error after the final rename can leave the new profile in place. No type in this crate stores an SSID or a passphrase.
+- **[System calls](../improv-ble/src/sys.rs).** The only unsafe code of the crate: one handler for SIGTERM and SIGINT, and the monotonic clock.
+
+`opendot-improv-ble` without arguments runs the service. `--managed` also maintains the readiness and stop files of the init script, `--check-store` tests for the writable profile store and `--version` prints the version. Anything else exits with status 2.
+
+**Why no BlueZ.** A BlueZ backend would add `bluetoothd`, D-Bus and GLib to the image and a second owner of the controller. Its GPL-2.0 daemon would be a separate process and so no licence obstacle. The kernel already provides what one advertisement and one ATT peer need, and the service then has no daemon to start, supervise or stop.
+
+**Identify is not offered.** Capabilities stay zero. The LED ring has its own owner, and no safe interface for a third process exists yet.
+
+**A crash or a failed cleanup can leave the controller on.** The service powers Bluetooth off when a window ends, also on an error or a stop. SIGKILL and a panic, which aborts in a release build, skip that step, and a controller that refuses a command during the cleanup ends it early. The advertisement then ends by itself after at most 60 s, but the controller stays powered. A later window does not turn it off either, because it restores the power state it found, so a restart of the Echo is the way back. While the old advertisement still exists, a new window fails. The commands that could clean this up are private to `peripherals/`.
+
+**No `recover-hold`.** The service coordinates with [Wi-Fi recovery](wifi-recovery.md) through the file lock and the restore marker described under [DHCP evidence](#dhcp-evidence) and [profile restoration](#isolated-profile-restoration), not by creating `/run/wifi/recover-hold`. That file is a person's manual hold: a trial refuses to start while it exists and never removes it. The kernel releases the lock on every exit, including SIGKILL, which a file created by the service could not guarantee.
+
+### Enable it
+
+The package is off by default and no defconfig selects it. To include it, add one line to `buildroot/configs/opendot_cannoli_defconfig`:
+
+```
+BR2_PACKAGE_OPENDOT_IMPROV_BLE=y
+```
+
+`tools/build-image.sh` has no switch for it yet and writes `.config` again from the defconfig on every run, so a line added to `.config` is lost there. Do not set `OPENDOT_IMPROV=1` in the same build: the build stops with an error, because both services want the same buttons and radio.
+
+A change in `improv-ble/`, `peripherals/`, `Cargo.toml`, `Cargo.lock` or `.cargo/config.toml` rebuilds the package on the next build. A different Rust toolchain does not; run `make opendot-improv-ble-dirclean` first. Switching the package off removes its files from the target directory. A kernel that is already built does not pick up the options below by itself; run `make linux-reconfigure` in the Buildroot output directory after switching the package on. The package declares no licence, because the repository has none for this code yet.
+
+The package installs `/usr/bin/opendot-improv-ble`, `/etc/init.d/S43opendot-improv-ble` and the reviewed crate notices. The [init script](../buildroot/package/opendot-improv-ble/S43opendot-improv-ble) has the same start conditions as the S43 script under [Standalone provisioning](#standalone-provisioning): slot A or B, normal boot reason, zero trial flag and a writable store. On the current read-only system the store check fails, so it starts nothing.
+
+`S41wifi` runs `--prepare-empty` only for `/usr/bin/opendot-improv`. The new package therefore needs an existing Wi-Fi configuration at boot, even one that no longer works. It changes a network and does not cover a first boot without any.
+
+## Hardware readiness
+
+This compares the tree with what the service needs. Nothing in this table was measured on an Echo for this package.
+
+| Need | In the tree | State |
+|---|---|---|
+| `CONFIG_BT`, `CONFIG_BT_MTKSDIO`, `CONFIG_RFKILL`, `CONFIG_MMC` | [base configuration](../buildroot/board/cannoli/echo64/configs/mt8519-612-base.config) | set. `BT_MTKSDIO` selects `BT_MTK` |
+| `CONFIG_BT_LE` | not named in the base configuration | on through the Linux 6.12.120 Kconfig default. The resolved configuration of a local build has it set |
+| `CONFIG_INPUT_EVDEV`, `CONFIG_KEYBOARD_GPIO` | base configuration | set |
+| Bluetooth firmware | `/lib/firmware/mediatek/mt7663pr2h.bin` from [opendot-mt7663-firmware](../buildroot/package/opendot-mt7663-firmware/opendot-mt7663-firmware.mk) | installed in the root filesystem and copied into the stage 1 initramfs, which the built-in driver needs. `btmtksdio` requests this name for SDIO ID 7663 |
+| Wi-Fi firmware on the same chip | `mt7663_n9_v3.bin`, plus the patch file above | installed the same way |
+| Shared patch semaphore and slow power-up | echo64 patches [0008](../buildroot/board/cannoli/echo64/patches/mt8519-612/0008-wifi-mt76-mt7615-retry-patch-semaphore.patch), [0012](../buildroot/board/cannoli/echo64/patches/mt8519-612/0012-bluetooth-btmtksdio-retry-low-power-cmd.patch) and [0015](../buildroot/board/cannoli/echo64/patches/mt8519-612/0015-mmc-pwrseq-simple-hold-reset-pre-power-on.patch) | applied. Wi-Fi waits for the Bluetooth patch download, the low-power command is retried, and the SDIO reset pulse is longer |
+| SDIO bus in the device tree | `mmc1` in [mt8519-amazon-common.dtsi](../buildroot/board/cannoli/echo64/dts/mt8519-amazon-common.dtsi) | non-removable, SDIO interrupt, reset sequence on GPIO 68. Bluetooth needs no node of its own because SDIO enumerates the function |
+| Bluetooth public address | no property in the device tree and no code that sets one | the address is whatever the chip reports. The radio guard refuses an all-zero or all-ones address. Whether it is unique per unit is not known |
+| Action, Mute and the mute switch | [cannoli device tree](../buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts), codes 138 and 113 and switch 14 | present. Physical timing and switch polarity remain open |
+| BlueZ, D-Bus | not in the image | not needed |
+| Writable `userdata` at `/data` | mounted read-only | **blocks the service** |
+
+These are the kernel options, for a configuration that does not start from the echo64 base. The package requests the same ones through Buildroot's kernel fixups, which leaves an option that is already set alone.
+
+```
+CONFIG_BT=y
+CONFIG_BT_LE=y
+CONFIG_BT_MTKSDIO=y
+CONFIG_RFKILL=y
+CONFIG_INPUT_EVDEV=y
+```
+
+`BT_RFCOMM` and `BT_BNEP` in the base configuration are not used by this service.
+
+## Offline checks of the package
+
+`sh tools/improv-ble-check.sh` runs four stages, or only the ones named on its command line. It needs a Rust toolchain, Docker and unprivileged user namespaces. Set `OPENDOT_HEAVY_LOCK` to a file to share a build lock with other checkouts.
+
+| Stage | What it does |
+|---|---|
+| `rust` | formatting, Clippy with warnings as errors, the test suite, and a comparison of the crate's dependency set with that of `opendot-improv` |
+| `lab` | the real Wi-Fi trial, lease guard, DHCP hook and profile store in a private user, network and mount namespace |
+| `shell` | ShellCheck and BusyBox `ash` syntax checks, then the init script against a stand-in service |
+| `arm64` | a static `aarch64-unknown-linux-musl` build, ELF checks, the test suite and command line checks under `qemu-aarch64` |
+
+The test suite has these parts.
+
+- **[Protocol](../improv-ble/tests/protocol.rs).** UUIDs and advertisement bytes. Every length, truncation, extension and single-byte change of a command against a separate reference parser, then 60,000 random frames from a fixed seed. Hostile clients before and after authorization. Credentials cannot be read back over GATT. Quotes, newlines, backslashes and control characters in both fields.
+- **[Service](../improv-ble/tests/service.rs).** The service loop on virtual time with evdev records, a simulated radio and a simulated Improv client: the 5 s gesture, 300 s window, 60 s authorization, second long press, failure and retry, a trial that hangs, storage failure, termination, lost input, mute and a broken link. Captured notices are searched for the SSID and passphrase.
+- **[Gate](../improv-ble/tests/gate.rs).** Mute presses without a switch report, a mute key held at start or found after an overflow, incomplete reports and a flood of reports.
+- **[Store](../improv-ble/tests/store.rs).** 60 writer processes are killed with SIGKILL while saving. Every time the profile that loads afterwards is a complete old or new one.
+- **[Wi-Fi lab](../improv-ble/tests/wifi_lab.rs).** A wrong passphrase leaves the network and stored profile untouched and a retry succeeds. The recovery lock is held during a trial and free afterwards. A manual hold refuses the trial and stays in place.
+- **[Command line](../improv-ble/tests/cli.rs).** Arguments, error output, the button lock and termination.
+
+### Verified offline and still open
+
+| Checked offline | Needs the bench Echo |
+|---|---|
+| wire format, state machine and time limits | advertising, connection and range of the MT7663 |
+| trial, rollback and publication against a simulated supplicant | a real association and DHCP lease, and Wi-Fi during advertising on the shared chip |
+| process death while saving | power loss during a NAND write |
+| button logic on synthetic evdev records | press timing and mute switch polarity |
+| init script conditions with a stand-in service | start from a real boot, and power-off of the controller afterwards |
+| protocol against the simulated client here and the library in the mock run above | the Home Assistant flow over the air |
+
+Read the results with these limits.
+
+- The simulated radio passes ATT messages in the same process. Inside a window it feeds button events one at a time with the current time, where the real listener passes the whole batch with its own timestamps. The batch rules have their own tests in `peripherals/`. The kernel sockets are covered by the ARM64 guest runs described below, which use `opendot-improv` code and not this binary.
+- User-mode QEMU passes system calls to the host kernel, so it checks the ARM64 code and not the OpenDot kernel.
+- The supplicant reports a wrong passphrase only by not completing. The client sees `UNABLE_TO_CONNECT` after the 45 s limit, not at once.
+- The request buffers and the passphrase are overwritten with zeros after use. These are ordinary writes, which a compiler may in principle remove, and no test inspects freed memory. The copy of the SSID in the [trial](../peripherals/src/improv/wifi.rs) is freed without being cleared.
 
 ## Linux button owner
 
