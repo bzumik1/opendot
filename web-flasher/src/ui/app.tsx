@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import type { Action, Snapshot } from '../core/backend'
 import { plan, type Step } from '../core/plan'
 import type { Hosts, Session } from '../host/types'
-import { Backup, Copy, Extract, Unconfirmed } from './backup'
+import { Backup, Copy, Extract, SecondLost, Unconfirmed } from './backup'
 import { CheckpointPanel, Preflight } from './checkpoint'
 import { Connect } from './connect'
 import { Finish } from './finish'
@@ -207,6 +207,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
           <ErrorBox problem={problem} position={snap.position} rollback={snap.mode === 'rollback'} started={snap.started} />
           <Working />
           <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
+          <SecondLost step={step} />
           <Unconfirmed />
           {step.stage === 6 && snap.mode === 'forward' ? <StepList /> : null}
           {snap.mode === 'forward' && step.stage !== 6 ? <Verified lines={snap.verified.slice(-3)} title={t.install.verifiedTitle} /> : null}

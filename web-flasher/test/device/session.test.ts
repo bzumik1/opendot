@@ -1,15 +1,15 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import type { Host } from '../../src/core/backend'
 import { Engine } from '../../src/core/engine'
-import type { Journal } from '../../src/core/journal'
+import type { Journal, Manifest } from '../../src/core/journal'
 import { capacity, plan } from '../../src/core/plan'
-import { digestSource } from '../../src/core/store'
+import { digestSource, DownloadStore, type Store } from '../../src/core/store'
 import { DiskStore, type Bench } from '../../testkit/node'
 import { isOld, stages } from './stages'
 
-const { from } = stages('copy', 'attach-1', 'attach-2', 'attach-4', 'adopt')
+const { make, from } = stages('backup', 'copy', 'attach-1', 'attach-2', 'attach-4', 'adopt')
 
 const flip = (file: string, at: number): void => {
   const data = readFileSync(file)
@@ -155,7 +155,163 @@ describe('files of the way back', () => {
   })
 })
 
+describe('the second folder', () => {
+  const paired = async (): Promise<{ bench: Bench; second: DiskStore }> => {
+    const bench = from('copy')
+    const second = new DiskStore(join(bench.root, 'second'))
+    bench.second = second
+    const engine = await bench.engine()
+    await engine.act({ type: 'step', at: 'forward/copy', input: {} })
+    await bench.drive(engine, 'attach-1')
+    bench.second = null
+    return { bench, second }
+  }
+  const revision = (store: DiskStore): number => (JSON.parse(readFileSync(join(store.root, 'session.json'), 'utf8')) as Journal).revision
+  const equal = (bench: Bench, second: DiskStore, path: string): boolean =>
+    readFileSync(join(bench.store.root, path)).equals(readFileSync(join(second.root, path)))
+
+  test('that is gone after a reload stops the installation before the flash is opened', async () => {
+    const { bench, second } = await paired()
+    rmSync(join(second.root, 'package/uboot'))
+    const engine = await bench.engine()
+    expect(engine.snapshot().mirror).toBe('lost')
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_COPY' })
+    expect(isOpen(bench)).toBe(false)
+    bench.second = second
+    await engine.pair()
+    expect(engine.snapshot().mirror).toBe('kept')
+    expect(equal(bench, second, 'package/uboot')).toBe(true)
+    await engine.act({ type: 'step', at: 'forward/attach-1', input: {} })
+    for (const path of ['session.json', 'presave/opendot.tar']) expect(equal(bench, second, path), path).toBe(true)
+  })
+
+  test('is taken up again by itself when the program starts with it', async () => {
+    const { bench, second } = await paired()
+    rmSync(join(second.root, 'package/uboot'))
+    bench.second = second
+    const engine = await bench.engine()
+    expect(engine.snapshot().mirror).toBe('kept')
+    expect(equal(bench, second, 'package/uboot')).toBe(true)
+  })
+
+  test('can be given up in words', async () => {
+    const { bench, second } = await paired()
+    const before = revision(second)
+    const engine = await bench.engine()
+    await engine.act({ type: 'link', link: 'serial' })
+    await engine.act({ type: 'step', at: 'forward/attach-1', input: { phrase: 'ONE COPY' } })
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/cold-a', mirror: 'none' })
+    expect(revision(second)).toBe(before)
+  })
+
+  test('is never written when it belongs to something else', async () => {
+    const { bench, second } = await paired()
+    const file = join(second.root, 'session.json')
+    const own = readFileSync(file, 'utf8')
+    const journal = JSON.parse(own) as Journal
+    const manifest = join(second.root, 'backup/manifest.json')
+    const list = readFileSync(manifest, 'utf8')
+    bench.second = second
+    const refused = async (): Promise<void> => {
+      const engine = await bench.engine()
+      const before = readFileSync(file, 'utf8')
+      expect(engine.snapshot().mirror).toBe('lost')
+      await expect(engine.pair()).rejects.toMatchObject({ code: 'E_COPY' })
+      await engine.act({ type: 'link', link: 'serial' })
+      await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_COPY' })
+      await engine.act({ type: 'unlink' })
+      expect(readFileSync(file, 'utf8')).toBe(before)
+    }
+    writeFileSync(file, JSON.stringify({ ...journal, nonce: 'f'.repeat(16) }))
+    await refused()
+    writeFileSync(file, JSON.stringify({ ...journal, revision: journal.revision + 1000 }))
+    await refused()
+    writeFileSync(file, own)
+    writeFileSync(manifest, list.replace(/"sha256":"[0-9a-f]{64}"/, `"sha256":"${'0'.repeat(64)}"`))
+    await refused()
+  })
+
+  test('with another session in it is refused before the first copy', async () => {
+    const { second } = await paired()
+    const bench = make()
+    await bench.drive(await bench.engine(), 'copy')
+    bench.second = second
+    const before = readFileSync(join(second.root, 'session.json'), 'utf8')
+    await expect((await bench.engine()).act({ type: 'step', at: 'forward/copy', input: {} })).rejects.toMatchObject({ code: 'E_COPY' })
+    expect(readFileSync(join(second.root, 'session.json'), 'utf8')).toBe(before)
+  })
+
+  test('that fails while the settings are saved stops the keys, not the saving', async () => {
+    const { bench, second } = await paired()
+    let broken = false
+    const weak: Store = {
+      label: 'weak',
+      open: (path) => second.open(path),
+      remove: (path) => second.remove(path),
+      create: async (path) => {
+        if (path === 'presave/opendot.tar') broken = true
+        if (broken) throw new Error('no space')
+        return second.create(path)
+      },
+    }
+    const before = bench.userdata()
+    const engine = await Engine.open(host(bench, { second: weak }), bench.tuning())
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_COPY' })
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/provision', mirror: 'lost' })
+    expect(bench.userdata()).toEqual(before)
+    await engine.act({ type: 'step', at: 'forward/provision', input: { phrase: 'ONE COPY' } })
+    expect(engine.snapshot().at).toBe('forward/cold-a')
+  })
+
+  test('is not needed for the way back', async () => {
+    const { bench, second } = await paired()
+    bench.second = second
+    await bench.drive(await bench.engine(), 'cold-a')
+    bench.second = null
+    const engine = await bench.engine()
+    expect(engine.snapshot().mirror).toBe('lost')
+    await bench.goBack(engine)
+    isOld(bench)
+  })
+})
+
 describe('the session file', () => {
+  test('may be chosen after a restart of the flasher', async () => {
+    const bench = from('attach-1')
+    const downloads = new DownloadStore(() => {})
+    for (const path of readdirSync(bench.store.root, { recursive: true }) as string[]) {
+      const file = join(bench.store.root, path)
+      if (statSync(file).isFile()) await downloads.confirm([new File([readFileSync(file)], `opendot--${path.replaceAll('/', '--')}`)])
+    }
+    let offered: File[] = []
+    const store = new DownloadStore((name, blob) => void offered.push(new File([blob], name)))
+    Object.assign(store, { blobs: (downloads as unknown as { blobs: unknown }).blobs })
+    const again = async (): Promise<void> => {
+      const files = offered
+      offered = []
+      expect((await store.confirm(files)).refused).toEqual([])
+    }
+    const engine = await Engine.open(
+      host(bench, { store: store as never, unconfirmed: () => store.unconfirmed(), seal: () => store.seal() }),
+      bench.tuning(),
+    )
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_CONFIRM' })
+    expect(isOpen(bench)).toBe(false)
+    await again()
+    bench.power()
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_AGAIN' })
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/backup', canRollback: false })
+    for (let turn = 0; turn < 12 && engine.snapshot().at !== 'forward/cold-a'; turn++) {
+      await again()
+      await engine.act({ type: 'step', at: engine.snapshot().at, input: { phrase: 'ONE COPY' } }).catch((error: { code: string }) => expect(error.code).toBe('E_CONFIRM'))
+    }
+    expect(engine.snapshot().at).toBe('forward/cold-a')
+  })
+
   test('must be safe before the flash is opened and before the keys are written', async () => {
     const bench = from('attach-1')
     const before = bench.userdata()
@@ -180,6 +336,27 @@ describe('the session file', () => {
 })
 
 describe('a repeated backup', () => {
+  test('that began on another Echo takes nothing over from it', async () => {
+    const bench = from('backup')
+    const engine = await bench.engine()
+    await engine.act({ type: 'link', link: 'serial' })
+    bench.dropAfter = bench.sent + 3000
+    await expect(engine.act({ type: 'step', at: 'forward/backup', input: {} })).rejects.toMatchObject({ code: 'E_LINK' })
+    const list = (): Manifest => JSON.parse(readFileSync(join(bench.store.root, 'backup/manifest.json'), 'utf8')) as Manifest
+    const first = list().parts[0] as Manifest['parts'][number]
+    const flash = join(bench.base, `root/dev/mtd${first.mtd}`)
+    const data = readFileSync(flash)
+    data.fill(0x5a, 100, 300)
+    writeFileSync(flash, data)
+    bench.power()
+    await engine.act({ type: 'link', link: 'serial' })
+    await engine.act({ type: 'step', at: 'forward/backup', input: {} })
+    const { parts } = list()
+    expect(new Set(parts.map((part) => part.boot)).size).toBe(1)
+    expect(parts[0]?.boot).not.toBe(first.boot)
+    expect(parts[0]?.sha256).not.toBe(first.sha256)
+  })
+
   test('of another Echo leaves the first backup alone', async () => {
     const bench = from('attach-1')
     const { idmePeb } = JSON.parse(readFileSync(join(bench.store.root, 'session.json'), 'utf8')) as Journal

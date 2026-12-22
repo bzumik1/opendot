@@ -1,10 +1,11 @@
 import type { Client, Host, Snapshot } from '../core/backend'
+import { partPath, readManifest } from '../core/backup'
 import { text } from '../core/bytes'
 import { Engine } from '../core/engine'
 import { provisionWifi } from '../core/improv'
 import { readJournal, writeJournal, type Journal } from '../core/journal'
 import { Stop } from '../core/stop'
-import { DownloadStore, isSessionFile, type Source, type Store, type Writer } from '../core/store'
+import { DownloadStore, isManifestFile, isSessionFile, type Source, type Store, type Writer } from '../core/store'
 import { openGatt } from './bluetooth'
 import { hold, type LockEnvironment } from './guard'
 import { newer, remember, type Keep } from './mirror'
@@ -20,8 +21,7 @@ export interface BrowserEnvironment extends LockEnvironment, PickerEnvironment {
   keep: Keep | null
 }
 
-const withMirror = (inner: DownloadStore, keep: Keep | null): Store => {
-  if (!keep) return inner
+const withMirror = (inner: DownloadStore, keep: Keep, onKept: (kept: boolean) => void): Store => {
   return {
     get label() {
       return inner.label
@@ -46,9 +46,9 @@ const withMirror = (inner: DownloadStore, keep: Keep | null): Store => {
             at += part.length
           }
           try {
-            await remember(keep, JSON.parse(text(whole)) as Journal)
+            onKept(await remember(keep, JSON.parse(text(whole)) as Journal))
           } catch {
-            return
+            onKept(false)
           }
         },
       }
@@ -61,6 +61,7 @@ interface Parts {
   storage: 'folder' | 'downloads'
   downloads: DownloadStore | null
   first: FileSystemDirectoryHandle | null
+  kept: () => boolean
 }
 
 const start = async (env: BrowserEnvironment, parts: Parts): Promise<Session> => {
@@ -82,6 +83,7 @@ const start = async (env: BrowserEnvironment, parts: Parts): Promise<Session> =>
       },
       unconfirmed: () => parts.downloads?.unconfirmed() ?? [],
       seal: () => parts.downloads?.seal() ?? true,
+      kept: parts.kept,
     }
     const engine = await Engine.open(host)
     const listeners = new Set<() => void>()
@@ -124,8 +126,16 @@ const start = async (env: BrowserEnvironment, parts: Parts): Promise<Session> =>
         ? async () => {
             const second = await pickFolder(env, 'opendot-second')
             await separateFolders(first, second)
+            const before = host.second
             host.second = folderStore(second)
-            announce()
+            try {
+              await engine.pair()
+            } catch (error) {
+              host.second = before
+              throw error
+            } finally {
+              announce()
+            }
           }
         : null,
       confirmFiles: downloads
@@ -162,7 +172,7 @@ const start = async (env: BrowserEnvironment, parts: Parts): Promise<Session> =>
 
 export const openFolderSession = async (env: BrowserEnvironment): Promise<Session> => {
   const handle = await pickFolder(env, 'opendot-session')
-  return start(env, { store: folderStore(handle), storage: 'folder', downloads: null, first: handle })
+  return start(env, { store: folderStore(handle), storage: 'folder', downloads: null, first: handle, kept: () => true })
 }
 
 const hashes = (journal: Journal): Map<string, string> => {
@@ -186,17 +196,25 @@ export const openDownloadSession = async (env: BrowserEnvironment, files: Iterab
   const chosen = [...files]
   const journal = await chosenJournal(downloads, chosen.filter(isSessionFile), env.keep)
   const wanted = journal ? hashes(journal) : new Map<string, string>()
-  const { refused } = await downloads.confirm(chosen.filter((file) => !isSessionFile(file)), wanted)
+  const others = chosen.filter((file) => !isSessionFile(file))
+  if (journal?.attached) {
+    await downloads.confirm(others.filter(isManifestFile))
+    for (const part of (await readManifest(downloads))?.parts ?? []) wanted.set(partPath(part), part.sha256)
+  }
+  const { refused } = await downloads.confirm(others, wanted)
   if (refused.length > 0) {
     throw new Stop('E_FILE', `These files are not the ones of this session: ${refused.slice(0, 5).join(', ')}. Choose the right copies, or leave them out.`)
   }
   if (journal?.attached) {
-    const needed = [...wanted.keys()].filter((path) => /^(old|records|presave)\//.test(path))
+    const needed = [...wanted.keys()].filter((path) => /^(old|records|presave|backup)\/|^package\/uboot$/.test(path))
     const missing: string[] = []
     for (const path of ['backup/manifest.json', ...needed]) if (!(await downloads.open(path))) missing.push(path)
     if (missing.length > 0) {
       throw new Stop('E_FILE', `The way back needs more files of this session: ${missing.slice(0, 5).join(', ')}. Choose them all together.`)
     }
   }
-  return start(env, { store: withMirror(downloads, env.keep), storage: 'downloads', downloads, first: null })
+  const { keep } = env
+  let kept = keep !== null
+  const store = keep ? withMirror(downloads, keep, (value) => void (kept = value)) : downloads
+  return start(env, { store, storage: 'downloads', downloads, first: null, kept: () => kept })
 }

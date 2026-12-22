@@ -10,7 +10,7 @@ const MODES: KeyMode[] = ['import', 'no-updates', 'generate']
 const PUBLIC = ['approver.pub', 'controller.pub', 'install.pub', 'control.pub']
 
 export const Keys = (): JSX.Element => {
-  const { snap, run, put, busy } = useApp()
+  const { snap, run, put, busy, session } = useApp()
   const [mode, setMode] = useState<KeyMode>('import')
   const [phrase, setPhrase] = useState('')
   const [changing, setChanging] = useState(false)
@@ -25,6 +25,7 @@ export const Keys = (): JSX.Element => {
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.keys.title}</Heading>
       <p>{t.keys.intro}</p>
+      {session.storage === 'downloads' ? <p class="warning">{t.keys.downloadsWarn}</p> : null}
       {choose ? (
         <>
           <fieldset>
@@ -72,7 +73,7 @@ export const Keys = (): JSX.Element => {
           ) : null}
           {chosen.mode === 'generate' ? (
             <>
-              <p>{t.keys.generatedHelp}</p>
+              <p>{session.storage === 'downloads' ? t.keys.generatedDownloads : t.keys.generatedHelp}</p>
               <ul class="plain">
                 {PUBLIC.map((file) => (
                   <li key={file}>{present(file)}</li>

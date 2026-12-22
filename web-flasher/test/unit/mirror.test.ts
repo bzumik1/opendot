@@ -54,9 +54,18 @@ describe('journal mirror', () => {
     expect(await newer(keep, journal({ revision: 1, nonce: 'fedcba9876543210' }))).toBeNull()
   })
 
+  test('a damaged journal in the browser never replaces the file', async () => {
+    const keep = memory()
+    await keep.set('0123456789abcdef', journal({ revision: 9, attached: true }))
+    expect(await newer(keep, journal())).toBeNull()
+    await keep.set('0123456789abcdef', { ...journal({ revision: 9 }), position: 999 })
+    expect(await newer(keep, journal())).toBeNull()
+  })
+
   test('storage failures never stop the flasher', async () => {
     const broken: Keep = { get: async () => Promise.reject(new Error('x')), set: async () => Promise.reject(new Error('x')) }
-    await expect(remember(broken, journal())).resolves.toBeUndefined()
+    expect(await remember(broken, journal())).toBe(false)
+    expect(await remember(memory(), journal())).toBe(true)
     expect(await newer(broken, journal())).toBeNull()
   })
 

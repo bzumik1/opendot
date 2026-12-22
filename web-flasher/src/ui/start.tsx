@@ -17,7 +17,7 @@ const List = (props: { items: string[] }): JSX.Element => (
 export const Start = (props: { hosts: Hosts; onSession: (session: Session) => void }): JSX.Element => {
   const { hosts } = props
   const caps = hosts.capabilities()
-  const code = hosts.companionCode()
+  const [code] = useState(() => hosts.companionCode())
   const [opening, setOpening] = useState(false)
   const [problem, setProblem] = useState<Problem | null>(null)
   const [earlier, setEarlier] = useState<File[]>([])
@@ -43,7 +43,7 @@ export const Start = (props: { hosts: Hosts; onSession: (session: Session) => vo
   ]
   const error = problem ? (
     <div class="error" role="alert">
-      <p class="error-title">{t.start.companionFailed}</p>
+      <p class="error-title">{code !== null ? t.start.companionFailed : t.start.openFailed}</p>
       <p>{problem.text}</p>
       <p class="help">
         {t.error.code}: <code>{problem.code}</code>

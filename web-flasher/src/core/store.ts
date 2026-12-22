@@ -184,6 +184,8 @@ const parseName = (name: string): { path: string; number: number } | null => {
 
 export const isSessionFile = (file: File): boolean => parseName(file.name)?.path === 'session.json'
 
+export const isManifestFile = (file: File): boolean => parseName(file.name)?.path === 'backup/manifest.json'
+
 interface Kept {
   blob: Blob
   sha256: string

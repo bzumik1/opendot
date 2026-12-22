@@ -1,4 +1,4 @@
-import type { Journal } from '../core/journal'
+import { checkJournal, type Journal } from '../core/journal'
 
 export interface Keep {
   get(nonce: string): Promise<Journal | null>
@@ -51,18 +51,19 @@ export const idbKeep = (factory: IDBFactory): Keep => {
   }
 }
 
-export const remember = async (keep: Keep, journal: Journal): Promise<void> => {
+export const remember = async (keep: Keep, journal: Journal): Promise<boolean> => {
   try {
     await keep.set(journal.nonce, journal)
+    return true
   } catch {
-    return
+    return false
   }
 }
 
 export const newer = async (keep: Keep, journal: Journal): Promise<Journal | null> => {
   try {
     const kept = await keep.get(journal.nonce)
-    return kept && kept.nonce === journal.nonce && kept.revision > journal.revision ? kept : null
+    return kept && kept.nonce === journal.nonce && kept.revision > journal.revision ? checkJournal(kept) : null
   } catch {
     return null
   }

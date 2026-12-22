@@ -38,6 +38,8 @@ export interface Snapshot {
   keyFiles: string[]
   helper: string[]
   unconfirmed: string[]
+  mirror: 'none' | 'kept' | 'lost'
+  kept: boolean
 }
 
 export interface StepInput {
@@ -83,4 +85,5 @@ export interface Host {
   openUsb(): Promise<UsbPipe>
   unconfirmed(): string[]
   seal?(): boolean
+  kept?(): boolean
 }

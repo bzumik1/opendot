@@ -107,14 +107,7 @@ const sound = (journal: Journal): boolean =>
   [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value)) &&
   reported(journal) && (!journal.attached || (digest(journal.volumes.idme_nand) && journal.idmePeb !== null))
 
-export const readJournal = async (store: Store): Promise<Journal | null> => {
-  if (!(await store.open('session.json'))) return null
-  let value: Partial<Journal> | null
-  try {
-    value = JSON.parse(text(await load(store, 'session.json', 1048576))) as Partial<Journal> | null
-  } catch {
-    throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
-  }
+export const checkJournal = (value: Partial<Journal> | null): Journal => {
   const position = value?.position
   if (
     value?.version !== 1 || typeof position !== 'number' || !Number.isInteger(position) || position < 0 ||
@@ -125,6 +118,17 @@ export const readJournal = async (store: Store): Promise<Journal | null> => {
   const journal = { ...newJournal(), ...value } as Journal
   if (!sound(journal)) throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
   return journal
+}
+
+export const readJournal = async (store: Store): Promise<Journal | null> => {
+  if (!(await store.open('session.json'))) return null
+  let value: Partial<Journal> | null
+  try {
+    value = JSON.parse(text(await load(store, 'session.json', 1048576))) as Partial<Journal> | null
+  } catch {
+    throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
+  }
+  return checkJournal(value)
 }
 
 export const writeJournal = (store: Store, journal: Journal): Promise<void> =>

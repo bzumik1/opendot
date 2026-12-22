@@ -16,7 +16,7 @@ import { capacity, expectedAt, plan, stepIndex, type Slot, type Step } from './p
 import { planRecord, readRecord, recordImage, type SlotRecord } from './record'
 import { judgeReport, parseReport, type Report } from './report'
 import { LinkLost, Stop } from './stop'
-import { copyFile, digestSource, load, save, type Source } from './store'
+import { copyFile, digestSource, load, save, type Source, type Store } from './store'
 import { compareIdme, imageLength, pebOf, RAW_PEB, readVolume, scanUbi } from './ubi'
 
 const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'leave']
@@ -51,6 +51,7 @@ export class Engine implements Backend {
   private error: Snapshot['error'] = null
   private log: string[] = []
   private kitChecked = false
+  private mirrored = false
   private openBoot: string | null = null
   private unit: string | null = null
   private present = { flasher: false, versions: [] as string[], approved: false, uboot: false, keyFiles: [] as string[], helper: [] as string[] }
@@ -72,6 +73,7 @@ export class Engine implements Backend {
       }
       await engine.persist()
     }
+    if (host.second) await engine.follow()
     await engine.refresh()
     engine.changed()
     return engine
@@ -125,6 +127,8 @@ export class Engine implements Backend {
       keyFiles: this.present.keyFiles,
       helper: this.present.helper,
       unconfirmed: this.host.unconfirmed(),
+      mirror: journal.copy !== 'done' || journal.mode === 'rollback' ? 'none' : this.mirrored ? 'kept' : 'lost',
+      kept: this.host.kept?.() ?? true,
     }
   }
 
@@ -146,16 +150,79 @@ export class Engine implements Backend {
   private async persist(): Promise<void> {
     this.journal.revision++
     await writeJournal(this.host.store, this.journal)
-    const { second } = this.host
-    if (second && this.journal.copy === 'done') await this.twice(() => writeJournal(second, this.journal))
+    await this.twice((second) => writeJournal(second, this.journal))
   }
 
-  private async twice(work: () => Promise<void>): Promise<void> {
+  private async twice(work: (second: Store) => Promise<void>): Promise<void> {
+    const { second } = this.host
+    if (!second || !this.mirrored || this.journal.copy !== 'done') return
     try {
-      await work()
+      await work(second)
     } catch {
+      this.mirrored = false
       this.note('The second folder could not be updated. Its backup stays as it was')
     }
+  }
+
+  private async ownFolder(second: Store): Promise<void> {
+    const { journal } = this
+    const other = 'The second folder belongs to another session. Nothing was changed in it. Choose another folder.'
+    const theirs = await readJournal(second)
+    if (theirs && theirs.nonce !== journal.nonce) throw new Stop('E_COPY', other)
+    if (theirs && theirs.revision > journal.revision) {
+      throw new Stop('E_COPY', 'The second folder is further on than this session. Open that folder as the session instead.')
+    }
+    const [mine, copied] = [await readManifest(this.host.store), await readManifest(second)]
+    const list = (manifest: Manifest | null): string => JSON.stringify(manifest?.parts.map(({ mtd, index, sha256 }) => [mtd, index, sha256]) ?? null)
+    if (journal.copy === 'done' ? !theirs || list(mine) !== list(copied) : !theirs && copied && list(mine) !== list(copied)) {
+      throw new Stop('E_COPY', 'The second folder does not hold the backup of this session. Nothing was changed in it. Choose the right folder.')
+    }
+  }
+
+  private async sync(second: Store): Promise<void> {
+    const { store } = this.host
+    await this.ownFolder(second)
+    try {
+      for (const path of ['backup/manifest.json', 'package/uboot', 'presave/opendot.tar']) {
+        if (await store.open(path)) await copyFile(store, second, path)
+      }
+      await writeJournal(second, this.journal)
+    } catch {
+      throw new Stop('E_COPY', 'The second folder could not be written.')
+    }
+    this.mirrored = true
+  }
+
+  private async follow(): Promise<void> {
+    const { second } = this.host
+    if (!second || this.mirrored || this.journal.copy !== 'done') return
+    try {
+      await this.sync(second)
+    } catch (error) {
+      this.note(error instanceof Stop ? error.message : 'The second folder could not be read.')
+    }
+  }
+
+  private async paired(input: StepInput): Promise<void> {
+    const { journal } = this
+    if (journal.copy !== 'done' || journal.provision === 'done' || this.mirrored) return
+    if (input.phrase === 'ONE COPY') {
+      journal.copy = 'declined'
+      await this.persist()
+      return
+    }
+    const { second, kind } = this.host
+    if (second) return this.sync(second)
+    throw new Stop('E_COPY', kind === 'companion'
+      ? 'The second folder of this session is not open. Start the program again with --copy-to and that folder, or type ONE COPY to go on without it.'
+      : 'The second folder of this session is not open. Choose it again, or type ONE COPY to go on without it.')
+  }
+
+  async pair(): Promise<void> {
+    const { second } = this.host
+    this.mirrored = false
+    if (!second) return
+    await this.exclusive('Checking the second folder', () => (this.journal.copy === 'done' ? this.sync(second) : this.ownFolder(second)))
   }
 
   private sealed(): void {
@@ -407,14 +474,14 @@ export class Engine implements Backend {
         case 'finish':
           return
         case 'attach':
-          await this.openFlash()
+          await this.openFlash(input)
           await this.advance('Flash content equal to the plan')
           break
         case 'presave':
-          await this.presave()
+          await this.presave(input)
           break
         case 'provision':
-          if (!(await this.provision())) continue
+          if (!(await this.provision(input))) continue
           break
         case 'write':
           await this.write(step)
@@ -601,6 +668,8 @@ export class Engine implements Backend {
   private async copy(input: StepInput): Promise<void> {
     const { store, second } = this.host
     if (second) {
+      this.mirrored = false
+      await this.ownFolder(second)
       const manifest = await verifyBackup(store)
       const paths = [
         'backup/manifest.json', 'backup/SHA256SUMS',
@@ -616,6 +685,7 @@ export class Engine implements Backend {
         }
       }
       this.journal.copy = 'done'
+      this.mirrored = true
       await this.advance('Second copy checked')
       return
     }
@@ -654,8 +724,7 @@ export class Engine implements Backend {
       newB: this.file('new/system_b').sha256.slice(0, 16),
     }
     for (const name of ['first', 'b-only', 'both']) await this.makeRecord(name, builds)
-    const { second } = this.host
-    if (second && journal.copy === 'done') await this.twice(() => copyFile(store, second, 'package/uboot'))
+    await this.twice((second) => copyFile(store, second, 'package/uboot'))
     await this.advance('Release checked')
   }
 
@@ -767,15 +836,16 @@ export class Engine implements Backend {
     return manifest
   }
 
-  private async attach(od: Od1, hello: Hello): Promise<void> {
+  private async attach(od: Od1, hello: Hello, input: StepInput): Promise<void> {
     const { journal } = this
     const { boot } = hello
     if (journal.attached) this.sealed()
     const manifest = await this.checkKit()
-    if (!journal.attached) {
-      const { ubiMtd } = plan.device
-      const stale = manifest.parts.some((part) => part.mtd === ubiMtd && part.boot !== boot)
+    const untouched = journal.mode === 'forward' && (!journal.attached || this.step.all === true)
+    if (untouched) {
+      const stale = manifest.parts.some((part) => part.boot !== boot)
       if (stale || Object.keys(journal.volumes).length === 0) {
+        journal.attached = false
         journal.resume = journal.position
         journal.position = backupStep
         await this.persist()
@@ -787,6 +857,7 @@ export class Engine implements Backend {
       journal.attached = true
       await this.persist()
     }
+    if (untouched) await this.paired(input)
     this.sealed()
     await this.must(['attach'], 'Opening the flash', [])
     try {
@@ -797,12 +868,14 @@ export class Engine implements Backend {
     }
   }
 
-  private async openFlash(): Promise<void> {
+  private async openFlash(input: StepInput): Promise<void> {
     const { journal, step } = this
     const od = this.serial()
+    await this.paired(input)
+    await this.follow()
     const hello = await this.settle(od)
     if (hello.rolling !== null) throw new Stop('E_STATE', 'A rollback is in progress on the Echo.')
-    if (!hello.attached) await this.attach(od, hello)
+    if (!hello.attached) await this.attach(od, hello, input)
     else if (!journal.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
     else await this.sameUnit(hello)
     if (!this.kitChecked) await this.checkKit()
@@ -837,17 +910,18 @@ export class Engine implements Backend {
     this.openBoot = hello.boot
   }
 
-  private async ready(): Promise<Od1> {
+  private async ready(input: StepInput = {}): Promise<Od1> {
     const od = this.serial()
     const hello = await this.settle(od)
-    if (!hello.attached || hello.boot !== this.openBoot) await this.openFlash()
+    if (!hello.attached || hello.boot !== this.openBoot) await this.openFlash(input)
     return od
   }
 
-  private async presave(): Promise<void> {
+  private async presave(input: StepInput): Promise<void> {
     const { journal } = this
     const { store } = this.host
-    const od = await this.ready()
+    await this.paired(input)
+    const od = await this.ready(input)
     const tool = await od.helper()
     if (!plan.rebootTools.includes(sha(tool))) throw new Stop('E_TOOL', 'The flasher holds another restart helper than this program knows.')
     await save(store, 'helper/reboot_arg', tool)
@@ -868,18 +942,18 @@ export class Engine implements Backend {
     }
     await od.remove('presave.tar')
     const { sha256, bytes } = await this.keep('presave/opendot.tar', 'presave/opendot.tar', 0)
-    const { second } = this.host
-    if (second) await copyFile(store, second, 'presave/opendot.tar')
+    await this.twice((second) => copyFile(store, second, 'presave/opendot.tar'))
     journal.presave = { bytes, sha256, boot: this.openBoot as string, ota: read.ota }
     await this.refresh()
     await this.advance('Present settings saved')
   }
 
-  private async provision(): Promise<boolean> {
+  private async provision(input: StepInput): Promise<boolean> {
     const { journal } = this
     const { store } = this.host
     this.confirmed(['presave/', 'keys/', 'records/'])
-    const od = await this.ready()
+    await this.paired(input)
+    const od = await this.ready(input)
     if (journal.provision === 'no' && journal.presave?.boot !== this.openBoot) {
       journal.position = presaveStep
       await this.persist()
@@ -899,6 +973,7 @@ export class Engine implements Backend {
       journal.started = true
       await this.persist()
     }
+    await this.paired(input)
     this.sealed()
     const tar = `saved-${hex(random(4))}.tar`
     await this.must(['provision', od.path('stage'), od.path(tar)], 'Writing the keys', [
@@ -1011,8 +1086,9 @@ export class Engine implements Backend {
   private async rollbackWrites(): Promise<void> {
     const { journal } = this
     const od = this.serial()
+    await this.follow()
     const hello = await this.settle(od)
-    if (!hello.attached) await this.attach(od, hello)
+    if (!hello.attached) await this.attach(od, hello, {})
     else await this.sameUnit(hello)
     if (!this.kitChecked) await this.checkKit()
     if (!journal.started) {

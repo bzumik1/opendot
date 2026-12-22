@@ -6,7 +6,7 @@ import { useApp, type Problem } from './hooks'
 import { t } from './text'
 
 const Reveal = (): JSX.Element => {
-  const { run, busy } = useApp()
+  const { run, busy, session } = useApp()
   const [key, setKey] = useState<string | null>(null)
   useEffect(() => {
     if (key === null) return undefined
@@ -22,6 +22,7 @@ const Reveal = (): JSX.Element => {
     <div>
       <h3>{t.finish.keyTitle}</h3>
       <p>{t.finish.keyText}</p>
+      {session.storage === 'downloads' ? <p class="warning">{t.keys.downloadsWarn}</p> : null}
       {key === null ? (
         <>
           <p class="help">{t.finish.keyHidden}</p>

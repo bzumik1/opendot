@@ -43,12 +43,19 @@ const file = (name: string, data: string): File => new File([data], name)
 const session = (over: Partial<Journal>, number = 1): File =>
   file(`opendot--session-000${number}.json`, JSON.stringify({ ...newJournal(), nonce: NONCE, ...over }))
 
+const part = { mtd: 0, index: 0, offset: 0, length: 4, bytes: 4, sha256: sha(utf8('part')), ecc: [], boot: 'x' }
+const manifest = file('opendot--backup--manifest-0001.json', JSON.stringify({ version: 1, mtds: [], parts: [part], complete: true }))
+const uboot = file('opendot--package--uboot', 'uboot')
+
 const opened: Partial<Journal> = {
   revision: 4,
   attached: true,
   idmePeb: 4,
   volumes: { idme_nand: '1'.repeat(64) },
-  files: { 'old/boot_a': { path: 'old/boot_a', bytes: 3, sha256: sha(utf8('old')), full: '2'.repeat(64) } },
+  files: {
+    'old/boot_a': { path: 'old/boot_a', bytes: 3, sha256: sha(utf8('old')), full: '2'.repeat(64) },
+    'new/uboot': { path: 'package/uboot', bytes: 5, sha256: sha(utf8('uboot')), full: '3'.repeat(64) },
+  },
 }
 
 beforeEach(() => {
@@ -73,7 +80,7 @@ describe('a session in the downloads folder', () => {
 
   test('goes on with the newer journal that the browser kept', async () => {
     kept.set(NONCE, { ...newJournal(), ...opened, nonce: NONCE, revision: 9, mode: 'rollback', rollback: 'write' } as Journal)
-    const files = [session(opened), file('opendot--old--boot_a', 'old'), file('opendot--backup--manifest-0001.json', '{}')]
+    const files = [session(opened), file('opendot--old--boot_a', 'old'), file('opendot--backup--mtd0--0000', 'part'), manifest, uboot]
     const found = await openDownloadSession(environment(keep()), files)
     expect(found.client.snapshot().at).toBe('rollback/write')
     await found.close()
@@ -88,5 +95,26 @@ describe('a session in the downloads folder', () => {
     await expect(openDownloadSession(env, [session(opened), file('opendot--old--boot_a', 'new')])).rejects.toMatchObject({
       code: 'E_FILE', message: expect.stringContaining('not the ones of this session'),
     })
+  })
+
+  test('asks for every part of the backup and for the new U-Boot once the flash was opened', async () => {
+    const env = environment(null)
+    const files = [session(opened), file('opendot--old--boot_a', 'old'), manifest]
+    await expect(openDownloadSession(env, files)).rejects.toMatchObject({ code: 'E_FILE', message: expect.stringMatching(/package\/uboot.*backup\/mtd0\/0000/) })
+    await expect(openDownloadSession(env, [...files, uboot, file('opendot--backup--mtd0--0000', 'torn')])).rejects.toMatchObject({
+      code: 'E_FILE', message: expect.stringContaining('backup/mtd0/0000'),
+    })
+  })
+
+  test('says when the browser could not keep the journal', async () => {
+    const good = await openDownloadSession(environment(keep()), [])
+    expect(good.client.snapshot().kept).toBe(true)
+    await good.close()
+    const full = await openDownloadSession(environment({ ...keep(), set: async () => Promise.reject(new Error('quota')) }), [])
+    expect(full.client.snapshot().kept).toBe(false)
+    await full.close()
+    const none = await openDownloadSession(environment(null), [])
+    expect(none.client.snapshot().kept).toBe(false)
+    await none.close()
   })
 })

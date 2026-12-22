@@ -86,7 +86,7 @@ export const runBackup = async (
     const at = manifest.parts.findIndex((part) => part.mtd === want.mtd && part.index === want.index)
     const old = manifest.parts[at]
     const good = old !== undefined && (await partGood(store, old))
-    if (!good || (want.mtd === plan.device.ubiMtd && old.boot !== boot)) {
+    if (!good || old.boot !== boot) {
       const read = await od.nand(want.mtd, want.offset, want.length)
       if (!good || read.sha256 !== old.sha256) {
         const base = done
