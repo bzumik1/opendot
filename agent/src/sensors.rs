@@ -168,10 +168,10 @@ fn light(files: &dyn Files, known: &mut Option<light::Settings>) -> Reading<[Opt
 }
 
 #[derive(Default)]
-struct Log(Option<Option<Discriminant<Error>>>);
+pub(crate) struct Log(Option<Option<Discriminant<Error>>>);
 
 impl Log {
-    fn line<T>(&mut self, reading: &Reading<T>) -> Option<String> {
+    pub(crate) fn line<T>(&mut self, reading: &Reading<T>) -> Option<String> {
         let outcome = reading.as_ref().err().map(discriminant);
         if self.0.replace(outcome) == Some(outcome) {
             return None;

@@ -4,6 +4,7 @@ use crate::output::{self, Output};
 #[cfg(feature = "announce-https")]
 use crate::session_time::{self, Clock};
 use crate::{
+    ambient::{self, Ambient},
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
@@ -146,6 +147,7 @@ pub struct Config {
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
+    pub ambient: Option<Arc<Ambient>>,
     #[cfg(feature = "simulated-output")]
     pub output: Option<Arc<Output>>,
     #[cfg(feature = "simulated-output")]
@@ -171,6 +173,7 @@ impl Config {
             encryption: None,
             voice: None,
             sensors: None,
+            ambient: None,
             #[cfg(feature = "simulated-output")]
             output: None,
             #[cfg(feature = "simulated-output")]
@@ -352,6 +355,7 @@ struct Connection<'a> {
     greeted: bool,
     next_state: Option<Instant>,
     sensors: Option<sensors::Link<'a>>,
+    ambient: Option<ambient::Link<'a>>,
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
@@ -378,6 +382,7 @@ impl<'a> Connection<'a> {
             greeted: false,
             next_state: None,
             sensors: config.sensors.as_deref().map(Sensors::attach),
+            ambient: None,
             accepted,
             last_received: accepted,
             ping_sent: false,
@@ -413,6 +418,9 @@ impl<'a> Connection<'a> {
         self.keep_time()?;
         if let Some(diagnostics) = self.config.diagnostics.as_deref() {
             self.diagnostics = Some(diagnostics.attach()?);
+        }
+        if let Some(ambient) = self.config.ambient.as_deref() {
+            self.ambient = Some(ambient.attach()?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -457,6 +465,9 @@ impl<'a> Connection<'a> {
                 wait = wait.min(due - now);
             }
             if let Some(due) = self.report_sensors(now)? {
+                wait = wait.min(due - now);
+            }
+            if let Some(due) = self.report_ambient(now)? {
                 wait = wait.min(due - now);
             }
             #[cfg(feature = "announce-https")]
@@ -530,7 +541,9 @@ impl<'a> Connection<'a> {
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
-        voice.chain(self.diagnostics.iter().map(|link| &link.wake))
+        voice
+            .chain(self.diagnostics.iter().map(|link| &link.wake))
+            .chain(self.ambient.iter().map(|link| &link.wake))
     }
 
     fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -544,6 +557,23 @@ impl<'a> Connection<'a> {
             }
         }
         Ok(self.sensors.as_mut().and_then(|link| link.next_look(now)))
+    }
+
+    fn report_ambient(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        while let Some(pending) = self
+            .ambient
+            .as_ref()
+            .and_then(|link| link.pending(now, fnv1_hash))
+        {
+            if !self.writable()? {
+                break;
+            }
+            self.send(pending.kind, &pending.payload)?;
+            if let Some(link) = &mut self.ambient {
+                link.reported(&pending);
+            }
+        }
+        Ok(self.ambient.as_ref().and_then(|link| link.next_look(now)))
     }
 
     #[cfg(feature = "announce-https")]
@@ -731,6 +761,11 @@ impl<'a> Connection<'a> {
                         self.send(LIST_ENTITIES_SENSOR_RESPONSE, &entity)?;
                     }
                 }
+                if self.ambient.is_some() {
+                    for (kind, entity) in ambient::entities(fnv1_hash) {
+                        self.send(kind, &entity)?;
+                    }
+                }
                 #[cfg(feature = "simulated-output")]
                 if self.output.is_some() {
                     let plays = self.config.player.is_some();
@@ -770,6 +805,9 @@ impl<'a> Connection<'a> {
                     link.subscribe();
                 }
                 if let Some(link) = &mut self.diagnostics {
+                    link.subscribe();
+                }
+                if let Some(link) = &mut self.ambient {
                     link.subscribe();
                 }
             }
