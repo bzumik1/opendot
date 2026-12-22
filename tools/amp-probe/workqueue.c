@@ -16,7 +16,8 @@ static DECLARE_COMPLETION(tripped);
 static DECLARE_COMPLETION(reading);
 static DECLARE_COMPLETION(release_read);
 static DECLARE_COMPLETION(stopping);
-static unsigned int global, samples, reads;
+static unsigned int global, samples, reads, trip_writes;
+static bool reset_asserted, in_reset;
 static enum { DRIFT, IO, STOP, STALE, DETACH } scenario;
 
 static void await_event(struct completion *event)
@@ -27,12 +28,24 @@ static void await_event(struct completion *event)
 static void gpiod_set_value_cansleep(struct gpio_desc *gpio, int level)
 {
 	check(level && chip.playback_failed && !chip.monitor_active);
+	check(!reset_asserted && !trip_writes);
+	reset_asserted = true;
+	if (scenario == DRIFT) {
+		in_reset = true;
+		global = 0;
+	}
 	complete(&tripped);
 }
 
 static int bus_write(void *context, unsigned int reg, unsigned int value)
 {
 	check(reg == MAX98396_R210F_GLOBAL_EN && value <= 1);
+	if (chip.playback_failed) {
+		check(reset_asserted && !value && !chip.monitor_active);
+		trip_writes++;
+	}
+	if (in_reset)
+		return -ENXIO;
 	global = value;
 	return 0;
 }
@@ -41,6 +54,8 @@ static int bus_read(void *context, unsigned int reg, unsigned int *value)
 {
 	check(mutex_is_locked(&chip.playback_lock));
 	reads++;
+	if (in_reset)
+		return -ENXIO;
 	switch (reg) {
 	case MAX98396_R20AF_AMP_EN:
 		if (chip.monitor_active) {
@@ -65,6 +80,14 @@ static int bus_read(void *context, unsigned int reg, unsigned int *value)
 		break;
 	case MAX98396_R210F_GLOBAL_EN:
 		*value = global;
+		break;
+	case MAX98396_R2001_INT_RAW1 ... MAX98396_R2004_INT_RAW4:
+		check(scenario == DRIFT && chip.monitor_active && !chip.playback_failed);
+		*value = 17 * (reg - MAX98396_R2001_INT_RAW1 + 1);
+		break;
+	case MAX98396_R2006_INT_STATE1 ... MAX98396_R2009_INT_STATE4:
+		check(scenario == DRIFT && chip.monitor_active && !chip.playback_failed);
+		*value = 85 + 17 * (reg - MAX98396_R2006_INT_STATE1);
 		break;
 	default:
 		panic("AMP-FAIL unexpected register");
@@ -122,7 +145,8 @@ static void exercise(void)
 	check(group);
 	chip.reset_gpio = (struct gpio_desc *)&chip;
 	mutex_init(&chip.playback_lock);
-	global = samples = reads = 0;
+	global = samples = reads = trip_writes = 0;
+	reset_asserted = in_reset = false;
 	reinit_completion(&tripped);
 	check(!max98396_init_monitor(device, &chip));
 	check(chip.monitor_enabled);
@@ -144,6 +168,7 @@ static void exercise(void)
 		await_event(&tripped);
 		flush_delayed_work(&chip.monitor_work);
 		check(samples == 2 && chip.playback_failed && !chip.monitor_active);
+		check(reset_asserted && trip_writes == 1 && !global);
 		count = reads;
 		check(!regmap_read(chip.regmap, MAX98396_R2090_AMP_VOL_CTRL, &value));
 		check(value == 127 && reads == count);

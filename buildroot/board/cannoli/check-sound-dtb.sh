@@ -32,6 +32,11 @@ sound_card=$(phandle /sound)
 require s "$amp" compatible adi,max98396
 require u "$amp" reg 56
 require u "$amp" reset-gpios "$pio 46 1"
+require s "$amp" adi,dmon-stuck-enable ""
+require u "$amp" adi,dmon-stuck-threshold-bits 9
+require s "$amp" adi,dmon-magnitude-enable ""
+require u "$amp" adi,dmon-magnitude-threshold-bits 5
+require u "$amp" adi,dmon-duration-ms 256
 require u /cannoli-board amp-reset-gpios "$pio 46 0"
 require u /cannoli-board amp-max98396 "$chip"
 require u /cannoli-board sound-card "$sound_card"

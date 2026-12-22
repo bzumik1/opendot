@@ -1,6 +1,13 @@
 # Audio output
 
-This covers speaker output on the Cannoli bench unit with the MAX98396 amplifier for #21. **Speaker playback is disabled in this image.** A separate review is required before enabling a PCM path to the amplifier. The bench currently has Wi-Fi access only. The new driver and RAM diagnostic have not run on the Echo.
+This covers speaker output on the Cannoli bench unit with the MAX98396 amplifier for #21. Speaker playback needs the device tree property `opendot,playback-enabled`. **Without it every speaker PCM is refused.** The property is added by one separate commit, so an image can be built with or without it. Nothing in this document has been played on an Echo under OpenDot.
+
+Where to look:
+- what is known, with its source: [Evidence](#evidence);
+- the eight conditions and their state: [Conditions](#conditions-for-enabling-speaker-playback);
+- limits for the first test and what Jakub is asked to accept: [Levels](#levels-for-the-first-quiet-test) and [Decision](#decision-for-jakub);
+- the test itself: [first quiet playback test](speaker-first-test.md);
+- the agent's side: [the speaker output](announcements.md#the-speaker-output).
 
 ## What was already there
 
@@ -47,6 +54,7 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 What this does not cover, and why playback stays off:
 - the full comparison with the register cache runs at boot and at each `prepare`. A volume change within the caps can pass the periodic check even if the cached value differs.
 - [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. [Patch 0010](amp-probe.md#card-removal) checks global disable when the sound card alone is removed. The electrical cutoff and actual silence remain unverified.
+- [Patches 0020 to 0022](amp-probe.md#speaker-faults-and-manual-silence) add the fault and silence files, switch the amplifier off when its stream closes and enable the amplifier's own data monitor.
 - [Patch 0012](amp-probe.md#periodic-monitoring) checks both enable bits, the gain limits and the three fixed switches during playback. Its 100 ms delay is provisional. No bench measurement bounds detection latency or proves that reset prevents damage.
 - root can still reach the chip outside ALSA through `/dev/i2c-*` (`I2C_CHARDEV=y`) or debugfs; nothing in the image does.
 
@@ -56,7 +64,7 @@ What this does not cover, and why playback stays off:
 
 | Control | Register | ALSA range | Chip after reset | Initial | Cap |
 |---|---|---|---|---|---|
-| `Digital Volume` | R2090, inverted | 0..127, dB = −63.5 + 0.5 × value | 127 (0 dB) | 0 (−63.5 dB; the TLV calls it mute) | 67 (−30.0 dB) |
+| `Digital Volume` | R2090, inverted | 0..127, dB = −63.5 + 0.5 × value | 127 (0 dB) | 0 (register `0x7F`: mute, [evidence](#evidence)) | 67 (−30.0 dB) |
 | `Speaker Volume` | R2091 | 0..17, dB = +4 + value | 11 (+15 dB) | 0 (+4 dB) | 1 (+5 dB) |
 | `Safe Mode Switch` | R2092 bit 5 | 0..1 | 1 | 1 | none |
 | `Ramp Up Switch` | R2092 bit 3 | 0..1 | 0 | 1 | none |
@@ -64,7 +72,7 @@ What this does not cover, and why playback stays off:
 
 `opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>`, and no `opendot,playback-enabled`.
 - `snd_soc_limit_volume()` refuses a cap of 0, so `Speaker Volume` cannot be pinned to its lowest step; one step above it is the tightest cap the API allows.
-- The caps are a ceiling, not a calibration: nothing about the speaker or the supply is known (below).
+- The caps are a ceiling, not a calibration. With Safe Mode on, the datasheet says the amplifier ignores the volume control, so these two caps cannot be counted on as the limit ([Levels](#levels-for-the-first-quiet-test)).
 - `amixer cset` clamps a value above the range to the maximum before it writes, so `amixer` cannot show that a cap refuses a value; `tools/od-alsactl` writes through the raw ALSA ioctl without clamping.
 
 `buildroot/board/cannoli/check-sound-dtb.sh` checks the four properties with exactly these values and the absence of `opendot,playback-enabled` (for both `dtc` 1.7 and 1.8 output); `post-image.sh` runs it on the built DTB and fails the build otherwise.
@@ -118,34 +126,114 @@ An offline build of the sources at `ebe8f4a` with the [build input checks](build
 
 All 50 chosen-node checks, 37 audio checks and 24 system binding checks passed. Packaging with the pinned template from `b5a6c70` and a temporary RSA-4096 key produced an 11,361,646-byte FIT with 15 signed configurations. Changing one byte of the SquashFS at offset 4096 prevented signing. This was an offline test. The image was never booted on the bench and speaker playback remains disabled.
 
-## Not documented
+## Evidence
 
-What this work could not establish from the repository, upstream, TECHO5, WallView or the bench logs; none of it is filled in by estimate:
-1. **The speaker**: impedance, rated and peak power, excursion limit, resonance.
-2. **The amplifier's supply** on `cannoli`: PVDD and VBAT (voltage, source, current limit). The DT names only `mt6395_vio18` for `avdd`/`dvdd`/`dvddio`.
-3. **Whether R2090 `0x7F` is silence** or only −63.5 dB.
-4. **What `Safe Mode` does** on the MAX98396; the driver only names the bit.
-5. **The chip's thermal settings** stay at reset (warning 1 and 2 at 120 °C, shutdown at 150 °C, foldback on); whether they suit this board is unknown, and no interrupt line is in the DT.
-6. **Speaker protection**: nothing in Linux uses the chip's voltage and current sense.
-7. **Channels**: how many speakers, and which ETDM channel reaches one (`DAI Sel Mux`, the probe's `PCM_RX_SRC1`/`SRC2` writes).
-8. **The AFE switches before Linux**: what the vendor loader or mainline U-Boot leaves in `O04`/`O05`.
-9. **Power transitions**: what the output does when `AMP_EN`/`GLOBAL_EN` change, with and without the ramps; whether the chip's output stage is off whenever `GLOBAL_EN` is 0.
-10. **Other revisions.** Only the bench unit’s `0x41` is verified. Another revision fails `late_probe` and leaves the board without a sound card.
-11. **The TAS2764 SKU**: its control names differ, so `late_probe` fails there and the card does not register.
+Each line is marked **cited** (a public source says it), **calculated** (from cited values) or **estimated** (an assumption is needed). "DS" is the MAX98396 datasheet 19-101016 Rev 1, 4/21, 172 pages, read from the [archived Maxim copy](https://web.archive.org/web/20220317223147id_/https://datasheets.maximintegrated.com/en/ds/MAX98396.pdf) (SHA-256 `fd7721269d730732f6ded6f10f43a911bdbd5d0871ab17541cc95b346b8d96fa`). It is not in the repository.
+
+### Amplifier
+
+- **Cited, DS p. 10–11.** PVDD: absolute maximum 22 V, operating 3.0–20 V. VBAT: absolute maximum 6 V, operating 3.0–5.5 V.
+- **Cited, DS p. 15.** The minimum load is 3.2 Ω. The product page gives 20 W into 8 Ω at 19 V, so the amplifier can deliver far more than a small driver takes ([Analog Devices](https://www.analog.com/en/products/max98396.html)).
+- **Cited, DS p. 54.** Output (dBV) = input (dBFS) + 3.68 + `SPK_GAIN_MAX` (dB). `SPK_GAIN_MAX` is `Speaker Volume` (R2091): 4 to 21 dB, 15 dB after reset.
+- **Cited, DS p. 53 and the table of R2092.** Safe Mode attenuates the input by 18 dB and is on after reset "to protect any speaker connected to the device on power-up". While it is on, the settings of the digital volume are **ignored**. The two places disagree on the second ignored setting: p. 53 names the digital gain `SPK_GAIN`, the register table names `SPK_GAIN_MAX`. Which analog gain applies in Safe Mode is therefore open.
+- **Cited, measured by TECHO5** on an Echo Show 5 with the same amplifier: clearing Safe Mode raised a 0.3 full-scale tone at the microphone from −47 to −15 dBFS, so Safe Mode took 32 dB away there (`echod/internal/hardware/speaker/paths_cronos.go`, [HuskerMinion/techo5](https://github.com/HuskerMinion/techo5) at `fe93be7`, MIT). **Our reading:** 18 dB of attenuation plus a fall of the analog gain from about 15 dB to its lowest value, 4 dB, gives 29 dB and fits best. The other gains would give 18 dB or less.
+- **Cited, DS, table of R2090.** `0x7F` is digital mute. If Safe Mode ignores the volume, it ignores this mute as well.
+- **Cited, DS p. 13.** Turn-off takes at most 100 µs without the volume ramp and at most 6 ms with it. Turn-on with the ramp takes at most 6 ms.
+- **Cited, DS p. 39.** RESET low is the hardware shutdown: lowest power, no I²C, registers back to their reset values.
+- **Cited, DS p. 76–77.** The clock monitor puts the amplifier into software shutdown when BCLK or LRCLK stops or is wrong. It is on in the driver, without automatic restart. On this board the clocks [run all the time](amp-probe.md#order-at-the-end-of-a-stream), so it catches broken clocks and not the end of a stream.
+- **Cited, DS p. 75–76 and 117–118.** The data monitor does the same when the input stays at one value, or above a magnitude, for a set time. Patch 0022 and the DTS enable it: a value stuck above −54.2 dBFS, or a magnitude above −30.1 dBFS, for 256 ms.
+- **Our reading, not cited.** The magnitude must stay above the threshold in every sample for 256 ms, which music and speech do not do because they cross zero. The text and figure 29 do not say so outright. If the chip follows the envelope instead, a steady sound above −30.1 dBFS switches the amplifier off and latches the fault until a reboot. That is safe but unwanted. The test tones and the agent's default ceiling therefore stay below the threshold. A trip shows as bit 0 of R2002 or R2007 in the kernel log.
+- **Cited, DS p. 71, 78 and 118–119.** Overcurrent protection, thermal warning, foldback and shutdown, and a speaker power monitor are on after reset. They protect the amplifier and catch gross faults. They are not set for this driver.
+
+### Supply
+
+- **Cited, conflicting.** Amazon's compliance page for model C2N6L4 gives the adapter as [12.0 V DC, 1.25 A, 15 W](https://digprjsurvey.amazon.com/csad/help/node/TR7RlV0WehGNoLYxKM). TECHO5's `docs/hardware-cannoli.md` (commit `4d0e580`, MIT) says 15 V.
+- **Not known.** What reaches PVDD and VBAT on the board. The amplifier can measure both itself. Patch 0020 makes the values readable while it is on, to one ADC step of 76 mV and 38 mV.
+
+### Speaker
+
+- **Cited.** One 1.73-inch driver; mains power 1.3 W idle, 2.4 W at medium and 3.9 W at maximum volume with music under Fire OS ([teardown by Brian Dorey, 28 November 2022](https://briandorey.com/post/echo-dot-5th-gen-smart-speaker-teardown)).
+- **Estimated.** Fire OS therefore adds about 2.6 W at the mains at full volume. After losses the driver gets some part of that.
+- **Cited: how loud this speaker is normally driven.** TECHO5's code for the Echo Dot 5 clears Safe Mode, leaves the digital volume at 0 dB and sets the analog gain to +14 dB, which it names as Fire OS's normal playback path. It allows up to +20 dB, "as far as anyone has listened" (`paths_cannoli.go`, same commit).
+- **Calculated.** At +14 dB full scale is 17.68 dBV, 7.7 V RMS. This is what a working product asks of the same speaker and amplifier. It is not a rating: Fire OS and TECHO5 put an equaliser and limiters in front, which OpenDot does not have, so a loud low tone from OpenDot is not covered by it.
+- **Not known.** No public source gives the impedance, the rated or peak power, the excursion limit or the resonance. echo64's `dsp/` (commit `f42fe4e`, GPL-2.0) and TECHO5 do not state them either.
+
+### What other projects do
+
+- **Cited.** echo64's `dsp/alsa/cannoli.conf` and TECHO5's `docs/hardware-cannoli.md` both play on card 0 device 1 (`DL2 Playback`), S16 stereo at 96 kHz. OpenDot uses the same device and format.
+- echo64's `dsp/cannoli_dsp.c` contains an equaliser described as a fit with a stated error, limiters and thermal limits. **Our reading** is that it was fitted to Amazon's tuning, so nothing of it is used: no curve, no filter, no limit. No code was taken from either project for the speaker.
+
+## Levels for the first quiet test
+
+Three limits apply in series:
+
+| Limit | Value | Enforced by | Counted on? |
+|---|---|---|---|
+| Digital ceiling | samples at most −31 dBFS (agent), −36 dBFS (test files) | agent, last step before ALSA; the test script plays only files with a known hash | yes, for what the agent and the test files play |
+| Safe Mode | −18 dB | amplifier; locked for ALSA, checked at every start and every 100 ms | yes |
+| `Digital Volume` ≤ 67, `Speaker Volume` ≤ 1 | −30 dB, +5 dB | machine driver, checked the same way | **no**, Safe Mode may ignore them |
+
+**Calculated** from the formula above for a 1 kHz sine, with Safe Mode on, `Digital Volume` ignored, and the worst load the amplifier allows (3.2 Ω, resistive):
+
+| Analog gain in Safe Mode | At −30 dBFS, 1 dB above the ceiling | At full scale, 0 dBFS |
+|---|---|---|
+| 4 dB (as programmed) | 9.6 mV, 0.03 mW | 0.30 V, 29 mW |
+| 15 dB (reset value) | 34 mV, 0.4 mW | 1.08 V, 0.37 W |
+| 21 dB (highest the chip has) | 68 mV, **1.5 mW** | 2.16 V, 1.5 W |
+
+Voltages are RMS. A square wave or a constant value of the same peak doubles the power, so nothing at the ceiling exceeds **2.9 mW**. The test tones are 6 dB lower: at most 34 mV and 0.4 mW.
+
+- **Margin (calculated).** Full scale in normal use is 7.7 V on this speaker. The ceiling is at most 68 mV: **41 dB less in the worst case**, 58 dB less with the likely gain of 4 dB. This margin replaces the missing driver data for the first test.
+- **Cross-check (estimated).** 2.9 mW is about 900 times less than the 2.6 W Fire OS adds at the mains at full volume.
+- **Loudness (estimated).** With a sensitivity of 85 dB at 2.83 V and 1 m, a typical value and not one of this driver, the ceiling gives 36 dB at 1 m with the likely gain, and 53 dB at most. The test tones are 6 dB below that. Expect a whisper close to the Echo and nothing across a room. If the amplifier does apply `Digital Volume` in Safe Mode, the output is 30 dB lower and inaudible.
+- **The agent's ceiling is adjustable** from −60 to −12 dBFS (`--speaker-ceiling-dbfs`). At −12 dBFS the worst case is 92 mW for a sine and 184 mW for a square wave. Raise it only after the first test has shown the real gain. Above −31 dBFS the data monitor could trip, see [Amplifier](#amplifier): repeat the test with louder tones first, and raise the threshold in the DTS if it does.
+- **Residual risk.** A root process that opens `hw:0,1` itself bypasses the agent's ceiling. Safe Mode then leaves the right column of the table, at most 1.5 W for a sine and 2.9 W for a square wave into 3.2 Ω. That is still 11 dB below full scale in normal use, but without the limiters that protect the driver from loud bass there.
+
+## Open items
+
+| Item | State |
+|---|---|
+| Speaker impedance, power, excursion, resonance | unknown, no public source |
+| PVDD and VBAT on the board | readable in the first test |
+| Analog gain in Safe Mode, and whether `Digital Volume` acts | decided by the first test |
+| Which ETDM channel reaches the driver | the test files `left-36.wav` and `right-36.wav` show it |
+| AFE switches before Linux | open. Without the property no speaker PCM can start whatever they hold. The agent and the test set both themselves |
+| Clicks at start and stop | the ramps are on; to be heard in the first test |
+| Power transitions | order set by patches 0007 and 0021, limits from DS p. 13; not observed |
+| Thermal limits | the chip keeps its reset values: warnings at 120 °C, shutdown at 150 °C. No interrupt line is in the DT |
+| Other revisions | only `0x41` is accepted. Another one leaves the board without a sound card |
+| TAS2764 variant | its control names differ, so the card does not register |
 
 ## Conditions for enabling speaker playback
 
-A separate PR adds `opendot,playback-enabled` to `/sound` (and changes `check-sound-dtb.sh` with it) only when all of these are documented, reviewed by `reviewer` and accepted by Jakub; until then this image has no speaker PCM:
-1. **The speaker's data** (item 1) from a source that can be cited: a datasheet, a marking on the part or a measurement on the bench unit; not an estimate.
-2. **The supply** (item 2), measured on the bench unit.
-3. **Caps derived from 1 and 2** with their margin written down, replacing the present ceiling.
-4. **Documented transitions** (item 9): the order of `AMP_EN`, `GLOBAL_EN`, ramps and the ETDM clock at start and stop, observed on the bench unit at the lowest level.
-5. **Safe shutdown**: every stop and every error path (I2C failure, refused `prepare`, `xrun`, card removal) leaves `GLOBAL_EN` 0, shown by test or by a patch to `max98396.c` that propagates its write errors.
-6. **An independent way to silence the amplifier** that does not depend on ALSA or user space (for example the reset line, GPIO 46, held active by the kernel, or a supply switch), documented and tested.
-7. **Speaker protection**: either a protection that uses documented data (thermal limit, voltage and current sense) or a written decision on why the caps alone suffice.
-8. **Monitoring during a stream** (a periodic chip read or the chip's interrupt) or a written reason why the per-`prepare` check is enough.
+`opendot,playback-enabled` goes into `/sound` (and `check-sound-dtb.sh` changes with it) only when all of these are documented, reviewed and accepted by Jakub.
+
+| # | Condition | State on 21 December 2026 |
+|---|---|---|
+| 1 | **The speaker's data** from a source that can be cited: a datasheet, a marking on the part or a measurement on the unit | **Not met.** No public source. Proposed: accept the [calculated bound](#levels-for-the-first-quiet-test) instead, for the first test |
+| 2 | **The supply**, measured on the unit | **Needs the unit.** Offline part done: patch 0020 reads PVDD and VBAT through the amplifier. First step of the test, with digital silence |
+| 3 | **Caps derived from 1 and 2** with their margin written down | **Partly met.** Calculated for the worst load and the highest gain instead of from 1, and compared with the level of normal use. The result does not depend on PVDD, because the gain sets the level and not the supply |
+| 4 | **Documented transitions**: order of `AMP_EN`, `GLOBAL_EN`, ramps and the ETDM clock at start and stop, observed at the lowest level | **Needs the unit.** Order fixed in the code: the clocks run from boot, `GLOBAL_EN` goes on after the checks and off when the stream closes ([patch 0021](amp-probe.md#order-at-the-end-of-a-stream)) |
+| 5 | **Safe shutdown**: every stop and every error path leaves `GLOBAL_EN` 0 or the amplifier in reset | **Met offline**, by simulation: patches 0007, 0009, 0010, 0012, 0020 and 0021, and the agent closes the device after every stream |
+| 6 | **An independent way to silence the amplifier** that does not depend on ALSA or user space, documented and tested | **Offline part done.** [`speaker_silence`](amp-probe.md#speaker-faults-and-manual-silence) needs no ALSA. It pulls the reset line and also clears `GLOBAL_EN` over I²C, so one of the two is enough, but a process must write the file. The kernel monitor acts without user space, on faults only: a player that hangs leaves the amplifier on until its process ends. The plug is the last resort. The effect of the reset line needs the unit; the [test](speaker-first-test.md#steps) checks it before the first sound |
+| 7 | **Speaker protection**, or a written decision on why the caps suffice | **Decision proposed** [below](#decision-for-jakub). There is no thermal or excursion model and no limiter |
+| 8 | **Monitoring during a stream** | **Met offline.** The kernel checks the registers every 100 ms, the chip checks clocks and data, and the agent reads the fault file while it plays |
+
+**After a kernel panic** the amplifier is not switched off at once. DMA can repeat the last buffer, 80 ms with the agent, until `panic=5` resets the board after 5 s. The clocks run on, so the clock monitor does not end it; the data monitor would only stop a stuck or very loud signal. The level stays under the limits above. A handler that touched the GPIO during a panic was left out on purpose, because it could take a lock and prevent the reset. After the reset the amplifier driver holds the chip in reset before it configures it.
 
 Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` until its parameters have a reviewed provenance.
+
+## Decision for Jakub
+
+**Question: may the image include the commit that enables playback, for the [first quiet test](speaker-first-test.md) and for answers at the −31 dBFS ceiling?**
+
+Saying yes accepts these points:
+1. **The driver's data stay unknown** (conditions 1 and 7). The evidence instead is a calculation: at most 2.9 mW at the ceiling, in the worst case the amplifier allows. It holds as long as sound comes only from the agent or the test files.
+2. **Supply, transitions and the reset line are first checked on the unit** (conditions 2, 4 and 6). The reset line is tried with the amplifier off. That it also ends a sounding tone is tried only in the last audible step. The first stream is digital silence and stops itself on a fault or a supply outside the limits.
+3. **A root process can still play louder** than the ceiling: up to 1.5 W for a sine and 2.9 W for a square wave into 3.2 Ω in the worst case. A search of the board files and the agent found no other program that opens the speaker PCM.
+4. **Answers will be very quiet**, a whisper next to the Echo. `--speaker-ceiling-dbfs -12` adds 18 dB. With the gain that fits the evidence best, even full scale in Safe Mode is only about as loud as speech (66 dB at 1 m, estimated). Normal loudness therefore needs a second decision after the test: Safe Mode off with new caps, a limiter against loud bass, and a new review.
+
+Saying no costs only the sound: leave out the last commit. The image then refuses speaker PCM, and an agent started with `--output speaker` does not start its speaker.
 
 ## RAM-only checks on the USB bench unit (no PCM, no NAND write)
 

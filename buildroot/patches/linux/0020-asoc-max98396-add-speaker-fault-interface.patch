@@ -1,0 +1,270 @@
+Subject: [PATCH] ASoC: max98396: add speaker fault interface
+
+Expose the latched state on the I2C device as speaker_fault and let
+userspace silence the amplifier through speaker_silence. A write only
+latches off until reboot. Read PVDD, VBAT and temperature as
+speaker_pvdd_mv, speaker_vbat_mv and speaker_temp_mc while the monitor
+is active. All files exist only where the speaker monitor is enabled.
+
+The effect of the reset line was never observed on the board, so the
+latch no longer depends on it alone. max98396_latch_off() now returns
+an error code. It latches, cancels the monitor, asserts the reset line,
+lifts cache-only for one write of zero to the global enable register,
+sets cache-only again and marks the cache dirty. Without a reset line
+only the write is made. A chip held in reset does not acknowledge, and
+the MT65xx I2C controller reports that as -ENXIO, so -ENXIO is the
+expected result. A result of zero with a reset line means the line did
+nothing, but the amplifier is off over I2C. The result is logged at
+every call: an error for zero, an info line for -ENXIO and an error for
+anything else. max98396_trip() still returns the original error, and
+speaker_silence returns the count for zero and -ENXIO and -EIO for any
+other result. Every latch ends with cache-only set and the chip held
+in reset, so neither suspend, resume, remove nor a failed state can
+enable it again.
+
+Enable the PVDD and VBAT measurement ADC with the component probe on
+those devices. When the monitor trips on a mismatch, read the four raw
+interrupt status registers and the four latched state registers before
+the reset and print them with the error, so a latched fault shows what
+the amplifier saw. A failed transfer skips the reads, and the first
+failed read ends all of them, so a failing bus delays the reset by at
+most one more transfer timeout. Values that were not read print as -1.
+
+---
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -351,22 +351,37 @@
+ 	}
+ }
+ 
+-static void max98396_latch_off(struct max98396_priv *max98396)
++static int max98396_latch_off(struct max98396_priv *max98396)
+ {
++	struct regmap *map = max98396->regmap;
++	int ret;
++
+ 	max98396->playback_failed = true;
+ 	max98396_cancel_monitor(max98396);
+-	if (max98396->reset_gpio) {
+-		gpiod_set_value_cansleep(max98396->reset_gpio, 1);
+-		regcache_cache_only(max98396->regmap, true);
+-		regcache_mark_dirty(max98396->regmap);
+-	}
++	if (!max98396->reset_gpio)
++		return regmap_write(map, MAX98396_R210F_GLOBAL_EN, 0);
++
++	gpiod_set_value_cansleep(max98396->reset_gpio, 1);
++	regcache_cache_only(map, false);
++	ret = regmap_write(map, MAX98396_R210F_GLOBAL_EN, 0);
++	regcache_cache_only(map, true);
++	regcache_mark_dirty(map);
++	if (!ret)
++		dev_err(regmap_get_device(map),
++			"reset line has no effect, amplifier disabled over I2C\n");
++	else if (ret == -ENXIO)
++		dev_info(regmap_get_device(map),
++			 "amplifier does not answer after reset\n");
++	else
++		dev_err(regmap_get_device(map),
++			"amplifier state after reset unknown: %d\n", ret);
++
++	return ret;
+ }
+ 
+ static int max98396_trip(struct max98396_priv *max98396, int error)
+ {
+ 	max98396_latch_off(max98396);
+-	if (!max98396->reset_gpio)
+-		regmap_write(max98396->regmap, MAX98396_R210F_GLOBAL_EN, 0);
+ 
+ 	return error;
+ }
+@@ -403,12 +418,20 @@
+ 	schedule_delayed_work(&max98396->monitor_work, msecs_to_jiffies(100));
+ }
+ 
++static const unsigned int max98396_status_regs[] = {
++	MAX98396_R2001_INT_RAW1, MAX98396_R2002_INT_RAW2,
++	MAX98396_R2003_INT_RAW3, MAX98396_R2004_INT_RAW4,
++	MAX98396_R2006_INT_STATE1, MAX98396_R2007_INT_STATE2,
++	MAX98396_R2008_INT_STATE3, MAX98396_R2009_INT_STATE4,
++};
++
+ static void max98396_monitor(struct work_struct *work)
+ {
+ 	struct max98396_priv *max98396 =
+ 		container_of(to_delayed_work(work), struct max98396_priv, monitor_work);
+ 	unsigned int value;
+-	int ret;
++	int seen[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
++	int ret, i;
+ 
+ 	guard(mutex)(&max98396->playback_lock);
+ 	if (!max98396->monitor_active)
+@@ -419,9 +442,17 @@
+ 		ret = regmap_read_bypassed(max98396->regmap,
+ 					   MAX98396_R210F_GLOBAL_EN, &value);
+ 	if (ret || !(value & 1)) {
++		for (i = 0; (!ret || ret == -EIO) && i < ARRAY_SIZE(seen); i++) {
++			if (regmap_read_bypassed(max98396->regmap,
++						 max98396_status_regs[i], &value))
++				break;
++			seen[i] = value;
++		}
+ 		max98396_trip(max98396, ret ?: -EIO);
+ 		dev_err(regmap_get_device(max98396->regmap),
+-			"speaker monitor failed, reset requested: %d\n", ret ?: -EIO);
++			"speaker monitor failed, reset requested: %d, raw %d %d %d %d, state %d %d %d %d\n",
++			ret ?: -EIO, seen[0], seen[1], seen[2], seen[3],
++			seen[4], seen[5], seen[6], seen[7]);
+ 		return;
+ 	}
+ 
+@@ -1894,12 +1925,17 @@
+ static int max98396_component_probe(struct snd_soc_component *component)
+ {
+ 	struct max98396_priv *max98396 = snd_soc_component_get_drvdata(component);
++	int ret;
+ 
+ 	guard(mutex)(&max98396->playback_lock);
+ 	if (max98396->playback_failed)
+ 		return -EIO;
+ 
+-	return max98396_probe(component);
++	ret = max98396_probe(component);
++	if (ret || !max98396->monitor_enabled)
++		return ret;
++
++	return regmap_update_bits(max98396->regmap, MAX98396_R20C7_ADC_CFG, 0x03, 0x03);
+ }
+ 
+ static void max98396_component_remove(struct snd_soc_component *component)
+@@ -2039,6 +2075,120 @@
+ 	return 0;
+ }
+ 
++static ssize_t speaker_fault_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct max98396_priv *max98396 = dev_get_drvdata(dev);
++
++	guard(mutex)(&max98396->playback_lock);
++	return sysfs_emit(buf, "%d\n", max98396->playback_failed ? 1 : 0);
++}
++
++static ssize_t speaker_silence_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct max98396_priv *max98396 = dev_get_drvdata(dev);
++	int ret;
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++
++	guard(mutex)(&max98396->playback_lock);
++	ret = max98396_latch_off(max98396);
++	if (ret && ret != -ENXIO)
++		return -EIO;
++
++	return count;
++}
++
++static int max98396_read_adc(struct device *dev, unsigned int reg,
++			     unsigned int *code)
++{
++	struct max98396_priv *max98396 = dev_get_drvdata(dev);
++	unsigned int msb;
++	int ret;
++
++	guard(mutex)(&max98396->playback_lock);
++	if (!max98396->monitor_active)
++		return -ENODATA;
++
++	ret = regmap_read_bypassed(max98396->regmap, reg, &msb);
++	if (ret)
++		return ret;
++
++	*code = msb << 1;
++	return 0;
++}
++
++static ssize_t speaker_pvdd_mv_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	unsigned int code;
++	int ret;
++
++	ret = max98396_read_adc(dev, MAX98396_R20B6_ADC_PVDD_READBACK_MSB, &code);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", 2500 + code * 38085 / 1000);
++}
++
++static ssize_t speaker_vbat_mv_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	unsigned int code;
++	int ret;
++
++	ret = max98396_read_adc(dev, MAX98396_R20B8_ADC_VBAT_READBACK_MSB, &code);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", 1250 + code * 19040 / 1000);
++}
++
++static ssize_t speaker_temp_mc_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	unsigned int code;
++	int ret;
++
++	ret = max98396_read_adc(dev, MAX98396_R20BA_ADC_TEMP_READBACK_MSB, &code);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", (int)code * 1000 - 208000);
++}
++
++static DEVICE_ATTR_RO(speaker_fault);
++static DEVICE_ATTR_WO(speaker_silence);
++static DEVICE_ATTR_RO(speaker_pvdd_mv);
++static DEVICE_ATTR_RO(speaker_vbat_mv);
++static DEVICE_ATTR_RO(speaker_temp_mc);
++
++static struct attribute *max98396_speaker_attrs[] = {
++	&dev_attr_speaker_fault.attr,
++	&dev_attr_speaker_silence.attr,
++	&dev_attr_speaker_pvdd_mv.attr,
++	&dev_attr_speaker_vbat_mv.attr,
++	&dev_attr_speaker_temp_mc.attr,
++	NULL,
++};
++
++static umode_t max98396_speaker_visible(struct kobject *kobj,
++					struct attribute *attr, int n)
++{
++	struct max98396_priv *max98396 = dev_get_drvdata(kobj_to_dev(kobj));
++
++	return max98396->monitor_enabled ? attr->mode : 0;
++}
++
++static const struct attribute_group max98396_speaker_group = {
++	.attrs = max98396_speaker_attrs,
++	.is_visible = max98396_speaker_visible,
++};
++__ATTRIBUTE_GROUPS(max98396_speaker);
++
+ static int max98396_i2c_probe(struct i2c_client *i2c)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(i2c);
+@@ -2237,6 +2387,7 @@
+ 		.of_match_table = of_match_ptr(max98396_of_match),
+ 		.acpi_match_table = ACPI_PTR(max98396_acpi_match),
+ 		.pm = &max98396_pm,
++		.dev_groups = max98396_speaker_groups,
+ 	},
+ 	.probe = max98396_i2c_probe,
+ 	.remove = max98396_stop,

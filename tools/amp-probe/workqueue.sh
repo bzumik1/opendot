@@ -13,7 +13,7 @@ tree=$work/$src
 cp "$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/drivers/leds/leds-is31fl3246.c" "$tree/drivers/leds/"
 patch -s --batch -F0 -d "$tree" -p1 <"$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/0010-thermal-mediatek-add-mt8519.patch"
 patch -s --batch -F0 -d "$tree" -p1 <"$here/../../buildroot/board/cannoli/echo64/patches/mt8519-612/0013-iio-light-add-ams-tsl2540.patch"
-for patchfile in "$patches"/000[679]-asoc-max98396-*.patch "$patches"/001[02]-asoc-max98396-*.patch "$patches"/0013-leds-multicolor-*.patch "$patches"/0014-leds-cannoli-*.patch "$patches"/0015-iio-tsl2540-*.patch "$patches"/0016-thermal-mt8519-*.patch; do
+for patchfile in "$patches"/000[679]-asoc-max98396-*.patch "$patches"/001[02]-asoc-max98396-*.patch "$patches"/002[02]-asoc-max98396-*.patch "$patches"/0013-leds-multicolor-*.patch "$patches"/0014-leds-cannoli-*.patch "$patches"/0015-iio-tsl2540-*.patch "$patches"/0016-thermal-mt8519-*.patch; do
 	patch -s --batch -F0 -d "$tree" -p1 <"$patchfile"
 done
 cat "$here/../thermal-probe/fixture.c" >>"$tree/drivers/thermal/mediatek/auxadc_thermal.c"
@@ -68,7 +68,7 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 		if [ "$panel" = is31fl3246 ]; then issi=1; fi
 		timeout -k 5 60 qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 2 -m 256M \
 			-no-reboot -nodefaults -no-user-config -nic none -display none -monitor none -serial stdio \
-			-initrd initrd -kernel arch/arm64/boot/Image -append "console=ttyAMA0 loglevel=6 panic=-1 led_ring.issi_panel=$issi" >"serial-$panel" || { tail -50 "serial-$panel"; exit 1; }
+			-initrd initrd -kernel arch/arm64/boot/Image -append "console=ttyAMA0 loglevel=7 panic=-1 led_ring.issi_panel=$issi" >"serial-$panel" || { tail -50 "serial-$panel"; exit 1; }
 	done
 ' </dev/null
 for panel in lp5036 is31fl3246; do

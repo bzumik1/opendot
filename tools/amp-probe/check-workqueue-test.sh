@@ -60,7 +60,10 @@ skew() {
 			head = head substr(rest, 1, RSTART + RLENGTH - 1)
 			rest = suffix
 		}
-		print prefix (number + 1) suffix
+		if (number == "")
+			print $0 " 1"
+		else
+			print prefix (number + 1) suffix
 	}'
 }
 
@@ -70,7 +73,10 @@ amp_pass=$(grep '^AMP-PASS ' "$log")
 led_pass=$(grep '^LED-PASS ' "$log")
 thermal_pass=$(grep '^THERMAL-PASS ' "$log")
 input_pass=$(grep '^INPUT-PASS ' "$log")
-first_error=$(grep '^ amp-lab: ' "$log" | sed -n 1p)
+drift_error=$(grep '^ amp-lab: speaker monitor failed, reset requested: -5, ' "$log")
+io_error=$(grep '^ amp-lab: speaker monitor failed, reset requested: -121, ' "$log")
+reset_info=$(grep '^ amp-lab: amplifier does not answer after reset$' "$log")
+no_effect=$(grep '^ amp-lab: reset line has no effect, amplifier disabled over I2C$' "$log")
 last_ring=$(grep '^LED-RING ' "$log" | sed -n '$p')
 sysfs=$(grep '^LED-SYSFS ' "$log")
 ring=$(grep '^INPUT-RING ' "$log")
@@ -129,15 +135,43 @@ done <"$lines"
 
 after "$amp_pass" 'AMP-PASS regcache=1 drift=1 io=1 stop=0 stale=1 detach=1' >"$case_log"
 reject amp-pass-stop-contradiction "$case_log"
-after "$first_error" ' amp-lab: speaker monitor failed, reset requested: -110' >"$case_log"
+after "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -110, raw -1 -1 -1 -1, state -1 -1 -1 -1' >"$case_log"
 reject extra-monitor-error "$case_log"
-replace "$first_error" ' amp-lab: speaker monitor failed, reset requested: -110' >"$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -110, raw 17 34 51 68, state 85 102 119 136' >"$case_log"
 reject wrong-monitor-error "$case_log"
-replace "$first_error" 'amp-lab: speaker monitor failed, reset requested: -5' >"$case_log"
+replace "$drift_error" 'amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 68, state 85 102 119 136' >"$case_log"
 reject monitor-error-without-prefix-space "$case_log"
-after "$first_error" 'max98396 amp-lab: speaker monitor failed, reset requested: -110' >"$case_log"
+after "$drift_error" 'max98396 amp-lab: speaker monitor failed, reset requested: -110, raw -1 -1 -1 -1, state -1 -1 -1 -1' >"$case_log"
 reject monitor-error-other-prefix "$case_log"
-after "$first_error" ' amp-lab: unrelated device message' >"$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 69, state 85 102 119 136' >"$case_log"
+reject monitor-error-wrong-raw "$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 68, state 85 102 119 137' >"$case_log"
+reject monitor-error-wrong-state "$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 68, state -1 -1 -1 -1' >"$case_log"
+reject monitor-error-state-unread "$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 68' >"$case_log"
+reject monitor-error-without-state "$case_log"
+replace "$drift_error" ' amp-lab: speaker monitor failed, reset requested: -5' >"$case_log"
+reject monitor-error-without-raw "$case_log"
+replace "$io_error" ' amp-lab: speaker monitor failed, reset requested: -121, raw 17 -1 -1 -1, state -1 -1 -1 -1' >"$case_log"
+reject monitor-error-io-partial-raw "$case_log"
+replace "$reset_info" ' amp-lab: reset line has no effect, amplifier disabled over I2C' >"$case_log"
+reject latch-info-replaced-by-no-effect "$case_log"
+replace "$reset_info" ' amp-lab: amplifier state after reset unknown: -6' >"$case_log"
+reject latch-info-replaced-by-unknown "$case_log"
+replace "$no_effect" ' amp-lab: amplifier does not answer after reset' >"$case_log"
+reject latch-no-effect-replaced-by-info "$case_log"
+replace "$no_effect" ' amp-lab: amplifier state after reset unknown: 0' >"$case_log"
+reject latch-no-effect-replaced-by-unknown "$case_log"
+replace "$reset_info" 'amp-lab: amplifier does not answer after reset' >"$case_log"
+reject latch-info-without-prefix-space "$case_log"
+move_after "$reset_info" "$drift_error" >"$case_log"
+reject latch-info-after-monitor-error "$case_log"
+move_after "$no_effect" "$io_error" >"$case_log"
+reject latch-no-effect-after-monitor-error "$case_log"
+swap "$drift_error" "$io_error" >"$case_log"
+reject monitor-errors-swapped "$case_log"
+after "$drift_error" ' amp-lab: unrelated device message' >"$case_log"
 reject extra-amp-lab-message "$case_log"
 before "$reboot" "$(skew "$last_ring")" >"$case_log"
 reject ring-recovered-before-shutdown "$case_log"
@@ -162,8 +196,10 @@ move_before "$reboot" "$thermal_pass" >"$case_log"
 reject shutdown-before-thermal "$case_log"
 move_before "$led_pass" "$thermal_pass" >"$case_log"
 reject final-check-before-thermal "$case_log"
-move_before "$amp_pass" "$first_error" >"$case_log"
+move_before "$amp_pass" "$reset_info" >"$case_log"
 reject pass-before-monitor-errors "$case_log"
+move_before "$amp_pass" "$io_error" >"$case_log"
+reject pass-before-io-error "$case_log"
 move_after "$input_pass" "$last_ring" >"$case_log"
 reject input-after-ring "$case_log"
 
