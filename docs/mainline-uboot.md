@@ -72,7 +72,7 @@ Stages 0–3 and the factory data stay as they are. Stages 4–7 become fully op
 | `boot_a/b` | 53 | **read** the FIT of the chosen slot | `ubiupdatevol`, inactive slot only |
 | `system_a/b` | 508 | none | `ubiupdatevol`, inactive slot only |
 | `cache` | 20 | **read** LEB 0 and LEB 1 | atomic LEB change of LEB 0 or LEB 1 only |
-| `userdata` | 791 | none | read-only; the kernel's [write guard](buildroot.md#writes-to-nand) refuses a read-write mount |
+| `userdata` | 791 | none | read-only; the kernel's [write guard](buildroot.md#writes-to-nand) refuses a read-write mount, except in the [opt-in build](writable-userdata.md) |
 
 ## 2. Upstream baseline and driver readiness
 
