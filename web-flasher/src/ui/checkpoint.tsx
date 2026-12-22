@@ -1,0 +1,114 @@
+import type { JSX } from 'preact'
+import { useState } from 'preact/hooks'
+import reportScript from '../../shared/report.sh?raw'
+import type { StepInput } from '../core/backend'
+import type { Step } from '../core/plan'
+import { Button, Checks, Command, Field, Heading, Steps } from './kit'
+import { useApp } from './hooks'
+import { t } from './text'
+
+export const Preflight = (props: { step: Step }): JSX.Element => {
+  const { snap, run, busy } = useApp()
+  const [ticked, setTicked] = useState<string[]>([])
+  const ids = props.step.confirm ?? []
+  return (
+    <section class="panel" aria-labelledby="stage-title">
+      <Heading>{t.preflight.title}</Heading>
+      <p>{t.preflight.intro}</p>
+      <Checks items={ids.map((id) => ({ id, label: t.preflight.items[id] ?? id }))} value={ticked} onChange={setTicked} />
+      <Button primary disabled={busy || ids.some((id) => !ticked.includes(id))} onClick={() => void run({ type: 'step', at: snap.at, input: { confirm: ticked } })}>
+        {t.preflight.go}
+      </Button>
+    </section>
+  )
+}
+
+export interface Checkpoint {
+  title: string
+  cold: boolean
+  slot: string
+  trial: number
+  command?: 'try-b-helper' | 'try-a'
+  afterTrial?: boolean
+  submit: (input: StepInput) => Promise<void>
+}
+
+export const reportCommand = (nonce: string): string => reportScript.trim().replace('n=NONCE;', `n=${nonce};`)
+
+export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
+  const { snap, busy } = useApp()
+  const [answer, setAnswer] = useState('')
+  const [cut, setCut] = useState(false)
+  const items: JSX.Element[] = []
+  const ssh = (
+    <li key="ssh">
+      {t.report.ssh}
+    </li>
+  )
+  if (props.command) {
+    items.push(<li key="stop">{t.report.stop}</li>)
+    if (props.command === 'try-b-helper') {
+      items.push(
+        <li key="run">
+          {snap.helper.length > 0 ? <Command label={t.report.trialHelper} text={snap.helper.join('\n')} /> : <p>{t.report.trialHelper}</p>}
+        </li>,
+      )
+    } else {
+      items.push(
+        <li key="run">
+          <Command label={t.report.trialRun} text={t.report.tryA} />
+        </li>,
+      )
+    }
+    items.push(<li key="wait">{t.report.trialWait}</li>)
+    items.push(
+      <li key="reach">
+        <Command label={t.report.reachable} text={t.report.reachCommand} />
+        <p class="help">{t.report.limit}</p>
+      </li>,
+    )
+  } else if (props.cold) {
+    items.push(
+      <li key="cut">
+        <p>{t.report.cut}</p>
+        <label class="check">
+          <input type="checkbox" checked={cut} onChange={(event) => setCut((event.currentTarget as HTMLInputElement).checked)} />
+          <span>{t.report.cutBox}</span>
+        </label>
+      </li>,
+    )
+    items.push(ssh)
+  } else if (props.afterTrial) {
+    items.push(<li key="wait">{t.report.noCut}</li>)
+    items.push(ssh)
+  } else {
+    items.push(ssh)
+  }
+  items.push(
+    <li key="cmd">
+      <Command label={t.report.paste} text={reportCommand(snap.nonce)} />
+    </li>,
+  )
+  items.push(
+    <li key="answer">
+      <Field label={t.report.answerLabel} help={t.report.answer} value={answer} onInput={setAnswer} multiline mono />
+    </li>,
+  )
+  return (
+    <section class="panel" aria-labelledby="stage-title">
+      <Heading>{props.title}</Heading>
+      <p>{t.report.expected(props.slot, props.trial)}</p>
+      {props.afterTrial ? <p>{t.report.afterTrial}</p> : null}
+      <h3>{t.report.stepsTitle}</h3>
+      <Steps>{items}</Steps>
+      <p class="help">{t.report.noPublic}</p>
+      <Button
+        primary
+        disabled={busy || answer.trim() === '' || (props.cold && !cut)}
+        onClick={() => void props.submit({ report: answer, cut: props.cold === true && cut })}
+      >
+        {t.report.check}
+      </Button>
+    </section>
+  )
+}

@@ -16,3 +16,4 @@ boot.seed
 /web-flasher/dist/
 /web-flasher/test-results/
 /tools/opendot-flasher/target/
+/web-flasher/dist-test/

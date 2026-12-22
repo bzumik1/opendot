@@ -1,0 +1,133 @@
+import { expect, type Page } from '@playwright/test'
+import { join } from 'node:path'
+import { MockFastboot } from '../testkit/device'
+import { approvedFile, keyFiles, nonceOf, snap, type Rig } from './harness'
+
+export interface Walk {
+  until?: (heading: string) => boolean
+  trace?: string[]
+  shots?: string
+  mac?: string
+  name?: string
+  onHeading?: (heading: string) => Promise<void>
+  onDanger?: () => Promise<void>
+}
+
+const present = async (page: Page, name: string | RegExp, exact = false): Promise<boolean> =>
+  (await page.getByRole('button', { name, exact }).count()) > 0
+
+export const enter = async (page: Page): Promise<void> => {
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Choose a folder for this session' }).click()
+  await expect(page.getByRole('heading', { level: 2, name: 'Confirm that everything is ready' })).toBeVisible()
+}
+
+export const report = async (page: Page, rig: Rig, trial?: string): Promise<void> => {
+  const nonce = await nonceOf(page)
+  const line = rig.bench.report(nonce, trial)
+  rig.firstReport ??= line
+  await page.getByLabel('Answer from the Echo').fill(line)
+  const cut = page.getByRole('checkbox', { name: /cut the power/i })
+  if ((await cut.count()) > 0) await cut.check()
+  await page.getByRole('button', { name: 'Check the answer' }).click()
+}
+
+const trialOf = async (page: Page): Promise<string | undefined> => {
+  const text = await page.locator('main').innerText()
+  if (text.includes('opendot-ota-restart try-a')) return 'a'
+  if (text.includes('Paste all of these lines')) return 'b'
+  return undefined
+}
+
+export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<string> => {
+  const { bench } = rig
+  let last = ''
+  let same = 0
+  let dangerSeen = false
+  for (;;) {
+    await page.waitForTimeout(150)
+    const busy = await page.locator('.danger').count()
+    if (busy > 0 && options.onDanger && !dangerSeen) {
+      dangerSeen = true
+      await options.onDanger()
+    }
+    if (busy > 0 || (await page.locator('.content[aria-busy="true"]').count()) > 0) continue
+    const heading = (await page.locator('#stage-title').first().innerText()).trim()
+    if (options.until?.(heading)) return heading
+    const key = `${heading}|${await page.locator('main').innerText()}`
+    same = key === last ? same + 1 : 0
+    last = key
+    if (same > 40) throw new Error(`stuck on: ${heading}\n${await page.locator('main').innerText()}`)
+    if (same > 0) continue
+    options.trace?.push(heading)
+    await options.onHeading?.(heading)
+    if (options.shots) await snap(page, `${options.shots}-${options.trace?.length ?? 0}`)
+    if ((await page.getByLabel('Answer from the Echo').count()) > 0) {
+      await report(page, rig, await trialOf(page))
+    } else if (heading === 'Confirm that everything is ready') {
+      for (const box of await page.getByRole('checkbox').all()) await box.check()
+      await page.getByRole('button', { name: 'Continue' }).click()
+    } else if (heading === 'Connect to the Echo' || (await present(page, 'Connect to the flasher'))) {
+      const file = page.getByLabel('Choose the flasher image')
+      if ((await file.count()) > 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
+      if (await present(page, 'Load the flasher')) await page.getByRole('button', { name: 'Load the flasher' }).click()
+      else if (await present(page, 'Connect to U-Boot') && (await page.getByRole('button', { name: 'Connect to U-Boot' }).isEnabled())) {
+        bench.usb = new MockFastboot()
+        await page.getByRole('button', { name: 'Connect to U-Boot' }).click()
+      } else if (await present(page, 'Connect to the flasher', true)) await page.getByRole('button', { name: 'Connect to the flasher', exact: true }).first().click()
+    } else if ((await page.getByLabel('Type GO BACK to start').count()) > 0) {
+      await page.getByLabel('Type GO BACK to start').fill('GO BACK')
+      await page.getByRole('button', { name: 'Start going back' }).click()
+    } else if (await present(page, 'Bring the old software back', true)) {
+      await page.getByRole('button', { name: 'Bring the old software back', exact: true }).click()
+    } else if (await present(page, 'Load the flasher', true)) {
+      await page.getByRole('button', { name: 'Load the flasher', exact: true }).click()
+    } else if (heading === 'Backup of the whole flash') {
+      await page.getByRole('button', { name: 'Start the backup' }).click()
+    } else if (heading === 'Prepare the way back') {
+      await page.getByRole('button', { name: 'Check the backup and prepare the way back' }).click()
+    } else if (heading === 'Second copy of the backup') {
+      await page.getByRole('button', { name: 'Choose a folder on another disk' }).click()
+      await page.getByRole('button', { name: 'Make and check the second copy' }).click()
+    } else if (heading === 'Choose the release') {
+      const [a, b] = bench.versions()
+      await page.getByLabel('Choose the release folder').setInputFiles(bench.packageDir())
+      await expect(page.getByText(/files were read/)).toBeVisible()
+      await page.getByLabel('Choose the U-Boot file').setInputFiles(bench.ubootFile())
+      await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
+      await page.getByLabel('Choose the signed list of approved builds').setInputFiles(approvedFile(rig))
+      await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
+      await page.getByLabel('Build for slot A').selectOption(a)
+      await page.getByLabel('Build for slot B').selectOption(b)
+      await page.getByLabel('SHA-256 of the U-Boot file').fill(bench.ubootSha())
+      await page.getByRole('button', { name: 'Check the release' }).click()
+    } else if (heading === 'Keys for this Echo') {
+      if (await present(page, 'Use this way')) {
+        await page.getByRole('button', { name: 'Use this way' }).click()
+      } else {
+        for (const file of keyFiles(rig)) {
+          const name = file.split('/').pop() as string
+          await page.getByLabel(name, { exact: true }).setInputFiles(file)
+          await expect(page.getByText(`${name}: present`)).toBeVisible()
+        }
+        await page.getByLabel('Wi-Fi address of the Echo').fill(options.mac ?? bench.mac())
+        await page.getByLabel('Name of the device (optional)').fill(options.name ?? 'kitchen')
+        await page.getByRole('button', { name: 'Check and save the keys' }).click()
+      }
+    } else if (await present(page, 'Run the dry run')) {
+      await page.getByRole('button', { name: 'Run the dry run' }).click()
+    } else if (await present(page, 'Connect to U-Boot', true)) {
+      bench.usb = new MockFastboot()
+      if (rig.firstReport) bench.usb.dry = `rec=${bench.baselineSeq(rig.firstReport) + 3} fc=0 slot=b act=BOOT fit=ok`
+      await page.getByRole('button', { name: 'Connect to U-Boot', exact: true }).click()
+    } else if (await present(page, 'Connect to the flasher', true)) {
+      await page.getByRole('button', { name: 'Connect to the flasher', exact: true }).first().click()
+    } else if (await present(page, 'Run this step', true)) {
+      await page.getByRole('button', { name: 'Run this step', exact: true }).click()
+    } else if (await present(page, 'Close the flash and restart', true)) {
+      await page.getByRole('button', { name: 'Close the flash and restart', exact: true }).click()
+    } else {
+      throw new Error(`no rule for: ${heading}\n${await page.locator('main').innerText()}`)
+    }
+  }
+}
