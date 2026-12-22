@@ -116,6 +116,7 @@ Nothing is found by its number, which depends on the probe order.
 ## Interface for the agent
 
 - `opendot-agent serve --sensors` sends `thermal::read` and `light::read` to Home Assistant ([home-assistant.md](home-assistant.md#sensors)).
+- `room`, `load`, `accel` and `tap` give the room temperature, the accelerometer and taps ([sensors-ha-entities.md](sensors-ha-entities.md)). `accel::Sensor::open` writes the sampling rate of the sensor and is the only one of them that writes.
 - `ring::discover`, `light::read`, `thermal::read` and `input::discover` take a `Files`, which is `Tree::new("/sys")` or a synthetic tree.
 - `input::Inputs` works on an `EventDevice`, which is `kernel::Evdev` or a synthetic device. After any error it stays closed and its mute state is `Unknown`; the agent has to look for the device again.
 - `indicator::Indicator` shows a `scene::State` (mute, voice, volume) on a `Leds`. The simulated agent uses `simulate::SimulatedLeds`. The optional Linux adapter keeps its raw writes private.

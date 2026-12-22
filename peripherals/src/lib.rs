@@ -1,3 +1,4 @@
+pub mod accel;
 pub mod error;
 pub mod files;
 pub mod health;
@@ -14,6 +15,7 @@ pub mod scene;
 pub mod simulate;
 #[cfg(all(target_os = "linux", feature = "ring-write"))]
 pub mod sysfs_ring;
+pub mod tap;
 pub mod thermal;
 
 pub use error::{Error, Result};

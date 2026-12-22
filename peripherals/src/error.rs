@@ -10,6 +10,7 @@ pub enum Error {
     Changed(&'static str),
     Busy(String),
     Closed,
+    Unbound(&'static str, String),
     Io(String, io::Error),
 }
 
@@ -30,6 +31,9 @@ impl fmt::Display for Error {
             Error::Changed(what) => write!(f, "the {what} changed during the reading"),
             Error::Busy(what) => write!(f, "{what} is in use by something else"),
             Error::Closed => write!(f, "the input is closed after an error"),
+            Error::Unbound(what, client) => {
+                write!(f, "the {what} {client} has no driver bound to it")
+            }
             Error::Io(place, source) => write!(f, "{place}: {source}"),
         }
     }
