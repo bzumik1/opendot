@@ -310,17 +310,29 @@ case_tree() {
 	cat "$WORK/a.manifest" > "$MANIFEST"
 	chosen opendot,slot "$1\\000"
 	chosen opendot,trial "\\000\\000\\000\\00$2"
+	if [ "$2" = 0 ]; then
+		chosen opendot,boot-reason 'normal\000'
+	else
+		chosen opendot,boot-reason 'trial\000'
+	fi
 	chosen bootargs "androidboot.slot_suffix=_$1\\000"
 }
 
 no_handoff() {
-	rm -f "${CHOSEN:?}/opendot,slot" "${CHOSEN:?}/opendot,trial" "${CHOSEN:?}/bootargs"
+	rm -f "${CHOSEN:?}/opendot,slot" "${CHOSEN:?}/opendot,trial" "${CHOSEN:?}/opendot,boot-reason" "${CHOSEN:?}/bootargs"
 }
 
 stock_tree() {
 	case_tree a 0
 	no_handoff
 	sed -i 's/^slot-policy .*/slot-policy stock-loader/' "$MANIFEST"
+}
+
+writable_tree() {
+	echo 0xc00 > "$T/sys/class/mtd/mtd7/flags"
+	echo 0 > "$T/nand/ubi0/ro_mode"
+	mkdir -p "$T/sys/class/ubi"
+	printf '%s\n' "$1" > "$T/sys/class/ubi/opendot_guard"
 }
 
 run() {
@@ -363,6 +375,16 @@ refuses() {
 	run
 	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && stopped "$2" && [ ! -e "$T/newroot/etc/opendot/running-system" ]
 	verdict $? "refuses $1"
+}
+
+unattached() {
+	! grep -q '^ubiattach' "$T/events"
+}
+
+refuses_unattached() {
+	run
+	[ "$(cat "$T/proc/sysrq-trigger")" = b ] && stopped "$2" && unattached && [ ! -e "$T/newroot/etc/opendot/running-system" ]
+	verdict $? "refuses $1 without attaching"
 }
 
 stopped() {
@@ -1240,7 +1262,43 @@ mount --move /dev /newroot/dev"
 
 	case_tree b 1; : > "$T/nand/attach_fails"; refuses "failed attach" "ubiattach"
 	case_tree b 1; echo 0 > "$T/nand/ubi0/ro_mode"; refuses "read-write UBI" "read-write"
-	case_tree b 1; echo 0xc00 > "$T/sys/class/mtd/mtd7/flags"; refuses "writable MTD" "is writable"
+	case_tree b 1; echo 0xc00 > "$T/sys/class/mtd/mtd7/flags"; refuses_unattached "writable MTD without a write guard" "no write guard"
+	case_tree b 1; echo 0x400 > "$T/sys/class/mtd/mtd7/flags"; refuses_unattached "writable MTD without a write guard, other flags" "no write guard"
+	case_tree b 1; echo 0 > "$T/nand/ubi0/ro_mode"; echo 0x800 > "$T/sys/class/mtd/mtd7/flags"; refuses "read-only MTD with read-write UBI, as before" "attached read-write"
+	for s in a:b b:a; do
+		slot=${s%:*} other=${s#*:}
+		n=4
+		[ "$slot" = a ] || n=5
+		case_tree "$slot" 1; writable_tree "cache"; boots "writable MTD, trial slot $slot, guard 'cache'" "$n"
+		case_tree "$slot" 0; writable_tree "cache"; boots "writable MTD, committed slot $slot, guard 'cache'" "$n"
+		case_tree "$slot" 0; writable_tree "cache boot_$other system_$other"; boots "writable MTD, committed slot $slot, guard with the slot $other volumes" "$n"
+		case_tree "$slot" 1; writable_tree "cache boot_$other system_$other"; refuses_unattached "trial slot $slot with a slot list" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "cache boot_$slot system_$slot"; refuses_unattached "guard naming the running slot $slot" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "cache boot_$other"; refuses_unattached "guard naming only boot_$other" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "cache system_$other boot_$other"; refuses_unattached "guard with the volumes in another order" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "cache boot_$other system_$other extra"; refuses_unattached "guard with extra text" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree "none"; refuses_unattached "guard none with handoff properties, slot $slot" "refusing to attach UBI"
+		case_tree "$slot" 1; writable_tree "none"; refuses_unattached "guard none in a trial, slot $slot" "refusing to attach UBI"
+		case_tree "$slot" 0; writable_tree ""; refuses_unattached "an empty guard" "no write guard"
+		case_tree "$slot" 0; writable_tree "cache"; rm "$T/sys/class/ubi/opendot_guard"; refuses_unattached "a missing guard attribute" "no write guard"
+		case_tree "$slot" 0; writable_tree "cache"; rm "$T/sys/class/ubi/opendot_guard"; mkdir "$T/sys/class/ubi/opendot_guard"; refuses_unattached "an unreadable guard attribute" "no write guard"
+	done
+	case_tree b 1; writable_tree "cache"; echo 1 > "$T/nand/ubi0/ro_mode"; boots "writable MTD that UBI attached read-only" 5
+	case_tree b 1; writable_tree "cache"; echo 2 > "$T/nand/ubi0/ro_mode"; refuses "writable MTD with an unknown ro_mode" "no valid ro_mode"
+	for text in none cache "cache boot_b system_b"; do
+		stock_tree; writable_tree "$text"; refuses_unattached "stock loader, writable MTD, guard '$text'" "the stock loader needs the read-only DTB"
+	done
+	stock_tree; echo 0xc00 > "$T/sys/class/mtd/mtd7/flags"; refuses_unattached "stock loader, writable MTD, no guard" "the stock loader needs the read-only DTB"
+	for reason in trial-failed trial-load-failed; do
+		case_tree b 0; writable_tree "cache boot_a system_a"; chosen opendot,boot-reason "$reason\\000"; boots "writable MTD, committed slot b after $reason, guard with the slot a volumes" 5
+	done
+	for reason in fallback fallback-load-failed no-record manual key trial normal\\000x Normal ''; do
+		case_tree b 0; writable_tree "cache boot_a system_a"; chosen opendot,boot-reason "$reason\\000"; refuses_unattached "slot list in an untried boot with the reason '$reason'" "refusing to attach UBI"
+		case_tree b 0; writable_tree "cache"; chosen opendot,boot-reason "$reason\\000"; boots "guard 'cache' in an untried boot with the reason '$reason'" 5
+	done
+	case_tree b 0; writable_tree "cache boot_a system_a"; chosen opendot,boot-reason "normal"; refuses_unattached "slot list with an unterminated reason" "refusing to attach UBI"
+	case_tree b 0; writable_tree "cache boot_a system_a"; rm "$CHOSEN/opendot,boot-reason"; refuses_unattached "slot list without a boot reason" "refusing to attach UBI"
+	case_tree b 0; writable_tree "cache"; rm "$CHOSEN/opendot,boot-reason"; boots "guard 'cache' without a boot reason" 5
 	case_tree b 1; : > "$T/nand/ubiblock_fails"; refuses "failed ubiblock" "ubiblock --create"
 	case_tree b 1; : > "$T/nand/no_device"; refuses "missing block device" "did not appear"
 

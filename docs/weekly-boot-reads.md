@@ -1,6 +1,6 @@
 # Weekly reads of the two boot volumes
 
-The ARM64 lab at `fcbce3c` exercises both FIT volumes on Linux UBI. The shipped read-only image cannot relocate weak blocks. No service is enabled on an Echo. This leaves the weekly maintenance requirement in [issue 21](https://github.com/bzumik1/opendot/issues/21) open.
+The ARM64 lab at `fcbce3c` exercises both FIT volumes on Linux UBI. The images up to 21 December 2026 kept the NAND read-only and cannot relocate weak blocks. Under the [write guard](buildroot.md#writes-to-nand) UBI can, which is untested on a real NAND. No service is enabled on an Echo. This leaves the weekly maintenance requirement in [issue 21](https://github.com/bzumik1/opendot/issues/21) open.
 
 ## Standalone service in the ARM64 lab
 

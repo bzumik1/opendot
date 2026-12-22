@@ -29,14 +29,14 @@ lower_priority "$@"
 usage() {
 	outcome=usage
 	cat >&2 <<USAGE
-usage: run-matrix.sh --snapshot-default DIR --snapshot-observer DIR --kernel-image FILE
-                     --tools-image IMAGE --out NEW_DIR [--timeout SEC] [--max-mb N] [--only SCENARIO]
+usage: run-matrix.sh --snapshot-default DIR --snapshot-observer DIR --kernel-image GUARDED_FILE
+                     --kernel-image-unguarded FILE --tools-image IMAGE --out NEW_DIR [--timeout SEC] [--max-mb N] [--only SCENARIO]
 exit status: 0 full pass, 1 failure, 2 usage, 3 partial (--only passed)
 USAGE
 	exit 2
 }
 
-default='' observer='' kernel='' tools='' out='' timeout=120 max_mb=900 only=''
+default='' observer='' kernel='' kernel_unguarded='' tools='' out='' timeout=120 max_mb=900 only=''
 only_given=''
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
@@ -44,6 +44,7 @@ while [ $# -gt 0 ]; do
 	--snapshot-default) default=$2 ;;
 	--snapshot-observer) observer=$2 ;;
 	--kernel-image) kernel=$2 ;;
+	--kernel-image-unguarded) kernel_unguarded=$2 ;;
 	--tools-image) tools=$2 ;;
 	--out) out=$2 ;;
 	--timeout) timeout=$2 ;;
@@ -56,6 +57,7 @@ done
 require_option --snapshot-default "$default"
 require_option --snapshot-observer "$observer"
 require_option --kernel-image "$kernel"
+require_option --kernel-image-unguarded "$kernel_unguarded"
 require_option --tools-image "$tools"
 require_option --out "$out"
 [ -z "$only_given" ] || require_option --only "$only"
@@ -65,10 +67,13 @@ require_positive_int --max-mb "$max_mb"
 default=$(abs_dir "$default")
 observer=$(abs_dir "$observer")
 kernel=$(abs_file "$kernel")
+kernel_unguarded=$(abs_file "$kernel_unguarded")
 require_bind_safe "the harness directory" "$HERE"
 require_bind_safe --snapshot-default "$default"
 require_bind_safe --snapshot-observer "$observer"
 require_bind_safe --kernel-image "$kernel"
+require_bind_safe --kernel-image-unguarded "$kernel_unguarded"
+[ "$kernel" != "$kernel_unguarded" ] || die "--kernel-image and --kernel-image-unguarded name the same file"
 out=$(new_dir_path "$out") || exit 1
 require_rootless_docker
 require_image "$tools"
@@ -92,6 +97,14 @@ snapshot_dir() {
 	esac
 }
 
+kernel_file() {
+	case $1 in
+	guarded) echo "$kernel" ;;
+	unguarded) echo "$kernel_unguarded" ;;
+	*) die "unknown kernel variant $1" ;;
+	esac
+}
+
 tools_image_id=$(image_id "$tools")
 docker_version=$(docker version --format '{{.Server.Version}}')
 started_utc=$(utc_now)
@@ -105,10 +118,10 @@ started_utc=$(utc_now)
 echo "== inputs"
 docker run $SANDBOX --env=PYTHONDONTWRITEBYTECODE=1 --cpus=1 --memory=1g --tmpfs /tmp:rw,size=64m \
 	-v "$HERE:/harness:ro" -v "$default:/snap/default:ro" -v "$observer:/snap/observer:ro" \
-	-v "$kernel:/kernel/Image:ro" -v "$out/inputs:/out" \
+	-v "$kernel:/kernel/Image:ro" -v "$kernel_unguarded:/kernel/Image-unguarded:ro" -v "$out/inputs:/out" \
 	--entrypoint nice "$tools" -n 19 python3 -I /harness/verify_inputs.py \
 	--snapshot default=/snap/default --snapshot observer=/snap/observer \
-	--kernel-image /kernel/Image --harness /harness --out /out < /dev/null
+	--kernel-image /kernel/Image --kernel-image-unguarded /kernel/Image-unguarded --harness /harness --out /out < /dev/null
 
 echo "== device tree"
 docker run $SANDBOX --cpus=1 --memory=1g --tmpfs /tmp:rw,size=16m -v "$out/dtb:/out" \
@@ -149,8 +162,8 @@ start_scenario() {
 }
 
 run_scenario() {
-	docker run $SANDBOX --env=PYTHONDONTWRITEBYTECODE=1 --cpus=2 --memory=1g --tmpfs /tmp:rw,size=64m \
-		-v "$HERE:/harness:ro" -v "$kernel:/kernel/Image:ro" -v "$out/flash/$2.img:/flash.img:ro" \
+	docker run $SANDBOX --env=PYTHONDONTWRITEBYTECODE=1 --cpus=2 --memory=1500m --tmpfs /tmp:rw,size=256m \
+		-v "$HERE:/harness:ro" -v "$4:/kernel/Image:ro" -v "$out/flash/$2.img:/flash.img:ro" \
 		-v "$3/initramfs_inc_data:/initramfs:ro" -v "$out/dtb/base.dts:/base.dts:ro" -v "$out/runs/$1:/out" \
 		--entrypoint nice "$tools" -n 19 python3 -I /harness/vm.py \
 		--scenarios /harness/scenarios.tsv --name "$1" --nonce "$nonce" --timeout "$timeout" \
@@ -162,14 +175,15 @@ echo "== scenarios"
 : > "$out/nonces.tsv"
 header=1
 ran=0
-while IFS=$tab read -r name flash snapshot _ _ _ _ _; do
+while IFS=$tab read -r name flash snapshot _ _ _ _ _ variant _ _; do
 	[ -z "$header" ] || { header=; continue; }
 	[ -z "$only" ] || [ "$only" = "$name" ] || continue
 	[ -f "$out/flash/$flash.img" ] || die "scenario $name needs flash image $flash, which was not built"
 	snapshot_path=$(snapshot_dir "$snapshot") || exit 1
+	kernel_path=$(kernel_file "$variant") || exit 1
 	ran=$((ran + 1))
 	start_scenario "$name"
-	run_scenario "$name" "$flash" "$snapshot_path" || {
+	run_scenario "$name" "$flash" "$snapshot_path" "$kernel_path" || {
 		echo "container for $name failed" >&2
 		failed=1
 	}

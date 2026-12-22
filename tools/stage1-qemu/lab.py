@@ -3,8 +3,15 @@ import csv
 import hashlib
 import os
 
-FIELDS = ("name", "flash", "snapshot", "slot", "trial", "suffix", "ubi", "expect")
-MATRIX_SHA256 = "f1aeb9becd156e49419f17ec8507ed6deae7d6ad4298b35a824fec47c66391e1"
+import mkdtb
+
+FIELDS = ("name", "flash", "snapshot", "slot", "trial", "reason", "suffix", "ubi", "kernel", "guard", "expect")
+MATRIX_SHA256 = "18baec4236353ee525865a3f6062fa850344a74ef98bbaab656da75abcb92368"
+KERNEL_VARIANTS = ("guarded", "unguarded")
+NO_GUARD_LINE = "-"
+GUARD_TEXTS = ("none", "cache", "cache boot_a system_a", "cache boot_b system_b")
+COMMITTED_REASONS = ("normal", "trial-failed", "trial-load-failed")
+GUARD_MARK = b"opendot_guard"
 PIN_REFUSAL = "differ from the pinned scenario table"
 Scenario = collections.namedtuple("Scenario", FIELDS)
 
@@ -55,6 +62,14 @@ def load_scenarios(path):
     for scenario in scenarios:
         if scenario.expect != "boot" and not scenario.expect.startswith(RESET_PREFIX):
             raise ValueError(f"{scenario.name}: expect is neither boot nor {RESET_PREFIX}MESSAGE")
+        if scenario.kernel not in KERNEL_VARIANTS:
+            raise ValueError(f"{scenario.name}: kernel is not one of {KERNEL_VARIANTS}")
+        if scenario.ubi not in ("ro", "rw"):
+            raise ValueError(f"{scenario.name}: ubi is neither ro nor rw")
+        if scenario.reason not in mkdtb.REASONS:
+            raise ValueError(f"{scenario.name}: reason is not one of {mkdtb.REASONS}")
+        if scenario.guard != NO_GUARD_LINE and (scenario.guard not in GUARD_TEXTS or scenario.ubi != "rw"):
+            raise ValueError(f"{scenario.name}: guard is neither {NO_GUARD_LINE} nor a guard text of a writable ubi0")
     digest = hashlib.sha256(raw).hexdigest()
     if digest != MATRIX_SHA256:
         raise ValueError(f"{path}: the table bytes {PIN_REFUSAL} ({len(scenarios)} rows, sha256 {digest}, pinned {MATRIX_SHA256}); "
@@ -67,6 +82,15 @@ def find_scenario(path, name):
         if scenario.name == name:
             return scenario
     raise ValueError(f"no scenario named {name}")
+
+
+def kernel_policy(scenario):
+    if scenario.slot == "none":
+        return "none"
+    if scenario.trial == "0" and scenario.reason in COMMITTED_REASONS:
+        other = "b" if scenario.slot == "a" else "a"
+        return f"cache boot_{other} system_{other}"
+    return "cache"
 
 
 def cmdline(scenario, nonce):

@@ -7,6 +7,7 @@ ECHO64=$BOARD_DIR/echo64
 BOARD=cannoli
 IMAGE_OUT=$BINARIES_DIR/$BOARD-612-Image
 DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ro.dtb
+RAM_DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ram.dtb
 SQFS_OUT=$BINARIES_DIR/system-$BOARD-base.sqfs
 MANIFEST_OUT=$BINARIES_DIR/system-$BOARD-base.manifest
 MAX_BOOT_A_BYTES=12697600
@@ -15,6 +16,14 @@ MAX_SQFS_BYTES=$((24 * 1024 * 1024))
 fail() {
 	echo "post-image: $*" >&2
 	exit 1
+}
+
+writable_partitions() {
+	awk '
+		/partition@/ { in_part = 1; has_ro = 0; name = $1 }
+		in_part && /read-only;/ { has_ro = 1 }
+		in_part && /\};/ { if (!has_ro) print name; in_part = 0 }
+	'
 }
 
 LINUX_VERSION=$(sed -n 's/^BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="\(.*\)"$/\1/p' "$BR2_CONFIG")
@@ -29,8 +38,13 @@ for cfg in CONFIG_SND_SOC_MT8519_MENDOCINO=y CONFIG_SND_SOC_MAX98396=y \
 	CONFIG_OVERLAY_FS=y CONFIG_UBIFS_FS=y CONFIG_MT7663S=y CONFIG_CMDLINE_FORCE=y \
 	CONFIG_MEDIATEK_WATCHDOG=y CONFIG_WATCHDOG_NOWAYOUT=y CONFIG_BLK_DEV_INITRD=y \
 	CONFIG_INITRAMFS_COMPRESSION_ZSTD=y 'CONFIG_INITRAMFS_SOURCE="${BR_BINARIES_DIR}/opendot-stage1.list"' \
-	CONFIG_MAGIC_SYSRQ=y CONFIG_SYSCON_REBOOT_MODE=y CONFIG_OPENDOT_BOOTSTATE=y; do
+	CONFIG_MAGIC_SYSRQ=y CONFIG_SYSCON_REBOOT_MODE=y CONFIG_OPENDOT_BOOTSTATE=y CONFIG_MTD_UBI_OPENDOT_GUARD=y; do
 	grep -qxF "$cfg" "$KCONFIG" || fail "$cfg missing in the kernel .config"
+done
+for cfg in CONFIG_MTD_BLOCK CONFIG_MTD_BLOCK_RO CONFIG_MTD_UBI_GLUEBI CONFIG_MTD_UBI_FASTMAP CONFIG_MTD_BLKDEVS \
+	CONFIG_MTD_OOPS CONFIG_MTD_PSTORE CONFIG_MTD_SWAP CONFIG_MTD_PARTITIONED_MASTER CONFIG_JFFS2_FS CONFIG_SPI_SPIDEV \
+	CONFIG_MTD_UBI_FAULT_INJECTION CONFIG_MODULES CONFIG_KEXEC CONFIG_KEXEC_FILE; do
+	! grep -Eq "^${cfg}=[ym]$" "$KCONFIG" || fail "$cfg is set in the kernel .config, which the OpenDot write guard does not allow"
 done
 cmdline=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$KCONFIG")
 case " $cmdline " in *" rdinit=/init "*) ;; *) fail "the forced kernel command line lacks rdinit=/init" ;; esac
@@ -48,7 +62,8 @@ done
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
 	fail "the built-in initramfs is not zstd"
 
-for symbol in mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
+for symbol in ubi_opendot_guard_allows ubi_opendot_guard_allows_change ubi_opendot_guard_movable \
+	mendocino_late_probe mendocino_etdm_startup mendocino_etdm_prepare max98396_enable_slot max98396_trip \
 	max98396_component_probe max98396_component_remove max98396_stop max98396_shutdown max98396_monitor \
 	opendot_sync_show opendot_temperatures_show tsl2540_read_raw; do
 	grep -Eq " [tT] ${symbol}([.]|$)" "$LINUX_DIR/System.map" ||
@@ -62,18 +77,25 @@ LC_ALL=C grep -aqF 'OpenDot Safe Mode and ramp switches are read-only' "$BINARIE
 
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"
 
-"$HOST_DIR/bin/dtc" -q -I dts -O dtb -i "$ECHO64/dts" -i "$BOARD_DIR" -o "$DTB_OUT" "$BOARD_DIR/mt8519-amazon-$BOARD-ro.dts"
+policy=uboot
+dtb_source=ro
+expected_writable=partition@340000
+if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+	policy=stock-loader
+	dtb_source=ram
+	expected_writable=
+	echo "post-image: development build for the stock loader, not for a production slot" >&2
+fi
+
+"$HOST_DIR/bin/dtc" -q -I dts -O dtb -i "$ECHO64/dts" -i "$BOARD_DIR" -o "$DTB_OUT" "$BOARD_DIR/mt8519-amazon-$BOARD-$dtb_source.dts"
 PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/check-chosen.sh" "$DTB_OUT"
 dts=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts "$DTB_OUT")
 printf '%s\n' "$dts" | grep -q 'compatible = "amazon,cannoli", "mediatek,mt8519";' || fail "$DTB_OUT is not amazon,cannoli"
 printf '%s\n' "$dts" | grep -q 'label = "ubi0";' || fail "$DTB_OUT has no ubi0 partition"
 printf '%s\n' "$dts" | grep -q 'reg = <0x340000 0x1fac0000>;' || fail "$DTB_OUT ubi0 is not <0x340000 0x1fac0000>"
-writable=$(printf '%s\n' "$dts" | awk '
-	/partition@/ { in_part = 1; has_ro = 0; name = $1 }
-	in_part && /read-only;/ { has_ro = 1 }
-	in_part && /\};/ { if (!has_ro) print name; in_part = 0 }
-')
-[ -z "$writable" ] || fail "$DTB_OUT has writable MTD partitions: $writable"
+writable=$(printf '%s\n' "$dts" | writable_partitions)
+[ "$writable" = "$expected_writable" ] ||
+	fail "$DTB_OUT for the $policy slot policy must have '$expected_writable' as its writable partition, not '$writable'"
 wdt=$(printf '%s\n' "$dts" | awk '
 	/^\t*watchdog@10007000 \{$/ { in_wdt = 1; depth = 0; next }
 	!in_wdt { next }
@@ -92,6 +114,15 @@ for entry in 'reboot-mode compatible = "syscon-reboot-mode";' 'reboot-mode offse
 done
 "$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$DTB_OUT" || fail "$DTB_OUT /sound does not carry the OpenDot amplifier limits"
 
+"$HOST_DIR/bin/dtc" -q -I dts -O dtb -i "$ECHO64/dts" -i "$BOARD_DIR" -o "$RAM_DTB_OUT" "$BOARD_DIR/mt8519-amazon-$BOARD-ram.dts"
+PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/check-chosen.sh" "$RAM_DTB_OUT"
+"$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$RAM_DTB_OUT" || fail "$RAM_DTB_OUT /sound does not carry the OpenDot amplifier limits"
+ram_writable=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts "$RAM_DTB_OUT" | writable_partitions)
+[ -z "$ram_writable" ] || fail "$RAM_DTB_OUT has writable MTD partitions: $ram_writable"
+ro_sorted=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts -s "$DTB_OUT" | grep -vx '[[:space:]]*read-only;')
+ram_sorted=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts -s "$RAM_DTB_OUT" | grep -vx '[[:space:]]*read-only;')
+[ "$ro_sorted" = "$ram_sorted" ] || fail "$DTB_OUT and $RAM_DTB_OUT differ in more than the read-only property"
+
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")
 total=$((image_bytes + dtb_bytes))
@@ -99,6 +130,7 @@ total=$((image_bytes + dtb_bytes))
 	fail "Image and DTB are $total bytes, more than the $MAX_BOOT_A_BYTES bytes the loader reads from boot_a"
 echo "post-image: $IMAGE_OUT $image_bytes bytes"
 echo "post-image: $DTB_OUT $dtb_bytes bytes"
+echo "post-image: $RAM_DTB_OUT $(stat -c %s "$RAM_DTB_OUT") bytes"
 echo "post-image: Image + DTB $total bytes, $((MAX_BOOT_A_BYTES - total)) bytes left for the boot_a packaging (limit $MAX_BOOT_A_BYTES)"
 
 confirmers=$(grep -rlF 'opendot/reachable' "$TARGET_DIR" 2> /dev/null || true)
@@ -111,11 +143,6 @@ sqfs_bytes=$(stat -c %s "$SQFS_OUT")
 [ "$sqfs_bytes" -le "$MAX_SQFS_BYTES" ] || fail "$SQFS_OUT is $sqfs_bytes bytes, the limit is $MAX_SQFS_BYTES"
 echo "post-image: $SQFS_OUT $sqfs_bytes bytes (limit $MAX_SQFS_BYTES)"
 
-policy=uboot
-if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
-	policy=stock-loader
-	echo "post-image: development build for the stock loader, not for a production slot" >&2
-fi
 PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/stage1/check-binding.sh" "$IMAGE_OUT" "$LINUX_DIR/System.map" \
 	"$LINUX_DIR/usr/initramfs_inc_data" "$SQFS_OUT" "$policy" "$BUILD_DIR/opendot-stage1"
 sh "$BOARD_DIR/stage1/system-manifest.sh" "$SQFS_OUT" "$policy" | cmp -s - "$MANIFEST_OUT" ||
@@ -125,6 +152,6 @@ echo "post-image: $IMAGE_OUT accepts only $SQFS_OUT (slot policy $policy)"
 
 (
 	cd "$BINARIES_DIR"
-	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" \
-		"$(basename "$MANIFEST_OUT")" > SHA256SUMS
+	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$RAM_DTB_OUT")" \
+		"$(basename "$SQFS_OUT")" "$(basename "$MANIFEST_OUT")" > SHA256SUMS
 )

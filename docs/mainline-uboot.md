@@ -72,7 +72,7 @@ Stages 0–3 and the factory data stay as they are. Stages 4–7 become fully op
 | `boot_a/b` | 53 | **read** the FIT of the chosen slot | `ubiupdatevol`, inactive slot only |
 | `system_a/b` | 508 | none | `ubiupdatevol`, inactive slot only |
 | `cache` | 20 | **read** LEB 0 and LEB 1 | atomic LEB change of LEB 0 or LEB 1 only |
-| `userdata` | 791 | none | read-write |
+| `userdata` | 791 | none | read-only; the kernel's [write guard](buildroot.md#writes-to-nand) refuses a read-write mount |
 
 ## 2. Upstream baseline and driver readiness
 
@@ -767,7 +767,7 @@ At EL2 or EL1 it returns 0 and changes nothing. Without PSCI the kernel resets t
 
 **`fastboot getvar opendot-pstore`** (`diag.c`, formatter `od_fmt_pstore()` in `opendot_diag.c`, in the Phase 2 and 3 builds). It reads the three 32-bit header words (`sig`, `start`, `size`) of the ramoops console zone at `0x4449f000` and answers `sig=0x43474244 start=<n> size=<n>`, or `empty sig=0x<value>` when the signature is not Linux's `PERSISTENT_RAM_SIG`. The address: `ramoops@44410000` is `0xe0000` B with `console-size` `0x40000`, `ftrace-size` `0x1000`, `pmsg-size` `0x10000` and `record-size` `0x1000` (`mt8519-amazon-common.dtsi:45-53` on `main`). Linux's `ramoops_probe()` places the dump zones first, `0xe0000 − 0x40000 − 0x1000 − 0x10000 = 0x8f000` B (143 records), then the console zone, so it starts at `0x44410000 + 0x8f000 = 0x4449f000`, the address of the forced `earlycon=ramoops,mmio32,0x4449f000`. It lies in the mapped DRAM range `0x43340000–0x48000000` of `mt8519_mem_map`. A plain read, so no telemetry stage.
 
-**RAM Linux FIT** (`tools/make-ram-linux-fit.sh --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb`). It checks that `mkimage` and `dtc` are installed, the arm64 `Image` magic, that `text_offset` is 0 and bit 3 of `flags` is set (with both, `booti_setup()` keeps the kernel at `0x40200000`; without bit 3 it would move it to the start of DRAM, and a non-zero `text_offset` would shift it), and that `0x40200000 + image_size` stays at or below `0x42fc0000` (section 4.2). It reads the 64-bit header fields byte by byte as little-endian, whatever the host's byte order. Then it builds:
+**RAM Linux FIT** (`tools/make-ram-linux-fit.sh --image Image --dtb mt8519-amazon-cannoli-ram.dtb --out ram-linux.itb`; the runs below used `mt8519-amazon-cannoli-ro.dtb`, which was read-only for every partition until the [write guard](buildroot.md#writes-to-nand)). It checks that `mkimage` and `dtc` are installed, the arm64 `Image` magic, that `text_offset` is 0 and bit 3 of `flags` is set (with both, `booti_setup()` keeps the kernel at `0x40200000`; without bit 3 it would move it to the start of DRAM, and a non-zero `text_offset` would shift it), and that `0x40200000 + image_size` stays at or below `0x42fc0000` (section 4.2). It reads the 64-bit header fields byte by byte as little-endian, whatever the host's byte order. Then it builds:
 - `kernel-1`: the `Image`, gzip-compressed, `load` = `entry` = `0x40200000`;
 - `fdt-1`: the DTB, byte-identical, `load = <0x46000000>`. In place inside the FIT it would sit on a 4-byte boundary only, and `boot_relocate_fdt()` with `fdt_high = ~0` grows it by `SYS_FDT_PAD` over the bytes that follow it;
 - `ramdisk-1`: the overlay initramfs, gzip-compressed, `compression = "none"` (the kernel unpacks it; `RD_GZIP` is on by default and not disabled in `mt8519-612-base.config`), `load = <0x52000000>`;
@@ -1040,7 +1040,7 @@ Option A of Phase 5b: one run on 2026-12-18, on the USB test unit only, never on
 - `boot_b` (`ubi0_8`) and `boot_a` (`ubi0_7`) ← `cannoli-612-phase5b-boot.itb` (5,690,196 B, SHA-256 `9e02a5d6…`): `kernel-1` and `fdt-1` with `mt8519-amazon-cannoli-ro.dtb` and no ramdisk overlay, so the real `stage1/init` of the image runs.
 - `cache` (`ubi0_11`) ← a Design A test record (section 3.13), `a`, seq 1.
 
-`stage1/init` needs the read-only device tree: it reads `/sys/class/mtd/mtd7/flags` and refuses to attach UBI (`mtd7 is writable, refusing to attach UBI`) if `MTD_WRITEABLE` is set, and then checks that `ubi0` is in `ro_mode`. The flasher's device tree, which leaves `mtd7` writable, therefore cannot be used to boot `system_*`.
+`stage1/init` needs the read-only device tree: it reads `/sys/class/mtd/mtd7/flags` and refuses to attach UBI (`mtd7 is writable, refusing to attach UBI`) if `MTD_WRITEABLE` is set, and then checks that `ubi0` is in `ro_mode`. The flasher's device tree, which leaves `mtd7` writable, therefore cannot be used to boot `system_*`. Later builds accept a writable `mtd7`, but only from a kernel with the [write guard](buildroot.md#writes-to-nand).
 
 **Cross-check in U-Boot after a cold power cut [P].** The RAM U-Boot's `mtk-snand` (`ro=1 vols=18 pebs=2027 bad=0`) read `boot_a` and `boot_b` both as `f709a442…0eee4040`, the host-computed hash of the FIT padded with `0xFF` to the 53-LEB volume; `ubi-fit` gave `size=5690196 images=2` for each, `system_a/b` 508 LEBs and `cache` 20 LEBs, and `ab-dryrun` gave `slot=a act=BOOT rec=1 fc=0 fit=ok`.
 
@@ -1229,11 +1229,11 @@ U-Boot reads `CurrentEL` in `board_init_f` and logs it.
 4. **UBI `ro_mode`:** not independent. It follows from layer 2 (no `MTD_WRITEABLE`), with the shared EC/VID I/O unit of section 1.1 as a bonus trigger. It is listed because it is what stops UBI's own scrub, wear-levelling and erase during attach. Attach with an explicit VID offset of 2048.
 5. **CI gate:** the forbidden-symbol scan of `.config`, `nm` showing no program or erase symbols, and `fdtget` showing `read-only` on every partition.
 
-**Read disturb.** BL2 and U-Boot repeatedly read the bootloader and FIT blocks. The current read-only Linux image cannot refresh them. The [weekly read lab](weekly-boot-reads.md) exercises UBI relocation for the two FIT volumes on synthetic NAND. Deployment is pending. Remapping blocks in `uboot_*` still needs risk review.
+**Read disturb.** BL2 and U-Boot repeatedly read the bootloader and FIT blocks. The Linux image that was read-only for all of the NAND could not refresh them. Under the [write guard](buildroot.md#writes-to-nand) UBI may relocate the FIT blocks in `boot_*`, for wear levelling or when Linux itself reads them and sees correctable bit flips, which nothing does regularly. It never relocates blocks of `uboot_*`. The [weekly read lab](weekly-boot-reads.md) exercises UBI relocation for the two FIT volumes on synthetic NAND. Deployment is pending. Remapping blocks in `uboot_*` still needs risk review.
 
 ### 5.3 The slot record in `cache`
 
-- **Claim, once.** Precondition: neither TECHO5 nor Fire OS mounts `cache` (Q3). Then `ubiupdatevol -t` truncates the volume (the only use of `ubiupdatevol` on `cache`), and both copies are written.
+- **Claim, once.** Precondition: neither TECHO5 nor Fire OS mounts `cache` (Q3). Then `ubiupdatevol -t` truncates the volume (the only use of `ubiupdatevol` on `cache`), and both copies are written. The installed OpenDot kernel refuses this with `EPERM` under its [write guard](buildroot.md#writes-to-nand), so the flasher does it before the first start.
 - **Writes:** `UBI_IOCEBCH` only. That is an atomic LEB change: `ioctl` with `{lnum, bytes = 4096, dtype}`, then one 4096-byte `write()`, on LEB 0 or LEB 1. Done by the agent's `bootctl` module as root.
   - Not `ubiupdatevol`: it rewrites the whole volume and sets the update marker, so a power cut in the middle would destroy both copies.
 - **Format:** little-endian, 64 bytes at offset 0, padded with `0xFF` to 4096 bytes.

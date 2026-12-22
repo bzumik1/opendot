@@ -7,16 +7,6 @@
 	opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>;
 };
 
-&snfi {
-	flash@0 {
-		partitions {
-			partition@340000 {
-				read-only;
-			};
-		};
-	};
-};
-
 &watchdog {
 	reboot-mode-opendot {
 		compatible = "syscon-reboot-mode";
