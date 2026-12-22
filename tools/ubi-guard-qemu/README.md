@@ -1,6 +1,6 @@
 # UBI write guard test (QEMU)
 
-Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an ARM64 QEMU `virt` machine with the RAM-backed NAND model from `bootctl-ubi/lab/synthnand.c`, and checks what the guard allows and refuses. A second kernel without the patch (`unguarded`) serves as the negative control and as the way to read the flash back.
+Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an ARM64 QEMU `virt` machine with the RAM-backed NAND model from `bootctl-ubi/lab/synthnand.c`, and checks what the guard allows and refuses. `build-kernel.sh uboot` builds a third one with patch 0019 for [`tools/uboot-ota-qemu/`](../uboot-ota-qemu/README.md); this test does not use it. A second kernel without the patch (`unguarded`) serves as the negative control and as the way to read the flash back.
 
 ## Run
 

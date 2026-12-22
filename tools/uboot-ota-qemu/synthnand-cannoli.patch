@@ -1,0 +1,47 @@
+--- a/drivers/mtd/synthnand.c
++++ b/drivers/mtd/synthnand.c
+@@ -68,6 +68,7 @@
+ };
+ 
+ static u64 phys;
++static bool cannoli;
+ static u8 *flash;
+ static struct persist *ps;
+ static struct mtd_info master;
+@@ -154,6 +155,11 @@
+ {
+ 	u8 v[16];
+ 
++	if (cannoli && peb < HEAD) {
++		*vol = -2;
++		*lnum = peb;
++		return;
++	}
+ 	if (!header) {
+ 		get(v, cell(peb, 0) + HALF, sizeof(v));
+ 		header = v;
+@@ -484,6 +490,11 @@
+ 		snprintf(names[i], sizeof(names[i]), "part%d", i);
+ 		parts[i] = (struct mtd_partition){ .name = names[i],
+ 			.offset = i * PEB, .size = PEB, .mask_flags = MTD_WRITEABLE };
++		if (!cannoli)
++			continue;
++		snprintf(names[i], sizeof(names[i]), i % 2 ? "reserve_%d" : "brhgptlk_%d", i / 2);
++		parts[i].offset = (i / 2 * 4 + i % 2) * PEB;
++		parts[i].size = i % 2 ? 3 * PEB : PEB;
+ 	}
+ 	strscpy(names[7], name, sizeof(names[7]));
+ 	parts[7] = (struct mtd_partition){ .name = names[7],
+@@ -658,6 +669,12 @@
+ }
+ __setup("synthnand.phys=", set_phys);
+ 
++static int __init set_cannoli(char *s)
++{
++	return kstrtobool(s, &cannoli) == 0;
++}
++__setup("synthnand.cannoli=", set_cannoli);
++
+ static int __init synthnand_init(void)
+ {
+ 	if (!phys || !of_machine_is_compatible("linux,dummy-virt"))

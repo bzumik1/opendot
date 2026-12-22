@@ -6,8 +6,11 @@ work=${GUARD_OUT:-$repo/out/ubi-guard}
 tarball=${GUARD_TARBALL:-$repo/out/dl/linux/linux-6.12.120.tar.xz}
 lock=${GUARD_LOCK:-$work/build.lock}
 image=${LAB_KERNEL_IMAGE:-sha256:9eaaac8a5335bf784369ac11e5737a00240462e10c50393c3d41dcdb110cc9df}
-patch=$repo/buildroot/patches/linux/0018-mtd-ubi-opendot-slot-write-guard.patch
+patch=${GUARD_PATCH:-$repo/buildroot/patches/linux/0018-mtd-ubi-opendot-slot-write-guard.patch}
+uboot_patch=$repo/buildroot/patches/linux/0019-mtd-ubi-opendot-uboot-slot-update.patch
+layout_patch=$repo/tools/uboot-ota-qemu/synthnand-cannoli.patch
 lab=$repo/bootctl-ubi/lab
+machine_patch=$lab/cannoli/synthnand.patch
 jobs=${GUARD_JOBS:-6}
 variants=${*:-guarded unguarded}
 want=$(awk '$3 == "linux-6.12.120.tar.xz" { print $2 }' "$repo/buildroot/patches/linux/linux.hash")
@@ -23,14 +26,16 @@ done < "$lab/kernel.config" > "$merged"
 cat "$here/kernel.config" >> "$merged"
 for v in $variants; do
 	case $v in
-	guarded | unguarded) ;;
+	guarded | unguarded | uboot) ;;
 	*)
 		echo "unknown variant $v" >&2
 		exit 2
 		;;
 	esac
 	dir=$work/kernel-$v
-	stamp=$(sha256sum "$patch" "$lab/synthnand.c" | sha256sum | cut -d" " -f1)
+	set -- "$patch" "$lab/synthnand.c"
+	[ "$v" != uboot ] || set -- "$@" "$uboot_patch" "$layout_patch" "$machine_patch"
+	stamp=$(sha256sum "$@" | sha256sum | cut -d" " -f1)
 	if [ -d "$dir/tree" ] && [ "$(cat "$dir/stamp" 2> /dev/null)" != "$stamp" ]; then
 		rm -rf "$dir"
 	fi
@@ -38,17 +43,25 @@ for v in $variants; do
 		rm -rf "$dir.new"
 		mkdir -p "$dir.new/tree" "$dir.new/out"
 		tar -C "$dir.new/tree" --strip-components 1 -xf "$tarball"
-		if [ "$v" = guarded ]; then
+		if [ "$v" != unguarded ]; then
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$patch"
 		fi
 		cp "$lab/synthnand.c" "$dir.new/tree/drivers/mtd/synthnand.c"
+		if [ "$v" = uboot ]; then
+			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$uboot_patch"
+			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$layout_patch"
+			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$machine_patch"
+		fi
 		echo "obj-y += synthnand.o" >> "$dir.new/tree/drivers/mtd/Makefile"
 		echo "$stamp" > "$dir.new/stamp"
 		mv "$dir.new" "$dir"
 	fi
 	cp "$merged" "$dir/fragment.config"
-	if [ "$v" = guarded ]; then
+	if [ "$v" != unguarded ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD=y >> "$dir/fragment.config"
+	fi
+	if [ "$v" = uboot ]; then
+		echo CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=y >> "$dir/fragment.config"
 	fi
 	flock "$lock" docker run --rm --name "guard-kernel-$v" --pull=never --network none \
 		--cpus "$jobs" --memory 3g --cap-drop ALL --security-opt no-new-privileges --user 0 \
@@ -68,7 +81,13 @@ for v in $variants; do
 		grep -qx CONFIG_MTD_UBI_BLOCK=y "$out/.config"
 		make -C "$tree" O="$out" -j'"$jobs"' Image
 	' > "$dir/build.log" 2>&1 || { tail -n 40 "$dir/build.log"; exit 1; }
-	if [ "$v" = guarded ]; then
+	if [ "$v" = uboot ]; then
+		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=y "$dir/out/.config"
+	elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=' "$dir/out/.config"; then
+		echo "$v: the U-Boot slot update is enabled" >&2
+		exit 1
+	fi
+	if [ "$v" != unguarded ]; then
 		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD=y "$dir/out/.config"
 	elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD=' "$dir/out/.config"; then
 		echo "$v: the write guard is enabled" >&2
