@@ -8,6 +8,7 @@ on:
       - "wake-word/**"
       - "agent/**"
       - "peripherals/**"
+      - "ultrasound-presence/**"
       - "bootctl/**"
       - "bootctl-ubi/src/**"
       - "bootctl-ubi/Cargo.toml"
@@ -305,6 +306,10 @@ jobs:
             exit 1
           fi
           grep -F 'the satellite build takes no simulated peripherals' satellite-guard.log
+          if cargo check --locked -p opendot-agent --features satellite,simulated-ultrasound 2>satellite-ultrasound-guard.log; then
+            exit 1
+          fi
+          grep -F 'the satellite build takes no simulated ultrasound' satellite-ultrasound-guard.log
           if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p opendot-agent --features ul9-input,simulated-voice-input 2>agent-guard.log; then
             exit 1
           fi

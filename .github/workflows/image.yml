@@ -35,6 +35,7 @@ on:
       - tools/micprobe/**
       - wake-word/**
       - peripherals/**
+      - ultrasound-presence/**
       - bootctl/**
       - bootctl-ubi/src/**
       - bootctl-ubi/tests/**

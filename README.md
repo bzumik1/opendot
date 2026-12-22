@@ -115,6 +115,7 @@ outside the workspace.
 - [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
 - [Room temperature, accelerometer and tap entities](docs/sensors-ha-entities.md), not tried on an Echo yet
+- [Presence from ultrasound](docs/ultrasound-presence.md): study, detector and an entity that is off by default; no sound has been played
 - [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 
 OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)

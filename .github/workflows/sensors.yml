@@ -3,6 +3,7 @@ on:
   push:
     paths: &paths
       - "peripherals/**"
+      - "ultrasound-presence/**"
       - "agent/**"
       - "tools/ha-api-check.py"
       - "tools/ha-voice-check.py"

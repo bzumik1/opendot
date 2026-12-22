@@ -28,6 +28,8 @@ These are the default build's service options.
 | `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
 | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
 | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from (tests); needs `--sensors` |
+| `--ultrasound-presence` | off | `hardware` adds an occupancy entity that stays unknown in this version, with the reason ([ultrasound-presence.md](ultrasound-presence.md#in-home-assistant)); needs `--sensors` |
+| `--playback-disabled` | off | no value; no announcement, answer, timer sound or ultrasound is played |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. On the Echo, `S60opendot-agent` starts `serve` ([The service on the Echo](#the-service-on-the-echo)).
 
@@ -182,7 +184,7 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 | `AuthenticationRequest` | ignored, as current ESPHome firmware does; `uses_password` is false |
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
-| `ListEntitiesRequest` | one sensor (with `--sensors` five sensors, three binary sensors and an event), then `ListEntitiesDoneResponse` |
+| `ListEntitiesRequest` | one sensor (with `--sensors` five sensors, three binary sensors and an event; with `--ultrasound-presence` two binary sensors and a text sensor more), then `ListEntitiesDoneResponse` |
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
