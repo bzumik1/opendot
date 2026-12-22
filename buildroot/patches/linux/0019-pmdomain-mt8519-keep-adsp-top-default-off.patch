@@ -1,0 +1,39 @@
+Subject: [PATCH] pmdomain: mediatek: mt8519: Keep ADSP_TOP off by default
+
+A domain that is described in the device tree is powered on when the
+provider probes and, without an active consumer, powered off at late
+init. For ADSP_TOP both steps are a risk. The first one can fail, and
+one domain that fails makes the whole provider fail, so AUDIO and USB
+lose their supply too. The second one isolates bus ports next to a
+running audio front end. The front end keeps its DMA remap in the ADSP
+bus block at 0x1068f000, and no available source says which domain holds
+that block.
+
+Set MTK_SCPD_KEEP_DEFAULT_OFF, as mt8188-pm-domains.h does for its ADSP
+domain. The state left by the firmware then stays untouched until a
+driver for a device in the domain probes, and a domain that cannot be
+powered on fails only for that device. If the firmware left the domain
+on, the provider says so at probe.
+
+This does not protect the front end in two cases. Once a consumer has
+probed, successfully or not, genpd powers the domain off unless
+something holds it. And when another domain fails while the provider
+probes, scpsys_domain_cleanup() powers off every domain that is on. The
+front end has to become a consumer itself if it needs the domain.
+
+No device tree in the tree describes ADSP_TOP, so nothing changes today.
+
+---
+diff --git a/drivers/pmdomain/mediatek/mt8519-pm-domains.h b/drivers/pmdomain/mediatek/mt8519-pm-domains.h
+index c7975b7..d1bc8c4 100644
+--- a/drivers/pmdomain/mediatek/mt8519-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt8519-pm-domains.h
+@@ -80,7 +80,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt8519[] = {
+ 				    MT8519_TOP_AXI_PROT_EN_CLR,
+ 				    MT8519_TOP_AXI_PROT_EN_STA),
+ 		},
+-		.caps = MTK_SCPD_ACTIVE_WAKEUP,
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_ACTIVE_WAKEUP,
+ 	},
+ 	[MT8519_POWER_DOMAIN_ADSP_INFRA] = {
+ 		.name = "adsp_infra",
