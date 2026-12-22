@@ -1,0 +1,13 @@
+[package]
+name = "improv-ble"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "opendot-improv-ble"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+opendot-peripherals = { path = "../peripherals", features = ["improv-store"] }
