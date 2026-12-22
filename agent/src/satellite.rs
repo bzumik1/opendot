@@ -671,9 +671,9 @@ mod tests {
         struct Counting(Arc<AtomicUsize>);
 
         impl lights::Lights for Counting {
-            fn open(&mut self) -> Result<lights::Transfer, String> {
+            fn open(&mut self) -> Result<lights::Transfer, lights::Refusal> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Err("never".into())
+                Err(lights::Refusal::Failed("never".into()))
             }
         }
 

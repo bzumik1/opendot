@@ -1399,6 +1399,13 @@ impl Voice {
         }
     }
 
+    #[cfg(all(feature = "satellite-ring", opendot_ul9))]
+    pub fn clear_ring(&self) {
+        let mut inner = self.lock();
+        inner.ring = None;
+        inner.epoch += 1;
+    }
+
     #[cfg(any(
         all(feature = "panel-ring", opendot_ul9),
         all(

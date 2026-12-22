@@ -1,5 +1,5 @@
 #[cfg(feature = "satellite-ring")]
-use super::lights::{Lights, Transfer};
+use super::lights::{Lights, Refusal, Transfer};
 use super::{
     Built, Input, Microphone, Opened, Pace, Satellite, Sink, Slot, detector, process_exit, stderr,
     voice,
@@ -103,8 +103,11 @@ struct PanelLights;
 
 #[cfg(feature = "satellite-ring")]
 impl Lights for PanelLights {
-    fn open(&mut self) -> Result<Transfer, String> {
-        let mut ring = hardware_ring::open()?;
+    fn open(&mut self) -> Result<Transfer, Refusal> {
+        if let Ceiling::Unverified = hardware_ring::ceiling().map_err(Refusal::Failed)? {
+            return Err(Refusal::Unverified);
+        }
+        let mut ring = hardware_ring::open().map_err(Refusal::Failed)?;
         Ok(Box::new(move |request| {
             hardware_ring::transfer(&mut ring, request)
         }))

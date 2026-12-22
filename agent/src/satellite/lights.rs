@@ -1,6 +1,7 @@
 use super::{Backoff, Latch, Pace, Reporter, Sink};
 use crate::{
-    ring_monitor::{MAX_TRANSFER, Monitor, Request, timed},
+    hardware_ring::UNVERIFIED,
+    ring_monitor::{MAX_TRANSFER, Monitor, RETRY, Request, timed},
     stop::Closing,
     voice::Voice,
 };
@@ -17,11 +18,17 @@ use std::{
 
 pub(crate) const DARK: Duration = Duration::from_millis(600);
 const TICK: Duration = Duration::from_millis(20);
+const MAX_RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) type Transfer = Box<dyn FnMut(Request) -> bool + Send>;
 
+pub(crate) enum Refusal {
+    Unverified,
+    Failed(String),
+}
+
 pub(crate) trait Lights: Send {
-    fn open(&mut self) -> Result<Transfer, String>;
+    fn open(&mut self) -> Result<Transfer, Refusal>;
 }
 
 pub(crate) struct Halt {
@@ -47,9 +54,20 @@ struct Open {
     noted: bool,
 }
 
+struct Lit {
+    send: Transfer,
+    due: Instant,
+    wait: Duration,
+}
+
 enum Link {
     Closed(Instant),
     Open(Box<Open>),
+    Off,
+}
+
+fn release(send: &mut Transfer) -> bool {
+    catch_unwind(AssertUnwindSafe(|| timed(send, Request::Release))).unwrap_or(false)
 }
 
 pub(crate) struct Supervisor {
@@ -58,6 +76,7 @@ pub(crate) struct Supervisor {
     backoff: Backoff,
     reporter: Reporter,
     link: Link,
+    lit: Option<Lit>,
 }
 
 impl Supervisor {
@@ -74,6 +93,7 @@ impl Supervisor {
             backoff: Backoff::new(pace),
             reporter: Reporter::new(sink, pace.repeat),
             link: Link::Closed(now),
+            lit: None,
         }
     }
 
@@ -85,9 +105,11 @@ impl Supervisor {
 
     fn tick(&mut self, now: Instant) {
         if let Link::Closed(until) = self.link {
+            self.darken(now);
             if now >= until {
                 match self.lights.open() {
                     Ok(send) => {
+                        self.lit = None;
                         self.link = Link::Open(Box::new(Open {
                             send,
                             monitor: Monitor::extended(),
@@ -95,7 +117,13 @@ impl Supervisor {
                             noted: false,
                         }));
                     }
-                    Err(why) => self.fault(now, &why),
+                    Err(Refusal::Unverified) if self.lit.is_none() => {
+                        self.link = Link::Off;
+                        self.voice.clear_ring();
+                        self.reporter.note(&format!("ring: off, {UNVERIFIED}"));
+                    }
+                    Err(Refusal::Unverified) => self.fault(now, UNVERIFIED),
+                    Err(Refusal::Failed(why)) => self.fault(now, &why),
                 }
             }
             return;
@@ -120,13 +148,32 @@ impl Supervisor {
         }
     }
 
+    fn darken(&mut self, now: Instant) {
+        if let Some(lit) = &mut self.lit
+            && now >= lit.due
+        {
+            if release(&mut lit.send) {
+                self.lit = None;
+            } else {
+                lit.due = now + lit.wait;
+                lit.wait = (lit.wait * 2).min(MAX_RELEASE_WAIT);
+            }
+        }
+    }
+
     fn fault(&mut self, now: Instant, why: &str) {
         self.voice.set_ring(false);
-        let healthy = match &self.link {
-            Link::Open(open) => now.saturating_duration_since(open.since),
-            Link::Closed(_) => Duration::ZERO,
+        let healthy = match mem::replace(&mut self.link, Link::Closed(now)) {
+            Link::Open(open) => {
+                self.lit = Some(Lit {
+                    send: open.send,
+                    due: now,
+                    wait: RETRY,
+                });
+                now.saturating_duration_since(open.since)
+            }
+            Link::Closed(_) | Link::Off => Duration::ZERO,
         };
-        self.link = Link::Closed(now);
         let wait = self.backoff.delay(healthy);
         self.link = Link::Closed(now + wait);
         self.reporter
@@ -134,19 +181,23 @@ impl Supervisor {
     }
 
     pub(crate) fn finish(&mut self) -> bool {
+        if matches!(self.link, Link::Off) {
+            return true;
+        }
         self.voice.set_ring(false);
-        let link = mem::replace(&mut self.link, Link::Closed(Instant::now()));
-        catch_unwind(AssertUnwindSafe(|| match link {
-            Link::Open(mut open) => timed(&mut open.send, Request::Release),
-            Link::Closed(_) => true,
-        }))
-        .unwrap_or(false)
+        let lit = match mem::replace(&mut self.link, Link::Closed(Instant::now())) {
+            Link::Open(open) => Some(open.send),
+            _ => self.lit.take().map(|lit| lit.send),
+        };
+        lit.is_none_or(|mut send| release(&mut send))
     }
 }
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.voice.set_ring(false);
+        if !matches!(self.link, Link::Off) {
+            self.voice.set_ring(false);
+        }
     }
 }
 
@@ -236,6 +287,7 @@ mod tests {
         fail: AtomicBool,
         panic: AtomicBool,
         refuse: AtomicBool,
+        unverified: AtomicBool,
         opens: AtomicUsize,
     }
 
@@ -264,10 +316,13 @@ mod tests {
     struct Scripted(Arc<Script>);
 
     impl Lights for Scripted {
-        fn open(&mut self) -> Result<Transfer, String> {
+        fn open(&mut self) -> Result<Transfer, Refusal> {
             self.0.opens.fetch_add(1, Ordering::SeqCst);
             if self.0.refuse.load(Ordering::SeqCst) {
-                return Err("the ring is busy".into());
+                return Err(Refusal::Failed("the ring is busy".into()));
+            }
+            if self.0.unverified.load(Ordering::SeqCst) {
+                return Err(Refusal::Unverified);
             }
             let script = Arc::clone(&self.0);
             Ok(Box::new(move |request| {
@@ -524,6 +579,74 @@ mod tests {
             rig.run_for(STABLE + Duration::from_millis(400));
             assert!(rig.voice.listening().is_some());
             assert!(rig.voice.closing().is_none());
+        });
+    }
+
+    #[test]
+    fn a_ring_left_lit_by_a_fault_is_released_until_it_is_dark() {
+        rig(|rig| {
+            rig.verified();
+            rig.begin(Capture::Running);
+            rig.script.refuse.store(true, Ordering::SeqCst);
+            rig.script.fail.store(true, Ordering::SeqCst);
+            rig.voice.stop();
+            rig.run_for(Duration::from_millis(100));
+            rig.script.clear();
+            rig.run_for(Duration::from_secs(10));
+            let tries = rig.script.requests.lock().unwrap().clone();
+            assert!((10..=15).contains(&tries.len()), "{tries:?}");
+            assert!(tries.iter().all(|r| *r == Request::Release));
+            assert!(rig.voice.listening().is_none());
+            rig.script.fail.store(false, Ordering::SeqCst);
+            rig.run_for(Duration::from_millis(1100));
+            rig.script.clear();
+            rig.run_for(Duration::from_secs(5));
+            assert!(rig.script.requests.lock().unwrap().is_empty());
+            rig.script.refuse.store(false, Ordering::SeqCst);
+            rig.run_for(Duration::from_secs(70));
+            assert!(rig.voice.listening().is_some());
+        });
+    }
+
+    #[test]
+    fn a_stop_after_a_fault_is_clean_only_when_the_ring_went_dark() {
+        for fail in [false, true] {
+            rig(|rig| {
+                rig.verified();
+                rig.script.refuse.store(true, Ordering::SeqCst);
+                rig.script.fail.store(true, Ordering::SeqCst);
+                rig.begin(Capture::Running);
+                rig.script.clear();
+                rig.script.fail.store(fail, Ordering::SeqCst);
+                rig.voice.close();
+                assert_eq!(rig.supervisor.finish(), !fail);
+                assert_eq!(rig.script.last(), Some(Request::Release));
+            });
+        }
+    }
+
+    #[test]
+    fn a_chip_found_late_and_not_approved_stops_gating_assist() {
+        rig(|rig| {
+            rig.script.refuse.store(true, Ordering::SeqCst);
+            rig.run_for(Duration::from_millis(500));
+            assert!(rig.voice.listening().is_none());
+            rig.script.refuse.store(false, Ordering::SeqCst);
+            rig.script.unverified.store(true, Ordering::SeqCst);
+            rig.run_for(Duration::from_secs(5));
+            assert!(rig.voice.listening().is_some());
+            let opens = rig.script.opens.load(Ordering::SeqCst);
+            rig.run_for(Duration::from_secs(70));
+            assert_eq!(rig.script.opens.load(Ordering::SeqCst), opens);
+            assert_eq!(
+                rig.lines()
+                    .iter()
+                    .filter(|line| *line == "ring: off, unverified LED current limit")
+                    .count(),
+                1
+            );
+            assert!(rig.script.requests.lock().unwrap().is_empty());
+            assert!(rig.supervisor.finish());
         });
     }
 

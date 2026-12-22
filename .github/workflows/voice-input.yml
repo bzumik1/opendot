@@ -299,6 +299,8 @@ jobs:
           cargo test --locked -p opendot-agent --features ul9-ring --bin opendot-agent -- live_voice:: voice::tests::ring::
           cargo clippy --locked -p opendot-agent --features satellite --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features satellite --bin opendot-agent
+          cargo clippy --locked -p opendot-agent --features satellite-ring --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features satellite-ring --bin opendot-agent
           if cargo check --locked -p opendot-agent --features satellite,simulated-peripherals 2>satellite-guard.log; then
             exit 1
           fi

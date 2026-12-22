@@ -59,7 +59,7 @@ Nothing waits for the ring: audio and the mute path never depend on a transfer.
 
 **Off until a ceiling is approved.** No LED current ceiling is approved for either chip (see the [proposal](peripherals.md#measurements-still-needed)). Until then the service logs `ring: off, unverified LED current limit` once and runs without a ring: no sysfs attribute is opened for writing, the voice has no ring configured, and Assist works as before. There is no command-line or environment override.
 
-**With an approved ceiling** the ring gates listening like the [panel ring monitor](peripherals.md): the microphone opens only while the ring is verified. A ring fault, including a transfer error, a transfer over 500 ms and a panic of the ring worker, never ends the service. It suspends Assist, is logged once, and the ring is reopened with a backoff of 1 second doubling to 60 seconds. Assist resumes after the ring has been verified again. A failure to discover the chip counts as a fault, not as "no ring". If the ring worker is lost for any reason, the voice cannot listen.
+**With an approved ceiling** the ring gates listening like the [panel ring monitor](peripherals.md): the microphone opens only while the ring is verified. A ring fault, including a transfer error, a transfer over 500 ms and a panic of the ring worker, never ends the service. It suspends Assist, is logged once, and the ring is reopened with a backoff of 1 second doubling to 60 seconds. Until then the service keeps its handle and sends the release again, after 100 ms and then at growing gaps of up to 1 second, until the ring has confirmed it is dark, because a lit ring cannot be reopened. Assist resumes after the ring has been verified again. A stop that could not confirm the ring dark is not a clean stop. A failure to discover the chip counts as a fault, not as "no ring". If a later attempt finds the chip and its ceiling is not approved, the service logs `ring: off, unverified LED current limit`, stops trying and Assist works without a ring. If the ring worker is lost for any reason, the voice cannot listen.
 
 A clean stop releases the ring (dark) before the process ends, within the stop deadline. The fatal exit path (a lost microphone thread) also asks the ring worker to go dark for up to 600 ms, because a ring left lit blocks the next open.
 
@@ -89,6 +89,6 @@ The microphone reports each change once, and an unchanged failure again only aft
 | --- | --- |
 | `microphone: open` | capture runs |
 | `microphone: muted` | the switch reads muted, capture is stopped |
-| `microphone: closed after a suspected cut; mute and unmute to open it again` | the samples stopped as if muted while the switch read unmuted; capture does not come back by itself |
+| `microphone: closed after a suspected cut; mute and unmute to open it again` | the samples stopped as if muted while the switch read unmuted; the session stays closed until a mute and an unmute. If the session ends for another reason, a new one starts and has to detect the cut again |
 | `microphone: refused, …; trying again` | the input could not be opened, failed, or the mute state stayed unknown for 2 seconds; the next attempt follows after 1 to 60 seconds |
 | `microphone: …; the service exits` | a worker or the input did not close cleanly; the supervisor starts the service again |
