@@ -1,6 +1,6 @@
 Subject: [PATCH] gpio: amzncpld: retain interrupt transaction failures for diagnostics
 
-Count failed status reads and acknowledgement transactions under the
+Count failed status reads and acknowledgment transactions under the
 existing diagnostic lock. Expose a saturating per-device count without
 any extra bus access. A later successful transfer cannot clear the count.
 

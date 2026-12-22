@@ -1,5 +1,11 @@
 Subject: [PATCH] misc: add OpenDot MT8519 bootstate helper
 
+U-Boot counts boots in the FAIL_COUNT field of the TOPRGU NONRST_REG2
+register, which survives a warm reset. The field has to be cleared after
+a boot that succeeded. The register belongs to the watchdog block, so
+add a small child driver that clears only this field through the syscon
+regmap when user space writes to clear_fail_count.
+
 ---
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index c3c1757..2ff81f0 100644
