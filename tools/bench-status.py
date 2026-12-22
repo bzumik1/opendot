@@ -47,6 +47,22 @@ SYSTEM_B = "a1982ab67e4f6015ad0e6727aeb0ca2f57986ac323fa991f84df153f27ddcffa"
 UBOOT = "0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9"
 
 
+ATTACHED = """attached() {
+    [ "$(cat "$ubi/mtd_num")" = 7 ]
+    case "$(cat "$ubi/ro_mode")" in
+        1) return 0 ;;
+        0) ;;
+        *) exit 1 ;;
+    esac
+    guard=$(cat /sys/class/ubi/opendot_guard)
+    slot=$(busybox tr -d '\\000' < /sys/firmware/devicetree/base/chosen/opendot,slot)
+    case "$slot:$guard" in
+        a:cache|b:cache|"a:cache boot_b system_b"|"b:cache boot_a system_a") ;;
+        *) exit 1 ;;
+    esac
+}"""
+
+
 def image_request(name, first, lebs, size):
     return f"""set -eu
 set -o pipefail
@@ -70,9 +86,9 @@ volume() {{
     [ "$5" = "$major," ]
     [ "$6" = "$minor" ]
 }}
+{ATTACHED}
 check() {{
-    [ "$(cat "$ubi/mtd_num")" = 7 ]
-    [ "$(cat "$ubi/ro_mode")" = 1 ]
+    attached
     [ "$(cat /sys/class/mtd/mtd7/ecc_failures)" = 0 ]
     dev=$(cat "$ubi/dev")
     major=${{dev%:0}}
@@ -93,9 +109,9 @@ UBOOT_REQUEST = image_request("uboot", 0, 4, 1032192)
 RECORD_REQUEST = f"""set -eu
 ubi=/sys/class/ubi/ubi0
 volume=${{ubi}}_11
+{ATTACHED}
 check() {{
-    [ "$(cat "$ubi/mtd_num")" = 7 ]
-    [ "$(cat "$ubi/ro_mode")" = 1 ]
+    attached
     [ "$(cat "$volume/name")" = cache ]
     [ "$(cat "$volume/type")" = dynamic ]
     [ "$(cat "$volume/reserved_ebs")" = 20 ]

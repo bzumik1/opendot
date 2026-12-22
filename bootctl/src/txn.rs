@@ -29,6 +29,7 @@ pub enum ImageCheck {
 pub enum HealthCheck {
     BootCompleted,
     Agent,
+    Sound,
     Unavailable,
 }
 

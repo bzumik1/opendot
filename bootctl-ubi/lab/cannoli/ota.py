@@ -320,11 +320,13 @@ def fdt(dtb, typ, node, prop, *vals):
     sh("fdtput", "-t", typ, str(dtb), node, prop, *vals)
 
 
-def make_dtb(base, out, info=None, virt=False):
+def make_dtb(base, out, info=None, virt=False, sound=False):
     shutil.copy(base, out)
     if not virt:
         fdt(out, "s", "/", "compatible", "amazon,cannoli", "mediatek,mt8519")
         sh("fdtput", str(out), "/", "opendot,synthetic-nand")
+    if sound:
+        sh("fdtput", "-c", str(out), "/sound")
     if info:
         c = "/chosen"
         fdt(out, "s", c, "opendot,slot", info["slot"])
@@ -371,6 +373,7 @@ class Board:
         self.cut_next = None
         self.hostkey = None
         self.virt = False
+        self.sound_slot = None
         self.boots = 0
         self.hold = threading.Event()
         self.hold.set()
@@ -451,7 +454,7 @@ class Board:
         return info
 
     def system(self, info, limit=2400):
-        dtb = make_dtb(self.base_dtb, self.dir / "board.dtb", info, self.virt)
+        dtb = make_dtb(self.base_dtb, self.dir / "board.dtb", info, self.virt, info["slot"] == self.sound_slot)
         return self.start("system", NET_IMAGE if self.virt else CANNOLI_IMAGE, {}, dtb, limit)
 
     def classify(self, g):
@@ -1111,10 +1114,34 @@ def s7_busy(lab):
     return f"second install {second.get('error') or second}, control '{ctl.strip()[:60]}', installer '{ins.strip()[:60]}', first finished"
 
 
-SCENARIOS = {"s1": s1_update, "s2": s2_rollback, "s2b": s2b_rollback, "s3": s3_cut, "s4": s4_images, "s5": s5_keys, "s6": s6_board, "s7": s7_busy}
+def s8_sound(lab):
+    b, c = start_board(lab, "s8")
+    b.sound_slot = "b"
+    req = rid()
+    need(c.api(f"install {req} s8 1.1").get("ok"), "install refused")
+    n = b.boots
+    poll(lambda: b.boots > n and b.guest and b.guest.ready and b.guest.mode == "system", 300, "trial boot", 0.5)
+    need(b.history[-1]["reason"] == "trial" and b.history[-1]["slot"] == "b", f"history {b.history[-1]}")
+    code, out = b.exec("[ -d /proc/device-tree/sound ] && [ ! -e /proc/asound/cards ] && /usr/sbin/opendot-agent-supervise probe")
+    need(code == 0, f"the trial needs a described card, no card and a working agent: {code} {out!r}")
+    poll(lambda: len(b.exits) >= 2, 700, "end of the trial", 0.5)
+    how, lasted = b.exits[1]
+    need(how == "watchdog" and 285 <= lasted <= 360, f"trial ended by {how} after {lasted:.0f}s")
+    r = wait_result(c, req, 900)
+    need(r["state"] == "failed" and r["error"] == "trial_failed", f"job after the rollback {r}")
+    last = b.history[-1]
+    need(last["slot"] == "a" and last["reason"] == "trial-failed", f"fell back to {last}")
+    clear_fail(b)
+    run = poll(lambda: running(c, "s8").get("committed") and running(c, "s8"), 200, "A committed again", 2.0)
+    need(run["slot"] == "a" and run["version"] == "1.0", f"running {run}")
+    moved = check_fp(b, {"boot_b", "system_b", "cache"})
+    return f"trial without its sound card ended by {how} after {lasted:.0f}s, slot=a, job {r['error']}, changed={','.join(moved)}"
 
 
-GROUPS = [["s1", "s3", "s4", "s5", "s6", "s7"], ["s2", "s2b"]]
+SCENARIOS = {"s1": s1_update, "s2": s2_rollback, "s2b": s2b_rollback, "s3": s3_cut, "s4": s4_images, "s5": s5_keys, "s6": s6_board, "s7": s7_busy, "s8": s8_sound}
+
+
+GROUPS = [["s1", "s3", "s4", "s5", "s6", "s7"], ["s2", "s2b"], ["s8"]]
 
 
 def run_one(lab, name, failed):

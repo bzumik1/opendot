@@ -363,7 +363,7 @@ The images for the UL9 ring profile come from `f2e31cb`. Both were built with `O
 | `system-cannoli-base.manifest` | `113d95c367cfcc01aeac4d3ac44fe669f6e65d8639d04754c4d4f37caf32d365` | `6867afa43c17a72dc3ca35ad848627c796407aa1e908cc2ca57dfa65c5ddf633` |
 | `system-cannoli-base.sqfs` | `165a54e4e397b9bdc30e7ab1a4654c5da5fd495be6cae7b17c5e0e2a64cb17c6` | `22faff85c1da4564c7804cdcaf379c009b15b86e3eb00d75ce302526dc0bfafe` |
 
-The original profile keeps its commit and eight image hashes unchanged. Each profile carries its own commit and its hashes. The script extracts a private copy of the packaging scripts from the selected commit with `git archive` and sets `TOOLS_COMMIT` in the copy to it. Each pair directory must match its four hashes before anything is signed, and a mismatch stops the script. The commit and the profile name are then written to the pair's `ORIGIN` file. Only the selected profile's commit must be present in the checkout.
+The original profile keeps its commit and eight image hashes unchanged. Both profiles pin complete archived image sets, so a change of the device tree in the repository changes none of these hashes. Each profile carries its own commit and its hashes. The script extracts a private copy of the packaging scripts from the selected commit with `git archive` and sets `TOOLS_COMMIT` in the copy to it. Each pair directory must match its four hashes before anything is signed, and a mismatch stops the script. The commit and the profile name are then written to the pair's `ORIGIN` file. Only the selected profile's commit must be present in the checkout.
 
 ```sh
 set -eu

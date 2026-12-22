@@ -69,7 +69,9 @@ mute evidence gate ([docs/voice-input.md](docs/voice-input.md#optional-action-an
 
 The default [Buildroot image](docs/buildroot.md) mounts its file systems
 read-only, lets the kernel write only the inactive slot and the A/B record
-([write guard](docs/buildroot.md#writes-to-nand)) and has no updater. It also
+([write guard](docs/buildroot.md#writes-to-nand)) and has no updater
+unless it is built with `OPENDOT_OTA=1`, which is
+[tested only in QEMU](docs/ota-device.md). It also
 runs no weekly maintenance service. The `weekly-lab` agent feature is for a
 synthetic NAND guest, and the default builds omit it
 ([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)). See the [integration

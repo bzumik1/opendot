@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +13,9 @@ use crate::txn::{CommitLink, HealthCheck, LocalHealth};
 
 const COMPLETED: &str = "/run/opendot-boot-completed";
 const SUPERVISE: &str = "/usr/sbin/opendot-agent-supervise";
+const SOUND_NODE: &str = "/proc/device-tree/sound";
+const SOUND_CARDS: &str = "/proc/asound/cards";
+const SOUND_CARD: &str = "mt-snd-card";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -58,6 +62,24 @@ fn completed(path: &Path, boot: &BootId) -> Result<(), HealthCheck> {
     Ok(())
 }
 
+fn sound(node: &Path, cards: &Path) -> Result<(), HealthCheck> {
+    match fs::symlink_metadata(node) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(HealthCheck::Unavailable),
+    }
+    let text = fs::read_to_string(cards).map_err(|_| HealthCheck::Sound)?;
+    let mut names = text.lines().filter_map(|line| {
+        let (_, card) = line.split_once("]: ")?;
+        Some(card.split_once(" - ")?.1)
+    });
+    if names.any(|name| name == SOUND_CARD) {
+        Ok(())
+    } else {
+        Err(HealthCheck::Sound)
+    }
+}
+
 fn probe(program: &Path, timeout: Duration) -> Result<(), HealthCheck> {
     let end = Instant::now() + timeout;
     let mut child = Command::new(program)
@@ -87,6 +109,7 @@ impl CommitLink for DeviceLink {
     fn check_local(&mut self, running: &RunningSystem) -> Result<(), HealthCheck> {
         let marker = Path::new(COMPLETED);
         completed(marker, running.boot_id())?;
+        sound(Path::new(SOUND_NODE), Path::new(SOUND_CARDS))?;
         probe(Path::new(SUPERVISE), PROBE_TIMEOUT)?;
         if RunningSystem::read().as_ref().ok() != Some(running) {
             return Err(HealthCheck::Unavailable);
@@ -126,6 +149,35 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
         assert_eq!(completed(&path, &id), bad);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_described_sound_card_must_be_registered() {
+        let home = std::env::temp_dir().join(format!("boot-sound-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let (node, cards) = (home.join("sound"), home.join("cards"));
+        assert_eq!(sound(&node, &cards), Ok(()));
+        fs::create_dir(&node).unwrap();
+        assert_eq!(sound(&node, &cards), Err(HealthCheck::Sound));
+        for text in [
+            "",
+            "--- no soundcards ---\n",
+            " 0 [other          ]: other - other\n                      mt-snd-card\n",
+            " 0 [mtsndcard      ]: mt-snd-card - mt-snd-card2\n",
+        ] {
+            fs::write(&cards, text).unwrap();
+            assert_eq!(sound(&node, &cards), Err(HealthCheck::Sound), "{text:?}");
+        }
+        let card =
+            " 0 [mtsndcard      ]: mt-snd-card - mt-snd-card\n                      mt-snd-card\n";
+        for text in [
+            card.to_owned(),
+            format!(" 0 [Loopback       ]: Loopback - Loopback\n{card}"),
+        ] {
+            fs::write(&cards, text).unwrap();
+            assert_eq!(sound(&node, &cards), Ok(()));
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

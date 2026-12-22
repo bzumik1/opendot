@@ -23,7 +23,7 @@ sh bootctl-ubi/lab/cannoli/run.sh s1 s4
 - `LAB_QEMU_IMAGE` is the container image with QEMU that the other labs use.
 - `LAB_CANNOLI_OUT` moves the output from `out/ubi-lab-cannoli`, `LAB_CANNOLI_KERNEL` names another kernel and `LAB_BLOCKS` sets the size of the system images in blocks of 4096 bytes (64 by default).
 
-A run takes about eight minutes, because `s2` waits for the real deadline of the supervisor. It prints one line per case and exits with an error when one fails.
+A run takes about eight minutes, because `s2` and `s8` wait for the real deadline of the supervisor. It prints one line per case and exits with an error when one fails.
 
 ## Cases
 
@@ -39,6 +39,7 @@ The host reads the synthetic NAND before and after the update and compares the c
 | `s5` | Wrong keys | An unknown key, shell commands through either key, each key used for the other service, a wrong host key and a list signed by another approver are all refused. Nothing changed. |
 | `s6` | Wrong board | On a board without the Cannoli names the installer and the control service refuse. On the Cannoli tree the lab installer refuses. Nothing changed. |
 | `s7` | A second writer during a transfer | A second update, a control request and a second installer are refused as busy, and the first update finishes. |
+| `s8` | The device tree of the trial describes a sound card and the kernel has none. The network and the agent work | The unit reports no reach and refuses the commit, the watchdog ends the trial between 285 s and 360 s, the next boot is A with `trial-failed` and the job fails with `trial_failed`. |
 
 ## Results
 

@@ -466,6 +466,7 @@ fn local_health_lost_during_the_supervisor_wait_refuses_until_it_returns() {
         for check in [
             HealthCheck::BootCompleted,
             HealthCheck::Agent,
+            HealthCheck::Sound,
             HealthCheck::Unavailable,
         ] {
             let scene = Scene::healthy(kind, &format!("local-{check:?}"));

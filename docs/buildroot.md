@@ -28,7 +28,7 @@ After confirmation the watchdog follows local liveness. An hour of network loss 
 
 A hang before watchdog coverage begins could strand a unit without remote access. No autonomous recovery has been demonstrated for that case.
 
-The base image has no A/B updater. The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
+The base image has no A/B updater. `OPENDOT_OTA=1` adds [one](ota-device.md). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
 
 The RAM-only FIT of earlier revisions is gone: it needs echo64's flasher over USB, which `echo1` does not have.
 

@@ -420,6 +420,37 @@ class Status(unittest.TestCase):
         cache.symlink_to("other")
         self.assertNotEqual(run().returncode, 0)
 
+    def test_attach_accepts_read_only_or_the_guard_of_the_running_slot(self):
+        (self.directory / "ubi0").mkdir()
+        script = "set -eu\nubi=./ubi0\n" + bench.ATTACHED + "\nattached\necho ok"
+        script = script.replace("/sys/class/ubi/opendot_guard", "./guard")
+        script = script.replace("/sys/firmware/devicetree/base/chosen/opendot,slot", "./slot")
+
+        def run(mode, slot=None, guard=None, mtd="7"):
+            for name, value in [("ubi0/mtd_num", mtd + "\n"), ("ubi0/ro_mode", mode + "\n"),
+                                ("slot", slot), ("guard", guard)]:
+                path = self.directory / name
+                path.unlink(missing_ok=True)
+                if value is not None:
+                    path.write_text(value)
+            result = subprocess.run(["sh", "-c", 'busybox() { "$@"; }\n' + script],
+                                    cwd=self.directory, capture_output=True, timeout=5)
+            return result.returncode == 0 and result.stdout == b"ok\n"
+
+        self.assertTrue(run("1"))
+        self.assertFalse(run("1", mtd="6"))
+        self.assertFalse(run("0"))
+        self.assertFalse(run("2", "a\0", "cache\n"))
+        self.assertFalse(run("0", "a\0"))
+        self.assertFalse(run("0", None, "cache\n"))
+        for slot, other in (("a", "b"), ("b", "a")):
+            self.assertTrue(run("0", slot + "\0", "cache\n"))
+            self.assertTrue(run("0", slot + "\0", f"cache boot_{other} system_{other}\n"))
+            for guard in ("", "\n", f"cache boot_{slot} system_{slot}\n", f"cache boot_{other}\n",
+                          f"boot_{other} system_{other}\n", "cache userdata\n"):
+                self.assertFalse(run("0", slot + "\0", guard), guard)
+        self.assertFalse(run("0", "c\0", "cache\n"))
+
     def test_records_one_request_and_full_report(self):
         for flags, max_fail, suffix in [
             (7, 3, " records=match bootable_a=1 bootable_b=1 fallback=1 max_fail=3"),
