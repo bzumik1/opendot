@@ -64,7 +64,7 @@ impl Mac {
         let mut parts = text.trim().split(':');
         for byte in &mut bytes {
             let part = parts.next()?;
-            if part.len() != 2 {
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             *byte = u8::from_str_radix(part, 16).ok()?;
@@ -416,6 +416,13 @@ impl<'a> Connection<'a> {
         }
         let mut chunk = [0u8; 1024];
         loop {
+            while !self.outbox.is_full()
+                && let Some(frame) = self.next_frame()?
+            {
+                if let Flow::Close(reason) = self.handle(frame)? {
+                    return Ok(reason);
+                }
+            }
             let now = Instant::now();
             let unauthenticated = self.noise.as_ref().is_some_and(|s| !s.ready());
             let (deadline, reason) = if self.greeted {
@@ -515,11 +522,6 @@ impl<'a> Connection<'a> {
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
-            }
-            while let Some(frame) = self.next_frame()? {
-                if let Flow::Close(reason) = self.handle(frame)? {
-                    return Ok(reason);
-                }
             }
         }
     }
@@ -1028,6 +1030,8 @@ pub(crate) mod tests {
             "02:00:00:ab:cd",
             "02-00-00-ab-cd-ef",
             "02:00:00:ab:cd:ef:01",
+            "+2:00:00:ab:cd:ef",
+            "02:00:00:ab:cd:-0",
         ] {
             assert_eq!(Mac::parse(bad), None, "{bad}");
         }
@@ -2197,6 +2201,33 @@ pub(crate) mod tests {
         let mut wanted: Vec<_> = (100..=started).collect();
         wanted.extend([STOP, started + 1, started + 2]);
         assert_eq!(reader.join().unwrap(), wanted);
+    }
+
+    #[test]
+    fn frames_that_wait_for_a_full_outbox_are_all_answered() {
+        const LISTS: usize = 300;
+        let mut config = noise_config();
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let (addr, _) = start_counted(config);
+        let mut client = NoiseClient::connect(addr);
+        client.limit_receive_buffer();
+        client.handshake(KEY).unwrap();
+        client.send(HELLO_REQUEST as u16, &[]);
+        client.expect(HELLO_RESPONSE);
+        for _ in 0..LISTS {
+            client.send(LIST_ENTITIES_REQUEST as u16, &[]);
+        }
+        client.send(PING_REQUEST as u16, &[]);
+        thread::sleep(Duration::from_millis(200));
+        let mut done = 0;
+        loop {
+            match client.receive().unwrap().0 {
+                LIST_ENTITIES_DONE_RESPONSE => done += 1,
+                PING_RESPONSE => break,
+                _ => {}
+            }
+        }
+        assert_eq!(done, LISTS);
     }
 
     #[test]
