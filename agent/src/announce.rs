@@ -10,6 +10,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
+    panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -29,12 +30,28 @@ const CUE_FORMAT: Format = Format {
 const CUE_TONES: [(f64, f64); 2] = [(880.0, 0.07), (1320.0, 0.09)];
 const CUE_AMPLITUDE: f64 = 0.25;
 const CUE_FADE_S: f64 = 0.005;
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 const SINK_LEAD: Duration = Duration::from_millis(50);
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 const SINK_SLICE: Duration = Duration::from_millis(10);
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 const MAX_CAPTURE_BYTES: u64 = 64 << 20;
 
 pub type Device = Box<dyn Sink + Send>;
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 pub struct SoftwareSink {
     lead: Duration,
     base: Instant,
@@ -43,6 +60,10 @@ pub struct SoftwareSink {
     frames: u64,
 }
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 impl SoftwareSink {
     pub fn new(lead: Duration) -> Self {
         Self {
@@ -109,12 +130,20 @@ impl Sink for SoftwareSink {
     }
 }
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 pub struct Capture<S> {
     sink: S,
     file: Option<File>,
     written: u64,
 }
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 impl<S: Sink> Capture<S> {
     pub fn create(sink: S, path: &Path) -> Result<Self, String> {
         let file = OpenOptions::new()
@@ -598,15 +627,24 @@ impl Task {
             return report;
         }
         let mut pending = false;
-        let mut result = self.play(shared, &mut *sink, &mut report, &mut pending);
-        let drained = !pending || sink.drain(&self.job.cancel);
+        let played = panic::catch_unwind(AssertUnwindSafe(|| {
+            let result = self.play(shared, &mut *sink, &mut report, &mut pending);
+            (result, !pending || sink.drain(&self.job.cancel))
+        }));
+        let (mut result, drained) = played.unwrap_or_else(|panic| {
+            sink.discard();
+            panic::resume_unwind(panic)
+        });
         if self.job.cancelled() {
             sink.discard();
             report.outcome = self.job.why.get().cloned().unwrap_or(Outcome::Stopped);
             return report;
         }
-        if !drained && result.is_ok() {
-            result = Err(output_failed());
+        if !drained {
+            sink.discard();
+            if result.is_ok() {
+                result = Err(output_failed());
+            }
         }
         if let Err(reason) = result {
             report.outcome = Outcome::Failed(reason);

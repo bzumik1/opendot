@@ -8,7 +8,7 @@ export AR_aarch64_unknown_linux_musl="${AR_aarch64_unknown_linux_musl:-aarch64-l
 link="-Ctarget-feature=-crt-static -Lnative=$root/usr/lib -Clink-arg=$root/usr/lib/Scrt1.o -Clink-arg=$root/usr/lib/crti.o -Clink-arg=$root/usr/lib/crtn.o -Clink-arg=--sysroot=$root -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
 export RUSTFLAGS="--cfg opendot_aloop $link"
 cargo test --locked --target aarch64-unknown-linux-musl --release --no-run \
-    -p opendot-agent --bin opendot-agent --features announce,simulated-voice-input,simulated-peripherals --message-format=json-render-diagnostics >"$work/build.json"
+    -p opendot-agent --bin opendot-agent --features announce,simulated-voice-input,simulated-peripherals,speaker-output --message-format=json-render-diagnostics >"$work/build.json"
 bin=$(jq -ser 'map(select(.target.name=="opendot-agent" and .profile.test and .executable)) | if length==1 then .[0].executable else error("missing or duplicate test binary") end' "$work/build.json")
 cp "$bin" "$work/test-agent"
 cargo build --locked --target aarch64-unknown-linux-musl --release \

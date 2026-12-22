@@ -168,7 +168,7 @@ The first live command is one spoken command started by a tap on the Action butt
 - [ ] Verified mute polarity and timing for the board in use ([mic.md](mic.md)). The evidence is unset, so both boards still stop at `Ul9::open_with_profile`. A physical mute during a run must end it.
 - [ ] One Action tap on the Echo starts one run, and Home Assistant receives its audio over the encrypted connection.
 - [ ] Home Assistant returns a result for the spoken command, for example a light that changes, from a real speech engine.
-- [ ] The spoken answer plays through a protected output path. `serve-ul9` has no playback and the speaker stays disabled until the separate amplifier review in [audio.md](audio.md) passes.
+- [ ] The spoken answer plays through a protected output path. `serve-ul9` has [one](announcements.md#the-speaker-output) in builds with `speaker-output`. The speaker stays disabled until the [decision in audio.md](audio.md#decision-for-jakub).
 
 The [single Action reconnect test](../tools/oncecore/README.md) runs Home Assistant Core 2026.12.2 in isolation. On 21 December 2026 the same ESPHome entry went from one uptime entity to eight entities and back to the original uptime entity. The occupied port attempt caused zero mixer writes. After the ordinary agent exited, Core subscribed to the supervised agent in about two seconds. One synthetic tap led to one virtual light change and verified restoration of all eight simulated controls. This test uses a fixed audio fixture and test speech engines. It leaves the physical checklist unchanged.
 

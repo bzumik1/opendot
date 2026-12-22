@@ -1,0 +1,30 @@
+Subject: [PATCH] ASoC: max98396: fix data monitor threshold programming
+
+max98396_probe() writes the data monitor magnitude threshold with the
+stuck threshold mask, so the magnitude field is never set and the stuck
+field is overwritten with zero. Use the magnitude mask.
+
+The datasheet defines the third stuck threshold as 11 bits, not 22. Match
+that value.
+
+---
+--- a/sound/soc/codecs/max98396.c
++++ b/sound/soc/codecs/max98396.c
+@@ -1791,7 +1791,7 @@
+ 		if (ret)
+ 			return ret;
+ 		break;
+-	case 22:
++	case 11:
+ 		ret = regmap_update_bits(max98396->regmap,
+ 					 MAX98396_R2039_DATA_MON_CTRL,
+ 					 MAX98396_DMON_STUCK_THRESH_MASK,
+@@ -1816,7 +1816,7 @@
+ 	case 2 ... 5:
+ 		ret = regmap_update_bits(max98396->regmap,
+ 					 MAX98396_R2039_DATA_MON_CTRL,
+-					 MAX98396_DMON_STUCK_THRESH_MASK,
++					 MAX98396_DMON_MAG_THRESH_MASK,
+ 					 (5 - max98396->dmon_mag_threshold)
+ 					      << MAX98396_DMON_MAG_THRESH_SHIFT);
+ 		if (ret)

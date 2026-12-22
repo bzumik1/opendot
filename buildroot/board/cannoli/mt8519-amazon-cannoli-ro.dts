@@ -7,6 +7,14 @@
 	opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>;
 };
 
+&max98396 {
+	adi,dmon-stuck-enable;
+	adi,dmon-stuck-threshold-bits = <9>;
+	adi,dmon-magnitude-enable;
+	adi,dmon-magnitude-threshold-bits = <5>;
+	adi,dmon-duration-ms = <256>;
+};
+
 &watchdog {
 	reboot-mode-opendot {
 		compatible = "syscon-reboot-mode";

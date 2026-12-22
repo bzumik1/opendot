@@ -144,9 +144,71 @@ static void monitor_setup(void)
 	printf("PASS monitor setup cases=%d\n", cases);
 }
 
+static void replay(unsigned int *regs)
+{
+	for (int i = 0; i < calls; i++)
+		regs[trace[i].reg] = (regs[trace[i].reg] & ~trace[i].mask) |
+				     (trace[i].value & trace[i].mask);
+}
+
+static void thresholds(void)
+{
+	static const int stuck[] = {15, 13, 11, 9, 22, 0};
+	static const int stuck_code[] = {0, 1, 2, 3, -1, -1};
+	static const int duration[] = {64, 256, 1024, 4096};
+	static const unsigned int initial[] = {0x00, 0x09, 0xff};
+	struct regmap map = {0};
+	struct max98396_priv chip = { .regmap = &map };
+	struct device dev = { &chip };
+	struct snd_soc_component component = { &dev };
+	static unsigned int regs[0x2300];
+	int cases = 0;
+
+	for (int d = 0; d < 4; d++)
+	for (int s = 0; s < 6; s++)
+	for (int m = 0; m <= 6; m++)
+	for (int flags = 0; flags < 4; flags++)
+	for (int i = 0; i < 3; i++) {
+		chip.dmon_duration = duration[d];
+		chip.dmon_stuck_threshold = stuck[s];
+		chip.dmon_mag_threshold = m;
+		chip.dmon_stuck_enable = flags & 1;
+		chip.dmon_mag_enable = flags & 2;
+		memset(regs, 0, sizeof(regs));
+		regs[MAX98396_R2039_DATA_MON_CTRL] = initial[i];
+		regs[MAX98396_R203F_ENABLE_CTRLS] = initial[i];
+		begin(0, 0);
+		assert(max98396_component_probe(&component) == 0);
+		replay(regs);
+		unsigned int want = (initial[i] & ~3U) | d;
+		if (stuck_code[s] >= 0)
+			want = (want & ~0xcU) | (stuck_code[s] << 2);
+		if (m >= 2 && m <= 5)
+			want = (want & ~0x30U) | ((5 - m) << 4);
+		assert(regs[MAX98396_R2039_DATA_MON_CTRL] == want);
+		want = initial[i] & ~6U;
+		want |= (flags & 1 ? 2 : 0) | (flags & 2 ? 4 : 0);
+		assert(regs[MAX98396_R203F_ENABLE_CTRLS] == want);
+		cases++;
+	}
+
+	chip = (struct max98396_priv){ .regmap = &map, .dmon_duration = 256,
+		.dmon_stuck_threshold = 9, .dmon_mag_threshold = 5,
+		.dmon_stuck_enable = true, .dmon_mag_enable = true };
+	memset(regs, 0, sizeof(regs));
+	regs[MAX98396_R203F_ENABLE_CTRLS] = 0x09;
+	begin(0, 0);
+	assert(max98396_component_probe(&component) == 0);
+	replay(regs);
+	assert(regs[MAX98396_R2039_DATA_MON_CTRL] == (1 | 3 << 2 | 0 << 4));
+	assert(regs[MAX98396_R203F_ENABLE_CTRLS] == 0x0f);
+	printf("PASS data monitor thresholds cases=%d\n", cases);
+}
+
 int main(void)
 {
 	monitor_setup();
+	thresholds();
 	struct regmap map = {0};
 	struct regulator supply = {0};
 	struct max98396_priv chip = { .regmap = &map };
@@ -162,7 +224,7 @@ int main(void)
 			chip.i_slot = 15 - i;
 			chip.interleave_mode = i % 2;
 			chip.dmon_duration = 64U << (2 * (i % 4));
-			chip.dmon_stuck_threshold = (int[]){15, 13, 22, 9}[i % 4];
+			chip.dmon_stuck_threshold = (int[]){15, 13, 11, 9}[i % 4];
 			chip.dmon_mag_threshold = 2 + i % 4;
 			chip.vbat = (i & 2) ? &supply : NULL;
 			begin(0, 0);

@@ -1,11 +1,12 @@
-# Announcements from Home Assistant (software output)
+# Announcements from Home Assistant
 
-Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` (with `announce: true` for an announcement, without it for plain media) sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). The output keeps the stream's clock and discards the samples. The release agent uses no ALSA device for playback, and no result below says anything about the Echo's sound.
+Home Assistant speaks through the agent's one media player, `Announcer`: `tts.speak` or `media_player.play_media` (with `announce: true` for an announcement, without it for plain media) sends an ESPHome media URL, the agent fetches the WAV stream, decodes it block by block, scales it by the volume and mute of the same entity and hands the samples to a **software output**. The spoken answer of an Assist run and `assist_satellite.announce` take the same path ([below](#the-voice-satellite)). That output keeps the stream's clock and discards the samples. A build with `speaker-output` can hand the same samples to the amplifier instead ([below](#the-speaker-output)). It has played into a virtual ALSA card only, and no result below says anything about the Echo's sound.
 
 Announcements are off by default. The voice workflow enables software output in isolated tests.
-- it is compiled only with the Cargo feature `announce`, which includes `simulated-output`; a build without it refuses the options and the output only takes volume and mute;
+- it is compiled only with the Cargo feature `announce`; a build without it refuses the options and an output only takes volume and mute;
 - an `https` source on another machine needs one more Cargo feature, `announce-https`, and its own options ([below](#home-assistant-on-another-machine)); CI compiles it but never runs it with a source;
-- a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format)), `--encryption-key-file` and `--announce-source`.
+- a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format)), `--encryption-key-file` and `--announce-source`;
+- a build with `speaker-output` and without `simulated-output` has no simulated output: its only choice is `--output speaker`.
 
 ```sh
 cargo build --locked -p opendot-agent --features announce
@@ -230,11 +231,53 @@ The order is decoder → volume and mute → DL2 stage → capture → paced sin
 - **Memory.** One 3840-byte output block (10 ms of 96000 Hz dual mono) and a few thousand input samples, whatever the length of a write.
 
 Limits:
-- It is software only: nothing opens ALSA or the hardware path, and the result says nothing about what the speaker would play or about the level it would reach. No full-volume hardware setting is assumed; the volume of the entity is applied before the stage like for `simulated`.
+- `simulated-dl2` is software only: it opens no ALSA device, and the result says nothing about what the speaker would play or about the level it would reach. No full-volume hardware setting is assumed; the volume of the entity is applied before the stage like for `simulated`.
 - The filter band-limits what it resamples, so a sharp edge overshoots by about 13 % (a step of 12000 reaches about 13500) and rings for a few milliseconds before and after; the overshoot is saturated to the 16-bit range. The steady state is exact. A tone of up to 0.9 of the lower Nyquist frequency passes at its own level; the part above it is not reproduced. The test signals are synthetic.
 - The filter looks ahead by 27 input frames (54 for a source above 96000 Hz), 3.4 ms at 8000 Hz, so those frames of a stream are written only when more input arrives or at its end; the signal itself is not shifted and the length is as above.
 - The capture holds 384000 bytes a second (96000 frames of two 16-bit samples), so its 64 MiB are full after about 175 s of audio instead of about 11 minutes for 48000 Hz mono; playback goes on after it.
 - Stereo is mixed to mono; no channel is kept.
+
+## The speaker output
+
+`--output speaker` plays the stream of [the DL2 format](#the-dl2-format) on `hw:0,1`, the front end of the MAX98396. The kernel refuses that PCM unless the device tree has `opendot,playback-enabled`; which images may have it is decided in [audio](audio.md#decision-for-jakub).
+
+| Feature | Adds |
+|---|---|
+| `speaker-output` | the speaker, `announce` and no simulated output |
+| `announce-https` | sources on another machine, needed with a real Home Assistant |
+| `ul9-ring` | the voice satellite of the Dot 5, see [voice input](voice-input.md) |
+
+The build for the device needs all three, the `opendot_ul9` configuration and libasound from the Buildroot sysroot. A build without `opendot_ul9` checks the options and then refuses with `this build has no ALSA backend for --output speaker`.
+
+```sh
+RUSTFLAGS="--cfg opendot_ul9 $LINK" cargo build --locked --release --target aarch64-unknown-linux-musl \
+  -p opendot-agent --features ul9-ring,announce-https,speaker-output
+
+opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD \
+  --output speaker [--speaker-ceiling-dbfs N] \
+  --announce-source https://HOST[:PORT]/api/esphome/ffmpeg_proxy/ \
+  --announce-source https://HOST[:PORT]/api/tts_proxy/ \
+  --announce-ca CA_FILE [--announce-address HOST=IP]
+```
+
+`$LINK` are the linker options of [`ci/build.sh`](../tools/player-loop/ci/build.sh). In `serve-ul9` the speaker options come after the eight arguments and start with `--output`. The dedicated button-only mode refuses them. `serve` takes the same options in any order.
+
+- **The source.** The rules of [Home Assistant on another machine](#home-assistant-on-another-machine) apply unchanged. **A Home Assistant that is reachable only over plain HTTP gives no spoken answers and no announcements.** The agent then logs `source not approved`, and voice commands still work.
+- **Ceiling.** The last stage before ALSA scales every sample by a fixed factor, after volume, mute, resampling and saturation, so no input and no volume passes it. `--speaker-ceiling-dbfs` takes a whole number from −60 to −12; the default is −31. What the values mean in volts and watts is in [audio](audio.md#levels-for-the-first-quiet-test). Home Assistant's volume slider works below the ceiling. The entity starts at 50 % after every start of the agent, which is 6 dB lower: a full-scale answer then reaches about −37 dBFS at the default ceiling, and the cue about −49 dBFS. Set the volume to 100 % before judging whether anything is audible.
+- **Start of the agent.** The routes and `Digital Volume` are written to 0 and every control is checked. This does not switch the amplifier on.
+- **Start of a stream.** The amplifier switches on with the first sample, not before: the fault state is read, the controls are checked against the card and the caps (`Speaker Volume` has to be 0 and `Safe Mode` on), `Digital Volume` goes to 67, then the routes `O04 I40` and `O05 I41` open, and the PCM is opened with 960-frame periods and a 7680-frame buffer. Every written control is read back.
+- **End of a stream.** 80 ms of zeros follow the last sample. The PCM is stopped and closed, the driver must report the amplifier off within 200 ms, then the routes close and `Digital Volume` returns to 0. A source that fails in the middle of an answer ends the same way. A stop, a replacement, a failed output and SIGTERM skip the zeros.
+- **Gaps in the source.** The PCM buffers 80 ms. If the source delivers nothing for longer, the stream ends in an underrun. The agent notices that when the next block arrives: it then closes the stream as above, opens it again with the same checks and goes on with that block, up to 8 times in one answer. The gap is audible, and a piece of the block (at most 4 KiB of the source) can sound twice. Until the block arrives the amplifier stays on with its volume and routes set; the 5 s stall limit of the source ends the wait, but a source that sends single bytes can stretch it. The log says `output: speaker underrun, playing on`.
+- **Fault.** `speaker_fault` is read before and after every write. If the amplifier reports a fault, or the stop, the close, the switch-off or the control reset is not confirmed, the speaker stops for the life of the process. In all these cases but a plain fault, for which the driver has already reset the amplifier, the agent also writes `speaker_silence`, which switches the amplifier off without the PCM. The log says `output: speaker stopped for good: REASON`, `output_problem` turns on and voice input is blocked as for [any failed output](#output-health).
+- **Unusable at start.** If the property is missing, a fault is latched or the card and its controls are not exactly the expected ones, `serve-ul9` logs `output: speaker unavailable, continuing without playback: REASON` and runs without spoken answers. `output_problem` is on, media is refused and voice input works. The kernel's fault latch lasts until a reboot or a new probe of the driver, so a restart of the service after a fault ends here and not in a restart loop. `serve` exits with the reason instead.
+
+The process needs read and write access to `/dev/snd/controlC0`, `/dev/snd/pcmC0D1p` and `speaker_fault`, `speaker_silence` and `speaker_pvdd_mv` in `/sys/bus/i2c/drivers/max98396/*-0038/`, and read access to `/proc/device-tree/sound/opendot,playback-enabled`. It refuses any `ALSA_*` environment variable. No other program may use the mixer controls named above.
+
+Not known until the unit is measured:
+- The agent expects the PCM ID `DL2 Playback (*)` and the card `mtsndcard` with name and driver `mt-snd-card`. Both follow from the kernel source. A different string refuses the PCM and does not play.
+- What the AFE sends after an underrun. If it holds the last sample instead of zeros, the amplifier's data monitor (256 ms) reports a fault, and one gap in the source of about 340 ms switches the speaker off until a reboot. The first run with the agent must include an answer whose source pauses for 1 s; `speaker_fault` has to stay 0.
+- The echo of an answer into the microphones. Voice input is closed during playback, so barge-in does not exist.
+- The delay between the last sample and the switch-off, which has to fit in the 200 ms.
 
 ## Limits
 
@@ -378,10 +421,10 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 
 ## Not done
 
-- A real output. `announce::Sink` is the seam for ALSA; the amplifier, its safe level, echo and the real buffer are open, and the 50 ms lead is an assumption.
+- Sound on an Echo. The [speaker output](#the-speaker-output) has run against a virtual ALSA card with stand-in controls only. The amplifier, the level in the room, the echo into the microphones and the real buffer are unmeasured ([audio](audio.md)).
 - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
 - A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
-- Pause and resume, a queue, a second stream, ducking, and music that comes back after a spoken response. Plain media is the same WAV over the software output: no MP3 or other decoder, and no real output.
+- Pause and resume, a queue, a second stream, ducking, and music that comes back after a spoken response. Plain media is the same WAV over the same output: no MP3 or other decoder.
 - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

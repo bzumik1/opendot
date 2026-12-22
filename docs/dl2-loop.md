@@ -1,6 +1,6 @@
 # DL2 ALSA loop lab
 
-`tools/dl2-loop.rs` plays raw speech through the real output chain into an ALSA Loopback card inside QEMU. It uses the `Sink` trait in `agent/src/pcm.rs`. The normal agent still uses a software output. This tool and the [HTTP player lab](player-loop.md) share `tools/loopback-pcm.rs` and link `libasound`.
+`tools/dl2-loop.rs` plays raw speech through the real output chain into an ALSA Loopback card inside QEMU. It uses the `Sink` trait in `agent/src/pcm.rs`. An agent built with `speaker-output` uses the same converter for the [real speaker](announcements.md#the-speaker-output). This tool and the [HTTP player lab](player-loop.md) share `tools/loopback-pcm.rs` and link `libasound`.
 
 ## Chain
 

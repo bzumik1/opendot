@@ -122,13 +122,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
       - run: |
           set -e
-          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh; do
+          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh; do
             sh -n "$f"
           done
-          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh
+          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh
           sh tools/test-check-chosen.sh
           sh tools/test-linux-inputs.sh
           sh tools/test-audio.sh
+          python3 tools/speaker_first_test_test.py
   watchdog-handover:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

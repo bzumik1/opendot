@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn digest(data: &[u8]) -> String {
+pub(crate) fn digest(data: &[u8]) -> String {
     let mut child = Command::new("/usr/bin/sha256sum")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -233,7 +233,7 @@ pub(crate) use ul9::{Interruption, stream as ul9_stream};
 #[cfg(feature = "simulated-voice-input")]
 pub(crate) use ul9::{monotonic, timed_stream};
 
-fn tone() -> Vec<u8> {
+pub(crate) fn tone() -> Vec<u8> {
     let pcm: Vec<u8> = (0..48000)
         .flat_map(|i| {
             let phase = std::f64::consts::TAU * 550.0 * f64::from(i) / 48000.0;

@@ -291,6 +291,10 @@ pub mod tests {
         }
     }
 
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
     pub fn answering(epoch: u64) -> Arc<Clock> {
         let clock = Arc::new(Clock::pair(Duration::from_secs(1)).unwrap().0);
         let home = Arc::downgrade(&clock);

@@ -48,6 +48,15 @@ dtb_case higher-digital-cap fail 's/<67 1 1 1 1>/<68 1 1 1 1>/'
 dtb_case higher-initial fail 's/<0 0 1 1 1>/<1 0 1 1 1>/'
 dtb_case no-amp-registers fail '/opendot,amp-registers/d'
 dtb_case other-revision fail 's/0x21ff 0xff 0x41/0x21ff 0xff 0x40/'
+dtb_case no-amp-monitor-node fail '/^&max98396 {$/,/^};$/d'
+dtb_case no-dmon-stuck-enable fail '/adi,dmon-stuck-enable;/d'
+dtb_case no-dmon-stuck-threshold fail '/adi,dmon-stuck-threshold-bits/d'
+dtb_case other-dmon-stuck-threshold fail 's/adi,dmon-stuck-threshold-bits = <9>/adi,dmon-stuck-threshold-bits = <11>/'
+dtb_case no-dmon-magnitude-enable fail '/adi,dmon-magnitude-enable;/d'
+dtb_case no-dmon-magnitude-threshold fail '/adi,dmon-magnitude-threshold-bits/d'
+dtb_case other-dmon-magnitude-threshold fail 's/adi,dmon-magnitude-threshold-bits = <5>/adi,dmon-magnitude-threshold-bits = <4>/'
+dtb_case no-dmon-duration fail '/adi,dmon-duration-ms/d'
+dtb_case other-dmon-duration fail 's/adi,dmon-duration-ms = <256>/adi,dmon-duration-ms = <64>/'
 
 mutate() {
 	name=$1

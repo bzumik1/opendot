@@ -502,7 +502,10 @@ fn passing(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "simulated-output", not(feature = "speaker-output"))
+))]
 pub mod tests {
     use super::*;
     use crate::{
@@ -1166,7 +1169,7 @@ pub mod tests {
             let mut config = noise_config();
             config.voice = Some(Arc::clone(&voice));
             config.output = Some(Arc::clone(&output));
-            let player = crate::announcer(
+            let player = crate::simulated_announcer(
                 vec![origin],
                 Some(&capture),
                 Arc::clone(&output),
@@ -1331,7 +1334,7 @@ pub mod tests {
         let home = serve_wav(pcm(960));
         let origin = home.origin(&usual_trust());
         let output = Arc::new(Output::default());
-        let player = crate::announcer(
+        let player = crate::simulated_announcer(
             vec![origin],
             None,
             Arc::clone(&output),

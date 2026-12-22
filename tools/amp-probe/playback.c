@@ -46,6 +46,8 @@ struct snd_ctl_elem_value { struct { struct { unsigned int item[1]; } enumerated
 #define SND_SOC_DAPM_PRE_PMD 4
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define regmap_get_device(m) ((struct device *)NULL)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define params_rate(p) ((p)->rate)
 #define params_channels(p) 2
@@ -116,6 +118,7 @@ static int regmap_read(struct regmap *m, unsigned int reg, int *value)
 static int regmap_update_bits_check(struct regmap *m, unsigned int reg,
 				    unsigned int mask, unsigned int value, bool *changed)
 {
+	assert(!m->only);
 	int ret = transfer();
 	if (!ret) {
 		unsigned int old = m->values[reg];
@@ -259,13 +262,11 @@ static void teardown(int id, bool gpio, int irq, int fault, bool on)
 	else
 		max98396_shutdown(&client);
 	assert(disabled == (irq > 0));
-	int expected = fail == 1 || fail == -1 ? 1 : 2;
-	if (!gpio && fault)
-		expected++;
+	int expected = fail == 1 || fail == -1 ? 2 : 3;
 	assert(calls == expected && !enables);
 	assert(delays == (fail != 1 && fail != -1));
 	assert(chip.regmap->values[MAX98396_R210F_GLOBAL_EN] ==
-	       (on && (fail == -1 || (gpio && fail == 1))));
+	       (on && fail == -1));
 	fail = 0;
 	max98396_stop(&client);
 	assert(calls == expected + !gpio);
@@ -287,13 +288,11 @@ static void card_remove(int id, bool gpio, int fault, bool on)
 
 	assert(run(REMOVE) == 0);
 
-	int expected = fail == 1 || fail == -1 ? 1 : 2;
-	if (!gpio && fault)
-		expected++;
+	int expected = fail == 1 || fail == -1 ? 2 : 2 + (fault != 0);
 	assert(calls == expected && !enables && !probes);
 	assert(delays == (fail != 1 && fail != -1));
 	assert(chip.regmap->values[MAX98396_R210F_GLOBAL_EN] ==
-	       (on && (fail == -1 || (gpio && fail == 1))));
+	       (on && fail == -1));
 	assert(chip.playback_failed == (fault != 0) && !chip.playback_lock.held);
 	if (gpio)
 		assert(chip.reset_gpio->requests == (fault != 0));
@@ -358,7 +357,7 @@ static void monitor_tests(void)
 				sample();
 			else
 				assert(run(START) == -EREMOTEIO);
-			assert(calls == fail);
+			assert(calls == fail + 1);
 			idle_monitor();
 			locked_out();
 			faults++;
@@ -456,7 +455,7 @@ int main(void)
 				for (int i = 1; i <= total; i++) {
 					setup(id, on);
 					fail = i;
-					assert(run(action) == -EREMOTEIO && calls == i);
+					assert(run(action) == -EREMOTEIO && calls == i + 1);
 					locked_out();
 					errors++;
 				}
@@ -471,7 +470,7 @@ int main(void)
 				chip.regmap->values[MAX98396_R2043_PCM_SR_SETUP] = MAX98396_PCM_SR_96000;
 				if (i) {
 					fail = 3;
-					assert(run(action) == -EREMOTEIO && calls == 3);
+					assert(run(action) == -EREMOTEIO && calls == 4);
 					locked_out();
 					errors++;
 				} else {
@@ -483,7 +482,7 @@ int main(void)
 			setup(id, i == 2);
 			mismatch = (int[]){1, 3, 2}[i];
 			assert(run(i == 2 ? STOP : START) == -EIO);
-			assert(calls == mismatch && enables == (i == 1));
+			assert(calls == mismatch + 1 && enables == (i == 1));
 			locked_out();
 		}
 		setup(id, true);

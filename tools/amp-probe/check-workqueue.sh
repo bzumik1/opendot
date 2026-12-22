@@ -15,8 +15,10 @@ function reject(reason) {
 BEGIN {
 	time_line = "INPUT-TIME queued=3 assist=1 opened=1 authorized=1 lost=1 replay=0"
 	ring_line = "INPUT-RING chip=" panel " taps=6 repeats=9 unchanged=1 changed=2 restored=1 unrestored=1 probe_writes=0 refused=1"
-	want(0, " amp-lab: speaker monitor failed, reset requested: -5")
-	want(0, " amp-lab: speaker monitor failed, reset requested: -121")
+	want(0, " amp-lab: amplifier does not answer after reset")
+	want(0.1, " amp-lab: speaker monitor failed, reset requested: -5, raw 17 34 51 68, state 85 102 119 136")
+	want(0.2, " amp-lab: reset line has no effect, amplifier disabled over I2C")
+	want(0.3, " amp-lab: speaker monitor failed, reset requested: -121, raw -1 -1 -1 -1, state -1 -1 -1 -1")
 	want(1, "AMP-PASS regcache=1 drift=1 io=1 stop=1 stale=1 detach=1")
 	want(2, "LED-CALIB colors=3 levels=256 scales=256 limits=3")
 	want(2, "LED-MODULES count=12 writes=96 refused=4")

@@ -1,16 +1,33 @@
+#![cfg_attr(
+    all(feature = "speaker-output", not(any(opendot_aloop, opendot_ul9))),
+    allow(dead_code)
+)]
+
 #[cfg(not(test))]
 #[macro_use]
 mod log;
-#[cfg(all(any(test, opendot_aloop), feature = "announce"))]
+#[cfg(all(
+    feature = "announce",
+    any(test, opendot_aloop, feature = "speaker-output")
+))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod alsa;
+#[cfg(all(
+    feature = "announce",
+    any(opendot_aloop, all(opendot_ul9, feature = "speaker-output"))
+))]
+#[allow(dead_code)]
+mod alsa_device;
 #[cfg(any(test, all(feature = "announce", opendot_aloop)))]
 mod alsa_identity;
 #[cfg(feature = "announce")]
 mod announce;
 mod api;
 mod check;
-#[cfg(feature = "simulated-output")]
+#[cfg(any(
+    feature = "simulated-output",
+    all(feature = "media-output", not(feature = "speaker-output"))
+))]
 mod console;
 mod diagnostics;
 #[cfg(feature = "announce")]
@@ -34,12 +51,14 @@ mod live_voice;
 #[allow(dead_code)]
 mod loop_pcm;
 mod mdns;
+#[cfg(all(feature = "speaker-output", any(opendot_aloop, opendot_ul9)))]
+mod mixer;
 mod noise;
-#[cfg(feature = "simulated-output")]
+#[cfg(feature = "media-output")]
 mod output;
 #[cfg(feature = "simulated-peripherals")]
 mod panel;
-#[cfg(feature = "simulated-output")]
+#[cfg(feature = "media-output")]
 mod pcm;
 mod proto;
 #[cfg(any(
@@ -56,6 +75,14 @@ mod ring_monitor;
 mod sensors;
 #[cfg(feature = "announce-https")]
 mod session_time;
+#[cfg(feature = "speaker-output")]
+mod speaker;
+#[cfg(all(feature = "speaker-output", any(opendot_aloop, opendot_ul9)))]
+mod speaker_board;
+#[cfg(feature = "speaker-output")]
+mod speaker_cli;
+#[cfg(all(test, feature = "speaker-output", opendot_aloop))]
+mod speaker_guest;
 #[cfg(feature = "announce")]
 mod speech;
 #[cfg(all(
@@ -98,6 +125,42 @@ use std::{
     thread,
     time::Duration,
 };
+
+#[cfg(all(feature = "announce", not(feature = "speaker-output")))]
+macro_rules! sink {
+    () => {
+        "simulated output"
+    };
+}
+#[cfg(all(feature = "simulated-output", feature = "speaker-output"))]
+macro_rules! sink {
+    () => {
+        "simulated output or the speaker"
+    };
+}
+#[cfg(all(feature = "speaker-output", not(feature = "simulated-output")))]
+macro_rules! sink {
+    () => {
+        "speaker"
+    };
+}
+
+#[cfg(all(
+    feature = "announce",
+    any(feature = "simulated-output", not(feature = "speaker-output"))
+))]
+const OUTPUT_CHOICES: &str = {
+    #[cfg(not(feature = "speaker-output"))]
+    {
+        "simulated or simulated-dl2"
+    }
+    #[cfg(feature = "speaker-output")]
+    {
+        "simulated, simulated-dl2 or speaker"
+    }
+};
+#[cfg(all(feature = "speaker-output", not(feature = "simulated-output")))]
+const OUTPUT_CHOICES: &str = "speaker";
 
 const MDNS_RETRY: Duration = Duration::from_secs(30);
 const OPTIONS: &[(&str, &str)] = &[
@@ -160,7 +223,7 @@ const OPTIONS: &[(&str, &str)] = &[
         "--output simulated",
         "Simulated output with volume and mute only, no sound. Needs --encryption-key-file.",
     ),
-    #[cfg(feature = "announce")]
+    #[cfg(all(feature = "announce", not(feature = "speaker-output")))]
     (
         #[cfg(not(opendot_aloop))]
         "--output simulated|simulated-dl2",
@@ -171,15 +234,51 @@ const OPTIONS: &[(&str, &str)] = &[
         #[cfg(not(opendot_aloop))]
         "Simulated output with no sound. The simulated-dl2 mode converts audio to 96 kHz S16LE dual mono. Needs --encryption-key-file.",
     ),
+    #[cfg(all(
+        feature = "simulated-output",
+        feature = "speaker-output",
+        not(opendot_aloop)
+    ))]
+    (
+        "--output simulated|simulated-dl2|speaker",
+        "Simulated output with no sound, or the speaker. The simulated-dl2 mode converts audio to 96 kHz S16LE dual mono. The speaker needs an image that enables playback. Needs --encryption-key-file.",
+    ),
+    #[cfg(all(
+        feature = "simulated-output",
+        feature = "speaker-output",
+        opendot_aloop
+    ))]
+    (
+        "--output simulated|simulated-dl2|aloop-dl2|speaker",
+        "Simulated output, or the speaker. The aloop-dl2 mode needs the isolated ALSA Loopback guest, loopback listener and --announce-source. The speaker needs an image that enables playback. Needs --encryption-key-file.",
+    ),
+    #[cfg(all(feature = "speaker-output", not(feature = "simulated-output")))]
+    (
+        "--output speaker",
+        "Play on the speaker. The image must enable playback. Needs --encryption-key-file.",
+    ),
+    #[cfg(feature = "speaker-output")]
+    (
+        "--speaker-ceiling-dbfs N",
+        "Loudest speaker sample in dBFS, an integer from -60 to -12, default -31. Needs --output speaker. Once only.",
+    ),
     #[cfg(all(feature = "announce", not(feature = "announce-https")))]
     (
         "--announce-source http://LOOPBACK-IP:PORT/PATH/",
-        "Play announcements from this source to the simulated output. Needs --output. Repeatable.",
+        concat!(
+            "Play announcements from this source to the ",
+            sink!(),
+            ". Needs --output. Repeatable."
+        ),
     ),
     #[cfg(feature = "announce-https")]
     (
         "--announce-source http://LOOPBACK-IP:PORT/PATH/|https://HOST[:PORT]/PATH/",
-        "Play announcements from this source to the simulated output. Needs --output. HTTPS also requires --announce-ca. Repeatable.",
+        concat!(
+            "Play announcements from this source to the ",
+            sink!(),
+            ". Needs --output. HTTPS also requires --announce-ca. Repeatable."
+        ),
     ),
     #[cfg(feature = "announce-https")]
     (
@@ -191,7 +290,10 @@ const OPTIONS: &[(&str, &str)] = &[
         "--announce-address NAME=ADDRESS",
         "IP address of an HTTPS --announce-source given by name, required for each such name. Repeatable.",
     ),
-    #[cfg(feature = "announce")]
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     (
         "--announce-capture FILE",
         "Write the simulated output as raw S16LE to this new file. Needs --announce-source.",
@@ -337,6 +439,36 @@ fn announcer(
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
     route: OutputRoute,
+    #[cfg(feature = "speaker-output")] ceiling: Option<speaker::Ceiling>,
+) -> Result<Arc<announce::Player>, String> {
+    match route {
+        #[cfg(feature = "speaker-output")]
+        OutputRoute::Speaker => {
+            if capture.is_some() {
+                return Err("--announce-capture needs a simulated output".into());
+            }
+            let ceiling = match ceiling {
+                Some(ceiling) => ceiling,
+                None => speaker::Ceiling::new(speaker::DEFAULT_CEILING)?,
+            };
+            speaker_cli::build(sources, ceiling, output, voice)
+                .map_err(speaker_cli::Failure::into_message)
+        }
+        #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
+        route => simulated_announcer(sources, capture, output, voice, route),
+    }
+}
+
+#[cfg(all(
+    feature = "announce",
+    any(feature = "simulated-output", not(feature = "speaker-output"))
+))]
+fn simulated_announcer(
+    sources: Vec<http_source::Origin>,
+    capture: Option<&std::path::Path>,
+    output: Arc<output::Output>,
+    voice: Option<Arc<voice::Voice>>,
+    route: OutputRoute,
 ) -> Result<Arc<announce::Player>, String> {
     let secure = sources.iter().filter(|source| source.secured()).count();
     let plain = sources.len() - secure;
@@ -376,31 +508,54 @@ fn announcer(
     Ok(player)
 }
 
-#[cfg(feature = "simulated-output")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "media-output")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum OutputRoute {
+    #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
+    #[cfg_attr(
+        any(feature = "simulated-output", not(feature = "speaker-output")),
+        default
+    )]
     Software,
-    #[cfg(feature = "announce")]
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     SoftwareDl2,
-    #[cfg(all(feature = "announce", opendot_aloop))]
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output")),
+        opendot_aloop
+    ))]
     Loopback,
+    #[cfg(feature = "speaker-output")]
+    #[cfg_attr(not(feature = "simulated-output"), default)]
+    Speaker,
 }
 
-#[cfg(feature = "simulated-output")]
+#[cfg(feature = "media-output")]
 fn named_output(name: &str) -> Result<(Arc<output::Output>, OutputRoute), String> {
     match name {
+        #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
         "simulated" => Ok((Arc::new(output::Output::default()), OutputRoute::Software)),
-        #[cfg(feature = "announce")]
+        #[cfg(all(
+            feature = "announce",
+            any(feature = "simulated-output", not(feature = "speaker-output"))
+        ))]
         "simulated-dl2" => Ok((
             Arc::new(output::Output::default()),
             OutputRoute::SoftwareDl2,
         )),
-        #[cfg(all(feature = "announce", opendot_aloop))]
+        #[cfg(all(
+            feature = "announce",
+            any(feature = "simulated-output", not(feature = "speaker-output")),
+            opendot_aloop
+        ))]
         "aloop-dl2" => Ok((Arc::default(), OutputRoute::Loopback)),
+        #[cfg(feature = "speaker-output")]
+        "speaker" => Ok((Arc::new(output::Output::default()), OutputRoute::Speaker)),
         #[cfg(feature = "announce")]
-        _ => Err(format!(
-            "unknown output {name:?}: use simulated or simulated-dl2"
-        )),
+        _ => Err(format!("unknown output {name:?}: use {OUTPUT_CHOICES}")),
         #[cfg(not(feature = "announce"))]
         _ => Err(format!("unknown output {name:?}: use simulated")),
     }
@@ -438,7 +593,10 @@ impl Secure {
     }
 }
 
-#[cfg(feature = "simulated-output")]
+#[cfg(any(
+    feature = "simulated-output",
+    all(feature = "media-output", not(feature = "speaker-output"))
+))]
 fn ignore(input: &mut dyn BufRead) {
     let _ = io::copy(input, &mut io::sink());
 }
@@ -461,12 +619,20 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut peripherals = None;
     #[cfg(feature = "simulated-peripherals")]
     let mut ring_history = None;
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     let mut output = None;
     #[cfg(feature = "announce")]
-    let mut route = OutputRoute::Software;
+    let mut route = OutputRoute::default();
+    #[cfg(feature = "speaker-output")]
+    let mut speaker_ceiling = None;
     #[cfg(feature = "announce")]
-    let (mut announce_sources, mut announce_capture) = (Vec::new(), None);
+    let mut announce_sources = Vec::new();
+    #[cfg(feature = "announce")]
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(unused_mut)
+    )]
+    let mut announce_capture: Option<PathBuf> = None;
     #[cfg(feature = "announce-https")]
     let mut secure = Secure::default();
     let mut args = args.iter();
@@ -504,7 +670,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--ring-history" => ring_history = Some(PathBuf::from(value)),
             "--mdns" => mdns_interface = Some(value),
             "--mdns-listen" => mdns_listen = Some(value),
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "media-output")]
             "--output" => {
                 let (named, adapted) = named_output(&value)?;
                 output = Some(named);
@@ -529,8 +695,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--announce-ca" => secure.ca = Some(PathBuf::from(value)),
             #[cfg(feature = "announce")]
             "--announce-source" => announce_sources.push(http_source::Origin::parse(&value)?),
-            #[cfg(feature = "announce")]
+            #[cfg(all(
+                feature = "announce",
+                any(feature = "simulated-output", not(feature = "speaker-output"))
+            ))]
             "--announce-capture" => announce_capture = Some(PathBuf::from(value)),
+            #[cfg(feature = "speaker-output")]
+            "--speaker-ceiling-dbfs" => speaker_cli::once_ceiling(&mut speaker_ceiling, &value)?,
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -610,35 +781,50 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(voice) = voice {
         config.enable_voice(voice)?;
     }
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     {
         config.output = output.clone();
     }
     #[cfg(feature = "announce")]
     let mut announcing = None;
-    #[cfg(all(feature = "announce", opendot_aloop))]
+    #[cfg(feature = "announce")]
+    let capture = announce_capture.as_deref();
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output")),
+        opendot_aloop
+    ))]
     if route == OutputRoute::Loopback && (!listen.ip().is_loopback() || announce_sources.is_empty())
     {
         return Err("aloop-dl2 needs a loopback listener and --announce-source".into());
     }
+    #[cfg(feature = "speaker-output")]
+    if speaker_ceiling.is_some() && !(output.is_some() && route == OutputRoute::Speaker) {
+        return Err("--speaker-ceiling-dbfs needs --output speaker".into());
+    }
+    #[cfg(feature = "speaker-output")]
+    if output.is_some() && route == OutputRoute::Speaker && announce_sources.is_empty() {
+        return Err("--output speaker needs --announce-source".into());
+    }
     #[cfg(feature = "announce")]
-    if !announce_sources.is_empty() || announce_capture.is_some() {
+    if !announce_sources.is_empty() || capture.is_some() {
         if announce_sources.is_empty() {
             return Err("--announce-capture needs --announce-source".into());
         }
         let output = output
             .clone()
-            .ok_or("--announce-source needs --output simulated or simulated-dl2")?;
+            .ok_or(format!("--announce-source needs --output {OUTPUT_CHOICES}"))?;
         if config.encryption.is_none() {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
-        let capture = announce_capture.as_deref();
         let player = announcer(
             announce_sources,
             capture,
             output,
             config.voice.clone(),
             route,
+            #[cfg(feature = "speaker-output")]
+            speaker_ceiling,
         )?;
         announcing = Some(Arc::clone(&player));
         config.player = Some(player);
@@ -708,8 +894,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         (Some(console), Some(panel)) => Some(panel.run(console)?),
         (console, _) => console,
     };
-    #[cfg(feature = "simulated-output")]
+    #[cfg(any(
+        feature = "simulated-output",
+        all(feature = "media-output", not(feature = "speaker-output"))
+    ))]
     let console = match output {
+        #[cfg(feature = "speaker-output")]
+        Some(_) if route == OutputRoute::Speaker => console,
         Some(output) => Some(output::console(
             output,
             console.unwrap_or_else(|| Box::new(ignore)),
@@ -872,7 +1063,15 @@ mod tests {
     #[test]
     fn the_usage_lists_exactly_the_options_this_build_supports() {
         let voice_input = cfg!(feature = "simulated-voice-input");
-        let output = cfg!(feature = "simulated-output");
+        let output = cfg!(feature = "media-output");
+        let speaker = cfg!(feature = "speaker-output");
+        let capture = cfg!(all(
+            feature = "announce",
+            any(
+                feature = "simulated-output",
+                not(feature = "speaker-output")
+            )
+        ));
         let announce = cfg!(feature = "announce");
         let https = cfg!(feature = "announce-https");
         let peripherals = cfg!(feature = "simulated-peripherals");
@@ -890,10 +1089,11 @@ mod tests {
             ("--wake-word", voice_input),
             ("--simulated-speech", voice_input),
             ("--output", output),
+            ("--speaker-ceiling-dbfs", speaker),
             ("--announce-source", announce),
             ("--announce-ca", https),
             ("--announce-address", https),
-            ("--announce-capture", announce),
+            ("--announce-capture", capture),
             ("--peripherals", peripherals),
             ("--ring-history", peripherals),
         ];
@@ -949,17 +1149,21 @@ mod tests {
             let (_, text) = meaning(flag).unwrap();
             assert!(text.contains(&format!("default {default}.")), "{text}");
         }
-        for (flag, kind) in [
-            ("--voice", "simulated input"),
-            ("--wake-word", "simulated input"),
-            ("--simulated-speech", "simulated input"),
-            ("--output", "simulated output"),
-            ("--announce-source", "simulated output"),
-            ("--announce-capture", "simulated output"),
-            ("--peripherals", "simulated ring"),
-            ("--ring-history", "simulated ring"),
+        let simulated_output = cfg!(any(
+            feature = "simulated-output",
+            not(feature = "speaker-output")
+        ));
+        for (flag, kind, present) in [
+            ("--voice", "simulated input", true),
+            ("--wake-word", "simulated input", true),
+            ("--simulated-speech", "simulated input", true),
+            ("--output", "simulated output", simulated_output),
+            ("--announce-source", "simulated output", simulated_output),
+            ("--announce-capture", "simulated output", true),
+            ("--peripherals", "simulated ring", true),
+            ("--ring-history", "simulated ring", true),
         ] {
-            if let Some((_, text)) = meaning(flag) {
+            if let Some((_, text)) = meaning(flag).filter(|_| present) {
                 assert!(text.to_ascii_lowercase().contains(kind), "{flag}: {text}");
             }
         }
@@ -1006,7 +1210,7 @@ mod tests {
         for name in ["simulated-ul9", "simulated-ul9:1000:unverified:stepped"] {
             assert!(voice_input::profile(name).is_some(), "{name}");
         }
-        #[cfg(feature = "simulated-output")]
+        #[cfg(feature = "media-output")]
         {
             let values = meaning("--output").unwrap().0.strip_prefix("--output ");
             for name in values.unwrap().split('|') {
@@ -1014,7 +1218,17 @@ mod tests {
             }
             assert_eq!(
                 values.unwrap().contains("simulated-dl2"),
-                cfg!(feature = "announce")
+                cfg!(all(
+                    feature = "announce",
+                    any(
+                        feature = "simulated-output",
+                        not(feature = "speaker-output")
+                    )
+                ))
+            );
+            assert_eq!(
+                values.unwrap().contains("speaker"),
+                cfg!(feature = "speaker-output")
             );
         }
         #[cfg(feature = "announce")]
@@ -1059,7 +1273,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "simulated-output"))]
+    #[cfg(not(feature = "media-output"))]
     #[test]
     fn the_default_build_has_no_output() {
         assert_eq!(
@@ -1089,7 +1303,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "announce-https")]
+    #[cfg(all(
+        feature = "announce-https",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     #[test]
     fn an_https_source_needs_a_ca_an_address_and_a_key() {
         let ca = env::temp_dir().join(format!("opendot-main-ca-{}", std::process::id()));
@@ -1098,7 +1315,19 @@ mod tests {
         let pin = ["--announce-address", "ha.example=192.0.2.1"];
         let named = ["--announce-source", "https://ha.example:8123/api/"];
         let pinned = ["--announce-source", "https://192.0.2.1:8123/api/"];
-        let rest = ["--mac", "02:00:00:00:00:01", "--output", "simulated"];
+        let rest = [
+            "--mac",
+            "02:00:00:00:00:01",
+            "--output",
+            if cfg!(any(
+                feature = "simulated-output",
+                not(feature = "speaker-output")
+            )) {
+                "simulated"
+            } else {
+                "speaker"
+            },
+        ];
         let cases: [(&[&[&str]], &str); 8] = [
             (&[&pinned], "an https --announce-source needs --announce-ca"),
             (
@@ -1151,15 +1380,74 @@ mod tests {
         let device = ["--mac", "02:00:00:00:00:01"];
         assert_eq!(
             refusal(&[&device[..], &["--announce-source", source]].concat()),
-            "--announce-source needs --output simulated or simulated-dl2"
+            format!("--announce-source needs --output {OUTPUT_CHOICES}")
         );
+        #[cfg(all(
+            feature = "announce",
+            any(feature = "simulated-output", not(feature = "speaker-output"))
+        ))]
         assert_eq!(
             refusal(&[&device[..], &["--announce-capture", "/nowhere/x"]].concat()),
             "--announce-capture needs --announce-source"
         );
     }
 
-    #[cfg(feature = "announce")]
+    #[cfg(feature = "speaker-output")]
+    #[test]
+    fn the_speaker_output_needs_a_source_a_key_and_a_valid_ceiling() {
+        let source = ["--announce-source", "http://127.0.0.1:8000/announce/"];
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let speaker = ["--output", "speaker"];
+        assert_eq!(
+            refusal(&[&device[..], &speaker].concat()),
+            "--output speaker needs --announce-source"
+        );
+        assert_eq!(
+            refusal(&[&device[..], &speaker, &source].concat()),
+            api::OUTPUT_NEEDS_KEY
+        );
+        assert_eq!(
+            refusal(&[&device[..], &["--speaker-ceiling-dbfs", "-30"]].concat()),
+            "--speaker-ceiling-dbfs needs --output speaker"
+        );
+        for bad in ["-11", "-61", "30", "0", "-30.5", "x", "", "+30"] {
+            let refused = refusal(
+                &[
+                    &device[..],
+                    &speaker,
+                    &source,
+                    &["--speaker-ceiling-dbfs", bad],
+                ]
+                .concat(),
+            );
+            assert_eq!(
+                refused, "--speaker-ceiling-dbfs must be an integer from -60 to -12",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            refusal(
+                &[
+                    &device[..],
+                    &speaker,
+                    &source,
+                    &[
+                        "--speaker-ceiling-dbfs",
+                        "-30",
+                        "--speaker-ceiling-dbfs",
+                        "-30"
+                    ],
+                ]
+                .concat()
+            ),
+            "--speaker-ceiling-dbfs can be given once"
+        );
+    }
+
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     #[test]
     fn loopback_output_requires_the_guest_build() {
         let options = meaning("--output").unwrap().0;
@@ -1182,7 +1470,10 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "announce")]
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     #[test]
     fn the_dl2_output_is_a_simulated_output_with_its_own_name() {
         let device = ["--mac", "02:00:00:00:00:01"];
@@ -1195,11 +1486,14 @@ mod tests {
         let refused = refusal(&["--output", "simulated-dl3"]);
         assert_eq!(
             refused,
-            "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
+            format!("unknown output \"simulated-dl3\": use {OUTPUT_CHOICES}")
         );
     }
 
-    #[cfg(feature = "announce")]
+    #[cfg(all(
+        feature = "announce",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
     #[test]
     fn the_last_output_flag_decides_the_adaptation() {
         assert_eq!(named_output("simulated").unwrap().1, OutputRoute::Software);
@@ -1214,7 +1508,7 @@ mod tests {
             named_output("simulated-dl3")
                 .err()
                 .expect("an unknown output is refused"),
-            "unknown output \"simulated-dl3\": use simulated or simulated-dl2"
+            format!("unknown output \"simulated-dl3\": use {OUTPUT_CHOICES}")
         );
     }
 
@@ -1224,7 +1518,10 @@ mod tests {
         assert!(refusal(&["--output", "simulated-dl2"]).starts_with("unknown output"));
     }
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(any(
+        feature = "simulated-output",
+        all(feature = "media-output", not(feature = "speaker-output"))
+    ))]
     #[test]
     fn the_output_is_simulated_and_needs_a_key() {
         for name in ["", "live", "hw:0,0", "/dev/snd/pcmC0D0p", "simulated:1"] {

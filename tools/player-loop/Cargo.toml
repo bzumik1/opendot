@@ -21,7 +21,7 @@ default = ["announce"]
 announce = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("announce-https", "simulated-peripherals"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("announce-https", "media-output", "simulated-output", "simulated-peripherals", "speaker-output"))'] }
 
 [dependencies]
 libc = { version = "0.2.191", default-features = false }
