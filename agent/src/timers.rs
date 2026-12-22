@@ -530,7 +530,9 @@ impl State {
     fn advance(&mut self, now: Instant) -> Ticked {
         let ticked = self.book.tick(now);
         if !self.book.is_ringing() {
-            self.melody = None;
+            if self.melody.take().is_some() {
+                self.refused = false;
+            }
         } else if self.open && self.melody.is_none() {
             self.cue = None;
             self.refused = false;
@@ -561,6 +563,10 @@ impl State {
             insist,
             turn: self.turn,
         })
+    }
+
+    fn first_refusal(&mut self, call: Call) -> bool {
+        self.turn == call.turn && !std::mem::replace(&mut self.refused, true)
     }
 
     fn sounded(&mut self, call: Call, started: Option<Started>, now: Instant) -> Option<u64> {
@@ -682,7 +688,7 @@ impl Timers {
                 drop(state);
                 let started = self.sound(call);
                 state = self.lock();
-                let first = started.is_err() && !std::mem::replace(&mut state.refused, true);
+                let first = started.is_err() && state.first_refusal(call);
                 if started.is_ok() {
                     state.refused = false;
                 }
@@ -1452,6 +1458,23 @@ pub(crate) mod tests {
         assert_eq!(calls, 120);
         let call = blocked.wanted(now + INSIST).unwrap();
         assert_eq!((call.sound, call.insist), (Sound::Finished(0), true));
+    }
+
+    #[test]
+    fn a_refusal_is_reported_once_per_waiting_sound() {
+        let now = Instant::now();
+        let mut state = state(now);
+        let call = state.wanted(now).unwrap();
+        assert!(state.first_refusal(call));
+        assert!(!state.first_refusal(call));
+        state.advance(now + LIMIT);
+        assert!(state.melody.is_none());
+        assert!(!state.refused);
+        state.cue(Sound::Started, CUE_LIFE, now + LIMIT);
+        let call = state.wanted(now + LIMIT).unwrap();
+        state.mute();
+        assert!(!state.first_refusal(call));
+        assert!(!state.refused);
     }
 
     #[test]
