@@ -1,9 +1,12 @@
 [workspace]
-members = ["agent", "bootctl", "ota", "ota-sim", "peripherals", "voice-input", "wake-word"]
+members = ["agent", "bootctl", "ota", "ota-sim", "peripherals", "ultrasound-presence", "voice-input", "wake-word"]
 exclude = ["tools/micprobe", "bootctl-ubi"]
 resolver = "3"
 
 [profile.dev.package.micprobe]
+opt-level = 2
+
+[profile.dev.package.opendot-ultrasound-presence]
 opt-level = 2
 
 [profile.dev.package.voice-input]
