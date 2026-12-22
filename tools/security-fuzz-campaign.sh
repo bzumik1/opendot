@@ -78,7 +78,11 @@ status=0
 running=0
 pids=
 "$CORPUS" list >"$STATE/targets"
-[ "$#" -gt 0 ] || set -- $(cut -d' ' -f1 "$STATE/targets")
+if [ "$#" -eq 0 ]; then
+	while read -r name _; do
+		set -- "$@" "$name"
+	done <"$STATE/targets"
+fi
 for name in "$@"; do
 	longest=$(sed -n "s/^$name //p" "$STATE/targets")
 	if [ -z "$longest" ]; then

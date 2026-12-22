@@ -1,0 +1,57 @@
+name: security-fuzz
+on:
+  workflow_dispatch:
+  push:
+    paths: &paths
+      - "agent/**"
+      - "bootctl/**"
+      - "bootctl-ubi/src/**"
+      - "bootctl-ubi/Cargo.*"
+      - "ota/**"
+      - "peripherals/**"
+      - "wake-word/**"
+      - "security-fuzz/**"
+      - "tools/test-security-fuzz.sh"
+      - "tools/security-fuzz-campaign.sh"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/security-fuzz.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select the pinned toolchain and fetch the locked dependencies
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fetch --locked --manifest-path security-fuzz/Cargo.toml
+      - name: Check every parser with the seeds, mutated seeds and properties
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: sh tools/test-security-fuzz.sh
+  libfuzzer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select the pinned toolchain and fetch the locked dependencies
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fetch --locked --manifest-path security-fuzz/Cargo.toml
+          cargo fetch --locked --manifest-path security-fuzz/fuzz/Cargo.toml
+      - name: Build the libFuzzer harness and replay the seeds
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: sh tools/test-security-fuzz.sh --libfuzzer

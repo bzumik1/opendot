@@ -105,7 +105,7 @@ Each binary is written to `target/<target>/release/opendot-agent`.
 CI runs `status` and `serve` from both executables under QEMU, with `serve`
 checked against `aioesphomeapi`. This exercises the CLI and API with Linux
 procfs, without emulating the Echo board or peripherals. The lab features
-are off by default, and `bootctl-ubi` and `tools/micprobe` are separate crates
+are off by default, and `bootctl-ubi`, `security-fuzz` and `tools/micprobe` are separate crates
 outside the workspace.
 
 ## Development evidence and open work
@@ -114,6 +114,7 @@ outside the workspace.
 - [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
 - [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
+- [Security fuzzing](docs/security-fuzzing.md): attack surface, targets and how to run them
 - [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 
 OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)

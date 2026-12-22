@@ -168,6 +168,7 @@ impl Device {
         self.store.power_on();
         self.store.clear_faults();
         self.store.log.clear();
+        self.store.fired = 0;
         self.check();
         let mut copies = self.copies();
         if let Some(at) = unreadable.filter(|at| copies[1 - at].is_some()) {

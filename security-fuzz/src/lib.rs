@@ -29,6 +29,7 @@ mount! {
     api: "../../agent/src/api.rs" + probe;
     console: "../../agent/src/console.rs" + probe;
     diagnostics: "../../agent/src/diagnostics.rs";
+    dl2: "../../agent/src/dl2.rs" + probe;
     history: "../../agent/src/history.rs" + probe;
     http_source: "../../agent/src/http_source.rs" + probe;
     https_source: "../../agent/src/https_source.rs" + probe;
@@ -121,6 +122,8 @@ pub const TARGETS: &[Target] = &[
     target("https_site", https_source::probe::site, 256 * KIB, KIB),
     target("wav_stream", wav::probe::stream, 512 * KIB, 16 * KIB),
     target("wav_chunks", wav::probe::chunks, 512 * KIB, 16 * KIB),
+    target("pcm_whole", dl2::probe::whole, 512 * KIB, KIB),
+    target("pcm_orders", dl2::probe::orders, 512 * KIB, KIB),
     target("time_payload", session_time::probe::payload, 256 * KIB, KIB),
     target("time_clock", session_time::probe::clock, 256 * KIB, KIB),
     target("ring_history", history::probe::record, 256 * KIB, 512),
