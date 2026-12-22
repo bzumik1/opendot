@@ -117,8 +117,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross u-boot-tools device-tree-compiler
           helper="$RUNNER_TEMP/od-alsactl-ro"
           aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -DOD_READ_ONLY -o "$helper" tools/od-alsactl.c
-          sh tools/test-ram-audio-board.sh out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
-          python3 -IB tools/test-ram-audio-fit.py out/build/images/cannoli-612-Image out/build/images/mt8519-amazon-cannoli-ro.dtb "$helper"
+          dtb="$RUNNER_TEMP/audio-session-a.dtb"
+          cp out/build/images/mt8519-amazon-cannoli-ro.dtb "$dtb"
+          fdtput -d "$dtb" /sound opendot,playback-enabled
+          sha256sum "$dtb"
+          sh tools/test-ram-audio-board.sh out/build/images/cannoli-612-Image "$dtb" "$helper"
+          python3 -IB tools/test-ram-audio-fit.py out/build/images/cannoli-612-Image "$dtb" "$helper"
       - name: Enable Improv, the observer and UL9 ring, then reproduce the default image
         if: github.event_name == 'pull_request'
         run: |

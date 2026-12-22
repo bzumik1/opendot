@@ -2,7 +2,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 
-[ $# -eq 2 ] || { echo "usage: $0 DTC DTB" >&2; exit 2; }
+usage() {
+	echo "usage: $0 DTC DTB [--playback-disabled]" >&2
+	exit 2
+}
+
+playback=1
+case $# in
+2) ;;
+3)
+	[ "$3" = --playback-disabled ] || usage
+	playback=0
+	;;
+*) usage ;;
+esac
 dtc=$1
 dtb=$2
 
@@ -59,8 +72,15 @@ for entry in \
 	'opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>;'; do
 	printf '%s\n' "$sound" | grep -qxF "$entry" || { echo "$dtb /sound lacks $entry" >&2; status=1; }
 done
-if printf '%s\n' "$dts" | grep -q 'opendot,playback-enabled'; then
-	echo "$dtb enables speaker playback" >&2
+found=$(printf '%s\n' "$dts" | grep -c 'opendot,playback-enabled' || true)
+if [ "$found" != "$playback" ]; then
+	echo "$dtb has $found playback properties, expected $playback" >&2
+	status=1
+elif [ "$playback" = 1 ] && {
+	! "$fdtget" -p "$dtb" /sound | grep -qxF 'opendot,playback-enabled' ||
+		! printf '%s\n' "$sound" | grep -qxF 'opendot,playback-enabled;'
+}; then
+	echo "$dtb /sound lacks an empty opendot,playback-enabled" >&2
 	status=1
 fi
 exit $status
