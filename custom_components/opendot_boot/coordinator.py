@@ -17,6 +17,10 @@ def socket_path(hass: HomeAssistant, name: str) -> str:
     return hass.config.path(SOCKET_DIRECTORY, f"{name}.sock")
 
 
+def entry_title(name: str) -> str:
+    return f"OpenDot {name}"
+
+
 class BootCoordinator(DataUpdateCoordinator[Observation]):
     config_entry: BootConfigEntry
 
