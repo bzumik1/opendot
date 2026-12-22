@@ -1,6 +1,6 @@
 # Updating the bench Echo without USB
 
-Status: 22 December 2026, 00:35 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches, three of which had no commits yet when this was written.
+Status: 22 December 2026, 00:35 CET. This is a desk review of source code, build configuration and existing records. No Echo was contacted for it. It covers the former USB bench unit, which runs kernel and device tree from `a9b18fe` (PR #22 image) and OpenDot U-Boot `v2026.10` from `096deb0`. The comparison target is `d6509d4` plus four parallel branches. Section 2.2 and section 3.6 (Option B) were brought in line with the committed state of those branches later the same night. The tools for the USB session are in [usb-flasher-kit.md](usb-flasher-kit.md).
 
 ## Result
 
@@ -126,14 +126,22 @@ The echo64 kernel patches did not change. The microphone converter, LED controll
 
 ### 2.2 The parallel branches
 
-State at 00:17 CET on 22 December: `t3-hp/satellite-service` has three commits (head `c98f575`). The other three have only uncommitted work on top of `d6509d4`. Check this table again before using it.
+State at 05:45 CET on 22 December. All four start from `d6509d4` and have commits. They are being merged in `t3-hp/integrated-v1-candidate`, whose head was `527056c` then. Check the heads again before using this table.
 
-| Branch | Adds | Effect on this plan |
+| Branch, head | Adds | Effect on this plan |
 |---|---|---|
-| `t3-hp/ota-nand-write` | kernel guard that opens only the inactive slot and `cache` for writing; UBI writable in the normal device tree; a separate read-only RAM device tree | provides the Wi-Fi write path. **It never opens `uboot_*` or `userdata`** |
-| `t3-hp/ota-cannoli-installer` | on-device installer, control service and Home Assistant controller | reads its keys from `userdata/opendot/ota/`, so they must be provisioned by USB |
-| `t3-hp/speaker-output` | amplifier fault reporting, stopping order, data monitor settings | does not close all eight speaker conditions by itself |
-| `t3-hp/satellite-service` | voice satellite as a boot service | needs a kernel with the Mute diagnostics; `Evidence::NONE` is still in place at `c98f575`, so the microphone stays refused |
+| `t3-hp/ota-nand-write`, `6fe081e` | kernel guard that opens only the inactive slot and `cache` for writing; UBI writable in the installed device tree; a separate read-only RAM device tree | provides the Wi-Fi write path. **It never opens `uboot_*` or `userdata`.** In `cache` it allows only the atomic change of blocks 0 and 1, so the flasher must empty `cache` before this kernel starts for the first time (step 4) |
+| `t3-hp/ota-cannoli-installer`, `5d40870` | on-device installer, control service and Home Assistant controller | reads its keys from `userdata/opendot/ota/`, so they must be provisioned by USB. The kernel patches in `tools/watchdog-restart/` are a lab candidate and **not in the image**: a restart that hangs after the kernel has stopped the watchdog needs a power cut |
+| `t3-hp/speaker-output`, `1212ca8` | amplifier fault reporting, stopping order, data monitor settings | does not close all eight speaker conditions by itself. The next commit, `653141b` "Allow speaker playback", **stays out**: it is not flashed without Jakub's written decision |
+| `t3-hp/satellite-service`, `b2609b8` | voice satellite as a boot service | needs a kernel with the Mute diagnostics. Reads `userdata/opendot/name` and `userdata/opendot/satellite.args`. Its own stage 1 does not copy these two files yet; the integrated candidate does |
+
+**Files of a build.** From `6fe081e` on, `SHA256SUMS` lists five files: `cannoli-612-Image`, two device trees, `system-cannoli-base.sqfs` and `system-cannoli-base.manifest`. The names of the device trees mislead:
+
+| File | `ubi0` | Use |
+|---|---|---|
+| `mt8519-amazon-cannoli-ro.dtb` | **writable** since `6fe081e`, read-only before it, also in `d6509d4` | the installed system, in the FIT of `boot_*`. The name is historical |
+| `mt8519-amazon-cannoli-ram.dtb` | read-only | Linux started from RAM for tests that must not write. **Not for the flasher** |
+| `mt8519-amazon-cannoli-flasher.dtb` | writable | only the flasher, made by the kit. Not part of a build |
 
 ## 3. Two options
 
@@ -483,15 +491,18 @@ Do all of this first. The session should only write and check files that are rea
 - [ ] **One failing pair (build F) for step 15.** Make it fail in userspace: a complete build in which `S45opendot-ota` starts nothing. The controller then cannot reach the control service, which alone creates `/run/opendot/reachable` for it. SSH still works, so the unit can be watched, but nobody may create that file by hand. An early kernel hang cannot come through OTA: signing and approval require a real arm64 `Image` (`ARMd` header) that is bound to its SquashFS, with a valid signature. Test such a hang only with a flasher write to the inactive slot, if at all.
 - [ ] **All FITs signed, also for a development U-Boot.** A development U-Boot ignores the signature, but `tools/approve-package.sh` refuses a package without one it can check. Use a development RSA-4096 key, or the release key for an enforcing U-Boot. Give the key to `tools/make-ota-package.sh`. For build directories (`out/build/images`) it packs each FIT and runs `sign-fit.sh --profile cannoli-612` itself, so do not sign them beforehand.
 - [ ] **One approved package.** `tools/make-ota-package.sh` with builds A, B, C, D and F, then `tools/approve-package.sh` with sequence 1. Builds from different commits need an `ORIGIN` file each, with one line `commit` and the full hash, because `OPENDOT_BUILD_COMMIT` holds only one commit for the whole call. `OPENDOT_BUILD_COMMITS` for the approval must list all of these commits, also the one of build F. Every build that the unit runs or keeps for a rollback must stay in each later list too. **From here on only these exact files are flashed.** A rebuilt or newly signed file has another hash, and the Echo then refuses every list.
-- [ ] **Home Assistant side ready:** `opendot-ota-controller` installed, this unit enrolled with `opendot-ota-controller enrol`, the package files in `builds/`, the signed list as `approved`. Test it against the QEMU lab first. These tools are in `t3-hp/ota-cannoli-installer` and not merged.
+- [ ] **Home Assistant side ready:** `opendot-ota-controller` installed, this unit enrolled with `opendot-ota-controller enrol`, the package files in `builds/`, the signed list as `approved`. Test it against the QEMU lab first. These tools are in `t3-hp/ota-cannoli-installer` and not on `main`.
 - [ ] New U-Boot as the packed container from `pack-uboot-fit.sh`, never a bare `u-boot.bin`, plus its RAM build. For enforced signatures the container holds `production/u-boot-signed.bin`. The RAM build never carries the key (`tools/build-bootloader.sh:793-818`).
-- [ ] **A flasher that can write.** The integrated kernel cannot be the flasher, because its guard blocks `uboot_*`, `userdata` and the active slot. The archived RAM test image cannot either, because all its partitions are read-only. Use a kernel without the guard and a device tree where only `mtd7` is writable, packed with `tools/make-ram-linux-fit.sh`.
-- [ ] **Build a new flasher FIT. This is mandatory.** Stage 1 brings only `ubiattach` and `ubiblock` (`buildroot/board/cannoli/stage1/assemble.sh:59-61`). Add `ubiupdatevol`, `ubidetach`, `ubinfo` and `nanddump` with one `--extra-bin` each. The script takes only static ELF files, or musl ones that need nothing but `libc.so`. Leave `--deadman` at its default 0. December's flasher on the Mac (`out-phase4b/fit/cannoli-612-phase4b-flasher.itb`, 5,736,752 B, SHA-256 `ba6f2900…`) is not suitable: it has a writable `mtd7` and the three UBI tools, but no `nanddump`, so step 2 is impossible, and it resets after 300 s unless `/keepalive` is created in time.
-- [ ] **The reboot helper for step 5.** The old system in slot A has only BusyBox `reboot`, which cannot ask for a trial. December's helper is ready on the Mac: `out-watchdog/images/reboot_arg`, a static arm64 program of 200 B, SHA-256 `e5bf9a283cb025c58b354c21ecea2a3bfc7d65043e568ae80d2ea3d2f6f402ee`. It calls `sync` and then `LINUX_REBOOT_CMD_RESTART2` with its argument. New builds have `/usr/sbin/opendot-ota-restart` instead.
-- [ ] A tool that writes a slot record **with the build ids**. The encoder exists (`bootctl/src/record.rs:139`) but no command uses it. Without build ids the later commit refuses ([bootctl.md](bootctl.md)). `opendot-ota-controller first-record` in the installer branch is not enough: it always writes sequence 1, slot A active, slot B not bootable. Steps 6 and 7 need slot B active, a sequence above 7 and two build ids.
-- [ ] Per-device files staged outside the repository: `opendot/api.key`, `opendot/ha-ca.pem` if used, and the five files of `opendot/ota/` from `tools/ota-keys.sh bundle`. The enrolment must use the SSH host key that the unit already has. Wi-Fi and SSH files stay as they are on the unit.
+- [ ] **The flasher.** `out/kit/opendot-usb-flasher.itb`, built and checked by `tools/verify-option-b-kit.sh --build` ([usb-flasher-kit.md](usb-flasher-kit.md)). Use exactly the file whose SHA-256 that run printed. The integrated kernel cannot be the flasher, because its guard blocks `uboot_*`, `userdata` and the active slot. The archived RAM test image cannot either, because all its partitions are read-only. December's flasher on the Mac is not suitable: it has no `nanddump` and resets after 300 s unless `/keepalive` is created in time. The new one has run only in QEMU.
+- [ ] **The reboot helper for step 5.** The old system in slot A has only BusyBox `reboot`, which cannot ask for a trial. `out/kit/reboot_arg` is a static arm64 program of 1,200 bytes, built from `tools/usb-flasher/reboot_arg.c`. It accepts only `try-a`, `try-b` and `bootloader`, calls `sync` and then `LINUX_REBOOT_CMD_RESTART2`. It replaces December's helper, which exists only on the Mac. New builds have `/usr/sbin/opendot-ota-restart` instead.
+- [ ] **All slot records of the session, made in advance** with `tools/usb-flasher/make_record.py`, which takes the build ids from the SquashFS files. Without build ids the later commit refuses ([bootctl.md](bootctl.md)). `opendot-ota-controller first-record` is not enough: it always writes sequence 1, slot A active, slot B not bootable. The list with the commands is in [usb-flasher-kit.md](usb-flasher-kit.md#slot-records). It includes two records for the way back.
+- [ ] **A way to move files over the flasher's serial console.** The flasher has only a USB serial shell, no network. The program on the host that did this in December is not in the repository. It must send files of about 7 MB, fetch the raw NAND dump in parts (about 565 MB with OOB, more than the unit's RAM) and compare SHA-256 on both sides. Test it before the session.
+- [ ] Per-device files staged outside the repository: `opendot/api.key`, `opendot/ha-ca.pem` if used, `opendot/name` (1 to 31 lowercase letters, digits and inner hyphens, one line), `opendot/satellite.args` if extra arguments are wanted (one per line, at most 4 KiB, no speaker argument while playback is on hold), and the five files of `opendot/ota/` from `tools/ota-keys.sh bundle`. The enrolment must use the SSH host key that the unit already has. Wi-Fi and SSH files stay as they are on the unit.
 - [ ] **Signatures checked offline.** For all five builds, run `fit_check_sign` on every configuration against `production/u-boot-signed.dtb`, and the real slot loader in the sandbox ([fit-signatures.md](fit-signatures.md) section 6.2). For a development U-Boot use the public development key in a scratch device tree.
-- [ ] Write scripts as files, each checking MTD flags, volume name, size and image SHA-256, then reading back.
+- [ ] **Stage 1 of the integrated commit copies `name` and `satellite.args`** to `/etc/opendot/`. `289591c` does, `b2609b8` alone does not. Without it the two files have no effect, and later they can be changed only over USB.
+- [ ] **`653141b` is not in the integrated commit**, and the device tree has no `opendot,playback-enabled`, unless Jakub has decided otherwise in writing.
+- [ ] **Decision about the volume table.** Each `ubiupdatevol` rewrites both blocks of UBI's volume table. A power cut there can leave two copies of one of them, and what BL2 then does is unknown. Step 7 of "Writes to NAND" in `docs/buildroot.md` (`t3-hp/ota-nand-write`) tests it by making the four states on purpose. That test writes the raw partition, needs its own reviewed procedure and `risk-reviewer`, and is **not** part of this kit. Either prepare it for this session, or Jakub accepts in writing that every later Wi-Fi update carries this risk.
+- [ ] Writes only through `opendot-flash` in the flasher. It checks MTD flags, volume names, sizes and SHA-256, the slot that U-Boot starts and the order, then reads back.
 - [ ] Reviews: `risk-reviewer` for the whole sequence. Jakub's written approval for the `uboot_*` writes in the executing thread ([mainline-uboot.md](mainline-uboot.md) section 7.1).
 
 **A shorter variant** is described in the installer branch (`docs/ota-device.md`, "The first image"): flash only slot A, write the `first-record` output and leave slot B not bootable. It needs no record tool and no reboot helper. Until the first OTA succeeds it has no second slot to fall back to, so this plan does not use it.
@@ -504,22 +515,25 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 
 **Baseline**
 
-- [ ] 1. Test the RAM recovery path again: BL2 RAM boot, RAM U-Boot, flasher Linux. Stop here if it is not reliable.
-- [ ] 2. Take a full raw NAND dump including OOB and store it off the repository. Compare `boot_*`, `system_*`, `uboot_*` and `cache` with the known hashes.
+- [ ] 1. Test the RAM recovery path again: BL2 RAM boot, RAM U-Boot, flasher Linux. The console must say `no deadman`. Stop here if it is not reliable.
+- [ ] 2. **Before attaching UBI**, take a full raw NAND dump including OOB with `nanddump`, in parts, and store it off the repository. Attaching writable UBI may already move or erase blocks. Then run `opendot-flash attach`, save `boot_*`, `system_*`, `uboot_*` and `cache` as files too and compare them with the known hashes. `opendot-flash status` must show `upd_marker 0` for every volume.
 
 **Per-device files**
 
-- [ ] 3. Mount `userdata` read-write in the flasher and change only `opendot/`:
+- [ ] 3. `opendot-flash provision STAGE_DIR BACKUP_TAR` changes only `opendot/` in `userdata`. Fetch the backup it writes and keep its SHA-256 for the way back. The rules it checks:
   - **Leave `techo5-linux/` untouched.** It holds the working Wi-Fi configuration, `authorized_keys`, `wlan-mac` and `dropbear/dropbear_ed25519_host_key`. Hash all of it before and after. A lost Wi-Fi file affects both slots. A new host key breaks the SSH pin and the controller's enrolment.
   - **`opendot/ota/`** is a plain directory, root, mode 0700, with exactly five regular files of mode 0600 and nothing else: `device.seed` (32 bytes), `approver.pub` and `controller.pub` (64 lowercase hex digits and a newline), `install.pub` and `control.pub` (one `ssh-ed25519` line without comment, 81 bytes, two different keys). `S45opendot-ota` refuses to start OTA on any deviation, and also if one of the two SSH keys is already in `authorized_keys` without its forced command.
-  - Unmount, mount read-only, compare every file, unmount.
+  - **`opendot/name` and `opendot/satellite.args`** are plain files of mode 0600. Do not write a name that differs from the ESPHome entry in Home Assistant by accident: Home Assistant would see another device.
+  - It unmounts, mounts read-only and compares every file.
 
 **System, slot B first.** Slot A stays committed and bootable.
 
-- [ ] 4. Write `boot_b` and `system_b` as one pair: the exact files of build B from the approved package. Read back and compare with the package's `SHA256SUMS`. **Cold start** into slot A, which still holds the old system.
+- [ ] 4. Write `system_b` and then `boot_b` as one pair (`opendot-flash` empties `boot_b` before it writes `system_b`): the exact files of build B from the approved package. Read back and compare with the package's `SHA256SUMS`.
+  - Then prepare `cache`, **before the first start of guarded Linux** in step 5. The guard allows only atomic changes of blocks 0 and 1 there, so an unfinished update or old content can no longer be removed later. `opendot-flash write cache` empties the volume with `ubiupdatevol -t`, requires `upd_marker` 0, writes the record `first` (sequence 8, active A, both bootable, both build ids), requires `upd_marker` 0 again and reads back. Slot A stays the committed slot. Between the two writes there is no record, and U-Boot then starts slot A too.
+  - **Cold start** into slot A, which still holds the old system.
 - [ ] 5. Copy the reboot helper to RAM over SSH, check its SHA-256 and start it with `try-b`. This is also the first time the installed U-Boot starts a signed, uncompressed FIT on hardware: by its source it should, because it checks only hashes and has no key. Check slot B, trial 1, kernel, sound card with microphones, Wi-Fi, SSH, API, the guard's sysfs state and no speaker playback beyond what was approved. Create `/run/opendot/reachable` over SSH before 300 s, or the trial ends then. It cannot commit under the old U-Boot, so it ends at 900 s at the latest and must return to slot A. That return is a test result too. If slot B does not start, slot A comes back by itself. Stop then.
-- [ ] 6. Start the flasher over USB again. Write both `cache` copies: active B, only B bootable, its build id, a higher sequence. Read back. **Cold start** into slot B and check it.
-- [ ] 7. Start the flasher again. Only now write `boot_a` and `system_a`: the exact files of build A from the approved package. Read back. Write a new record with a higher sequence: active B, both bootable, both build ids. **Cold start** into slot B from NAND. There run `/usr/sbin/opendot-ota-restart try-a`, make the same checks as in step 5 and let it return to B. Slot A is the only fallback when U-Boot is written, so it must have booted before that.
+- [ ] 6. Start the flasher over USB again. Write the record `b-only` to `cache`: sequence 9, active B, only B bootable, its build id. `opendot-flash` empties the volume first and requires `upd_marker` 0 before and after the record, as in step 4. Without a record U-Boot starts slot A, which still holds the old system, so a power cut here is safe. **Cold start** into slot B and check it. `upd_marker` of `cache` must be 0 there too.
+- [ ] 7. Start the flasher again. Only now write `system_a` and then `boot_a`: the exact files of build A from the approved package. Read back. Write the record `both`: sequence 10, active B, both bootable, both build ids. Slot A is complete by then, so U-Boot has a system to start also if this write is cut. **Cold start** into slot B from NAND. There run `/usr/sbin/opendot-ota-restart try-a`, make the same checks as in step 5 and let it return to B. Slot A is the only fallback when U-Boot is written, so it must have booted before that.
 
 **U-Boot last**
 
@@ -529,8 +543,8 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
   - The USB path runs at EL3, where U-Boot refuses to boot a slot, so `fit-sha256` is first seen on hardware in step 9.
 
   Therefore read `boot_a` and `boot_b` back in the flasher once more. Cut each to the length of its FIT and compare it with the file that passed the offline signature check. Both must match before step 9. An enforcing U-Boot with one unsigned slot has no fallback.
-- [ ] 9. Write `uboot_a` only. `uboot_b` keeps the known loader. Read back, **cold start** and compare `/chosen/opendot,fit-sha256` with the FIT. If the property is absent, BL2 may have started the old `uboot_b`: the new `uboot_a` is then not proven. Stop and do not write `uboot_b`.
-- [ ] 10. When repeated cold boots pass, write `uboot_b`. Which copy BL2 picks, and whether it falls back, is still open (Q5 in [mainline-uboot.md](mainline-uboot.md)). Do not count the second copy as a proven fallback.
+- [ ] 9. Write `uboot_a` only. `opendot-flash` refuses this until the record names slot B, marks both slots bootable and both systems match its build ids. It cannot see whether steps 5, 7 and 8 passed. `uboot_b` keeps the known loader. Read back, **cold start** and compare `/chosen/opendot,fit-sha256` with the FIT. If the property is absent, BL2 may have started the old `uboot_b`: the new `uboot_a` is then not proven. Stop and do not write `uboot_b`.
+- [ ] 10. When repeated cold boots pass, write `uboot_b`. `opendot-flash` refuses it while `uboot_a` does not read back as the same file. If the power is cut here, write `uboot_b` again before anything else: `uboot_a` is then the only complete copy, and the tool refuses to change it. Which copy BL2 picks, and whether it falls back, is still open (Q5 in [mainline-uboot.md](mainline-uboot.md)). Do not count the second copy as a proven fallback.
 
 > **Optional, not part of the plan: measure Q5 between steps 9 and 10.** An agent suggested this to prepare a later U-Boot update over Wi-Fi. Jakub has not asked for it in this thread. It needs its own procedure, a `risk-reviewer` pass and Jakub's approval, and USB RAM recovery that worked in this session.
 >
@@ -564,7 +578,7 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 
 #### Way back during the session
 
-While USB is connected, start the flasher from RAM. Read both `cache` copies and hash `uboot_a` and `uboot_b` first. After the OTA tests either slot can be the committed one. Then restore in this order, with a readback after every write:
+While USB is connected, start the flasher from RAM. Read both `cache` copies and hash `uboot_a` and `uboot_b` first. After the OTA tests either slot can be the committed one. `opendot-flash rollback begin` reads it and then accepts only this order, with a readback after every write:
 
 1. **U-Boot first, if either copy was changed.** Write the archived container (`0386851f…`) to `uboot_a` and read it back, then to `uboot_b` and read it back. An enforcing U-Boot refuses the old FIT `0279cfc3…`, because it is unsigned and its kernel is gzip-compressed (`fit_boot.c:177`). With the old slots restored first, the unit would not boot. The old U-Boot has no key and accepts both generations, which steps 5 and 7 have shown for the new one. Restore both copies, because it is not known which one BL2 picks.
 2. The slot that `cache` does **not** name: `boot_` and `system_` as one pair from step 2.
@@ -572,6 +586,8 @@ While USB is connected, start the flasher from RAM. Read both `cache` copies and
 4. The other slot, as one pair.
 5. `cache`: the content saved in step 2.
 6. `userdata`: the previous files. The old system reads them too.
+
+After a power cut run `rollback begin` again and repeat all steps. If the cut hit `uboot_b`, `begin` refuses until `write uboot_b` has given it the file that `uboot_a` holds. Volumes that already hold their file are checked and not written again. If the cut came after step 3, the two slots change places, so have both records of step 3 ready: one for slot A, one for slot B.
 
 This way the named slot always has a complete pair that the installed U-Boot accepts. If neither pair is known to be good, or a U-Boot write failed, stay in the flasher until it is repaired. After USB is removed only automatic slot fallback remains.
 
@@ -585,6 +601,8 @@ This way the named slot always has a complete pair that the installed U-Boot acc
 | Amplifier limits fail to apply, the new kernel registers no sound card and the microphones disappear too | step 5 checks the card in a trial, before slot A changes |
 | New U-Boot applies stricter slot eligibility (`d5ade45`) and rejects a record that the old one accepted | the record from step 7 marks both slots bootable, and the dry run in step 8 reads it with the new code |
 | Wi-Fi settings damaged in `userdata` | both slots read the same file, so fallback does not help. Step 3 leaves `techo5-linux/` untouched, step 5 checks it |
+| A power cut during a `ubiupdatevol` hits the volume table and BL2 no longer finds `uboot_*` | during the session USB repairs it. Afterwards only step 7 of "Writes to NAND" can rule it out, or Jakub accepts it |
+| `cache` still has an update marker when guarded Linux starts | the guard refuses `ubiupdatevol`, so no update could ever be committed. Steps 4, 6 and 7 require `upd_marker` 0 in the flasher |
 | Unfinished branch goes in under time pressure | speaker and voice can come later over Wi-Fi. Steps 3 to 17 need only the guard, the installer and U-Boot |
 
 ## 4. Decisions for Jakub
@@ -610,8 +628,9 @@ Speaker playback stays disabled in both options until the conditions in [audio.m
 
 - The state of the unit tonight. The installed state is taken from the records of 18 to 21 December.
 - The contents of the PR #14 root file system beyond its build configuration.
-- Any code in the four parallel branches. They were read while still changing.
+- The code of the four branches and of the integrated candidate. Only the parts named here were read. The candidate was still changing.
 - The Home Assistant routing on a running instance.
-- The two files on the Mac. Another agent checked the reboot helper and December's flasher there on 22 December and reported the sizes, hashes and contents given above. This thread has no access to the Mac.
+- December's flasher on the Mac. Another agent checked it there on 22 December and reported the contents given above. This thread has no access to the Mac.
+- The new flasher on hardware. It has run only in QEMU ([usb-flasher-kit.md](usb-flasher-kit.md#what-qemu-does-not-show)).
 - That the installed U-Boot starts a signed, uncompressed FIT on hardware. This follows from its source only.
-- The OTA packaging, approval and controller steps. They describe uncommitted work in `t3-hp/ota-cannoli-installer` and may change.
+- The OTA packaging, approval and controller steps. They describe `t3-hp/ota-cannoli-installer` and may change in the merge.
