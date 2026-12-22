@@ -45,7 +45,9 @@ Each statement has one of three grades. **Source** means that the cited line say
 - The driver calls itself "Amazon ACE NN Kernel Driver", author "Amazon Lab126" (`V:drivers/misc/amazon/acenna_kmod.c:57-58`), version 1.6.0 (`V:drivers/misc/amazon/acenna_kmod.h:12`).
 - It matches `amazon,nna-1.0` (`acenna_kmod.c:192-196`) and creates `/dev/acenna0` and `/dev/acenna1` (`acenna_kmod.h:13-14`).
 - The vendor kernel builds it for this chip and leaves all of APUSYS off (`V:arch/arm/configs/mt8519_defconfig:1874-1875`, `1686-1692`).
-- The same driver has branches for Amlogic chips (`acenna_kmod.c:47-48`). An older copy, version 1.6.13 in `vendor/amazon/acenna/kmod/` of the 6.5.5.5 archive, also includes headers for MT8512, MT8696 and MT8169. Those headers are not in the archive.
+- The same driver has branches for Amlogic chips (`acenna_kmod.c:47-48`). A second copy, version 1.6.13 in `vendor/amazon/acenna/kmod/` of the 6.5.5.5 archives, also includes headers for MT8512, MT8696 and MT8169 (`acenna_kmod.c:77-81` there). Those headers are not in the archives.
+- That second copy can run a power-on self test, `nna_post(reg_base, &nna_halt)` (`159-163`, `404-406`, `1559-1561` there). Its body is in none of the four archives. Inferred from its arguments, it waits for HALT and so has to load a program. That makes it **the best lead to the missing format**.
+- Public copies of Amazon's MT8169 tablet kernel, for example [this one](https://github.com/vendor-mtk-sources/Amazon-Fire_HD8_12th_Gen/tree/00eb73765b806aeede280ba42e0386132d3405ab/src/kernel/mediatek/mt8169/5.4/drivers/misc/amazon), contain the driver without `mt8169_acenna.h` and without the self test. A public [MT8512 kernel](https://github.com/npnet/android_kernel_mt8512_echo4thgen/tree/9eabe01520f023ec0bb1f8fade2e6f8576360900/drivers/misc/amazon) has the Makefile entry but not the driver.
 - Public Amlogic device trees describe the same compatible: `mesont7.dtsi:386-483` in [khadas/common_drivers](https://github.com/khadas/common_drivers/blob/3a11a86a02e759fc57fc79410215f7c0c3a0d8e0/arch/arm64/boot/dts/amlogic/mesont7.dtsi) has four enabled nodes, `amazon,nna-1.0` to `-1.3`.
 
 **Inferred:** the core is Amazon's own design, present in chips of at least two makers. It runs a downloaded program: the driver switches it into a "download mode" to clear an instruction memory (`V:drivers/misc/amazon/mt8519_acenna.h:136-154`), and its interrupt means that a program reached HALT (`acenna_kmod.c:979-981`).
@@ -78,7 +80,7 @@ This is the complete list. Anything beyond it would be invented.
 | core `0x18` bit 0 | 1 enters the download mode, 0 leaves it | `mt8519_acenna.h:140-152` |
 | core `0x44` | read in the interrupt handler and on close; written with 0 twice in the download mode and once after it | `acenna_kmod.c:609`, `1229`; `mt8519_acenna.h:147-153` |
 
-The gates have one register each and no separate set and clear registers. `0x44` plausibly acknowledges the interrupt on read and starts or resets something on write. That is a guess, not a fact.
+The gates have one register each and no separate set and clear registers. Bit value 1 means that the clock runs (`mtk_clk_gate_ops_no_setclr_inv`, `L:drivers/clk/mediatek/clk-gate.c:148-152`). `0x44` plausibly acknowledges the interrupt on read and starts or resets something on write. That is a guess, not a fact.
 
 ### Power
 
@@ -89,6 +91,10 @@ The sequence for IP0 is the generic MediaTek one, run by `scpsys_power_on()` (`L
 3. Clear `PWR_CLK_DIS`, then `PWR_ISO`, and set `PWR_RST_B`. This is the only reset the source has for the core.
 4. Clear the SRAM power-down bit and wait for its acknowledge.
 5. Release the bus protection in infracfg.
+
+**The core clock is not part of this sequence.** The vendor's driver enables the core's mux in `nna_runtime_resume()` after the domain is on and before the first register access (`acenna_kmod.c:366-374`, `mt8519_acenna.h:87-91`). A domain that reports "on" is therefore not enough to touch the core.
+
+If the status bits never come, `scpsys_power_on()` switches the clocks off again but leaves `PWR_ON` and `PWR_ON_2ND` set (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:262-269`, `312-316`). Only a reset can be expected to clean that up.
 
 | | IP0 | IP1 |
 |---|---|---|
@@ -105,7 +111,7 @@ Vendor: `V:drivers/soc/mediatek/mt8519-pm-domains.h:119-160` and `V:include/linu
 
 ### Clocks
 
-- Each core has a mux in `CLK_CFG_8` (`0x0c0`) with its gate, bit 7 for core 0 and bit 15 for core 1 (`E:drivers/clk/mediatek/clk-mt8519.c:507-511`).
+- Each core has a mux in `CLK_CFG_8` (`0x0c0`) with its own gate, bit 7 for core 0 and bit 15 for core 1; there 1 means **off** (`E:drivers/clk/mediatek/clk-mt8519.c:507-511`).
 - Core 0 prefers IPPLL and core 1 NNAPLL (`clk-mt8519.c:359-389`; `mt8519.dtsi:819-828` and the matching lines of core 1). The PLLs are at `clk-mt8519.c:836-839`.
 - The driver picks 800, 400, 200, 100 or 26 MHz (`mt8519_acenna.h:49-75`). The numbers are in its comments; the PLL rate on a real unit is **unknown**.
 - `mem_466m_sel`, the parent of the EMI gate, is registered in neither kernel (`clk-mt8519.c:33-35`). The gate stays an orphan with rate 0.
@@ -123,11 +129,11 @@ OpenDot has the muxes, the PLLs and the binding numbers (`E:include/dt-bindings/
 | Gate | What the source shows | What stays open |
 |---|---|---|
 | Firmware signature for the NNA | None. `acenna_kmod.c`, `acenna_kmod.h` and `mt8519_acenna.h` contain no firmware request, secure call, signature or TEE use | Whether the closed library or the core itself checks its program |
-| Secure calls | The vendor's list of SiP services has entries for DevAPC, M4U and APUSYS, none for the NNA (`V:include/linux/soc/mediatek/mtk_sip_svc.h`) | Whether BL31 sets up the core before Linux |
-| DevAPC, which says who may touch a peripheral | Linux only reads and clears violations (`V:drivers/soc/mediatek/mtk-devapc.c:268-287`; no secure call in the file). The access policy is not in the source, so earlier firmware sets it | The policy for `0x10200000`–`0x10202fff` |
+| Secure calls | The vendor's list of SiP services has numbers for the EMI MPU (`V:include/linux/soc/mediatek/mtk_sip_svc.h:29-39`), DevMPU and DevAPC permissions (`72-84`), M4U and APUSYS, none for the NNA. We found no caller of the EMI MPU, `DEVMPU_PERM_GET` or `DAPC_PERM_GET` numbers in the vendor's drivers | Whether BL31 sets up the core before Linux, and whether it answers the two `PERM_GET` calls, which could tell the policy without touching the core |
+| DevAPC, which says who may touch a peripheral | The vendor's Linux reads and clears violations (`V:drivers/soc/mediatek/mtk-devapc.c:72-84`, `125-233`) and switches their reporting on and off (`238-253`). It sets no permission and makes no secure call, so earlier firmware sets the policy. **OpenDot cannot see violations at all**: the mainline driver knows only MT6779 and MT8186 (`L:drivers/soc/mediatek/mtk-devapc.c:244-247`) and our device tree has no DevAPC node | The policy for `0x10200000`–`0x10202fff` |
 | EMI MPU, which says who may touch memory | A driver with 32 regions and 16 domains exists (`mt8519.dtsi:898-905`) | Regions, and the domain of the NNA |
 | BL2, BL31, OP-TEE | Closed and stock on our units ([boot chain](mainline-uboot.md)). Nothing published connects them with the NNA | State of IP0 and IP1 at handover |
-| Vendor U-Boot | No mention of the NNA in the published source | – |
+| Vendor U-Boot | Clock tables only: NNAPLL, IPPLL and both muxes (`drivers/clk/mediatek/clk-mt8519.c:53-56`, `396-425`, `556-561` under `bootable/bootloader/mediatek/u-boot/`). No power-up of IP0 or IP1 and no access to the core | Which rate and parent it leaves behind |
 
 The vendor's driver is ordinary non-secure Linux that switches the power, writes the registers and takes the interrupt. That is good evidence that non-secure access is allowed **under Fire OS**. OpenDot boots with the same BL2, BL31 and OP-TEE, so the same policy is likely, but Fire OS's own U-Boot is not in our chain and nobody has tried.
 
@@ -143,7 +149,8 @@ A gate that is ours, not Amazon's: a core that masters the bus without an IOMMU 
 
 Adding nodes for domain 5 and 6 looks passive. It is not:
 
-- The power controller turns every declared domain **on** when it probes, unless the domain has `MTK_SCPD_KEEP_DEFAULT_OFF` (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:485-500`). IP0 and IP1 do not have it.
+- The power controller turns every declared domain **on** when it probes, unless the domain has `MTK_SCPD_KEEP_DEFAULT_OFF` (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:485-500`). IP0 and IP1 do not have it. Unused domains go off again late in the boot, but by then the sequence has run.
+- `clk_ignore_unused` in our boot arguments (`D:mt8519-amazon-common.dtsi:20`) keeps unused PLLs and muxes as the firmware left them.
 - If one domain fails, for example because the NNA gates have no driver or the status bit never comes, the probe removes **all** domains (`mtk-pm-domains.c:712-744`). USB and the audio DSP use the same controller.
 - `status = "disabled"` is honoured for direct children (`712`), but not for nested ones (`546`).
 
@@ -183,7 +190,7 @@ If it is ever added, all of these must hold, and a test must check them:
 | Voice activity | [Silero VAD](https://github.com/snakers4/silero-vad/blob/446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4/README.md) as an example: 2 MB | its authors state under 1 ms per 30 ms chunk on one CPU thread, on their machine | CPU |
 | Sound events | [YAMNet](https://github.com/tensorflow/models/blob/c14bf9ad91962cf189f9f58db2132c06247fcd53/research/audioset/yamnet/README.md) as an example | 69.2 million multiplications per 0.96 s frame; with the usual half overlap **144 million MAC/s** | CPU first; the only candidate |
 
-The wake word figure was counted from the pinned model file ([wake-word.md](wake-word.md#engine-and-models)). The detector runs about 100 times faster than real time even under `qemu-aarch64`. OpenDot has no voice activity or sound event model today; the other two rows are examples.
+The wake word figure was counted from the tensor shapes of the pinned model file ([wake-word.md](wake-word.md#engine-and-models)), read with the interpreter of TensorFlow 2.22: 20,736 in `CONV_2D`, 2,976 in `DEPTHWISE_CONV_2D` and 384 in `FULLY_CONNECTED`. The input holds three feature frames of 10 ms, and the detector runs the model when all three are filled (`wake-word/src/detector.rs:108-120`). The detector runs about 100 times faster than real time even under `qemu-aarch64`. OpenDot has no voice activity or sound event model today; the other two rows are examples.
 
 **CPU baseline, an estimate and not a measurement.** The vendor lists the Cortex-A55 cores at 1.7 GHz (`mt8519.dtsi:47-53`). If the core has the int8 dot product instructions, one 128-bit operation per cycle gives a peak of 27 billion MAC/s per core. At 5 to 10 % of that peak, YAMNet needs 5 to 11 % of one core. Whether the MT8519 has these instructions, its sustained clock and its thermal limit are unknown; measure on the CPU before anyone considers the NNA.
 
@@ -218,7 +225,7 @@ If someone reverse-engineers the program format, two people or two isolated agen
 
 Do not port `acenna_kmod.c`. Besides its design, it has defects that a port would inherit. They come from reading the source and were not tested:
 
-- `REG_READ` and `REG_WRITE` accept an offset one word past the end (`acenna_kmod.c:704-706` uses `>` where `>=` is needed);
+- `REG_READ` and `REG_WRITE` accept an offset one word past the end (`acenna_kmod.c:704-705` uses `>` where `>=` is needed);
 - the `SYNC` calls use `clientid` and `memid` from userspace as array indices without a check (`674-681`), and `offset + size` is signed (`687`);
 - several failures in `probe` return 0, so a device without registers or interrupt counts as bound (`1296-1307`, `1325-1328`);
 - the domain is switched on in `probe` and nothing there releases it (`1400-1401`), so the core keeps its power while idle.
@@ -229,38 +236,54 @@ Nothing below is approved. Each stage needs the one before it, Jakub's approval 
 
 **Stage 0, no hardware**
 
-- [ ] Ask whether anyone has published the format. Two web searches on 22 December 2026 found nothing; that is not proof.
+- [ ] Look for the body of `nna_post` in Amazon's own source archives for devices with MT8512, MT8696 and MT8169. Only third-party copies were checked, by file name and code search. If it exists under the GPL, it changes the verdict.
+- [ ] Ask whether anyone has published the format. The web searches of 22 December 2026 found nothing; that is not proof.
 - [ ] Decide the legal question above.
 - [ ] Measure the CPU cost of a real sound event model. If one core suffices, stop here.
 
 **Stage 1, preconditions on hardware**
 
 - [ ] A unit that Jakub has written may be lost, or one with a proven recovery path. None exists now.
-- [ ] A tested automatic way back from a hung bus: a hardware watchdog that is running before the first access, a trial boot of the lab image, and a fall back to the committed slot.
+- [ ] A tested automatic way back from a hung bus: a hardware watchdog that is running before the first access, a trial boot of the lab image, and a fall back to the committed slot. The test must include one CPU that hangs in a bus access while another still runs, because the second one could keep feeding the watchdog.
+- [ ] A way to see DevAPC violations, reviewed on its own. Without it, a blocked access may look like a register that reads zero.
+- [ ] A lab kernel for one boot at a time. No stage may leave anything in the committed slot.
 - [ ] Alternatively, a development board with an Amlogic T7 that can be reflashed. Whether its core is present, usable and close enough to ours is unknown.
 
-**Stage 2, look without touching the core**
+**Stage 2, look without touching the block**
 
 - [ ] Read the status registers `0xEEC` and `0xEF0` of SCPSYS through a small built-in diagnostic, not `/dev/mem`. SCPSYS is always on and the kernel uses it already. Record bits 9 and 10 at boot.
-- [ ] Record the rates of IPPLL and NNAPLL from the clock framework.
+- [ ] If either bit is set, stop and plan again. With `KEEP_DEFAULT_OFF` the kernel would only warn and treat the running domain as off (`L:drivers/pmdomain/mediatek/mtk-pm-domains.c:491-494`, `524-525`).
+- [ ] Record the rates of IPPLL and NNAPLL and the parents of both muxes from the clock framework.
+- Way back: nothing was written; reboot into the committed slot.
 
-**Stage 3, power only**
+**Stage 3, first access: the shared block**
 
-- [ ] Lab device tree, `KEEP_DEFAULT_OFF`, one domain, slowest clock (26 MHz).
-- [ ] Switch on, read the status, switch off, 100 times. No access to `0x10201000`.
-- [ ] Watch USB, audio, temperature and the DevAPC violation status. Stop at the first timeout.
+- [ ] Read the gate register `0x102000fc` once, with nothing else changed. This is the first access to a range with an unknown DevAPC policy, so it comes before any write. That the block answers while both domains are off is inferred, not known. The gates live there, so even "power only" would write to it.
+- [ ] A bus fault, a hang or a DevAPC violation ends the project on this boot chain. A plain zero without a DevAPC reader proves nothing: stop as well.
+- Way back: the watchdog resets a hung unit and the committed slot starts. If the watchdog does not fire, cut the power.
 
-**Stage 4, first access**
+**Stage 4, power without touching the core**
 
-- [ ] With power, clocks and bus protection confirmed, read core `0x18` once. A bus fault, a hang or a DevAPC violation ends the project on this boot chain.
+- [ ] Lab device tree, `KEEP_DEFAULT_OFF`, one domain, slowest core clock (26 MHz).
+- [ ] Switch on, read the status in SCPSYS, switch off. Once first, then 100 times. No access to `0x10201000`.
+- [ ] Watch USB, audio, temperature and DevAPC violations. Stop at the first timeout and do not try again in the same boot, because the domain stays half on.
+- Way back: cut the power, wait and boot the committed slot. A warm reset is not enough until someone has shown that it clears `0xE34` and `0xE38`.
+
+**Stage 5, first access: the core**
+
+- [ ] Confirm four things in this order: the domain is on, the three gates are on, the bus protection is released, and the core's mux is enabled with a running parent (bit 7 or 15 of `CLK_CFG_8` is 0). Then read core `0x18` once. The stop rules of stage 3 apply.
 - [ ] Do not read or write `0x44` before its meaning is known, and never write an address register: the core could then write anywhere in memory.
+- Way back: as in stage 4.
 
-**Stage 5, programs.** Only with a specification, isolation and a new plan.
+**Stage 6, programs.** Only with a specification, isolation and a new plan.
 
 ## Open questions
 
 - Does the firmware allow access from Linux under OpenDot's boot chain?
-- In what state do BL2, BL31 and U-Boot leave IP0, IP1 and the two PLLs?
+- In what state do BL2, BL31 and U-Boot leave IP0, IP1, the two PLLs and the muxes?
+- Does BL31 answer `DAPC_PERM_GET` or `DEVMPU_PERM_GET`, and in which format?
+- Does a warm watchdog reset switch a half-powered domain off?
+- Is the body of `nna_post` published anywhere, and does it contain a program?
 - What do `0x18`, `0x44` and `0x710` really do, and which other registers exist?
 - What are the program format, the operators, the data types and the internal memory?
 - Do the IOMMU ports work, and can the IOMMU be enabled from Linux?
