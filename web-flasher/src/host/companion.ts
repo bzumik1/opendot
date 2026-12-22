@@ -195,6 +195,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
       chooseSecond: null,
       confirmFiles: null,
       saveJournal: null,
+      offerAgain: null,
       lost: (listener) => {
         gone.add(listener)
       },

@@ -38,7 +38,7 @@ export const Working = (): JSX.Element => {
   return (
     <div class="working">
       <div class="offscreen" role="status" aria-live="polite">
-        {spoken}
+        {busy ? spoken : ''}
       </div>
       {busy && !busy.danger ? <Progress label={busy.label} done={busy.done} total={busy.total} detail={detail} /> : null}
     </div>
@@ -47,11 +47,11 @@ export const Working = (): JSX.Element => {
 
 const tornVolumes = (step: string): boolean => /uboot/.test(step)
 
-export const ErrorBox = (props: { problem: Problem | null; position: number; rollback: boolean }): JSX.Element | null => {
+export const ErrorBox = (props: { problem: Problem | null; position: number; rollback: boolean; started: boolean }): JSX.Element | null => {
   const { problem } = props
   if (!problem) return null
   const step = plan.forward[props.position]
-  const uboot = problem.code === 'E_UBOOT' || (problem.code !== 'E_CONFIRM' && (tornVolumes(step?.volume ?? '') || (props.rollback && /uboot/.test(problem.text))))
+  const uboot = problem.code === 'E_UBOOT' || (props.started && problem.code !== 'E_CONFIRM' && (tornVolumes(step?.volume ?? '') || (props.rollback && /uboot/.test(problem.text))))
   const next = uboot ? t.error.torn : (t.error.byCode[problem.code] ?? t.error.default)
   return (
     <div class="error" role="alert">

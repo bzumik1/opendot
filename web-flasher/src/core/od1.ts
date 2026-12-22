@@ -105,8 +105,8 @@ export class Od1 {
   }
 
   private async type(command: string): Promise<void> {
-    if (command.length > LINE || /[^\x20-\x7e]/.test(command)) {
-      throw new Stop('E_LINE', `A command line for the Echo has ${command.length} bytes, the limit is ${LINE}.`)
+    if (command.length >= LINE || /[^\x20-\x7e]/.test(command)) {
+      throw new Stop('E_LINE', `A command line for the Echo has ${command.length + 1} bytes, the limit is ${LINE}.`)
     }
     await this.send(utf8(`${command}\n`))
   }

@@ -204,7 +204,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
         <div ref={(node) => void (main.current = node)} class="content" aria-busy={app.busy ? 'true' : 'false'}>
           <Danger />
           {lost !== null ? <Lost text={lost} /> : null}
-          <ErrorBox problem={problem} position={snap.position} rollback={snap.mode === 'rollback'} />
+          <ErrorBox problem={problem} position={snap.position} rollback={snap.mode === 'rollback'} started={snap.started} />
           <Working />
           <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
           <Unconfirmed />

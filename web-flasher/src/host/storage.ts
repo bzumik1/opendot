@@ -97,17 +97,29 @@ export const separateFolders = async (first: FileSystemDirectoryHandle, second: 
   }
 }
 
+const DOWNLOAD_PAUSE = 250
+
 export const offerDownload = (document: Document, url: { createObjectURL(blob: Blob): string; revokeObjectURL(url: string): void }) =>
-  (name: string, blob: Blob): void => {
-    const link = document.createElement('a')
-    const target = url.createObjectURL(blob)
-    link.href = target
-    link.download = name
-    link.rel = 'noopener'
-    document.body.append(link)
-    link.click()
-    link.remove()
-    setTimeout(() => url.revokeObjectURL(target), 60000)
+  {
+    let free = 0
+    const save = (name: string, blob: Blob): void => {
+      const link = document.createElement('a')
+      const target = url.createObjectURL(blob)
+      link.href = target
+      link.download = name
+      link.rel = 'noopener'
+      document.body.append(link)
+      link.click()
+      link.remove()
+      setTimeout(() => url.revokeObjectURL(target), 60000)
+    }
+    return (name: string, blob: Blob): void => {
+      const now = Date.now()
+      const at = Math.max(now, free)
+      free = at + DOWNLOAD_PAUSE
+      if (at === now) save(name, blob)
+      else setTimeout(() => save(name, blob), at - now)
+    }
   }
 
 export { DownloadStore }

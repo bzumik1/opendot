@@ -67,6 +67,8 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
     } else if (heading === 'Confirm that everything is ready') {
       for (const box of await page.getByRole('checkbox').all()) await box.check()
       await page.getByRole('button', { name: 'Continue' }).click()
+    } else if (await present(page, 'Connect to the running flasher', true)) {
+      await page.getByRole('button', { name: 'Connect to the running flasher', exact: true }).click()
     } else if (heading === 'Connect to the Echo' || (await present(page, 'Connect to the flasher'))) {
       const file = page.getByLabel('Choose the flasher image')
       if ((await file.count()) > 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
@@ -86,6 +88,10 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByRole('button', { name: 'Start the backup' }).click()
     } else if (heading === 'Prepare the way back') {
       await page.getByRole('button', { name: 'Check the backup and prepare the way back' }).click()
+    } else if (heading === 'Second copy of the backup' && !(await present(page, 'Choose a folder on another disk'))) {
+      await page.getByText('Without a second copy').click()
+      await page.getByLabel(/ONE COPY/).fill('ONE COPY')
+      await page.getByRole('button', { name: 'Go on with one copy' }).click()
     } else if (heading === 'Second copy of the backup') {
       await page.getByRole('button', { name: 'Choose a folder on another disk' }).click()
       await page.getByRole('button', { name: 'Make and check the second copy' }).click()

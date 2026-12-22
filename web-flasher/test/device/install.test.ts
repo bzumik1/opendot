@@ -16,7 +16,7 @@ describe('the installation', () => {
     expect(error).toBeNull()
     expect(at).toBe('forward/adopt')
     expect(written(verified)).toEqual(['system_b', 'boot_b', 'cache', 'cache', 'system_a', 'boot_a', 'cache', 'uboot_a', 'uboot_b'])
-    expect(bench.longest).toBeLessThan(1024)
+    expect(bench.longest).toBeLessThan(512)
     for (const { name } of plan.volumes.filter((volume) => !plan.writable.includes(volume.name))) {
       expect(bench.volume(name).equals(bench.original(name)), name).toBe(true)
     }

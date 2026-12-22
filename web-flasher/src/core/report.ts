@@ -68,7 +68,9 @@ export const judgeReport = (
   const fit = known.fits[expect.fit]
   if (report.fit === null) {
     if (expect.fitRequired) refuse('The report has no fit-sha256, so the new U-Boot did not start the Echo. Do not write the second copy.')
-  } else if (fit !== null && report.fit !== fit) {
+  } else if (fit === null) {
+    if (expect.fitRequired) refuse('This session does not know which boot image was written, so the report proves nothing. Use the way back.')
+  } else if (report.fit !== fit) {
     refuse('The Echo started another boot image than the one that was written.')
   }
 }

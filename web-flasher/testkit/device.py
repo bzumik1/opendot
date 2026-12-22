@@ -257,12 +257,14 @@ class Sim:
         return (self.root / "sys/class/ubi/ubi0").is_dir()
 
     def power(self):
+        count = self.base / "generation"
+        after = self.base / "generation.new"
+        after.write_text(str(int(count.read_text()) + 1))
+        after.replace(count)
         (self.root / "proc/sys/kernel/random/boot_id").write_text(f"{uuid.uuid4()}\n")
         self.detach()
         shutil.rmtree(self.root / "run", ignore_errors=True)
         (self.root / "run").mkdir()
-        count = self.base / "generation"
-        count.write_text(str(int(count.read_text()) + 1))
 
 
 def wrapper(path, body):
@@ -687,6 +689,8 @@ def pump(sim, source, sink):
                 try:
                     data = os.read(master, 65536)
                 except OSError:
+                    break
+                if current(sim) != generation:
                     break
                 while data:
                     data = data[os.write(sink, data):]

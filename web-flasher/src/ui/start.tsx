@@ -93,7 +93,7 @@ export const Start = (props: { hosts: Hosts; onSession: (session: Session) => vo
               {t.start.chooseFolder}
             </Button>
           ) : null}
-          <details>
+          <details open={!caps.folder}>
             <summary>{t.start.useDownloads}</summary>
             <p>{t.start.downloadsText}</p>
             <FilePick label={t.start.earlierFiles} multiple onFiles={setEarlier} state={earlier.length > 0 ? `${earlier.length}` : undefined} />

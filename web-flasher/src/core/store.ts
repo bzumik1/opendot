@@ -173,10 +173,29 @@ export class FolderStore implements Store {
 
 export const flatName = (path: string): string => `opendot--${path.replaceAll('/', '--')}`
 
+const JOURNALS = ['session.json', 'backup/manifest.json']
+
+const parseName = (name: string): { path: string; number: number } | null => {
+  if (!name.startsWith('opendot--')) return null
+  const path = name.slice(9).replace(/ ?\(\d+\)(?=\.[^.]*$|$)/, '').replaceAll('--', '/')
+  const numbered = /^(session|backup\/manifest)-(\d{1,9})\.json$/.exec(path)
+  return numbered ? { path: `${numbered[1]}.json`, number: Number(numbered[2]) } : { path, number: 0 }
+}
+
+export const isSessionFile = (file: File): boolean => parseName(file.name)?.path === 'session.json'
+
+interface Kept {
+  blob: Blob
+  sha256: string
+  confirmed: boolean
+  offered: boolean
+}
+
 export class DownloadStore implements Store {
   readonly label = 'your downloads folder'
-  private readonly blobs = new Map<string, { blob: Blob; sha256: string; confirmed: boolean }>()
+  private readonly blobs = new Map<string, Kept>()
   private readonly offer: (name: string, blob: Blob) => void
+  private last = 0
 
   constructor(offer: (name: string, blob: Blob) => void) {
     this.offer = offer
@@ -200,9 +219,9 @@ export class DownloadStore implements Store {
         const blob = new Blob(parts, { type: 'application/octet-stream' })
         const sha256 = hex(hash.digest())
         if (this.blobs.get(path)?.sha256 === sha256) return
-        const journal = path === 'session.json' || path === 'backup/manifest.json'
-        this.blobs.set(path, { blob, sha256, confirmed: journal })
-        if (!journal) this.offer(flatName(path), blob)
+        const offered = !JOURNALS.includes(path)
+        this.blobs.set(path, { blob, sha256, confirmed: false, offered })
+        if (offered) this.offer(flatName(path), blob)
       },
     }
   }
@@ -211,32 +230,57 @@ export class DownloadStore implements Store {
     this.blobs.delete(path)
   }
 
-  journal(): void {
-    for (const path of ['session.json', 'backup/manifest.json']) {
+  seal(): boolean {
+    let safe = true
+    for (const path of JOURNALS) {
       const entry = this.blobs.get(path)
-      if (entry) this.offer(flatName(path), entry.blob)
+      if (!entry || entry.confirmed) continue
+      safe = false
+      entry.offered = true
+      this.last++
+      this.offer(flatName(path).replace('.json', `-${String(this.last).padStart(4, '0')}.json`), entry.blob)
     }
+    return safe
   }
 
-  unconfirmed(prefixes: string[]): string[] {
-    return [...this.blobs]
-      .filter(([path, entry]) => !entry.confirmed && prefixes.some((prefix) => path.startsWith(prefix)))
-      .map(([path]) => path)
+  offerAgain(): void {
+    for (const [path, entry] of this.blobs) {
+      if (entry.offered && !entry.confirmed && !JOURNALS.includes(path)) this.offer(flatName(path), entry.blob)
+    }
+    this.seal()
   }
 
-  async confirm(files: Iterable<File>): Promise<{ accepted: number; refused: string[] }> {
+  unconfirmed(): string[] {
+    return [...this.blobs].filter(([, entry]) => entry.offered && !entry.confirmed).map(([path]) => path)
+  }
+
+  async confirm(files: Iterable<File>, wanted: Map<string, string> = new Map()): Promise<{ accepted: number; refused: string[] }> {
+    const groups = new Map<string, { file: File; number: number }[]>()
+    for (const file of files) {
+      const name = parseName(file.name)
+      if (!name) continue
+      groups.set(name.path, [...(groups.get(name.path) ?? []), { file, number: name.number }])
+      this.last = Math.max(this.last, name.number)
+    }
     const refused: string[] = []
     let accepted = 0
-    for (const file of files) {
-      if (!file.name.startsWith('opendot--')) continue
-      const path = file.name.slice(9).replaceAll('--', '/')
+    for (const [path, group] of groups) {
+      group.sort((a, b) => b.number - a.number || b.file.lastModified - a.file.lastModified)
       const entry = this.blobs.get(path)
-      const { sha256 } = await digestSource(blobSource(file))
-      if (entry && entry.sha256 !== sha256) {
+      const target = entry?.sha256 ?? wanted.get(path)
+      let pick: { file: File; sha256: string } | null = null
+      for (const { file } of group) {
+        const { sha256 } = await digestSource(blobSource(file))
+        if (target === undefined || sha256 === target) {
+          pick = { file, sha256 }
+          break
+        }
+      }
+      if (!pick) {
         refused.push(path)
         continue
       }
-      this.blobs.set(path, { blob: file, sha256, confirmed: true })
+      this.blobs.set(path, { blob: pick.file, sha256: pick.sha256, confirmed: true, offered: true })
       accepted++
     }
     return { accepted, refused }

@@ -41,6 +41,7 @@ export interface ReportEntry {
 
 export interface Journal {
   version: 1
+  revision: number
   nonce: string
   position: number
   started: boolean
@@ -64,6 +65,7 @@ export interface Journal {
 
 export const newJournal = (): Journal => ({
   version: 1,
+  revision: 0,
   nonce: nonce(),
   position: 0,
   started: false,
@@ -89,7 +91,11 @@ const table = (value: unknown): boolean => typeof value === 'object' && value !=
 
 const digest = (value: unknown): boolean => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 
+const reported = (journal: Journal): boolean =>
+  plan.forward.slice(0, journal.position).every((step) => step.kind !== 'report' || journal.reports.some((entry) => entry.step === step.id))
+
 const sound = (journal: Journal): boolean =>
+  Number.isSafeInteger(journal.revision) && journal.revision >= 0 &&
   typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' &&
   ['forward', 'rollback'].includes(journal.mode) && [null, 'write', 'leave', 'check', 'done'].includes(journal.rollback) &&
   ['no', 'started', 'done'].includes(journal.provision) && [null, 'done', 'declined'].includes(journal.copy) &&
@@ -98,7 +104,8 @@ const sound = (journal: Journal): boolean =>
   table(journal.files) && Object.values(journal.files).every((file) => table(file) && typeof file.path === 'string' && digest(file.sha256)) &&
   table(journal.volumes) && table(journal.records) &&
   [journal.seq, journal.idmePeb, journal.resume].every((value) => value === null || Number.isSafeInteger(value)) &&
-  [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value))
+  [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value)) &&
+  reported(journal) && (!journal.attached || (digest(journal.volumes.idme_nand) && journal.idmePeb !== null))
 
 export const readJournal = async (store: Store): Promise<Journal | null> => {
   if (!(await store.open('session.json'))) return null

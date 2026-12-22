@@ -6,7 +6,7 @@ import { newJournal, writeJournal } from '../../src/core/journal'
 import {
   apiKeyFile, checkEnrolment, checkHexKey, checkName, checkSshKey, macHash, noiseKey, normalMac, pkcs8, publicHex, readApiKey, sshPrivate, sshPublic,
 } from '../../src/core/keys'
-import { stepIndex } from '../../src/core/plan'
+import { plan, stepIndex } from '../../src/core/plan'
 import { MemoryStore, load } from '../../src/core/store'
 import type { Host } from '../../src/core/backend'
 
@@ -95,6 +95,9 @@ const atKeys = async (): Promise<{ store: MemoryStore; engine: Engine }> => {
   const journal = newJournal()
   journal.position = stepIndex('keys')
   journal.started = true
+  for (const { id, kind } of plan.forward.slice(0, journal.position)) {
+    if (kind === 'report') journal.reports.push({ step: id, boot: id, slot: 'a', seq: 7, fit: null, mac: '' })
+  }
   await writeJournal(store, journal)
   return { store, engine: await Engine.open(hostOf(store)) }
 }

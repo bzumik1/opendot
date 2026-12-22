@@ -39,6 +39,10 @@ test.each([
   ['an unknown mode', JSON.stringify({ ...newJournal(), mode: 'skip' })],
   ['a file without a hash', JSON.stringify({ ...newJournal(), files: { x: { path: 'x', bytes: 1 } } })],
   ['reports of another shape', JSON.stringify({ ...newJournal(), reports: {} })],
+  ['no usable revision', JSON.stringify({ ...newJournal(), revision: -1 })],
+  ['a position after a report that never came', JSON.stringify({ ...newJournal(), position: 5 })],
+  ['an opened flash without an identity', JSON.stringify({ ...newJournal(), attached: true, idmePeb: 4 })],
+  ['an opened flash without the place of the identity', JSON.stringify({ ...newJournal(), attached: true, volumes: { idme_nand: '0'.repeat(64) } })],
   ['a provision state of another type', JSON.stringify({ ...newJournal(), provision: true })],
 ])('a damaged journal is refused: %s', async (_, content) => {
   await expect(readJournal(memory({ 'session.json': content }))).rejects.toMatchObject({ code: 'E_SESSION' })

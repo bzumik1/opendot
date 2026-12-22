@@ -7,32 +7,59 @@ const file = (name: string, data: Uint8Array): File => new File([data as BlobPar
 
 describe('download store', () => {
   const make = () => {
-    const offered: string[] = []
-    return { store: new DownloadStore((name) => offered.push(name)), offered }
+    const offered: [string, Blob][] = []
+    return { store: new DownloadStore((name, blob) => offered.push([name, blob])), offered, names: () => offered.map(([name]) => name) }
   }
 
-  test('offers each file once and the journal only on request', async () => {
-    const { store, offered } = make()
+  test('offers each file once and the journal only when it is sealed', async () => {
+    const { store, names } = make()
     await save(store, 'backup/a.bin', bytes(1, 2, 3))
     await save(store, 'backup/a.bin', bytes(1, 2, 3))
     await save(store, 'session.json', bytes(9))
-    expect(offered).toEqual([flatName('backup/a.bin')])
+    expect(names()).toEqual([flatName('backup/a.bin')])
     expect(flatName('backup/a.bin')).toBe('opendot--backup--a.bin')
-    store.journal()
-    expect(offered).toContain('opendot--session.json')
+    expect(store.unconfirmed()).toEqual(['backup/a.bin'])
+    expect(store.seal()).toBe(false)
+    expect(names()).toContain('opendot--session-0001.json')
+    expect(store.unconfirmed()).toContain('session.json')
     expect([...(await load(store, 'backup/a.bin'))]).toEqual([1, 2, 3])
+  })
+
+  test('the seal holds only for the journal that was chosen again', async () => {
+    const { store, offered, names } = make()
+    await save(store, 'session.json', bytes(1))
+    expect(store.seal()).toBe(false)
+    expect(store.seal()).toBe(false)
+    expect(names()).toEqual(['opendot--session-0001.json', 'opendot--session-0002.json'])
+    expect(await store.confirm([new File([(offered[1] as [string, Blob])[1]], 'opendot--session-0002.json')])).toEqual({ accepted: 1, refused: [] })
+    expect(store.seal()).toBe(true)
+    await save(store, 'session.json', bytes(2))
+    expect(store.seal()).toBe(false)
+    expect(names().at(-1)).toBe('opendot--session-0003.json')
+    expect(await store.confirm([file('opendot--session-0002.json', bytes(1))])).toEqual({ accepted: 0, refused: ['session.json'] })
+    expect(store.seal()).toBe(false)
   })
 
   test('files stay unconfirmed until they are chosen again and match', async () => {
     const { store } = make()
     await save(store, 'backup/a.bin', bytes(1, 2, 3))
     await save(store, 'backup/b.bin', bytes(4))
-    await save(store, 'keys/x', bytes(5))
-    expect(store.unconfirmed(['backup/']).sort()).toEqual(['backup/a.bin', 'backup/b.bin'])
-    expect(store.unconfirmed(['keys/'])).toEqual(['keys/x'])
+    expect(store.unconfirmed().sort()).toEqual(['backup/a.bin', 'backup/b.bin'])
     const result = await store.confirm([file('opendot--backup--a.bin', bytes(1, 2, 3)), file('unrelated.txt', bytes(1))])
     expect(result).toEqual({ accepted: 1, refused: [] })
-    expect(store.unconfirmed(['backup/'])).toEqual(['backup/b.bin'])
+    expect(store.unconfirmed()).toEqual(['backup/b.bin'])
+  })
+
+  test('files that never arrived are offered again, confirmed ones are not', async () => {
+    const { store, offered, names } = make()
+    await save(store, 'backup/a.bin', bytes(1))
+    await save(store, 'backup/b.bin', bytes(2))
+    await save(store, 'session.json', bytes(3))
+    store.seal()
+    await store.confirm([file('opendot--backup--a.bin', bytes(1))])
+    offered.length = 0
+    store.offerAgain()
+    expect(names()).toEqual(['opendot--backup--b.bin', 'opendot--session-0002.json'])
   })
 
   test('a changed file is refused and stays unconfirmed', async () => {
@@ -40,15 +67,35 @@ describe('download store', () => {
     await save(store, 'backup/a.bin', bytes(1, 2, 3))
     const result = await store.confirm([file('opendot--backup--a.bin', bytes(1, 2, 4))])
     expect(result).toEqual({ accepted: 0, refused: ['backup/a.bin'] })
-    expect(store.unconfirmed(['backup/'])).toEqual(['backup/a.bin'])
+    expect(store.unconfirmed()).toEqual(['backup/a.bin'])
     expect([...(await load(store, 'backup/a.bin'))]).toEqual([1, 2, 3])
   })
 
-  test('a file chosen from an earlier session is accepted as its own copy', async () => {
+  test('the copy that a browser renamed is found by its content', async () => {
     const { store } = make()
-    const result = await store.confirm([file('opendot--session.json', bytes(7, 7))])
-    expect(result.accepted).toBe(1)
-    expect([...(await load(store, 'session.json'))]).toEqual([7, 7])
+    await save(store, 'backup/mtd7/0001', bytes(5, 5))
+    const result = await store.confirm([file('opendot--backup--mtd7--0001', bytes(4, 4)), file('opendot--backup--mtd7--0001 (1)', bytes(5, 5))])
+    expect(result).toEqual({ accepted: 1, refused: [] })
+    expect(store.unconfirmed()).toEqual([])
+  })
+
+  test('from an earlier session the session file with the highest number is taken', async () => {
+    const { store, names } = make()
+    const result = await store.confirm([
+      file('opendot--session-0002.json', bytes(2)), file('opendot--session-0010.json', bytes(10)), file('opendot--session-0009(1).json', bytes(9)),
+    ])
+    expect(result).toEqual({ accepted: 1, refused: [] })
+    expect([...(await load(store, 'session.json'))]).toEqual([10])
+    await save(store, 'session.json', bytes(11))
+    store.seal()
+    expect(names()).toEqual(['opendot--session-0011.json'])
+  })
+
+  test('a file that the journal does not know is refused', async () => {
+    const { store } = make()
+    const wanted = new Map([['old/boot_a', 'ab'.repeat(32)]])
+    expect(await store.confirm([file('opendot--old--boot_a', bytes(1))], wanted)).toEqual({ accepted: 0, refused: ['old/boot_a'] })
+    expect(await store.open('old/boot_a')).toBeNull()
   })
 })
 
@@ -180,6 +227,26 @@ describe('download offer', () => {
     expect(revoked).toEqual([])
     vi.advanceTimersByTime(61000)
     expect(revoked).toEqual(['blob:x'])
+    vi.useRealTimers()
+  })
+
+  test('spaces out many files, because a browser drops a burst of downloads', () => {
+    vi.useFakeTimers()
+    const start = Date.now()
+    const clicks: { name: string; at: number }[] = []
+    const document = {
+      createElement: () => {
+        const link = { href: '', download: '', rel: '', click: () => clicks.push({ name: link.download, at: Date.now() - start }), remove: () => {} }
+        return link
+      },
+      body: { append: () => {} },
+    } as unknown as Document
+    const offer = offerDownload(document, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} })
+    for (let index = 0; index < 30; index++) offer(`opendot--${index}`, new Blob([]))
+    expect(clicks).toHaveLength(1)
+    vi.advanceTimersByTime(30000)
+    expect(clicks.map(({ name }) => name)).toEqual(Array.from({ length: 30 }, (_, index) => `opendot--${index}`))
+    for (const { at } of clicks) expect(clicks.filter((other) => other.at >= at && other.at < at + 1000).length).toBeLessThan(10)
     vi.useRealTimers()
   })
 })

@@ -19,6 +19,7 @@ export interface Session {
   chooseSecond: (() => Promise<void>) | null
   confirmFiles: ((files: Iterable<File>) => Promise<{ accepted: number; refused: string[] }>) | null
   saveJournal: (() => void) | null
+  offerAgain: (() => void) | null
   lost: ((listener: (text: string) => void) => void) | null
   close(): Promise<void>
 }

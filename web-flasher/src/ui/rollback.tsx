@@ -77,6 +77,7 @@ export const RollbackStart = (props: { leave: () => void }): JSX.Element => {
 
 export const Rollback = (): JSX.Element => {
   const { snap, run, busy } = useApp()
+  const [phrase, setPhrase] = useState('')
   const step = snap.rollback
   const wayBack = snap.verified.filter((line) => line.startsWith('Way back:'))
   if (step === 'done') {
@@ -91,13 +92,23 @@ export const Rollback = (): JSX.Element => {
   }
   if (step === 'check') {
     return (
-      <CheckpointPanel
-        title={t.rollback.checkTitle}
-        cold
-        slot="a"
-        trial={0}
-        submit={async (input) => void (await run({ type: 'rollback', at: snap.at, input }))}
-      />
+      <>
+        <CheckpointPanel
+          title={t.rollback.checkTitle}
+          cold
+          slot="a"
+          trial={0}
+          submit={async (input) => void (await run({ type: 'rollback', at: snap.at, input }))}
+        />
+        <details class="panel">
+          <summary>{t.rollback.again}</summary>
+          <p>{t.rollback.againHelp}</p>
+          <Field label={t.rollback.phraseLabel} value={phrase} onInput={setPhrase} />
+          <Button disabled={busy || phrase !== 'GO BACK'} onClick={() => void run({ type: 'rollback', at: snap.at, input: { phrase } })}>
+            {t.rollback.againGo}
+          </Button>
+        </details>
+      </>
     )
   }
   return (

@@ -57,5 +57,7 @@ describe('start report', () => {
     expect(() => judgeReport(parseReport(line({ fit: 'cd'.repeat(32) }), NONCE), expectFor(), known)).toThrow('another boot image')
     expect(() => judgeReport(parseReport(line({ fit: 'none' }), NONCE), expectFor({ fitRequired: true }), known)).toThrow('no fit-sha256')
     expect(() => judgeReport(parseReport(line({ fit: 'none' }), NONCE), expectFor(), known)).not.toThrow()
+    expect(() => judgeReport(good, expectFor({ fit: 'b' as never }), known)).not.toThrow()
+    expect(() => judgeReport(good, expectFor({ fit: 'b' as never, fitRequired: true }), known)).toThrow('proves nothing')
   })
 })

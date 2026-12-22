@@ -20,6 +20,7 @@ export interface Snapshot {
   mode: 'forward' | 'rollback'
   position: number
   rollback: 'write' | 'leave' | 'check' | 'done' | null
+  started: boolean
   canRollback: boolean
   canGoBack: boolean
   link: 'none' | 'fastboot' | 'serial'
@@ -81,4 +82,5 @@ export interface Host {
   openSerial(): Promise<Port>
   openUsb(): Promise<UsbPipe>
   unconfirmed(): string[]
+  seal?(): boolean
 }

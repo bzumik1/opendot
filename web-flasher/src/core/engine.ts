@@ -1,7 +1,7 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { clean, hex, random, sha, text, utf8, type Bytes } from './bytes'
 import type { Action, Backend, Busy, Host, Snapshot, StepInput } from './backend'
-import { eccOffsets, runBackup, ubiSource, verifyBackup } from './backup'
+import { eccOffsets, readManifest, runBackup, ubiSource, verifyBackup } from './backup'
 import { Fastboot } from './fastboot'
 import { fdtSize } from './fdt'
 import { newJournal, readJournal, writeJournal, type FileEntry, type Journal, type KeyMode, type Manifest } from './journal'
@@ -52,6 +52,7 @@ export class Engine implements Backend {
   private log: string[] = []
   private kitChecked = false
   private openBoot: string | null = null
+  private unit: string | null = null
   private present = { flasher: false, versions: [] as string[], approved: false, uboot: false, keyFiles: [] as string[], helper: [] as string[] }
   private current: Snapshot
 
@@ -106,6 +107,7 @@ export class Engine implements Backend {
       mode: journal.mode,
       position: journal.position,
       rollback: journal.rollback,
+      started: journal.started,
       canRollback: journal.attached && journal.mode === 'forward',
       canGoBack: journal.mode === 'forward' && !journal.attached && journal.position > packageStep,
       link: this.link.kind,
@@ -142,7 +144,23 @@ export class Engine implements Backend {
   }
 
   private async persist(): Promise<void> {
+    this.journal.revision++
     await writeJournal(this.host.store, this.journal)
+    const { second } = this.host
+    if (second && this.journal.copy === 'done') await this.twice(() => writeJournal(second, this.journal))
+  }
+
+  private async twice(work: () => Promise<void>): Promise<void> {
+    try {
+      await work()
+    } catch {
+      this.note('The second folder could not be updated. Its backup stays as it was')
+    }
+  }
+
+  private sealed(): void {
+    if (this.host.seal?.() ?? true) return
+    throw new Stop('E_CONFIRM', 'The browser saves the session file now. Choose it again below, then repeat this step. Without it nobody can go back if this page is lost.')
   }
 
   private async refresh(): Promise<void> {
@@ -282,23 +300,46 @@ export class Engine implements Backend {
     try {
       const hello = await device.start()
       this.note(`The flasher answers, ${Math.floor(hello.memory / 1024)} MB of memory are free`)
+      this.link = { kind, device }
       if (hello.rolling !== null && this.journal.mode === 'forward') {
-        if (!this.journal.attached) throw new Stop('E_DEVICE', 'A rollback of another session is running on this Echo.')
+        const now = await this.settle(device)
+        if (!this.journal.attached || !now.attached) throw new Stop('E_DEVICE', 'A rollback of another session is running on this Echo.')
+        await this.sameUnit(now)
         this.journal.mode = 'rollback'
         this.journal.rollback = 'write'
+        this.journal.started = true
         await this.persist()
       }
     } catch (error) {
+      this.link = { kind: 'none' }
       await device.close().catch(() => {})
       throw error
     }
-    this.link = { kind, device }
+  }
+
+  private async sameUnit(hello: Hello): Promise<void> {
+    if (this.unit === hello.boot) return
+    if (!(await this.holds('idme_nand', this.journal.volumes.idme_nand ?? ''))) {
+      throw new Stop('E_DEVICE', 'This is not the Echo of this session. This tool wrote nothing to it.')
+    }
+    this.unit = hello.boot
+  }
+
+  private async sameFlash(od: Od1, manifest: Manifest): Promise<void> {
+    const peb = this.journal.idmePeb as number
+    const read = await od.nand(plan.device.ubiMtd, peb * plan.limits.peb, plan.limits.peb)
+    const now = await od.get('chunk', read.size, read.sha256)
+    await od.remove('chunk')
+    if (compareIdme(await ubiSource(this.host.store, manifest).read(peb * RAW_PEB, RAW_PEB), now) === 'different') {
+      throw new Stop('E_DEVICE', 'This is not the Echo of this session. This tool wrote nothing to it.')
+    }
   }
 
   private async unlink(): Promise<void> {
     const { link } = this
     this.link = { kind: 'none' }
     this.openBoot = null
+    this.unit = null
     if (link.kind !== 'none') await link.device.close().catch(() => {})
   }
 
@@ -457,8 +498,10 @@ export class Engine implements Backend {
     const od = this.serial()
     if (this.journal.attached) throw new Stop('E_STATE', 'The flash was already opened, so the backup stays as it is.')
     const hello = await od.hello()
-    if (hello.job !== 'none' || hello.attached) throw new Stop('E_DEVICE', 'The flash is already open. Restart the flasher and connect again.')
+    if (hello.job !== 'none' || hello.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
     this.kitChecked = false
+    const earlier = this.journal.idmePeb === null ? null : await readManifest(this.host.store)
+    if (earlier) await this.sameFlash(od, earlier)
     await runBackup(
       od, this.host.store, hello.boot,
       (done, total) => this.working('Reading the whole flash', done, total),
@@ -611,6 +654,8 @@ export class Engine implements Backend {
       newB: this.file('new/system_b').sha256.slice(0, 16),
     }
     for (const name of ['first', 'b-only', 'both']) await this.makeRecord(name, builds)
+    const { second } = this.host
+    if (second && journal.copy === 'done') await this.twice(() => copyFile(store, second, 'package/uboot'))
     await this.advance('Release checked')
   }
 
@@ -700,7 +745,9 @@ export class Engine implements Backend {
   }
 
   private async checkKit(): Promise<Manifest> {
-    this.confirmed(['backup/', 'old/', 'records/'])
+    const { presave, provision } = this.journal
+    const settings = presave !== null && provision !== 'no'
+    this.confirmed(['backup/', 'old/', 'records/', ...(settings ? ['presave/'] : [])])
     const { store } = this.host
     const manifest = await verifyBackup(store, (done, total) => this.working('Checking the backup on the disk', done, total))
     for (const path of [...plan.writable.map((name) => `old/${name}`), 'records/back-a', 'records/back-b']) {
@@ -710,13 +757,20 @@ export class Engine implements Backend {
         throw new Stop('E_BACKUP', `${path} is missing or damaged. Nothing is written without a whole way back.`)
       }
     }
+    if (settings) {
+      const source = await store.open('presave/opendot.tar')
+      if (!source || (await digestSource(source)).sha256 !== presave.sha256) {
+        throw new Stop('E_BACKUP', 'The saved settings of the Echo are missing or damaged. Nothing is written without a whole way back.')
+      }
+    }
     this.kitChecked = true
     return manifest
   }
 
-  private async attach(od: Od1, boot: string): Promise<void> {
+  private async attach(od: Od1, hello: Hello): Promise<void> {
     const { journal } = this
-    const { store } = this.host
+    const { boot } = hello
+    if (journal.attached) this.sealed()
     const manifest = await this.checkKit()
     if (!journal.attached) {
       const { ubiMtd } = plan.device
@@ -728,21 +782,18 @@ export class Engine implements Backend {
         throw new Stop('E_AGAIN', 'The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.')
       }
     }
-    const peb = journal.idmePeb as number
-    const read = await od.nand(plan.device.ubiMtd, peb * plan.limits.peb, plan.limits.peb)
-    const now = await od.get('chunk', read.size, read.sha256)
-    await od.remove('chunk')
-    if (compareIdme(await ubiSource(store, manifest).read(peb * RAW_PEB, RAW_PEB), now) === 'different') {
-      throw new Stop('E_DEVICE', 'This is not the Echo of this session. Nothing was written.')
-    }
+    await this.sameFlash(od, manifest)
     if (!journal.attached) {
       journal.attached = true
       await this.persist()
     }
+    this.sealed()
     await this.must(['attach'], 'Opening the flash', [])
-    if (!(await this.holds('idme_nand', journal.volumes.idme_nand as string))) {
-      await this.must(['detach'], 'Closing the flash', [])
-      throw new Stop('E_DEVICE', 'This is not the Echo of this session. The flash was closed again.')
+    try {
+      await this.sameUnit(hello)
+    } catch (error) {
+      if (!(error instanceof LinkLost)) await this.must(['detach'], 'Closing the flash', [])
+      throw error
     }
   }
 
@@ -751,9 +802,10 @@ export class Engine implements Backend {
     const od = this.serial()
     const hello = await this.settle(od)
     if (hello.rolling !== null) throw new Stop('E_STATE', 'A rollback is in progress on the Echo.')
-    if (!hello.attached) await this.attach(od, hello.boot)
-    else if (!journal.attached) throw new Stop('E_DEVICE', 'The flash is already open. Restart the flasher and connect again.')
-    else if (!this.kitChecked) await this.checkKit()
+    if (!hello.attached) await this.attach(od, hello)
+    else if (!journal.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
+    else await this.sameUnit(hello)
+    if (!this.kitChecked) await this.checkKit()
     const expected = expectedAt(journal.position)
     const status = await this.must(['status'], 'Checking the flash', ['MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard'], false)
     const torn = journal.started && step.kind === 'write' ? step.volume : undefined
@@ -801,8 +853,9 @@ export class Engine implements Backend {
     await save(store, 'helper/reboot_arg', tool)
     const known = journal.presave ?? (await store.open('presave/opendot.tar'))
     const read = await od.presave()
+    if (read.mac === null) this.note('The flash names no Wi-Fi address, so only the identity data proved which Echo this is')
     if (read.mac !== null && macHash(journal.nonce, normalMac(read.mac)) !== journal.reports[0]?.mac) {
-      throw new Stop('E_DEVICE', 'The Wi-Fi address on the flash is not the one of the report. Nothing was written.')
+      throw new Stop('E_DEVICE', 'The Wi-Fi address on the flash is not the one of the report. No volume was changed.')
     }
     if (read.ota && journal.keys?.mode === 'no-updates') {
       throw new Stop('E_KEYS', 'This Echo already takes updates over Wi-Fi. Go the way with update keys, or its keys would not fit any more.')
@@ -815,7 +868,8 @@ export class Engine implements Backend {
     }
     await od.remove('presave.tar')
     const { sha256, bytes } = await this.keep('presave/opendot.tar', 'presave/opendot.tar', 0)
-    if (this.host.second) await copyFile(store, this.host.second, 'presave/opendot.tar')
+    const { second } = this.host
+    if (second) await copyFile(store, second, 'presave/opendot.tar')
     journal.presave = { bytes, sha256, boot: this.openBoot as string, ota: read.ota }
     await this.refresh()
     await this.advance('Present settings saved')
@@ -840,9 +894,12 @@ export class Engine implements Backend {
         throw new Stop('E_KEYS', `${file.name} was changed since the key step.`)
       }
     }
-    journal.provision = 'started'
-    journal.started = true
-    await this.persist()
+    if (journal.provision !== 'started' || !journal.started) {
+      journal.provision = 'started'
+      journal.started = true
+      await this.persist()
+    }
+    this.sealed()
     const tar = `saved-${hex(random(4))}.tar`
     await this.must(['provision', od.path('stage'), od.path(tar)], 'Writing the keys', [
       ...stage.map((file) => `VERIFIED userdata/opendot/${file.name}`),
@@ -859,6 +916,7 @@ export class Engine implements Backend {
     const entry = this.file(path)
     const source = await this.host.store.open(entry.path)
     if (!source) throw new Stop('E_FILE', `${path} is missing in the session folder.`)
+    if (/uboot/.test(path) && !plan.knownUboot.includes(entry.sha256)) await checkContainer(this.host.store, entry.path, entry.sha256)
     if ((await od.put('image', source, (done) => this.working(label, done, source.size))) !== entry.sha256) {
       await od.remove('image')
       throw new Stop('E_FILE', `${path} was changed on the disk. Nothing was written from it.`)
@@ -892,6 +950,7 @@ export class Engine implements Backend {
   private async shutdown(): Promise<void> {
     const od = this.serial()
     const hello = await this.settle(od)
+    if (hello.attached) await this.sameUnit(hello)
     if (hello.attached) await this.must(['detach'], 'Closing the flash', ['ubi0 is detached, now: reboot -f, then cut the power for 10 s'])
     await od.reboot()
     await this.unlink()
@@ -923,6 +982,7 @@ export class Engine implements Backend {
     if (journal.rollback === 'write') {
       await this.rollbackWrites()
       journal.rollback = 'leave'
+      journal.started = false
       await this.persist()
     }
     if (journal.rollback === 'leave') {
@@ -933,6 +993,11 @@ export class Engine implements Backend {
       return
     }
     if (journal.rollback === 'check') {
+      if (input.phrase === 'GO BACK') {
+        journal.rollback = 'write'
+        await this.persist()
+        return
+      }
       const { boot, slot, seq, fit, mac } = await this.judge(
         { cold: true, expect: { slot: 'a', trial: 0, seq: 0, reasons: ['normal'], fit: 'old_a', fitRequired: false } },
         input,
@@ -947,10 +1012,19 @@ export class Engine implements Backend {
     const { journal } = this
     const od = this.serial()
     const hello = await this.settle(od)
-    if (!hello.attached) await this.attach(od, hello.boot)
-    else if (!this.kitChecked) await this.checkKit()
+    if (!hello.attached) await this.attach(od, hello)
+    else await this.sameUnit(hello)
+    if (!this.kitChecked) await this.checkKit()
+    if (!journal.started) {
+      journal.started = true
+      await this.persist()
+    }
     let next = hello.rolling
-    if (next === null) next = await this.beginRollback(od)
+    if (next === null) {
+      next = await this.beginRollback(od)
+      journal.verified = journal.verified.filter((line) => !line.startsWith('Way back: '))
+      await this.persist()
+    }
     while (next !== null) {
       const step: string = next
       if (step === 'userdata' && journal.provision === 'no') {

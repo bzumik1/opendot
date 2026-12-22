@@ -64,7 +64,19 @@ export const Copy = (): JSX.Element => {
 export const Unconfirmed = (): JSX.Element | null => {
   const { snap, session, busy } = useApp()
   const [result, setResult] = useState<{ accepted: number; refused: string[] } | null>(null)
-  if (snap.unconfirmed.length === 0 || !session.confirmFiles) return null
+  if (!session.confirmFiles) return null
+  if (snap.unconfirmed.length === 0) {
+    if (!session.saveJournal || !(snap.canRollback || snap.mode === 'rollback')) return null
+    return (
+      <section class="panel" aria-labelledby="journal-title">
+        <h3 id="journal-title">{t.backup.journalTitle}</h3>
+        <p>{t.backup.journalText}</p>
+        <Button disabled={busy} onClick={session.saveJournal}>
+          {t.backup.journalSave}
+        </Button>
+      </section>
+    )
+  }
   const confirm = session.confirmFiles
   return (
     <section class="panel" aria-labelledby="unconfirmed-title">
@@ -82,6 +94,14 @@ export const Unconfirmed = (): JSX.Element | null => {
         disabled={busy}
         onFiles={(files) => void confirm(files).then(setResult)}
       />
+      {session.offerAgain ? (
+        <>
+          <p class="help">{t.backup.offerAgainText}</p>
+          <Button disabled={busy} onClick={session.offerAgain}>
+            {t.backup.offerAgain}
+          </Button>
+        </>
+      ) : null}
       {result ? (
         <div role="status">
           <p>{t.backup.unconfirmedResult(result.accepted, result.refused.length)}</p>
