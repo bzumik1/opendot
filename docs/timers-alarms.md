@@ -12,7 +12,7 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
 | Option | Meaning |
 |---|---|
 | `--timers memory` | keeps timers in memory; they are gone after a restart |
-| `--timers FILE` | also saves them in this file ([State file](#state-file)); an unusable path is logged and the timers work in memory |
+| `--timers FILE` | also saves them in this file ([State file](#state-file)); an unusable path is logged and the timers work in memory. A value without a file name, such as `/`, is an error and the agent does not start |
 | `--playback-disabled` | takes no value and wins over `--announce-source`: no player is built, so there is no sound of any kind, and timers still count, light the ring and can be dismissed |
 
 `--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass these options yet, and `serve-ul9` has no timers.
@@ -57,7 +57,7 @@ At most 32 timers count and 32 ring. The last 64 ended identifiers are remembere
 
 There is no sound when Assist starts to listen, because the input is open then and an output never plays into an open input. So the acknowledge sound belongs to dismissals only.
 
-The melody repeats 3.5 s after its end and gets louder with each pass: −24, −20, −16, −12, −9 and then −6 dBFS. The cues peak at −18 dBFS.
+The melody repeats 3.5 s after its end and gets louder with each pass: −24, −20, −16, −12, −9 and then −6 dBFS. The cues peak at −18 dBFS. While a timer rings there are no started or cancelled cues.
 
 Limits that hold for every sample, before the volume and any later ceiling:
 
@@ -153,7 +153,7 @@ HA_PULL=never sh tools/ha-core-check.sh STATIC_X86_64_AGENT timers-unattended
 
 The unit and property tests cover overlapping timers, pause, resume and cancel, random event sequences, late looks, the double end by device and Home Assistant, the time limit, all sounds sample by sample, every light frame, all ways of dismissal, the mute, the state file with truncated and altered input, and restarts with and without a clock.
 
-`tools/ha-core-timers-check.py` runs a stock Home Assistant Core 2026.12.2 and the static agent in one container with `--network none`. Assist sentences start, pause and cancel timers, the services of the timer list add and take time, resume, finish and remove them, and the simulated output is compared by length and peak. It also cuts the connection, restarts the agent and lets a timer ring unattended for five minutes.
+`tools/ha-core-timers-check.py` runs a stock Home Assistant Core 2026.12.2 and the static agent in one container with `--network none`. Assist sentences start, pause and cancel timers, the services of the timer list add and take time, resume, finish and remove them, and the simulated output is recorded: the two cues are compared by length and peak, the melody by the number of its sounds, rising peaks and the ceiling. The check also cuts the connection, restarts the agent and lets a timer ring unattended for five minutes.
 
 Results of 22 December 2026 on an x86-64 machine, everything simulated, no Echo and no audible sound:
 
@@ -179,15 +179,15 @@ This branch, `t3-hp/timers-alarms-chimes`, is one commit series on `t3-hp/satell
 | `agent/src/panel.rs`, `panel/owner.rs`, `ring_monitor.rs`, `satellite.rs`, `satellite/lights.rs`, `peripherals/src/scene.rs`, `peripherals/src/main.rs` | the two scenes |
 | `tools/ha-core-check.sh`, `.github/workflows/voice-input.yml` | the two modes |
 
-Test merges of 22 December 2026 (`git merge-tree`, without this document):
+Test merges of 22 December 2026 (`git merge-tree`):
 
 | Branch | Conflicts | Resolution |
 |---|---|---|
 | `integrated-v1-candidate` (`b2b5833`) | `agent/src/main.rs`, 4 hunks | keep `mod chime`, `keep_timers` and the new checks, and take the candidate's `media-output` conditions. Pass `speaker_ceiling` to `announcer` **inside** `if !playback_disabled` |
 | `media-player-sink` (`c077496`) | `agent/src/announce.rs`, 5 hunks; `main.rs`; `tools/ha-core-check.sh` | keep `Desk` and add `on_stop` beside it. `stop` calls the observer first, before the state lock, then ends the deck. `chime` must be ported to the deck: a chime is neither a media track nor an announcement. `media_sources` goes inside `if !playback_disabled`. Keep both modes |
-| `sensors-ha-entities` (`dbe8ac8`) | `main.rs`, one test table | keep the rows of both |
+| `sensors-ha-entities` (`dbe8ac8`) | `main.rs`, one test table; `docs/home-assistant.md` | keep the rows and the paragraphs of both |
 | `speaker-output` (`653141b`) | `main.rs`, `voice-input.yml` | as the candidate; keep both steps |
-| `writable-data-partition` (`067f4ff`) | `README.md`, `tools/build-image.sh`, `tools/test-agent-image-https.sh` | not touched here; the conflicts come from the base |
+| `writable-data-partition` (`067f4ff`) | `README.md`, `tools/build-image.sh`, `tools/test-agent-image-https.sh` | the conflicts come from the base; the sentence about `--timers` in `README.md` merges by itself |
 | `accelerometer` (`17e0df2`) | none | |
 
 What remains to be connected, each with its own review:
