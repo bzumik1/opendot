@@ -1,5 +1,5 @@
 use crate::diagnostics::{self, Diagnostics};
-#[cfg(feature = "simulated-output")]
+#[cfg(feature = "media-output")]
 use crate::output::{self, Output};
 #[cfg(feature = "announce-https")]
 use crate::session_time::{self, Clock};
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "simulated-output")]
+#[cfg(feature = "media-output")]
 pub const OUTPUT_NEEDS_KEY: &str = "refusing --output without --encryption-key-file";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:6053";
 pub const DEFAULT_INTERFACE: &str = "wlan0";
@@ -146,9 +146,9 @@ pub struct Config {
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     pub output: Option<Arc<Output>>,
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     pub player: Option<Arc<dyn output::Playback>>,
     pub diagnostics: Option<Arc<Diagnostics>>,
 }
@@ -171,9 +171,9 @@ impl Config {
             encryption: None,
             voice: None,
             sensors: None,
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "media-output")]
             output: None,
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "media-output")]
             player: None,
             diagnostics: None,
         }
@@ -208,7 +208,7 @@ impl Server {
         if config.voice.is_some() && config.encryption.is_none() {
             return Err("refusing --voice without --encryption-key-file".into());
         }
-        #[cfg(feature = "simulated-output")]
+        #[cfg(feature = "media-output")]
         if config.output.is_some() && config.encryption.is_none() {
             return Err(OUTPUT_NEEDS_KEY.into());
         }
@@ -339,7 +339,7 @@ impl Outbox {
 
 struct Connection<'a> {
     voice: Option<voice::Link<'a>>,
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     output: Option<output::Link<'a>>,
     diagnostics: Option<diagnostics::Link<'a>>,
     stream: TcpStream,
@@ -362,7 +362,7 @@ impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
             voice: None,
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "media-output")]
             output: None,
             diagnostics: None,
             stream,
@@ -405,7 +405,7 @@ impl<'a> Connection<'a> {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
         }
-        #[cfg(feature = "simulated-output")]
+        #[cfg(feature = "media-output")]
         if let Some(output) = self.config.output.as_deref() {
             self.output = Some(output.attach()?);
         }
@@ -526,7 +526,7 @@ impl<'a> Connection<'a> {
 
     fn wakes(&self) -> impl Iterator<Item = &UnixStream> {
         let voice = self.voice.iter().map(|link| &link.wake);
-        #[cfg(feature = "simulated-output")]
+        #[cfg(feature = "media-output")]
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
@@ -583,12 +583,12 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    #[cfg(not(feature = "simulated-output"))]
+    #[cfg(not(feature = "media-output"))]
     fn report_problem(&mut self) -> io::Result<bool> {
         Ok(false)
     }
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     fn report_problem(&mut self) -> io::Result<bool> {
         if self.config.player.is_none() {
             return Ok(false);
@@ -607,12 +607,12 @@ impl<'a> Connection<'a> {
         Ok(false)
     }
 
-    #[cfg(not(feature = "simulated-output"))]
+    #[cfg(not(feature = "media-output"))]
     fn report_output(&mut self) -> io::Result<bool> {
         Ok(false)
     }
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     fn report_output(&mut self) -> io::Result<bool> {
         let Some((reports, report)) = self.output.as_ref().and_then(output::Link::pending) else {
             return Ok(false);
@@ -731,7 +731,7 @@ impl<'a> Connection<'a> {
                         self.send(LIST_ENTITIES_SENSOR_RESPONSE, &entity)?;
                     }
                 }
-                #[cfg(feature = "simulated-output")]
+                #[cfg(feature = "media-output")]
                 if self.output.is_some() {
                     let plays = self.config.player.is_some();
                     let entity = output::entity(fnv1_hash(output::OBJECT_ID), plays);
@@ -765,7 +765,7 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.sensors {
                     link.subscribe();
                 }
-                #[cfg(feature = "simulated-output")]
+                #[cfg(feature = "media-output")]
                 if let Some(link) = &mut self.output {
                     link.subscribe();
                 }
@@ -773,7 +773,7 @@ impl<'a> Connection<'a> {
                     link.subscribe();
                 }
             }
-            #[cfg(feature = "simulated-output")]
+            #[cfg(feature = "media-output")]
             output::COMMAND_REQUEST => {
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
@@ -2220,10 +2220,10 @@ pub(crate) mod tests {
         assert!(started.elapsed() >= Duration::from_millis(500));
     }
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     struct Idle;
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     impl output::Playback for Idle {
         fn announce(&self, _: &str, _: output::Order) -> Result<(), String> {
             Ok(())
@@ -2236,7 +2236,7 @@ pub(crate) mod tests {
         fn stop(&self) {}
     }
 
-    #[cfg(feature = "simulated-output")]
+    #[cfg(feature = "media-output")]
     #[test]
     fn a_problem_waits_for_a_client_that_takes_no_data_and_arrives_once() {
         const FILLER: u32 = 100;

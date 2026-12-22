@@ -100,6 +100,11 @@ impl<P: Pcm> AlsaSink<P> {
         self.halted
     }
 
+    #[cfg(feature = "speaker-output")]
+    pub fn into_pcm(self) -> P {
+        self.pcm
+    }
+
     fn stop(&mut self) {
         if self.phase != Phase::Running {
             return;
@@ -1314,7 +1319,12 @@ mod tests {
 
     fn captured(fake: &Arc<Mutex<Fake>>) -> Stack {
         let (inner, report) = stack(fake);
-        let path = std::env::temp_dir().join(format!("sink-health-{}", std::process::id()));
+        static CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "sink-health-{}-{}",
+            std::process::id(),
+            CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_file(&path);
         let capture = crate::announce::Capture::create(inner, &path).unwrap();
         std::fs::remove_file(&path).unwrap();

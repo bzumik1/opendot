@@ -20,7 +20,7 @@ while read -r test; do
     busybox cat /tmp/report /tmp/errors
     [ "$status" = 0 ]
     busybox grep -q '^test result: ok\. 1 passed; 0 failed;' /tmp/report
-    for sub in pcm0p pcm1c; do
+    for sub in pcm0p pcm0c pcm1p pcm1c; do
         [ "$(busybox cat /proc/asound/card0/$sub/sub0/status)" = closed ]
     done
     echo "ALOOP-CLOSED $test"

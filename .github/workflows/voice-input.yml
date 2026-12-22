@@ -79,6 +79,7 @@ on:
       - "bootctl-ubi/lab/**"
       - "buildroot/patches/linux/linux.hash"
       - "tools/loopback-pcm.rs"
+      - "agent/src/alsa_device.rs"
       - "Cargo.*"
       - ".cargo/config.toml"
       - ".github/workflows/voice-input.yml"
@@ -115,6 +116,11 @@ jobs:
           tools/wake-word-models.sh local/wake-word
           rustup component add clippy
           cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p opendot-agent --features announce --all-targets -- -D warnings
+          cargo clippy --locked -p opendot-agent --features speaker-output --all-targets -- -D warnings
+          cargo clippy --locked -p opendot-agent --features announce-https,speaker-output --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features speaker-output
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output
           cargo test --locked -p voice-input --all-features
           OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test --locked -p wake-word -- --include-ignored
           flite -voice slt -t "okay nabu" -o word.wav
@@ -293,6 +299,8 @@ jobs:
           cargo test --locked -p opendot-agent --features ul9-improv --bin opendot-agent live_voice::
           cargo clippy --locked -p opendot-agent --features ul9-ring --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features ul9-ring --bin opendot-agent -- live_voice:: voice::tests::ring::
+          cargo clippy --locked -p opendot-agent --features ul9-ring,announce-https,speaker-output --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features ul9-ring,announce-https,speaker-output --bin opendot-agent -- live_voice:: speaker
           if RUSTFLAGS="--cfg opendot_ul9" cargo check --locked -p opendot-agent --features ul9-input,simulated-voice-input 2>agent-guard.log; then
             exit 1
           fi
@@ -351,4 +359,4 @@ jobs:
       - name: Check UL9 capture, mute, wake and encrypted streaming
         run: |
           sh tools/player-loop/ci/build.sh
-          sh tools/player-loop/ci/run.sh
+          sh tools/player-loop/ci/run.sh --split

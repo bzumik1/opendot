@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cases=$(dirname "$0")/cases
-total=28
-groups='1,18 19,21 22,28'
+total=35
+groups='1,18 19,21 22,35'
 [ "$(wc -l <"$cases")" -eq "$total" ]
 [ "$(grep -c '^[^[:space:]][^[:space:]]*$' "$cases")" -eq "$total" ]
 [ "$(sort -u "$cases" | wc -l)" -eq "$total" ]

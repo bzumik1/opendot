@@ -1,18 +1,26 @@
 #[cfg(feature = "announce-https")]
 use crate::session_time::Clock;
+#[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
+use crate::{Console, console::Split};
 use crate::{
-    Console,
-    console::Split,
     pcm,
     proto::{Fields, FrameError, Message, Value},
 };
 use std::{
     fmt,
-    io::{self, BufReader, ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::Instant,
 };
+
+#[cfg(any(
+    test,
+    feature = "announce-https",
+    feature = "simulated-output",
+    not(feature = "speaker-output")
+))]
+use std::sync::Arc;
 
 pub const LIST_ENTITIES_RESPONSE: u32 = 63;
 pub const STATE_RESPONSE: u32 = 64;
@@ -43,7 +51,9 @@ const COMMAND_VOLUME_UP: u64 = 6;
 const COMMAND_VOLUME_DOWN: u64 = 7;
 const CATEGORY_DIAGNOSTIC: u64 = 2;
 const FIRST_PERCENT: u8 = 50;
+#[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
 const PREFIX: &str = "output";
+#[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
 const COMMANDS: &str =
     "output volume 0-100, output mute on|off|toggle, output measure, output status";
 
@@ -178,10 +188,18 @@ impl Output {
         level
     }
 
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
     pub fn set_percent(&self, percent: u8, by: &str) {
         self.change(by, |level| Level { percent, ..level });
     }
 
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
     pub fn set_muted(&self, muted: bool, by: &str) {
         self.change(by, |level| Level { muted, ..level });
     }
@@ -484,6 +502,7 @@ pub fn problem_state(key: u32, failed: bool) -> Vec<u8> {
         .into_bytes()
 }
 
+#[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
 fn command(output: &Arc<Output>, words: &[&str]) {
     let by = "the console";
     match *words {
@@ -514,7 +533,9 @@ fn command(output: &Arc<Output>, words: &[&str]) {
     eprintln!("output: status {}", output.level());
 }
 
+#[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
 pub fn console(output: Arc<Output>, next: Console) -> Console {
+    use std::io::BufReader;
     Box::new(move |input| {
         eprintln!("output: simulated software output, no sound; commands on stdin: {COMMANDS}");
         next(&mut BufReader::new(Split::new(input, PREFIX, |words| {
@@ -841,6 +862,7 @@ pub(crate) mod tests {
         assert_eq!(output.snapshot().0, 21);
     }
 
+    #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
     #[test]
     fn the_console_controls_the_shared_state_and_passes_the_rest_on() {
         let output = Arc::new(Output::default());

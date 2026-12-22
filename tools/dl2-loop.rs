@@ -16,6 +16,8 @@ type Console = Box<dyn FnOnce(&mut dyn BufRead) + Send>;
 
 #[path = "../agent/src/alsa.rs"]
 mod alsa;
+#[path = "../agent/src/alsa_device.rs"]
+mod alsa_device;
 #[path = "../agent/src/alsa_identity.rs"]
 mod alsa_identity;
 #[path = "../agent/src/console.rs"]

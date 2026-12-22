@@ -1,5 +1,5 @@
 alsa::tests::missing_mute_evidence_never_opens_alsa
-alsa::live::tests::faults_discard_audio_and_end_capture_for_both_layouts
+alsa::live::tests::faults_discard_audio_and_end_capture_for_all_profiles
 alsa::live::tests::resume_requires_stable_unmute_and_fresh_audio
 alsa::live::tests::muted_start_does_not_touch_alsa_until_confirmed_unmute
 alsa::routes::switches_match_driver_paths
@@ -26,3 +26,10 @@ encrypted_loop::agent_cli_voice_handoff
 encrypted_loop::agent_cli_voice_answer
 encrypted_loop::agent_cli_voice_reconnect
 encrypted_loop::agent_ul9_admission
+speaker_guest::speaker_plays_exact_scaled_samples_through_the_loopback
+speaker_guest::speaker_cancel_stops_the_stream_and_disarms
+speaker_guest::speaker_plays_on_after_an_underrun
+speaker_guest::speaker_fault_during_the_stream_stops_it_for_good
+speaker_guest::speaker_silences_an_amplifier_that_stays_on
+speaker_guest::speaker_refuses_a_digital_volume_with_the_wrong_maximum
+speaker_guest::encrypted_announcement_reaches_the_speaker_with_the_ceiling

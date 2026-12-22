@@ -191,6 +191,10 @@ impl<S: Sink> Sink for Attenuated<S> {
     }
 }
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 #[derive(Default)]
 pub struct Meter {
     pub samples: usize,
@@ -220,6 +224,10 @@ impl Sink for Meter {
     }
 }
 
+#[cfg_attr(
+    all(feature = "speaker-output", not(feature = "simulated-output")),
+    allow(dead_code)
+)]
 pub fn measure(output: &Arc<Output>) -> Option<Meter> {
     const FORMAT: Format = Format {
         rate: 48_000,

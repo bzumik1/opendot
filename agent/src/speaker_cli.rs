@@ -1,0 +1,419 @@
+#![cfg_attr(not(opendot_ul9), allow(dead_code))]
+
+use crate::{
+    announce::Player,
+    http_source::Origin,
+    output::{Order, Output, Playback},
+    speaker::Ceiling,
+    stop::Closing,
+    voice::Voice,
+};
+use std::{
+    ffi::OsString,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub const OUTPUT_FLAG: &str = "--output";
+pub const CEILING_FLAG: &str = "--speaker-ceiling-dbfs";
+const SETTLE: Duration = Duration::from_millis(3500);
+
+pub struct Setup {
+    pub ceiling: Ceiling,
+    pub sources: Vec<Origin>,
+}
+
+pub struct Installed {
+    pub playback: Arc<dyn Playback>,
+    pub player: Option<Arc<Player>>,
+    pub output: Arc<Output>,
+}
+
+pub enum Failure {
+    Unbuildable(String),
+    Unavailable(String),
+}
+
+impl Failure {
+    pub fn into_message(self) -> String {
+        match self {
+            Failure::Unbuildable(reason) | Failure::Unavailable(reason) => reason,
+        }
+    }
+}
+
+struct Unavailable;
+
+impl Playback for Unavailable {
+    fn announce(&self, _url: &str, _order: Order) -> Result<(), String> {
+        Err("the speaker is unavailable".into())
+    }
+
+    fn play(&self, _url: &str, _order: Order) -> Result<(), String> {
+        Err("the speaker is unavailable".into())
+    }
+
+    fn stop(&self) {}
+}
+
+pub fn once_ceiling(current: &mut Option<Ceiling>, value: &str) -> Result<(), String> {
+    let ceiling = Ceiling::parse(value)?;
+    if current.replace(ceiling).is_some() {
+        return Err(format!("{CEILING_FLAG} can be given once"));
+    }
+    Ok(())
+}
+
+pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
+    if tail.first().is_none_or(|flag| flag != OUTPUT_FLAG) {
+        return Ok(None);
+    }
+    let mut selected = false;
+    let mut ceiling = None;
+    let mut sources = Vec::new();
+    #[cfg(feature = "announce-https")]
+    let mut secure = crate::Secure::default();
+    let mut args = tail.iter();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
+        let value = args
+            .next()
+            .and_then(|value| value.to_str())
+            .ok_or(format!("{flag} needs a UTF-8 value"))?;
+        match flag {
+            OUTPUT_FLAG if value != "speaker" => {
+                return Err(format!("unknown output {value:?}: use speaker"));
+            }
+            OUTPUT_FLAG if selected => return Err(format!("{OUTPUT_FLAG} can be given once")),
+            OUTPUT_FLAG => selected = true,
+            CEILING_FLAG => once_ceiling(&mut ceiling, value)?,
+            #[cfg(feature = "announce-https")]
+            "--announce-source" if value.starts_with("https://") => {
+                secure.sites.push(crate::https_source::Site::parse(value)?);
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-address" => secure.pins.push(crate::https_source::Pin::parse(value)?),
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" if secure.ca.is_some() => {
+                return Err("--announce-ca can be given once".into());
+            }
+            #[cfg(feature = "announce-https")]
+            "--announce-ca" => secure.ca = Some(value.into()),
+            "--announce-source" => sources.push(Origin::parse(value)?),
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    #[cfg(feature = "announce-https")]
+    sources.extend(secure.sources()?);
+    if sources.is_empty() {
+        return Err("--output speaker needs --announce-source".into());
+    }
+    Ok(Some(Setup {
+        ceiling: ceiling.unwrap_or(Ceiling::new(crate::speaker::DEFAULT_CEILING)?),
+        sources,
+    }))
+}
+
+#[cfg(all(feature = "speaker-output", any(opendot_aloop, opendot_ul9)))]
+pub fn build(
+    sources: Vec<Origin>,
+    ceiling: Ceiling,
+    output: Arc<Output>,
+    voice: Option<Arc<Voice>>,
+) -> Result<Arc<Player>, Failure> {
+    use crate::{speaker::Speaker, speaker_board::Hardware};
+    let speaker = Hardware::production()
+        .and_then(|board| Speaker::new(board, ceiling))
+        .map_err(Failure::Unavailable)?;
+    eprintln!("output: speaker, ceiling {} dBFS", ceiling.dbfs());
+    crate::player_with_sink(sources, Box::new(speaker), output, voice, true)
+        .map_err(Failure::Unbuildable)
+}
+
+#[cfg(not(any(opendot_aloop, opendot_ul9)))]
+pub fn build(
+    _sources: Vec<Origin>,
+    _ceiling: Ceiling,
+    _output: Arc<Output>,
+    _voice: Option<Arc<Voice>>,
+) -> Result<Arc<Player>, Failure> {
+    Err(Failure::Unbuildable(
+        "this build has no ALSA backend for --output speaker".into(),
+    ))
+}
+
+pub fn install(setup: Setup, voice: &Arc<Voice>) -> Result<Installed, String> {
+    let output = Arc::new(Output::default());
+    let built = build(
+        setup.sources,
+        setup.ceiling,
+        Arc::clone(&output),
+        Some(Arc::clone(voice)),
+    );
+    installed(built, output)
+}
+
+fn installed(
+    built: Result<Arc<Player>, Failure>,
+    output: Arc<Output>,
+) -> Result<Installed, String> {
+    match built {
+        Ok(player) => Ok(Installed {
+            playback: player.clone(),
+            player: Some(player),
+            output,
+        }),
+        Err(Failure::Unbuildable(reason)) => Err(reason),
+        Err(Failure::Unavailable(reason)) => {
+            eprintln!("output: speaker unavailable, continuing without playback: {reason}");
+            output.fail();
+            Ok(Installed {
+                playback: Arc::new(Unavailable),
+                player: None,
+                output,
+            })
+        }
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        if let Some(player) = &self.player {
+            player.close();
+            player.wait_closed(Instant::now() + SETTLE);
+        }
+    }
+}
+
+pub struct Both {
+    player: Arc<Player>,
+    other: Arc<dyn Closing>,
+}
+
+impl Closing for Both {
+    fn close(&self) {
+        self.player.close();
+        self.other.close();
+    }
+
+    fn wait_closed(&self, deadline: Instant) -> bool {
+        let player = self.player.wait_closed(deadline);
+        self.other.wait_closed(deadline) && player
+    }
+}
+
+pub fn closing(other: Arc<dyn Closing>, installed: Option<&Installed>) -> Arc<dyn Closing> {
+    match installed.and_then(|installed| installed.player.as_ref()) {
+        Some(player) => Arc::new(Both {
+            player: Arc::clone(player),
+            other,
+        }),
+        None => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    const SOURCE: &str = "http://127.0.0.1:8000/announce/";
+
+    #[test]
+    fn a_tail_that_does_not_start_with_the_output_option_is_not_ours() {
+        assert!(parse(&[]).unwrap().is_none());
+        assert!(
+            parse(&tail(&["--action-once-fd3", "--name", "x"]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(&tail(&["--announce-source", SOURCE, "--output", "speaker"]))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_defaults_and_the_given_values_are_taken() {
+        let setup = parse(&tail(&["--output", "speaker", "--announce-source", SOURCE]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(setup.ceiling.dbfs(), -31);
+        assert_eq!(setup.sources.len(), 1);
+        let setup = parse(&tail(&[
+            "--output",
+            "speaker",
+            "--speaker-ceiling-dbfs",
+            "-20",
+            "--announce-source",
+            SOURCE,
+            "--announce-source",
+            "http://127.0.0.1:8001/other/",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(setup.ceiling.dbfs(), -20);
+        assert_eq!(setup.sources.len(), 2);
+    }
+
+    #[test]
+    fn everything_else_is_refused_with_a_plain_reason() {
+        let cases: [(&[&str], &str); 9] = [
+            (
+                &["--output", "speaker"],
+                "--output speaker needs --announce-source",
+            ),
+            (
+                &["--output", "simulated", "--announce-source", SOURCE],
+                "unknown output \"simulated\": use speaker",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    SOURCE,
+                ],
+                "--output can be given once",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    SOURCE,
+                    "--speaker-ceiling-dbfs",
+                    "-11",
+                ],
+                "--speaker-ceiling-dbfs must be an integer from -60 to -12",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    SOURCE,
+                    "--speaker-ceiling-dbfs",
+                    "-30",
+                    "--speaker-ceiling-dbfs",
+                    "-30",
+                ],
+                "--speaker-ceiling-dbfs can be given once",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    SOURCE,
+                    "--mute",
+                    "x",
+                ],
+                "unknown option --mute",
+            ),
+            (
+                &["--output", "speaker", "--announce-source"],
+                "--announce-source needs a UTF-8 value",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    "http://example.com:80/token/",
+                ],
+                "the announcement source must be http://LOOPBACK-IP:PORT/PATH/",
+            ),
+            (&["--output"], "--output needs a UTF-8 value"),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(
+                parse(&tail(args)).err().as_deref(),
+                Some(expected),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[cfg(not(any(opendot_aloop, opendot_ul9)))]
+    #[test]
+    fn a_build_without_alsa_refuses_the_speaker() {
+        use crate::voice::Voice;
+        let setup = parse(&tail(&["--output", "speaker", "--announce-source", SOURCE]))
+            .unwrap()
+            .unwrap();
+        let voice = Arc::new(Voice::synthetic());
+        assert_eq!(
+            install(setup, &voice).err().as_deref(),
+            Some("this build has no ALSA backend for --output speaker")
+        );
+    }
+
+    #[test]
+    fn a_build_mistake_refuses_the_start() {
+        let output = Arc::new(Output::default());
+        let built = Err(Failure::Unbuildable("no backend".into()));
+        assert_eq!(
+            installed(built, output).err().as_deref(),
+            Some("no backend")
+        );
+    }
+
+    #[test]
+    fn an_unusable_speaker_leaves_the_rest_running_with_the_problem_on() {
+        use crate::{
+            speech::{Completion, Speaker},
+            stop::Closing,
+        };
+        struct Mute;
+        impl Speaker for Mute {
+            fn speak(&self, _: &[&str], _: Order, _: Completion) -> Result<u64, String> {
+                Err("unused".into())
+            }
+            fn hush(&self, _: u64) {}
+            fn interrupt(&self) {}
+            fn generation(&self) -> u64 {
+                0
+            }
+            fn playing(&self) -> bool {
+                false
+            }
+            fn quiet(&self) -> bool {
+                true
+            }
+        }
+        struct Idle;
+        impl Closing for Idle {
+            fn close(&self) {}
+            fn wait_closed(&self, _: Instant) -> bool {
+                true
+            }
+        }
+        let output = Arc::new(Output::default());
+        let mut link = output.attach().unwrap();
+        link.subscribe();
+        assert_eq!(link.pending_problem(), Some(false));
+        link.problem_reported(false);
+        let voice = Arc::new(Voice::synthetic());
+        let built = Err(Failure::Unavailable("no amplifier".into()));
+        let installed = installed(built, Arc::clone(&output)).unwrap();
+        assert!(installed.player.is_none());
+        let refusal = Err("the speaker is unavailable".to_string());
+        assert_eq!(installed.playback.announce("u", Order::now()), refusal);
+        assert_eq!(installed.playback.play("u", Order::now()), refusal);
+        installed.playback.stop();
+        assert_eq!(link.pending_problem(), Some(true));
+        assert!(voice.set_speaker(Arc::new(Mute)));
+        let other: Arc<dyn Closing> = Arc::new(Idle);
+        let closing = closing(other, Some(&installed));
+        closing.close();
+        assert!(closing.wait_closed(Instant::now()));
+        drop(installed);
+    }
+}

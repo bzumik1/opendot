@@ -37,6 +37,20 @@ use voice_input::{
 };
 use wake_word::{Detector, MAX_MODEL};
 
+#[cfg(feature = "speaker-output")]
+macro_rules! speaker_usage {
+    () => {
+        "\nAppend --output speaker [--speaker-ceiling-dbfs N] --announce-source URL... [--announce-ca PATH] [--announce-address NAME=ADDRESS...] to play announcements on the speaker (ceiling -60..-12 dBFS, default -31). Not in dedicated button-only mode."
+    };
+}
+
+#[cfg(not(feature = "speaker-output"))]
+macro_rules! speaker_usage {
+    () => {
+        ""
+    };
+}
+
 macro_rules! usage {
     ($($line:literal)*) => {
         concat!(
@@ -44,7 +58,8 @@ macro_rules! usage {
 Encrypted Assist with local wake detection. SKU is tlv320adc5140 or ak5704, MIC is 0, 1 or 2.
 EVENT is /dev/input/eventN and CPLD is /sys/bus/i2c/devices/N-0008.
 Requires verified mute polarity and timing. No stdin controls."
-            $(, "\n", $line)*
+            $(, "\n", $line)*,
+            speaker_usage!()
         )
     };
 }
@@ -204,6 +219,14 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     {
         return Err(USAGE.into());
     }
+    #[cfg(feature = "speaker-output")]
+    let speaker = crate::speaker_cli::parse(tail)?;
+    #[cfg(feature = "speaker-output")]
+    if speaker.is_some() && dedicated {
+        return Err("--output is not available in dedicated button-only mode".into());
+    }
+    #[cfg(feature = "speaker-output")]
+    let tail: &[OsString] = if speaker.is_some() { &[] } else { tail };
     let name = match tail {
         [] => None,
         [flag, option, name]
@@ -268,12 +291,25 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     }
     let mut listener = detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap));
     config.enable_voice(Arc::clone(&voice))?;
+    #[cfg(feature = "speaker-output")]
+    let installed = speaker
+        .map(|setup| crate::speaker_cli::install(setup, &voice))
+        .transpose()?;
+    #[cfg(feature = "speaker-output")]
+    if let Some(installed) = &installed {
+        config.output = Some(Arc::clone(&installed.output));
+        config.player = Some(Arc::clone(&installed.playback));
+    }
     let server = Server::bind(listen, config)?;
     let bound = server.local_addr().map_err(|e| e.to_string())?;
     let (done, stopped) = sync_channel(1);
     let stop = Arc::new(Stopped(Mutex::new(stopped), Default::default()));
+    #[cfg(feature = "speaker-output")]
+    let closing = crate::speaker_cli::closing(stop.clone(), installed.as_ref());
+    #[cfg(not(feature = "speaker-output"))]
+    let closing = stop.clone();
     signals
-        .watch(Some(Arc::clone(&voice)), Some(stop.clone()))
+        .watch(Some(Arc::clone(&voice)), Some(closing))
         .map_err(|e| format!("cannot watch signals: {e}"))?;
     thread::Builder::new()
         .name("api".into())
@@ -555,6 +591,72 @@ mod tests {
         assert!(USAGE.starts_with(
             "Usage: opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD\n"
         ));
+    }
+
+    #[cfg(feature = "speaker-output")]
+    #[test]
+    fn the_speaker_options_are_checked_before_anything_is_opened() {
+        let source = "http://127.0.0.1:8000/announce/";
+        let with = |model: &str, tail: &[&str]| {
+            let mut args = arguments("", model);
+            args.extend(tail.iter().map(OsString::from));
+            serve(&args).unwrap_err()
+        };
+        assert!(USAGE.contains("--output speaker"));
+        assert_eq!(
+            with("", &["--output", "speaker"]),
+            "--output speaker needs --announce-source"
+        );
+        assert_eq!(
+            with("", &["--output", "simulated", "--announce-source", source]),
+            "unknown output \"simulated\": use speaker"
+        );
+        for bad in ["-11", "-61", "0", "x"] {
+            assert_eq!(
+                with(
+                    "",
+                    &[
+                        "--output",
+                        "speaker",
+                        "--announce-source",
+                        source,
+                        "--speaker-ceiling-dbfs",
+                        bad
+                    ]
+                ),
+                "--speaker-ceiling-dbfs must be an integer from -60 to -12"
+            );
+        }
+        assert_eq!(with("", &["--speaker-ceiling-dbfs", "-30"]), USAGE);
+        assert_eq!(
+            with(
+                "",
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    "http://example.com:80/x/"
+                ]
+            ),
+            "the announcement source must be http://LOOPBACK-IP:PORT/PATH/"
+        );
+        #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
+        assert_eq!(
+            with(
+                BUTTON_ONLY,
+                &["--output", "speaker", "--announce-source", source]
+            ),
+            "--output is not available in dedicated button-only mode"
+        );
+    }
+
+    #[cfg(not(feature = "speaker-output"))]
+    #[test]
+    fn the_speaker_options_do_not_exist_without_the_feature() {
+        assert!(!USAGE.contains("speaker"));
+        let mut args = arguments("", "");
+        args.extend(["--output", "speaker"].map(OsString::from));
+        assert_eq!(serve(&args).unwrap_err(), USAGE);
     }
 
     #[cfg(not(feature = "ul9-button"))]
