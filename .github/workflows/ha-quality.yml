@@ -1,0 +1,36 @@
+name: Home Assistant quality
+on:
+  workflow_dispatch:
+  push:
+    paths: &paths
+      - "custom_components/**"
+      - "tests/**"
+      - "hacs.json"
+      - "pyproject.toml"
+      - "docs/ha-integrations-quality.md"
+      - "tools/ha-ota-check.sh"
+      - "tools/ha-quality-check.sh"
+      - "tools/ota_client_test.py"
+      - ".github/workflows/ha-quality.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test the Home Assistant client with the host Python
+        run: python3 -IB tools/ota_client_test.py
+      - name: Fetch the pinned Home Assistant image and test packages
+        run: sh tools/ha-quality-check.sh install
+      - name: Lint, types and tests without a network
+        run: sh tools/ha-quality-check.sh check

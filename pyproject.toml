@@ -1,0 +1,39 @@
+[tool.pytest.ini_options]
+addopts = "-p no:respx -p no:cacheprovider --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_mode = "auto"
+pythonpath = ["."]
+testpaths = ["tests"]
+timeout = 60
+
+[tool.coverage.run]
+branch = true
+source = ["custom_components/opendot_ota", "custom_components/opendot_boot"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+skip_covered = false
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+explicit_package_bases = true
+files = ["custom_components/opendot_ota", "custom_components/opendot_boot"]
+
+[[tool.mypy.overrides]]
+module = "homeassistant.*"
+follow_imports = "silent"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+include = ["custom_components/**/*.py", "tests/**/*.py"]
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "C4", "E", "F", "I", "PT", "RET", "RUF", "SIM", "UP", "W"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+force-sort-within-sections = true
+known-first-party = ["custom_components", "homeassistant", "tests"]
