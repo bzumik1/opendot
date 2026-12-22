@@ -157,7 +157,7 @@ async def without_key(hass, echo, host):
     check((await echo.run(f"{SERVICE} check encrypted"))[0] == 1, "that does not pass for encrypted")
     await closed_outside(echo, host, "without a key", 3)
     command = (await echo.ok(f"tr '\\0' ' ' < /proc/{await echo.agent()}/cmdline")).strip()
-    check(command == "/usr/bin/opendot-agent serve --interface wlan0 --listen 127.0.0.1:6053", "the agent gets no voice and no mDNS option")
+    check(command == "/usr/bin/opendot-agent serve --interface wlan0 --listen 127.0.0.1:6053 --name-file /etc/opendot/name", "the agent gets no voice and no mDNS option")
     check(not discoveries(hass), "Home Assistant discovers nothing")
 
 
