@@ -654,6 +654,24 @@ A controlled four-run experiment looked at the timing of the 50 ms sleep after b
 
 Only the fixed sleep with the injection produced an `Xrun`. There the sleep began 44.6 ms after the last capture end and finished 94.9 ms after it, against 60.4 ms with the deadline. The runs show the effect of a deliberately injected delay. They do not identify the cause of the earlier delay and do not measure reliability.
 
+### Integrated tree on a shared machine
+
+On 22 December 2026 the 35 cases ran on the integrated tree at `b2b5833` (test executables `14004165...` for the agent and `9a97d98b...` for `voice-input`) on a machine with other builds running, load 6 to 15 on average. **No run passed the whole suite.** It counts as not passed.
+
+The control was the build of `1212ca8`, before the four branches were merged, with the same guest kernel, guest files and speech.
+
+| Run | Integrated tree | `1212ca8` |
+|---|---|---|
+| `run.sh --split`, alternating | 0 of 5 complete | 1 of 5 complete |
+| `run.sh --split`, earlier runs without a control | 0 of 5 complete | not run |
+| `ul9_timed_ring_failure` alone, alternating | 3 of 3 | 2 of 3 |
+| The 11 cases that never passed above, one per guest | 11 of 11, first attempt | not run |
+
+- Each guest stops at its first failure. The failures moved between cases and were `Xrun`, `Clock(StaleStatus)`, `Clock(Step)` and `Clock(Residual)` in both builds, the last three from the reader's own check of the virtual card's clock.
+- `ul9_timed_ring_failure` failed in 9 of the 10 `--split` runs on the integrated tree and in 2 of 5 on the control. Alone it passes in both, so it is no fixed defect. These few runs do not exclude that the integrated build is more sensitive to timing.
+- Every one of the 35 cases passed at least once on the integrated tree. This is weaker than one complete run. The `aloop` job in CI on a quiet runner still has to give one.
+- QEMU's `-icount` was meant to take the load of the machine out of the comparison and gave no result. With `shift=0,sleep=off` a run of the suite reached its limit of 1500 s after 7 of 35 cases, all passed, and was stopped there. With `shift=2` the single case reached its limit of 120 s twice in each build.
+
 ## Limits
 
 - The switch and its latency are simulated. Only the eight timed checks (`timed_gate`, `encrypted_ul9_timed_gate`, `encrypted_ul9_timed_mute`, `encrypted_ul9_timed_wake` and the four `ul9_timed_ring_*` cases) use ALSA timestamps at the input. The real latency has to be measured before any hardware source is considered.
