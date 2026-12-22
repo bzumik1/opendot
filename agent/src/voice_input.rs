@@ -24,6 +24,9 @@ use voice_input::{
 };
 use wake_word::{Detector, MAX_MODEL};
 
+mod satellite;
+pub use satellite::simulated_satellite;
+
 const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
@@ -69,8 +72,16 @@ pub struct Profile {
 }
 
 pub fn profile(name: &str) -> Option<Profile> {
+    profile_of(name, "simulated-ul9")
+}
+
+pub fn satellite_profile(name: &str) -> Option<Profile> {
+    profile_of(name, "simulated-satellite")
+}
+
+fn profile_of(name: &str, head: &str) -> Option<Profile> {
     let mut options = name.split(':');
-    if options.next() != Some("simulated-ul9") {
+    if options.next() != Some(head) {
         return None;
     }
     let mut profile = Profile {
@@ -200,7 +211,14 @@ pub fn simulated(profile: Profile, options: &Options) -> Result<(Arc<Voice>, Con
             eprintln!("input: cannot start the capture: {e}");
             return;
         }
-        console(&console_voice, &clock, &timebase, &actions, input);
+        console(
+            &console_voice,
+            &clock,
+            &timebase,
+            &actions,
+            input,
+            &mut |_| false,
+        );
     };
     Ok((voice, Box::new(run)))
 }
@@ -453,6 +471,7 @@ fn console(
     timebase: &Timebase,
     actions: &Sender<Action>,
     input: &mut dyn BufRead,
+    extra: &mut dyn FnMut(&str) -> bool,
 ) {
     loop {
         let mut line = Vec::new();
@@ -460,7 +479,12 @@ fn console(
             Ok(1..) if line.last() == Some(&b'\n') => {}
             _ => break,
         }
-        match parse(&String::from_utf8_lossy(&line)) {
+        let text = String::from_utf8_lossy(&line);
+        if extra(&text) {
+            eprintln!("voice: {}", voice.status());
+            continue;
+        }
+        match parse(&text) {
             Some(Command::Start(frames)) => {
                 let frame = timebase.frame((clock)());
                 match voice.start(frames) {

@@ -135,6 +135,7 @@ PROFILES = {
     "improv": IMPROV,
     "ul9-ring": UL9_RING,
     "ul9-button": BASE,
+    "satellite": BASE,
 }
 AGENT_BUILD = {
     "title": "OpenDot agent",
@@ -177,6 +178,7 @@ UL9_RING_BUILD = {
     "target": RUST_TARGET,
 }
 UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
+SATELLITE_BUILD = {**UL9_RING_BUILD, "features": ["satellite", "ul9-button", "ul9-input"]}
 BUILDS = {
     "0": AGENT_BUILD,
     "1": AGENT_BUILD,
@@ -185,6 +187,7 @@ BUILDS = {
     "improv": IMPROV_BUILD,
     "ul9-ring": UL9_RING_BUILD,
     "ul9-button": UL9_BUTTON_BUILD,
+    "satellite": SATELLITE_BUILD,
 }
 WAKE_WORD_NOTICES = {
     "wake-word/NOTICE": "c52ec0193bfbca5fd746c87b9bd8e5e772952248c34c986e6ef62d1aa3061de1",
@@ -570,7 +573,7 @@ def generate(profile, log_path, root):
         "",
         "",
     ]
-    if profile in ("ul9-ring", "ul9-button"):
+    if profile in ("ul9-ring", "ul9-button", "satellite"):
         lines = [RULE, "wake-word 0.1.0"]
         for relative, digest in WAKE_WORD_NOTICES.items():
             lines += [THIN, f"File: {relative}", THIN, read_regular(root, relative, digest=digest)]

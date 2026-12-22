@@ -65,6 +65,8 @@ provisioning and no ring worker, so a long Action press is cancelled. It conflic
 with the ring option, adds no autostart, wake model or keys and stops at the same
 mute evidence gate ([docs/voice-input.md](docs/voice-input.md#optional-action-and-improv-worker)).
 
+`OPENDOT_SATELLITE=1` builds a permanent Home Assistant voice satellite service. Its microphone stays closed until the mute evidence is supplied ([docs/satellite.md](docs/satellite.md)).
+
 The default [Buildroot image](docs/buildroot.md) mounts its file systems
 read-only, lets the kernel write only the inactive slot and the A/B record
 ([write guard](docs/buildroot.md#writes-to-nand)) and has no updater. It also

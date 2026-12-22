@@ -65,6 +65,7 @@ for arg in "$@"; do
 	[ "$arg" != opendot-improv ] || { kind=improv; binary=opendot-improv; }
 	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
 	[ "$arg" != ul9-button ] || { kind=ul9; content=opendot-agent-ul9; }
+	[ "$arg" != satellite ] || { kind=ul9; content=opendot-agent-satellite; }
 done
 : "${content:=$binary}"
 echo "$kind" >> "@WORK@/cargo.order"
@@ -103,7 +104,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -148,6 +149,8 @@ OPENDOT_UL9_RING=${6:-0}
 OPENDOT_UL9_BUTTON=${7:-0}
 -e
 OPENDOT_MUTE_DIAG=${8:-0}
+-e
+OPENDOT_SATELLITE=${9:-0}
 opendot-buildroot
 sh
 -euc
@@ -373,6 +376,37 @@ run_build_image env OPENDOT_MUTE_DIAG=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TES
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_MUTE_DIAG requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses mute diagnostics with the stock loader"
 
+for value in 0 1; do
+	run_build_image env OPENDOT_SATELLITE="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	expected_run all 0 0 0 0 0 0 "$value" "$value" > "$WORK/expected"
+	run_logged > "$WORK/actual"
+	check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_SATELLITE=$value, which implies OPENDOT_MUTE_DIAG=$value"
+done
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_MUTE_DIAG=0 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+expected_run all 0 0 0 0 0 0 1 1 > "$WORK/expected"
+run_logged > "$WORK/actual"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image turns the mute diagnostics on for the satellite even when they are set to 0"
+run_build_image env OPENDOT_SATELLITE=0 OPENDOT_MUTE_DIAG=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+expected_run all 0 0 0 0 0 0 1 0 > "$WORK/expected"
+run_logged > "$WORK/actual"
+check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image keeps the mute diagnostics without the satellite"
+for value in "" 2 yes 01 "1 "; do
+	run_build_image env OPENDOT_SATELLITE="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_SATELLITE must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_SATELLITE='$value' before any docker call"
+done
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_SATELLITE requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses the satellite with the stock loader"
+for other in OPENDOT_UL9_RING OPENDOT_UL9_BUTTON; do
+	run_build_image env OPENDOT_SATELLITE=1 "$other=1" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1" "$WORK/image.out"' "build-image refuses the satellite together with $other=1"
+done
+
 mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"
 echo "stub library" > "$WORK/staging/usr/lib/libasound.so"
 echo "stub pkg-config" > "$WORK/staging/usr/lib/pkgconfig/alsa.pc"
@@ -417,7 +451,7 @@ import os
 import sys
 
 work = "@WORK@"
-prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen", "ul9-button": "/ul9-gen"}.get(sys.argv[1], "/gen")
+prefix = {"observer": "/observer-gen", "improv": "/improv-gen", "ul9-ring": "/ul9-gen", "ul9-button": "/ul9-gen", "satellite": "/ul9-gen"}.get(sys.argv[1], "/gen")
 with open(work + prefix + ".args", "w") as handle:
     handle.write("\n".join(sys.argv[1:]) + "\n")
 with open(work + prefix + ".state", "w") as handle:
@@ -472,6 +506,8 @@ prepare_target() {
 	echo "stub libasound" > "$WORK/target/usr/lib/libasound.so.2"
 	echo stale-key > "$WORK/target/etc/opendot/api.key"
 	echo stale-ca > "$WORK/target/etc/opendot/ha-ca.pem"
+	echo stale-name > "$WORK/target/etc/opendot/name"
+	echo stale-args > "$WORK/target/etc/opendot/satellite.args"
 	echo keep > "$WORK/target/etc/opendot/keep.conf"
 }
 
@@ -1176,6 +1212,11 @@ check 'status_zero && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$I
 UL9_BIN=usr/bin/opendot-agent-ul9
 UL9_TXT=$NOTICE_DIR/ul9-ring-crates.txt
 BUTTON_TXT=$NOTICE_DIR/ul9-button-crates.txt
+SAT_BIN=usr/bin/opendot-agent-satellite
+SAT_TXT=$NOTICE_DIR/satellite-crates.txt
+SAT_MODEL=usr/share/opendot/wake-word/okay_nabu.tflite
+SAT_NOTICE=$NOTICE_DIR/okay_nabu-NOTICE
+SAT_LICENSE=$NOTICE_DIR/okay_nabu-LICENSE
 UL9_DIR=$WORK/cargo-build/opendot-agent-ul9
 UL9_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo --cfg opendot_ul9 -Ctarget-feature=-crt-static -Lnative=$WORK/staging/usr/lib -Lnative=$WORK/staging/lib -Lnative=$WORK/gcc -Clink-arg=$WORK/gcc/Scrt1.o -Clink-arg=$WORK/gcc/crti.o -Clink-arg=$WORK/gcc/crtn.o -Clink-arg=--sysroot=$WORK/staging -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
 AGENT_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo"
@@ -1223,7 +1264,7 @@ ul9_not_run() {
 }
 
 ul9_not_installed() {
-	for item in "$UL9_BIN" "$UL9_TXT" "$BUTTON_TXT"; do
+	for item in "$UL9_BIN" "$UL9_TXT" "$BUTTON_TXT" "$SAT_BIN" "$SAT_TXT" "$SAT_MODEL" "$SAT_NOTICE" "$SAT_LICENSE"; do
 		if [ -e "$WORK/target/$item" ] || [ -L "$WORK/target/$item" ]; then
 			return 1
 		fi
@@ -1731,6 +1772,187 @@ rm -f "$WORK/ul9.nobinary"
 post_button_toolchain 1 0 1 1 1
 status=$?
 check 'status_zero && [ -f "$WORK/target/$UL9_BIN" ] && [ -s "$WORK/target/$BUTTON_TXT" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$IMPROV_INIT" ] && [ -f "$WORK/target/$OBSERVER_BIN" ] && [ "$(notice_count)" -eq 19 ]' "button: the build passes again after the failures with every option enabled"
+
+cat > "$WORK/opendot/tools/wake-word-models.sh" <<'STUB'
+#!/bin/sh
+set -eu
+echo "$*" >> "@WORK@/wake.calls"
+[ ! -e "@WORK@/wake.fail" ] || { echo "wake stub failure" >&2; exit 1; }
+[ "$1" = --okay-nabu ] || exit 2
+mkdir -p "$2"
+[ -e "@WORK@/wake.nomodel" ] || echo "model bytes" > "$2/okay_nabu.tflite"
+[ -e "@WORK@/wake.nolicense" ] || echo "licence bytes" > "$2/LICENSE"
+STUB
+sed -i "s#@WORK@#$WORK#g" "$WORK/opendot/tools/wake-word-models.sh"
+printf 'commit=40ff33f57f8fc6ad71a75ef085abbf742495b225\n' >> "$WORK/opendot/tools/wake-word-models.sh"
+mkdir -p "$WORK/opendot/tools/micprobe/kernel"
+printf 'CONFIG_GPIO_AMZNCPLD_MUTE_DIAG=y\n' > "$WORK/opendot/tools/micprobe/kernel/mute-diag.fragment"
+FRAGMENT=$WORK/opendot/tools/micprobe/kernel/mute-diag.fragment
+
+post_satellite() {
+	satellite=$1
+	shift
+	run_post_build OPENDOT_SATELLITE="$satellite" "$@" "$SHELL_UNDER_TEST" "$POST_BUILD" "$WORK/target"
+}
+
+post_satellite_toolchain() {
+	post_satellite "$@" HOST_DIR="$WORK/host" STAGING_DIR="$WORK/staging"
+}
+
+satellite_config() {
+	cp "$WORK/br2-config" "$WORK/br2-config.keep"
+	printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="/other/a.fragment %s"\n' "$FRAGMENT" >> "$WORK/br2-config"
+}
+
+satellite_config_restore() {
+	mv "$WORK/br2-config.keep" "$WORK/br2-config"
+}
+
+satellite_args() {
+	ul9_args | sed 's/^ul9-ring$/satellite/'
+}
+
+rm -f "$WORK/wake.calls"
+post_satellite_toolchain 0
+status=$?
+check 'status_zero && ul9_not_run && ul9_not_installed && [ ! -e "$WORK/wake.calls" ] && [ ! -d "$WORK/target/usr/share/opendot" ]' "satellite: explicit 0 builds and installs nothing"
+check '[ ! -e "$WORK/target/etc/opendot/name" ] && [ ! -e "$WORK/target/etc/opendot/satellite.args" ] && [ ! -e "$WORK/target/etc/opendot/api.key" ] && [ -f "$WORK/target/etc/opendot/keep.conf" ]' "satellite: stray name and options files are removed from the target like the key"
+
+satellite_config
+post_satellite_toolchain 1
+status=$?
+check 'status_zero' "satellite: post-build with the option succeeds"
+satellite_args > "$WORK/expected"
+check 'cmp -s "$WORK/expected" "$WORK/ul9.args"' "satellite: it uses the ul9 cargo command with the feature satellite"
+check '[ "$(ul9_env RUSTFLAGS)" = "$UL9_FLAGS" ]' "satellite: it builds with the ul9 cfg and links dynamically like the ul9 profiles"
+check '[ "$(ul9_env CARGO_TARGET_DIR)" = "$UL9_DIR" ]' "satellite: it builds in the ul9 build directory"
+check '[ "$(cat "$WORK/ul9-gen.args")" = "$(printf "satellite\n%s\n%s" "$UL9_DIR/satellite-cargo.json" "$UL9_DIR/satellite-crates.txt")" ]' "satellite: the notices generator gets the profile satellite and its own log and text"
+check '[ "$(cat "$WORK/target/$SAT_BIN")" = opendot-agent-satellite ] && [ "$(stat -c %a "$WORK/target/$SAT_BIN")" = 755 ] && [ ! -L "$WORK/target/$SAT_BIN" ]' "satellite: it installs opendot-agent-satellite as 0755"
+check '[ "$(cat "$WORK/target/usr/bin/opendot-agent")" = opendot-agent ] && [ ! -e "$WORK/target/$UL9_BIN" ]' "satellite: the default agent stays and no ul9 binary is installed"
+check 'grep -qx "stub notices profile satellite, 3 log lines" "$WORK/target/$SAT_TXT" && [ "$(stat -c %a "$WORK/target/$SAT_TXT")" = 644 ] && [ ! -e "$WORK/target/$UL9_TXT" ] && [ ! -e "$WORK/target/$BUTTON_TXT" ]' "satellite: it installs satellite-crates.txt as 0644"
+check '[ "$(cat "$WORK/wake.calls")" = "--okay-nabu $WORK/cargo-build/opendot-satellite/wake-word" ]' "satellite: the model is fetched once, only okay_nabu, into the build directory"
+check '[ "$(cat "$WORK/target/$SAT_MODEL")" = "model bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_MODEL")" = 644 ] && [ ! -L "$WORK/target/$SAT_MODEL" ]' "satellite: the model is installed as 0644"
+check '[ "$(cat "$WORK/target/$SAT_LICENSE")" = "licence bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_LICENSE")" = 644 ]' "satellite: the model licence is installed with the notices"
+check 'grep -q "Open Home Foundation" "$WORK/target/$SAT_NOTICE" && grep -q "github.com/esphome/micro-wake-word-models" "$WORK/target/$SAT_NOTICE" && grep -q "commit 40ff33f57f8fc6ad71a75ef085abbf742495b225" "$WORK/target/$SAT_NOTICE" && grep -q "SHA-256: $(sha256sum < "$WORK/target/$SAT_MODEL" | cut -d" " -f1)" "$WORK/target/$SAT_NOTICE" && grep -q Apache-2.0 "$WORK/target/$SAT_NOTICE" && grep -q unmodified "$WORK/target/$SAT_NOTICE" && [ "$(stat -c %a "$WORK/target/$SAT_NOTICE")" = 644 ]' "satellite: the model notice names the holder, the source, the hash, the licence and that it is unmodified"
+check '[ ! -e "$WORK/target/etc/opendot/name" ] && [ ! -e "$WORK/target/etc/opendot/satellite.args" ] && [ ! -e "$WORK/target/etc/opendot/api.key" ] && [ -f "$WORK/target/etc/opendot/keep.conf" ]' "satellite: stray name and options files are removed from the target like the key"
+check '[ "$(find "$WORK/target/usr/share/opendot" -type f | wc -l)" -eq 1 ]' "satellite: the model is the only file under usr/share/opendot"
+
+KEEP_TARGET=1
+post_satellite_toolchain 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && ul9_not_run && ul9_not_installed && [ ! -e "$UL9_DIR/satellite-cargo.json" ] && [ ! -e "$UL9_DIR/satellite-crates.txt" ] && [ ! -d "$WORK/target/usr/share/opendot" ]' "satellite: reuse with 0 removes the binary, the model, the notices and the build log and text"
+check '[ -f "$WORK/target/usr/bin/opendot-agent" ]' "satellite: reuse with 0 keeps the agent"
+
+prepare_target
+mkdir -p "$WORK/target/usr/share/opendot/wake-word"
+echo stale > "$WORK/target/$SAT_MODEL"
+echo stale > "$WORK/target/$SAT_BIN"
+KEEP_TARGET=1
+post_satellite 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && ul9_not_installed && [ ! -d "$WORK/target/usr/share/opendot" ]' "satellite: a stale binary and model are removed when disabled"
+satellite_config_restore
+
+post_satellite_toolchain 1 OPENDOT_UL9_RING=1
+status=$?
+expect_missing="OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1"
+check 'ul9_refused' "satellite: the ring is refused together with it before cargo"
+post_satellite_toolchain 1 OPENDOT_UL9_BUTTON=1
+status=$?
+check 'ul9_refused' "satellite: the button is refused together with it before cargo"
+for value in "" 2 yes 01 "1 "; do
+	post_satellite_toolchain "$value"
+	status=$?
+	expect_missing="OPENDOT_SATELLITE must be 0 or 1"
+	check 'ul9_refused' "satellite: post-build refuses OPENDOT_SATELLITE='$value' before cargo"
+done
+
+post_satellite_toolchain 1
+status=$?
+expect_missing="mute diagnostics"
+check 'ul9_refused' "satellite: without the fragment in the Buildroot configuration it stops before cargo"
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="/other/a.fragment"\n' >> "$WORK/br2-config"
+post_satellite_toolchain 1
+status=$?
+check 'ul9_refused' "satellite: a configuration with another fragment only is refused"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s.old"\n' "$FRAGMENT" >> "$WORK/br2-config"
+post_satellite_toolchain 1
+status=$?
+check 'ul9_refused' "satellite: a fragment path that only starts like the right one is refused"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+satellite_config
+echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
+post_satellite_toolchain 1
+status=$?
+expect_missing="requires OpenDot U-Boot"
+check 'ul9_refused' "satellite: the stock loader configuration is refused before cargo"
+satellite_config_restore
+
+satellite_config
+for marker in fail nomodel nolicense; do
+	: > "$WORK/wake.$marker"
+	post_satellite_toolchain 1
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/target/$SAT_MODEL" ] && [ ! -e "$WORK/target/$SAT_NOTICE" ]' "satellite: the build stops without installing the model when the fetch is $marker"
+	rm -f "$WORK/wake.fail" "$WORK/wake.nomodel" "$WORK/wake.nolicense"
+done
+post_satellite_toolchain 1
+status=$?
+check 'status_zero && [ -f "$WORK/target/$SAT_MODEL" ]' "satellite: the build passes again after the model failures"
+post_satellite_toolchain 1 OPENDOT_IMPROV=1 OPENDOT_BOOT_OBSERVER=1 OPENDOT_AGENT_HTTPS=1
+status=$?
+check 'status_zero && [ -f "$WORK/target/$SAT_BIN" ] && [ -f "$WORK/target/$SAT_MODEL" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$OBSERVER_BIN" ]' "satellite: it builds together with Improv, the observer and HTTPS"
+satellite_config_restore
+
+mkdir "$WORK/wake-stub"
+cat > "$WORK/wake-stub/curl" <<'STUB'
+#!/bin/sh
+for arg in "$@"; do
+	url=$arg
+done
+echo "$url" >> "@WORK@/curl.urls"
+out=
+while [ $# -gt 0 ]; do
+	[ "$1" != -o ] || out=$2
+	shift
+done
+echo junk > "$out"
+STUB
+printf '#!/bin/sh\ncase "$*" in *--status*) exit 1 ;; esac\nexit 0\n' > "$WORK/wake-stub/sha256sum"
+sed -i "s#@WORK@#$WORK#g" "$WORK/wake-stub/curl"
+chmod 755 "$WORK/wake-stub/curl" "$WORK/wake-stub/sha256sum"
+REAL_WAKE=$ROOT/tools/wake-word-models.sh
+rm -f "$WORK/curl.urls"
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out" > /dev/null 2>&1
+status=$?
+check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE okay_nabu.tflite " ]' "wake-word-models: --okay-nabu fetches only the licence and okay_nabu"
+rm -f "$WORK/curl.urls"
+rm -rf "$WORK/wake-out"
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" "$WORK/wake-out" > /dev/null 2>&1
+status=$?
+check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE okay_nabu.tflite hey_jarvis.tflite hey_mycroft.tflite " ]' "wake-word-models: without the option it still fetches all models"
+rm -rf "$WORK/wake-out"
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" > /dev/null 2>&1
+status=$?
+check 'status_nonzero' "wake-word-models: it needs a directory"
+mkdir "$WORK/wake-bad"
+cat > "$WORK/wake-bad/curl" <<'STUB'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+	[ "$1" != -o ] || out=$2
+	shift
+done
+echo junk > "$out"
+STUB
+chmod 755 "$WORK/wake-bad/curl"
+PATH=$WORK/wake-bad:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out2" > /dev/null 2>&1
+status=$?
+check 'status_nonzero' "wake-word-models: a download that does not match its hash fails"
 
 echo "$checks checks, $failures failures"
 [ "$failures" -eq 0 ]

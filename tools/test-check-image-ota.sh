@@ -105,7 +105,10 @@ fresh
 check 'run 0' "default image, two arguments, passes"
 check 'run 0 0 0 0' "default image, OTA 0 given, passes"
 check 'run 0 0 0 2; [ "$last" = 2 ]' "an invalid OTA argument is a usage error"
-check 'run 0 0 0 0 0; [ "$last" = 2 ]' "a sixth argument is a usage error"
+check 'run 0 0 0 0 0' "default image, satellite 0 given, passes"
+check 'run 0 0 0 0 2; [ "$last" = 2 ]' "an invalid satellite argument is a usage error"
+check 'refuses 0 0 0 0 1' "satellite 1 refuses the default image"
+check 'run 0 0 0 0 0 0; [ "$last" = 2 ]' "a seventh argument is a usage error"
 
 for f in usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart usr/bin/opendot-ubi-install etc/init.d/S45opendot-ota; do
 	fresh

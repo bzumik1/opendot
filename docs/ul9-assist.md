@@ -66,3 +66,5 @@ tools/build-ul9-assist.py "$image" "$image_sha" "$agent_sha" "$TMPDIR/candidate"
 ```
 
 The test uses Bash and GNU coreutils and compares two builds. The builder prints SHA-256 checksums relative to the fresh 0700 directory. Its only entries are the single-link 0700 executables ul9-assist and opendot-agent-ul9. The supervisor is static. The agent requires the matching ARM64 musl runtime with /lib/ld-musl-aarch64.so.1, libasound.so.2, libgcc_s.so.1 and libc.so. Neither executable runs during packaging. The directory includes no runtime libraries or keys. This step generates no keys, changes no image or startup configuration and provides no evidence of deployment readiness.
+
+A bundle that runs the Mute trace and the satellite agent from RAM on an installed system, without a new image, is described in [docs/ul9-ram-bundle.md](ul9-ram-bundle.md).

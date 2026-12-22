@@ -1,0 +1,94 @@
+# Permanent Home Assistant satellite service
+
+`OPENDOT_SATELLITE=1` builds an image whose agent service is a permanent Home Assistant voice satellite. The default image and the other profiles are unchanged.
+
+**The microphone stays closed until the mute evidence is supplied.** The satellite agent refuses to open capture while the physical mute state is unproven, as the [dedicated UL9 agent](voice-input.md#dedicated-ul9-agent) does. Until that evidence exists ([what is missing and who decides](mute-evidence.md), [mute diagnostics](mic.md), [mute trace](ul9-mute-trace.md)), the service runs and talks to Home Assistant, but it listens to nothing and no wake word can start a run.
+
+## Build
+
+```
+OPENDOT_SATELLITE=1 tools/build-image.sh
+```
+
+- Only `0` and `1` are accepted. The default is `0`.
+- It needs OpenDot U-Boot. It is refused with `STOCK_LOADER` and with `OPENDOT_UL9_RING=1` or `OPENDOT_UL9_BUTTON=1`.
+- It implies `OPENDOT_MUTE_DIAG=1` (the kernel diagnostic, see [mic.md](mic.md)). Use a separate `OPENDOT_OUT`, or run `tools/build-image.sh linux-dirclean`, when switching.
+- `post-build.sh` refuses to continue if the mute diagnostics fragment is not in the Buildroot configuration.
+- The Image workflow has the matching input `satellite`.
+
+## What the image contains
+
+| Path | Content |
+| --- | --- |
+| `/usr/bin/opendot-agent` | the default static agent, as in every image |
+| `/usr/bin/opendot-agent-satellite` | the agent built with cargo feature `satellite`, dynamically linked with libasound |
+| `/usr/share/opendot/wake-word/okay_nabu.tflite` | the wake word model (0644) |
+| `/usr/share/licenses/opendot-agent/okay_nabu-LICENSE`, `okay_nabu-NOTICE` | Apache-2.0 text and the notice: © 2024-2026 Open Home Foundation, source and commit, SHA-256, unmodified |
+| `/usr/share/licenses/opendot-agent/satellite-crates.txt` | [agent notices](agent-notices.md) for the satellite profile |
+
+The model is never committed. The build fetches it with `tools/wake-word-models.sh --okay-nabu DIR`, which checks the SHA-256 of the model and of the licence, and caches it in the build directory. A hash mismatch or a missing file stops the build. See [wake-word.md](wake-word.md) for the model, its licence and the training data.
+
+An image without the option contains none of these files; the build removes stale ones.
+
+## What the service does
+
+`S60opendot-agent` starts `opendot-agent-supervise`. It uses `/usr/bin/opendot-agent-satellite` when that file is executable (`OPENDOT_AGENT` still overrides). It always passes `--name-file /etc/opendot/name`. With an API key it runs
+
+```
+opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file KEY --mdns wlan0 --name-file /etc/opendot/name --voice ul9 --wake-word /usr/share/opendot/wake-word/okay_nabu.tflite
+```
+
+Without a key the agent runs plaintext on loopback with no voice. Without a readable model, `--wake-word` is left out. A model that is readable but does not load does not stop the service: it logs `wake word: off, …; only the button starts Assist`. A missing or invalid name file falls back to the default name. `opendot-agent check` reads the same name file.
+
+## Ring
+
+The feature `satellite-ring` (it implies `satellite` and the ring writer, not `ul9-improv`) lets the service show its state on the LED ring of the LP5036 controller.
+
+| State | Scene |
+| --- | --- |
+| Listening | Ready, blue |
+| Thinking | Waiting, cyan |
+| Speaking | steady dim cyan, distinct from Waiting |
+| Error | amber (255, 96, 0) for about 2 seconds, never solid red |
+
+The priority is muted, error, listening, thinking, speaking, idle. A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
+
+Nothing waits for the ring: audio and the mute path never depend on a transfer.
+
+**The image does not build this feature yet.** `post-build.sh` builds the feature `satellite` alone, so the shipped service shows nothing on the ring. The reason is the rule below that a failed chip discovery suspends Assist: it is wanted once a ring is approved and would only cost availability before that. To turn the ring on after an approval, set the ceiling as the proposal describes and change the feature in `buildroot/board/cannoli/post-build.sh` to `satellite-ring`.
+
+**Off until a ceiling is approved.** No LED current ceiling is approved for either chip (see the [proposal](peripherals.md#measurements-still-needed)). Until then the service logs `ring: off, unverified LED current limit` once and runs without a ring: no sysfs attribute is opened for writing, the voice has no ring configured, and Assist works as before. There is no command-line or environment override.
+
+**With an approved ceiling** the ring gates listening like the [panel ring monitor](peripherals.md): the microphone opens only while the ring is verified. A ring fault, including a transfer error, a transfer over 500 ms and a panic of the ring worker, never ends the service. It suspends Assist, is logged once, and the ring is reopened with a backoff of 1 second doubling to 60 seconds. Until then the service keeps its handle and sends the release again, after 100 ms and then at growing gaps of up to 1 second, until the ring has confirmed it is dark, because a lit ring cannot be reopened. Assist resumes after the ring has been verified again. A stop that could not confirm the ring dark is not a clean stop. A failure to discover the chip counts as a fault, not as "no ring". If a later attempt finds the chip and its ceiling is not approved, the service logs `ring: off, unverified LED current limit`, stops trying and Assist works without a ring. If the ring worker is lost for any reason, the voice cannot listen.
+
+A clean stop releases the ring (dark) before the process ends, within the stop deadline. It tries again for up to 400 ms if the transfer fails. The fatal exit path (a lost microphone thread) also asks the ring worker to go dark for up to 600 ms, because a ring left lit blocks the next open.
+
+## Key and name
+
+The API key is provisioned as for every image ([home-assistant.md](home-assistant.md)). The name is a separate file, `userdata/opendot/name`, which stage1 copies to `/etc/opendot/name`. The name has 1 to 31 characters: lowercase letters, digits and hyphens, not starting or ending with a hyphen.
+
+```
+tools/opendot-device-name.sh check NAME
+tools/opendot-device-name.sh install NAME root@ECHO [DATA_DIR]
+tools/opendot-device-name.sh install-ram NAME root@ECHO
+```
+
+`install` writes the userdata file (directory 0700, file 0600) and stays for the next boots. `install-ram` writes `/etc/opendot/name` in the running system, restarts the service and reports `NOT ACTIVATED` when that fails. Both change an Echo, so they run under the Echo lock.
+
+## Extra arguments
+
+`/etc/opendot/satellite.args` holds extra arguments, for example for the speaker. One argument per line; no shell evaluation. The supervisor ignores the file when it is a symlink, is writable by group or others, or is over 4 KiB. When the agent fails three times in a row within 5 seconds each, the supervisor drops the extra arguments and starts the plain command. They stay dropped until the supervisor restarts (`S60opendot-agent restart` or a reboot), also after the file was corrected. Any fast failure counts, for example an unusable key, not only one the arguments caused. An argument that lets the agent run for 5 seconds or longer before it fails is never dropped. The image build removes any `satellite.args` from the target.
+
+## Logs
+
+The service output goes through `logger -t opendot-agent` to `/var/log/messages`. `S60opendot-agent status` and `opendot-agent check` report the state.
+
+The microphone reports each change once, and an unchanged failure again only after an hour:
+
+| Line | Meaning |
+| --- | --- |
+| `microphone: open` | capture runs |
+| `microphone: muted` | the switch reads muted, capture is stopped |
+| `microphone: closed after a suspected cut; mute and unmute to open it again` | the samples stopped as if muted while the switch read unmuted; the session stays closed until a mute and an unmute. If the session ends for another reason, a new one starts and has to detect the cut again |
+| `microphone: refused, …; trying again` | the input could not be opened, failed, or the mute state stayed unknown for 2 seconds; the next attempt follows after 1 to 60 seconds |
+| `microphone: …; the service exits` | a worker or the input did not close cleanly; the supervisor starts the service again |

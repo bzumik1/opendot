@@ -14,6 +14,7 @@ pub enum Fault {
     Short(usize),
     Clock(pointer::Error),
     Errno(i32),
+    Routes,
 }
 
 pub trait CapturePcm {

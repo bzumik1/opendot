@@ -1,51 +1,17 @@
 use super::Worker;
 use crate::{
+    hardware_ring::transfer,
     ring_monitor::{Monitor, Request, timed},
     voice::Voice,
 };
-use opendot_peripherals::{
-    files::Tree,
-    indicator::Outcome,
-    ring::{self, Chip},
-    scene::{self, State},
-    sysfs_ring::PanelRing,
-};
+use opendot_peripherals::sysfs_ring::PanelRing;
 use std::{
-    num::NonZeroU8,
     sync::{Arc, mpsc::sync_channel},
     thread,
     time::{Duration, Instant},
 };
 
-fn approved(chip: Chip) -> Option<NonZeroU8> {
-    match chip {
-        Chip::Lp5036 | Chip::Is31fl3246 => None,
-    }
-}
-
-pub(super) fn open() -> Result<PanelRing, String> {
-    let chip = ring::discover(&Tree::new("/sys"))
-        .map_err(|e| e.to_string())?
-        .chip;
-    let ceiling = approved(chip).ok_or("unverified LED current limit")?;
-    PanelRing::open(chip, ceiling).map_err(|e| e.to_string())
-}
-
-fn transfer(ring: &mut PanelRing, request: Request) -> bool {
-    match request {
-        Request::Probe => ring.probe().is_ok(),
-        Request::Show(voice) => matches!(
-            ring.show(&State {
-                mute: scene::Mute::Off,
-                voice,
-                ..State::default()
-            }),
-            Ok(Outcome::Shown)
-        ),
-        Request::Refresh => ring.refresh().is_ok(),
-        Request::Release => ring.release().is_ok(),
-    }
-}
+pub(super) use crate::hardware_ring::open;
 
 struct Shutdown(Arc<Voice>);
 
@@ -100,10 +66,11 @@ mod capture;
 mod tests {
     use super::*;
     use crate::{
+        hardware_ring::approved,
         ring_monitor::{CHECK, MAX_TRANSFER, RETRY},
         voice::{MAX_FRAMES, Mute, Refused, SUBSCRIBE_REQUEST},
     };
-    use opendot_peripherals::health::STABLE;
+    use opendot_peripherals::{health::STABLE, ring::Chip, scene};
 
     fn subscribed(f: impl FnOnce(&Voice, &mut Monitor)) {
         let voice = Voice::synthetic();

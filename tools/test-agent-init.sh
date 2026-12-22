@@ -220,6 +220,46 @@ status=$?
 check '[ "$status" -eq 0 ] && [ "$(cat "$WORK/out")" = "Stopping opendot-agent: OK" ]' "stop succeeds once the lock is released"
 check '[ "$(cat "$WORK/supervise.calls")" = stop ]' "the released stop calls the supervisor once"
 
+cat > "$WORK/satellite" <<'AGENT'
+#!/bin/sh
+echo $$ >> "$FAKE_DIR/pids"
+echo "$*" >> "$FAKE_DIR/satellite.calls"
+trap 'echo term >> "$FAKE_DIR/terms"; exit 0' TERM
+while :; do
+	sleep 0.1
+done
+AGENT
+chmod 755 "$WORK/satellite"
+unset OPENDOT_AGENT
+export OPENDOT_AGENT_SATELLITE="$WORK/satellite" OPENDOT_NAME_FILE="$WORK/name"
+living_satellite() {
+	count=0
+	for pid in $(sort -u "$WORK/pids" 2> /dev/null); do
+		! grep -Fq "$WORK/satellite" "/proc/$pid/cmdline" 2> /dev/null || count=$((count + 1))
+	done
+	echo "$count"
+}
+
+fresh
+rm -f "$WORK/satellite.calls" "$WORK/api.key"
+check 'service start && wait_for "[ \"\$(living_satellite)\" = 1 ]" 30 && [ "$(supervisors)" = 1 ]' "satellite: start runs the satellite binary under one supervisor"
+check '[ "$(head -n 1 "$WORK/satellite.calls")" = "serve --interface wlan0 --listen 127.0.0.1:6053 --name-file $WORK/name" ]' "satellite: without a key it gets loopback and the name file"
+check 'service restart && wait_for "[ \"\$(wc -l < \"$WORK/pids\")\" -eq 2 ] && [ \"\$(living_satellite)\" = 1 ]" 30' "satellite: restart replaces the satellite agent"
+check 'service stop && [ "$(living_satellite)" = 0 ] && [ "$(supervisors)" = 0 ] && [ -z "$(ls "$WORK/run" | grep -v lock)" ]' "satellite: stop ends it and leaves no PID file"
+fresh
+rm -f "$WORK/satellite.calls"
+printf 'synthetic\n' > "$WORK/api.key"
+service start
+wait_for '[ "$(living_satellite)" = 1 ]' 30
+check 'grep -q -e "--voice ul9" "$WORK/satellite.calls" && grep -q -e "--name-file $WORK/name" "$WORK/satellite.calls"' "satellite: with a key it gets the voice and the name file"
+old=$(tail -n 1 "$WORK/pids")
+kill -9 "$(cat "$WORK/run/agent.pid")"
+sleep 0.3
+check '[ "$(living_satellite)" = 1 ]' "satellite: a killed supervisor leaves its satellite agent"
+check 'service stop && wait_for "! grep -Fq \"$WORK/satellite\" /proc/$old/cmdline 2> /dev/null" 60' "satellite: stop ends the satellite agent of a killed supervisor"
+check 'service start && wait_for "[ \"\$(living_satellite)\" = 1 ]" 30 && service restart && wait_for "[ \"\$(living_satellite)\" = 1 ] && [ \"\$(tail -n 1 \"$WORK/pids\")\" != \"$old\" ]" 30' "satellite: start and restart work again afterwards"
+rm -f "$WORK/api.key"
+
 fresh
 check '[ "$(living)" = 0 ] && [ "$(supervisors)" = 0 ]' "no agent and no supervisor is left"
 

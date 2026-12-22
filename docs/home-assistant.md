@@ -316,6 +316,28 @@ The agent is the server; Home Assistant reconnects. On the agent's side:
 - a restart of the agent drops the connection; aioesphomeapi's `ReconnectLogic`, which Home Assistant uses, reconnects with its backoff;
 - with encryption every connection runs a fresh handshake with new ephemeral keys, so nothing of an earlier session is reused.
 
+## The permanent satellite against Home Assistant Core
+
+`sh tools/ha-core-check.sh AGENT satellite MODEL RECORDINGS`, with `AGENT` a static x86-64 build with `--features simulated-voice-input`, `MODEL` the wake word model and `RECORDINGS` the folder that `tools/wake-word-recordings.py` renders (`docs/voice-input.md`). It starts the agent as the service does (`--voice simulated-satellite --wake-word … --name-file …`) next to a real Home Assistant Core 2026.12.2 in a container with `--network none`, and runs `tools/ha-core-satellite-check.py` in it. The model and the recordings are mounted read-only and are never part of the repository. It takes about 5 minutes. The steps:
+1. Without Home Assistant the agent opens its microphone, has the name from the name file, refuses a run and does not listen for the wake word: a spoken one starts nothing. Then the config flow refuses a wrong key and takes the right one, and the entry carries the name file's name.
+2. Wake word runs with and without a pause, and an Action run: one STT call, one pipeline from `run-start` to `run-end`, the satellite idle and listening again.
+3. Mute during a run (`press`, after 0 and after 100 ms): the STT gets no more than the agent had sent at the cut, a start, the Action button and a wake word spoken while muted start nothing, and after `release` (the microphone reopens by itself, about 1 s later) a wake run and an Action run work.
+4. Unknown mute (`events`, `gap`, `xrun`, then a microphone that refuses to open twice) cuts the run and starts nothing until the microphone is open. With the profile `simulated-satellite:unverified`, a switch that cannot be verified never opens the input: a start and the Action button start nothing, there is no audio, no STT call and no run, and the API stays connected.
+5. The answer stage. This build has no speaker, so the answer is reported as not played at once and a wake word cannot be spoken while the unit plays; this is not covered.
+6. `fail`, `unplug`, `stall`, `xrun`, `gap` and `events` under a live API: the connection stays, Home Assistant never shows the satellite unavailable, the input opens again and a wake run works afterwards.
+7. A real Core restart in the same process (`hass.async_stop`, then a second boot on the same configuration folder): the entry persists, the agent reconnects with no action, and a wake run and an Action run work. The same with the restart during an active run.
+8. `SIGTERM` ends the agent with exit code 0 within 4 s, and neither key is in its log.
+
+The simulator runs in real time and the input closes with `input: closed, clock` when a switch reading is 100 ms old. On a busy host that cuts a run and fails the check. It happened twice on 21 and 22 December 2026, both times at the first wake run after a mute, while other builds ran on the host. Three later scenarios run side by side during a build did not repeat it. A stall of the host is the likely cause, not a proven one.
+
+The agent restarts its microphone with a backoff that doubles while a session lasts less than 60 s, so many failures in a row make the next reopen wait longer. The check starts a fresh agent before the step that depends on a quick reopen, and the soak injects a failure at most once in 70 s.
+
+Not covered: audio captured between a Mute press and the cut (the check compares the STT's bytes with the frames the agent counted; `tools/ha-core-input-check.py` looks for sound recorded after the press), a wake word spoken while the input is refused (the simulator plays it only into an open input), mDNS discovery (a container with only `lo` has no second address; the address is given by hand, `tools/ha-core-service-check.sh` covers discovery), a speaker, and where in the audio a wake run starts (the log has no `input: started at frame` for wake runs, so `Content.locate` cannot be used).
+
+`HA_SOAK_MINUTES=N sh tools/ha-core-check.sh AGENT satellite-soak MODEL RECORDINGS` (default 30 minutes) repeats it with a fixed random seed: wake and Action runs, mute presses in and outside runs, input failures, a reconnect of the client, and a Core restart every 10 minutes (every half of the run, if it is shorter than 20 minutes). About once a minute, between two events, it prints the agent's resident memory, open file descriptors and threads, and a summary at the end. It fails on a lost run, a wake word missed four times in a row, a miss rate above 10 %, audio while muted, more descriptors or threads at the end than at the start, and, once the run is longer than 3 minutes, memory that grows by more than 2 MB after the first 3 minutes.
+
+Core 2026.12 treats an `http:` section from YAML as a trial and restarts itself after 5 minutes unless the user confirms it. Both checks confirm it after each start; before they did, a longer soak lost the client at that moment and never got it back, because nothing in the check starts Core again.
+
 ## Verification
 
 What each layer covers, and what it does not:

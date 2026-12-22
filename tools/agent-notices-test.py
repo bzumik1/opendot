@@ -305,12 +305,17 @@ class Ul9ButtonFixture(Ul9RingFixture):
     features = ["ul9-button", "ul9-input"]
 
 
+class SatelliteFixture(Ul9RingFixture):
+    features = ["satellite", "ul9-button", "ul9-input"]
+
+
 FIXTURES = {
     "observer": ObserverFixture,
     "ota": OtaFixture,
     "improv": ImprovFixture,
     "ul9-ring": Ul9RingFixture,
     "ul9-button": Ul9ButtonFixture,
+    "satellite": SatelliteFixture,
 }
 
 
@@ -1305,6 +1310,46 @@ class Ul9Button(Base):
         fixture = self.fixture("ul9-button")
         fixture.drop("snow 0.10.3")
         self.refuse(fixture, "differs from profile ul9-button: missing")
+
+
+class Satellite(Base):
+    def test_lists_the_button_packages_and_the_wake_word_notices(self):
+        satellite = self.fixture("satellite").generate()
+        button = self.fixture("ul9-button").generate()
+        self.assertEqual(notices.PROFILES["satellite"], notices.PROFILES["0"])
+        self.assertIn("25 crates.io packages", satellite)
+        self.assertIn("profile satellite", satellite)
+        for name in ("ring", "cc", "shlex", "untrusted", "find-msvc-tools"):
+            self.assertNotIn(f"Package: {name}\n", satellite)
+        self.assertIn("File: wake-word/NOTICE", satellite)
+        self.assertEqual(satellite.replace("profile satellite", "profile ul9-button"), button)
+
+    def test_rejects_other_feature_sets_and_other_profiles_logs(self):
+        self.refuse(self.fixture("ul9-button"), "features", "satellite")
+        self.refuse(self.fixture("satellite"), "features", "ul9-button")
+        self.refuse(self.fixture("ul9-ring"), "features", "satellite")
+        for features in (
+            ["ul9-button", "ul9-input"],
+            ["satellite"],
+            ["satellite", "ul9-button"],
+            ["satellite", "ul9-button", "ul9-improv", "ul9-input"],
+            ["satellite", "ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
+            [],
+        ):
+            fixture = self.fixture("satellite")
+            fixture.bin_entry()["features"] = features
+            self.refuse(fixture, "features")
+
+    def test_rejects_the_package_graph_of_the_improv_writer(self):
+        fixture = self.fixture("satellite")
+        ring = self.fixture("ul9-ring").registry_entries()
+        fixture.entries.insert(0, next(entry for entry in ring if "#ring@" in entry["package_id"]))
+        self.refuse(fixture, "differs from profile satellite: missing \\[\\], extra .*ring")
+
+    def test_rejects_a_missing_package(self):
+        fixture = self.fixture("satellite")
+        fixture.drop("snow 0.10.3")
+        self.refuse(fixture, "differs from profile satellite: missing")
 
 
 class Command(Base):

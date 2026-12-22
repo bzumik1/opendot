@@ -1,5 +1,5 @@
 #[cfg(feature = "ul9-button")]
-mod buttons;
+pub(crate) mod buttons;
 #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]
 mod demand;
 #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv")))]

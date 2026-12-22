@@ -1,14 +1,28 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 
-AGENT=${OPENDOT_AGENT:-/usr/bin/opendot-agent}
+AGENT_DEFAULT=/usr/bin/opendot-agent
+AGENT_SATELLITE=${OPENDOT_AGENT_SATELLITE:-/usr/bin/opendot-agent-satellite}
+if [ -n "${OPENDOT_AGENT:-}" ]; then
+	AGENT=$OPENDOT_AGENT
+elif [ -f "$AGENT_SATELLITE" ] && [ -x "$AGENT_SATELLITE" ]; then
+	AGENT=$AGENT_SATELLITE
+else
+	AGENT=$AGENT_DEFAULT
+fi
+NAME_FILE=${OPENDOT_NAME_FILE:-/etc/opendot/name}
+ARGS_FILE=${OPENDOT_SATELLITE_ARGS:-/etc/opendot/satellite.args}
+WAKE_MODEL=${OPENDOT_WAKE_MODEL:-/usr/share/opendot/wake-word/okay_nabu.tflite}
+ARGS_LIMIT=4096
+FAST_SECONDS=5
+FAST_LIMIT=3
 KEY=${OPENDOT_API_KEY:-/etc/opendot/api.key}
 INTERFACE=${OPENDOT_INTERFACE:-wlan0}
 ADDRESS_SET=${OPENDOT_ADDRESS_SET:-/run/wifi/address-set}
 PIDFILE=${OPENDOT_PIDFILE:-/run/opendot-agent.pid}
 CHILDFILE=${OPENDOT_CHILDFILE:-/run/opendot-agent.child}
 STOPFILE=$PIDFILE.stopping
-PORT=6053
+PORT=${OPENDOT_PORT:-6053}
 MAX_DELAY=60
 STABLE_SECONDS=60
 
@@ -51,7 +65,7 @@ is_supervisor() {
 is_agent() {
 	alive "$1" || return 1
 	[ -d /proc/self ] || return 0
-	arguments "$1" | grep -Fxq -- "$AGENT" && arguments "$1" | grep -Fxq serve
+	arguments "$1" | grep -Fxq -e "$AGENT" -e "$AGENT_DEFAULT" -e "$AGENT_SATELLITE" && arguments "$1" | grep -Fxq serve
 }
 
 is_child_of() {
@@ -153,6 +167,24 @@ pause() {
 	run_child sleep "$1"
 }
 
+args_file_ok() {
+	[ -e "$ARGS_FILE" ] || [ -L "$ARGS_FILE" ] || return 1
+	if [ -L "$ARGS_FILE" ] || [ ! -f "$ARGS_FILE" ]; then
+		say "ignoring $ARGS_FILE: it is not a plain file"
+		return 1
+	fi
+	writable=$(find "$ARGS_FILE" -maxdepth 0 -perm /022 2> /dev/null) || writable=unknown
+	if [ -n "$writable" ]; then
+		say "ignoring $ARGS_FILE: it is writable by group or others, or its mode cannot be read"
+		return 1
+	fi
+	size=$(wc -c < "$ARGS_FILE" 2> /dev/null | tr -d ' ')
+	if ! numeric "$size" || [ "$size" -gt "$ARGS_LIMIT" ]; then
+		say "ignoring $ARGS_FILE: it is larger than $ARGS_LIMIT bytes or cannot be read"
+		return 1
+	fi
+}
+
 case "${1:-}" in
 "") ;;
 stop) stop_supervisor; exit ;;
@@ -184,12 +216,37 @@ if [ ! -e "$ADDRESS_SET" ]; then
 fi
 
 delay=1
+quick=0
+dropped=
 while :; do
+	extras=0
 	if [ -e "$KEY" ] || [ -L "$KEY" ]; then
-		set -- serve --interface "$INTERFACE" --listen "0.0.0.0:$PORT" --encryption-key-file "$KEY" --mdns "$INTERFACE"
+		set -- serve --interface "$INTERFACE" --listen "0.0.0.0:$PORT" --encryption-key-file "$KEY" --mdns "$INTERFACE" --name-file "$NAME_FILE"
 		say "starting with the key in $KEY, encrypted and reachable on the network"
+		if [ "$AGENT" = "$AGENT_SATELLITE" ]; then
+			set -- "$@" --voice ul9
+			if [ -f "$WAKE_MODEL" ] && [ -r "$WAKE_MODEL" ]; then
+				set -- "$@" --wake-word "$WAKE_MODEL"
+			else
+				say "no readable wake word model at $WAKE_MODEL; the button only"
+			fi
+			if [ -n "$dropped" ]; then
+				say "extra options stay dropped"
+			elif args_file_ok; then
+				base=$#
+				while IFS= read -r line || [ -n "$line" ]; do
+					case "$line" in
+					*[![:space:]]*) set -- "$@" "$line" ;;
+					esac
+				done < "$ARGS_FILE"
+				if [ "$#" -gt "$base" ]; then
+					extras=1
+					say "adding $(($# - base)) options from $ARGS_FILE"
+				fi
+			fi
+		fi
 	else
-		set -- serve --interface "$INTERFACE" --listen "127.0.0.1:$PORT"
+		set -- serve --interface "$INTERFACE" --listen "127.0.0.1:$PORT" --name-file "$NAME_FILE"
 		say "starting without a key ($KEY is missing), plaintext on loopback only"
 	fi
 	started=$(now)
@@ -197,6 +254,17 @@ while :; do
 	ran=$(($(now) - started))
 	[ "$ran" -lt "$STABLE_SECONDS" ] || delay=1
 	say "agent exited with status $status after $ran s; starting again in $delay s"
+	if [ "$extras" = 1 ]; then
+		if [ "$status" -ne 0 ] && [ "$ran" -lt "$FAST_SECONDS" ]; then
+			quick=$((quick + 1))
+			if [ "$quick" -ge "$FAST_LIMIT" ]; then
+				dropped=1
+				say "the agent failed $quick times in a row within $FAST_SECONDS s with the options from $ARGS_FILE; starting without them from now on"
+			fi
+		else
+			quick=0
+		fi
+	fi
 	pause "$delay"
 	delay=$((delay * 2))
 	[ "$delay" -le "$MAX_DELAY" ] || delay=$MAX_DELAY

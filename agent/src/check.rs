@@ -17,7 +17,8 @@ const MAX_MESSAGE: usize = 256;
 const CLIENT_INFO: &str = "opendot-agent check";
 
 pub fn run() -> Result<(), String> {
-    let identity = Identity::new(None, Mac::from_interface(api::DEFAULT_INTERFACE)?)?;
+    let name = crate::name_file::load(Path::new(crate::name_file::DEVICE_NAME_FILE));
+    let identity = Identity::new(name, Mac::from_interface(api::DEFAULT_INTERFACE)?)?;
     let key = NoiseKey::load(Path::new(KEY_FILE), &identity.mac)?;
     probe(PORT, &key, &identity, DEADLINE)
         .map_err(|e| format!("the encrypted API check failed: {e}"))

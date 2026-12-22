@@ -30,6 +30,8 @@ const FAIL: u8 = 7;
 const TAKE: u8 = 8;
 const GIVE: u8 = 9;
 const SLOW: u8 = 10;
+const SPEAKING: u8 = 11;
+const ERROR: u8 = 12;
 
 struct Linked {
     leds: SimulatedLeds,
@@ -87,6 +89,8 @@ impl Request {
             Voice::Idle => IDLE,
             Voice::Ready => READY,
             Voice::Waiting => WAITING,
+            Voice::Speaking => SPEAKING,
+            Voice::Error => ERROR,
         };
         Self(
             op,
@@ -103,16 +107,20 @@ impl Request {
             (RELEASE, 0, 0) => ring.release().map(|()| Outcome::Released),
             (REFRESH, 0, 0) => ring.refresh().map(|()| Outcome::Shown),
             (PROBE, 0, 0) => ring.probe().map(|()| Outcome::Released),
-            (IDLE | READY | WAITING, 0..=100 | 255, 0..=1) => ring.show(&State {
-                mute: Mute::Off,
-                voice: match op {
-                    READY => Voice::Ready,
-                    IDLE => Voice::Idle,
-                    _ => Voice::Waiting,
-                },
-                volume: Volume::new(index),
-                dim: value == 1,
-            }),
+            (IDLE | READY | WAITING | SPEAKING | ERROR, 0..=100 | 255, 0..=1) => {
+                ring.show(&State {
+                    mute: Mute::Off,
+                    voice: match op {
+                        READY => Voice::Ready,
+                        IDLE => Voice::Idle,
+                        SPEAKING => Voice::Speaking,
+                        ERROR => Voice::Error,
+                        _ => Voice::Waiting,
+                    },
+                    volume: Volume::new(index),
+                    dim: value == 1,
+                })
+            }
             (FAIL, _, _) if usize::from(index) < MODULES => {
                 ring.leds_mut().leds.fail_writes(&module(), value);
                 done
@@ -179,7 +187,7 @@ impl Reply {
         let mut header = [0; 5];
         socket.read_exact(&mut header)?;
         let [code, writes, peak, high, low] = header;
-        let shown = matches!(request.0, READY | WAITING | REFRESH)
+        let shown = matches!(request.0, READY | WAITING | SPEAKING | ERROR | REFRESH)
             || (request.0 == IDLE && request.1 != 255);
         if code != 2 && code != u8::from(shown) {
             return Err(io::ErrorKind::InvalidData.into());

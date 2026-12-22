@@ -6,6 +6,8 @@ use crate::{
 pub const READY: Rgb = Rgb::new(0, 0, 255);
 pub const WAITING: Rgb = Rgb::new(0, 255, 255);
 pub const WAITING_DIM: Rgb = Rgb::new(0, 128, 128);
+pub const SPEAKING: Rgb = Rgb::new(0, 40, 40);
+pub const ERROR: Rgb = Rgb::new(255, 96, 0);
 pub const VOLUME: Rgb = Rgb::new(255, 255, 255);
 
 pub type Frame = [Rgb; MODULES];
@@ -24,6 +26,8 @@ pub enum Voice {
     Idle,
     Ready,
     Waiting,
+    Speaking,
+    Error,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +123,47 @@ pub fn frame(state: &State, order: &Order) -> Option<Frame> {
     }
     match (state.voice, state.volume) {
         (Voice::Ready, _) => Some([READY; MODULES]),
+        (Voice::Error, _) => Some([ERROR; MODULES]),
         (_, Some(v)) => Some(volume(v, order)),
+        (Voice::Speaking, None) => Some([SPEAKING; MODULES]),
         (Voice::Waiting, None) if state.dim => Some([WAITING_DIM; MODULES]),
         (Voice::Waiting, None) => Some([WAITING; MODULES]),
         (Voice::Idle, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_new_scenes_light_only_while_unmuted_and_differ_from_the_others() {
+        let order = Order::Unknown;
+        for mute in [Mute::On, Mute::Unknown] {
+            for voice in [Voice::Speaking, Voice::Error] {
+                let state = State {
+                    mute,
+                    voice,
+                    ..State::default()
+                };
+                assert_eq!(frame(&state, &order), None);
+            }
+        }
+        let shown = |voice| {
+            frame(
+                &State {
+                    mute: Mute::Off,
+                    voice,
+                    ..State::default()
+                },
+                &order,
+            )
+        };
+        assert_eq!(shown(Voice::Speaking), Some([SPEAKING; MODULES]));
+        assert_eq!(shown(Voice::Error), Some([ERROR; MODULES]));
+        assert_ne!(SPEAKING, WAITING);
+        assert_ne!(SPEAKING, WAITING_DIM);
+        assert_ne!(ERROR, Rgb::new(255, 0, 0));
+        assert_eq!(shown(Voice::Idle), None);
     }
 }

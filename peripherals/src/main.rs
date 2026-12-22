@@ -59,7 +59,11 @@ fn options(command: &str, args: &[String]) -> Option<Options> {
                 }
             }
             ("simulate", "--voice") => {
-                options.state.voice = Voice::from_phase(value, Capture::Running)?
+                options.state.voice = match value.as_str() {
+                    "speaking" => Voice::Speaking,
+                    "error" => Voice::Error,
+                    _ => Voice::from_phase(value, Capture::Running)?,
+                }
             }
             ("simulate", "--volume") => {
                 options.state.volume = Some(Volume::new(value.parse().ok()?)?);
