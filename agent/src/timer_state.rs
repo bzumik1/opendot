@@ -15,6 +15,7 @@ const MAX_DEPTH: usize = 4;
 const MAX_BOOT: usize = 64;
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const PLAUSIBLE_MS: u64 = 1_767_225_600_000;
+const PAUSE: Duration = Duration::from_secs(1);
 const FLUSH: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,17 +78,16 @@ impl Stamp {
         }
     }
 
-    pub fn since(&self, saved: &Self) -> Duration {
+    pub fn since(&self, saved: &Self) -> Option<Duration> {
         if !saved.boot.is_empty()
             && saved.boot == self.boot
             && let Some(elapsed) = self.clock_ms.checked_sub(saved.clock_ms)
         {
-            return Duration::from_millis(elapsed);
+            return Some(Duration::from_millis(elapsed));
         }
-        match (self.wall_ms, saved.wall_ms) {
-            (Some(now), Some(then)) => Duration::from_millis(now.saturating_sub(then)),
-            _ => Duration::ZERO,
-        }
+        self.wall_ms?
+            .checked_sub(saved.wall_ms?)
+            .map(Duration::from_millis)
     }
 }
 
@@ -491,6 +491,7 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 struct Slot {
     next: Option<String>,
     writing: bool,
+    failing: bool,
     closed: bool,
 }
 
@@ -506,29 +507,29 @@ impl Desk {
     }
 
     fn run(&self, path: &Path) {
-        let mut failing = false;
         let mut slot = self.lock();
         loop {
             if let Some(text) = slot.next.take() {
                 slot.writing = true;
                 drop(slot);
-                match write(path, text.as_bytes()) {
-                    Ok(()) => {
-                        if std::mem::take(&mut failing) {
-                            eprintln!("timers: the state is saved again");
-                        }
-                    }
-                    Err(e) => {
-                        if !std::mem::replace(&mut failing, true) {
-                            eprintln!(
-                                "timers: cannot save the state, {e}; the timers stay in memory and do not survive a restart"
-                            );
-                        }
-                    }
-                }
+                let written = write(path, text.as_bytes());
                 slot = self.lock();
                 slot.writing = false;
+                let failed = std::mem::replace(&mut slot.failing, written.is_err());
                 self.changed.notify_all();
+                drop(slot);
+                match written {
+                    Ok(()) if failed => eprintln!("timers: the state is saved again"),
+                    Err(e) if !failed => eprintln!(
+                        "timers: cannot save the state, {e}; the timers stay in memory and do not survive a restart"
+                    ),
+                    _ => {}
+                }
+                slot = self
+                    .changed
+                    .wait_timeout_while(self.lock(), PAUSE, |slot| !slot.closed)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             } else if slot.closed {
                 return;
             } else {
@@ -560,7 +561,7 @@ impl Store {
         Ok(Self { path, desk })
     }
 
-    pub fn load(&self) -> Option<(Snapshot, Duration)> {
+    pub fn load(&self) -> Option<(Snapshot, Option<Duration>)> {
         let decoded = match read(&self.path) {
             Ok(None) => return None,
             Ok(Some(bytes)) => decode(&bytes).map_err(str::to_string),
@@ -579,6 +580,12 @@ impl Store {
         let text = encode(&Stamp::now(), snapshot);
         self.desk.lock().next = Some(text);
         self.desk.changed.notify_all();
+    }
+
+    pub fn refresh(&self, snapshot: &Snapshot) {
+        if !self.desk.lock().failing {
+            self.put(snapshot);
+        }
     }
 
     pub fn close(&self, deadline: Instant) {
@@ -784,30 +791,30 @@ mod tests {
             wall_ms: Some(PLAUSIBLE_MS + 900_000),
             ..stamp()
         };
-        assert_eq!(same_boot.since(&then), ms(3000));
+        assert_eq!(same_boot.since(&then), Some(ms(3000)));
         let other_boot = Stamp {
             boot: "ff".into(),
             ..same_boot.clone()
         };
-        assert_eq!(other_boot.since(&then), ms(899_993));
+        assert_eq!(other_boot.since(&then), Some(ms(899_993)));
         let no_wall = Stamp {
             wall_ms: None,
             ..other_boot.clone()
         };
-        assert_eq!(no_wall.since(&then), Duration::ZERO);
+        assert_eq!(no_wall.since(&then), None);
         let earlier = Stamp {
             wall_ms: Some(PLAUSIBLE_MS),
             ..other_boot
         };
-        assert_eq!(earlier.since(&then), Duration::ZERO);
+        assert_eq!(earlier.since(&then), None);
         let unknown = Stamp {
             boot: String::new(),
             wall_ms: None,
             ..same_boot
         };
-        assert_eq!(unknown.since(&unknown), Duration::ZERO);
+        assert_eq!(unknown.since(&unknown), None);
         let (first, second) = (Stamp::now(), Stamp::now());
-        assert!(second.since(&first) < Duration::from_secs(5));
+        assert!(second.since(&first).unwrap() < Duration::from_secs(5));
     }
 
     #[test]
@@ -825,7 +832,7 @@ mod tests {
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
         let (snapshot, elapsed) = Store::open(directory.file()).unwrap().load().unwrap();
         assert_eq!(snapshot, sample());
-        assert!(elapsed < Duration::from_secs(5));
+        assert!(elapsed.unwrap() < Duration::from_secs(5));
     }
 
     #[test]
@@ -879,6 +886,34 @@ mod tests {
         assert!(kept.timers[0].remaining_ms > 590_000);
         let book = Book::restore(RING_LIMIT, kept, Duration::ZERO, Instant::now());
         assert_eq!(book.counts(), (2, 0, 0));
+    }
+
+    #[test]
+    fn writes_keep_a_distance_and_the_last_state_is_written_at_the_close() {
+        let directory = Directory::new();
+        let store = Store::open(directory.file()).unwrap();
+        store.put(&Snapshot::default());
+        timers_tests::wait("the first write", || directory.file().exists());
+        store.put(&sample());
+        std::thread::sleep(PAUSE / 4);
+        assert_eq!(store.load().unwrap().0, Snapshot::default());
+        store.close(soon());
+        assert_eq!(store.load().unwrap().0, sample());
+    }
+
+    #[test]
+    fn a_refresh_does_not_retry_a_place_that_failed() {
+        let directory = Directory::new();
+        let place = directory.0.join("later");
+        let store = Store::open(place.join("timers.json")).unwrap();
+        store.put(&sample());
+        timers_tests::wait("the failure", || store.desk.lock().failing);
+        fs::create_dir(&place).unwrap();
+        store.refresh(&sample());
+        assert!(store.desk.lock().next.is_none());
+        store.put(&sample());
+        store.close(soon());
+        assert_eq!(store.load().unwrap().0, sample());
     }
 
     #[test]

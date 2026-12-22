@@ -25,6 +25,7 @@ const MAX_GONE: usize = 64;
 const GAP: Duration = Duration::from_millis(3500);
 const RETRY: Duration = Duration::from_millis(250);
 const INSIST: Duration = Duration::from_secs(30);
+const REFRESH: Duration = Duration::from_secs(60);
 const CUE_LIFE: Duration = Duration::from_secs(8);
 const ACK_LIFE: Duration = Duration::from_secs(2);
 
@@ -502,6 +503,7 @@ struct State {
     chiming: Option<u64>,
     turn: u64,
     refused: bool,
+    refresh: Option<Instant>,
     closed: bool,
     done: bool,
 }
@@ -521,6 +523,7 @@ impl State {
         self.turn += 1;
         self.melody = None;
         self.cue = None;
+        self.refused = false;
         self.chiming.take()
     }
 
@@ -565,6 +568,7 @@ impl State {
                 if let Some(melody) = &mut self.melody {
                     melody.pass = pass.saturating_add(1);
                     melody.next = now + started.length + GAP;
+                    melody.since = melody.next;
                 }
             }
             (Sound::Finished(_), None) => {
@@ -589,7 +593,8 @@ impl State {
         let melody = self.melody.as_ref().map(|melody| melody.next);
         let cue = self.cue.as_ref().map(|cue| cue.next);
         let sound = melody.or(cue).filter(|_| sounds);
-        self.book.next().into_iter().chain(sound).min()
+        let times = [self.book.next(), sound, self.refresh];
+        times.into_iter().flatten().min()
     }
 }
 
@@ -611,17 +616,20 @@ pub struct Timers {
 impl Timers {
     pub fn start(parts: Parts) -> Result<Arc<Self>, String> {
         let now = Instant::now();
-        let book = parts
-            .store
-            .as_ref()
-            .and_then(Store::load)
-            .map(|(saved, elapsed)| Book::restore(parts.limit, saved, elapsed, now));
-        if let Some(book) = &book {
+        let book = parts.store.as_ref().and_then(Store::load).map(|(saved, elapsed)| {
+            let before = saved.timers.len() + saved.ringing.len();
+            let known = elapsed.unwrap_or_default();
+            let book = Book::restore(parts.limit, saved, known, now);
             let (running, paused, ringing) = book.counts();
+            let missed = before.saturating_sub(running + paused + ringing);
             eprintln!(
-                "timers: restored {running} running, {paused} paused and {ringing} ringing timers"
+                "timers: restored {running} running, {paused} paused and {ringing} ringing timers, {missed} ended too long ago"
             );
-        }
+            if elapsed.is_none() && running > 0 {
+                eprintln!("timers: no clock tells how long the device was off, the running timers may end late");
+            }
+            book
+        });
         let timers = Arc::new(Self {
             state: Mutex::new(State {
                 book: book.unwrap_or_else(|| Book::new(parts.limit)),
@@ -632,6 +640,7 @@ impl Timers {
                 chiming: None,
                 turn: 0,
                 refused: false,
+                refresh: None,
                 closed: false,
                 done: false,
             }),
@@ -663,7 +672,7 @@ impl Timers {
             if ticked.expired > 0 {
                 eprintln!("timers: {} rang unattended to the limit", ticked.expired);
             }
-            self.save(&mut state, now);
+            self.save(&mut state, now, false);
             let wanted = state.wanted(now).filter(|_| self.chimer.is_some());
             if let Some(call) = wanted {
                 drop(state);
@@ -698,7 +707,7 @@ impl Timers {
                     .unwrap_or_else(PoisonError::into_inner),
             };
         }
-        self.save(&mut state, Instant::now());
+        self.save(&mut state, Instant::now(), true);
         state.done = true;
         self.changed.notify_all();
     }
@@ -711,14 +720,23 @@ impl Timers {
         chimer.chime(call.sound, call.insist)
     }
 
-    fn save(&self, state: &mut State, now: Instant) {
-        if state.saved == state.book.revision {
+    fn save(&self, state: &mut State, now: Instant, last: bool) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let changed = state.saved != state.book.revision;
+        let due = state.refresh.is_some_and(|at| last || at <= now);
+        if !changed && !due {
             return;
         }
-        state.saved = state.book.revision;
-        if let Some(store) = &self.store {
-            store.put(&state.book.snapshot(now));
+        let snapshot = state.book.snapshot(now);
+        if changed {
+            store.put(&snapshot);
+        } else {
+            store.refresh(&snapshot);
         }
+        state.saved = state.book.revision;
+        state.refresh = (state.book.counts().0 > 0).then(|| now + REFRESH);
     }
 
     fn hush(&self, id: Option<u64>) {
@@ -1390,6 +1408,7 @@ pub(crate) mod tests {
             chiming: None,
             turn: 0,
             refused: false,
+            refresh: None,
             closed: false,
             done: false,
         };
@@ -1429,6 +1448,37 @@ pub(crate) mod tests {
         assert_eq!(calls, 120);
         let call = blocked.wanted(now + INSIST).unwrap();
         assert_eq!((call.sound, call.insist), (Sound::Finished(0), true));
+    }
+
+    #[test]
+    fn speech_in_a_pause_of_the_melody_gets_its_time_before_the_alarm_insists() {
+        let now = Instant::now();
+        let mut state = state(now);
+        let length = secs(3);
+        let mut at = now;
+        for id in 0..9 {
+            let call = state.wanted(at).unwrap();
+            assert!(!call.insist);
+            state.sounded(call, Some(Started { id, length }), at);
+            at += length + GAP;
+        }
+        assert!(at > now + INSIST);
+        let blocked = state.wanted(at).unwrap();
+        assert!(!blocked.insist);
+        state.sounded(blocked, None, at);
+        assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
+        assert!(state.wanted(at + INSIST).unwrap().insist);
+    }
+
+    #[test]
+    fn a_running_timer_is_saved_again_from_time_to_time() {
+        let now = Instant::now();
+        let mut state = state(now);
+        state.book.dismiss();
+        state.mute();
+        assert_eq!(state.next(true), None);
+        state.refresh = Some(now + REFRESH);
+        assert_eq!(state.next(false), Some(now + REFRESH));
     }
 
     #[test]

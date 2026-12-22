@@ -1616,16 +1616,20 @@ impl Voice {
         }
     }
 
+    fn gate_timers(&self, inner: &Inner) {
+        if let Some(timers) = self.timers.get() {
+            timers.gate(inner.mute() == Mute::Off);
+        }
+    }
+
     fn change_mute(&self, change: impl FnOnce(&mut Inner)) {
         let mut inner = self.lock();
         let before = inner.mute();
         change(&mut inner);
         if inner.mute() != before {
             inner.epoch += 1;
-            if let Some(timers) = self.timers.get() {
-                timers.gate(inner.mute() == Mute::Off);
-            }
         }
+        self.gate_timers(&inner);
         if inner.mute() != Mute::Off {
             if before == Mute::Off {
                 inner.closings += 1;
@@ -2272,6 +2276,7 @@ impl Voice {
             return Err(Refused::Outdated);
         }
         inner.mute = Mute::Off;
+        self.gate_timers(&inner);
         inner.enter(None);
         if supervised {
             inner.attempt = inner.owner.as_ref().map(|owner| (owner.id, inner.run));
@@ -2306,6 +2311,7 @@ impl Voice {
             inner.closings += 1;
         }
         inner.mute = Mute::Unknown;
+        self.gate_timers(&inner);
         inner.epoch += 1;
     }
 }
@@ -3193,10 +3199,14 @@ pub(crate) mod tests {
         let (timers, chimer) = timed(&voice);
         timer_event(&mut client, 3, "a", 0);
         crate::timers::tests::wait("the melody", || !chimer.sounds().is_empty());
-        for mute in [Mute::On, Mute::Unknown] {
+        for (count, mute) in [(1, Mute::On), (2, Mute::Unknown)] {
             voice.set_mute(mute);
+            assert_eq!(chimer.silenced.lock().unwrap().len(), count);
             assert_eq!(timers.light(Instant::now()), crate::timers::Light::None);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(chimer.sounds().len(), count);
             voice.set_mute(Mute::Off);
+            crate::timers::tests::wait("the melody again", || chimer.sounds().len() > count);
             assert_ne!(timers.light(Instant::now()), crate::timers::Light::None);
         }
         voice.set_mute(Mute::On);
