@@ -22,6 +22,7 @@ on:
       - "tools/ha_ubi_update.py"
       - "tools/ha_ubi_ssh.py"
       - "tools/ha-ota-check.*"
+      - "tools/ha-uboot-check.*"
       - "tools/ota_client_test.py"
       - "tools/compare-ota-rounds.py"
       - "tools/test-compare-ota-rounds.py"
@@ -55,6 +56,10 @@ jobs:
         run: python3 -IB tools/ota_client_test.py
       - name: Fetch the pinned Home Assistant image
         run: docker pull "$(sh tools/ha-ota-check.sh --print-image)"
+      - name: Check the U-Boot update entity against a scripted controller
+        if: matrix.mode == 'all'
+        timeout-minutes: 5
+        run: tools/ha-uboot-check.sh
       - name: Build static simulator, controller and supervisor
         run: |
           RUSTFLAGS=-Ctarget-feature=+crt-static cargo build --locked --release --target x86_64-unknown-linux-gnu -p opendot-ota-controller -p opendot-ota-sim

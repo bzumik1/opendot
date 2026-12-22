@@ -14,8 +14,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import reports
 from .client import OutcomeUnknown, Refused, Unavailable
-from .const import DOMAIN, JOB_LIMIT
-from .coordinator import OtaConfigEntry, OtaCoordinator, device_info
+from .const import DOMAIN, JOB_LIMIT, UBOOT_JOB_LIMIT
+from .coordinator import OtaConfigEntry, OtaCoordinator, device_info, uboot_unique_id
 from .services import is_direct_operator
 
 PARALLEL_UPDATES = 0
@@ -46,6 +46,11 @@ FAILURES = {
     "trial_not_started",
     "rollback_not_started",
     "rollback_guard_unsupported",
+    "another_loader_running",
+    "running_loader_unknown",
+    "stage_failed",
+    "sync_failed",
+    "trial_unknown",
 }
 
 
@@ -58,6 +63,12 @@ async def async_setup_entry(
             OtaUpdateEntity(coordinator, device) for device in devices
         )
     )
+    coordinator.async_add_for_each_device(
+        lambda devices: async_add_entities(
+            UbootUpdateEntity(coordinator, device) for device in devices
+        ),
+        lambda device: device.get("uboot") is not None,
+    )
 
 
 def _failure(code: str, version: str) -> HomeAssistantError:
@@ -69,38 +80,25 @@ def _failure(code: str, version: str) -> HomeAssistantError:
     )
 
 
-class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
+class ControllerUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
     _attr_has_entity_name = True
-    _attr_name = None
     _attr_device_class = UpdateDeviceClass.FIRMWARE
     _attr_supported_features = (
         UpdateEntityFeature.INSTALL
         | UpdateEntityFeature.PROGRESS
         | UpdateEntityFeature.SPECIFIC_VERSION
     )
+    _job_limit = JOB_LIMIT
 
     def __init__(self, coordinator: OtaCoordinator, device: str) -> None:
         super().__init__(coordinator)
         self._device = device
-        self._attr_unique_id = device
-        self._attr_title = "OpenDot"
         self._attr_device_info = device_info(device)
-
-    @property
-    def _status(self) -> dict[str, Any]:
-        return self.coordinator.data[self._device]
 
     @property
     @override
     def available(self) -> bool:
         return super().available and self._device in self.coordinator.data
-
-    @property
-    @override
-    def installed_version(self) -> str | None:
-        if not self.available or (running := self._status["running"]) is None:
-            return None
-        return running["version"] or f"unregistered-{running['fit_sha256'][:12]}"
 
     @property
     @override
@@ -115,6 +113,95 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
     @override
     def in_progress(self) -> bool:
         return self.available and self._status["job"] is not None
+
+    def _require_operator(self) -> None:
+        if not is_direct_operator(self._context):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="operator_only"
+            )
+        if any(async_should_expose(self.hass, name, self.entity_id) for name in ASSISTANTS):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="exposed_to_assistant"
+            )
+
+    async def _request(self, operation: str, *fields: str, version: str) -> str:
+        try:
+            request = await self.coordinator.client.send(operation, self._device, *fields)
+        except Refused as err:
+            reports.async_answered(self.hass, self._device)
+            code = err.code
+            if operation == "rollback" and code == "malformed":
+                code = "rollback_guard_unsupported"
+            raise _failure(code, version) from err
+        except OutcomeUnknown as err:
+            raise self._unknown(operation, version, err.request) from err
+        except Unavailable as err:
+            reports.async_report_not_sent(
+                self.hass,
+                self.coordinator.config_entry.entry_id,
+                self._device,
+                operation,
+                version,
+            )
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key=reports.NOT_SENT
+            ) from err
+        finally:
+            await self.coordinator.async_refresh()
+        reports.async_answered(self.hass, self._device)
+        return request
+
+    def _unknown(self, operation: str, version: str, request: str) -> HomeAssistantError:
+        reports.async_report_unknown(
+            self.hass,
+            self.coordinator.config_entry.entry_id,
+            self._device,
+            operation,
+            version,
+            request,
+        )
+        return HomeAssistantError(
+            translation_domain=DOMAIN, translation_key=reports.OUTCOME_UNKNOWN
+        )
+
+    async def _run(self, operation: str, *fields: str, version: str) -> None:
+        self._require_operator()
+        request = await self._request(operation, *fields, version=version)
+        try:
+            async with asyncio.timeout(self._job_limit):
+                error = await self.coordinator.client.finished(request)
+        except OutcomeUnknown as err:
+            raise self._unknown(operation, version, request) from err
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="still_open"
+            ) from err
+        finally:
+            await self.coordinator.async_refresh()
+        if error is not None:
+            if operation == "rollback" and error == "trial_not_started":
+                raise _failure("rollback_not_started", version)
+            raise _failure(error, version)
+
+
+class OtaUpdateEntity(ControllerUpdateEntity):
+    _attr_name = None
+
+    def __init__(self, coordinator: OtaCoordinator, device: str) -> None:
+        super().__init__(coordinator, device)
+        self._attr_unique_id = device
+        self._attr_title = "OpenDot"
+
+    @property
+    def _status(self) -> dict[str, Any]:
+        return self.coordinator.data[self._device]
+
+    @property
+    @override
+    def installed_version(self) -> str | None:
+        if not self.available or (running := self._status["running"]) is None:
+            return None
+        return running["version"] or f"unregistered-{running['fit_sha256'][:12]}"
 
     @property
     def _recovery_required(self) -> bool | None:
@@ -214,75 +301,6 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
             "note": status["note"],
         }
 
-    def _require_operator(self) -> None:
-        if not is_direct_operator(self._context):
-            raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="operator_only"
-            )
-        if any(async_should_expose(self.hass, name, self.entity_id) for name in ASSISTANTS):
-            raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="exposed_to_assistant"
-            )
-
-    async def _request(self, operation: str, *fields: str, version: str) -> str:
-        try:
-            request = await self.coordinator.client.send(operation, self._device, *fields)
-        except Refused as err:
-            reports.async_answered(self.hass, self._device)
-            code = err.code
-            if operation == "rollback" and code == "malformed":
-                code = "rollback_guard_unsupported"
-            raise _failure(code, version) from err
-        except OutcomeUnknown as err:
-            raise self._unknown(operation, version, err.request) from err
-        except Unavailable as err:
-            reports.async_report_not_sent(
-                self.hass,
-                self.coordinator.config_entry.entry_id,
-                self._device,
-                operation,
-                version,
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key=reports.NOT_SENT
-            ) from err
-        finally:
-            await self.coordinator.async_refresh()
-        reports.async_answered(self.hass, self._device)
-        return request
-
-    def _unknown(self, operation: str, version: str, request: str) -> HomeAssistantError:
-        reports.async_report_unknown(
-            self.hass,
-            self.coordinator.config_entry.entry_id,
-            self._device,
-            operation,
-            version,
-            request,
-        )
-        return HomeAssistantError(
-            translation_domain=DOMAIN, translation_key=reports.OUTCOME_UNKNOWN
-        )
-
-    async def _run(self, operation: str, *fields: str, version: str) -> None:
-        self._require_operator()
-        request = await self._request(operation, *fields, version=version)
-        try:
-            async with asyncio.timeout(JOB_LIMIT):
-                error = await self.coordinator.client.finished(request)
-        except OutcomeUnknown as err:
-            raise self._unknown(operation, version, request) from err
-        except TimeoutError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key="still_open"
-            ) from err
-        finally:
-            await self.coordinator.async_refresh()
-        if error is not None:
-            if operation == "rollback" and error == "trial_not_started":
-                raise _failure("rollback_not_started", version)
-            raise _failure(error, version)
-
     @override
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
         version = version or self._status["offer"]
@@ -303,3 +321,91 @@ class OtaUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         if (job := self._status["job"]) is None:
             raise _failure("not_in_trial", "-")
         await self._request("abandon", job["request"], version=job["version"])
+
+
+class UbootUpdateEntity(ControllerUpdateEntity):
+    _attr_translation_key = "uboot"
+    _job_limit = UBOOT_JOB_LIMIT
+
+    def __init__(self, coordinator: OtaCoordinator, device: str) -> None:
+        super().__init__(coordinator, device)
+        self._attr_unique_id = uboot_unique_id(device)
+        self._attr_title = "OpenDot U-Boot"
+
+    @property
+    def _status(self) -> dict[str, Any]:
+        return self.coordinator.data[self._device]["uboot"]
+
+    @property
+    @override
+    def available(self) -> bool:
+        return super().available and self.coordinator.data[self._device].get("uboot") is not None
+
+    @property
+    @override
+    def installed_version(self) -> str | None:
+        return self._status["running"] if self.available else None
+
+    @property
+    @override
+    def release_summary(self) -> str | None:
+        if not self.available:
+            return None
+        status = self._status
+        parts = []
+        if (job := status["job"]) and job["trial"] and status["note"] == "commit_unreachable":
+            parts.append(
+                "The controller could not verify reachability for this trial. "
+                "It is withholding confirmation, so the device returns to its proven U-Boot by itself."
+            )
+        elif not job and (last := status["last"]) and last["error"]:
+            parts.append(f"Last U-Boot update to {last['version']} failed: {last['error']}.")
+        if status["note"] == "running_loader_unknown":
+            parts.append(
+                "The controller has no bundle of the U-Boot that runs, so it cannot update it. "
+                "Add a signed bundle of that build."
+            )
+        if status["offer"] in status["blocked"]:
+            parts.append(f"{status['offer']} is blocked on all devices.")
+        return " ".join(parts)[:SUMMARY_LIMIT] or None
+
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        status = self._status
+        job = status["job"]
+        last = status["last"] or {}
+        return {
+            "slot": status["slot"],
+            "loader_state": status["state"],
+            "job_version": job and job["version"],
+            "job_phase": job and ("trial" if job["trial"] else "preparing"),
+            "versions": status["versions"],
+            "blocked_versions": status["blocked"],
+            "last_version": last.get("version"),
+            "last_error": last.get("error"),
+            "note": status["note"],
+        }
+
+    @override
+    async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
+        version = version or self._status["offer"]
+        await self._run("uboot-install", version, version=version)
+
+    async def async_allow_retry(self, version: str) -> None:
+        self._require_operator()
+        await self._request("uboot-allow-retry", version, version=version)
+
+    async def async_rollback(self) -> None:
+        raise self._unsupported()
+
+    async def async_abandon(self) -> None:
+        raise self._unsupported()
+
+    @staticmethod
+    def _unsupported() -> ServiceValidationError:
+        return ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="uboot_unsupported"
+        )

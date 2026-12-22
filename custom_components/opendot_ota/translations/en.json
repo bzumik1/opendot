@@ -20,6 +20,11 @@
           "outcome_unknown": "Result unknown"
         }
       }
+    },
+    "update": {
+      "uboot": {
+        "name": "U-Boot"
+      }
     }
   },
   "issues": {
@@ -68,6 +73,7 @@
   },
   "exceptions": {
     "abandoned": { "message": "The trial of {version} was abandoned. The controller recorded the failure and blocks this build on all devices until a retry is allowed. Abandoning cannot undo writes or recall a confirmation, so the device may already run {version} or confirm it later after repairing its boot record. Check the reported version and whether it is committed." },
+    "another_loader_running": { "message": "The device runs another U-Boot build than {version} after the trial. Check the reported build before trying again." },
     "already_running": { "message": "The device already runs {version}." },
     "approval_not_available": { "message": "The controller could not verify approval for {version}. Check the signed build list before retrying." },
     "attempt_open": { "message": "A trial of this device is still open." },
@@ -86,13 +92,18 @@
     "operator_only": { "message": "Only an administrator can do this, directly and not by voice, a script or an automation." },
     "outcome_unknown": { "message": "The controller may have received the request, but its result is not known. It may have been carried out or may still be running. Do not repeat it. Home Assistant keeps asking the controller and shows an open question in Repairs until the controller has any record of the request or you close it there. Closing it changes nothing about the request." },
     "request_not_sent": { "message": "The controller does not answer, so the request was not sent and nothing was started. Repeat it when the device is available again." },
+    "running_loader_unknown": { "message": "The controller has no signed bundle of the U-Boot build that this device runs, so it cannot prove that build in the first slot. {version} was not written." },
+    "stage_failed": { "message": "{version} could not be written to the inactive U-Boot slot. It was not tried and the device keeps its running U-Boot." },
     "still_open": { "message": "The request is still open. The controller continues with it." },
+    "sync_failed": { "message": "The running U-Boot build failed its trial in the first slot, so {version} was not written. The device is expected to run its proven U-Boot build from the second slot." },
     "transfer_unknown": { "message": "The transfer of {version} was interrupted or its result was lost. It was not repeated and {version} was not tried. The device keeps its running system. Start the update again if you still want it." },
     "rollback_guard_unsupported": { "message": "This controller does not support a rollback that names its target, so it refused the request. Nothing was started. Update the controller before rolling back from Home Assistant." },
     "rollback_target_changed": { "message": "The build that a rollback would start is no longer {version}. Nothing was started. Check the entity and request the rollback again if you still want it." },
     "rollback_not_started": { "message": "Rollback to {version} did not start. The original boot is still running. Check both slots before restarting. If the running files are healthy, you can reinstall the approved version from the controller. If both slots are damaged, use local recovery." },
     "trial_not_started": { "message": "The device refused to start {version} and confirmed it is still on the original boot. Check storage before requesting a rollback. The retained files will be verified again." },
     "trial_failed": { "message": "The trial of {version} failed. The device is expected to return to its committed build." },
+    "trial_unknown": { "message": "The controller did not learn how the U-Boot trial of {version} ended. An unconfirmed trial ends by itself and the device returns to its proven build. {version} is blocked until a retry is allowed." },
+    "uboot_unsupported": { "message": "A U-Boot update cannot be rolled back or abandoned by hand. An unconfirmed trial ends by itself, and an older build is never installed again." },
     "unknown_build": { "message": "{version} is not a build registered for this device." },
     "unknown_device": { "message": "The controller does not know this device." }
   }
