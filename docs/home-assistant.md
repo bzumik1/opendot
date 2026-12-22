@@ -25,6 +25,8 @@ These are the default build's service options.
 | `--mdns` | none | advertise the API over mDNS with the IPv4 address of this interface ([mDNS](#mdns)); needs `--encryption-key-file` and a `--listen` address others can reach |
 | `--mdns-listen` | `0.0.0.0:5353` | UDP address of the mDNS responder (tests put it on loopback) |
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
+| `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice` ([timers-alarms.md](timers-alarms.md)) |
+| `--playback-disabled` | off | takes no value; the agent never plays a sound, also with an output configured |
 | `--sensors` | off | sysfs root to read the CPU temperature and the light channels from, `/sys` on an Echo ([Sensors](#sensors)) |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. On the Echo, `S60opendot-agent` starts `serve` ([The service on the Echo](#the-service-on-the-echo)).
