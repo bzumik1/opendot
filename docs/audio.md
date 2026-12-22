@@ -233,7 +233,17 @@ Saying yes accepts these points:
 3. **A root process can still play louder** than the ceiling: up to 1.5 W for a sine and 2.9 W for a square wave into 3.2 Ω in the worst case. A search of the board files and the agent found no other program that opens the speaker PCM.
 4. **Answers will be very quiet**, a whisper next to the Echo. `--speaker-ceiling-dbfs -12` adds 18 dB. With the gain that fits the evidence best, even full scale in Safe Mode is only about as loud as speech (66 dB at 1 m, estimated). Normal loudness therefore needs a second decision after the test: Safe Mode off with new caps, a limiter against loud bass, and a new review.
 
-Saying no costs only the sound: leave out the last commit. The image then refuses speaker PCM, and an agent started with `--output speaker` does not start its speaker.
+Saying no costs only the sound: leave the commit out. The image then refuses speaker PCM, and an agent started with `--output speaker` does not start its speaker.
+
+### Adding the commit to this tree
+
+The commit is `653141b` "Allow speaker playback" on `t3-hp/speaker-output`. This tree has everything before it and not the commit itself. A trial cherry-pick on 22 December 2026 onto the integrated tree gave:
+
+- **No conflict in code.** `check-sound-dtb.sh`, `mt8519-amazon-cannoli-ro.dts`, `tools/check-ram-audio-fit.py` and `tools/test-audio.sh` apply as they are, and `tools/test-audio.sh` passes 54 of 54 (46 without the commit).
+- **Three conflicts in text**, all because this tree has two device trees. In `.github/workflows/image.yml` the Session A tests take a copy without the property, but of `mt8519-amazon-cannoli-ram.dtb`. In `docs/audio.md` the Session A artifact is that same copy. In `docs/buildroot.md` the Audio row comes from the commit and the Flash row from this tree.
+- **Both device trees get the property**, because `-ram.dts` includes `-ro.dts`, so a RAM boot would allow playback too. A `/delete-property/ opendot,playback-enabled;` in the `/sound` node of `-ram.dts`, with `--playback-disabled` in the second `check-sound-dtb.sh` call of `post-image.sh`, would keep the RAM device tree silent and make the copy in the workflow unnecessary. That is a change to the commit and needs its own review.
+- **The agent needs no change.** The installed satellite already has the speaker output and stays silent without `--output speaker` in `/etc/opendot/satellite.args`. With the commit in the image, that one option starts playback.
+- The hashes of both device trees change, so `tools/test-check-chosen.sh` and [buildroot.md](buildroot.md) need the new ones.
 
 ## RAM-only checks on the USB bench unit (no PCM, no NAND write)
 
