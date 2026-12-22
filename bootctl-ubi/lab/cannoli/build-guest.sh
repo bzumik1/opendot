@@ -54,7 +54,8 @@ aarch64-linux-gnu-strip -o "$root/usr/sbin/opendot-watchdogd" "$work/watchdogd"
 for file in bin/busybox usr/sbin/dropbear usr/bin/dropbearkey etc/passwd etc/shells lib/libc.so lib/ld-musl-aarch64.so.1 etc/init.d/S99opendot-boot; do
 	cp -a "$source_root/$file" "$root/$file"
 done
-qemu-aarch64 "$source_root/bin/busybox" --list | while read -r applet; do
+applets=$(qemu-aarch64 -L "$source_root" "$source_root/bin/busybox" --list)
+for applet in $applets; do
 	[ -e "$root/bin/$applet" ] || ln -s busybox "$root/bin/$applet"
 done
 cp "$repo/buildroot/board/cannoli/S45opendot-ota" "$root/etc/init.d/S45opendot-ota"
