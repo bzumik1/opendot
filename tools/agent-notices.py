@@ -14,6 +14,7 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
 OBSERVER_LOCAL = {"opendot-bootctl": "bootctl", "opendot-bootctl-ubi": "bootctl-ubi"}
 IMPROV_LOCAL = {"opendot-peripherals": "peripherals"}
+DATASTORE_LOCAL = {"opendot-datastore": "datastore"}
 RUST_TARGET = "aarch64-unknown-linux-musl"
 SPDX = re.compile(r"^[A-Za-z0-9.+() -]+$")
 NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|unlicense|patents|copyright|acknowledge?ments?|authors|credits|attribution)", re.IGNORECASE)
@@ -116,6 +117,7 @@ IMPROV_PACKAGES = (
     "untrusted 0.9.0",
 )
 IMPROV = {key: {**BASE, **HTTPS}[key] for key in IMPROV_PACKAGES}
+DATASTORE = {"libc 0.2.191": BASE["libc 0.2.191"]}
 UL9_RING = {
     **BASE,
     **{key: HTTPS[key] for key in (
@@ -132,6 +134,7 @@ PROFILES = {
     "1": {**BASE, **HTTPS},
     "observer": OBSERVER,
     "improv": IMPROV,
+    "datastore": DATASTORE,
     "ul9-ring": UL9_RING,
     "ul9-button": BASE,
 }
@@ -160,6 +163,15 @@ IMPROV_BUILD = {
     "features": ["improv-read", "improv-store"],
     "target": RUST_TARGET,
 }
+DATASTORE_BUILD = {
+    "title": "OpenDot data store",
+    "lock": "Cargo.lock",
+    "package": "opendot-datastore",
+    "binary": "opendot-data-save",
+    "local": DATASTORE_LOCAL,
+    "features": [],
+    "target": RUST_TARGET,
+}
 UL9_RING_BUILD = {
     **AGENT_BUILD,
     "local": {**LOCAL, "voice-input": "voice-input", "micprobe": "tools/micprobe", "wake-word": "wake-word"},
@@ -173,6 +185,7 @@ BUILDS = {
     "1": AGENT_BUILD,
     "observer": OBSERVER_BUILD,
     "improv": IMPROV_BUILD,
+    "datastore": DATASTORE_BUILD,
     "ul9-ring": UL9_RING_BUILD,
     "ul9-button": UL9_BUTTON_BUILD,
 }
