@@ -8,6 +8,7 @@ import re
 import signal
 import time
 
+from homeassistant.components.http import config as http_config
 from homeassistant.config_entries import ConfigEntryState
 
 spec = importlib.util.spec_from_file_location("wake", pathlib.Path(__file__).with_name("ha-core-wake-check.py"))
@@ -94,6 +95,13 @@ class Home:
         )
         check(self.hass is not None and not self.hass.config.recovery_mode, f"{label}: Home Assistant starts")
         await self.hass.async_start()
+        store = self.hass.data[http_config.DATA_STORE]
+        if store.pending is not None:
+            await store.async_promote_pending()
+        check(
+            store.pending is None and store.revert_deadline is None,
+            f"{label}: the HTTP configuration is confirmed, so Home Assistant does not restart itself",
+        )
 
     async def stop(self):
         hass, self.hass = self.hass, None

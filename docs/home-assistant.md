@@ -336,6 +336,8 @@ Not covered: audio captured between a Mute press and the cut (the check compares
 
 `HA_SOAK_MINUTES=N sh tools/ha-core-check.sh AGENT satellite-soak MODEL RECORDINGS` (default 30 minutes) repeats it with a fixed random seed: wake and Action runs, mute presses in and outside runs, input failures, a reconnect of the client, and a Core restart every 10 minutes (every half of the run, if it is shorter than 20 minutes). Each minute it prints the agent's resident memory, open file descriptors and threads, and a summary at the end. It fails on a lost run, a wake word missed four times in a row, a miss rate above 10 %, audio while muted, more descriptors or threads at the end than at the start, and, once the run is longer than 3 minutes, memory that grows by more than 2 MB after the first 3 minutes.
 
+Core 2026.12 treats an `http:` section from YAML as a trial and restarts itself after 5 minutes unless the user confirms it. Both checks confirm it after each start; before they did, a longer soak lost the client at that moment and never got it back, because nothing in the check starts Core again.
+
 ## Verification
 
 What each layer covers, and what it does not:
