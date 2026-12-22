@@ -16,7 +16,7 @@ cd "$repo/bootctl-ubi/pair"
 nice -n 19 cargo test --locked --target aarch64-unknown-linux-musl --test guest --no-run --message-format=json > "$work/build-pair.json"
 guest=$(jq -r 'select(.target.name? == "guest" and .executable != null) | .executable' "$work/build-pair.json" | tail -n 1)
 aarch64-linux-gnu-strip -o "$root/init" "$guest"
-cargo build --manifest-path ../Cargo.toml --locked --target aarch64-unknown-linux-musl --features lab-install --bin opendot-ubi-install
+cargo build --manifest-path ../Cargo.toml --locked --target aarch64-unknown-linux-musl --features lab-install,volume-update-writer --bin opendot-ubi-install
 mkdir -p "$root/usr/bin"
 aarch64-linux-gnu-strip -o "$root/usr/bin/opendot-ubi-install" "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/debug/opendot-ubi-install"
 aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \

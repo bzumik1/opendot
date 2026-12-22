@@ -7,8 +7,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn receive() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().skip(1).eq(["--writer"]) {
+        println!("{}", bootctl_ubi::install::SLOT_WRITER);
+        return Ok(());
+    }
     if !std::env::args_os().skip(1).eq(["--receive"]) {
-        return Err("usage: opendot-ubi-install --receive".into());
+        return Err("usage: opendot-ubi-install --receive | --writer".into());
     }
     let mut store = UbiStore::open()?;
     let running = RunningSystem::read()?;
