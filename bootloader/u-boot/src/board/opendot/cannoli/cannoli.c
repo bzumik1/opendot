@@ -37,6 +37,7 @@
 #include "opendot_ab.h"
 #include "opendot_diag.h"
 #include "opendot_fit.h"
+#include "opendot_stamp.h"
 #include "telemetry.h"
 
 #define OD_WDT_STA 0x1000700cUL
@@ -47,7 +48,9 @@
 #define OD_MANUAL_DELAY "30"
 #define OD_FIT_ENV "od_fit"
 #define OD_FIT_SHA256_PROP "opendot,fit-sha256"
+#define OD_BUILD_PROP "opendot,uboot-build"
 #define OD_BOOTCMD "opendot_boot; reset"
+#define OD_STOP_BOOTCMD "reset"
 #define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
 static struct od_decision od_boot;
@@ -386,6 +389,12 @@ static void od_report(const struct od_decision *d)
 	       d->state);
 }
 
+static void od_stop(void)
+{
+	env_set("bootdelay", OD_MANUAL_DELAY);
+	env_set("bootcmd", OD_STOP_BOOTCMD);
+}
+
 int board_late_init(void)
 {
 	const bool usb_diag = IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT);
@@ -418,9 +427,13 @@ int board_late_init(void)
 	if (!usb_diag)
 		od_stage("decide", 'd');
 
-	if (usb_diag || !IS_ENABLED(CONFIG_MTD_UBI) ||
-	    od_boot.action == OD_ACTION_DIAGNOSTICS)
+	if (usb_diag || !IS_ENABLED(CONFIG_MTD_UBI))
 		return 0;
+
+	if (od_boot.action == OD_ACTION_DIAGNOSTICS) {
+		od_stop();
+		return 0;
+	}
 
 	od_write_state(&od_boot);
 
@@ -436,8 +449,10 @@ int board_late_init(void)
 	}
 #endif
 
-	if (od_boot.action == OD_ACTION_STOP)
+	if (od_boot.action == OD_ACTION_STOP) {
+		od_stop();
 		return 0;
+	}
 
 	snprintf(bootargs, sizeof(bootargs), "androidboot.slot_suffix=_%c",
 		 od_slot_letter(od_boot.slot));
@@ -491,7 +506,7 @@ static int od_fdt_entry(void *blob)
 	return err;
 }
 
-static int od_fdt_drop_fit_sha256(void *blob)
+static int od_fdt_drop(void *blob, const char *name)
 {
 	int node = fdt_path_offset(blob, "/chosen");
 	int err;
@@ -502,7 +517,7 @@ static int od_fdt_drop_fit_sha256(void *blob)
 		return node;
 
 	do {
-		err = fdt_delprop(blob, node, OD_FIT_SHA256_PROP);
+		err = fdt_delprop(blob, node, name);
 	} while (!err);
 
 	return err == -FDT_ERR_NOTFOUND ? 0 : err;
@@ -511,6 +526,7 @@ static int od_fdt_drop_fit_sha256(void *blob)
 static int od_fdt_chosen(void *blob)
 {
 	char slot[2] = { od_slot_letter(od_boot.slot), '\0' };
+	char build[OD_STAMP_HEX_SIZE];
 	int node;
 	int err;
 
@@ -533,6 +549,8 @@ static int od_fdt_chosen(void *blob)
 	if (!err)
 		err = fdt_setprop_string(blob, node, "opendot,uboot",
 					 PLAIN_VERSION);
+	if (!err && od_stamp_hex(&od_stamp, build))
+		err = fdt_setprop_string(blob, node, OD_BUILD_PROP, build);
 #if IS_ENABLED(CONFIG_MTD_UBI)
 	if (!err && od_fit_booting_sha256())
 		err = fdt_setprop(blob, node, OD_FIT_SHA256_PROP,
@@ -548,7 +566,9 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 			       IS_ENABLED(OD_DIAG);
 	int err;
 
-	err = od_fdt_drop_fit_sha256(blob);
+	err = od_fdt_drop(blob, OD_FIT_SHA256_PROP);
+	if (!err)
+		err = od_fdt_drop(blob, OD_BUILD_PROP);
 	if (err)
 		return err;
 #if IS_ENABLED(CONFIG_MTD_UBI)

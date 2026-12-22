@@ -34,6 +34,10 @@ on:
       - tools/sandbox-run.sh
       - tools/test-sandbox-run.sh
       - tools/replay-fit-offline.sh
+      - tools/uboot-source-id.sh
+      - tools/make-uboot-pair.sh
+      - ota/src/loader_tool.rs
+      - ota/src/bin/opendot-uboot.rs
       - .github/workflows/bootloader.yml
   pull_request:
     paths:
@@ -67,6 +71,10 @@ on:
       - tools/sandbox-run.sh
       - tools/test-sandbox-run.sh
       - tools/replay-fit-offline.sh
+      - tools/uboot-source-id.sh
+      - tools/make-uboot-pair.sh
+      - ota/src/loader_tool.rs
+      - ota/src/bin/opendot-uboot.rs
       - .github/workflows/bootloader.yml
 permissions:
   contents: read
@@ -85,12 +93,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends bc bison build-essential ca-certificates device-tree-compiler efitools flex gcc-aarch64-linux-gnu git libssl-dev python3 python3-dev python3-setuptools shellcheck swig uuid-dev libgnutls28-dev
       - name: Check the scripts
         run: |
-          for f in build-bootloader.sh make-ram-linux-fit.sh fit-key.sh sign-fit.sh check-cannoli-fit.sh test-cannoli-fit.sh linux-fit-inputs.sh test-fit-signatures.sh sandbox-run.sh test-sandbox-run.sh test-sign-key.sh test-linux-fit-signatures.sh load-slot-sandbox.sh test-load-slot.sh export-handover.sh replay-handover-offline.sh replay-fit-offline.sh check-uboot-fit-signature.sh fetch-pinned-source.sh test-fetch-pinned-source.sh; do
+          for f in build-bootloader.sh make-ram-linux-fit.sh fit-key.sh sign-fit.sh check-cannoli-fit.sh test-cannoli-fit.sh linux-fit-inputs.sh test-fit-signatures.sh sandbox-run.sh test-sandbox-run.sh test-sign-key.sh test-linux-fit-signatures.sh load-slot-sandbox.sh test-load-slot.sh export-handover.sh replay-handover-offline.sh replay-fit-offline.sh check-uboot-fit-signature.sh fetch-pinned-source.sh test-fetch-pinned-source.sh uboot-source-id.sh make-uboot-pair.sh; do
             sh -n "tools/$f"
           done
           python3 -I -c 'compile(open("tools/check-system-binding.py").read(), "check-system-binding.py", "exec")'
           python3 -I -c 'compile(open("tools/sign-with-key.py").read(), "sign-with-key.py", "exec")'
-          shellcheck -x -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/sandbox-run.sh tools/test-sandbox-run.sh tools/test-sign-key.sh tools/test-linux-fit-signatures.sh tools/load-slot-sandbox.sh tools/test-load-slot.sh tools/export-handover.sh tools/replay-handover-offline.sh tools/replay-fit-offline.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh
+          shellcheck -x -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/fit-key.sh tools/sign-fit.sh tools/check-cannoli-fit.sh tools/test-cannoli-fit.sh tools/linux-fit-inputs.sh tools/test-fit-signatures.sh tools/sandbox-run.sh tools/test-sandbox-run.sh tools/test-sign-key.sh tools/test-linux-fit-signatures.sh tools/load-slot-sandbox.sh tools/test-load-slot.sh tools/export-handover.sh tools/replay-handover-offline.sh tools/replay-fit-offline.sh tools/check-uboot-fit-signature.sh tools/fetch-pinned-source.sh tools/test-fetch-pinned-source.sh tools/uboot-source-id.sh tools/make-uboot-pair.sh
       - name: Model the loader update interruptions offline
         run: python3 -I -B bootloader/u-boot/tests/test_loader_update.py
       - name: Test the source fetch against a failing server
@@ -111,6 +119,12 @@ jobs:
           set -o pipefail
           crt="$RUNNER_TEMP/fit-test-key/opendot-test.crt"
           OPENDOT_FIT_PUBKEY="$crt" OPENDOT_FIT_PUBKEY_SHA256="$(tools/fit-key.sh fingerprint "$crt")" OPENDOT_JOBS=$(nproc) tools/build-bootloader.sh out/bootloader 2>&1 | tee bootloader.log
+      - name: Pack the loader pair for an update over Wi-Fi
+        run: |
+          set -o pipefail
+          cargo build --locked -p opendot-ota-controller --bin opendot-uboot
+          test -z "$(git status --porcelain)"
+          tools/make-uboot-pair.sh target/debug/opendot-uboot out/bootloader 2026.10 1 "$RUNNER_TEMP/uboot-pair" 2>&1 | tee uboot-pair.log
       - name: Test FIT signatures on the host and in the sandbox
         run: |
           set -o pipefail
