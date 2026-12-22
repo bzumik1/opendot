@@ -51,7 +51,7 @@ aarch64-linux-gnu-gcc -c -O2 -Wall -Wextra -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 aarch64-linux-gnu-gcc -static -o "$work/watchdogd" "$work/watchdogd.o" "$work/shim.o"
 aarch64-linux-gnu-strip -o "$root/usr/sbin/opendot-watchdogd" "$work/watchdogd"
 
-for file in bin/busybox usr/sbin/dropbear usr/bin/dropbearkey etc/passwd etc/shells lib/libc.so lib/ld-musl-aarch64.so.1 etc/init.d/S99opendot-boot; do
+for file in bin/busybox usr/sbin/ubiupdatevol usr/sbin/dropbear usr/bin/dropbearkey etc/passwd etc/shells lib/libc.so lib/ld-musl-aarch64.so.1 etc/init.d/S99opendot-boot; do
 	cp -a "$source_root/$file" "$root/$file"
 done
 applets=$(qemu-aarch64 -L "$source_root" "$source_root/bin/busybox" --list)

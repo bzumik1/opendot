@@ -18,7 +18,7 @@ sh bootctl-ubi/lab/cannoli/run.sh
 sh bootctl-ubi/lab/cannoli/run.sh s1 s4
 ```
 
-- `LAB_DROPBEAR_ROOT` is an unpacked Buildroot system of the Echo. The guest takes BusyBox, Dropbear, musl and the boot script `S99opendot-boot` from it.
+- `LAB_DROPBEAR_ROOT` is an unpacked Buildroot system of the Echo. The guest takes BusyBox, `ubiupdatevol`, Dropbear, musl and the boot script `S99opendot-boot` from it.
 - `LAB_NET_IMAGE` is the kernel of the [pair lab](bootctl-ubi-lab.md). It has no guard and plays the parts that are not the running Linux: flashing over USB and the choice of U-Boot.
 - `LAB_QEMU_IMAGE` is the container image with QEMU that the other labs use.
 - `LAB_CANNOLI_OUT` moves the output from `out/ubi-lab-cannoli`, `LAB_CANNOLI_KERNEL` names another kernel and `LAB_BLOCKS` sets the size of the system images in blocks of 4096 bytes (64 by default).
