@@ -1,8 +1,10 @@
 use crate::{
+    chime,
     http_source::{self, Body, Limits, Origin, Refusal},
     output::{Order, Output, Playback},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
+    timers::{Chimer, Sound, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -22,6 +24,7 @@ use std::{
 const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
+const CHIME_BLOCK: usize = 1920;
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
     channels: 1,
@@ -205,9 +208,17 @@ pub struct Report {
     pub outcome: Outcome,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Speech,
+    Media,
+    Chime,
+}
+
 #[derive(Clone)]
 struct Job {
     id: u64,
+    part: Part,
     cancel: Arc<AtomicBool>,
     fetch: Arc<AtomicBool>,
     why: Arc<OnceLock<Outcome>>,
@@ -325,11 +336,13 @@ impl Drop for Worker {
 }
 
 type Listening = Box<dyn Fn() -> bool + Send + Sync>;
+type OnStop = Box<dyn Fn() + Send + Sync>;
 
 pub struct Player {
     sources: Vec<Origin>,
     limits: Limits,
     listening: Listening,
+    on_stop: OnceLock<OnStop>,
     shared: Arc<Shared>,
 }
 
@@ -345,6 +358,7 @@ impl Player {
             sources,
             limits,
             listening,
+            on_stop: OnceLock::new(),
             shared: Arc::new(Shared {
                 sink: Mutex::new(Attenuated::new(sink, Arc::clone(&output))),
                 output,
@@ -354,6 +368,10 @@ impl Player {
                 handles: Mutex::default(),
             }),
         }
+    }
+
+    pub fn on_stop(&self, observer: OnStop) -> bool {
+        self.on_stop.set(observer).is_ok()
     }
 
     fn admit(&self, url: &str) -> Result<Target, String> {
@@ -447,14 +465,18 @@ impl Player {
         self.shared.take(&mut state, |_| true, Outcome::Stopped);
     }
 
-    fn replace(&self) -> Option<Job> {
-        let mut state = self.shared.lock();
+    fn replace(&self, part: Part) -> Option<Job> {
+        self.replace_locked(&mut self.shared.lock(), part)
+    }
+
+    fn replace_locked(&self, state: &mut State, part: Part) -> Option<Job> {
         if state.closed {
             return None;
         }
         state.next_id += 1;
         let job = Job {
             id: state.next_id,
+            part,
             cancel: Arc::default(),
             fetch: Arc::default(),
             why: Arc::default(),
@@ -471,12 +493,14 @@ impl Player {
         self.refuse_broken()?;
         let target = self.admit(url)?;
         let worker = self.worker()?;
-        let job = self.replace().ok_or(STOPPING)?;
+        let part = if cue { Part::Speech } else { Part::Media };
+        let job = self.replace(part).ok_or(STOPPING)?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
         }
         let task = Task {
+            sound: None,
             cue,
             targets: vec![target],
             limits: self.limits,
@@ -497,7 +521,58 @@ impl Playback for Player {
     }
 
     fn stop(&self) {
+        if let Some(observer) = self.on_stop.get() {
+            observer();
+        }
         self.shared.end(Outcome::Stopped);
+    }
+}
+
+impl Chimer for Player {
+    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+        self.refuse_broken()?;
+        if (self.listening)() {
+            return Err("the voice input is open".into());
+        }
+        let worker = self.worker()?;
+        let job = {
+            let mut state = self.shared.lock();
+            let alarm = matches!(sound, Sound::Finished(_));
+            match state.current.as_ref().map(|job| job.part) {
+                None => {}
+                Some(Part::Chime) => return Err("another sound is playing".into()),
+                Some(Part::Media) if alarm => {}
+                Some(_) if alarm && insist => {}
+                Some(_) => return Err("the output is in use".into()),
+            }
+            let job = self
+                .replace_locked(&mut state, Part::Chime)
+                .ok_or(STOPPING)?;
+            self.shared.output.set_playing(false);
+            job
+        };
+        let id = job.id;
+        if (self.listening)() {
+            self.shared.end_job(id, Outcome::Interrupted);
+            return Err("the voice input is open".into());
+        }
+        let task = Task {
+            sound: Some(sound),
+            cue: false,
+            targets: Vec::new(),
+            limits: self.limits,
+            order: Order::now(),
+            job,
+        };
+        self.spawn(worker, task, None)?;
+        Ok(Started {
+            id,
+            length: chime::length(sound),
+        })
+    }
+
+    fn silence(&self, id: u64) {
+        self.shared.end_job(id, Outcome::Stopped);
     }
 }
 
@@ -509,9 +584,10 @@ impl Speaker for Player {
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.worker()?;
-        let job = self.replace().ok_or(STOPPING)?;
+        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         let id = job.id;
         let task = Task {
+            sound: None,
             cue: false,
             targets,
             limits: self.limits,
@@ -553,6 +629,7 @@ struct Target {
 }
 
 struct Task {
+    sound: Option<Sound>,
     cue: bool,
     targets: Vec<Target>,
     limits: Limits,
@@ -621,6 +698,9 @@ impl Task {
         report: &mut Report,
         pending: &mut bool,
     ) -> Result<(), String> {
+        if let Some(sound) = self.sound {
+            return self.synthesized(sink, report, pending, sound);
+        }
         let mut targets = self.targets.iter();
         if self.cue
             && let Some(target) = targets.next()
@@ -644,6 +724,30 @@ impl Task {
             *pending = true;
             self.stream(shared, sink, report, opened)?;
         }
+        Ok(())
+    }
+
+    fn synthesized(
+        &self,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        pending: &mut bool,
+        sound: Sound,
+    ) -> Result<(), String> {
+        let pcm = chime::pcm(sound);
+        if self.job.cancelled() {
+            return Ok(());
+        }
+        sink.begin(chime::FORMAT);
+        *pending = true;
+        report.format = Some(chime::FORMAT);
+        for block in pcm.chunks(CHIME_BLOCK) {
+            if !sink.write(block, &self.job.cancel) {
+                return Err(output_failed());
+            }
+            report.frames += (block.len() / chime::FORMAT.frame_bytes()) as u64;
+        }
+        report.seconds = report.frames as f64 / f64::from(chime::FORMAT.rate);
         Ok(())
     }
 

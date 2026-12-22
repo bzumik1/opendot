@@ -1,6 +1,7 @@
 use crate::proto::{Fields, FrameError, Message, Value};
 #[cfg(feature = "announce-https")]
 use crate::session_time::Clock;
+use crate::timers::{self, Dismissal, Timers};
 #[cfg(feature = "announce")]
 use crate::{
     output::Order,
@@ -56,7 +57,7 @@ const DEFAULT_FRAMES: u32 = 94;
 const MAX_LINE: u64 = 64;
 const CLOSE_MARGIN: Duration = Duration::from_millis(250);
 
-pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status";
+pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status, timers, dismiss";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Supply {
@@ -181,6 +182,15 @@ pub enum Refused {
     Signalling,
     Stopping,
     OutputFailed,
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-peripherals",
+            feature = "simulated-voice-input",
+            all(feature = "ul9-button", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    Dismissed,
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     Outdated,
 }
@@ -202,6 +212,7 @@ impl fmt::Display for Refused {
             Self::Signalling => f.write_str("the signalling is not verified"),
             Self::Stopping => f.write_str("the agent stops"),
             Self::OutputFailed => f.write_str("the output failed"),
+            Self::Dismissed => f.write_str("it silenced the finished timer"),
             Self::Outdated => f.write_str("the conditions changed since it was heard"),
         }
     }
@@ -290,6 +301,11 @@ pub struct Status {
         all(feature = "panel-ring", opendot_ul9)
     ))]
     pub failures: u64,
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "panel-ring", opendot_ul9)
+    ))]
+    pub timer: Option<timers::Light>,
     #[cfg(feature = "simulated-peripherals")]
     pub output_healthy: bool,
     #[cfg(any(
@@ -833,6 +849,7 @@ pub struct Voice {
     observer: OnceLock<Observer>,
     #[cfg(feature = "announce")]
     speaker: OnceLock<Arc<dyn Speaker>>,
+    timers: OnceLock<Arc<Timers>>,
     closing: OnceLock<Instant>,
     released: Condvar,
 }
@@ -899,6 +916,7 @@ impl Voice {
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
             speaker: OnceLock::new(),
+            timers: OnceLock::new(),
             closing: OnceLock::new(),
             released: Condvar::new(),
         }
@@ -907,6 +925,42 @@ impl Voice {
     #[cfg(feature = "announce")]
     pub fn set_speaker(&self, speaker: Arc<dyn Speaker>) -> bool {
         self.speaker.set(speaker).is_ok()
+    }
+
+    pub fn set_timers(&self, timers: Arc<Timers>) -> bool {
+        let inner = self.lock();
+        let open = inner.mute() == Mute::Off;
+        let set = self.timers.set(Arc::clone(&timers)).is_ok();
+        if set {
+            timers.gate(open);
+        }
+        set
+    }
+
+    pub fn occupied(&self) -> bool {
+        let inner = self.lock();
+        inner.phase != Phase::Idle || inner.responding
+    }
+
+    fn dismiss(&self, by: Dismissal) -> bool {
+        self.timers.get().is_some_and(|timers| timers.dismiss(by))
+    }
+
+    fn timer(&self, id: u64, payload: &[u8]) -> io::Result<()> {
+        let Some(timers) = self.timers.get() else {
+            return Ok(());
+        };
+        let event = timers::decode(payload).map_err(malformed)?;
+        let inner = self.lock();
+        let waits = inner.waiting.as_ref().is_some_and(|w| w.client.id == id);
+        let known = inner.owned_by(id) || waits;
+        drop(inner);
+        match event {
+            _ if !known => eprintln!("timers: ignored, the client is not subscribed"),
+            Ok(event) => timers.receive(event),
+            Err(reason) => eprintln!("timers: refused, {reason}"),
+        }
+        Ok(())
     }
 
     #[cfg(feature = "announce")]
@@ -1041,11 +1095,15 @@ impl Voice {
     }
 
     pub fn features(&self) -> u64 {
+        let mut features = FEATURES;
         #[cfg(feature = "announce")]
         if self.speaker.get().is_some() {
-            return FEATURES | FEATURE_ANNOUNCE;
+            features |= FEATURE_ANNOUNCE;
         }
-        FEATURES
+        if self.timers.get().is_some() {
+            features |= timers::FEATURE;
+        }
+        features
     }
 
     fn lock(&self) -> Locked<'_> {
@@ -1145,6 +1203,11 @@ impl Voice {
                 all(feature = "panel-ring", opendot_ul9)
             ))]
             failures: inner.failures,
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "panel-ring", opendot_ul9)
+            ))]
+            timer: self.timers.get().map(|timers| timers.light(Instant::now())),
             #[cfg(feature = "simulated-peripherals")]
             output_healthy: self.healthy(),
             #[cfg(any(
@@ -1188,6 +1251,9 @@ impl Voice {
             || inner.epoch.wrapping_add(self.generation()) != epoch
         {
             return Err(Refused::Outdated);
+        }
+        if self.dismiss(Dismissal::WakeWord) {
+            return Err(Refused::Dismissed);
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
@@ -1341,6 +1407,9 @@ impl Voice {
             return Err(Refused::Outdated);
         }
         if press.idle {
+            if self.dismiss(Dismissal::Action) {
+                return Err(Refused::Dismissed);
+            }
             self.begin(inner, MAX_FRAMES, None)
         } else {
             self.stop_locked(inner);
@@ -1553,6 +1622,9 @@ impl Voice {
         change(&mut inner);
         if inner.mute() != before {
             inner.epoch += 1;
+            if let Some(timers) = self.timers.get() {
+                timers.gate(inner.mute() == Mute::Off);
+            }
         }
         if inner.mute() != Mute::Off {
             if before == Mute::Off {
@@ -2296,6 +2368,7 @@ impl Link<'_> {
                 Ok(None)
             }
             PING_RESPONSE => self.voice.pong(self.id),
+            timers::EVENT => self.voice.timer(self.id, payload).map(|()| None),
             #[cfg(feature = "announce")]
             ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
@@ -2423,7 +2496,20 @@ fn command(voice: &Voice, line: &str) -> Result<(), String> {
             let frames = frames.parse().map_err(|_| Refused::Length.to_string())?;
             voice.start(frames).map_err(|e| e.to_string())?;
         }
-        ["stop"] => voice.stop(),
+        ["stop"] => {
+            voice.stop();
+            voice.dismiss(Dismissal::Console);
+        }
+        ["dismiss"] => {
+            if !voice.dismiss(Dismissal::Console) {
+                return Err("no timer rings".into());
+            }
+        }
+        ["timers"] => {
+            let timers = voice.timers.get().ok_or("the timers are off")?;
+            eprintln!("timers: {}", timers.describe());
+            return Ok(());
+        }
         ["mute", "on"] => voice.set_mute(Mute::On),
         ["mute", "off"] => voice.set_mute(Mute::Off),
         ["mute", "unknown"] => voice.set_mute(Mute::Unknown),

@@ -5,6 +5,7 @@ use crate::{
     diagnostics::{Control, Diagnostics, Report},
     history::Store,
     output::{self, Level, Output},
+    timers,
     voice::{self, MAX_FRAMES, Voice},
 };
 use opendot_peripherals::{
@@ -36,6 +37,7 @@ const VOLUME_SHOWN: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(100);
 const CHECK: Duration = Duration::from_millis(200);
 const PULSE: Duration = Duration::from_secs(1);
+const TIMER_CHECK: Duration = Duration::from_secs(1);
 const SLOWEST: Duration = Duration::from_millis(500);
 const MAX_SLOW_MS: u64 = 1000;
 const _: () = assert!(Volume::STEP == output::STEP);
@@ -137,9 +139,15 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice::Mute::On => Mute::On,
         voice::Mute::Off => Mute::Off,
     };
+    let timer = match status.phase {
+        "idle" => status.timer.unwrap_or_default().scene(),
+        _ => scene::Voice::Idle,
+    };
     State {
         mute,
-        voice: voice.unwrap_or_default(),
+        voice: voice
+            .filter(|voice| *voice != scene::Voice::Idle)
+            .unwrap_or(timer),
         volume,
         dim: false,
     }
@@ -180,6 +188,8 @@ fn scene_name(state: &State) -> &'static str {
         (_, Some(_)) => "volume",
         (scene::Voice::Waiting, None) => "waiting",
         (scene::Voice::Speaking, None) => "speaking",
+        (scene::Voice::Countdown(_), None) => "countdown",
+        (scene::Voice::Ringing(_), None) => "ringing",
         (scene::Voice::Idle, None) => "idle",
     }
 }
@@ -397,7 +407,11 @@ impl Panel {
         self.signal(&status, state, now);
         self.diagnostics.publish(self.report(&self.voice.status()));
         let pulse = self.pulse.map(|(at, _)| at);
-        [reopen, self.volume_until, self.check, pulse]
+        let timer = status.timer.map(|light| match light {
+            timers::Light::None => now + TIMER_CHECK,
+            _ => now + timers::LIGHT_STEP,
+        });
+        [reopen, self.volume_until, self.check, pulse, timer]
             .into_iter()
             .flatten()
             .min()

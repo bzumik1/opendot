@@ -25,6 +25,31 @@ impl Closing for crate::announce::Player {
     }
 }
 
+pub(crate) struct Both(pub Arc<dyn Closing>, pub Arc<dyn Closing>);
+
+impl Closing for Both {
+    fn close(&self) {
+        self.0.close();
+        self.1.close();
+    }
+
+    fn wait_closed(&self, deadline: Instant) -> bool {
+        let first = self.0.wait_closed(deadline);
+        let second = self.1.wait_closed(deadline);
+        first && second
+    }
+}
+
+impl Closing for crate::timers::Timers {
+    fn close(&self) {
+        crate::timers::Timers::close(self);
+    }
+
+    fn wait_closed(&self, deadline: Instant) -> bool {
+        crate::timers::Timers::wait_closed(self, deadline)
+    }
+}
+
 fn settle(deadline: Instant, voice: Option<&Voice>, player: Option<&dyn Closing>) -> bool {
     if let Some(player) = player {
         player.close();

@@ -207,21 +207,6 @@ impl Closing for Latch {
     }
 }
 
-pub(crate) struct Both(pub Arc<dyn Closing>, pub Arc<dyn Closing>);
-
-impl Closing for Both {
-    fn close(&self) {
-        self.0.close();
-        self.1.close();
-    }
-
-    fn wait_closed(&self, deadline: Instant) -> bool {
-        let first = self.0.wait_closed(deadline);
-        let second = self.1.wait_closed(deadline);
-        first && second
-    }
-}
-
 struct Guard {
     voice: Arc<Voice>,
     exit: Exit,
