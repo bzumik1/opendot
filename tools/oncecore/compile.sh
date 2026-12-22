@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 set -euo pipefail
 [[ $PWD != *[,:]* && $(stat -c %a .) == 700 && $PWD == /*/oncecore.???????? && $(pwd -P) == "$PWD" && $TMPDIR == "$PWD" ]]
 out=$PWD/fixture
@@ -34,4 +35,4 @@ rm "$out/libasound.so"
 for lib in ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 libasound.so.2 libm.so.6; do
     cp -L "/lib/x86_64-linux-gnu/$lib" "$out/"
 done
-readelf -l "$out/agent" | grep -q '/fixture/ld-linux'
+readelf -l "$out/agent" | grep '/fixture/ld-linux' >/dev/null

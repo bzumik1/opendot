@@ -91,7 +91,7 @@ extract "$disabled"
 directory etc
 directory usr
 launcher etc/profile '/usr/bin/opendot-agent serve-ul9'
-rm -rf "$root/sbin" "$root/usr/sbin"
+rm -rf "${root:?}/sbin" "${root:?}/usr/sbin"
 pack
 check clean
 mkdir "$root/usr/sbin"
