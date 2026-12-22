@@ -16,6 +16,10 @@ test = false
 name = "guest"
 harness = false
 
+[[test]]
+name = "cannoli"
+harness = false
+
 [dev-dependencies]
 bootctl = { package = "opendot-pair-store", path = "store" }
 ed25519-dalek = { version = "3.0.0", default-features = false }

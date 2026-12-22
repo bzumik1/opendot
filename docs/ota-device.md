@@ -35,7 +35,7 @@ It never creates, removes, resizes or renames a volume, never attaches or detach
 
 ## The kernel guard
 
-The kernel guard is a separate change to the kernel. It allows writes to `cache`, and to `boot_` and `system_` of the other slot when the boot is no trial and its reason is one of the three above. The file `/sys/class/ubi/opendot_guard` names the allowed volumes. The installer refuses when the file is missing or disagrees with the slot it wants to write, and the control service does not open `cache` for writing without it. An image built with `OPENDOT_OTA=1` for a kernel without the guard therefore runs but accepts no update.
+The kernel guard is a separate change to the kernel. It allows the atomic change of the first two eraseblocks of `cache`, which hold the record, and volume updates of `boot_` and `system_` of the other slot when the boot is no trial and its reason is one of the three above. The file `/sys/class/ubi/opendot_guard` names the allowed volumes. The installer refuses when the file is missing or disagrees with the slot it wants to write, and the control service does not open `cache` for writing without it. An image built with `OPENDOT_OTA=1` for a kernel without the guard therefore runs but accepts no update.
 
 ## The first image
 
