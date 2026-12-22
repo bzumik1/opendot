@@ -300,6 +300,8 @@ Nothing here runs without all of these, written in your own thread:
 
 The shell on the machine that holds the bundle needs `BENCH_IDENTITY` (the private key file) and `BENCH_KNOWN_HOSTS` (the pinned host key file). `W` is the absolute path of the bundle directory, and every command runs from the root of the repository checkout. ECHO stands for the unit's address and is never written into the repository or on GitHub.
 
+`tools/echo-lock.sh` uses plain `ssh`, not `unit()`. So `ssh -o BatchMode=yes root@ECHO true` must already work from that machine's own ssh configuration, with the same key and the same pinned host key. If it does not, `status` and `acquire` fail and the procedure stops here. Do not turn off host key checking and do not run without the lock.
+
 ```sh
 unit() { ssh -F /dev/null -T -i "$BENCH_IDENTITY" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none -o ClearAllForwardings=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$BENCH_KNOWN_HOSTS" -o HostKeyAlgorithms=ssh-ed25519 -o HostKeyAlias=opendot-bench root@ECHO "$@"; }
 (cd "$W" && sha256sum -c SHA256SUMS)
