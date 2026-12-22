@@ -1,6 +1,6 @@
 use crate::keys::{Keys, run};
 use crate::voice::{Mute, Voice};
-use micprobe::{hardware::HardwareSwitch, mute_sensor::Polarity as Verified};
+use micprobe::mute_sensor::Polarity as Verified;
 #[cfg(feature = "ul9-improv")]
 use opendot_peripherals::improv::radio::controllers;
 use opendot_peripherals::{
@@ -11,8 +11,8 @@ use opendot_peripherals::{
 };
 use std::{io, path::Path, sync::Arc, thread, time::Duration};
 
-pub(crate) fn open(path: &Path) -> Result<Buttons, String> {
-    let polarity = match HardwareSwitch::verified_polarity() {
+pub(crate) fn open(path: &Path, verified: Verified) -> Result<Buttons, String> {
+    let polarity = match verified {
         Verified::SetMeansMuted => Polarity::SetIsMuted,
         Verified::SetMeansUnmuted => Polarity::SetIsUnmuted,
         Verified::Unverified => return Err("unverified button polarity".into()),

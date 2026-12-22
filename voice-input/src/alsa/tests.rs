@@ -374,6 +374,82 @@ fn missing_mute_evidence_never_opens_alsa() {
 }
 
 #[cfg(opendot_ul9)]
+#[test]
+fn a_board_without_its_own_mute_evidence_never_opens_alsa() {
+    use super::live::{Error, RouteProfile, Ul9};
+    use micprobe::{board, frame::Sku, mute::Evidence, mute_sensor::Polarity};
+    use std::{
+        fs, io,
+        num::NonZeroU32,
+        os::unix::fs::symlink,
+        path::{Path, PathBuf},
+    };
+
+    struct Sys(PathBuf);
+    impl Drop for Sys {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let sys = |label: &str, clients: &[(&str, &str, &str)]| {
+        let root =
+            Sys(std::env::temp_dir()
+                .join(format!("voice-input-board-{label}-{}", std::process::id())));
+        for (address, name, driver) in clients {
+            let client = root.0.join("bus/i2c/devices").join(address);
+            let bound = root.0.join("bus/i2c/drivers").join(driver);
+            fs::create_dir_all(&client).unwrap();
+            fs::create_dir_all(&bound).unwrap();
+            fs::write(client.join("name"), format!("{name}\n")).unwrap();
+            symlink(bound, client.join("driver")).unwrap();
+        }
+        root
+    };
+    let converter = ("3-004c", "tlv320adc5140", "tlv320adcx140-codec");
+    let ring = ("0-0031", "lp5036", "lp50xx");
+    let ti = sys("ti", &[converter, ring]);
+    let akm = sys("akm", &[("3-0010", "ak5704", "ak5704"), ring]);
+    let other = sys(
+        "other",
+        &[converter, ("0-0031", "is31fl3246", "is31fl3246")],
+    );
+    let none = sys("none", &[]);
+    let refusal = |profile, sys: &Path, polarity| {
+        let evidence = Evidence {
+            polarity,
+            latency_bound_ms: NonZeroU32::new(120),
+        };
+        fake::install(TARGETS[0].1, &[]);
+        let opened = Ul9::prepare_behind(profile, 0, false, true, |sku| {
+            board::admitted(evidence, sku, sys, |_| Ok(true))?;
+            Err(io::Error::other("the board passed"))
+        });
+        assert!(finished(&[]).calls.is_empty());
+        match opened {
+            Err(Error::Switch(e)) => e.to_string(),
+            _ => panic!("no refusal at the mute switch"),
+        }
+    };
+    const REFUSED: &str = "unverified microphone mute switch on this board variant";
+    for polarity in [Polarity::SetMeansMuted, Polarity::SetMeansUnmuted] {
+        let akm_profile = RouteProfile::WithReferences(Sku::Ak5704);
+        let ti_profiles = [
+            RouteProfile::WithReferences(Sku::Tlv320adc5140),
+            RouteProfile::TiCaptureOnly,
+        ];
+        for sys in [&ti, &akm, &other, &none] {
+            assert_eq!(refusal(akm_profile, &sys.0, polarity), REFUSED);
+        }
+        for profile in ti_profiles {
+            for sys in [&akm, &other, &none] {
+                assert_eq!(refusal(profile, &sys.0, polarity), REFUSED);
+            }
+            assert_eq!(refusal(profile, &ti.0, polarity), "the board passed");
+        }
+    }
+}
+
+#[cfg(opendot_ul9)]
 pub(super) fn with_ul9(profile: RouteProfile, xrun: bool, resumed: bool, run: impl FnOnce()) {
     let faults = if xrun {
         vec![fail("snd_pcm_wait", 61, How::Code(-libc::EPIPE))]

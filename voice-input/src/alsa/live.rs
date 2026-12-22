@@ -9,8 +9,8 @@ use micprobe::{
     evdev::{Syscalls, linux::Kernel},
     frame::Layout,
     hardware::HardwareSwitch,
-    mute::{Closed, MuteReading},
-    mute_sensor::Status,
+    mute::{Closed, MuteReading, Policy},
+    mute_sensor::{Polarity, Status},
     split::Pipeline,
     timeline::TimedReading,
 };
@@ -23,6 +23,13 @@ pub enum RouteProfile {
 }
 
 impl RouteProfile {
+    fn sku(self) -> Sku {
+        match self {
+            Self::WithReferences(sku) => sku,
+            Self::TiCaptureOnly => Sku::Tlv320adc5140,
+        }
+    }
+
     pub(super) fn layout(self) -> Layout {
         match self {
             Self::WithReferences(sku) => Layout::ul9(sku),
@@ -100,12 +107,23 @@ impl Ul9 {
         demand: bool,
         routed: bool,
     ) -> Result<(Self, Tap), Error> {
+        Self::prepare_behind(profile, microphone, demand, routed, |sku| {
+            HardwareSwitch::prepare(input, cpld, sku)
+        })
+    }
+
+    pub(super) fn prepare_behind(
+        profile: RouteProfile,
+        microphone: usize,
+        demand: bool,
+        routed: bool,
+        gate: impl FnOnce(Sku) -> io::Result<(HardwareSwitch, Policy, MuteReading)>,
+    ) -> Result<(Self, Tap), Error> {
         let layout = profile.layout();
         if microphone >= layout.mics().len() {
             return Err(Error::Configuration);
         }
-        let (switch, policy, level) =
-            HardwareSwitch::prepare(input, cpld).map_err(Error::Switch)?;
+        let (switch, policy, level) = gate(profile.sku()).map_err(Error::Switch)?;
         if !matches!(policy.profile.latency_ms(), Some(1..=MAX_LATENCY_MS)) {
             return Err(Error::Configuration);
         }
@@ -131,6 +149,10 @@ impl Ul9 {
             },
             tap,
         ))
+    }
+
+    pub fn mute_polarity(&self) -> Polarity {
+        self.switch.polarity()
     }
 
     pub fn checked_idle(&mut self) -> Result<MuteReading, Fault> {

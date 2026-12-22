@@ -1,6 +1,6 @@
 # Mute evidence for the satellite
 
-The [satellite](satellite.md) opens no microphone until `VERIFIED` in [hardware/switch.rs](../tools/micprobe/src/hardware/switch.rs) holds a polarity and a latency bound. It is `Evidence::NONE` today, so `HardwareSwitch::prepare` refuses before any path lookup, ALSA control or PCM open. This page says which evidence is missing, which check would supply it and what is left for Jakub to decide. It approves no device run and no value.
+The [satellite](satellite.md) opens no microphone until `VERIFIED` in [hardware/switch.rs](../tools/micprobe/src/hardware/switch.rs) holds a polarity and a latency bound. It is `Evidence::NONE` today, so `HardwareSwitch::prepare` refuses before any path lookup, ALSA control or PCM open. Evidence, once it exists, counts for [one board variant](#one-board-variant) only. This page says which evidence is missing, which check would supply it and what is left for Jakub to decide. It approves no device run and no value.
 
 ## What is missing
 
@@ -12,6 +12,22 @@ The [satellite](satellite.md) opens no microphone until `VERIFIED` in [hardware/
 | `latency_bound_ms` | the longest time from the physical press to the moment the agent can know of it, at most 1000 ms | Two debounces of 50 ms each in the kernel ([the path of a press](mic.md#the-path-of-a-press-in-the-kernel)) | A bound that holds by construction. A bouncing line restarts the debounce, and an I2C transfer can stall for 2 s |
 
 The gate delays released audio by 100 ms plus the bound and throws the delay line away when a press is reported. The bound therefore protects the samples captured after the press and before the report.
+
+## One board variant
+
+The trace runs on a unit with the TLV320ADC5140 converter and the LP5036 ring controller. Another unit may carry an AK5704 converter or another ring controller, and its Mute circuit is then unmeasured. The code therefore ties the evidence to `BoardVariant::Tlv320Adc5140Lp5036` in [board.rs](../tools/micprobe/src/board.rs). `admit(evidence, board)` returns the evidence for this variant and `Evidence::NONE` for `Ak5704` and `Unknown`. The admitted variant is written in the function and is no parameter, option or variable.
+
+`HardwareSwitch::prepare` takes the converter that the caller claims and checks in this order. Each refusal comes before the CPLD or input lookup, the mixer and the PCM.
+
+1. `VERIFIED` is incomplete: refused with no lookup. This is the state today, for every board.
+2. The caller claims an AK5704: refused with no lookup, whatever `VERIFIED` holds.
+3. The caller claims a TLV320ADC5140: the names and drivers under `/sys/bus/i2c/devices` decide. Admitted is exactly one `tlv320adc5140` bound to `tlv320adcx140-codec` together with exactly one `lp5036` bound to `lp50xx`, and no other known converter or ring controller, bound or not. Anything else is refused, including a client that cannot be read.
+
+The admitted evidence is stored in the open switch, and the gate, the event reader and the Mute button use that copy. The diagnostic reader (`micprobe mute`) never gets any evidence.
+
+The converter does not identify itself. The board probe enables the TLV320ADC5140 node when a chip acknowledges its I2C address, and the AK5704 node when none does. The check is therefore as good as that probe. The ring controller is a second, independent sign of the variant.
+
+The tests supply synthetic evidence. `a_claimed_ak5704_is_refused_with_full_evidence_and_no_lookup` and `a_ti_claim_is_admitted_only_when_the_board_agrees` (`board.rs`) cover the decision. `a_board_without_its_own_mute_evidence_never_opens_alsa` (`voice-input/src/alsa/tests.rs`, cfg `opendot_ul9`) runs the UL9 opening path and requires that the fake ALSA saw no call.
 
 ## The shortest check
 
@@ -52,6 +68,6 @@ With A, the change is one constant in `tools/micprobe/src/hardware/switch.rs`:
 const VERIFIED: Evidence = Evidence { polarity: Polarity::SetMeansMuted, latency_bound_ms: NonZeroU32::new(BOUND) };
 ```
 
-It goes in a commit of its own that quotes the trace report and Jakub's approval, passes a review and updates the tests that pin `Evidence::NONE`. There is no option, file or environment variable that sets the evidence on the unit, and there must not be one. The image is then rebuilt.
+It goes in a commit of its own that quotes the trace report and Jakub's approval, passes a review and updates the tests that pin `Evidence::NONE`. The trace report must name the board variant. The constant then opens the microphone on that variant only; an AK5704 unit needs its own trace and its own change to `admit`. There is no option, file or environment variable that sets the evidence on the unit, and there must not be one. The image is then rebuilt.
 
 The order with the least work on the unit is: run the trace from RAM, decide, commit, rebuild, and flash once. If the image is flashed first, the microphone is enabled later by an ordinary signed update over Wi-Fi.
