@@ -1056,6 +1056,77 @@ ca_tests() {
 	ca_quiet "the rename fails over a bundle of the image"
 }
 
+SETTING_MARK=opendot-synthetic-setting-not-a-secret
+
+setting_case() {
+	case_tree "$1" 1
+	D=$T/mnt/data/opendot
+	mkdir -p "$D"
+	chmod 0755 "$D"
+	{
+		printf '%s\n\000\377' "$SETTING_MARK"
+		head -c 20000 /dev/zero | tr '\0' s
+	} | head -c "$4" > "$T/nand/setting.fixture"
+	cat "$T/nand/setting.fixture" > "$D/$3"
+	chmod 0644 "$D/$3"
+	eval "$5"
+	[ "$1" = a ] && vol=4 || vol=5
+	boots "$2" "$vol"
+}
+
+setting_quiet() {
+	left=$(find "$T/newroot/etc/opendot" -maxdepth 1 -name "$1.*" 2> /dev/null | grep -c .)
+	[ "$left" = 0 ] && ! grep -qF "$SETTING_MARK" "$T/log" "$T/events" "$T/out"
+	verdict $? "no temporary file of $1 is left and none of its contents reach the log, the events or the output, $2"
+}
+
+setting_imported() {
+	got=$T/newroot/etc/opendot/$1
+	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$T/nand/setting.fixture" && [ "$(stat -c %a "$got")" = "$2" ]
+	verdict $? "stage 1 imports $1 byte for byte with mode $2, $3"
+	cmp -s "$D/$1" "$T/nand/setting.fixture"
+	verdict $? "the original $1 in userdata is unchanged, $3"
+	setting_quiet "$1" "$3"
+}
+
+setting_ignored() {
+	[ ! -e "$T/newroot/etc/opendot/$1" ] && [ ! -L "$T/newroot/etc/opendot/$1" ]
+	verdict $? "$1 is not imported: $2"
+	setting_quiet "$1" "$2"
+}
+
+setting_tests() {
+	setting_name=$1
+	setting_mode=$2
+	setting_limit=$3
+	for slot in a b; do
+		setting_case "$slot" "slot $slot with $setting_name of exactly $setting_limit bytes" "$setting_name" "$setting_limit" ':'
+		setting_imported "$setting_name" "$setting_mode" "slot $slot, $setting_limit bytes"
+		setting_case "$slot" "slot $slot with $setting_name one byte over the limit" "$setting_name" $((setting_limit + 1)) ':'
+		setting_ignored "$setting_name" "slot $slot, $((setting_limit + 1)) bytes"
+		grep -q "not copying /mnt/data/opendot/$setting_name" "$T/log"
+		verdict $? "the oversized $setting_name is logged as not copied, slot $slot"
+	done
+	setting_case b "$setting_name of one byte" "$setting_name" 1 ':'
+	setting_imported "$setting_name" "$setting_mode" "one byte"
+	setting_case b "$setting_name with source mode 600" "$setting_name" 40 "chmod 600 \$D/$setting_name"
+	setting_imported "$setting_name" "$setting_mode" "source mode 600"
+	setting_case b "an empty $setting_name" "$setting_name" 40 ": > \$D/$setting_name"
+	setting_ignored "$setting_name" "empty file"
+	setting_case b "no $setting_name" "$setting_name" 40 "rm \$D/$setting_name"
+	setting_ignored "$setting_name" "no file"
+	setting_case b "$setting_name that is a link" "$setting_name" 40 "mv \$D/$setting_name \$D/real; ln -s real \$D/$setting_name"
+	setting_ignored "$setting_name" "file is a link"
+	setting_case b "$setting_name in a folder that is a link" "$setting_name" 40 'mv $D $T/mnt/data/elsewhere; ln -s elsewhere $D'
+	setting_ignored "$setting_name" "folder is a link"
+	for source_mode in 664 646 622; do
+		setting_case b "$setting_name with source mode $source_mode" "$setting_name" 40 "chmod $source_mode \$D/$setting_name"
+		setting_ignored "$setting_name" "source mode $source_mode"
+	done
+	setting_case b "$setting_name in a folder others can write" "$setting_name" 40 'chmod 777 $D'
+	setting_ignored "$setting_name" "folder mode 777"
+}
+
 hexof() {
 	printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
 }
@@ -1173,6 +1244,8 @@ init_tests() {
 
 	api_key_tests
 	ca_tests
+	setting_tests name 644 64
+	setting_tests satellite.args 600 4096
 	[ -z "${WIFI_AGENT:-}" ] || wifi_tests
 
 	for trial in 0 1; do

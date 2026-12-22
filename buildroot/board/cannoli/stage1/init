@@ -301,6 +301,8 @@ if mount -t ubifs -o ro ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
 	take "$DATA/techo5-linux/wlan-mac" "$NEWROOT/etc/opendot/wlan-mac" 0644
 	[ -L "$DATA/opendot" ] || take_key "$DATA/opendot/api.key" "$NEWROOT/etc/opendot/api.key"
 	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/ha-ca.pem" "$NEWROOT/etc/opendot/ha-ca.pem" 0600 "$CA_LIMIT"
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/name" "$NEWROOT/etc/opendot/name" 0644 64
+	[ -L "$DATA/opendot" ] || take_ca "$DATA/opendot/satellite.args" "$NEWROOT/etc/opendot/satellite.args" 0600 4096
 	umount "$DATA" || fail "userdata did not unmount"
 else
 	log "userdata did not mount read-only; using the image's own settings"
