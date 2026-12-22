@@ -55,6 +55,7 @@ const Wifi = (): JSX.Element => {
   const [ssid, setSsid] = useState('')
   const [password, setPassword] = useState('')
   const [state, setState] = useState('')
+  const [device, setDevice] = useState('')
   const [problem, setProblem] = useState<Problem | null>(null)
   const [working, setWorking] = useState(false)
   const wifi = session.client.wifi
@@ -62,9 +63,10 @@ const Wifi = (): JSX.Element => {
   const send = async (): Promise<void> => {
     setProblem(null)
     setState('')
+    setDevice('')
     setWorking(true)
     try {
-      await wifi(ssid, password, setState)
+      await wifi(ssid, password, (next) => (next.startsWith('device:') ? setDevice(next.slice(7)) : setState(next)))
     } catch (error) {
       setProblem(errorOf(error))
     } finally {
@@ -83,6 +85,7 @@ const Wifi = (): JSX.Element => {
         {t.finish.send}
       </Button>
       <div role="status" aria-live="polite">
+        {device ? <p>{t.finish.connected.replace('%s', () => device)}</p> : null}
         {state ? <p>{t.finish.states[state] ?? t.finish.states.unknown}</p> : null}
       </div>
       {problem ? (

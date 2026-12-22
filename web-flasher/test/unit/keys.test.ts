@@ -56,6 +56,7 @@ describe('key helpers', () => {
     expect(sshPrivate(seed)).toMatch(new RegExp(`^${dash}BEGIN OPENSSH ${'PRIVATE'} KEY${dash}\\n`))
     expect(() => checkHexKey(utf8('ABC\n'), 'k')).toThrow('64 lowercase')
     expect(checkHexKey(utf8(`${publicKey}\n`), 'k')).toBe(publicKey)
+    expect(() => checkHexKey(utf8(`\ufeff${publicKey}\n`), 'k')).toThrow('64 lowercase')
     expect(() => checkSshKey(utf8(sshPublic(seed).trim() + ' comment\n'), 'k')).toThrow('without a comment')
   })
 

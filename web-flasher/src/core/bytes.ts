@@ -16,7 +16,7 @@ export const unhex = (text: string): Bytes => {
 }
 
 export const utf8 = (text: string): Bytes => new Uint8Array(new TextEncoder().encode(text))
-export const text = (data: Uint8Array): string => new TextDecoder('utf-8', { fatal: true }).decode(data)
+export const text = (data: Uint8Array): string => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data)
 
 export const base64 = (data: Uint8Array): string => {
   let raw = ''

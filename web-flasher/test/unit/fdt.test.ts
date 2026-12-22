@@ -10,6 +10,14 @@ describe('flat device tree reader', () => {
     expect(antiRollback(data)).toEqual([2])
   })
 
+  test('a node name of unusual bytes hides nothing', () => {
+    const structure = [...be(1), ...Array<number>(20).fill(0x80), 0, 0, 0, 0, ...[3, 4, 0, 3, 4, 2, 9].flatMap(be)]
+    const names = [...new TextEncoder().encode('anti-rollback-version'), 0]
+    const strings = 40 + structure.length
+    const header = [0xd00dfeed, strings + names.length, 40, strings, 0, 17, 16, 0, names.length, structure.length].flatMap(be)
+    expect(antiRollback(Uint8Array.from([...header, ...structure, ...names]))).toEqual([3])
+  })
+
   test('refuses data that is cut off at every length', () => {
     const data = build(2)
     for (let length = 0; length < data.length; length++) {

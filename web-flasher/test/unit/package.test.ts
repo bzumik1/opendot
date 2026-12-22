@@ -137,6 +137,7 @@ describe('approved list', () => {
     expect(() => openApproved(utf8(text), hex(ed25519.getPublicKey(ed25519.utils.randomSecretKey())))).toThrow('not signed')
     expect(() => openApproved(utf8(text.replace(/signature .*\n$/, '')), approver)).toThrow('no signature')
     expect(() => openApproved(utf8(text.replace(/[0-9a-f]\n$/, (c) => (c[0] === '0' ? '1' : '0') + '\n')), approver)).toThrow('not signed')
+    expect(() => openApproved(utf8(`\ufeff${text}`), approver)).toThrow('not signed')
     expect(() => openApproved(new Uint8Array(20000), approver)).toThrow('too long')
     expect(() => openApproved(Uint8Array.of(0xff, 0xfe, 0xfd), approver)).toThrow('not text')
     expect(() => openApproved(utf8(text), 'zz')).toThrow('not signed')

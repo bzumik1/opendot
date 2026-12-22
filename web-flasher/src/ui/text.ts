@@ -302,6 +302,7 @@ export const t = {
     password: 'Wi-Fi password',
     send: 'Send the Wi-Fi details',
     none: 'This build cannot set up Wi-Fi. Use the settings of the Echo.',
+    connected: 'Connected to %s.',
     states: {
       authorization: 'Waiting for you. Press the action button once, briefly.',
       authorized: 'Allowed. Sending the Wi-Fi details.',
