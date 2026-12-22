@@ -1,6 +1,7 @@
 mod identity;
 #[cfg(opendot_ul9)]
 pub mod live;
+#[cfg(opendot_ul9)]
 mod mixer;
 mod params;
 #[cfg(opendot_ul9)]
