@@ -114,6 +114,7 @@ outside the workspace.
 - [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
 - [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
+- [Room temperature, accelerometer and tap entities](docs/sensors-ha-entities.md), not tried on an Echo yet
 - [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 
 OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)
