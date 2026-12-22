@@ -23,6 +23,7 @@ RATE = 16000
 SEED = 20261222
 WARM = 1.6
 LISTEN = 0.6
+ATTEMPTS = 4
 STATE = re.compile(r"input: (open|closed|rearming)")
 ENDED = re.compile(r"voice: run (\d+) idle, (.+), (\d+) frames sent")
 STATUS = re.compile(r"voice: mute (\w+), client (\w+), run (\d+) (\w+)")
@@ -138,16 +139,16 @@ class Unit(wake.Bench):
         self.calls = self.hass.data["opendot_test"]
 
     def snapshot(self):
-        return len(self.calls), sum(len(call.audio) for call in self.calls), len(core.pipeline_runs(self.hass)), self.agent.mark()
+        return len(self.calls), sum(len(call.audio) for call in self.calls), core.pipeline_runs(self.hass), self.agent.mark()
 
     def silent(self, snapshot):
         calls, audio, runs, mark = snapshot
         now = self.snapshot()
-        return now[:3] == (calls, audio, runs) and not self.agent.requests(mark) and not self.agent.since(mark, "wake: heard")
+        return now[:2] == (calls, audio) and not core.new_runs(self.hass, runs) and not self.agent.requests(mark) and not self.agent.since(mark, "wake: heard")
 
     async def spoken(self, name, condition="wake"):
         loop = asyncio.get_running_loop()
-        while True:
+        for attempt in range(ATTEMPTS):
             await self.agent.steady()
             await asyncio.sleep(WARM)
             count, runs, mark = len(self.calls), core.pipeline_runs(self.hass), self.agent.mark()
@@ -167,6 +168,7 @@ class Unit(wake.Bench):
                 continue
             check(bool(self.agent.since(mark, ", started")), f"the wake word starts a run ({self.agent.since(mark, 'wake: heard')[0]})")
             return count, runs, mark
+        check(False, f"the detector hears {name!r} within {ATTEMPTS} attempts")
 
     async def finished(self, count, runs, mark, label, seconds=60):
         await until(lambda: self.agent.ends(mark), f"{label}: the run ends", seconds)
@@ -232,8 +234,10 @@ class Unit(wake.Bench):
         answer = await self.agent.command("start 5")
         check(answer == "voice: refused, muted", f"{label}: a start is refused ({answer})")
         await self.agent.command("action")
+        mark = self.agent.mark()
         await self.agent.command(f"say {self.numbers['joined']}")
         await asyncio.sleep(len(self.samples["joined"]) / RATE + core.QUIET_SECONDS)
+        check(bool(self.agent.since(mark, "input: speaking from frame")), f"{label}: the wake word is spoken while muted")
         check(self.silent(snapshot), f"{label}: no audio, STT call or pipeline run, no wake word, while muted")
 
     async def released(self, label):
@@ -276,6 +280,7 @@ async def before_home_assistant(agent, unit_speech):
     mark = agent.mark()
     await agent.command(f"say {unit_speech}")
     await asyncio.sleep(2.5)
+    check(bool(agent.since(mark, "input: speaking from frame")), "no Home Assistant: the wake word is spoken")
     check(not agent.since(mark, "wake: heard") and not agent.requests(mark), "no Home Assistant: the wake word starts nothing")
 
 
@@ -298,9 +303,7 @@ async def sweep(unit, label):
         closed = await waited(
             lambda: unit.agent.since(mark, "microphone: refused") or unit.agent.since(mark, "input: closed"), 20
         )
-        say(f"   {name}: the input {'closed' if closed else 'did not close'}")
-        if command in ("fail", "unplug"):
-            check(closed, f"{name}: the microphone fails")
+        check(closed, f"{name}: the input closes")
         await unit.agent.steady()
         check(not unit.agent.since(mark, "client gone"), f"{name}: the API connection stays")
         check("unavailable" not in unit.satellite.states, f"{name}: Home Assistant never marks the satellite unavailable")
@@ -386,14 +389,13 @@ async def scenario(home, binary, key_file, key, wrong_key):
         mark = agent.mark()
         await agent.command("refuse 2")
         await agent.command("fail")
-        await until(lambda: agent.since(mark, "microphone: refused"), f"{label}: the microphone refuses")
+        await until(lambda: agent.since(mark, "the simulated microphone refuses to open"), f"{label}: the microphone refuses")
         snapshot = unit.snapshot()
-        await agent.command(f"say {unit.numbers['joined']}")
         answer = await agent.command("start 5")
         check(answer.startswith("voice: refused"), f"{label}: a start is refused ({answer})")
         await agent.command("action")
         await asyncio.sleep(1.5)
-        check(unit.silent(snapshot), f"{label}: no capture, no wake word, no run")
+        check(unit.silent(snapshot), f"{label}: no audio, no run")
         await agent.steady(120)
         count, runs, mark = await unit.spoken("paused", "after refusals")
         await unit.finished(count, runs, mark, f"wake run after {label}")
@@ -403,15 +405,15 @@ async def scenario(home, binary, key_file, key, wrong_key):
         home.satellite.states = []
         snapshot = unit.snapshot()
         for _ in range(3):
-            await agent.command(f"say {unit.numbers['joined']}")
-            await asyncio.sleep(len(unit.samples["joined"]) / RATE + 1.0)
             await agent.command("action")
+            await asyncio.sleep(1.5)
             answer = await agent.command("start 5")
             check(answer.startswith("voice: refused"), f"the unverified unit: a start is refused ({answer})")
         await asyncio.sleep(2)
         status = await agent.status()
         check(status[0] != "off" and status[1] == "yes", f"the unverified unit: the mute is not off and the API is connected ({status})")
-        check(unit.silent(snapshot), "the unverified unit: no audio, STT call, pipeline run or started wake word")
+        check(unit.silent(snapshot), "the unverified unit: no audio, STT call or pipeline run")
+        check(not agent.since(0, "microphone: open") and not agent.since(0, "input: open"), "the unverified unit: the input never opens")
         check("unavailable" not in home.satellite.states, "the unverified unit: the API connection stays throughout")
         agent = await swap(unit, home, binary, port, key_file, "simulated-satellite", "the normal unit")
 
@@ -607,6 +609,8 @@ if __name__ == "__main__":
     parser.add_argument("recordings", type=pathlib.Path)
     parser.add_argument("--minutes", type=float)
     arguments = parser.parse_args()
+    if arguments.minutes is not None and arguments.minutes <= 0:
+        parser.error("--minutes must be above 0")
     arguments.spoken = clips(arguments.recordings)
     arguments.numbers = {name: index + 1 for index, name in enumerate(arguments.spoken)}
     paths = []
