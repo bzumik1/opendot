@@ -41,6 +41,14 @@ flash write or a retry loop.
 The option needs OF, built-in UBI and no MTD block devices, which would
 write the partition behind UBI.
 
+A second option, off by default, adds the volume userdata to the writable
+volumes after a committed boot, so that UBIFS can write it. UBIFS changes
+single eraseblocks and never the volume table. The character device of
+userdata cannot be opened for writing in any boot, because a volume
+update started there sets the update marker in the volume table and
+erases the file system. Without the option the policy, its text and the
+generated code stay the same.
+
 ---
 diff --git a/drivers/mtd/mtdchar.c b/drivers/mtd/mtdchar.c
 index 335c702..f7582ad 100644
@@ -58,10 +66,10 @@ index 335c702..f7582ad 100644
  		goto out1;
  	}
 diff --git a/drivers/mtd/ubi/Kconfig b/drivers/mtd/ubi/Kconfig
-index e28a3af..4895653 100644
+index e28a3af..c0a4dee 100644
 --- a/drivers/mtd/ubi/Kconfig
 +++ b/drivers/mtd/ubi/Kconfig
-@@ -126,4 +126,24 @@ config MTD_UBI_NVMEM
+@@ -126,4 +126,38 @@ config MTD_UBI_NVMEM
  
  	   If in doubt, say "N".
  
@@ -82,6 +90,20 @@ index e28a3af..4895653 100644
 +	  Volume creation, removal, resizing and renaming, further attaches
 +	  and detaches, the formatting of an empty device and writes through
 +	  the MTD character device are refused.
++
++	  If in doubt, say "N".
++
++config MTD_UBI_OPENDOT_GUARD_USERDATA
++	bool "Allow UBIFS to write the volume userdata after a committed boot"
++	depends on MTD_UBI_OPENDOT_GUARD
++	help
++	  Add the volume "userdata" to the writable volumes after a committed
++	  boot, for UBIFS inside the kernel. A trial, a fallback boot and a
++	  boot without valid properties in /chosen leave it read-only.
++
++	  The UBI character device of "userdata" cannot be opened for writing
++	  in any boot, so user space cannot update, erase, map or unmap its
++	  eraseblocks. All other rules of the guard stay as they are.
 +
 +	  If in doubt, say "N".
 +
@@ -159,9 +181,18 @@ index fb121b6..2769015 100644
  	err = class_register(&ubi_class);
  	if (err < 0)
 diff --git a/drivers/mtd/ubi/cdev.c b/drivers/mtd/ubi/cdev.c
-index 6bb80d7..7bd531f 100644
+index 6bb80d7..b5d2914 100644
 --- a/drivers/mtd/ubi/cdev.c
 +++ b/drivers/mtd/ubi/cdev.c
+@@ -106,7 +106,7 @@ static int vol_cdev_open(struct inode *inode, struct file *file)
+ 	dbg_gen("open device %d, volume %d, mode %d",
+ 		ubi_num, vol_id, mode);
+ 
+-	desc = ubi_open_volume(ubi_num, vol_id, mode);
++	desc = ubi_opendot_guard_open(ubi_num, vol_id, mode);
+ 	if (IS_ERR(desc))
+ 		return PTR_ERR(desc);
+ 
 @@ -418,6 +418,10 @@ static long vol_cdev_ioctl(struct file *file, unsigned int cmd,
  			break;
  
@@ -247,10 +278,10 @@ index c7ba7a1..54b2e61 100644
  	 * We do not want anybody to write to this logical eraseblock while we
 diff --git a/drivers/mtd/ubi/opendot_guard.c b/drivers/mtd/ubi/opendot_guard.c
 new file mode 100644
-index 0000000..7daf0b4
+index 0000000..9b0eb69
 --- /dev/null
 +++ b/drivers/mtd/ubi/opendot_guard.c
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,144 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/init.h>
 +#include <linux/of.h>
@@ -260,6 +291,12 @@ index 0000000..7daf0b4
 +#include "ubi.h"
 +
 +#define GUARD_CACHE_LEBS 2
++
++#ifdef CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA
++#define GUARD_USERDATA_TEXT " userdata"
++#else
++#define GUARD_USERDATA_TEXT ""
++#endif
 +
 +struct guard_policy {
 +	const char *text;
@@ -278,14 +315,14 @@ index 0000000..7daf0b4
 +};
 +
 +static const struct guard_policy policy_a_inactive = {
-+	.text = "cache boot_b system_b",
++	.text = "cache boot_b system_b" GUARD_USERDATA_TEXT,
 +	.boot = "boot_b",
 +	.system = "system_b",
 +	.cache = true,
 +};
 +
 +static const struct guard_policy policy_b_inactive = {
-+	.text = "cache boot_a system_a",
++	.text = "cache boot_a system_a" GUARD_USERDATA_TEXT,
 +	.boot = "boot_a",
 +	.system = "system_a",
 +	.cache = true,
@@ -358,7 +395,8 @@ index 0000000..7daf0b4
 +	if (vol->vol_id >= UBI_INTERNAL_VOL_START)
 +		return true;
 +	return p->boot && (!strcmp(vol->name, p->boot) ||
-+			   !strcmp(vol->name, p->system));
++			   !strcmp(vol->name, p->system) ||
++			   ubi_opendot_guard_is_userdata(vol));
 +}
 +
 +bool ubi_opendot_guard_allows_change(const struct ubi_volume *vol, int lnum)
@@ -389,7 +427,7 @@ index 0000000..7daf0b4
 +
 +CLASS_ATTR_RO(opendot_guard);
 diff --git a/drivers/mtd/ubi/ubi.h b/drivers/mtd/ubi/ubi.h
-index 515e478..12321ff 100644
+index 515e478..eea1e40 100644
 --- a/drivers/mtd/ubi/ubi.h
 +++ b/drivers/mtd/ubi/ubi.h
 @@ -953,6 +953,29 @@ int ubi_enumerate_volumes(struct notifier_block *nb);
@@ -407,11 +445,11 @@ index 515e478..12321ff 100644
 +#define UBI_OPENDOT_GUARD_CLASS_ATTR NULL
 +static inline void ubi_opendot_guard_init(void) { }
 +static inline bool ubi_opendot_guard_allows(const struct ubi_volume *vol) { return true; }
++static inline bool ubi_opendot_guard_movable(const struct ubi_volume *vol) { return true; }
 +static inline bool ubi_opendot_guard_allows_change(const struct ubi_volume *vol, int lnum)
 +{
 +	return true;
 +}
-+static inline bool ubi_opendot_guard_movable(const struct ubi_volume *vol) { return true; }
 +#endif
 +
 +static inline bool ubi_opendot_guard_enabled(void)
@@ -422,15 +460,39 @@ index 515e478..12321ff 100644
  /* kapi.c */
  void ubi_do_get_device_info(struct ubi_device *ubi, struct ubi_device_info *di);
  void ubi_do_get_volume_info(struct ubi_device *ubi, struct ubi_volume *vol,
+@@ -1245,4 +1268,23 @@ static inline struct ubi_wl_entry *ubi_find_fm_block(const struct ubi_device *ub
+ 	return NULL;
+ }
+ 
++static inline bool ubi_opendot_guard_is_userdata(const struct ubi_volume *vol)
++{
++	return IS_ENABLED(CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA) &&
++	       !strcmp(vol->name, "userdata");
++}
++
++static inline struct ubi_volume_desc *
++ubi_opendot_guard_open(int ubi_num, int vol_id, int mode)
++{
++	struct ubi_volume_desc *desc = ubi_open_volume(ubi_num, vol_id, mode);
++
++	if (!IS_ERR(desc) && mode != UBI_READONLY &&
++	    ubi_opendot_guard_is_userdata(desc->vol)) {
++		ubi_close_volume(desc);
++		return ERR_PTR(-EPERM);
++	}
++	return desc;
++}
++
+ #endif /* !__UBI_UBI_H__ */
 diff --git a/drivers/mtd/ubi/upd.c b/drivers/mtd/ubi/upd.c
-index 962f693..72223e9 100644
+index 962f693..58237ce 100644
 --- a/drivers/mtd/ubi/upd.c
 +++ b/drivers/mtd/ubi/upd.c
 @@ -116,6 +116,9 @@ int ubi_start_update(struct ubi_device *ubi, struct ubi_volume *vol,
  {
  	int i, err;
  
-+	if (!ubi_opendot_guard_allows(vol))
++	if (ubi_opendot_guard_is_userdata(vol) || !ubi_opendot_guard_allows(vol))
 +		return -EPERM;
 +
  	dbg_gen("start update of volume %d, %llu bytes", vol->vol_id, bytes);
@@ -440,7 +502,7 @@ index 962f693..72223e9 100644
  int ubi_start_leb_change(struct ubi_device *ubi, struct ubi_volume *vol,
  			 const struct ubi_leb_change_req *req)
  {
-+	if (!ubi_opendot_guard_allows_change(vol, req->lnum))
++	if (ubi_opendot_guard_is_userdata(vol) || !ubi_opendot_guard_allows_change(vol, req->lnum))
 +		return -EPERM;
 +
  	ubi_assert(!vol->updating && !vol->changing_leb);

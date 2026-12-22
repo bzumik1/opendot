@@ -23,7 +23,7 @@ done < "$lab/kernel.config" > "$merged"
 cat "$here/kernel.config" >> "$merged"
 for v in $variants; do
 	case $v in
-	guarded | unguarded) ;;
+	guarded | unguarded | userdata) ;;
 	*)
 		echo "unknown variant $v" >&2
 		exit 2
@@ -38,7 +38,7 @@ for v in $variants; do
 		rm -rf "$dir.new"
 		mkdir -p "$dir.new/tree" "$dir.new/out"
 		tar -C "$dir.new/tree" --strip-components 1 -xf "$tarball"
-		if [ "$v" = guarded ]; then
+		if [ "$v" != unguarded ]; then
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$patch"
 		fi
 		cp "$lab/synthnand.c" "$dir.new/tree/drivers/mtd/synthnand.c"
@@ -47,8 +47,11 @@ for v in $variants; do
 		mv "$dir.new" "$dir"
 	fi
 	cp "$merged" "$dir/fragment.config"
-	if [ "$v" = guarded ]; then
+	if [ "$v" != unguarded ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD=y >> "$dir/fragment.config"
+	fi
+	if [ "$v" = userdata ]; then
+		echo CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y >> "$dir/fragment.config"
 	fi
 	flock "$lock" docker run --rm --name "guard-kernel-$v" --pull=never --network none \
 		--cpus "$jobs" --memory 3g --cap-drop ALL --security-opt no-new-privileges --user 0 \
@@ -68,8 +71,14 @@ for v in $variants; do
 		grep -qx CONFIG_MTD_UBI_BLOCK=y "$out/.config"
 		make -C "$tree" O="$out" -j'"$jobs"' Image
 	' > "$dir/build.log" 2>&1 || { tail -n 40 "$dir/build.log"; exit 1; }
-	if [ "$v" = guarded ]; then
+	if [ "$v" != unguarded ]; then
 		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD=y "$dir/out/.config"
+		if [ "$v" = userdata ]; then
+			grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y "$dir/out/.config"
+		elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=' "$dir/out/.config"; then
+			echo "$v: writes to userdata are enabled" >&2
+			exit 1
+		fi
 	elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD=' "$dir/out/.config"; then
 		echo "$v: the write guard is enabled" >&2
 		exit 1
