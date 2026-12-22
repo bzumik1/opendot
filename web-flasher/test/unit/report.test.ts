@@ -1,0 +1,61 @@
+import { describe, expect, test } from 'vitest'
+import { sha, utf8 } from '../../src/core/bytes'
+import { judgeReport, parseReport, reportCommand } from '../../src/core/report'
+import type { Expect } from '../../src/core/plan'
+
+const NONCE = '0123456789abcdef'
+const FIT = 'ab'.repeat(32)
+const BOOT = '11111111-2222-3333-4444-555555555555'
+const MAC = 'cd'.repeat(32)
+const hexOf = (text: string): string => [...new TextEncoder().encode(text + '\0')].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+
+const line = (over: Partial<Record<string, string>> = {}, nonce = NONCE, damage = false): string => {
+  const f = { slot: hexOf('a').slice(0, 2), reason: hexOf('normal'), trial: '00000000', seq: '00000007', fit: FIT, boot: BOOT, up: '42', mac: MAC, ...over }
+  const body = `${nonce} slot=${f.slot} reason=${f.reason} trial=${f.trial} seq=${f.seq} fit=${f.fit} boot=${f.boot} up=${f.up} mac=${f.mac}`
+  const sum = sha(utf8(body)).slice(0, 8)
+  return `OPENDOT-REPORT 1 ${body} sum=${damage ? '00000000' : sum}`
+}
+
+const expectFor = (over: Partial<Expect> = {}): Expect => ({ slot: 'a', trial: 0, reasons: ['normal'], seq: 0, fit: 'a', fitRequired: false, ...over }) as Expect
+const known = { seq: 7, fits: { a: FIT, b: null } as never, boots: [] as string[], mac: MAC }
+
+describe('start report', () => {
+  test('parses a good line, also when the terminal broke it', () => {
+    const report = parseReport(line(), NONCE)
+    expect(report).toMatchObject({ slot: 'a', reason: 'normal', trial: 0, seq: 7, fit: FIT, boot: BOOT, up: 42, mac: MAC })
+    const broken = line().replace(/(.{40})/g, '$1\r\n')
+    expect(parseReport(broken, NONCE).seq).toBe(7)
+  })
+
+  test('refuses garbage, a bad sum, the wrong nonce and none values', () => {
+    expect(() => parseReport('hello', NONCE)).toThrow('not a complete report')
+    expect(() => parseReport(line({}, NONCE, true), NONCE)).toThrow('changed')
+    expect(() => parseReport(line({}, 'fedcba9876543210'), NONCE)).toThrow('another session')
+    expect(() => parseReport(line({ slot: 'none' }), NONCE)).toThrow('no slot')
+    expect(() => parseReport(line({ reason: 'none' }), NONCE)).toThrow('no start reason')
+    expect(() => parseReport(line({ slot: '63' }), NONCE)).toThrow('unknown slot')
+    expect(() => parseReport(line({ trial: 'zz' }), NONCE)).toThrow()
+    expect(parseReport(line({ fit: 'none' }), NONCE).fit).toBeNull()
+  })
+
+  test('the command carries the nonce', () => {
+    const command = reportCommand(NONCE)
+    expect(command).toContain(NONCE)
+    expect(command).not.toContain('NONCE')
+  })
+
+  test('judges every mismatch', () => {
+    const good = parseReport(line(), NONCE)
+    expect(() => judgeReport(good, expectFor(), known)).not.toThrow()
+    expect(() => judgeReport(good, expectFor(), { ...known, mac: 'ee'.repeat(32) })).toThrow('another Echo')
+    expect(() => judgeReport(good, expectFor(), { ...known, boots: [BOOT] })).toThrow('already reported')
+    expect(() => judgeReport(good, expectFor({ slot: 'b' }), known)).toThrow('expected was slot B')
+    expect(() => judgeReport(good, expectFor({ trial: 1 }), known)).toThrow('no trial start')
+    expect(() => judgeReport(parseReport(line({ trial: '00000001' }), NONCE), expectFor(), known)).toThrow('still in a trial')
+    expect(() => judgeReport(good, expectFor({ reasons: ['cold'] }), known)).toThrow('start reason')
+    expect(() => judgeReport(good, expectFor({ seq: 1 }), known)).toThrow('start record')
+    expect(() => judgeReport(parseReport(line({ fit: 'cd'.repeat(32) }), NONCE), expectFor(), known)).toThrow('another boot image')
+    expect(() => judgeReport(parseReport(line({ fit: 'none' }), NONCE), expectFor({ fitRequired: true }), known)).toThrow('no fit-sha256')
+    expect(() => judgeReport(parseReport(line({ fit: 'none' }), NONCE), expectFor(), known)).not.toThrow()
+  })
+})

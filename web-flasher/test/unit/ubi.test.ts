@@ -1,0 +1,152 @@
+import { describe, expect, test } from 'vitest'
+import { hex, padded, sha, view } from '../../src/core/bytes'
+import { LEB, plan } from '../../src/core/plan'
+import { compareIdme, imageLength, pebOf, readVolume, scanUbi, RAW_PEB } from '../../src/core/ubi'
+import { squashfs } from './vectors'
+import { LAYOUT, dumpOf, idOf, layoutPebs, padLeb, peb, source, toRaw, volumeTable, type Block } from './ubi-image'
+
+const block = (volume: string, lnum: number, sqnum: bigint, fill: number, extra: Partial<Block> = {}): Block => ({
+  volume: idOf(volume), lnum, sqnum, data: new Uint8Array(1000).fill(fill), ...extra,
+})
+
+const expectedHash = (fill: number | null): string => {
+  const data = padded(LEB * 1)
+  if (fill !== null) data.fill(fill, 0, 1000)
+  return sha(data)
+}
+
+const blankVolume = (name: string, first: Uint8Array): string => {
+  const lebs = plan.volumes.find((volume) => volume.name === name)?.lebs as number
+  const hash = sha(Uint8Array.from({ length: 0 }))
+  void hash
+  const whole = padded(lebs * LEB)
+  whole.set(first)
+  return sha(whole)
+}
+
+describe('UBI extraction', () => {
+  test('a good dump is read and the volume hash matches', async () => {
+    const raw = dumpOf(7, [block('idme_nand', 0, 10n, 0x11)])
+    const map = await scanUbi(source(raw))
+    expect(map.imageSeq).toBe(7)
+    expect(map.ignored).toBe(0)
+    const out = await readVolume(source(raw), map, 'idme_nand')
+    expect(out.sha256).toBe(expectedHash(0x11))
+    expect(out.used).toBe(1000)
+    expect((await readVolume(source(raw), map, 'misc')).used).toBe(0)
+    expect(pebOf(map, 'idme_nand', 0)).toBe(2)
+  })
+
+  test('a block with a bad header checksum is ignored', async () => {
+    const raw = toRaw([...layoutPebs(7), peb(7, block('idme_nand', 0, 10n, 0x11), { badEc: true })])
+    const map = await scanUbi(source(raw))
+    expect(map.ignored).toBe(1)
+    expect((await readVolume(source(raw), map, 'idme_nand')).used).toBe(0)
+    const bad = toRaw([...layoutPebs(7), peb(7, block('idme_nand', 0, 10n, 0x11, { badHeader: true }))])
+    expect((await scanUbi(source(bad))).ignored).toBe(1)
+  })
+
+  test('two blocks with the same sequence number are refused', async () => {
+    const raw = dumpOf(7, [block('idme_nand', 0, 10n, 0x11), block('idme_nand', 0, 10n, 0x22)])
+    await expect(scanUbi(source(raw))).rejects.toThrow('same sequence number')
+  })
+
+  test('a duplicate LEB takes the higher sequence number', async () => {
+    for (const order of [[10n, 11n], [11n, 10n]]) {
+      const raw = dumpOf(7, [block('idme_nand', 0, order[0] as bigint, order[0] === 11n ? 0x22 : 0x11), block('idme_nand', 0, order[1] as bigint, order[1] === 11n ? 0x22 : 0x11)])
+      const map = await scanUbi(source(raw))
+      expect((await readVolume(source(raw), map, 'idme_nand')).sha256).toBe(expectedHash(0x22))
+    }
+  })
+
+  test('a newer copy with a bad data checksum loses to the older block', async () => {
+    const raw = dumpOf(7, [block('idme_nand', 0, 10n, 0x11), block('idme_nand', 0, 11n, 0x22, { copy: true, badDataCrc: true })])
+    const map = await scanUbi(source(raw))
+    expect((await readVolume(source(raw), map, 'idme_nand')).sha256).toBe(expectedHash(0x11))
+  })
+
+  test('a newer copy with a good data checksum wins, and an older bad copy never does', async () => {
+    const good = dumpOf(7, [block('idme_nand', 0, 10n, 0x11), block('idme_nand', 0, 11n, 0x22, { copy: true })])
+    expect((await readVolume(source(good), await scanUbi(source(good)), 'idme_nand')).sha256).toBe(expectedHash(0x22))
+    const old = dumpOf(7, [block('idme_nand', 0, 10n, 0x11, { copy: true, badDataCrc: true }), block('idme_nand', 0, 11n, 0x22)])
+    expect((await readVolume(source(old), await scanUbi(source(old)), 'idme_nand')).sha256).toBe(expectedHash(0x22))
+  })
+
+  test('an uncorrectable ECC error in a used block is refused', async () => {
+    const raw = dumpOf(7, [block('idme_nand', 0, 10n, 0x11)])
+    await expect(scanUbi(source(raw), [2 * 262144 + 100])).rejects.toThrow('without errors')
+    await expect(scanUbi(source(raw), [0])).rejects.toThrow('without errors')
+    await expect(scanUbi(source(raw), [9 * 262144])).resolves.toBeTruthy()
+  })
+
+  test('a dump without a UBI image, or without its volume table, is refused', async () => {
+    await expect(scanUbi(source(new Uint8Array(4 * RAW_PEB).fill(0xff)))).rejects.toThrow('no UBI image')
+    const cut = toRaw([peb(7, block('idme_nand', 0, 10n, 0x11))])
+    await expect(scanUbi(source(cut))).rejects.toThrow('no valid volume table')
+  })
+
+  test('a truncated dump loses the volume table', async () => {
+    const raw = dumpOf(7, [block('idme_nand', 0, 10n, 0x11)])
+    const half = raw.subarray(2 * RAW_PEB)
+    await expect(scanUbi(source(half))).rejects.toThrow('no valid volume table')
+    const short = raw.subarray(0, Math.floor(RAW_PEB * 1.5))
+    await expect(scanUbi(source(short))).resolves.toBeTruthy()
+  })
+
+  test('two images in one dump are refused', async () => {
+    const raw = toRaw([...layoutPebs(7), peb(8, block('idme_nand', 0, 10n, 0x11))])
+    await expect(scanUbi(source(raw))).rejects.toThrow('two different UBI images')
+  })
+
+  test('a volume table with a bad checksum, or two different tables, is refused', async () => {
+    const table = volumeTable()
+    table[5] = (table[5] as number) ^ 1
+    await expect(scanUbi(source(toRaw(layoutPebs(7, table))))).rejects.toThrow('no valid volume table')
+    const other = volumeTable([{ id: idOf('misc'), patch: (record) => view(record).setUint32(0, 2) }])
+    const mixed = toRaw([peb(7, { volume: LAYOUT, lnum: 0, sqnum: 1n, data: volumeTable() }), peb(7, { volume: LAYOUT, lnum: 1, sqnum: 2n, data: other })])
+    await expect(scanUbi(source(mixed))).rejects.toThrow('differ')
+  })
+
+  test('an unknown volume, an unexpected size and an interrupted update are refused', async () => {
+    const renamed = volumeTable([{ id: idOf('misc'), patch: (record) => record.set(new TextEncoder().encode('xxxx'), 16) }])
+    await expect(scanUbi(source(toRaw(layoutPebs(7, renamed))))).rejects.toThrow('is not the one this kit knows')
+    const small = volumeTable([{ id: idOf('cache'), patch: (record) => view(record).setUint32(0, 19) }])
+    await expect(scanUbi(source(toRaw(layoutPebs(7, small))))).rejects.toThrow('is not the one this kit knows')
+    const updating = volumeTable([{ id: idOf('cache'), patch: (record) => { record[13] = 1 } }])
+    await expect(scanUbi(source(toRaw(layoutPebs(7, updating))))).rejects.toThrow('interrupted')
+    const extra = volumeTable([{ id: 40, patch: (record) => view(record).setUint32(0, 1) }])
+    await expect(scanUbi(source(toRaw(layoutPebs(7, extra))))).rejects.toThrow()
+  })
+
+  test('a block beyond the end of its volume is refused', async () => {
+    const raw = dumpOf(7, [block('misc', 1, 10n, 0x11)])
+    await expect(scanUbi(source(raw))).rejects.toThrow('too long')
+  })
+
+  test('image lengths follow the volume kind', () => {
+    const fit = new Uint8Array(4096)
+    fit.set([0xd0, 0x0d, 0xfe, 0xed])
+    view(fit).setUint32(4, 5000)
+    expect(imageLength('boot_a', fit, 4000)).toBe(5000)
+    expect(imageLength('boot_a', fit, 4097 + 4096 * 3)).toBe(Math.ceil((4097 + 4096 * 3) / 4096) * 4096)
+    expect(() => imageLength('boot_a', new Uint8Array(4096), 10)).toThrow('no FIT')
+    expect(imageLength('uboot_a', fit, 10)).toBe(4 * LEB)
+    expect(imageLength('system_a', squashfs(5000, 8192, 3, 3), 8192)).toBe(8192)
+    expect(() => imageLength('system_a', squashfs(5000, 8192, 3, 3), 9000)).toThrow('more than its SquashFS')
+  })
+
+  test('the idme binding sees same, moved and different', () => {
+    const before = peb(7, block('idme_nand', 0, 10n, 0x11))
+    const raw = (data: Uint8Array): Uint8Array => toRaw([data])
+    expect(compareIdme(raw(before), raw(before))).toBe('same')
+    expect(compareIdme(raw(before), raw(peb(7, block('idme_nand', 0, 11n, 0x22))))).toBe('different')
+    expect(compareIdme(raw(before), raw(peb(9, block('idme_nand', 0, 10n, 0x11))))).toBe('different')
+    expect(compareIdme(raw(before), raw(peb(7, block('cache', 0, 11n, 0x11))))).toBe('moved')
+    expect(compareIdme(raw(before), new Uint8Array(RAW_PEB).fill(0xff))).toBe('moved')
+  })
+
+  test('helper hashes agree', () => {
+    expect(blankVolume('misc', new Uint8Array(0))).toBe(sha(padded(LEB)))
+    expect(hex(padLeb(new Uint8Array(1)).subarray(0, 2))).toBe('00ff')
+  })
+})

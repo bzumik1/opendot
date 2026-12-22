@@ -150,7 +150,12 @@ export class Engine implements Backend {
     const sums = await store.open('package/SHA256SUMS')
     let versions: string[] = []
     if (sums) {
-      const listed = [...parseSums(text(await load(store, 'package/SHA256SUMS', 1048576))).keys()]
+      let listed: string[] = []
+      try {
+        listed = [...parseSums(text(await load(store, 'package/SHA256SUMS', 1048576))).keys()]
+      } catch (error) {
+        if (!(error instanceof Stop) || error.code !== 'E_PACKAGE') throw error
+      }
       const whole = await Promise.all(
         listed.map(async (version) =>
           (await Promise.all(PACKAGE_FILES.map((file) => store.open(`package/${version}/${file}`)))).every((file) => file !== null),
@@ -866,6 +871,7 @@ export class Engine implements Backend {
     const volume = step.volume as string
     const od = await this.ready()
     const entry = this.file(step.file as string)
+    if (volume.startsWith('uboot_')) await checkContainer(this.host.store, entry.path, entry.sha256)
     const done = this.proof(volume, entry.bytes, entry.sha256)
     if (!(journal.started && (await this.holds(volume, entry.full)))) {
       const { file } = await this.send(od, step.file as string, `Copying the file for ${volume} to the memory of the Echo`)

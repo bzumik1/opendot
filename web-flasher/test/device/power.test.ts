@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { isOld, stages } from './stages'
 
@@ -31,4 +33,22 @@ describe('power cuts', () => {
       isOld(bench)
     })
   }
+
+  test.skipIf(process.env.OPENDOT_KIT_DIR !== undefined)('during provision the first saved settings stay the ones to go back to', async () => {
+    const bench = from('attach-1')
+    const before = bench.userdata()
+    const saved = (): string => readFileSync(join(bench.store.root, 'presave/opendot.tar')).toString('hex')
+    bench.faults({ provision: true })
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
+    expect(engine.snapshot().at).toBe('forward/provision')
+    expect(bench.userdata()).not.toEqual(before)
+    const first = saved()
+    const again = await bench.engine()
+    await bench.drive(again, 'cold-a')
+    expect(saved()).toBe(first)
+    await bench.goBack(again)
+    expect(bench.userdata()).toEqual(before)
+    isOld(bench)
+  })
 })

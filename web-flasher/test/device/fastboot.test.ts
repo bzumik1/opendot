@@ -2,7 +2,8 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { bytesSource } from '../../src/core/store'
-import { DiskStore, MockFastboot } from '../../testkit/node'
+import { MockFastboot } from '../../testkit/device'
+import { DiskStore } from '../../testkit/node'
 import { stages } from './stages'
 
 const { from, make } = stages('backup')

@@ -12,11 +12,24 @@ const { nandChunk, peb, page, oob } = plan.limits
 export const partPath = (part: { mtd: number; index: number }): string =>
   `backup/mtd${part.mtd}/${String(part.index).padStart(4, '0')}`
 
+const whole = (value: unknown): boolean => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+const wholePart = (part: Partial<Part> | null): boolean =>
+  part !== null && typeof part === 'object' && whole(part.mtd) && whole(part.index) && whole(part.offset) && whole(part.length) && whole(part.bytes) &&
+  /^[0-9a-f]{64}$/.test(part.sha256 ?? '') && Array.isArray(part.ecc) && typeof part.boot === 'string'
+
 export const readManifest = async (store: Store): Promise<Manifest | null> => {
   if (!(await store.open(MANIFEST))) return null
-  const manifest = JSON.parse(text(await load(store, MANIFEST, 1048576))) as Manifest
-  if (manifest.version !== 1 || !Array.isArray(manifest.parts)) throw new Stop('E_SESSION', 'The backup list is damaged.')
-  return manifest
+  let manifest: Partial<Manifest> | null
+  try {
+    manifest = JSON.parse(text(await load(store, MANIFEST, 1048576))) as Partial<Manifest> | null
+  } catch {
+    manifest = null
+  }
+  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.parts.every(wholePart)) {
+    throw new Stop('E_SESSION', 'The backup list is damaged.')
+  }
+  return manifest as Manifest
 }
 
 const geometry = (mtds: Mtd[]): Manifest['mtds'] => {

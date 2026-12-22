@@ -1,21 +1,13 @@
-import { ed25519 } from '@noble/curves/ed25519.js'
-import { execFileSync, spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { mkdir, open, rename, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Host, StepInput } from '../src/core/backend'
-import { hex, sha } from '../src/core/bytes'
+import { sha } from '../src/core/bytes'
 import { Engine } from '../src/core/engine'
 import type { UsbPipe } from '../src/core/fastboot'
-import { publicHex, sshPublic } from '../src/core/keys'
-import type { Port } from '../src/core/od1'
-import { approvedText } from '../src/core/package'
 import { plan } from '../src/core/plan'
 import { bytesSource, type Source, type Store } from '../src/core/store'
-import { device, template } from './setup'
-
-const seed = (n: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + n) & 255)
+import { Device, MockFastboot } from './device'
 
 export class DiskStore implements Store {
   readonly label = 'session'
@@ -65,165 +57,18 @@ export class DiskStore implements Store {
   }
 }
 
-export class MockFastboot implements UsbPipe {
-  readonly commands: string[] = []
-  readonly image: Uint8Array[] = []
-  vars: Record<string, string> = {
-    product: 'cannoli', 'opendot-build': 'phase3-ram-linux 1', 'opendot-el': '3', 'max-download-size': '0x01000000', 'opendot-ab': '-', 'opendot-oem': '-',
-  }
-  booted = false
-  dropAt: number | null = null
-  dry = ''
-  private expect = 0
-  private readonly answers: string[] = []
-
-  async send(data: Uint8Array): Promise<void> {
-    if (this.expect > 0) {
-      this.image.push(data.slice())
-      this.expect -= data.length
-      const got = this.image.reduce((sum, part) => sum + part.length, 0)
-      if (this.dropAt !== null && got >= this.dropAt) throw new DOMException('The device was disconnected.', 'NetworkError')
-      if (this.expect === 0) this.answers.push('OKAY')
-      return
-    }
-    const line = Buffer.from(data).toString()
-    this.commands.push(line)
-    if (line.startsWith('getvar:')) this.answers.push(`OKAY${this.vars[line.slice(7)] ?? ''}`)
-    else if (line.startsWith('download:')) {
-      this.expect = parseInt(line.slice(9), 16)
-      this.answers.push(`DATA${line.slice(9)}`)
-    } else if (line === 'boot') {
-      this.booted = true
-      this.answers.push('INFObooting', 'OKAY')
-    } else if (line === 'oem board:ab-dryrun') {
-      this.vars['opendot-ab'] = this.dry
-      this.answers.push('OKAY')
-    } else this.answers.push('FAILunknown command')
-  }
-
-  async receive(): Promise<Uint8Array> {
-    const answer = this.answers.shift()
-    if (answer === undefined) return new Promise(() => {})
-    return Buffer.from(answer)
-  }
-
-  async close(): Promise<void> {}
-}
-
-export class Bench implements Host {
+export class Bench extends Device implements Host {
   readonly kind = 'companion' as const
-  readonly base: string
   readonly store: DiskStore
   second: DiskStore | null = null
-  usb = new MockFastboot()
-  corrupt: { at: number; inbound: boolean }[] = []
-  dropAfter: number | null = null
-  sent = 0
-  flipped = 0
-  longest = 0
-  readonly root: string
-  private received = 0
-  private column = 0
 
   constructor(from?: Bench) {
-    this.root = mkdtempSync(join(tmpdir(), 'opendot-bench-'))
-    this.base = join(this.root, 'device')
-    if (from) cpSync(from.root, this.root, { recursive: true, verbatimSymlinks: true })
-    else cpSync(template, this.base, { recursive: true, verbatimSymlinks: true })
+    super(from)
     this.store = new DiskStore(join(this.root, 'session'))
   }
 
   unconfirmed(): string[] {
     return []
-  }
-
-  sim(...args: string[]): string {
-    return execFileSync('python3', [device, args[0] as string, this.base, ...args.slice(1)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-  }
-
-  power(): void {
-    this.sim('power')
-  }
-
-  faults(faults: object): void {
-    writeFileSync(join(this.base, 'faults.json'), JSON.stringify(faults))
-  }
-
-  original(name: string): Buffer {
-    return readFileSync(join(template, 'vol', name))
-  }
-
-  userdata(): Record<string, string> {
-    const base = join(this.base, 'userdata')
-    const files = readdirSync(base, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
-    return Object.fromEntries(files.map((entry) => {
-      const file = join(entry.parentPath, entry.name)
-      return [file.slice(base.length + 1), readFileSync(file).toString('hex')] as const
-    }).sort())
-  }
-
-  volume(name: string): Buffer {
-    return readFileSync(join(this.base, 'vol', name))
-  }
-
-  torn(name: string): boolean {
-    return existsSync(join(this.base, 'vol', `${name}.torn`))
-  }
-
-  async openSerial(): Promise<Port> {
-    const child = spawn('python3', [device, 'serial', this.base], { stdio: ['pipe', 'pipe', 'inherit'] })
-    let lost = (): void => {}
-    let alive = true
-    const gone = (): void => {
-      if (alive) lost()
-      alive = false
-    }
-    child.on('exit', gone)
-    child.stdin.on('error', gone)
-    return {
-      send: async (data) => {
-        if (!alive) throw new Error('closed')
-        const copy = Buffer.from(data)
-        for (const byte of copy) {
-          this.column = byte === 10 ? 0 : this.column + 1
-          this.longest = Math.max(this.longest, this.column)
-        }
-        for (const fault of this.corrupt) {
-          const at = fault.at - this.sent
-          if (!fault.inbound && at >= 0 && at < copy.length) {
-            copy[at] = (copy[at] as number) ^ 1
-            this.flipped++
-          }
-        }
-        this.sent += copy.length
-        if (this.dropAfter !== null && this.sent >= this.dropAfter) {
-          this.dropAfter = null
-          child.kill()
-          throw new Error('unplugged')
-        }
-        if (!child.stdin.write(copy)) await new Promise((resolve) => child.stdin.once('drain', resolve))
-      },
-      onData: (listener) => {
-        child.stdout.on('data', (data: Buffer) => {
-          for (const fault of this.corrupt) {
-            const at = fault.at - this.received
-            if (fault.inbound && at >= 0 && at < data.length) {
-              data[at] = (data[at] as number) ^ 1
-              this.flipped++
-            }
-          }
-          this.received += data.length
-          listener(data)
-        })
-      },
-      onLost: (listener) => {
-        lost = listener
-      },
-      close: async () => {
-        alive = false
-        child.kill()
-      },
-    }
   }
 
   async openUsb(): Promise<UsbPipe> {
@@ -247,34 +92,6 @@ export class Bench implements Host {
     for (const version of this.versions()) {
       for (const file of readdirSync(join(from, version))) await put(`package/${version}/${file}`, readFileSync(join(from, version, file)))
     }
-  }
-
-  versions(): [string, string] {
-    return readdirSync(join(this.base, 'package')).filter((name) => name !== 'SHA256SUMS').sort() as [string, string]
-  }
-
-  approved(): Uint8Array {
-    const builds = this.versions().map((version) => {
-      const read = (file: string): Uint8Array<ArrayBuffer> => new Uint8Array(readFileSync(join(this.base, 'package', version, file)))
-      const digest = (data: Uint8Array<ArrayBuffer>) => ({ bytes: data.length, sha256: sha(data), full: '' })
-      return { version, fit: digest(read('cannoli-612.itb')), system: digest(read('system-cannoli-base.sqfs')) }
-    })
-    return Buffer.from(approvedText(7, builds as never, seed(1)))
-  }
-
-  publicKeys(): Record<string, string> {
-    return {
-      'approver.pub': `${publicHex(seed(1))}\n`, 'controller.pub': `${publicHex(seed(2))}\n`,
-      'install.pub': sshPublic(seed(3)), 'control.pub': sshPublic(seed(4)),
-    }
-  }
-
-  approverHex(): string {
-    return hex(ed25519.getPublicKey(seed(1)))
-  }
-
-  mac(): string {
-    return readFileSync(join(this.base, 'mac'), 'utf8')
   }
 
   report(engine: Engine, trial?: string): string {
@@ -345,9 +162,5 @@ export class Bench implements Host {
       await engine.act({ type: 'rollback', at: at(), input: {} })
     }
     await engine.act({ type: 'rollback', at: at(), input: { report: this.report(engine), cut: true } })
-  }
-
-  dispose(): void {
-    rmSync(this.root, { recursive: true, force: true })
   }
 }

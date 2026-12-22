@@ -85,22 +85,39 @@ export const newJournal = (): Journal => ({
   provision: 'no',
 })
 
+const table = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const digest = (value: unknown): boolean => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+
+const sound = (journal: Journal): boolean =>
+  typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' &&
+  ['forward', 'rollback'].includes(journal.mode) && [null, 'write', 'leave', 'check', 'done'].includes(journal.rollback) &&
+  ['no', 'started', 'done'].includes(journal.provision) && [null, 'done', 'declined'].includes(journal.copy) &&
+  Array.isArray(journal.verified) && journal.verified.every((line) => typeof line === 'string') &&
+  Array.isArray(journal.reports) && journal.reports.every((entry) => table(entry) && typeof entry.boot === 'string') &&
+  table(journal.files) && Object.values(journal.files).every((file) => table(file) && typeof file.path === 'string' && digest(file.sha256)) &&
+  table(journal.volumes) && table(journal.records) &&
+  [journal.seq, journal.idmePeb, journal.resume].every((value) => value === null || Number.isSafeInteger(value)) &&
+  [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value))
+
 export const readJournal = async (store: Store): Promise<Journal | null> => {
   if (!(await store.open('session.json'))) return null
-  let value: Partial<Journal>
+  let value: Partial<Journal> | null
   try {
-    value = JSON.parse(text(await load(store, 'session.json', 1048576))) as Partial<Journal>
+    value = JSON.parse(text(await load(store, 'session.json', 1048576))) as Partial<Journal> | null
   } catch {
     throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
   }
-  const position = value.position
+  const position = value?.position
   if (
-    value.version !== 1 || typeof position !== 'number' || !Number.isInteger(position) || position < 0 ||
+    value?.version !== 1 || typeof position !== 'number' || !Number.isInteger(position) || position < 0 ||
     position >= plan.forward.length || !/^[0-9a-f]{16}$/.test(value.nonce ?? '')
   ) {
     throw new Stop('E_SESSION', 'session.json in this folder belongs to another version.')
   }
-  return { ...newJournal(), ...value } as Journal
+  const journal = { ...newJournal(), ...value } as Journal
+  if (!sound(journal)) throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
+  return journal
 }
 
 export const writeJournal = (store: Store, journal: Journal): Promise<void> =>

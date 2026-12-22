@@ -578,6 +578,9 @@ class Flash:
         say(f"saved the previous userdata/opendot: SHA-256 {sha(backup.read_bytes())} {backup}")
         for name in [name for name in names if name != "ota"]:
             shutil.copy(stage / name, user / "opendot" / name)
+            if self.sim.take_fault("provision"):
+                self.sim.power()
+                sys.exit(1)
             say(f"VERIFIED userdata/opendot/{name}")
         if (stage / "ota").exists():
             shutil.rmtree(user / "opendot/ota", ignore_errors=True)

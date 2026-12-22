@@ -1,0 +1,50 @@
+import { describe, expect, test } from 'vitest'
+import { be, build } from './fit'
+import { antiRollback, fdtSize, isFit, properties } from '../../src/core/fdt'
+
+describe('flat device tree reader', () => {
+  test('reads a property and the anti-rollback value', () => {
+    const data = build(1)
+    expect(isFit(data)).toBe(true)
+    expect(properties(data)[0]?.name).toBe('anti-rollback-version')
+    expect(antiRollback(data)).toEqual([2])
+  })
+
+  test('refuses data that is cut off at every length', () => {
+    const data = build(2)
+    for (let length = 0; length < data.length; length++) {
+      const cut = data.subarray(0, length)
+      if (length < 40) expect(isFit(cut)).toBe(false)
+      else expect(() => properties(cut)).toThrow()
+    }
+  })
+
+  test('refuses a bad magic, a tiny size and a missing end token', () => {
+    expect(() => fdtSize(new Uint8Array(64))).toThrow('not a FIT')
+    const small = build(1)
+    small[7] = 8
+    small[6] = 0
+    expect(() => properties(small)).toThrow('bad FIT size')
+    expect(() => properties(build(1, be(2), false))).toThrow()
+  })
+
+  test('refuses trees that are too deep', () => {
+    expect(() => properties(build(33))).toThrow('too deep')
+    expect(() => properties(build(32))).not.toThrow()
+  })
+
+  test('refuses a wrong length of the anti-rollback value', () => {
+    expect(() => antiRollback(build(1, [0, 0, 2]))).toThrow('bad anti-rollback-version')
+    expect(() => antiRollback(build(1, [0, 0, 0, 0, 2]))).toThrow('bad anti-rollback-version')
+  })
+
+  test('refuses unknown tokens and a property that runs past the end', () => {
+    const data = build(1)
+    const token = 40 + 8
+    data[token + 3] = 7
+    expect(() => properties(data)).toThrow()
+    const long = build(1)
+    long[40 + 8 + 4 + 3] = 0xff
+    expect(() => properties(long)).toThrow('cut off')
+  })
+})

@@ -192,7 +192,7 @@ do_poll() {
 		reply 'OK none - 0'
 		return
 	fi
-	reply "LOG $(busybox tail -n 1 "$JOB/log" | busybox tr -dc '[:print:]' | busybox head -c 200)"
+	reply "LOG $(busybox tail -n 1 "$JOB/log" | busybox tr -dc ' -~' | busybox head -c 200)"
 	reply "OK $state $code $(size_of "$JOB/log")"
 }
 
