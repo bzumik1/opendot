@@ -91,7 +91,7 @@ INNER
 	grep -q 'Compiling opendot-agent ' "$work/log/kernel.log" || fail "the agent was not built from this commit"
 	linux=$(ls -d "$work"/out/build/build/linux-6.*)
 	mkdir "$work/pair"
-	for f in cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs system-cannoli-base.manifest; do
+	for f in cannoli-612-Image mt8519-amazon-cannoli-ro.dtb mt8519-amazon-cannoli-ram.dtb system-cannoli-base.sqfs system-cannoli-base.manifest; do
 		cp "$work/out/build/images/$f" "$work/pair/"
 	done
 	cp "$linux/System.map" "$work/pair/"

@@ -13,6 +13,7 @@ IMAGES = "images"
 SUMMED = (
     "cannoli-612-Image",
     "mt8519-amazon-cannoli-ro.dtb",
+    "mt8519-amazon-cannoli-ram.dtb",
     "system-cannoli-base.sqfs",
     "system-cannoli-base.manifest",
 )
@@ -108,19 +109,31 @@ def check_snapshot(label, root):
     }
 
 
-def check_lab_kernel(path):
-    image = read(path)
+def check_lab_image(image):
     if image[ARM64_MAGIC_OFFSET:ARM64_MAGIC_OFFSET + 4] != ARM64_MAGIC:
         raise Refused("the lab kernel is not an arm64 Image")
     if LAB_BANNER not in image:
         raise Refused("the lab kernel is not a 6.12.120-stage1lab build")
-    return {"sha256": sha256(image), "bytes": len(image)}
+    return {"sha256": sha256(image), "bytes": len(image), "guard_string": lab.GUARD_MARK in image}
+
+
+def check_lab_kernels(guarded_path, unguarded_path):
+    guarded, unguarded = read(guarded_path), read(unguarded_path)
+    if guarded == unguarded:
+        raise Refused("the guarded and the unguarded lab kernel are the same file content")
+    kernels = {"guarded": check_lab_image(guarded), "unguarded": check_lab_image(unguarded)}
+    if not kernels["guarded"]["guard_string"]:
+        raise Refused(f"the guarded lab kernel does not contain {lab.GUARD_MARK.decode()}")
+    if kernels["unguarded"]["guard_string"]:
+        raise Refused(f"the unguarded lab kernel contains {lab.GUARD_MARK.decode()}")
+    return kernels
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot", action="append", required=True, metavar="LABEL=DIR")
     parser.add_argument("--kernel-image", required=True)
+    parser.add_argument("--kernel-image-unguarded", required=True)
     parser.add_argument("--harness", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
@@ -134,8 +147,11 @@ def main():
             print(f"PASS snapshot {label}: SHA256SUMS, manifest, initramfs bound to {KERNEL_IMAGE}")
         if len({info["sqfs_sha256"] for info in snapshots.values()}) != len(snapshots):
             raise Refused("the snapshots carry the same system, the wrong-system scenarios would prove nothing")
-        kernel = check_lab_kernel(args.kernel_image)
-        print(f"PASS lab kernel: arm64 Image, 6.12.120-stage1lab banner, sha256 {kernel['sha256']}")
+        kernels = check_lab_kernels(args.kernel_image, args.kernel_image_unguarded)
+        for variant, kernel in kernels.items():
+            print(f"PASS lab kernel {variant}: arm64 Image, 6.12.120-stage1lab banner, "
+                  f"{'with' if kernel['guard_string'] else 'without'} {lab.GUARD_MARK.decode()}, sha256 {kernel['sha256']}")
+        print("PASS lab kernels: the guarded and the unguarded Image differ")
     except (Refused, OSError, ValueError) as error:
         print(f"FAIL {error}", file=sys.stderr)
         return 1
@@ -145,7 +161,7 @@ def main():
             json.dump(info, handle, indent=2, sort_keys=True)
             handle.write("\n")
     with open(os.path.join(args.out, "provenance.json"), "w") as handle:
-        json.dump({"lab_kernel": kernel, "harness": lab.harness_hashes(args.harness)}, handle, indent=2, sort_keys=True)
+        json.dump({"lab_kernels": kernels, "harness": lab.harness_hashes(args.harness)}, handle, indent=2, sort_keys=True)
         handle.write("\n")
     return 0
 

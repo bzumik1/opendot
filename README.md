@@ -65,12 +65,14 @@ provisioning and no ring worker, so a long Action press is cancelled. It conflic
 with the ring option, adds no autostart, wake model or keys and stops at the same
 mute evidence gate ([docs/voice-input.md](docs/voice-input.md#optional-action-and-improv-worker)).
 
-The default [Buildroot image](docs/buildroot.md) mounts flash read-only and has
-no updater. It also runs no weekly maintenance service. The `weekly-lab` agent
-feature is for a synthetic NAND guest, and the default builds omit it
-([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)).
-See the [integration record](docs/cannoli-integration-20261219.md) for the
-offline build and [optional HTTPS profile](docs/agent-image-https.md).
+The default [Buildroot image](docs/buildroot.md) mounts its file systems
+read-only, lets the kernel write only the inactive slot and the A/B record
+([write guard](docs/buildroot.md#writes-to-nand)) and has no updater. It also
+runs no weekly maintenance service. The `weekly-lab` agent feature is for a
+synthetic NAND guest, and the default builds omit it
+([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)). See the [integration
+record](docs/cannoli-integration-20261219.md) for the offline build and
+[optional HTTPS profile](docs/agent-image-https.md).
 
 The default `opendot-peripherals` tool reads the LED ring, buttons, light sensor
 and CPU temperature and simulates the ring states. It writes nothing to the

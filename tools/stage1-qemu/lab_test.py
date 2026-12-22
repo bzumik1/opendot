@@ -8,6 +8,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import lab
+import verify_inputs
 
 DOCKER_FUNCTION = """
 docker() {
@@ -52,16 +53,19 @@ docker() {
 		fi
 		if [ -n "$fake_only" ]; then
 			echo "PASS $fake_only (fake)"
-			echo "1 of 1 selected scenarios passed, 9 not selected"
+			echo "1 of 1 selected scenarios passed, @REST@ not selected"
 			echo "PARTIAL: only $fake_only was checked, this does not verify the matrix"
 		else
-			echo "10 of 10 scenarios passed"
+			echo "@TOTAL@ of @TOTAL@ scenarios passed"
 		fi
 		return "$VERDICT_STATUS" ;;
 	esac
 	return 0
 }
 """
+with open(os.path.join(HERE, "scenarios.tsv")) as _handle:
+    SCENARIO_COUNT = len(_handle.read().splitlines()) - 1
+VERDICT_DOCKER = VERDICT_DOCKER.replace("@TOTAL@", str(SCENARIO_COUNT)).replace("@REST@", str(SCENARIO_COUNT - 1))
 SYSTEM_PATH = "/usr/bin:/bin"
 DOCKER_CALLS_BEFORE_IMAGE_CHECK = ["info --format {{.SecurityOptions}}", "image inspect none"]
 ACCEPTED = "accepted"
@@ -198,7 +202,8 @@ def make_scratch(root, table):
         os.mkdir(os.path.join(root, name))
     for label in ("default", "observer"):
         write(os.path.join(root, "inputs", f"{label}.json"), json.dumps({"label": label}))
-    provenance = {"lab_kernel": {"sha256": "0" * 64, "bytes": 0}, "harness": lab.harness_hashes(harness)}
+    kernels = {variant: {"sha256": "0" * 64, "bytes": 0} for variant in lab.KERNEL_VARIANTS}
+    provenance = {"lab_kernels": kernels, "harness": lab.harness_hashes(harness)}
     write(os.path.join(root, "inputs", "provenance.json"), json.dumps(provenance))
     write(os.path.join(root, "nonces.tsv"), "")
     return harness
@@ -207,9 +212,11 @@ def make_scratch(root, table):
 def cli_cases(lines, root):
     header, rows = lines[0], [line.rstrip("\n").split("\t") for line in lines[1:]]
     full = "".join(lines)
+    column = {name: lab.FIELDS.index(name) for name in lab.FIELDS}
     reduced = {
-        "without the bitflip case": render(header, [row for row in rows if "bitflip" not in row[1]]),
-        "without the writable MTD case": render(header, [row for row in rows if row[6] != "rw"]),
+        "without the bitflip case": render(header, [row for row in rows if "bitflip" not in row[column["flash"]]]),
+        "without the unguarded kernel case": render(header, [row for row in rows if row[column["kernel"]] != "unguarded"]),
+        "without the read-only ubi0 case": render(header, [row for row in rows if row[column["ubi"]] != "ro"]),
         "header only": header,
     }
     first = rows[0][0]
@@ -227,7 +234,7 @@ def cli_cases(lines, root):
 
         def verify():
             return run_script(harness, "verify_inputs.py", "--snapshot", "default=/nonexistent", "--kernel-image", "/nonexistent",
-                              "--harness", harness, "--out", os.path.join(scratch, "out"))
+                              "--kernel-image-unguarded", "/nonexistent", "--harness", harness, "--out", os.path.join(scratch, "out"))
 
         if table == full:
             code, out, err = check_log("--only", first)
@@ -336,11 +343,16 @@ def shell_cases(root, first_scenario):
     for name in ("snap-d", "snap-o"):
         os.makedirs(os.path.join(base, name))
     write(os.path.join(base, "Image"), "")
+    write(os.path.join(base, "Image-unguarded"), "")
 
-    def matrix(*overrides, snapshot_default="snap-d", kernel="Image", out="result", tail=(), runner=None, extra_env=None):
+    def matrix(*overrides, snapshot_default="snap-d", kernel="Image", kernel_unguarded="Image-unguarded", out="result", tail=(),
+               runner=None, extra_env=None, drop=()):
         arguments = {"--snapshot-default": os.path.join(base, snapshot_default), "--snapshot-observer": os.path.join(base, "snap-o"),
-                     "--kernel-image": os.path.join(base, kernel), "--tools-image": "none", "--out": os.path.join(base, out)}
+                     "--kernel-image": os.path.join(base, kernel), "--kernel-image-unguarded": os.path.join(base, kernel_unguarded),
+                     "--tools-image": "none", "--out": os.path.join(base, out)}
         arguments.update(dict(zip(overrides[::2], overrides[1::2])))
+        for option in drop:
+            del arguments[option]
         flat = [item for pair in arguments.items() for item in pair] + list(tail)
         return shell(["sh", os.path.join(runner or harness, "run-matrix.sh")] + flat, extra_env=extra_env)
 
@@ -357,8 +369,19 @@ def shell_cases(root, first_scenario):
         yield "run-matrix.sh", f"snapshot directory {unsafe!r} refused", code == 1 and "--snapshot-default" in err and not docker_calls()
         code, out, err = matrix(kernel=unsafe + "-file")
         yield "run-matrix.sh", f"kernel file {unsafe!r} refused", code == 1 and "--kernel-image" in err and not docker_calls()
+        code, out, err = matrix(kernel_unguarded=unsafe + "-file")
+        yield "run-matrix.sh", f"unguarded kernel file {unsafe!r} refused", code == 1 and "--kernel-image-unguarded" in err and not docker_calls()
         code, out, err = matrix(out=unsafe + "-out")
         yield "run-matrix.sh", f"output directory {unsafe!r} refused", code == 1 and "--out" in err and not docker_calls()
+    code, out, err = matrix(drop=("--kernel-image-unguarded",))
+    yield "run-matrix.sh", "a missing --kernel-image-unguarded refused", code == 1 and "missing option --kernel-image-unguarded" in err and not docker_calls()
+    code, out, err = matrix(drop=("--kernel-image",))
+    yield "run-matrix.sh", "a missing --kernel-image refused", code == 1 and "missing option --kernel-image" in err and not docker_calls()
+    code, out, err = matrix(kernel_unguarded="Image")
+    yield "run-matrix.sh", "one file for both kernels refused", code == 1 and "name the same file" in err and not docker_calls()
+    code, out, err = matrix(kernel_unguarded="no-such-file")
+    yield "run-matrix.sh", "a missing unguarded kernel file refused", code == 1 and "not a file" in err and not docker_calls()
+    yield "run-matrix.sh", "EXPECTED_SCENARIOS in lib.sh is the number of table rows", f"EXPECTED_SCENARIOS={SCENARIO_COUNT}\n" in real_text
     code, out, err = matrix("--unknown", "x")
     yield "run-matrix.sh", "an unknown option shows the usage", code == 2 and "usage:" in err and "exit status" in err and not docker_calls()
     code, out, err = matrix("--only", "")
@@ -379,13 +402,130 @@ def shell_cases(root, first_scenario):
         yield "verdict status", label, code == expected and VERDICT_MARKERS[expected] in out + err
     code, out, err = verdict_matrix(len(VERDICT_CASES), "no-such-scenario", "3")
     yield "verdict status", "an unknown --only name refused", code == 1 and "no scenario matches --only no-such-scenario" in err
-    code, out, err = shell(["sh", os.path.join(harness, "build-kernel.sh"), "--tree", base, "--build-image", "none", "--out", os.path.join(base, "kernel"),
-                            "--max-mb", "0"])
+    build = ["sh", os.path.join(harness, "build-kernel.sh"), "--build-image", "none", "--out", os.path.join(base, "kernel")]
+    code, out, err = shell(build + ["--tree", base, "--no-guard", "--max-mb", "0"])
     yield "build-kernel.sh", "--max-mb 0 refused", code == 1 and "--max-mb" in err and not docker_calls()
     for unsafe in BAD_PATHS[:3]:
-        code, out, err = shell(["sh", os.path.join(harness, "build-kernel.sh"), "--tree", os.path.join(base, unsafe), "--build-image", "none",
-                                "--out", os.path.join(base, "kernel")])
+        code, out, err = shell(build + ["--tree", os.path.join(base, unsafe), "--no-guard"])
         yield "build-kernel.sh", f"source tree {unsafe!r} refused", code == 1 and "--tree" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base])
+    yield "build-kernel.sh", "neither --guard-patch nor --no-guard refused", code == 1 and "--guard-patch FILE or --no-guard" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base, "--no-guard", "--guard-patch", os.path.join(base, "Image")])
+    yield "build-kernel.sh", "both --guard-patch and --no-guard refused", code == 1 and "exclude each other" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base, "--guard-patch"])
+    yield "build-kernel.sh", "--guard-patch without a value shows the usage", code == 2 and "usage:" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base, "--guard-patch", os.path.join(base, "no-such.patch")])
+    yield "build-kernel.sh", "a missing patch file refused", code == 1 and "not a file" in err and not docker_calls()
+    for unsafe in BAD_PATHS[:3]:
+        write(os.path.join(base, unsafe + ".patch"), "")
+        code, out, err = shell(build + ["--tree", base, "--guard-patch", os.path.join(base, unsafe + ".patch")])
+        yield "build-kernel.sh", f"patch file {unsafe!r} refused", code == 1 and "--guard-patch" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base, "--unknown"])
+    yield "build-kernel.sh", "an unknown option shows the usage", code == 2 and "usage:" in err and not docker_calls()
+
+
+BASE_DTS = "/ {\n\tchosen {\n\t\tbootargs = \"x\";\n\t};\n\tflash@0 {\n\t\treg = <0 1>;\n\t};\n};\n"
+ARM64_HEAD = b"\0" * 56 + b"ARMd"
+BANNER = b"Linux version 6.12.120-stage1lab (lab@lab) "
+
+
+def fake_kernel(guard, banner=BANNER, magic=ARM64_HEAD):
+    return magic + b"\0" * 4 + banner + (lab.GUARD_MARK if guard else b"") + b"\0"
+
+
+def kernel_cases(root):
+    import mkdtb
+
+    def kernels(guarded, unguarded):
+        paths = []
+        for name, data in (("guarded", guarded), ("unguarded", unguarded)):
+            path = os.path.join(root, f"kernel-{len(os.listdir(root))}-{name}")
+            with open(path, "wb") as handle:
+                handle.write(data)
+            paths.append(path)
+        try:
+            verify_inputs.check_lab_kernels(*paths)
+        except verify_inputs.Refused as error:
+            return str(error)
+        return None
+
+    yield "kernel check", "a guarded and an unguarded kernel accepted", kernels(fake_kernel(True), fake_kernel(False)) is None
+    yield "kernel check", "two identical kernels refused", "same file content" in (kernels(fake_kernel(False), fake_kernel(False)) or "")
+    yield "kernel check", "two identical guarded kernels refused", "same file content" in (kernels(fake_kernel(True), fake_kernel(True)) or "")
+    yield "kernel check", "a guarded kernel without the guard string refused", "does not contain" in (kernels(fake_kernel(False) + b"x", fake_kernel(False)) or "")
+    yield "kernel check", "the kernels swapped refused", kernels(fake_kernel(False), fake_kernel(True)) is not None
+    yield "kernel check", "an unguarded kernel with the guard string refused", "contains" in (kernels(fake_kernel(True), fake_kernel(True) + b"x") or "")
+    yield "kernel check", "a wrong banner refused", kernels(fake_kernel(True, banner=b"Linux version 6.12.120 "), fake_kernel(False)) is not None
+    yield "kernel check", "a wrong banner of the unguarded kernel refused", kernels(fake_kernel(True), fake_kernel(False, banner=b"Linux version 6.12.120 ")) is not None
+    yield "kernel check", "no arm64 magic refused", kernels(fake_kernel(True), fake_kernel(False, magic=b"\0" * 60)) is not None
+
+    def chosen(slot, trial, reason, rw=True):
+        return mkdtb.patch(BASE_DTS, slot, trial, reason, rw)
+
+    text = chosen("a", "0", "normal")
+    yield "device tree", "slot, trial and reason emitted", 'opendot,slot = "a";' in text and "opendot,trial = <0x00>;" in text and 'opendot,boot-reason = "normal";' in text
+    yield "device tree", "reason none emits no property", "boot-reason" not in chosen("a", "0", "none")
+    yield "device tree", "slot none emits no slot or trial", "opendot,slot" not in chosen("none", "0", "none") and "opendot,trial" not in chosen("none", "1", "none")
+    yield "device tree", "reason without a slot is kept", 'opendot,boot-reason = "trial"' in chosen("none", "0", "trial")
+    yield "device tree", "ubi0 read-only only without rw", "read-only;" in chosen("a", "0", "normal", False).split("ubi0")[1] and "read-only;" not in text.split("ubi0")[1]
+    for slot, trial, reason, policy in (
+        ("a", "0", "normal", "cache boot_b system_b"), ("b", "0", "normal", "cache boot_a system_a"),
+        ("a", "0", "trial-failed", "cache boot_b system_b"), ("b", "0", "trial-load-failed", "cache boot_a system_a"),
+        ("a", "1", "trial", "cache"), ("a", "1", "normal", "cache"), ("a", "0", "trial", "cache"), ("a", "0", "fallback", "cache"),
+        ("b", "0", "none", "cache"), ("none", "0", "normal", "none"), ("none", "1", "none", "none"),
+    ):
+        scenario = lab.Scenario(*("x", "flashA", "default", slot, trial, reason, "_a", "rw", "guarded", "-", "boot"))
+        yield "guard policy", f"slot {slot} trial {trial} reason {reason} gives '{policy}'", lab.kernel_policy(scenario) == policy
+
+
+def snapshot_cases(root):
+    sums = {name: "0" * 64 for name in verify_inputs.SUMMED}
+
+    def render_sums(table):
+        return "".join(f"{digest}  {name}\n" for name, digest in table.items())
+
+    def refused(text):
+        try:
+            verify_inputs.parse_sums(text)
+        except verify_inputs.Refused:
+            return True
+        return False
+
+    yield "snapshot sums", "the RAM device tree is one of five summed files", len(sums) == 5 and "mt8519-amazon-cannoli-ram.dtb" in sums
+    yield "snapshot sums", "five files accepted", not refused(render_sums(sums))
+    for name in sums:
+        yield "snapshot sums", f"{name} missing refused", refused(render_sums({key: value for key, value in sums.items() if key != name}))
+    yield "snapshot sums", "an extra file refused", refused(render_sums({**sums, "extra": "0" * 64}))
+    yield "snapshot sums", "the old four-file list refused", refused(render_sums({key: value for key, value in sums.items() if "ram" not in key}))
+    yield "snapshot sums", "a repeated file refused", refused(render_sums(sums) + render_sums({"mt8519-amazon-cannoli-ram.dtb": "1" * 64}))
+
+    def snapshot(mutate):
+        directory = os.path.join(root, f"snapshot-{len(os.listdir(root))}")
+        images = os.path.join(directory, verify_inputs.IMAGES)
+        os.makedirs(images)
+        files = {name: name.encode() for name in verify_inputs.SUMMED}
+        mutate(files)
+        for name, data in files.items():
+            with open(os.path.join(images, name), "wb") as handle:
+                handle.write(data)
+        with open(os.path.join(images, "SHA256SUMS"), "w") as handle:
+            handle.write("".join(f"{verify_inputs.sha256(name.encode())}  {name}\n" for name in verify_inputs.SUMMED))
+        try:
+            verify_inputs.check_snapshot("default", directory)
+        except verify_inputs.Refused as error:
+            return str(error)
+        except OSError:
+            return "oserror"
+        return ""
+
+    def corrupt(files):
+        files["mt8519-amazon-cannoli-ram.dtb"] = b"changed"
+
+    def drop(files):
+        del files["mt8519-amazon-cannoli-ram.dtb"]
+
+    yield "snapshot sums", "a RAM device tree that differs from SHA256SUMS refused", "mt8519-amazon-cannoli-ram.dtb does not match SHA256SUMS" in snapshot(corrupt)
+    yield "snapshot sums", "a missing RAM device tree file refused", snapshot(drop) == "oserror"
 
 
 def main():
@@ -407,6 +547,12 @@ def main():
         for group, label, good in cli_cases(lines, root):
             record(group, label, good)
         for group, label, good in shell_cases(root, lines[1].split("\t")[0]):
+            record(group, label, good)
+        os.mkdir(os.path.join(root, "snapshots"))
+        for group, label, good in snapshot_cases(os.path.join(root, "snapshots")):
+            record(group, label, good)
+        os.mkdir(os.path.join(root, "kernels"))
+        for group, label, good in kernel_cases(os.path.join(root, "kernels")):
             record(group, label, good)
     failures = 0
     for group, (total, bad) in groups.items():

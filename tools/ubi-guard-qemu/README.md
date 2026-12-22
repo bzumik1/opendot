@@ -1,0 +1,31 @@
+# UBI write guard test (QEMU)
+
+Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an ARM64 QEMU `virt` machine with the RAM-backed NAND model from `bootctl-ubi/lab/synthnand.c`, and checks what the guard allows and refuses. A second kernel without the patch (`unguarded`) serves as the negative control and as the way to read the flash back.
+
+## Run
+
+    tools/ubi-guard-qemu/run.sh [-j N] [--only REGEX] [--list]
+
+`run.sh` builds both kernels (cross image, `--network none`, one build at a time under the lock file `GUARD_LOCK`, from the kernel tarball `GUARD_TARBALL`, by default `out/dl/linux/linux-6.12.120.tar.xz`) into `out/ubi-guard/`, then runs `guard_test.py` (`python3 -IB`, standard library only). It builds the guest `/init` (`guest.c`, static) and one DTB per set of `/chosen` properties in the tools image, and runs every QEMU boot in a container with no network, read-only root, no capabilities and 1800m. 92 boots, 79 cases (seed plus 78), about 1.5 to 2 minutes with `-j 3` on a loaded 14-core host. The last line is `RESULT PASS|FAIL cases=… failed=… checks=… time=…`; the exit status is non-zero on any failure, missing case (78 expected without `--only`) or unexpected console output. Logs of every boot: `out/ubi-guard/run/logs/`. After a change of the patch or of `synthnand.c` `build-kernel.sh` rebuilds the kernel tree.
+
+## Proven (guarded kernel)
+
+- Policy from `/chosen` for slot a/b x trial 0/1 x ten boot reasons (40 cases) and 20 malformed or missing property sets; `/sys/class/ubi/opendot_guard` is 0444, readable before attach, and holds the expected text.
+- For each of the 17 volumes: VOLUP (with data and with 0 bytes), EBCH on LEB 0, 1 and 2 and with 0 bytes, EBUNMAP, EBER, EBMAP and a direct write. Protected volume: `EPERM`, no flash write, no update marker, content unchanged. Inactive slot: works and reads back. `cache`: only EBCH with data on LEB 0 and 1 works, everything else is refused like on a protected volume.
+- MKVOL, RMVOL, RSVOL, RNVOL (also an atomic swap), DET, a second ATT: EPERM, volume table and flash unchanged. `/dev/mtdN` open for writing: EACCES; changing ioctls on read-only descriptors: EPERM.
+- Persistence: for 6 matrix cases the unguarded kernel reads all 17 volumes back.
+- Forced scrub and `UBI_IOCSPEB` over all 17 volumes: blocks of `boot_*`, `system_*`, `cache` and `userdata` move and keep their contents; blocks of the other volumes and of the volume table stay where they are, without a flash write and without the background thread looping. The unguarded kernel moves them. The same holds for wear levelling. Attach after a cut in a VID header, in data and in an erase (torn partly or fully) works.
+- A dirty UBIFS on `userdata` mounts read-only without a flash write; the read-write mount fails without a flash write.
+- ubiblock on protected volumes reads and refuses a write open.
+- Read-only MTD partition: ro_mode 1; the guarded kernel answers like the unguarded one with no flash write.
+- Empty flash: attach fails with EPERM and nothing is written; unguarded it formats.
+- Negative control: the same guest on the unguarded kernel; every operation succeeds and the guarded expectations are checked to fail on it.
+
+## Not covered
+
+Real NAND (bad blocks, bit-flip rates beyond the model), fastmap, UBI on another MTD or with a different PEB size, the real device tree and the stage 1 init, concurrency stress between user space and WL, kernels other than 6.12.120, power cuts during volume table updates, a volume table block that already shows bit flips at the attach, long wear levelling with the volume table held in place, `mtdblock`/`ubiblock` as a writer to a different layer, and the userspace tools (`bootctl`, the updater).
+
+## Stock answers that differ from EPERM
+
+- EBMAP on a mapped LEB of a protected volume returns EBADMSG (stock `ubi_leb_map`), not EPERM; only an unmapped LEB (cache LEB 0) reaches the guard. No flash write happens.
+- BLKPG on a partition device returns EINVAL (stock), not EPERM.

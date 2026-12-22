@@ -141,7 +141,7 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 ### 19. Weekly read-disturb scrub
 
-- **Evidence.** Simulated: the [ARM64 lab](weekly-boot-reads.md) on synthetic NAND. The shipped read-only image cannot relocate weak blocks, and no service is enabled on an Echo. Physical, passive: [sysfs storage counters](recovery-limits.md#current-bench-access) only.
+- **Evidence.** Simulated: the [ARM64 lab](weekly-boot-reads.md) on synthetic NAND. UBI in the image with the [write guard](buildroot.md#writes-to-nand) can relocate weak blocks, which is untested on a real NAND, and no service is enabled on an Echo. Physical, passive: [sysfs storage counters](recovery-limits.md#current-bench-access) only.
   - **Simulated at `f2e31cb`: UL9 ring profile.** The larger FITs moved 90 blocks per slot selection, 90 + 90 in the run. `check-weekly.sh --ul9-ring` accepted this saved serial log. The original checker, which expects 88 blocks, rejected it, so the option is required for these images. The separate write and reset runs ended after 24 and 4 guest resets ([checker usage](weekly-boot-reads.md)). `check-weekly-write.sh` and `check-weekly-reset.sh` each accepted its own log, and `check-weekly.sh` was not run on those two logs. The checkers validate saved logs and are not a CI pass. Synthetic NAND, no FIT executed, no physical cut.
 - **Missing.** The service on a unit, a trustworthy time source across boots, and evidence that the scan relocates weak blocks on real NAND.
 
