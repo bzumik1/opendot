@@ -1,11 +1,14 @@
-name	flash	snapshot	slot	trial	suffix	ubi	expect
-t1-flashA-default-a	flashA	default	a	0	_a	ro	boot
-t2-flashA-observer-b-trial	flashA	observer	b	1	_b	ro	boot
-t3-flashA-default-b-wrong-system	flashA	default	b	0	_b	ro	reject:system_b does not match the system manifest
-t4-flashA-observer-a-wrong-system	flashA	observer	a	0	_a	ro	reject:system_a does not match the system manifest
-t5-flashB-default-b	flashB	default	b	0	_b	ro	boot
-t6-flashB-observer-a-trial	flashB	observer	a	1	_a	ro	boot
-t7-flashC-bitflip-system_a	flashC-bitflip-system_a	default	a	0	_a	ro	reject:system_a does not match the system manifest
-t8-slot-suffix-disagree	flashA	default	a	0	_b	ro	reject:/chosen/opendot,slot and androidboot.slot_suffix disagree
-t9-no-chosen-slot	flashA	default	none	0	none	ro	reject:no /chosen/opendot,slot
-t10-ubi0-partition-writable	flashA	default	a	0	_a	rw	reject:mtd1 is writable, refusing to attach UBI
+name	flash	snapshot	slot	trial	reason	suffix	ubi	kernel	guard	expect
+t1-flashA-default-a-normal	flashA	default	a	0	normal	_a	rw	guarded	cache boot_b system_b	boot
+t2-flashA-observer-b-trial	flashA	observer	b	1	trial	_b	rw	guarded	cache	boot
+t3-flashA-default-b-wrong-system	flashA	default	b	0	normal	_b	rw	guarded	cache boot_a system_a	reject:system_b does not match the system manifest
+t4-flashA-observer-a-wrong-system	flashA	observer	a	0	normal	_a	rw	guarded	cache boot_b system_b	reject:system_a does not match the system manifest
+t5-flashB-default-b-trial-failed	flashB	default	b	0	trial-failed	_b	rw	guarded	cache boot_a system_a	boot
+t6-flashB-observer-a-trial	flashB	observer	a	1	trial	_a	rw	guarded	cache	boot
+t7-flashC-bitflip-system_a	flashC-bitflip-system_a	default	a	0	normal	_a	rw	guarded	cache boot_b system_b	reject:system_a does not match the system manifest
+t8-slot-suffix-disagree	flashA	default	a	0	normal	_b	rw	guarded	-	reject:/chosen/opendot,slot and androidboot.slot_suffix disagree
+t9-no-chosen-slot	flashA	default	none	0	none	none	rw	guarded	-	reject:no /chosen/opendot,slot
+t10-ubi0-writable-unguarded-kernel	flashA	default	a	0	normal	_a	rw	unguarded	-	reject:mtd1 is writable and the kernel has no write guard (/sys/class/ubi/opendot_guard), refusing to attach UBI
+t11-ubi0-readonly-guarded-kernel	flashA	default	a	0	normal	_a	ro	guarded	-	boot
+t12-flashA-default-a-reason-fallback	flashA	default	a	0	fallback	_a	rw	guarded	cache	boot
+t13-flashA-observer-b-no-reason	flashA	observer	b	0	none	_b	rw	guarded	cache	boot

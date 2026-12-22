@@ -31,7 +31,8 @@ def positive_int(text):
 def build_dtb(args, scenario):
     lab_dts = os.path.join(args.out, "lab.dts")
     lab_dtb = os.path.join(args.work, "lab.dtb")
-    command = [sys.executable, "-I", os.path.join(HERE, "mkdtb.py"), args.base_dts, scenario.slot, scenario.trial, lab_dts]
+    command = [sys.executable, "-I", os.path.join(HERE, "mkdtb.py"), args.base_dts, scenario.slot, scenario.trial,
+               scenario.reason, lab_dts]
     if scenario.ubi == "rw":
         command.append("--ubi-rw")
     subprocess.run(command, check=True)
@@ -41,10 +42,15 @@ def build_dtb(args, scenario):
     return lab_dtb
 
 
-def qemu_command(args, dtb, cmdline):
+def flash_access(scenario):
+    return "snapshot" if scenario.ubi == "rw" else "readonly"
+
+
+def qemu_command(args, scenario, dtb, cmdline):
+    drive = "readonly=off,snapshot=on" if scenario.ubi == "rw" else "readonly=on"
     return QEMU_FIXED + [
         "-kernel", args.kernel, "-initrd", args.initramfs, "-dtb", dtb,
-        "-drive", f"if=pflash,format=raw,unit=1,file={args.flash},readonly=on",
+        "-drive", f"if=pflash,format=raw,unit=1,file={args.flash},{drive}",
         "-append", cmdline,
     ]
 
@@ -118,9 +124,11 @@ def main():
     stop_line = lab.BOOT_STOP if scenario.expect == "boot" else None
     serial = []
     started = time.time()
+    overlay = os.path.join(args.work, "overlay")
+    os.makedirs(overlay, exist_ok=True)
     with open(os.path.join(args.out, "qemu.err"), "wb") as errors:
-        process = subprocess.Popen(qemu_command(args, dtb, cmdline), stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=errors)
+        process = subprocess.Popen(qemu_command(args, scenario, dtb, cmdline), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=errors, env={**os.environ, "TMPDIR": overlay})
         outcome, exit_status = drive(process, serial, stop_line, args.timeout)
     finished = time.time()
     text = "".join(line + "\n" for line in serial)
@@ -137,6 +145,8 @@ def main():
         "timeout": args.timeout,
         "serial_lines": len(serial),
         "serial_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "flash_access": flash_access(scenario),
+        "flash_sha256_after": lab.sha256_file(args.flash),
         **inputs,
     }
     with open(os.path.join(args.out, "status.json"), "w") as handle:

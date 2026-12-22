@@ -5,7 +5,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BOARD=$ROOT/buildroot/board/cannoli
 DTS=mt8519-amazon-cannoli-ro.dts
 REAL_DTB_SHA256=5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1
-BUILD_DTB_SHA256=11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0
+BUILD_DTB_SHA256=1fbbb21ab6994d19566945ef8876d44f88a73868e75496f812ab89087f87cf28
+BUILD_RAM_DTB_SHA256=11389e9f9f9ebd496c572e90aa8c67f860d453bd2d2d0c36ffe555bceb9a83c0
 UBOOT_PROPERTIES="slot boot-reason trial fail-count record-seq fit-sha256 el cntfrq"
 FAILS=0
 TESTS=0
@@ -140,6 +141,8 @@ if [ -n "${BUILD_OUT:-}" ]; then
 	result $? "post-image.sh passes on the output of a finished build"
 	hash_is "$WORK/images/mt8519-amazon-cannoli-ro.dtb" "$BUILD_DTB_SHA256"
 	result $? "and compiles the DTB $BUILD_DTB_SHA256"
+	hash_is "$WORK/images/mt8519-amazon-cannoli-ram.dtb" "$BUILD_RAM_DTB_SHA256"
+	result $? "and compiles the RAM DTB $BUILD_RAM_DTB_SHA256"
 	for p in 'opendot,slot = "a";' 'opendot,fit-sha256;' 'opendot,unknown-1;'; do
 		! post_image "/ { chosen { $p }; };" && grep -q 'only U-Boot may set: opendot,' "$WORK/log" && [ ! -e "$WORK/images/SHA256SUMS" ]
 		result $? "post-image.sh stops on a DTS with $p"
@@ -148,6 +151,8 @@ else
 	echo "skip post-image.sh as a whole: BUILD_OUT, a finished Buildroot output directory, is not set"
 	grep -qF 'sh "$BOARD_DIR/check-chosen.sh" "$DTB_OUT"' "$BOARD/post-image.sh"
 	result $? "post-image.sh names the check"
+	grep -qF 'sh "$BOARD_DIR/check-chosen.sh" "$RAM_DTB_OUT"' "$BOARD/post-image.sh"
+	result $? "post-image.sh names the check for the RAM DTB"
 fi
 
 echo "$((TESTS - FAILS)) of $TESTS passed"

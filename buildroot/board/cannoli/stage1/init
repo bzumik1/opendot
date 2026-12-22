@@ -7,6 +7,7 @@ NEWROOT=/newroot
 IDENTITY=$NEWROOT/etc/opendot/running-system
 MANIFEST=/etc/opendot/system.manifest
 CHOSEN=/sys/firmware/devicetree/base/chosen
+GUARD=/sys/class/ubi/opendot_guard
 BLOCK_BYTES=4096
 CA_LIMIT=65536
 MAX_KEY_FILE=256
@@ -167,6 +168,7 @@ select_slot() {
 		*) fail "stock-loader build started from a slot other than a" ;;
 		esac
 		slot=a
+		handoff=unmanaged
 		slot_source="development build for the stock loader"
 		return
 	fi
@@ -178,10 +180,15 @@ select_slot() {
 	esac
 	[ -e "$CHOSEN/opendot,trial" ] || fail "/chosen has opendot,slot but no opendot,trial"
 	case "$(property opendot,trial)" in
-	'!!!!.') slot_source="committed or fallback boot" ;;
-	'!!!+.') slot_source="trial boot" ;;
+	'!!!!.') handoff=untried slot_source="committed or fallback boot" ;;
+	'!!!+.') handoff=trial slot_source="trial boot" ;;
 	*) fail "/chosen/opendot,trial is neither 0 nor 1" ;;
 	esac
+	if [ "$handoff" = untried ] && [ -e "$CHOSEN/opendot,boot-reason" ]; then
+		case "$(property opendot,boot-reason)" in
+		'normal!.' | 'trial-failed!.' | 'trial-load-failed!.') handoff=committed ;;
+		esac
+	fi
 	[ -z "$suffix" ] || [ "$suffix" = "suffix_$slot" ] ||
 		fail "/chosen/opendot,slot and androidboot.slot_suffix disagree"
 }
@@ -228,9 +235,27 @@ log "booting $SYSTEM_VOLUME ($slot_source)"
 mtd=$(awk -F: '/"ubi0"/ { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd)
 [ -n "$mtd" ] || fail "no ubi0 MTD partition"
 flags=$(cat "/sys/class/mtd/mtd$mtd/flags")
-[ $((flags & 0x400)) -eq 0 ] || fail "mtd$mtd is writable, refusing to attach UBI"
-ubiattach -d 0 -m "$mtd" > /dev/kmsg 2>&1 || fail "ubiattach -m $mtd failed"
-[ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || fail "ubi0 attached read-write"
+if [ $((flags & 0x400)) -ne 0 ]; then
+	[ "$handoff" != unmanaged ] || fail "mtd$mtd is writable, but the stock loader needs the read-only DTB, refusing to attach UBI"
+	guard=$(cat "$GUARD" 2> /dev/null)
+	[ -n "$guard" ] || fail "mtd$mtd is writable and the kernel has no write guard ($GUARD), refusing to attach UBI"
+	other=b
+	[ "$slot" = a ] || other=a
+	case "$handoff:$guard" in
+	trial:cache | untried:cache | committed:cache | "committed:cache boot_$other system_$other") ;;
+	*) fail "mtd$mtd is writable and the write guard allows '$guard', wrong for slot $slot in a $slot_source, refusing to attach UBI" ;;
+	esac
+	log "mtd$mtd is writable; the write guard allows: $guard"
+	ubiattach -d 0 -m "$mtd" > /dev/kmsg 2>&1 || fail "ubiattach -m $mtd failed"
+	case "$(cat /sys/class/ubi/ubi0/ro_mode)" in
+	0) ;;
+	1) log "ubi0 fell back to read-only on a writable partition" ;;
+	*) fail "ubi0 has no valid ro_mode" ;;
+	esac
+else
+	ubiattach -d 0 -m "$mtd" > /dev/kmsg 2>&1 || fail "ubiattach -m $mtd failed"
+	[ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || fail "ubi0 attached read-write"
+fi
 
 vol=
 for v in /sys/class/ubi/ubi0/ubi0_*; do

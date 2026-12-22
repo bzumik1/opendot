@@ -10,7 +10,7 @@ FASTBOOT_BUF_SIZE=0x1000000
 BOOT_IMG_SLACK=0x2000
 
 usage() {
-	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ro.dtb --out ram-linux.itb [--audio-read-only OD_ALSACTL_RO | --deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
+	echo "usage: $0 --image Image --dtb mt8519-amazon-cannoli-ram.dtb --out ram-linux.itb [--audio-read-only OD_ALSACTL_RO | --deadman SECONDS] [--extra-bin HOST_PATH:/GUEST/PATH ...]" >&2
 	exit 2
 }
 

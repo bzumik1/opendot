@@ -1,5 +1,5 @@
 KERNEL_VERSION=6.12.120
-EXPECTED_SCENARIOS=10
+EXPECTED_SCENARIOS=13
 EXIT_PARTIAL=3
 
 SANDBOX="--rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 --user=0:0 --env=HOME=/tmp"

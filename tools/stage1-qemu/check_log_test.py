@@ -24,6 +24,11 @@ EC_DATA_OFFSET = 5
 VID_LNUM = 6
 VID_SQNUM = 13
 VTBL_NAME_OFFSET = 16
+ATTACH = check_log.UBI_ATTACH
+USERDATA_MOUNT = r"^UBIFS \(ubi0:2\): UBIFS: mounted"
+KERNEL_GUARD = "^ubi: opendot guard: writable volumes: "
+WRITE_PROTECTED_LINE = "ubi0: MTD device 1 is write-protected, attach in read-only mode"
+FELL_BACK_LINE = "opendot-stage1: ubi0 fell back to read-only on a writable partition"
 
 
 def mutation(label, log=None, status=None, files=None, rehash=True):
@@ -120,12 +125,18 @@ def flip_first_hex(digest):
 def evidence_mutations(scenario, expected):
     other = next(name for name in lab.FLASH_LAYOUTS if name != scenario.flash)
     keys = (
-        ("kernel_sha256", "lab kernel"), ("initramfs_sha256", "initramfs"), ("flash_sha256", "flash image"),
+        ("kernel_sha256", "lab kernel"), ("flash_sha256_after", "flash image after the run"), ("initramfs_sha256", "initramfs"), ("flash_sha256", "flash image"),
         ("base_dts_sha256", "base device tree"), ("dts_sha256", "generated device tree source"),
         ("dtb_sha256", "generated device tree blob"),
     )
+    variants = expected.provenance["lab_kernels"]
+    wrong_variant = next(name for name in lab.KERNEL_VARIANTS if name != scenario.kernel)
     return [mutation(f"wrong {label} hash in the status", status=corrupt_status(key)) for key, label in keys] + [
         mutation("no kernel hash in the status", status=drop_status("kernel_sha256")),
+        mutation(f"the hash of the {wrong_variant} kernel in the status", status=set_status(kernel_sha256=variants[wrong_variant]["sha256"])),
+        mutation("no flash hash after the run in the status", status=drop_status("flash_sha256_after")),
+        mutation("a flash attached the wrong way", status=set_status(flash_access="readonly" if scenario.ubi == "rw" else "snapshot")),
+        mutation("no flash access in the status", status=drop_status("flash_access")),
         mutation("the hash of another flash image in the status", status=set_status(flash_sha256=expected.flash(other)[0])),
         mutation("lab.dts edited after the run", files=append_to_file("lab.dts", "x")),
         mutation("lab.dtb edited after the run", files=append_to_file("lab.dtb", "x")),
@@ -161,6 +172,63 @@ def boot_mutations(scenario, info):
         mutation("a reset after a good boot", append_line("[  10.000000] sysrq: Resetting")),
         mutation("VM exited by itself", status=set_status(outcome="exited", exit_status=0)),
         mutation("incomplete status", status=set_status(complete=False)),
+    ]
+
+
+def other_guard(scenario):
+    return "cache" if scenario.guard != "cache" else "none"
+
+
+def guard_mutations(scenario):
+    guard = check_log.GUARD_ANY
+    return [
+        mutation("no write guard line", drop_line(guard)),
+        mutation("another guard text", replace_in_line(guard, scenario.guard, other_guard(scenario))),
+        mutation("an empty guard text", replace_in_line(guard, scenario.guard, "")),
+        mutation("the write guard line twice", lambda lines: insert_after(guard, lines[first_index(lines, guard)].split("] ", 1)[-1])(lines)),
+        mutation("the write guard line only after the UBI attach", move_after(guard, ATTACH)),
+        mutation("the write-protected line in a writable boot", insert_after(guard, WRITE_PROTECTED_LINE)),
+        mutation("stage1's fallback line in a writable boot", insert_after(ATTACH, FELL_BACK_LINE)),
+        mutation("a UBI error in a writable boot", insert_after(ATTACH, "ubi0 error: ubi_io_write: error -30")),
+        mutation("a UBI warning in a writable boot", insert_after(ATTACH, "ubi0 warning: ubi_io_write: lab")),
+        mutation("a UBI switch to read-only mode", insert_after(ATTACH, "ubi0: switching to read-only mode")),
+    ]
+
+
+def kernel_guard_mutations(scenario):
+    other = "none" if lab.kernel_policy(scenario) != "none" else "cache"
+    return [
+        mutation("no kernel guard line", drop_line(KERNEL_GUARD)),
+        mutation("another policy in the kernel guard line", replace_in_line(KERNEL_GUARD, lab.kernel_policy(scenario), other)),
+        mutation("the kernel guard line twice", insert_after(KERNEL_GUARD, "ubi: opendot guard: writable volumes: " + lab.kernel_policy(scenario))),
+    ]
+
+
+def unguarded_kernel_mutations():
+    return [mutation("a kernel guard line from an unguarded kernel", insert_after(r"^Run /init as init process$", "ubi: opendot guard: writable volumes: none"))]
+
+
+def read_only_boot_mutations(scenario):
+    return [
+        mutation("no write-protected line in the read-only boot", drop_line(check_log.WRITE_PROTECTED)),
+        mutation("a write guard line before the attach of the read-only boot", insert_after(r"^opendot-stage1: booting ", "opendot-stage1: mtd1 is writable; the write guard allows: cache")),
+        mutation("a write guard line after the attach of the read-only boot", insert_after(ATTACH, "opendot-stage1: mtd1 is writable; the write guard allows: " + lab.kernel_policy(scenario))),
+        mutation("the write-protected line only after the UBI attach", move_after(check_log.WRITE_PROTECTED, ATTACH)),
+    ]
+
+
+def userdata_mutations():
+    return [
+        mutation("userdata mounted read-write", replace_in_line(USERDATA_MOUNT, "R/O mode", "R/W mode")),
+        mutation("an extra read-write userdata mount", insert_after(USERDATA_MOUNT, 'UBIFS (ubi0:2): UBIFS: mounted UBI device 0, volume 2, name "userdata", R/W mode')),
+        mutation("no userdata mount", drop_line(USERDATA_MOUNT)),
+    ]
+
+
+def unattached_reject_mutations(scenario):
+    return [
+        mutation("a write guard line before the rejection", insert_after(r"^Run /init as init process$", "opendot-stage1: mtd1 is writable; the write guard allows: " + lab.kernel_policy(scenario))),
+        mutation("a UBI attach before the rejection", insert_after(r"^Run /init as init process$", "ubi0: attached mtd1 (name \"ubi0\", size 60 MiB)")),
     ]
 
 
@@ -463,16 +531,22 @@ def run(args):
     infos = check_log.load_inputs(args.inputs)
     provenance = check_log.load_provenance(args.inputs)
     expected = check_log.Expected(infos, provenance, check_log.load_nonces(args.nonces), args.not_before, args.flash, args.dtb)
-    boot = next(scenario for scenario in scenarios if scenario.expect == "boot")
+    boots = [scenario for scenario in scenarios if scenario.expect == "boot"]
+    boot = next(scenario for scenario in boots if scenario.ubi == "rw")
+    read_only_boot = next(scenario for scenario in boots if scenario.ubi == "ro")
     system_rejects = [scenario for scenario in scenarios if scenario.expect.startswith(lab.SYSTEM_REJECT_PREFIX)]
-    other_reject = next(scenario for scenario in scenarios if scenario.expect != "boot" and scenario not in system_rejects)
+    other_rejects = [scenario for scenario in scenarios if scenario.expect != "boot" and scenario not in system_rejects]
     failures = 0
     with tempfile.TemporaryDirectory() as work:
-        plans = [(boot, boot_mutations(boot, infos[boot.snapshot]))]
-        plans += [(scenario, reject_mutations(scenario) + system_reject_mutations(scenario, infos[scenario.snapshot])) for scenario in system_rejects]
-        plans += [(other_reject, reject_mutations(other_reject))]
+        plans = [(boot, boot_mutations(boot, infos[boot.snapshot]) + guard_mutations(boot) + userdata_mutations())]
+        plans += [(read_only_boot, boot_mutations(read_only_boot, infos[read_only_boot.snapshot]) + read_only_boot_mutations(read_only_boot) + userdata_mutations())]
+        plans += [(scenario, reject_mutations(scenario) + system_reject_mutations(scenario, infos[scenario.snapshot]) + guard_mutations(scenario)) for scenario in system_rejects]
+        for scenario in other_rejects:
+            extra = unattached_reject_mutations(scenario)
+            plans += [(scenario, reject_mutations(scenario) + extra)]
         for scenario, mutations in plans:
             mutations = mutations + common_mutations() + evidence_mutations(scenario, expected)
+            mutations += kernel_guard_mutations(scenario) if scenario.kernel == "guarded" else unguarded_kernel_mutations()
             failures += exercise(os.path.join(args.runs, scenario.name), mutations, scenario, expected, work)
         for label, root, recorded, accepted in harness_cases(work, provenance):
             problems = check_log.check_harness(root, recorded)

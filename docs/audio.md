@@ -192,7 +192,7 @@ The live property checks were packaged with the kernel and DTB from the [combine
 Run the [checker](../tools/check-ram-audio-fit.py) from a trusted checkout of the reviewed commit on Linux. Use Python 3.11 or newer, libzstd, GNU readelf, dtc and fdtget with raw output support. Supply the original reviewed files separately from the FIT. Check their origins and hashes against the manifest first.
 
 ```sh
-python3 -IB tools/check-ram-audio-fit.py audio-ram.itb cannoli-612-Image mt8519-amazon-cannoli-ro.dtb od-alsactl-ro
+python3 -IB tools/check-ram-audio-fit.py audio-ram.itb cannoli-612-Image mt8519-amazon-cannoli-ram.dtb od-alsactl-ro
 ```
 
 For audio diagnostic builds, the builder looks for both driver messages in the Image before packaging. The checker independently requires both message formats with their newline and terminating NUL. These checks detect stale inputs. They cannot establish that the driver ran or that the switches remained locked.
@@ -237,9 +237,9 @@ A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*
 
 Any precondition not met means no session.
 1. **Artifacts with origin and SHA-256**, listed in a manifest kept outside the repository with the session's notes:
-   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb` from the `opendot-cannoli` artifact of the `Image` workflow run for this PR's reviewed head commit (run id and commit in the manifest), checked against its `SHA256SUMS`; `check-sound-dtb.sh` passes on the DTB;
+   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ram.dtb` from the `opendot-cannoli` artifact of the `Image` workflow run for this PR's reviewed head commit (run id and commit in the manifest), checked against its `SHA256SUMS`; `check-sound-dtb.sh` passes on the DTB;
    - `od-alsactl-ro` built by `tools/test-audio.sh` from the same commit on arm64 Linux (static; compiler and its version in the manifest);
-   - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ro.dtb --out audio-ram.itb --audio-read-only od-alsactl-ro` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
+   - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ram.dtb --out audio-ram.itb --audio-read-only od-alsactl-ro` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
    - the RAM U-Boot the later bench sessions used: the BL2 download image `uboot-phase4b-ram-bl2.img` (`c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a`) of `u-boot-phase3-ram-linux.bin` `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21` (PR #17), loaded by the Phase 1 USB loader as in those sessions.
    - Check both full hashes even if the filename matches. Several archived builds use the same binary name. The Phase 4b download image is 434,176 bytes and contains the exact 430,096-byte binary once at byte offset 204.
 2. **Exact contents.** Run the [offline verification](#offline-verification-of-the-session-a-fit). Extract the ramdisk and compare `init` and `usr/sbin/od-alsactl-ro` byte for byte with the reviewed inputs. Check the ELF architecture and static linkage. The builder checks the ARM64 header, static linkage and identifying strings to catch accidental substitution of the writable helper. This cannot authenticate an executable. Check the built-in stage-1 BusyBox supports `dd`, `od -An -v -tx1`, `tr`, `dmesg` and the applets called by the init. Verify that only the reviewed helper and init are in the overlay apart from directories.
