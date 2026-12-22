@@ -1,0 +1,248 @@
+{
+  "schema": 1,
+  "seed": 20261222,
+  "model": {"name": "okay_nabu_open", "phrase": "Okay Nabu"},
+  "speech": {
+    "texts": ["okay nabu", "okay, nabu", "okay nabu.", "okay nabu!", "okay nabu?"],
+    "near_misses": [
+      "okay",
+      "nabu",
+      "okay google",
+      "okay nana",
+      "okay now",
+      "okay no",
+      "okay never mind",
+      "okay maybe",
+      "okay boo",
+      "okay not you",
+      "okay navy",
+      "okay noble",
+      "okay number two",
+      "okay new one",
+      "okay nah",
+      "okay nap",
+      "okay knob",
+      "okay nobody",
+      "okay notebook",
+      "okay another",
+      "okay about you",
+      "okay baboo",
+      "okay taboo",
+      "okay caribou",
+      "okay zebu",
+      "okay abu",
+      "okay marabou",
+      "okay bamboo",
+      "okay peekaboo",
+      "okay kazoo",
+      "okay canoe",
+      "okay mama",
+      "okay papa",
+      "okay lulu",
+      "okay dude",
+      "okay thank you",
+      "okay and you",
+      "okay who",
+      "okay what do",
+      "okay jarvis",
+      "okay computer",
+      "hey nabu",
+      "hi nabu",
+      "the nabu",
+      "say nabu",
+      "my nabu",
+      "nabucco",
+      "hey jarvis",
+      "hey google",
+      "hey siri",
+      "alexa",
+      "oh no",
+      "all right",
+      "no way",
+      "away now",
+      "today now",
+      "decay now",
+      "cake and a boot",
+      "bouquet",
+      "hokey pokey",
+      "parquet number",
+      "turn on the light",
+      "what time is it",
+      "play some music",
+      "stop",
+      "set a timer",
+      "nobody knew",
+      "no boo",
+      "in a boot",
+      "a bamboo"
+    ],
+    "length_scale": [0.75, 1.35],
+    "noise_scale": [0.4, 0.9],
+    "noise_w_scale": [0.5, 1.0],
+    "voices": {
+      "train": [
+        {"corpus": "en_US-libritts-high", "speakers": [0, 779], "weight": 10},
+        {"corpus": "en_GB-vctk-medium", "speakers": [0, 89], "weight": 4},
+        {"corpus": "en_US-joe-medium", "speakers": [0, 0], "weight": 1},
+        {"corpus": "en_US-kathleen-medium", "speakers": [0, 0], "weight": 1}
+      ],
+      "validate": [
+        {"corpus": "en_US-libritts-high", "speakers": [780, 841], "weight": 3},
+        {"corpus": "en_GB-vctk-medium", "speakers": [90, 98], "weight": 2},
+        {"corpus": "en_US-mike-medium", "speakers": [0, 0], "weight": 1}
+      ],
+      "test": [
+        {"corpus": "en_US-libritts-high", "speakers": [842, 903], "weight": 3},
+        {"corpus": "en_GB-vctk-medium", "speakers": [99, 108], "weight": 2},
+        {"corpus": "en_GB-cori-medium", "speakers": [0, 0], "weight": 0.5},
+        {"corpus": "en_US-hifi_tts_92-medium", "speakers": [0, 0], "weight": 0.5}
+      ]
+    },
+    "clips": {
+      "train": {"positive": 12000, "near_miss": 8000},
+      "validate": {"positive": 1000, "near_miss": 1000},
+      "test": {"positive": 2000, "near_miss": 2000}
+    }
+  },
+  "audio": {
+    "speech": {
+      "train": [
+        {
+          "corpus": "librispeech",
+          "files": ["train-clean-100.tar.gz"],
+          "members": "*.flac"
+        }
+      ],
+      "validate": [
+        {
+          "corpus": "librispeech",
+          "files": ["dev-clean.tar.gz", "dev-other.tar.gz"],
+          "members": "*.flac"
+        }
+      ],
+      "test": [
+        {
+          "corpus": "librispeech",
+          "files": ["test-clean.tar.gz", "test-other.tar.gz"],
+          "members": "*.flac"
+        }
+      ]
+    },
+    "noise": {
+      "train": [
+        {
+          "corpus": "demand",
+          "files": [
+            "DKITCHEN_16k.zip",
+            "DLIVING_16k.zip",
+            "NFIELD_16k.zip",
+            "NPARK_16k.zip",
+            "NRIVER_16k.zip",
+            "OHALLWAY_16k.zip",
+            "OMEETING_16k.zip",
+            "PCAFETER_16k.zip",
+            "PSTATION_16k.zip",
+            "SPSQUARE_16k.zip",
+            "TBUS_16k.zip",
+            "TCAR_16k.zip",
+            "TMETRO_16k.zip"
+          ],
+          "members": "*/ch01.wav"
+        },
+        {
+          "corpus": "fsd50k",
+          "files": ["FSD50K.eval_audio.z01", "FSD50K.eval_audio.zip"],
+          "members": "FSD50K.eval_audio/*.wav"
+        },
+        {
+          "corpus": "speech-commands",
+          "files": ["speech_commands_v0.02.tar.gz"],
+          "members": "./_background_noise_/*.wav"
+        }
+      ],
+      "validate": [
+        {
+          "corpus": "demand",
+          "files": ["DWASHING_16k.zip", "STRAFFIC_16k.zip"],
+          "members": "*/ch01.wav"
+        },
+        {
+          "corpus": "fsd50k",
+          "files": ["FSD50K.eval_audio.z01", "FSD50K.eval_audio.zip"],
+          "members": "FSD50K.eval_audio/*.wav"
+        }
+      ],
+      "test": [
+        {
+          "corpus": "demand",
+          "files": ["OOFFICE_16k.zip", "PRESTO_16k.zip"],
+          "members": "*/ch01.wav"
+        },
+        {
+          "corpus": "fsd50k",
+          "files": ["FSD50K.eval_audio.z01", "FSD50K.eval_audio.zip"],
+          "members": "FSD50K.eval_audio/*.wav"
+        }
+      ]
+    },
+    "rir": {
+      "corpus": "sim-rir",
+      "rooms": ["smallroom", "mediumroom"],
+      "count": {"train": 4000, "validate": 500, "test": 500}
+    },
+    "keywords": {
+      "corpus": "speech-commands",
+      "file": "speech_commands_v0.02.tar.gz",
+      "clips_per_stream": 20
+    }
+  },
+  "augment": {
+    "variants": 6,
+    "rir": 0.6,
+    "noise": 0.8,
+    "babble": 0.2,
+    "context": 0.5,
+    "tilt": 0.5,
+    "snr_db": [-3, 20],
+    "babble_snr_db": [5, 20],
+    "speech_snr_db": [0, 30],
+    "speech_noise": 0.5,
+    "speech_rir": 0.5,
+    "level_dbfs": [-45, -15]
+  },
+  "architecture": {
+    "clip_ms": 1500,
+    "stride": 3,
+    "first_conv_filters": 32,
+    "first_conv_kernel_size": 5,
+    "pointwise_filters": [64, 64, 64, 64],
+    "repeat_in_block": [1, 1, 1, 1],
+    "mixconv_kernel_sizes": [[5], [7, 11], [9, 15], [23]],
+    "residual_connection": [0, 0, 0, 0]
+  },
+  "training": {
+    "batch": 128,
+    "phases": [{"steps": 40000, "rate": 0.001}, {"steps": 12000, "rate": 0.0002}],
+    "end_jitter_frames": 20,
+    "average": 0.999,
+    "check_every": 500,
+    "mix": {"positive": 4, "near_miss": 3, "speech": 10, "keywords": 2, "noise": 3},
+    "negative_weight": 15
+  },
+  "cutoffs": [166, 179, 191, 204, 217, 224, 230, 237, 242, 247, 250, 252],
+  "budgets": {
+    "model_bytes": 102400,
+    "detector_bytes": 98304,
+    "macs_per_second": 1200000,
+    "real_time_factor": 50
+  },
+  "acceptance": {
+    "false_rejects": 0.25,
+    "false_accepts_per_hour": 0.5,
+    "noise_accepts_per_hour": 1,
+    "stray": 0.01,
+    "near_miss_accepts": 0.05,
+    "latency_p95_ms": 500
+  },
+  "selection": {"false_accepts_per_hour": 0.25}
+}
