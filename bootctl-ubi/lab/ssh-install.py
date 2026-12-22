@@ -496,7 +496,7 @@ def core(guest, controller, root, private, state, packages, rounds):
             check(result.returncode == 1 and reason in result.stderr and not control_socket.exists(),
                   "invalid lab configuration was not refused as expected")
 
-        refused(lab, b"only --simulation")
+        refused(lab, b"lab SSH options need --simulation")
         for seq in ("0", "01", "-1"):
             refused(["--simulation", *lab[:-1], seq], b"usage:")
         refused(["--simulation", *lab[:3], "192.0.2.1", *lab[4:]], b"usage:")

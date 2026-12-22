@@ -21,6 +21,8 @@ pub struct Prepared {
     sources: Sources,
 }
 
+pub struct Ready(Prepared);
+
 impl Prepared {
     pub fn open(request: &Install, builds: &Path) -> io::Result<Self> {
         Install::read(&mut request.header().as_bytes())?;
@@ -37,11 +39,12 @@ impl Prepared {
         mut output: impl Write,
         finish: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<u32> {
-        let Self {
-            request,
-            mut sources,
-        } = self;
-        let header = request.header();
+        self.start(&mut input, &mut output)?
+            .send(input, output, finish)
+    }
+
+    pub fn start(self, mut input: impl Read, mut output: impl Write) -> io::Result<Ready> {
+        let header = self.request.header();
         output.write_all(header.as_bytes())?;
         output.flush()?;
         let mut ready = [0; READY.len()];
@@ -49,6 +52,21 @@ impl Prepared {
         if ready != READY {
             return Err(io::Error::other("install peer is not ready"));
         }
+        Ok(Ready(self))
+    }
+}
+
+impl Ready {
+    pub fn send(
+        self,
+        input: impl Read,
+        mut output: impl Write,
+        finish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<u32> {
+        let Self(Prepared {
+            request,
+            mut sources,
+        }) = self;
         sources.send(&request.package, &mut output)?;
         output.flush()?;
         drop(output);

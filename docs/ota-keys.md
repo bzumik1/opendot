@@ -1,0 +1,64 @@
+# OTA keys: roles, first enrolment, revocation
+
+This page covers the keys behind signed OTA updates of an OpenDot Echo. No key is ever stored in git, in CI, in an image or in an Echo backup. Every agent writes on GitHub as the same account, so a key that reaches GitHub is a key every agent could use. `tools/ota-keys.sh` refuses to write inside a git work tree.
+
+## Roles
+
+| Role | Held by | A leak allows |
+| --- | --- | --- |
+| Approver key | Jakub, offline, an unencrypted Ed25519 PEM with mode 400 or 600 (`tools/approve-package.sh`) | Approving any package for every unit that pins it. The package still has to pass a trial that the controller confirms. No command over the network can replace or revoke it ([limits](ota-home-assistant.md#remaining-limitations)). |
+| Controller key | The OTA controller (Home Assistant side) | Confirming or refusing a trial boot, and rolling back. It cannot approve a package. It must differ from the approver. |
+| Device trial key | The Echo only (`device.seed`); the public half goes to the controller | Forging the device's trial statements for that one unit. |
+| SSH install key | The controller | Writing an approved package into the inactive slot through the forced command `opendot-ubi-install --receive`. Nothing else. |
+| SSH control key | The controller | The forced command `opendot-ota-control --stdio`: slot choice and restart. Nothing else. |
+| SSH host key | The Echo's Dropbear | Impersonating that Echo to the controller, which pins it at enrolment. |
+| FIT signing key | Not decided, see the last section | Booting any image on units whose loader pins it. No production key exists. |
+
+## Where the files live
+
+On the Echo, `opendot/ota/` on the userdata volume (root 0700, files 0600) holds `device.seed`, `approver.pub`, `controller.pub`, `install.pub` and `control.pub`. At boot `/etc/init.d/S45opendot-ota` checks them, copies them to `/etc/opendot/`, adds the two SSH keys to `authorized_keys` as `restrict,command="…"` lines and starts the control service. A bad or unexpected file makes it refuse and start nothing. A unit without that directory is simply not enrolled.
+
+## First enrolment
+
+Use a private directory outside every repository. Placeholders are in capitals.
+
+1. `tools/ota-keys.sh approver APPROVER_DIR` writes the approver key and prints the public key.
+2. `tools/ota-keys.sh device DEVICE_DIR` writes `device.seed` and `device.pub`.
+3. Read the Echo's SSH host key (public part) and save it as `HOSTKEY_FILE`.
+4. `opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR` creates the controller state, `install.pub`, `control.pub` and `controller.pub` in `OUT_DIR`.
+5. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/ota/` and the five files.
+6. Unpack the tar into the userdata volume (see below) and reboot the Echo.
+7. Approve packages with `tools/approve-package.sh` and the approver key.
+
+Never paste a seed or a private key into a chat, an issue or a log. The scripts print public values only.
+
+## Writing userdata
+
+The OpenDot kernel guard refuses writes to userdata. The tar can be written only under TECHO5 or at the USB flash. `echo1` has no USB, so there only the TECHO5 path exists, and it needs Jakub's approval in the thread and the Echo lock. A mistake here must leave a booting system, so write the tar to the volume first and reboot only after checking the listing.
+
+## Revocation and rotation
+
+- **Install or control key:** stop the controller and move `devices/ID` out of the state directory, because `enrol` refuses an existing one. Run `enrol` for the unit with an empty OUT_DIR, build a new bundle and write it to userdata. Until the Echo has the new bundle and has restarted, it accepts only the old keys and the controller cannot reach it.
+- **Controller key:** all units share it. Make a new state directory with `init`, enrol every unit into it and write a new bundle to each. The new ledger is empty, so the controller no longer knows which builds failed: leave those out of the new registry and approval list.
+- **After either change:** The init script removes nothing it did not add, so delete the old lines from `authorized_keys` by rewriting the volume and rebooting. The `restrict,command` lines are rebuilt from the files at every boot, because the RAM root starts clean.
+- **Device trial key:** make a new one with `device`, give the controller the new public half and write a new bundle.
+- **Approver key:** no command over the network replaces it, on purpose. The device reads `approver.pub` from the userdata bundle at every boot, so a rotation is a new bundle with the new public half, written the same way as the first one. After it, sign the approval list again with the new key.
+- **Suspected leak of the approver key:** stop approving, keep the old packages unapproved and tell Jakub. There is no remote revocation.
+- **Lost unit state:** an Echo without `opendot/ota/` is not enrolled and accepts nothing.
+
+## Nothing goes into git
+
+Keys, seeds, bundles, controller state, host keys, addresses and device identifiers stay out of the repository, out of `docs/`, out of PR text and out of #1. `tools/check-observer-image.sh` refuses an image that contains `ota.seed`, `approver.pub`, `controller.pub` or the approval list.
+
+## Production FIT key: a decision for Jakub
+
+No production FIT key exists and this page does not create one. The development loader has no key and boots any FIT whose hashes match. What the repository already says: [FIT signatures](fit-signatures.md) §4 forbids a key on GitHub, in CI or in Echo backups. The proposal in [FIT key lifecycle](fit-key-lifecycle.md) has no authority yet. It wants an RSA-4096 key made with `tools/fit-key.sh new` (aes-256-cbc), no `PASS_FILE` for release keys, two rehearsed encrypted copies and a recorded public fingerprint. A production loader trusts one key and cannot revoke it, and replacing a deployed loader is blocked without USB.
+
+Options:
+
+1. **A development key only, with the hash-only development loader.** The loader checks hashes and ignores signatures, so nothing on the Echo depends on the key and losing it costs only a new one. A key is still needed: `tools/approve-package.sh` refuses a package whose RSA-4096 FIT signature it cannot check. Anyone who can write a boot slot can boot their own image. This is enough for the first flash and for updates.
+2. **Production software key on an offline machine.** Cheap, and it fits `fit-key.sh` and the lifecycle proposal. The cost is that one disk or passphrase loss ends the signing ability, and a malware on that machine can sign. Needs two tested encrypted copies.
+3. **Hardware token or smartcard.** The private key never leaves the device, which is the best protection against theft. The cost is that `approve-package.sh` and `fit-key.sh` do not support it today, so tooling work is needed, and a lost token with no copy is the same as a lost key.
+4. **CI secret.** Automatic signing, but every agent writes as the same account and could use or leak the secret. Not recommended.
+
+The choice between these stays open and does not block the first flash. It does need option 1's development key, because the image flashed first must be signed and be the first entry of the approval list ([first image](ota-device.md#the-first-image)). A production key must exist and be tested on a unit that has a way back before any loader that pins it is deployed.

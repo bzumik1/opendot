@@ -226,6 +226,30 @@ class ObserverFixture(Fixture):
         ]
 
 
+class OtaFixture(ObserverFixture):
+    features = ["cannoli-install", "install", "trial-reach"]
+    names = ("opendot-ota-control", "opendot-ota-restart", "opendot-ubi-install")
+
+    def binary(self, name):
+        binary = self.local_artifact(
+            "bootctl-ubi",
+            "opendot-bootctl-ubi",
+            kind=["bin"],
+            executable=f"/out/aarch64-unknown-linux-musl/release/{name}",
+            features=self.features,
+        )
+        binary["target"]["name"] = name
+        return binary
+
+    def default_entries(self):
+        return self.registry_entries() + [
+            self.local_artifact("bootctl", "opendot-bootctl"),
+            self.local_artifact("bootctl-ubi", "opendot-bootctl-ubi", features=self.features),
+            *(self.binary(name) for name in self.names),
+            {"reason": "build-finished", "success": True},
+        ]
+
+
 class ImprovFixture(ObserverFixture):
     lock_name = "Cargo.lock"
     local_names = ("opendot-peripherals",)
@@ -283,6 +307,7 @@ class Ul9ButtonFixture(Ul9RingFixture):
 
 FIXTURES = {
     "observer": ObserverFixture,
+    "ota": OtaFixture,
     "improv": ImprovFixture,
     "ul9-ring": Ul9RingFixture,
     "ul9-button": Ul9ButtonFixture,
@@ -889,6 +914,35 @@ class Attribution(Base):
         ring = section(fixture.generate(), "ring")
         self.assertEqual(ring.count("Permission is hereby granted, free of charge"), 1)
         self.assertIn("Source terms: src/polyfill/other.rs, src/polyfill/slice.rs", ring)
+
+
+class Ota(Base):
+    def test_the_three_binaries_share_one_notice(self):
+        text = self.fixture("ota").generate()
+        self.assertTrue(text.startswith("OpenDot OTA third-party notices, profile ota\n17 crates.io packages\n"))
+
+    def binaries(self, fixture):
+        return [e for e in fixture.entries if e.get("target", {}).get("kind") == ["bin"]]
+
+    def test_a_missing_or_extra_binary_is_refused(self):
+        fixture = self.fixture("ota")
+        fixture.entries.remove(self.binaries(fixture)[0])
+        self.refuse(fixture, "not exactly")
+        fixture = self.fixture("ota")
+        fixture.entries.insert(-1, fixture.binary("opendot-boot-reach"))
+        self.refuse(fixture, "not exactly")
+
+    def test_the_laboratory_feature_is_refused(self):
+        for index in range(3):
+            fixture = self.fixture("ota")
+            self.binaries(fixture)[index]["features"] = ["install", "lab-install"]
+            self.refuse(fixture, "are not")
+
+    def test_a_build_for_the_host_is_refused(self):
+        fixture = self.fixture("ota")
+        binary = self.binaries(fixture)[1]
+        binary["executable"] = "/out/release/" + binary["target"]["name"]
+        self.refuse(fixture, "is not a aarch64-unknown-linux-musl release build")
 
 
 class Observer(Base):

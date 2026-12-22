@@ -11,14 +11,14 @@ use bootctl::control::{Attempt, ControlError, Controller, Ledger, Order, Outcome
 use bootctl::identity::{BootId, BuildIdentity};
 
 use crate::approved::{Approved, carried};
-use crate::boot_ssh::Endpoint;
+use crate::boot_ssh::{Endpoint, InstallFailure};
 use crate::derived::{Trials, rollback_target};
 use crate::files::{is_name, is_request};
 use crate::install_stream::Prepared;
 use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
 use crate::measure::Sources;
-use crate::registry::{Device, Registry};
+use crate::registry::{Device, Registry, Transport};
 
 const DISPATCH_WAIT: Duration = Duration::from_secs(2);
 
@@ -87,6 +87,7 @@ pub enum Progress {
 #[derive(Clone, Debug)]
 pub struct DeviceStatus {
     pub id: String,
+    pub evidence: &'static str,
     pub reachable: bool,
     pub seen: Option<Seen>,
     pub running: Option<String>,
@@ -140,8 +141,38 @@ struct SshInstall {
 }
 
 #[derive(Debug)]
+struct Real {
+    endpoint: Endpoint,
+    control: Arc<Endpoint>,
+}
+
+#[derive(Debug)]
+struct Roster {
+    approved: Approved,
+    list: Vec<u8>,
+    devices: BTreeMap<String, Real>,
+}
+
+struct Route<'a> {
+    endpoint: &'a Endpoint,
+    approved: &'a Approved,
+}
+
+enum Tried {
+    Approval(LinkError),
+    Trial(LinkError),
+}
+
+pub struct Pair {
+    pub id: String,
+    pub install: Endpoint,
+    pub control: Endpoint,
+}
+
+#[derive(Debug)]
 pub struct Service {
     ssh: Option<SshInstall>,
+    real: Option<Roster>,
     registry: Registry,
     builds: PathBuf,
     approved: PathBuf,
@@ -336,6 +367,7 @@ impl Service {
             .collect();
         Ok(Service {
             ssh: None,
+            real: None,
             registry,
             builds: state.join("builds"),
             approved: state.join("approved"),
@@ -391,6 +423,88 @@ impl Service {
             endpoint,
             approved,
             list,
+        });
+        Ok(self)
+    }
+
+    pub fn with_devices(
+        mut self,
+        approver: &bootctl::confirm::VerifyingKey,
+        pairs: Vec<Pair>,
+    ) -> Result<Self, StartError> {
+        let invalid = |why: String| StartError(format!("real devices: {why}"));
+        if self.ssh.is_some() || self.real.is_some() || self.registry.has_simulation() {
+            return Err(invalid(
+                "they cannot be mixed with simulated devices".into(),
+            ));
+        }
+        let list = carried(&self.approved)
+            .map_err(|_| invalid("the approved list is unreadable".into()))?
+            .ok_or_else(|| invalid("the approved list is missing".into()))?;
+        let approved = Approved::open(approver, &list)
+            .map_err(|e| invalid(format!("the approved list does not verify: {e}")))?;
+        let mut devices = BTreeMap::new();
+        for pair in pairs {
+            let Some(device) = self.registry.device(&pair.id) else {
+                return Err(invalid(format!("{} is not registered", pair.id)));
+            };
+            let Transport::Ssh { host, port } = device.transport else {
+                return Err(invalid(format!("{} has no ssh transport", pair.id)));
+            };
+            let paired = pair.install.paired(&pair.control).unwrap_or(false);
+            if !pair.install.is_at(host, port) || !paired {
+                return Err(invalid(format!(
+                    "{} needs two identities with one host pin at its registered address",
+                    pair.id
+                )));
+            }
+            if !self.registry.matches_approval(device, &approved.builds) {
+                return Err(invalid(format!(
+                    "the approved list does not hold every version of {} exactly",
+                    pair.id
+                )));
+            }
+            let real = Real {
+                endpoint: pair.install,
+                control: Arc::new(pair.control),
+            };
+            if devices.insert(pair.id.clone(), real).is_some() {
+                return Err(invalid(format!("{} is listed twice", pair.id)));
+            }
+        }
+        if self
+            .registry
+            .devices()
+            .iter()
+            .any(|d| !devices.contains_key(&d.id))
+        {
+            return Err(invalid(
+                "a registered device has no private directories".into(),
+            ));
+        }
+        {
+            let inner = self.lock();
+            for job in &inner.journal.entries().jobs {
+                let Some(device) = self.registry.device(&job.device) else {
+                    continue;
+                };
+                if let Some(attempt) = attempts(&inner.control, device).nth(job.attempts_before)
+                    && self
+                        .registry
+                        .build(device, &job.version)
+                        .is_none_or(|build| build.package.identity != attempt.order.build)
+                {
+                    return Err(invalid(format!(
+                        "an open job of {} does not match the approved builds; restore its build line and approval, start, and abandon the job before withdrawing the build",
+                        job.device
+                    )));
+                }
+            }
+        }
+        self.real = Some(Roster {
+            approved,
+            list,
+            devices,
         });
         Ok(self)
     }
@@ -713,6 +827,11 @@ impl Service {
                     .and_then(|s| self.registry.version_of(d, s.running.build()));
                 DeviceStatus {
                     id: d.id.clone(),
+                    evidence: if d.transport.is_ssh() {
+                        "device"
+                    } else {
+                        "simulated"
+                    },
                     reachable: live.reachable,
                     seen: live.seen,
                     running: running.map(str::to_owned),
@@ -742,9 +861,16 @@ impl Service {
 
     fn work(&self, device: &Device) {
         let timeout = self.settings.link_timeout;
-        let link = match self.ssh.as_ref().and_then(|s| s.control.as_ref()) {
-            Some(control) => Link::lab_ssh(Arc::clone(control), timeout),
-            None => Link::new(device.transport.clone(), timeout),
+        let real = self.real.as_ref().and_then(|r| r.devices.get(&device.id));
+        let link = match (real, self.ssh.as_ref().and_then(|s| s.control.as_ref())) {
+            (Some(real), _) => Some(Link::device(Arc::clone(&real.control), timeout)),
+            (None, Some(control)) => Some(Link::lab_ssh(Arc::clone(control), timeout)),
+            (None, None) => Link::new(device.transport.clone(), timeout),
+        };
+        let Some(link) = link else {
+            let mut inner = self.lock();
+            self.fail(&mut inner, format!("no route to {}", device.id));
+            return;
         };
         let mut current: Option<(String, Instant)> = None;
         loop {
@@ -940,9 +1066,37 @@ impl Service {
     }
 
     fn approval_current(&self) -> bool {
-        self.ssh
-            .as_ref()
-            .is_none_or(|ssh| matches!(carried(&self.approved), Ok(Some(list)) if list == ssh.list))
+        let held = match (&self.ssh, &self.real) {
+            (Some(ssh), _) => Some(&ssh.list),
+            (None, Some(real)) => Some(&real.list),
+            (None, None) => None,
+        };
+        held.is_none_or(|held| matches!(carried(&self.approved), Ok(Some(list)) if list == *held))
+    }
+
+    fn route(&self, device: &Device) -> Option<Route<'_>> {
+        if let Some(ssh) = &self.ssh {
+            return Some(Route {
+                endpoint: &ssh.endpoint,
+                approved: &ssh.approved,
+            });
+        }
+        let real = self.real.as_ref()?;
+        Some(Route {
+            endpoint: &real.devices.get(&device.id)?.endpoint,
+            approved: &real.approved,
+        })
+    }
+
+    fn announce(&self, device: &Device, link: &Link, late: bool) -> Result<(), Step> {
+        let Some(real) = &self.real else {
+            return Ok(());
+        };
+        let sent = link.approve_device(&real.list, real.approved.sequence);
+        if let Err(e) = &sent {
+            self.note(device, Some(describe(e)));
+        }
+        announced(sent, late)
     }
 
     fn prepare(
@@ -988,9 +1142,10 @@ impl Service {
         let boot = running.boot();
         let slot = boot.slot.other();
         let from_boot = running.boot_id();
-        if let Some(ssh) = &self.ssh
+        let route = self.route(device);
+        if let Some(route) = &route
             && (!self.approval_current()
-                || !ssh
+                || !route
                     .approved
                     .builds
                     .by_fit(&running.build().fit_sha256)
@@ -1001,6 +1156,9 @@ impl Service {
         let answer = if boot.reason == BootReason::Trial {
             link.reboot(from_boot).map(|()| None)
         } else if job.op == Op::Rollback {
+            if let Err(step) = self.announce(device, link, late) {
+                return Ok(step);
+            }
             if let Departure::Blocked =
                 self.depart(device, job, running.build(), &build.package.identity)?
             {
@@ -1008,7 +1166,7 @@ impl Service {
             }
             link.retained(from_boot, slot, &build.package.identity)
                 .map(Some)
-        } else if let Some(ssh) = &self.ssh {
+        } else if let Some(route) = &route {
             let Some(seq) = seen.current_seq else {
                 return failed("device_undecided".to_owned());
             };
@@ -1016,23 +1174,33 @@ impl Service {
                 boot_id: *from_boot,
                 slot,
                 seq,
-                approval_sequence: ssh.approved.sequence,
+                approval_sequence: route.approved.sequence,
                 package: build.package,
             };
             let Ok(prepared) = Prepared::open(&request, &self.builds) else {
                 return failed("build_not_available".to_owned());
             };
+            if let Err(step) = self.announce(device, link, late) {
+                return Ok(step);
+            }
             if !self.approval_current() {
                 return failed("approval_not_available".to_owned());
             }
-            if let Departure::Blocked =
+            let Departure::Ready(kept) =
                 self.depart(device, job, running.build(), &build.package.identity)?
-            {
+            else {
                 return failed(Denied::BuildFailed.code().to_owned());
-            }
-            match ssh.endpoint.install(prepared) {
+            };
+            match route.endpoint.install(prepared) {
                 Ok(seq) => Ok(Some(seq)),
-                Err(_) => return failed("transfer_unknown".to_owned()),
+                Err(InstallFailure::Unknown) => return failed("transfer_unknown".to_owned()),
+                Err(InstallFailure::NotStarted(why)) => {
+                    self.put_back(device, kept)?;
+                    return failed(why.map_or_else(
+                        || "device_silent".to_owned(),
+                        |why| format!("device_refused:{why}"),
+                    ));
+                }
             }
         } else {
             let Ok(mut sources) = Sources::open(&self.builds, &build.package) else {
@@ -1059,15 +1227,12 @@ impl Service {
                 Err(InstallError::Unknown) => return failed("transfer_unknown".to_owned()),
                 Err(InstallError::Refused(why)) => Err(LinkError::Refused(why)),
                 Err(InstallError::NotStarted(why)) => {
-                    if let Some(kept) = kept {
-                        self.lock().journal.update(|e| {
-                            e.previous.insert(device.id.clone(), kept);
-                        })?;
-                    }
+                    self.put_back(device, kept)?;
                     Err(LinkError::Refused(why))
                 }
             }
         };
+        let answer = patient(answer, self.real.is_some());
         let seq = match answer {
             Ok(Some(seq)) => seq,
             Err(LinkError::Refused(why)) => return failed(format!("device_refused:{why}")),
@@ -1131,6 +1296,15 @@ impl Service {
             }
         })?;
         Ok(Departure::Ready(kept))
+    }
+
+    fn put_back(&self, device: &Device, kept: Option<String>) -> Result<(), Fatal> {
+        if let Some(kept) = kept {
+            self.lock().journal.update(|e| {
+                e.previous.insert(device.id.clone(), kept);
+            })?;
+        }
+        Ok(())
     }
 
     fn approval_ready(&self, device: &Device) -> bool {
@@ -1204,14 +1378,23 @@ impl Service {
         if !self.approval_ready(device) {
             return Ok(());
         }
-        let Some(Err(error)) = self.dispatched(device, order, job, || {
+        let tried = self.dispatched(device, order, job, || {
+            if let Some(real) = &self.real {
+                link.approve_device(&real.list, real.approved.sequence)
+                    .map_err(Tried::Approval)?;
+            }
             link.try_slot(order, job.op == Op::Rollback)
-        }) else {
-            return Ok(());
+                .map_err(Tried::Trial)
+        });
+        let (step, error) = match tried {
+            Some(Err(Tried::Trial(error))) => ("trial", error),
+            Some(Err(Tried::Approval(error))) => ("approval", error),
+            _ => return Ok(()),
         };
-        self.note(device, Some(format!("trial_{}", describe(&error))));
+        self.note(device, Some(format!("{step}_{}", describe(&error))));
         if let LinkError::Refused(reason) = &error
             && reason != "busy"
+            && reason != "restarting"
             && reason != "another-boot"
             && let Ok(signed) = self.statement(device, link)?
         {
@@ -1301,6 +1484,28 @@ impl Service {
             Reply::Committed => Ok(Step::Finish(None)),
             Reply::Failed => Ok(Step::Finish(Some("trial_failed".to_owned()))),
         }
+    }
+}
+
+fn retryable(why: &str) -> bool {
+    matches!(why, "busy" | "restarting")
+}
+
+fn announced(sent: Result<(), LinkError>, late: bool) -> Result<(), Step> {
+    match sent {
+        Ok(()) => Ok(()),
+        Err(LinkError::Refused(why)) if !retryable(&why) => {
+            Err(Step::Finish(Some(format!("device_refused:{why}"))))
+        }
+        Err(_) if late => Err(Step::Finish(Some("device_silent".to_owned()))),
+        Err(_) => Err(Step::Again),
+    }
+}
+
+fn patient<T>(answer: Result<T, LinkError>, real: bool) -> Result<T, LinkError> {
+    match answer {
+        Err(LinkError::Refused(why)) if real && retryable(&why) => Err(LinkError::Silent),
+        other => other,
     }
 }
 
@@ -1738,5 +1943,271 @@ mod tests {
             || unreachable!("confirmed after the fatal error"),
         );
         assert_eq!(sent, None);
+    }
+
+    mod real {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        use ed25519_dalek::Signer;
+
+        use super::*;
+        use crate::approved::{Builds, body, signed_message, with_signature};
+
+        const PIN: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        fn approver() -> SigningKey {
+            SigningKey::from_bytes(&[9; 32])
+        }
+
+        fn builds(text: &str) -> Builds {
+            let mut builds = Builds::default();
+            for line in text.lines() {
+                let fields: Vec<&str> = line.split(' ').collect();
+                builds.add(&fields[1..]).unwrap();
+            }
+            builds
+        }
+
+        fn sign(key: &SigningKey, sequence: u64, text: &str) -> Vec<u8> {
+            let body = body(sequence, &builds(text));
+            with_signature(&body, &key.sign(&signed_message(&body)).to_bytes())
+        }
+
+        fn private(path: &Path, identity: &str, pin: &str) {
+            let _gone = fs::remove_dir_all(path);
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            for (name, text) in [
+                ("identity", identity.to_owned()),
+                ("known_hosts", format!("opendot ssh-ed25519 {pin}\n")),
+            ] {
+                fs::write(path.join(name), text).unwrap();
+                fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        fn pair(dir: &Path, id: &str, port: u16, same: bool) -> Pair {
+            let base = dir.join("devices").join(id);
+            fs::create_dir_all(&base).unwrap();
+            let (a, b) = (base.join("install"), base.join("control"));
+            private(&a, "install-key", PIN);
+            private(&b, if same { "install-key" } else { "control-key" }, PIN);
+            let open = |p: PathBuf| Endpoint::address(p, "root", "192.0.2.7", port).unwrap();
+            Pair {
+                id: id.to_owned(),
+                install: open(a),
+                control: open(b),
+            }
+        }
+
+        struct Real {
+            dir: PathBuf,
+            registry: Registry,
+        }
+
+        const LINES: &str = "build 1.0 100 0101010101010101010101010101010101010101010101010101010101010101 8192 0202020202020202020202020202020202020202020202020202020202020202\nbuild 1.1 100 0303030303030303030303030303030303030303030303030303030303030303 8192 0404040404040404040404040404040404040404040404040404040404040404";
+
+        impl Real {
+            fn new(transport: &str, list: Option<Vec<u8>>) -> Real {
+                let dir =
+                    env::temp_dir().join(format!("ota-real-{}-{}", std::process::id(), request()));
+                fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+                let dir = dir.canonicalize().unwrap();
+                Ledger::create(&dir.join("ledger")).unwrap();
+                Journal::create(&dir.join("journal")).unwrap();
+                if let Some(list) = list {
+                    fs::write(dir.join("approved"), list).unwrap();
+                }
+                let key = hex(&SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
+                let text = format!("{HEADER}\n{LINES}\ndevice one {key} {transport} 1.1 1.0,1.1\n");
+                Real {
+                    dir,
+                    registry: Registry::parse(&text).unwrap(),
+                }
+            }
+
+            fn open(&self) -> Service {
+                let key = SigningKey::from_bytes(&[7; 32]);
+                Service::open(&self.dir, self.registry.clone(), key, Settings::default()).unwrap()
+            }
+        }
+
+        impl Drop for Real {
+            fn drop(&mut self) {
+                let _removed = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn good() -> Real {
+            Real::new("ssh:192.0.2.7:22", Some(sign(&approver(), 3, LINES)))
+        }
+
+        #[test]
+        fn a_verified_list_and_a_proper_pair_start_a_real_device() {
+            let f = good();
+            let service = f
+                .open()
+                .with_devices(
+                    &approver().verifying_key(),
+                    vec![pair(&f.dir, "one", 22, false)],
+                )
+                .unwrap();
+            assert_eq!(service.real.as_ref().unwrap().approved.sequence, 3);
+            assert!(service.approval_current());
+            let device = service.registry.device("one").unwrap();
+            assert!(service.route(device).is_some());
+        }
+
+        fn refused(f: &Real, key: &SigningKey, pairs: Vec<Pair>) -> String {
+            let why = f.open().with_devices(&key.verifying_key(), pairs).err();
+            why.expect("the start was not refused").0
+        }
+
+        #[test]
+        fn a_list_that_does_not_verify_or_does_not_match_the_registry_is_refused() {
+            let f = good();
+            let other = SigningKey::from_bytes(&[10; 32]);
+            let pairs = || vec![pair(&f.dir, "one", 22, false)];
+            assert!(refused(&f, &other, pairs()).contains("does not verify"));
+            let none = Real::new("ssh:192.0.2.7:22", None);
+            assert!(refused(&none, &approver(), vec![]).contains("missing"));
+            let partial = Real::new(
+                "ssh:192.0.2.7:22",
+                Some(sign(&approver(), 3, LINES.lines().next().unwrap())),
+            );
+            let why = refused(
+                &partial,
+                &approver(),
+                vec![pair(&partial.dir, "one", 22, false)],
+            );
+            assert!(why.contains("every version"), "{why}");
+            let list = fs::read(f.dir.join("approved")).unwrap();
+            let mut cut = list.clone();
+            cut.truncate(list.len() - 3);
+            fs::write(f.dir.join("approved"), cut).unwrap();
+            assert!(refused(&f, &approver(), pairs()).contains("does not verify"));
+        }
+
+        #[test]
+        fn a_pair_must_sit_at_the_registered_address_with_two_identities() {
+            let f = good();
+            let why = refused(
+                &f,
+                &approver().clone(),
+                vec![pair(&f.dir, "one", 2222, false)],
+            );
+            assert!(why.contains("one needs two identities"), "{why}");
+            let f = good();
+            let why = refused(&f, &approver(), vec![pair(&f.dir, "one", 22, true)]);
+            assert!(why.contains("one needs two identities"), "{why}");
+            let f = good();
+            assert!(refused(&f, &approver(), vec![]).contains("no private directories"));
+            let f = good();
+            let mut stranger = pair(&f.dir, "one", 22, false);
+            stranger.id = "two".to_owned();
+            assert!(refused(&f, &approver(), vec![stranger]).contains("not registered"));
+            let f = good();
+            let both = vec![
+                pair(&f.dir, "one", 22, false),
+                pair(&f.dir, "one", 22, false),
+            ];
+            assert!(refused(&f, &approver(), both).contains("twice"));
+        }
+
+        #[test]
+        fn simulated_devices_cannot_join_real_ones() {
+            let f = Real::new("simulation:/flights/one", Some(sign(&approver(), 3, LINES)));
+            assert!(refused(&f, &approver(), vec![]).contains("simulated"));
+        }
+
+        #[test]
+        fn a_replaced_list_withholds_every_step() {
+            let f = good();
+            let service = f
+                .open()
+                .with_devices(
+                    &approver().verifying_key(),
+                    vec![pair(&f.dir, "one", 22, false)],
+                )
+                .unwrap();
+            fs::write(f.dir.join("approved"), sign(&approver(), 4, LINES)).unwrap();
+            assert!(!service.approval_current());
+            fs::remove_file(f.dir.join("approved")).unwrap();
+            assert!(!service.approval_current());
+        }
+
+        #[test]
+        fn an_open_job_for_a_build_the_list_dropped_stops_the_start() {
+            let f = good();
+            let service = f.open();
+            let device = service.registry.device("one").unwrap();
+            let order = Order {
+                device: device.key,
+                from_boot: [5; 16],
+                slot: Slot::B,
+                seq: 1,
+                build: identity(7),
+            };
+            let job = Job {
+                device: "one".to_owned(),
+                key: device.key,
+                request: request(),
+                op: Op::Install,
+                version: "1.1".to_owned(),
+                build: identity(3),
+                attempts_before: 0,
+                from: None,
+                sent: true,
+            };
+            {
+                let mut inner = service.lock();
+                inner.control.begin(&order).unwrap();
+                inner.journal.update(|e| e.jobs.push(job)).unwrap();
+            }
+            let why = service
+                .with_devices(
+                    &approver().verifying_key(),
+                    vec![pair(&f.dir, "one", 22, false)],
+                )
+                .err()
+                .unwrap();
+            assert!(why.0.contains("open job of one"), "{why}");
+        }
+
+        fn refused_with(why: &str) -> Result<(), LinkError> {
+            Err(LinkError::Refused(why.to_owned()))
+        }
+
+        #[test]
+        fn busy_and_restarting_are_retried_and_other_refusals_end_the_job() {
+            for why in ["busy", "restarting"] {
+                assert!(matches!(
+                    announced(refused_with(why), false),
+                    Err(Step::Again)
+                ));
+                let late = announced(refused_with(why), true);
+                assert!(matches!(late, Err(Step::Finish(Some(e))) if e == "device_silent"));
+            }
+            let done = announced(refused_with("approval-older"), false);
+            assert!(
+                matches!(done, Err(Step::Finish(Some(e))) if e == "device_refused:approval-older")
+            );
+            assert!(announced(Ok(()), true).is_ok());
+            for e in [LinkError::Silent, LinkError::Uncertain("x".to_owned())] {
+                assert!(matches!(announced(Err(e.clone()), false), Err(Step::Again)));
+                assert!(
+                    matches!(announced(Err(e), true), Err(Step::Finish(Some(w))) if w == "device_silent")
+                );
+            }
+        }
+
+        #[test]
+        fn only_real_devices_retry_a_busy_answer() {
+            let busy = || Err::<u32, _>(LinkError::Refused("busy".to_owned()));
+            assert_eq!(patient(busy(), true), Err(LinkError::Silent));
+            assert_eq!(patient(busy(), false), busy());
+            let other = Err::<u32, _>(LinkError::Refused("stale".to_owned()));
+            assert_eq!(patient(other.clone(), true), other);
+            assert_eq!(patient(Ok(4), true), Ok(4));
+        }
     }
 }

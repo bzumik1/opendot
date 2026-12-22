@@ -16,7 +16,15 @@ harness = false
 
 [[bin]]
 name = "opendot-ubi-install"
-required-features = ["lab-install"]
+required-features = ["install"]
+
+[[bin]]
+name = "opendot-ota-control"
+required-features = ["cannoli-install"]
+
+[[bin]]
+name = "opendot-ota-restart"
+required-features = ["cannoli-install"]
 
 [[bin]]
 name = "opendot-boot-reach"
@@ -24,7 +32,9 @@ required-features = ["trial-reach"]
 
 [features]
 trial-reach = []
-lab-install = []
+install = []
+lab-install = ["install"]
+cannoli-install = ["install", "trial-reach"]
 cannoli-read-only = []
 
 [dependencies]

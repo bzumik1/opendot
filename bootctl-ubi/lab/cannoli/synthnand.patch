@@ -1,0 +1,13 @@
+--- a/drivers/mtd/synthnand.c
++++ b/drivers/mtd/synthnand.c
+@@ -660,7 +660,9 @@
+ 
+ static int __init synthnand_init(void)
+ {
+-	if (!phys || !of_machine_is_compatible("linux,dummy-virt"))
++	if (!phys || !(of_machine_is_compatible("linux,dummy-virt") ||
++		       (of_machine_is_compatible("amazon,cannoli") &&
++			of_property_present(of_root, "opendot,synthetic-nand"))))
+ 		return -ENODEV;
+ 	flash = memremap(phys, FLASH + sizeof(*ps), MEMREMAP_WB);
+ 	if (!flash)

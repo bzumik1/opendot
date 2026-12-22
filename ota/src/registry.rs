@@ -1,5 +1,6 @@
 use std::fmt;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use bootctl::confirm::{DeviceKey, VerifyingKey};
@@ -10,9 +11,19 @@ use crate::files::is_name;
 
 pub const HEADER: &str = "opendot-ota-registry 2";
 
+const BAD_SSH: &str =
+    "an ssh transport is ssh:A.B.C.D:PORT with a unicast address and a port above 0";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport {
     Simulation(PathBuf),
+    Ssh { host: Ipv4Addr, port: u16 },
+}
+
+impl Transport {
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Transport::Ssh { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +60,31 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
+pub fn parse_transport(text: &str) -> Result<Transport, &'static str> {
+    if let Some(address) = text.strip_prefix("ssh:") {
+        let (host, port) = address.split_once(':').ok_or(BAD_SSH)?;
+        let host: Ipv4Addr = host.parse().map_err(|_| BAD_SSH)?;
+        let port: u16 = port.parse().map_err(|_| BAD_SSH)?;
+        let canonical = format!("{host}:{port}");
+        if canonical != address
+            || port == 0
+            || host.is_unspecified()
+            || host.is_broadcast()
+            || host.is_multicast()
+        {
+            return Err(BAD_SSH);
+        }
+        return Ok(Transport::Ssh { host, port });
+    }
+    let socket = text
+        .strip_prefix("simulation:")
+        .ok_or("the transports are simulation:/SOCKET and ssh:A.B.C.D:PORT")?;
+    if !socket.starts_with('/') {
+        return Err("the socket path is not absolute");
+    }
+    Ok(Transport::Simulation(PathBuf::from(socket)))
+}
+
 fn parse_device(fields: &[&str], builds: &Builds) -> Result<Device, &'static str> {
     let [id, key, transport, offer, versions] = fields[..] else {
         return Err("device needs ID PUBLIC_KEY TRANSPORT OFFER VERSION,...");
@@ -58,12 +94,7 @@ fn parse_device(fields: &[&str], builds: &Builds) -> Result<Device, &'static str
     }
     let key: DeviceKey = unhex(key).ok_or("bad public key")?;
     VerifyingKey::from_bytes(&key).map_err(|_| "bad public key")?;
-    let socket = transport
-        .strip_prefix("simulation:")
-        .ok_or("the only transport that exists is simulation:/SOCKET")?;
-    if !socket.starts_with('/') {
-        return Err("the socket path is not absolute");
-    }
+    let transport = parse_transport(transport)?;
     let versions: Vec<String> = versions.split(',').map(str::to_owned).collect();
     for (i, v) in versions.iter().enumerate() {
         if builds.version(v).is_none() {
@@ -79,7 +110,7 @@ fn parse_device(fields: &[&str], builds: &Builds) -> Result<Device, &'static str
     Ok(Device {
         id: id.to_owned(),
         key,
-        transport: Transport::Simulation(PathBuf::from(socket)),
+        transport,
         offer: offer.to_owned(),
         versions,
     })
@@ -126,6 +157,18 @@ impl Registry {
 
     pub fn devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    pub fn has_simulation(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|d| matches!(d.transport, Transport::Simulation(_)))
+    }
+
+    pub fn has_ssh(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|d| matches!(d.transport, Transport::Ssh { .. }))
     }
 
     pub fn device(&self, id: &str) -> Option<&Device> {
@@ -240,6 +283,7 @@ mod tests {
             format!("{good}device a {} simulation:/s 1.1 1.0,1.1\n", key(1)),
             format!("{good}device a {} simulation:s 1.0 1.0\n", key(1)),
             format!("{good}device a {} ssh:/s 1.0 1.0\n", key(1)),
+            format!("{good}device a {} ssh:host:22 1.0 1.0\n", key(1)),
             format!("{good}device a {} /dev/ubi0 1.0 1.0\n", key(1)),
             format!("{good}device a/b {} simulation:/s 1.0 1.0\n", key(1)),
             format!("{good}device a 00 simulation:/s 1.0 1.0\n"),
@@ -256,5 +300,88 @@ mod tests {
             );
         }
         assert_eq!(Registry::parse(""), Err(RegistryError::Header));
+    }
+
+    fn ssh_device(address: &str) -> Result<Registry, RegistryError> {
+        parse(&format!(
+            "{}device a {} {address} 1.0 1.0\n",
+            build("1.0", 1),
+            key(1)
+        ))
+    }
+
+    #[test]
+    fn an_ssh_device_is_registered_by_its_canonical_address() {
+        for (address, host, port) in [
+            ("ssh:192.0.2.7:22", [192, 0, 2, 7], 22),
+            ("ssh:127.0.0.1:2222", [127, 0, 0, 1], 2222),
+            ("ssh:10.1.2.3:65535", [10, 1, 2, 3], 65535),
+        ] {
+            let registry = ssh_device(address).unwrap();
+            assert_eq!(
+                registry.device("a").unwrap().transport,
+                Transport::Ssh {
+                    host: Ipv4Addr::from(host),
+                    port
+                }
+            );
+            assert!(registry.has_ssh() && !registry.has_simulation());
+        }
+        let both = parse(&format!(
+            "{}device a {} ssh:192.0.2.7:22 1.0 1.0\ndevice b {} simulation:/s 1.0 1.0\n",
+            build("1.0", 1),
+            key(1),
+            key(2)
+        ))
+        .unwrap();
+        assert!(both.has_ssh() && both.has_simulation());
+    }
+
+    #[test]
+    fn a_malformed_ssh_address_is_refused() {
+        for address in [
+            "ssh:",
+            "ssh:192.0.2.7",
+            "ssh:192.0.2.7:",
+            "ssh:192.0.2.7:0",
+            "ssh:192.0.2.7:022",
+            "ssh:192.0.2.7:+22",
+            "ssh:192.0.2.7:65536",
+            "ssh:192.0.2.7:22:22",
+            "ssh:192.0.2.07:22",
+            "ssh:192.000.2.7:22",
+            "ssh:192.0.2:22",
+            "ssh:192.0.2.256:22",
+            "ssh:0.0.0.0:22",
+            "ssh:255.255.255.255:22",
+            "ssh:224.0.0.1:22",
+            "ssh:239.255.255.250:22",
+            "ssh:[::1]:22",
+            "ssh:localhost:22",
+            "ssh: 192.0.2.7:22",
+            "ssh:/s",
+            "SSH:192.0.2.7:22",
+            "ssh://192.0.2.7:22",
+        ] {
+            assert!(
+                matches!(ssh_device(address), Err(RegistryError::Line(..))),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_devices_may_not_share_an_ssh_address_and_port() {
+        let body = |a: &str, b: &str| {
+            format!(
+                "{}device a {} {a} 1.0 1.0\ndevice b {} {b} 1.0 1.0\n",
+                build("1.0", 1),
+                key(1),
+                key(2)
+            )
+        };
+        assert!(parse(&body("ssh:192.0.2.7:22", "ssh:192.0.2.7:23")).is_ok());
+        assert!(parse(&body("ssh:192.0.2.7:22", "ssh:192.0.2.8:22")).is_ok());
+        assert!(parse(&body("ssh:192.0.2.7:22", "ssh:192.0.2.7:22")).is_err());
     }
 }

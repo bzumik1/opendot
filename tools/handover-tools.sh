@@ -9,6 +9,19 @@ fail() {
 	exit 1
 }
 
+hex40() {
+	case $1 in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	[ ${#1} -eq 40 ]
+}
+
+if [ -n "${OPENDOT_TOOLS_COMMIT+x}" ]; then
+	hex40 "$OPENDOT_TOOLS_COMMIT" || fail "OPENDOT_TOOLS_COMMIT is not 40 lower-case hex digits"
+	TOOLS_COMMIT=$OPENDOT_TOOLS_COMMIT
+	echo "${0##*/}: OPENDOT_TOOLS_COMMIT replaces the pinned tools commit with $TOOLS_COMMIT" >&2
+fi
+
 handover_tools() {
 	mkdir -p "$3/uboot"
 	git -C "$1" archive --format=tar "$TOOLS_COMMIT" \

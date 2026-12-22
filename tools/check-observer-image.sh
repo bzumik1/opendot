@@ -8,14 +8,16 @@ fail() {
 }
 
 startup_only=0
+ota=0
 if [ "$#" = 2 ] && [ "$1" = --ul9-startup-only ]; then
 	startup_only=1
 	build=$2
 else
 	improv=${3-0}
 	ul9_ring=${4-0}
-	if [ "$#" -lt 2 ] || [ "$#" -gt 4 ] || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-		echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1] [0|1] or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
+	ota=${5-0}
+	if [ "$#" -lt 2 ] || [ "$#" -gt 5 ] || { [ "$ota" != 0 ] && [ "$ota" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+		echo "usage: $0 BUILDROOT_OUTPUT_DIR 0|1 [0|1] [0|1] [0|1] or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
 		exit 2
 	fi
 	build=$1
@@ -29,11 +31,19 @@ root=$work/root
 bin=usr/bin/opendot-boot-observe
 notice=usr/share/licenses/opendot-agent/observer-crates.txt
 "$reader" -ls "$image" > "$work/list"
+"$reader" -lls "$image" > "$work/llist"
 grep -Fxq squashfs-root/usr/bin/opendot-agent "$work/list" || fail "missing agent"
 if grep -Eq "/opendot-boot-reach$" "$work/list"; then fail "unexpected trial reachability helper"; fi
-if grep -Eq "/opendot-ubi-install$" "$work/list"; then fail "lab installer in system image"; fi
-if grep -E '^squashfs-root/(etc/opendot/(boot[.]seed|observe[.]key)|run/observe[.]key)$' "$work/list"; then
-	echo "unexpected boot seed in system image" >&2
+if [ "$ota" = 0 ]; then
+	if grep -Eq "/opendot-ubi-install$" "$work/list"; then fail "lab installer in system image"; fi
+	if grep -Eq "/(opendot-ota-control|opendot-ota-restart|S45opendot-ota)$" "$work/list"; then fail "unexpected OTA component in system image"; fi
+else
+	if grep -E "/(opendot-ubi-install|opendot-ota-control|opendot-ota-restart|S45opendot-ota)$" "$work/list" | grep -Evx 'squashfs-root/(usr/bin/(opendot-ubi-install|opendot-ota-control)|usr/sbin/opendot-ota-restart|etc/init[.]d/S45opendot-ota)' | grep -q .; then
+		fail "an installer or OTA component outside its packaged path"
+	fi
+fi
+if grep -E '^squashfs-root/(etc/opendot/(boot[.]seed|observe[.]key|ota[.]seed|approver[.]pub|controller[.]pub)|run/observe[.]key|run/opendot/approved)$' "$work/list"; then
+	echo "unexpected boot seed or OTA key material in system image" >&2
 	exit 1
 fi
 set -- etc sbin usr/sbin
@@ -65,6 +75,34 @@ if grep -rIlF --devices=skip opendot-boot-observe "$root/etc/init.d" > "$work/st
 	fail "unexpected observer startup in system image"
 else
 	[ "$?" = 1 ] || fail "could not scan observer startup"
+fi
+if [ "$ota" = 1 ]; then
+	for f in usr/bin/opendot-ubi-install usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart etc/init.d/S45opendot-ota; do
+		[ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] || fail "expected a nonempty regular file at $f"
+		grep -Eq "^-rwxr-xr-x root/root .* squashfs-root/$f\$" "$work/llist" || fail "$f is not root-owned with mode 0755"
+	done
+	cmp buildroot/board/cannoli/S45opendot-ota "$root/etc/init.d/S45opendot-ota" || fail "S45opendot-ota differs from the source"
+	for f in usr/bin/opendot-ubi-install usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart; do
+		cmp "$build/build/opendot-ota/aarch64-unknown-linux-musl/release/${f##*/}" "$root/$f" || fail "$f differs from the build output"
+		readelf -h "$root/$f" > "$work/header" || fail "$f is not an ELF file"
+		grep -Eq 'Machine: +AArch64' "$work/header" || fail "expected an ARM64 $f"
+		readelf -lW "$root/$f" > "$work/segments"
+		if grep -q INTERP "$work/segments"; then fail "$f is not static"; fi
+		readelf -dW "$root/$f" > "$work/dynamic" 2> /dev/null || true
+		if grep -q '(NEEDED)' "$work/dynamic"; then fail "$f is not static"; fi
+		for lab in /proc/synthnand dummy-virt; do
+			if grep -aqF "$lab" "$root/$f"; then fail "$f is a lab build, it contains $lab"; fi
+		done
+	done
+	for f in usr/bin/opendot-ubi-install usr/bin/opendot-ota-control; do
+		grep -aqF amazon,cannoli "$root/$f" || fail "$f does not check for amazon,cannoli"
+	done
+	cmp "$build/build/opendot-ota/crates.txt" "$root/usr/share/licenses/opendot-agent/ota-crates.txt" || fail "the OTA notices differ from the build output"
+	grep -Fxq 'OpenDot OTA third-party notices, profile ota' "$root/usr/share/licenses/opendot-agent/ota-crates.txt" || fail "wrong OTA notice profile"
+else
+	for f in usr/bin/opendot-ubi-install usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart etc/init.d/S45opendot-ota usr/share/licenses/opendot-agent/ota-crates.txt; do
+		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f"
+	done
 fi
 for f in usr/bin/opendot-improv etc/init.d/S43opendot-improv usr/share/licenses/opendot-agent/improv-crates.txt; do
 	if [ "$improv" = 0 ]; then

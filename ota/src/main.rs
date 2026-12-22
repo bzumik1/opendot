@@ -19,16 +19,24 @@ use bootctl::control::Ledger;
 use bootctl::identity::{hex, unhex};
 use bootctl::remote::{self, Observation};
 use otactl::api;
+use otactl::enrol;
 use otactl::files;
+use otactl::first_record;
 use otactl::journal::Journal;
+use otactl::real;
 use otactl::registry::Registry;
 use otactl::service::{Service, Settings};
 
 const USAGE: &str = "usage: opendot-ota-controller init STATE_DIR
-       opendot-ota-controller serve STATE_DIR SOCKET --simulation [--idle-ms N] [--step-ms N]
+       opendot-ota-controller serve STATE_DIR SOCKET [--simulation] [--idle-ms N] [--step-ms N]
               [--link-timeout-ms N] [--prepare-limit-ms N]
               [--lab-install-ssh PRIVATE_DIR USER 127.0.0.1 PORT APPROVER_HEX SEQUENCE]
               [--lab-control-ssh PRIVATE_DIR PORT]
+              (the lab options need --simulation; without it the registry holds only ssh:A.B.C.D:PORT devices)
+       opendot-ota-controller first-record SYSTEM_SQFS SYSTEM_MANIFEST NEW_CACHE_IMAGE
+       opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR
+              (prints: device ID DEVICE_PUB_HEX ssh:IPV4:PORT OFFER VERSION[,VERSION...]; replace OFFER and the
+               versions by registered build versions before adding the line to STATE_DIR/registry)
        opendot-ota-controller init-boot-key NEW_DIR
        opendot-ota-controller observe-boot PUBLIC_KEY_HEX PORT
        opendot-ota-controller serve-boot SOCKET PUBLIC_KEY_HEX PORT
@@ -142,12 +150,28 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
         }
         *field = Duration::from_millis(value);
     }
-    if !simulation {
-        return Err("no transport to a real device exists; only --simulation can be served".into());
+    if !simulation && (ssh.is_some() || control.is_some()) {
+        return Err("the lab SSH options need --simulation".into());
     }
     let registry = Registry::load(&state.join("registry"))?;
+    if simulation && registry.has_ssh() {
+        return Err("--simulation refuses a registry with ssh devices".into());
+    }
+    if !simulation && registry.has_simulation() {
+        return Err("a registry with simulated devices needs --simulation".into());
+    }
     let key = read_key(&state.join("controller.key"))?;
+    let real = if registry.has_ssh() {
+        let state = state.canonicalize()?;
+        let approver = real::approver(&state)?;
+        Some((approver, real::open(&state, &registry)?))
+    } else {
+        None
+    };
     let mut service = Service::open(state, registry, key, settings)?;
+    if let Some((approver, pairs)) = real {
+        service = service.with_devices(&approver, pairs)?;
+    }
     if let Some((remote, key, sequence)) = ssh {
         service = service.with_lab_install_ssh(remote, key, sequence)?;
     }
@@ -157,12 +181,38 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     let service = Arc::new(service);
     api::serve(&service, api::bind(socket)?);
     let workers = service.start();
-    eprintln!("opendot-ota-controller: ready, simulated devices only");
+    let ready = if simulation {
+        "ready, simulated devices only"
+    } else {
+        "ready"
+    };
+    eprintln!("opendot-ota-controller: {ready}");
     let why = service.wait_for_stop();
     for worker in workers {
         worker.join().map_err(|_| "a worker panicked")?;
     }
     Err(why.unwrap_or_else(|| "stopped".to_owned()).into())
+}
+
+fn enrol(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let [state, id, host, port, host_key, device, out] = *args else {
+        return Err(USAGE.into());
+    };
+    let state = Path::new(state);
+    let key = read_key(&state.join("controller.key"))?;
+    let device_key = unhex(device).ok_or("DEVICE_PUB_HEX is not 64 lower-case hex characters")?;
+    let address = format!("ssh:{host}:{port}");
+    let line = enrol::enrol(&enrol::Request {
+        state,
+        id,
+        address: &address,
+        host_key_file: Path::new(host_key),
+        device_key,
+        controller_key: key.verifying_key().to_bytes(),
+        out: Path::new(out),
+    })?;
+    println!("{line}");
+    Ok(())
 }
 
 fn observation_json(observation: &Observation) -> String {
@@ -369,6 +419,11 @@ fn main() -> ExitCode {
     let result = match fields[..] {
         ["init-boot-key", dir] => init_boot_key(Path::new(dir)),
         ["init", state] => init(Path::new(state)),
+        ["enrol", ref rest @ ..] => enrol(rest),
+        ["first-record", system, manifest, out] => {
+            first_record::write(Path::new(system), Path::new(manifest), Path::new(out))
+                .map(|system| println!("slot a sequence 1 system {}", hex(&system.sha256)))
+        }
         ["serve", state, socket, ..] => {
             serve(&PathBuf::from(state), &PathBuf::from(socket), &args[3..])
         }

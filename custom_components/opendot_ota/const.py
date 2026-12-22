@@ -2,6 +2,7 @@ from datetime import timedelta
 
 DOMAIN = "opendot_ota"
 SOCKET = ("opendot_ota", "control.sock")
+EVIDENCE = ("simulated", "device")
 
 IDLE_INTERVAL = timedelta(seconds=10)
 JOB_INTERVAL = timedelta(seconds=1)

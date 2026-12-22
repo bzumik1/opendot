@@ -416,5 +416,47 @@ class ResultTest(Isolated):
                 self.assertEqual(len(controller.lookups), 1)
 
 
+class StatusTest(Isolated):
+    patches = {"ANSWER_TIMEOUT": 0.5}
+
+    async def devices(self, reply):
+        async def serve(reader, writer):
+            await reader.readline()
+            writer.write(reply)
+            writer.close()
+
+        path = next(self.paths)
+        server = await asyncio.start_unix_server(serve, path)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return await client.ControllerClient(path).devices()
+
+    @staticmethod
+    def status(*evidence):
+        devices = [{"id": f"d{n}", "evidence": e} for n, e in enumerate(evidence)]
+        return line({"ok": True, "devices": devices})
+
+    async def test_simulated_and_real_devices_are_accepted(self):
+        found = await self.devices(self.status("simulated", "device"))
+        self.assertEqual({k: v["evidence"] for k, v in found.items()}, {"d0": "simulated", "d1": "device"})
+
+    async def test_any_other_evidence_is_unreadable(self):
+        for evidence in ("Device", "real", "", None, 1, ["device"]):
+            with self.subTest(evidence=evidence):
+                with self.assertRaises(client.Unavailable):
+                    await self.devices(self.status("device", evidence))
+
+    async def test_a_device_without_evidence_is_unreadable(self):
+        for reply in (
+            line({"ok": True, "devices": [{"id": "one"}]}),
+            line({"ok": True, "devices": [{"evidence": "device"}]}),
+            line({"ok": True, "devices": [1]}),
+            line({"ok": True}),
+        ):
+            with self.subTest(reply=reply):
+                with self.assertRaises(client.Unavailable):
+                    await self.devices(reply)
+
+
 if __name__ == "__main__":
     unittest.main()

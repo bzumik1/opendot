@@ -28,6 +28,8 @@ jobs:
           cargo test --locked --features trial-reach --bin opendot-boot-reach
           cargo clippy --locked --features lab-install --lib --bin opendot-ubi-install -- -D warnings
           cargo test --locked --features lab-install --lib --bin opendot-ubi-install
+          cargo clippy --locked --features cannoli-install --lib --bins -- -D warnings
+          cargo test --locked --features cannoli-install --lib --bins
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
           sh lab/test-check-weekly.sh
@@ -37,12 +39,15 @@ jobs:
         run: |
           sh ../lab/extract-transfer.sh ../.. --head
           cargo fmt --all --check
-          cargo clippy --locked --test guest -- -D warnings
+          cargo clippy --locked --test guest --test cannoli -- -D warnings
           cargo test --locked --test netcheck
       - name: Agent service and key tool
         run: |
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
+          sh tools/test-ota-init.sh
+          sh tools/test-ota-keys.sh
+          sh tools/test-check-image-ota.sh
           python3 -I -B tools/test-bench-status.py
           python3 -I -B tools/test-bench-systems.py
       - name: Check approval inputs before loading the pinned handover tools

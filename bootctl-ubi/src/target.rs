@@ -123,7 +123,7 @@ impl SlotVolume {
 
     pub fn open_for_update(self, retry: bool) -> std::io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
-        crate::require_lab().map_err(std::io::Error::other)?;
+        crate::require_platform().map_err(std::io::Error::other)?;
         let check = || {
             self.attributes_for_update(Path::new(UBI_CLASS), retry)
                 .map_err(std::io::Error::other)?;
@@ -157,6 +157,7 @@ fn number(text: &str) -> Option<u32> {
     plain.then(|| text.parse().ok()).flatten()
 }
 
+#[cfg(any(test, not(feature = "cannoli-install")))]
 pub fn identify(ubi_class: &Path, mtd_class: &Path) -> Result<Target, UbiError> {
     let device = ubi_class.join("ubi0");
     let mtd_num = attribute(&device, "mtd_num")?;
@@ -216,29 +217,114 @@ fn identify_partition(ubi_class: &Path, mtd: &Path) -> Result<Target, UbiError> 
     })
 }
 
-#[cfg(feature = "cannoli-read-only")]
-pub(super) fn cannoli(compatible: &Path, ubi: &Path, mtd: &Path) -> Result<Target, UbiError> {
+#[cfg(any(feature = "cannoli-read-only", feature = "cannoli-install"))]
+pub(crate) const CANNOLI_COMPATIBLE: &[u8] = b"amazon,cannoli\0mediatek,mt8519\0";
+
+#[cfg(any(feature = "cannoli-read-only", feature = "cannoli-install"))]
+fn cannoli_board(
+    compatible: &Path,
+    ubi: &Path,
+    mtd: &Path,
+    flags: &str,
+    read_only: bool,
+) -> Result<Target, UbiError> {
     let board = fs::read(compatible).map_err(|error| UbiError::Unreadable {
         path: compatible.to_owned(),
         error,
     })?;
-    if board != b"amazon,cannoli\0mediatek,mt8519\0" {
+    if board != std::hint::black_box(CANNOLI_COMPATIBLE) {
         return Err(UbiError::Unclear(compatible.to_owned()));
     }
     let device = ubi.join("ubi0");
     expect(&device, "mtd_num", "7")?;
     let partition = mtd.join("mtd7");
     expect(&partition, "offset", &0x0034_0000_u32.to_string())?;
-    expect(&partition, "flags", "0x0")?;
-    expect(&device, "ro_mode", "1")?;
+    expect(&partition, "flags", flags)?;
+    expect(&device, "ro_mode", if read_only { "1" } else { "0" })?;
     let target = identify_partition(ubi, &partition)?;
-    if !target.read_only || target.major == 0 {
+    if target.read_only != read_only || target.major == 0 {
         return Err(UbiError::Unclear(device));
     }
     expect(&device, "dev", &format!("{}:0", target.major))?;
     expect(&ubi.join("ubi0_11"), "dev", &format!("{}:12", target.major))?;
     Ok(target)
 }
+
+#[cfg(feature = "cannoli-read-only")]
+pub(super) fn cannoli(compatible: &Path, ubi: &Path, mtd: &Path) -> Result<Target, UbiError> {
+    cannoli_board(compatible, ubi, mtd, "0x0", true)
+}
+
+#[cfg(feature = "cannoli-install")]
+const CANNOLI_VOLUMES: [(&str, u32); 17] = [
+    ("uboot_a", 4),
+    ("uboot_b", 4),
+    ("tee1", 3),
+    ("tee2", 3),
+    ("idme_nand", 1),
+    ("persist", 20),
+    ("misc", 1),
+    ("boot_a", 53),
+    ("boot_b", 53),
+    ("system_a", 508),
+    ("system_b", 508),
+    ("cache", 20),
+    ("userdata", 791),
+    ("mcupm_a", 2),
+    ("mcupm_b", 2),
+    ("scp_a", 5),
+    ("scp_b", 5),
+];
+
+#[cfg(feature = "cannoli-install")]
+fn cannoli_volumes(ubi: &Path, major: u32) -> Result<(), UbiError> {
+    let leb = VOLUME_LEB_BYTES.to_string();
+    for (id, (name, lebs)) in CANNOLI_VOLUMES.iter().enumerate() {
+        let volume = ubi.join(format!("ubi0_{id}"));
+        expect(&volume, "name", name)?;
+        expect(&volume, "type", "dynamic")?;
+        expect(&volume, "reserved_ebs", &lebs.to_string())?;
+        expect(&volume, "usable_eb_size", &leb)?;
+        let bytes = *lebs as usize * VOLUME_LEB_BYTES;
+        expect(&volume, "data_bytes", &bytes.to_string())?;
+        expect(&volume, "alignment", "1")?;
+        expect(&volume, "corrupted", "0")?;
+        expect(&volume, "dev", &format!("{major}:{}", id + 1))?;
+    }
+    let listing = |error| UbiError::Unreadable {
+        path: ubi.to_owned(),
+        error,
+    };
+    for entry in fs::read_dir(ubi).map_err(listing)? {
+        let name = entry.map_err(listing)?.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(UbiError::Unclear(ubi.to_owned()));
+        };
+        let Some(rest) = name.strip_prefix("ubi0_") else {
+            continue;
+        };
+        let known = number(rest)
+            .is_some_and(|id| id < CANNOLI_VOLUMES.len() as u32 && id.to_string() == rest);
+        if !known {
+            return Err(UbiError::Unclear(ubi.join(name)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cannoli-install")]
+pub(crate) fn cannoli_writable(
+    compatible: &Path,
+    ubi: &Path,
+    mtd: &Path,
+) -> Result<Target, UbiError> {
+    let target = cannoli_board(compatible, ubi, mtd, "0x400", false)?;
+    cannoli_volumes(ubi, target.major)?;
+    Ok(target)
+}
+
+#[cfg(all(test, feature = "cannoli-install"))]
+mod writable_tests;
 
 #[cfg(all(test, feature = "cannoli-read-only"))]
 mod cannoli_tests;

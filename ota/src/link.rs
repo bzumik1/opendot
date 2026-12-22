@@ -17,6 +17,7 @@ use crate::registry::Transport;
 
 pub const MAX_LINE: u64 = 1024;
 pub const READY: &str = "ready";
+pub const DEVICE_HASH_TIMEOUT: Duration = Duration::from_secs(290);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkError {
@@ -29,6 +30,7 @@ pub enum LinkError {
 enum Route {
     Local(PathBuf),
     LabSsh(Arc<Endpoint>),
+    Device(Arc<Endpoint>),
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +68,7 @@ fn build_text(build: &BuildIdentity) -> String {
     )
 }
 
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
         .take(96)
@@ -74,10 +76,19 @@ fn plain(text: &str) -> String {
 }
 
 impl Link {
-    pub fn new(transport: Transport, timeout: Duration) -> Link {
-        let Transport::Simulation(socket) = transport;
-        Link {
+    pub fn new(transport: Transport, timeout: Duration) -> Option<Link> {
+        let Transport::Simulation(socket) = transport else {
+            return None;
+        };
+        Some(Link {
             route: Route::Local(socket),
+            timeout,
+        })
+    }
+
+    pub(crate) fn device(endpoint: Arc<Endpoint>, timeout: Duration) -> Link {
+        Link {
+            route: Route::Device(endpoint),
             timeout,
         }
     }
@@ -86,6 +97,15 @@ impl Link {
         Link {
             route: Route::LabSsh(endpoint),
             timeout,
+        }
+    }
+
+    fn hold(&self, request: &[u8]) -> Duration {
+        let slow = [&b"try "[..], b"try-retained ", b"retained "];
+        if slow.iter().any(|verb| request.starts_with(verb)) {
+            DEVICE_HASH_TIMEOUT
+        } else {
+            self.timeout
         }
     }
 
@@ -102,6 +122,9 @@ impl Link {
     fn exchange(&self, request: &[u8]) -> io::Result<String> {
         if let Route::LabSsh(remote) = &self.route {
             return remote.control(request, self.timeout);
+        }
+        if let Route::Device(remote) = &self.route {
+            return remote.device_control(request, self.hold(request));
         }
         let mut stream = self.connect()?;
         match stream.write_all(request) {
@@ -120,6 +143,10 @@ impl Link {
 
     fn ask(&self, request: &[u8]) -> Result<String, LinkError> {
         let answer = self.exchange(request).map_err(|_| LinkError::Silent)?;
+        Link::parse(&answer)
+    }
+
+    fn parse(answer: &str) -> Result<String, LinkError> {
         if let Some(reason) = answer.strip_prefix("refused ") {
             return Err(LinkError::Refused(plain(reason)));
         }
@@ -143,6 +170,16 @@ impl Link {
     pub fn confirm(&self, confirmation: &[u8; SIGNATURE_BYTES]) -> Result<(), LinkError> {
         self.call(&format!("confirm {}", hex(confirmation)))
             .map(drop)
+    }
+
+    pub fn approve_device(&self, list: &[u8], sequence: u64) -> Result<(), LinkError> {
+        let Route::Device(remote) = &self.route else {
+            return Err(LinkError::Silent);
+        };
+        let answer = remote
+            .device_approve(list, sequence, DEVICE_HASH_TIMEOUT)
+            .map_err(|_| LinkError::Silent)?;
+        Link::parse(&answer).map(drop)
     }
 
     pub fn approve(&self, list: &[u8]) -> Result<(), LinkError> {
@@ -214,6 +251,7 @@ impl Link {
         match &self.route {
             Route::Local(_) => true,
             Route::LabSsh(remote) => remote.reach(boot_id, self.timeout).is_ok(),
+            Route::Device(remote) => remote.device_reach(boot_id, self.timeout).is_ok(),
         }
     }
 }
