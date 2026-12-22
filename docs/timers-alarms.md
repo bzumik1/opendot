@@ -159,10 +159,10 @@ Results of 22 December 2026 on an x86-64 machine, everything simulated, no Echo 
 
 | Check | Result |
 |---|---|
-| `timers` | 141 checks passed. A timer that ended without Home Assistant rang 0.01 s late, one that ended after a kill and restart of the agent 0.02 s late |
+| `timers` | 144 checks passed. Both timers that ended without Home Assistant rang 0.01 s late, the second after the agent had been killed and away for 8 s |
 | `timers-unattended` | 36 checks passed. The timer stopped by itself after five minutes, and no sample was above -3 dBFS |
 | `announcements`, `simulated-lp5036`, `synthetic` | passed (277, 212 and 175 checks) |
-| `cargo test --locked -p opendot-agent --all-features` | 591 passed, 7 ignored |
+| `cargo test --locked -p opendot-agent --all-features` | 592 passed, 7 ignored |
 
 With the wake word model and a speech sample, one of the ignored tests, `the_wake_word_starts_a_run_in_the_simulated_satellite`, timed out on that machine. It does so on `b2609b8` too. The timing limits of the Core check need a machine that is not short of memory: two earlier runs timed out while the machine was swapping, with Home Assistant itself standing still.
 
