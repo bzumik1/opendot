@@ -4,3 +4,13 @@ two-lines 006563686f0a6b69746368656e0a
 not-text 006563686fff0a
 dash-at-the-end 006563686f2d0a
 sixty-five-bytes 00656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565656565650a
+found 01
+found 1a
+found 140a
+found 282d
+found 2ae5
+found df01dfbf
+found baf3bfbfb2
+found dfdfdfdfdfdfdf4bdfdfdfdfdfdfdfdfdfaeb76b6569ff0000000000008500
+found ff7463dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf68000000df000064e0fcfc
+found ff7463fc2dfc7efc10fb65ff00dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfe8dfdfdf000064e0fcfc14

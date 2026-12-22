@@ -1,2 +1,17 @@
 overlong 80808080808080808000
 overflow ffffffffffffffffff7f
+found fe
+found ff00
+found fffd
+found f8bbef
+found 80ffcf00
+found fffffffe
+found 808080fffa
+found 80ffff81ff00
+found fffffffffffe
+found f5f5ffffbffff1
+found fffffda1fffffffd
+found fffffff5fff1ff00
+found 80808081ffffff8080
+found 808080ffffffa1ffdf7e
+found fffffffffffffffffffa

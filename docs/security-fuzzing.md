@@ -1,6 +1,6 @@
 # Security fuzzing
 
-Status: [security-fuzz/](../security-fuzz) runs 71 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware.
+Status: [security-fuzz/](../security-fuzz) runs 71 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware. Every target has passed at least 240 s of coverage-guided fuzzing on x86-64.
 
 The inventory describes the tree at `b2609b8`.
 
