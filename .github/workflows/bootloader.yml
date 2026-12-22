@@ -70,6 +70,9 @@ on:
       - .github/workflows/bootloader.yml
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   u-boot:

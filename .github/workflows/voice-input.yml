@@ -2,6 +2,7 @@ name: voice-input
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: &paths
       - "voice-input/**"
       - "buildroot/board/cannoli/echo64/patches/mt8519-612/sound/**"
@@ -86,16 +87,19 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - name: Test the Improv GATT probe helpers
@@ -155,13 +159,13 @@ jobs:
           pip install aioesphomeapi==46.30.0
           python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
   aarch64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - run: |
@@ -206,7 +210,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Build a static agent for isolated Home Assistant Core
@@ -241,10 +245,10 @@ jobs:
       - name: Check output failure and recovery with a modified copy of the agent
         run: HA_PULL=never sh tools/test-ha-output-failure.sh
   lab:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -305,7 +309,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Prepare ARM64 ALSA and the generated phrases

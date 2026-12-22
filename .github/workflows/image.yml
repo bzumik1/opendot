@@ -61,6 +61,9 @@ on:
       - .github/workflows/image.yml
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   cannoli:
@@ -73,7 +76,7 @@ jobs:
       BOOT_OBSERVER: ${{ inputs.boot_observer && '1' || '0' }}
       AGENT_HTTPS: ${{ inputs.agent_https && '1' || '0' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Test agent HTTPS and boot observer build options
@@ -81,7 +84,7 @@ jobs:
       - name: Test the agent notices generator
         run: python3 -I -B tools/agent-notices-test.py
       - name: Restore downloads
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: out/dl
           key: buildroot-dl-${{ hashFiles('tools/build-image.sh', 'buildroot/configs/*', 'buildroot/package/**', 'buildroot/patches/**') }}
@@ -193,7 +196,7 @@ jobs:
               echo "The default artifact rules apply."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0' && env.UL9_RING == '0'
         with:
           name: opendot-cannoli
@@ -204,7 +207,7 @@ jobs:
             out/build/images/system-cannoli-base.manifest
             out/build/images/SHA256SUMS
           retention-days: 14
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always() && env.AGENT_HTTPS == '0' && env.BOOT_OBSERVER == '0' && env.IMPROV == '0' && env.UL9_RING == '0'
         with:
           name: build-log

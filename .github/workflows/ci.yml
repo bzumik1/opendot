@@ -1,14 +1,21 @@
 name: CI
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -53,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Check mute logs and process supervision with simulated input
@@ -63,10 +70,10 @@ jobs:
           cargo build --locked -p opendot-agent
           sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -87,7 +94,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -96,11 +103,11 @@ jobs:
       - run: |
           set -e
           stage1=buildroot/board/cannoli/stage1
-          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh; do
+          for f in "$stage1/init" "$stage1"/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh; do
             sh -n "$f"
             busybox ash -n "$f"
           done
-          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
+          shellcheck -S warning "$stage1/init" "$stage1"/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
           cargo build --locked -p opendot-agent
           sudo env WIFI_AGENT="$PWD/target/debug/opendot-agent" sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
@@ -109,7 +116,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -128,7 +135,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -144,7 +151,7 @@ jobs:
           sh tools/test-watchdog-handover.sh config
           sudo sh tools/test-watchdog-handover.sh ram audio supervisor
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     strategy:
       matrix:
@@ -154,7 +161,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             arch: aarch64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -172,7 +179,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           sh tools/test-supervisor-arm64.sh
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - name: Run serve under QEMU against aioesphomeapi
@@ -182,13 +189,13 @@ jobs:
           python -I tools/ha-voice-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
           python -I tools/ha-stop-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
   home-assistant-api:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - run: |

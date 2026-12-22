@@ -2,6 +2,7 @@ name: OTA lab
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: &paths
       - "agent/**"
       - "bootctl/**"
@@ -33,6 +34,9 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   simulation:
@@ -46,7 +50,7 @@ jobs:
     env:
       MODE: ${{ matrix.mode }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Test the Home Assistant client against a real Unix socket

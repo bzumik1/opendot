@@ -2,6 +2,7 @@ name: micprobe
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: &paths
       - "tools/micprobe/**"
       - ".github/workflows/micprobe.yml"
@@ -12,6 +13,9 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -19,10 +23,10 @@ defaults:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: rustup component add clippy rustfmt
@@ -32,10 +36,10 @@ jobs:
       - run: uml/check.sh
       - run: python3 -IB tests/uml_report.py
   aarch64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -56,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Prepare the User Mode Linux build

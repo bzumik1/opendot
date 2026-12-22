@@ -2,6 +2,7 @@ name: Watchdog restart lab
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: &paths
       - ".github/workflows/watchdog.yml"
       - "tools/watchdog-restart/**"
@@ -17,13 +18,16 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   restart:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Prepare ARM64 tools and pinned kernel archive
