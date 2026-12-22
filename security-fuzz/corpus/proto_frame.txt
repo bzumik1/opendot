@@ -1,0 +1,5 @@
+hello 000a010a0466757a7a1001180a
+varint-bomb 00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+length-4gib 00808080801001
+length-u64-max 00ffffffffffffffffff0101
+truncated-payload 000a010a0466757a7a10

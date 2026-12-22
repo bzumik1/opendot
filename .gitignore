@@ -1,4 +1,6 @@
 /target/
+/security-fuzz/target/
+/security-fuzz/fuzz/target/
 .DS_Store
 .env
 .env.*

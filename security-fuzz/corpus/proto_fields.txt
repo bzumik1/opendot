@@ -1,0 +1,3 @@
+all-kinds 08960112036162631d01020304210102030405060708
+length-u64-max 0affffffffffffffffff0178
+group 0b0c

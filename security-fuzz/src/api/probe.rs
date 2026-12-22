@@ -1,0 +1,181 @@
+use super::*;
+use crate::source::Source;
+use std::cell::OnceCell;
+
+thread_local! {
+    static LISTENER: OnceCell<TcpListener> = const { OnceCell::new() };
+}
+
+struct Mute;
+
+impl output::Playback for Mute {
+    fn announce(&self, _: &str, _: output::Order) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn play(&self, _: &str, _: output::Order) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+}
+
+fn pair() -> (TcpStream, TcpStream) {
+    LISTENER.with(|listener| {
+        let listener = listener.get_or_init(|| {
+            TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener")
+        });
+        let address = listener.local_addr().expect("a bound address");
+        let client = TcpStream::connect(address).expect("a loopback connection");
+        let (server, _) = listener.accept().expect("the same connection");
+        (client, server)
+    })
+}
+
+fn config(choices: u8) -> Config {
+    let identity = Identity::new(
+        Some("fuzz-dot".into()),
+        Mac::parse("02:00:00:00:00:01").expect("the test MAC parses"),
+    )
+    .expect("the test name is valid");
+    let mut config = Config::new(identity, Arc::new(|| Some(5)));
+    config.write_timeout = Duration::from_secs(2);
+    if choices & 1 != 0 {
+        config
+            .enable_voice(Arc::new(Voice::synthetic()))
+            .expect("a new voice");
+    }
+    if choices & 2 != 0 {
+        config.output = Some(Arc::new(Output::default()));
+    }
+    if choices & 4 != 0 {
+        config.player = Some(Arc::new(Mute));
+    }
+    if choices & 8 != 0 {
+        config.diagnostics = Some(Arc::new(Diagnostics::default()));
+    }
+    config
+}
+
+fn serve(config: &Config, sent: &[u8]) -> Vec<u8> {
+    let (client, server) = pair();
+    let mut reader = client.try_clone().expect("a second handle");
+    let reading = thread::spawn(move || {
+        let mut heard = Vec::new();
+        let _ = reader.read_to_end(&mut heard);
+        heard
+    });
+    (&client).write_all(sent).expect("the peer reads");
+    client
+        .shutdown(std::net::Shutdown::Write)
+        .expect("a connected socket");
+    let _ = Connection::new(server, config, Instant::now()).run();
+    reading.join().expect("the reader ends")
+}
+
+fn converse(config: &Config, sent: &[u8]) {
+    let heard = serve(config, sent);
+    let greeted = matches!(parse_frame(sent), Ok(Some((frame, _))) if frame.kind == HELLO_REQUEST);
+    if !greeted {
+        assert!(heard.is_empty());
+        return;
+    }
+    let mut rest = &heard[..];
+    let mut first = true;
+    while let Ok(Some((frame, used))) = parse_frame(rest) {
+        if first {
+            assert_eq!(frame.kind, HELLO_RESPONSE);
+        }
+        first = false;
+        rest = &rest[used..];
+    }
+    assert!(matches!(parse_frame(rest), Ok(None)));
+}
+
+pub fn raw(data: &[u8]) {
+    let mut source = Source::new(data);
+    let choices = source.byte();
+    if choices & 0x30 == 0x30 {
+        let mut config = config(choices);
+        let key = NoiseKey::parse(
+            "02:00:00:00:00:01 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n",
+            &config.identity.mac,
+        );
+        config.encryption = Some(Arc::new(key.expect("the test key parses")));
+        serve(&config, source.rest());
+    } else {
+        converse(&config(choices), source.rest());
+    }
+}
+
+pub fn deaf(data: &[u8]) {
+    let mut source = Source::new(data);
+    let mut config = config(source.byte());
+    config.write_timeout = Duration::from_millis(20);
+    let (client, server) = pair();
+    for socket in [&client, &server] {
+        for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            let size: libc::c_int = 4096;
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0);
+        }
+    }
+    let hello = encode_frame(HELLO_REQUEST, &[]);
+    (&client)
+        .write_all(&[&hello, source.rest()].concat())
+        .expect("a connected socket");
+    client
+        .shutdown(std::net::Shutdown::Write)
+        .expect("a connected socket");
+    let _ = Connection::new(server, &config, Instant::now()).run();
+}
+
+pub fn messages(data: &[u8]) {
+    let mut source = Source::new(data);
+    let config = config(source.byte());
+    let mut sent = encode_frame(HELLO_REQUEST, &[]);
+    while !source.is_empty() {
+        let kind = match source.byte() {
+            choice @ 0..=191 => source_kind(choice),
+            _ => source.u32() & 0xffff,
+        };
+        let payload = if source.bool() { source.block() } else { &[] };
+        sent.extend(encode_frame(kind, payload));
+    }
+    converse(&config, &sent);
+}
+
+fn source_kind(choice: u8) -> u32 {
+    const KINDS: [u32; 18] = [
+        1, 5, 6, 7, 8, 9, 11, 11, 11, 20, 20, 36, 37, 65, 89, 92, 119, 121,
+    ];
+    KINDS[usize::from(choice) % KINDS.len()]
+}
+
+pub fn identity(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let strict = |text: &str| {
+        let parts: Vec<_> = text.split(':').collect();
+        parts.len() == 6
+            && parts
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if let Some(mac) = Mac::parse(&text) {
+        assert!(strict(text.trim()));
+        assert_eq!(mac.to_string(), text.trim().to_uppercase());
+        assert!(valid_name(&format!("opendot-{}", mac.compact())));
+    }
+    if valid_name(&text) {
+        assert!((1..=31).contains(&text.len()));
+        assert!(text.is_ascii() && !text.starts_with('-') && !text.ends_with('-'));
+    }
+}

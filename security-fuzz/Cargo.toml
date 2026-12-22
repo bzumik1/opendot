@@ -1,0 +1,46 @@
+[workspace]
+
+[package]
+name = "opendot-security-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[lib]
+name = "security_fuzz"
+test = false
+doctest = false
+
+[features]
+default = ["announce-https", "simulated-peripherals"]
+simulated-output = []
+announce = ["simulated-output"]
+announce-https = ["announce"]
+simulated-peripherals = ["simulated-output"]
+
+[dependencies]
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+bootctl = { package = "opendot-bootctl", path = "../bootctl" }
+bootctl_ubi = { package = "opendot-bootctl-ubi", path = "../bootctl-ubi" }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+libc = { version = "0.2.191", default-features = false }
+opendot-peripherals = { path = "../peripherals", features = ["improv-store"] }
+otactl = { package = "opendot-ota-controller", path = "../ota" }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+wake-word = { path = "../wake-word" }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)', 'cfg(opendot_maintenance)', 'cfg(feature, values("weekly-lab", "simulated-voice-input", "ul9-button", "ul9-improv", "ul9-ring", "panel-ring", "satellite", "satellite-ring", "ul9-input", "improv-store", "cannoli-read-only"))'] }
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
