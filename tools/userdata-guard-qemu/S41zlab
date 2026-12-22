@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "$1" = start ] || exit 0
+arm=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^og.arm=//p' | tr , ' ')
+[ -z "$arm" ] || echo "arm $arm" > /proc/synthnand
