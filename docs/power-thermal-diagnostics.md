@@ -132,7 +132,7 @@ All six are diagnostic entities. The uptime is not among them because the agent 
 
 ### Effect on the room temperature
 
-With both `--diagnostics` and `--sensors`, throttling and heat soak count as [load](sensors-ha-entities.md#when-it-is-trustworthy). An unknown value of either counts too. The room temperature is then not trustworthy, and it stays so until `load_settle` has passed. An SoC sensor that cannot be read makes the room temperature unknown. Without `--diagnostics` the room temperature works as before.
+With both `--diagnostics` and `--sensors`, throttling and heat soak count as [load](sensors-ha-entities.md#when-it-is-trustworthy). An unknown value of either counts too. The room temperature is then not trustworthy, and it stays so until `load_settle` has passed. An SoC sensor that cannot be read makes the room temperature unknown. So does an Echo that settles between 55 and 60 °C after a start of the agent, until one reading is below 55 °C and `load_settle` has passed. Without `--diagnostics` the room temperature works as before.
 
 With both options there are two entities for the same temperature: `cpu_temperature` from `--sensors`, which reports every change, and `soc_temperature`, which is filtered.
 
@@ -292,7 +292,7 @@ tools/ha-core-telemetry-check.sh target/x86_64-unknown-linux-musl/debug/opendot-
 |---|---|
 | `peripherals/tests/telemetry.rs` | every value, missing, wrong, truncated and random content, a pipe in place of a file, no address or network name in the output |
 | `peripherals/tests/telemetry_heap.rs` | repeated reading allocates nothing |
-| `agent/src/telemetry/tests.rs` | entities, steps and intervals, stale and hanging reads, the report file |
+| `agent/src/telemetry/tests.rs` | entities, steps and intervals, field numbers, stale values, the report file. No test blocks a read |
 | `tools/ha-core-telemetry-check.sh` | Home Assistant Core 2026.12.2 in a container without a network: option off, on, together with `--sensors`, and off again. About 20 minutes |
 | `tools/acoustic-emi-diag/tests` | each metric against a signal with a known answer, damaged files, both outputs and the report |
 

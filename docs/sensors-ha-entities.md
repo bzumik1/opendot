@@ -75,7 +75,9 @@ Load means playback or a bright ring, because both heat the Echo for a long time
 | Playback | `/proc/asound/card*/pcm*p/sub*/status` | any playback stream is `RUNNING` or `DRAINING` |
 | Ring | brightness and colours of the twelve LED modules in sysfs | at least 10 % of full white in two looks in a row |
 
-If either cannot be read, the load is unknown, and unknown counts as load. The estimate then has to wait for a full `load_settle` again. The same goes for a start of the agent, since it cannot know what happened before: **with the defaults the first value comes about 100 minutes after every start of the agent.** A short sound costs the same 100 minutes if one of the looks falls into it, and goes unseen if not.
+With `--diagnostics`, throttling and heat soak count as load too, see [the diagnostics](power-thermal-diagnostics.md#effect-on-the-room-temperature).
+
+If any of them cannot be read, the load is unknown, and unknown counts as load. The estimate then has to wait for a full `load_settle` again. The same goes for a start of the agent, since it cannot know what happened before: **with the defaults the first value comes about 100 minutes after every start of the agent.** A short sound costs the same 100 minutes if one of the looks falls into it, and goes unseen if not.
 
 Limits of this:
 

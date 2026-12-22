@@ -85,13 +85,17 @@ impl Bench {
     }
 
     fn start(&self) -> Arc<Telemetry> {
+        self.start_with(fast())
+    }
+
+    fn start_with(&self, timing: Timing) -> Arc<Telemetry> {
         let sources = Sources {
             sys: self.0.join("sys"),
             proc: self.0.join("proc"),
             interface: Interface::new("wlan0").unwrap(),
             acoustic_report: Some(self.0.join("report")),
         };
-        Telemetry::start(sources, fast()).unwrap()
+        Telemetry::start(sources, timing).unwrap()
     }
 }
 
@@ -182,6 +186,28 @@ fn lasting_heat_is_a_heat_soak() {
     assert_eq!(telemetry.heat(Instant::now()), Some(true));
     bench.put(SIX, "31000 32000 33789 33000 32500 31900");
     until(&telemetry, GOOD);
+}
+
+#[test]
+fn heat_soak_and_the_throttle_hold_keep_their_configured_times() {
+    let bench = Bench::new();
+    let mut timing = fast();
+    timing.limits.enter_after = Duration::from_secs(600);
+    timing.throttle_hold = Duration::from_secs(600);
+    let telemetry = bench.start_with(timing);
+    until(&telemetry, GOOD);
+    bench.put(&format!("{COOLING}/cur_state"), "1");
+    until(&telemetry, but(THROTTLING, Some(Value::Binary(true))));
+    bench.put(&format!("{COOLING}/cur_state"), "0");
+    bench.put(SIX, "31000 32000 61000 33000 32500 31900");
+    let mut hot = but(TEMPERATURE, Some(Value::Number(61.0)));
+    hot[THROTTLING] = Some(Value::Binary(true));
+    until(&telemetry, hot);
+    let end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < end {
+        assert_eq!(telemetry.values(Instant::now()), hot);
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -314,6 +340,48 @@ fn session(telemetry: Option<Arc<Telemetry>>) -> NoiseClient {
     client.send(HELLO, &[]);
     client.expect(2);
     client
+}
+
+#[test]
+fn the_entities_use_the_field_numbers_of_the_protocol() {
+    let text = |field: u8, value: &str| {
+        let mut bytes = vec![field << 3 | 2, value.len() as u8];
+        bytes.extend(value.as_bytes());
+        bytes
+    };
+    let key = |id| {
+        let mut bytes = vec![0x15];
+        bytes.extend(api::fnv1_hash(id).to_le_bytes());
+        bytes
+    };
+    let sensor = [
+        text(1, "memory_available"),
+        key("memory_available"),
+        text(3, "Memory available"),
+        text(5, "mdi:memory"),
+        text(6, "%"),
+        vec![10 << 3, 1, 13 << 3, 2],
+    ];
+    let warm = [
+        text(1, "soc_temperature"),
+        key("soc_temperature"),
+        text(3, "SoC temperature"),
+        text(6, "°C"),
+        vec![7 << 3, 1],
+        text(9, "temperature"),
+        vec![10 << 3, 1, 13 << 3, 2],
+    ];
+    let binary = [
+        text(1, "thermal_throttling"),
+        key("thermal_throttling"),
+        text(3, "Thermal throttling"),
+        text(5, "problem"),
+        vec![9 << 3, 2],
+    ];
+    let all: Vec<_> = entities(api::fnv1_hash).collect();
+    assert_eq!(all[MEMORY], (16, sensor.concat()));
+    assert_eq!(all[TEMPERATURE], (16, warm.concat()));
+    assert_eq!(all[THROTTLING], (12, binary.concat()));
 }
 
 #[test]
