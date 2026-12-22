@@ -382,6 +382,15 @@ fn time(tag: u8, text: &[u8]) -> Option<u64> {
     else {
         return None;
     };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let longest = match month {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > longest {
+        return None;
+    }
     let shifted = year - i64::from(month <= 2);
     let era = shifted.div_euclid(400);
     let year_of_era = shifted.rem_euclid(400);
@@ -1114,6 +1123,10 @@ pub mod tests {
             (0x18, "20500101000000Z", Some(2_524_608_000)),
             (0x18, "99991231235959Z", Some(253_402_300_799)),
             (0x17, "301317174640Z", None),
+            (0x17, "300431000000Z", None),
+            (0x17, "250229000000Z", None),
+            (0x18, "21000229000000Z", None),
+            (0x18, "20000229000000Z", Some(951_782_400)),
             (0x17, "3003171746Z", None),
             (0x17, "300317174640", None),
             (0x17, "300317174640+0100", None),
