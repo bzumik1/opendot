@@ -432,9 +432,33 @@ class StatusTest(Isolated):
         return await client.ControllerClient(path).devices()
 
     @staticmethod
-    def status(*evidence):
-        devices = [{"id": f"d{n}", "evidence": e} for n, e in enumerate(evidence)]
-        return line({"ok": True, "devices": devices})
+    def device(name="d0", evidence="device", **fields):
+        return {
+            "id": name,
+            "evidence": evidence,
+            "reachable": True,
+            "running": {
+                "version": "1.0",
+                "fit_sha256": "ab" * 32,
+                "slot": "a",
+                "reason": "normal",
+                "committed": True,
+                "undecided": False,
+            },
+            "offer": "1.1",
+            "versions": ["1.0", "1.1"],
+            "blocked": [],
+            "previous": None,
+            "job": None,
+            "last": None,
+            "reverted": False,
+            "last_trial_refusal": None,
+            "note": None,
+        } | fields
+
+    @classmethod
+    def status(cls, *evidence):
+        return line({"ok": True, "devices": [cls.device(f"d{n}", e) for n, e in enumerate(evidence)]})
 
     async def test_simulated_and_real_devices_are_accepted(self):
         found = await self.devices(self.status("simulated", "device"))
@@ -456,6 +480,196 @@ class StatusTest(Isolated):
             with self.subTest(reply=reply):
                 with self.assertRaises(client.Unavailable):
                     await self.devices(reply)
+
+
+    async def test_every_shape_the_controller_emits_is_accepted(self):
+        job = {"request": JOB, "op": "install", "version": "1.1", "trial": True}
+        last = {"request": JOB, "op": "install", "version": "1.1", "error": "abandoned"}
+        running = self.device()["running"]
+        for fields in (
+            {"running": None, "offer": ""},
+            {"running": running | {"version": None}},
+            {"job": job, "last": last, "previous": "1.0", "reverted": True, "note": "commit_unreachable"},
+            {"last": last | {"error": None}, "last_trial_refusal": "no_space"},
+            {"blocked": ["1.1"], "reachable": False},
+            {"extra": {"anything": 1}},
+        ):
+            with self.subTest(fields=fields):
+                reply = line({"ok": True, "devices": [self.device(**fields)]})
+                self.assertEqual(list(await self.devices(reply)), ["d0"])
+        self.assertEqual(await self.devices(line({"ok": True, "devices": []})), {})
+
+    async def test_a_device_missing_a_field_the_integration_reads_is_unreadable(self):
+        for name in self.device():
+            if name == "last_trial_refusal":
+                continue
+            device = self.device()
+            del device[name]
+            with self.subTest(missing=name):
+                with self.assertRaises(client.Unavailable):
+                    await self.devices(line({"ok": True, "devices": [device]}))
+        nested = {"running": self.device()["running"], "job": {"request": JOB, "op": "install", "version": "1.1", "trial": True}, "last": {"op": "install", "version": "1.1", "error": None}}
+        for name, value in nested.items():
+            for key in value:
+                if name == "running" and key not in ("version", "fit_sha256", "committed", "reason"):
+                    continue
+                with self.subTest(missing=f"{name}.{key}"):
+                    broken = {k: v for k, v in value.items() if k != key}
+                    with self.assertRaises(client.Unavailable):
+                        await self.devices(line({"ok": True, "devices": [self.device(**{name: broken})]}))
+
+    async def test_a_field_of_the_wrong_type_is_unreadable(self):
+        job = {"request": JOB, "op": "install", "version": "1.1", "trial": False}
+        running = self.device()["running"]
+        wrong = {
+            "id": ("", 1, None, ["a"]),
+            "reachable": ("true", 1, None),
+            "running": ("x", [], running | {"committed": 1}, running | {"fit_sha256": None}, running | {"reason": 3}, running | {"version": 1}),
+            "offer": (None, 1, ["1.1"]),
+            "versions": (None, "1.0", [1], {"a": "b"}),
+            "blocked": (None, "1.1", [None]),
+            "previous": (1, ["1.0"]),
+            "job": ("x", [], job | {"trial": "no"}, job | {"op": None}, job | {"version": 1}, job | {"request": None}),
+            "last": ("x", [], {"op": "install", "version": "1.1", "error": 1}, {"op": 1, "version": "1.1", "error": None}),
+            "reverted": (None, "false", 0),
+            "note": (1, [], {}),
+        }
+        for name, values in wrong.items():
+            for value in values:
+                with self.subTest(field=name, value=value):
+                    with self.assertRaises(client.Unavailable):
+                        await self.devices(line({"ok": True, "devices": [self.device(**{name: value})]}))
+
+    async def test_a_list_that_is_not_a_list_of_devices_is_unreadable(self):
+        for devices in (None, {}, "d0", {"d0": self.device()}, [None], [[]], ["d0"]):
+            with self.subTest(devices=devices):
+                with self.assertRaises(client.Unavailable):
+                    await self.devices(line({"ok": True, "devices": devices}))
+
+    async def test_a_repeated_id_is_unreadable(self):
+        reply = line({"ok": True, "devices": [self.device("d0"), self.device("d1"), self.device("d0")]})
+        with self.assertRaises(client.Unavailable) as raised:
+            await self.devices(reply)
+        self.assertEqual(str(raised.exception), "unreadable answer")
+
+
+class Closing:
+    def __init__(self, writer, behaviour):
+        self.writer = writer
+        self.behaviour = behaviour
+        self.closed = False
+        self.waited = False
+
+    def __getattr__(self, name):
+        return getattr(self.writer, name)
+
+    def close(self):
+        self.closed = True
+        self.writer.close()
+
+    async def wait_closed(self):
+        self.waited = True
+        if self.behaviour == "reset":
+            raise ConnectionResetError("reset")
+        if self.behaviour == "hang":
+            await asyncio.Event().wait()
+        await self.writer.wait_closed()
+
+
+class CloseTest(Isolated):
+    patches = {"ANSWER_TIMEOUT": 0.3, "SEND_PAUSE": 0, "SILENCE_LIMIT": 0.3}
+
+    async def run_with(self, behaviours, call):
+        controller = Controller(next(self.paths))
+        await controller.start()
+        self.addAsyncCleanup(controller.stop)
+        writers = []
+        real = asyncio.open_unix_connection
+
+        async def connect(*args, **kwargs):
+            reader, writer = await real(*args, **kwargs)
+            behaviour = behaviours[min(len(writers), len(behaviours) - 1)]
+            writers.append(Closing(writer, behaviour))
+            return reader, writers[-1]
+
+        with mock.patch.object(client.asyncio, "open_unix_connection", connect):
+            outcome = await call(client.ControllerClient(controller.path))
+        return controller, writers, outcome
+
+    async def test_the_connection_is_awaited_to_close(self):
+        _, writers, request = await self.run_with(["normal"], lambda c: c.send("install", "one", "1.1"))
+        self.assertTrue(writers[0].closed and writers[0].waited)
+        self.assertEqual(len(request), 32)
+
+    async def test_a_reset_while_closing_keeps_the_answer(self):
+        controller, writers, request = await self.run_with(["reset"], lambda c: c.send("install", "one", "1.1"))
+        self.assertEqual(len(controller.mutations), 1)
+        self.assertEqual(controller.lookups, [])
+        self.assertTrue(writers[0].waited)
+        self.assertEqual(request, controller.mutations[0][1])
+
+    async def test_a_reset_while_closing_does_not_replace_the_error(self):
+        controller = Controller(next(self.paths), mutation="refuse")
+        await controller.start()
+        self.addAsyncCleanup(controller.stop)
+        real = asyncio.open_unix_connection
+
+        async def connect(*args, **kwargs):
+            reader, writer = await real(*args, **kwargs)
+            return reader, Closing(writer, "reset")
+
+        with mock.patch.object(client.asyncio, "open_unix_connection", connect):
+            with self.assertRaises(client.Refused) as raised:
+                await client.ControllerClient(controller.path).ask("install", JOB, "one", "1.1")
+        self.assertEqual(raised.exception.code, "already_running")
+
+    async def test_a_hang_while_closing_is_bounded_and_the_mutation_is_looked_up(self):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        controller, writers, request = await self.run_with(
+            ["hang", "normal"], lambda c: c.send("install", "one", "1.1")
+        )
+        self.assertLess(loop.time() - start, 2)
+        self.assertEqual(request, controller.mutations[0][1])
+        self.assertEqual(len(controller.mutations), 1)
+        self.assertEqual(controller.lookups, [request])
+
+    async def test_a_hang_while_closing_is_unavailable_for_a_read(self):
+        controller = Controller(next(self.paths))
+        await controller.start()
+        self.addAsyncCleanup(controller.stop)
+        real = asyncio.open_unix_connection
+
+        async def connect(*args, **kwargs):
+            reader, writer = await real(*args, **kwargs)
+            return reader, Closing(writer, "hang")
+
+        with mock.patch.object(client.asyncio, "open_unix_connection", connect):
+            with self.assertRaises(client.Unavailable):
+                await client.ControllerClient(controller.path).ask("result", JOB)
+
+    async def test_cancellation_while_closing_propagates(self):
+        controller = Controller(next(self.paths))
+        await controller.start()
+        self.addAsyncCleanup(controller.stop)
+        real = asyncio.open_unix_connection
+        entered = asyncio.Event()
+
+        class Waiting(Closing):
+            async def wait_closed(self):
+                entered.set()
+                await asyncio.Event().wait()
+
+        async def connect(*args, **kwargs):
+            reader, writer = await real(*args, **kwargs)
+            return reader, Waiting(writer, "hang")
+
+        with mock.patch.object(client.asyncio, "open_unix_connection", connect):
+            task = asyncio.ensure_future(client.ControllerClient(controller.path).ask("result", JOB))
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
 
 if __name__ == "__main__":

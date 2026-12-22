@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from typing import Any
 from uuid import uuid4
@@ -12,6 +13,51 @@ from .const import (
     SEND_PAUSE,
     SILENCE_LIMIT,
 )
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _maybe_text(value: Any) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _flag(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _texts(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _fits(value: Any, shape: dict[str, Any]) -> bool:
+    return isinstance(value, dict) and all(
+        key in value and check(value[key]) for key, check in shape.items()
+    )
+
+
+def _optional(shape: dict[str, Any]) -> Any:
+    return lambda value: value is None or _fits(value, shape)
+
+
+_RUNNING = {"version": _maybe_text, "fit_sha256": _text, "committed": _flag, "reason": _text}
+_JOB = {"request": _text, "op": _text, "version": _text, "trial": _flag}
+_LAST = {"version": _text, "op": _text, "error": _maybe_text}
+_DEVICE = {
+    "id": lambda value: _text(value) and bool(value),
+    "evidence": lambda value: _text(value) and value in EVIDENCE,
+    "reachable": _flag,
+    "running": _optional(_RUNNING),
+    "offer": _text,
+    "versions": _texts,
+    "blocked": _texts,
+    "previous": _maybe_text,
+    "job": _optional(_JOB),
+    "last": _optional(_LAST),
+    "reverted": _flag,
+    "note": _maybe_text,
+}
 
 
 class Unavailable(Exception):
@@ -49,6 +95,8 @@ class ControllerClient:
             return await reader.readline()
         finally:
             writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
 
     async def ask(self, *fields: str) -> dict[str, Any]:
         if any(not field or not field.isascii() or any(c.isspace() for c in field) for field in fields):
@@ -76,12 +124,11 @@ class ControllerClient:
 
     async def devices(self) -> dict[str, dict[str, Any]]:
         answer = await self.ask("status")
-        try:
-            devices = {device["id"]: device for device in answer["devices"]}
-            known = all(device["evidence"] in EVIDENCE for device in devices.values())
-        except (KeyError, TypeError) as err:
-            raise Unavailable("unreadable answer") from err
-        if not known:
+        listed = answer.get("devices")
+        if not isinstance(listed, list) or not all(_fits(device, _DEVICE) for device in listed):
+            raise Unavailable("unreadable answer")
+        devices = {device["id"]: device for device in listed}
+        if len(devices) != len(listed):
             raise Unavailable("unreadable answer")
         return devices
 

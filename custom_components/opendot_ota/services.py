@@ -75,7 +75,10 @@ def _is_install(data: Mapping[str, Any]) -> bool:
 
 
 async def _async_report_skipped_install(hass: HomeAssistant, event: Event) -> None:
-    data = TARGET_SCHEMA(event.data[ATTR_SERVICE_DATA])
+    try:
+        data = TARGET_SCHEMA(event.data[ATTR_SERVICE_DATA])
+    except probatio.Invalid:
+        return
     skipped = _unavailable_targets(hass, data)
     if not skipped or not is_direct_operator(event.context):
         return

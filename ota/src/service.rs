@@ -206,13 +206,25 @@ struct Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.service
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flights
-            .remove(self.device);
+        self.service.lock().flights.remove(self.device);
         self.service.wake.notify_all();
+    }
+}
+
+struct Panicked<'a> {
+    service: &'a Service,
+    device: &'a str,
+}
+
+impl Drop for Panicked<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut inner = self.service.lock();
+            self.service.fail(
+                &mut inner,
+                format!("the worker of {} panicked", self.device),
+            );
+        }
     }
 }
 
@@ -525,7 +537,16 @@ impl Service {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap()
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            let mut inner = poisoned.into_inner();
+            if inner.fatal.is_none() {
+                self.fail(
+                    &mut inner,
+                    "a thread panicked while it held the service state".into(),
+                );
+            }
+            inner
+        })
     }
 
     pub fn start(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
@@ -542,7 +563,13 @@ impl Service {
             .cloned()
             .map(|device| {
                 let service = Arc::clone(self);
-                thread::spawn(move || service.work(&device))
+                thread::spawn(move || {
+                    let _panicked = Panicked {
+                        service: &service,
+                        device: &device.id,
+                    };
+                    service.work(&device);
+                })
             })
             .collect()
     }
@@ -555,7 +582,12 @@ impl Service {
     pub fn wait_for_stop(&self) -> Option<String> {
         let mut inner = self.lock();
         while !inner.stop && inner.fatal.is_none() {
-            inner = self.wake.wait(inner).unwrap();
+            drop(
+                self.wake
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            inner = self.lock();
         }
         inner.fatal.clone()
     }
@@ -722,7 +754,11 @@ impl Service {
             if left.is_zero() {
                 return Err(Denied::Busy);
             }
-            drop(self.wake.wait_timeout(inner, left).unwrap());
+            drop(
+                self.wake
+                    .wait_timeout(inner, left)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         };
         match inner.control.abandon(&device.key) {
             Ok(()) => {}
@@ -911,7 +947,7 @@ impl Service {
                     let open = i.journal.entries().job(&device.id).map(|j| &j.request);
                     !i.stop && i.fatal.is_none() && (open.is_none() || open == before.as_ref())
                 })
-                .unwrap();
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1845,6 +1881,57 @@ mod tests {
         let started = Instant::now();
         assert_eq!(f.service.abandon(&request(), "one", &job.request), Ok(()));
         assert!(started.elapsed() < DISPATCH_WAIT);
+    }
+
+    #[test]
+    fn a_panic_with_the_state_held_stops_the_service_without_poisoning_later_requests() {
+        let f = Fixture::new();
+        let (device, order, job) = f.trial();
+        let service = &f.service;
+        let waiting = Arc::clone(service);
+        let stopped = thread::spawn(move || waiting.wait_for_stop());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _held = service.lock();
+            panic!("the state was held");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            service.abandon(&request(), "one", &job.request),
+            Err(Denied::Stopped)
+        );
+        assert_eq!(service.status().len(), 1);
+        assert_eq!(service.progress(&job.request), Some(Progress::Open));
+        assert!(
+            service
+                .dispatched(device, &order, &job, || unreachable!(
+                    "dispatched after the panic"
+                ))
+                .is_none()
+        );
+        let why = stopped.join().unwrap().unwrap();
+        assert!(why.contains("held the service state"), "{why}");
+    }
+
+    #[test]
+    fn a_panicking_worker_stops_the_service() {
+        let f = Fixture::new();
+        let service = Arc::clone(&f.service);
+        let worker = thread::spawn(move || {
+            let _panicked = Panicked {
+                service: &service,
+                device: "one",
+            };
+            panic!("the worker failed");
+        });
+        assert_eq!(
+            f.service.wait_for_stop().as_deref(),
+            Some("the worker of one panicked")
+        );
+        assert!(worker.join().is_err());
+        assert_eq!(
+            f.service.install(&request(), "one", "1.0"),
+            Err(Denied::Stopped)
+        );
     }
 
     #[test]
