@@ -17,6 +17,8 @@ pub mod scrub;
 mod sys;
 mod target;
 mod trial;
+#[cfg(feature = "cannoli-install")]
+pub mod uboot;
 mod verify;
 
 use core::fmt;

@@ -2,8 +2,9 @@ use bootctl::Slot;
 use bootctl::approved::MAX_LIST_BYTES;
 use bootctl::confirm::{Nonce, SIGNATURE_BYTES};
 use bootctl::identity::{BootId, BuildIdentity, SystemId, unhex};
+use bootctl::uboot_bundle::MAX_MANIFEST;
 
-pub const MAX_LINE: usize = 1024;
+pub const MAX_LINE: usize = 5120;
 pub const MAX_REQUEST: usize = MAX_LINE + MAX_LIST_BYTES;
 pub const MALFORMED: &str = "malformed";
 
@@ -26,6 +27,13 @@ pub enum Request {
     },
     Reboot(BootId),
     Reach(BootId),
+    LoaderStatement(Nonce),
+    LoaderTry {
+        from: BootId,
+        slot: Slot,
+        manifest: Vec<u8>,
+    },
+    LoaderConfirm([u8; SIGNATURE_BYTES]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +118,17 @@ fn build(fit: &str, bytes: &str, sha256: &str) -> Option<BuildIdentity> {
     build.is_complete().then_some(build)
 }
 
+fn bytes(text: &str, most: usize) -> Option<Vec<u8>> {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if pairs.is_empty() || pairs.len() > most || !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|pair| unhex::<1>(std::str::from_utf8(pair).ok()?).map(|[byte]| byte))
+        .collect()
+}
+
 pub fn parse(line: &[u8]) -> Result<Request, &'static str> {
     if line.len() >= MAX_LINE {
         return Err(MALFORMED);
@@ -146,6 +165,13 @@ pub fn parse(line: &[u8]) -> Result<Request, &'static str> {
         },
         ["reboot", from] => Request::Reboot(id(from)?),
         ["reach", from] => Request::Reach(id(from)?),
+        ["uboot-statement", nonce] => Request::LoaderStatement(unhex(nonce).ok_or(MALFORMED)?),
+        ["uboot-try", from, s, manifest] => Request::LoaderTry {
+            from: id(from)?,
+            slot: slot(s)?,
+            manifest: bytes(manifest, MAX_MANIFEST).ok_or(MALFORMED)?,
+        },
+        ["uboot-confirm", signature] => Request::LoaderConfirm(unhex(signature).ok_or(MALFORMED)?),
         _ => return Err(MALFORMED),
     })
 }
@@ -206,6 +232,22 @@ mod tests {
             ),
             (format!("reboot {id}"), Request::Reboot([1; 16])),
             (format!("reach {id}"), Request::Reach([1; 16])),
+            (
+                format!("uboot-statement {nonce}"),
+                Request::LoaderStatement([0xef; 32]),
+            ),
+            (
+                format!("uboot-try {id} b abcdef"),
+                Request::LoaderTry {
+                    from: [1; 16],
+                    slot: Slot::B,
+                    manifest: vec![0xab, 0xcd, 0xef],
+                },
+            ),
+            (
+                format!("uboot-confirm {signature}"),
+                Request::LoaderConfirm([0x12; 64]),
+            ),
         ];
         for (line, want) in cases {
             assert_eq!(parse(line.as_bytes()).unwrap(), want, "{line}");
@@ -258,12 +300,22 @@ mod tests {
             "reboot".into(),
             format!("reboot {id} now"),
             format!("reach {}", &id[..30]),
+            format!("uboot-statement {}", "ef".repeat(31)),
+            format!("uboot-confirm {}", "12".repeat(65)),
+            format!("uboot-try {id} b"),
+            format!("uboot-try {id} b abc"),
+            format!("uboot-try {id} b ABCD"),
+            format!("uboot-try {id} c abcd"),
+            format!("uboot-try {id} b {}", "ab".repeat(MAX_MANIFEST + 1)),
             "install x".into(),
             "unknown".into(),
         ] {
             assert_eq!(parse(line.as_bytes()), Err(MALFORMED), "{line:?}");
         }
         assert!(parse(b"\xff").is_err());
+        let longest = format!("uboot-try {id} b {}", "ab".repeat(MAX_MANIFEST));
+        assert!(longest.len() < MAX_LINE);
+        assert!(parse(longest.as_bytes()).is_ok());
         assert!(parse(&vec![b'a'; MAX_LINE]).is_err());
     }
 

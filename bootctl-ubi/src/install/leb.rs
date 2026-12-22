@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::sys;
 use crate::verify::invalid;
 
-pub(super) trait Lebs {
+pub(crate) trait Lebs {
     fn count(&self) -> usize;
     fn erase(&mut self, lnum: usize) -> io::Result<()>;
     fn mapped(&mut self, lnum: usize) -> io::Result<bool>;
@@ -16,7 +16,7 @@ pub(super) trait Lebs {
     fn read(&mut self, lnum: usize, data: &mut [u8]) -> io::Result<()>;
 }
 
-pub(super) struct Volume<'a> {
+pub(crate) struct Volume<'a> {
     pub file: &'a File,
     pub lebs: usize,
 }
