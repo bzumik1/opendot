@@ -111,6 +111,7 @@ Against it:
 ## What stays unknown about BL2
 
 - How BL2 scans UBI at all: whether it checks `copy_flag` and data CRCs, how it treats a PEB with a valid EC header and a torn VID header, and whether a torn PEB of another volume can disturb its search for `uboot_*`. This writer removes the table rewrite from the install; it does not remove torn PEBs in `boot_*`, `system_*` and `cache`, which the baseline also produced.
+- BL2's record in `misc` and its choice between `uboot_a` and `uboot_b` are described in [Updating U-Boot over Wi-Fi](uboot-wifi-ota.md#what-bl2-does); how it reads UBI is still open there (H4).
 - The record changes in `cache` are still atomic LEB changes, four per install, as before.
 - "Zero table writes" is a statement about the installer and, with the guard, about wear levelling and scrubbing. Any other volume update on the running system, formatting, the flasher and a kernel without the guard are outside it.
 - The lab models neither BL2 nor a real NAND cell: no read that returns wrong data without an ECC error, no unstable bits after an interrupted erase or program.
